@@ -197,6 +197,13 @@ History labels the retained dispatch-to-cleanup interval as resource occupancy.
 Known starter refusals have their own result badge; row details show preflight,
 dispatch-recovery wait and reported native-runner time separately. Older servers
 without those optional fields remain readable.
+All-project snapshots skip confirmed idle direct queues (`mode == "direct"`, zero
+pending/legacy tasks, `running == false`) while retaining reads for active,
+handoff, or incomplete catalog rows. History metrics display slot occupancy,
+Editor active time, cleanup wait, other occupied time, and separate unmeasured
+history when present, plus cross-project slot overlap and hover/click filtering
+(`script_no_cli`) for scripts without observed Unity CLI calls, degrading
+cleanly on older monitors.
 The project selector has its own full-width surface below the observation/actions
 row. Projects sort by cumulative recorded task count, then pending count and a
 stable name/key tie-break. The top three remain visible; a selected lower-ranked

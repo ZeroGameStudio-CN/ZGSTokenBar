@@ -63,6 +63,8 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     private bool _queueLoading, _applyingQueue, _queueReady;
     private string _viewFailureNotice = "";
     private string _historySignature = "";
+    private RouterDailyThroughput? _committedHistoryMetrics;
+    private string _committedHistoryMetricsTooltip = "";
     private RouterHistoryRangeKind _historyScope = RouterHistoryRangeKind.Today;
     private string _customHistoryDay = "all";
     private string? _project = RouterMonitorClient.AllProjects;
@@ -189,6 +191,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         {
             _filtersVisible = !_filtersVisible; _filters!.Visible = _filtersVisible; _historyBody.RowStyles[2].Height = _filtersVisible ? 34 * _popoverScale : 0;
             ((RouterButton)_filterToggle!).Selected = _filtersVisible;
+            SyncHistoryMetricsLayout(performLayout: false);
             _root.PerformLayout();
             await HistoryAsync();
         });
@@ -225,6 +228,14 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _historyBody.Controls.Add(Header(historyLeft, Flow(_filterToggle, IconButton(RouterButtonIcon.Export, "导出 CSV", ExportAsync), _historyPrevious, _historyPage, _historyNext), 184), 0, 0);
         _historyBody.Controls.Add(_historyMetrics, 0, 1);
         _historyMetrics.ZeroEditorScriptsClicked += async (_, _) => await FilterZeroEditorScriptsAsync();
+        _historyMetrics.PointerTooltipChanged += (_, regionChanged) =>
+        {
+            if (IsDisposed || Disposing) return;
+            var next = _historyMetrics.PointerTooltip;
+            if (regionChanged) _tips.Hide(_historyMetrics);
+            if (regionChanged || !string.Equals(_tips.GetToolTip(_historyMetrics), next, StringComparison.Ordinal))
+                _tips.SetToolTip(_historyMetrics, next);
+        };
         Options(_kind, [("all", "全部类型"), ("compile", "编译"), ("editmode", "EditMode"), ("playmode", "PlayMode"), ("script", "脚本")]);
         Options(_outcome, [("finished", "全部结果"), ("completed", "成功"), ("failed", "失败"), ("cancelled", "取消")]);
         Options(_day, [("all", "全部日期")]);
@@ -328,9 +339,8 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         {
             var compact = IsCompactMetricsViewport();
             _historyMetrics.Update(_historyMetrics.Data, compact, _historyMetrics.AccessibleDescription ?? "");
-            _metricsLogicalHeight = _historyMetrics.DesiredLogicalHeight;
         }
-        _historyBody.RowStyles[1].Height = _metricsLogicalHeight * _popoverScale;
+        SyncHistoryMetricsLayout(performLayout: false);
         _historyBody.RowStyles[2].Height = _filtersVisible ? 34 * _popoverScale : 0;
         _active.Columns["project"]!.Width = (int)Math.Round(92 * _popoverScale);
         _active.Columns["task"]!.DefaultCellStyle.Font = _task.Font;
@@ -426,7 +436,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             var elapsed = ElapsedText(view, fresh);
             var row = _active.Rows[index < _active.RowCount ? index : _active.Rows.Add()];
             row.Tag = RouterVisualPalette.State(fresh ? RouterJson.Text(view, "tone") : "warning");
-            row.SetValues(ProjectCaption(project.Name), heading.Title, state, elapsed);
+            row.SetValues(RouterTaskPresentation.ProjectCaption(project.Name), heading.Title, state, elapsed);
             row.Cells[0].ToolTipText = project.Name;
             row.Cells[1].ToolTipText = JoinDetails(heading.Original, RouterJson.Text(RouterJson.Field(view, "owner"), "label"));
             row.Cells[2].ToolTipText = JoinDetails(state, Observation(view));
@@ -468,8 +478,6 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         .ThenBy(row => RouterJson.Text(row, "name"), StringComparer.OrdinalIgnoreCase)
         .ThenBy(row => RouterJson.Text(row, "key"), StringComparer.Ordinal).ToArray();
 
-    private static string ProjectCaption(string name) => name switch { "ZGSProject_5" => "P5", "POB_Manual" => "Manual", _ => name };
-
     private void ApplyProjectTabs(RouterSnapshot snapshot)
     {
         var catalog = new[] { JsonSerializer.SerializeToElement(new { key = RouterMonitorClient.AllProjects, name = "全部项目",
@@ -508,7 +516,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             var key = RouterJson.Text(row, "key"); var name = RouterJson.Text(row, "name"); var pending = RouterJson.Integer(row, "pending");
             if (_projectButtons.TryGetValue(key, out var button))
             {
-                var caption = ProjectCaption(name);
+                var caption = RouterTaskPresentation.ProjectCaption(name);
                 button.Text = caption + (pending > 0 ? "  " + pending : ""); button.Selected = key == snapshot.ProjectKey;
                 button.AccessibleName = "切换工程 " + name;
                 button.Width = Math.Min(maximum, button.GetPreferredSize(Size.Empty).Width); button.Height = (int)(26 * scale);
@@ -578,6 +586,15 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             _historyBuffer.Clear();
             _historySignatures.Clear();
             _historyDaysByScope.Clear();
+            for (var i = _kind.Items.Count - 1; i >= 0; i--)
+            {
+                if (_kind.Items[i] is Choice choice && choice.Key == "script_no_cli")
+                {
+                    var wasSelected = Equals(_kind.SelectedItem, choice);
+                    _kind.Items.RemoveAt(i);
+                    if (wasSelected && _kind.Items.Count > 0) _kind.SelectedIndex = 0;
+                }
+            }
         }
     }
 
@@ -615,9 +632,17 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             _filters.Visible = true;
             _historyBody.RowStyles[2].Height = 34 * _popoverScale;
             ((RouterButton)_filterToggle).Selected = true;
+            SyncHistoryMetricsLayout(performLayout: false);
             _root.PerformLayout();
         }
-        var scriptChoice = _kind.Items.Cast<Choice>().FirstOrDefault(c => c.Key == "script");
+        var exact = _historyMetrics.Data.SlotDetails?.CanFilterWithoutCli == true;
+        var filter = exact ? "script_no_cli" : "script";
+        var scriptChoice = _kind.Items.Cast<Choice>().FirstOrDefault(c => c.Key == filter);
+        if (exact && scriptChoice is null)
+        {
+            scriptChoice = new(filter, "未见 CLI");
+            _kind.Items.Add(scriptChoice);
+        }
         if (scriptChoice is not null) _kind.SelectedItem = scriptChoice;
         _historyOffset = 0;
         await HistoryAsync();
@@ -648,9 +673,10 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     private void ClearHistoryMetrics()
     {
         _metricsLogicalHeight = 0;
+        _committedHistoryMetrics = null;
+        _committedHistoryMetricsTooltip = "";
         _historyMetrics.Visible = false;
         _historyMetrics.Update(new(0, 0, 0, null, "", ""), false, "");
-        _tips.SetToolTip(_historyMetrics, "");
         _historyBody.RowStyles[1].Height = 0;
     }
 
@@ -853,7 +879,19 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
                 if (!forceRefresh && _historyDaysByScope.TryGetValue(daysScopeKey, out var cachedDays) && cachedDays.ValueKind == JsonValueKind.Array)
                 {
                     var previewThroughput = RouterTaskPresentation.SummarizeDailyThroughput(cachedDays.EnumerateArray(), today, day);
-                    ApplyHistoryMetrics(previewThroughput, previewThroughput.TooltipSection);
+                    var previewTip = previewThroughput.TooltipSection;
+                    if (previewThroughput.HasDurations)
+                    {
+                        var previewDetails = RouterTaskPresentation.PreviewHistoryDetails(
+                            project == RouterMonitorClient.AllProjects,
+                            previewThroughput.ZeroEditorScriptCount,
+                            _historyMetrics.Data.SlotDetails?.CanFilterWithoutCli == true);
+                        previewThroughput = previewThroughput with { SlotDetails = previewDetails };
+                        previewTip = previewTip.Length > 0
+                            ? previewDetails.ParallelTooltip + Environment.NewLine + Environment.NewLine + previewTip
+                            : previewDetails.ParallelTooltip;
+                    }
+                    ApplyHistoryMetrics(previewThroughput, previewTip);
                     Choice? previewDayChoice = null;
                     foreach (var item in _day.Items)
                         if (item is Choice choice && choice.Key == day) { previewDayChoice = choice; break; }
@@ -919,19 +957,28 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             SyncChoices(_day, dayChoices, day);
             var counts = RouterJson.Field(metadata, "counts");
             var failed = RouterJson.Integer(counts, "failed");
-            var statistics = $"结果合计：成功 {RouterJson.Integer(counts, "completed")} · 失败 {failed} · 取消 {RouterJson.Integer(counts, "cancelled")}" + Environment.NewLine
-                + string.Join(Environment.NewLine, RouterJson.Rows(metadata, "groups").Where(g => RouterJson.Integer(g, "count") > 0)
-                    .Select(FormatGroupStats));
+            var groupLines = string.Join(Environment.NewLine, RouterJson.Rows(metadata, "groups").Where(g => RouterJson.Integer(g, "count") > 0)
+                .Select(FormatGroupStats));
+            var statistics = $"结果合计：成功 {RouterJson.Integer(counts, "completed")} · 失败 {failed} · 取消 {RouterJson.Integer(counts, "cancelled")}"
+                + (groupLines.Length > 0 ? Environment.NewLine + groupLines : "");
             _historySummary.Text = outcome != "failed" && failed > 0 ? $"{total:N0} 条  ·  {failed:N0} 失败" : $"{total:N0} 条";
             var throughput = RouterTaskPresentation.SummarizeDailyThroughput(
                 RouterJson.Rows(metadata, "days"),
                 today,
                 day);
+            if (throughput.HasDurations)
+            {
+                var details = RouterTaskPresentation.HistoryDetails(metadata, project == RouterMonitorClient.AllProjects, throughput.ZeroEditorScriptCount);
+                throughput = throughput with { SlotDetails = details };
+                statistics += Environment.NewLine + Environment.NewLine + details.ParallelTooltip;
+            }
             _historyReadAt = slice.CapturedAt;
             statistics = "记录快照 " + _historyReadAt.ToLocalTime().ToString("HH:mm:ss") + Environment.NewLine + statistics;
             if (throughput.TooltipSection.Length > 0)
                 statistics += Environment.NewLine + Environment.NewLine + throughput.TooltipSection;
 
+            _committedHistoryMetrics = throughput;
+            _committedHistoryMetricsTooltip = statistics;
             ApplyHistoryMetrics(throughput, statistics);
             var finalPageSize = PageRows(_history);
             if (finalPageSize != _historyPageSize && _historyBuffer.TryRead(key, _historyOffset, finalPageSize, out var resizedSlice) && resizedSlice is not null)
@@ -958,7 +1005,12 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             {
                 var code = RecordReadFailure("history", project, e);
                 _historySummary.Text = code == "timeout" ? "读取超时" : "暂不可用";
-                if (_history.RowCount > 0) _historySummary.Text += " · 上次记录";
+                if (_history.RowCount > 0)
+                {
+                    _historySummary.Text += " · 上次记录";
+                    if (_committedHistoryMetrics is { } committed)
+                        ApplyHistoryMetrics(committed, _committedHistoryMetricsTooltip);
+                }
                 else ClearHistoryMetrics();
                 _history.EmptyTitle = "等待重新读取";
                 _history.Invalidate();
@@ -966,19 +1018,26 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         }
     }
 
-    private void ApplyHistoryMetrics(RouterDailyThroughput throughput, string tooltip)
+    private int EffectiveMetricsLogicalHeight() =>
+        _filtersVisible && IsCompactMetricsViewport() ? 0 : _historyMetrics.DesiredLogicalHeight;
+
+    private void SyncHistoryMetricsLayout(bool performLayout = true)
     {
-        _historyMetrics.Update(throughput, IsCompactMetricsViewport(), tooltip);
-        var targetMetricsLogical = _historyMetrics.DesiredLogicalHeight;
+        var targetMetricsLogical = EffectiveMetricsLogicalHeight();
         _metricsLogicalHeight = targetMetricsLogical;
         _historyMetrics.Visible = targetMetricsLogical > 0;
         var targetMetricsHeight = targetMetricsLogical * _popoverScale;
         if (Math.Abs(_historyBody.RowStyles[1].Height - targetMetricsHeight) >= 0.5f)
         {
             _historyBody.RowStyles[1].Height = targetMetricsHeight;
-            _historyBody.PerformLayout();
+            if (performLayout) _historyBody.PerformLayout();
         }
-        _tips.SetToolTip(_historyMetrics, tooltip);
+    }
+
+    private void ApplyHistoryMetrics(RouterDailyThroughput throughput, string tooltip)
+    {
+        _historyMetrics.Update(throughput, IsCompactMetricsViewport(), tooltip);
+        SyncHistoryMetricsLayout();
     }
 
     private void StartSiblingPrefetch(RouterSnapshot snapshot, string project, string kind, string outcome, string day, string query, int offset, DateOnly today, string daysScopeKey, int generation)
