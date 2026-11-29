@@ -12,7 +12,14 @@ public sealed partial class RouterMonitorClient
 
     private async Task<RouterSnapshot> AllSnapshotAsync(string instance, JsonElement projects, CancellationToken token)
     {
-        var views = await MapProjectsAsync(projects.EnumerateArray().ToArray(), async row =>
+        // This poll's project catalog already covers idle direct queues. Keep
+        // individual reads for work, handoff, and incomplete catalog metadata.
+        var projectsToRead = projects.EnumerateArray().Where(row =>
+            RouterJson.Text(row, "mode") != "direct"
+            || RouterJson.Number(row, "pending") != 0
+            || RouterJson.Field(row, "running").ValueKind != JsonValueKind.False
+            || RouterJson.Number(row, "legacyTasks") != 0).ToArray();
+        var views = await MapProjectsAsync(projectsToRead, async row =>
             (Project: row, View: await ProjectViewAsync(RouterJson.Text(row, "key"), token).ConfigureAwait(false)), token).ConfigureAwait(false);
         var active = views.Where(row => RouterJson.IsHex(RouterJson.Text(row.View, "requestId"), 32))
             .OrderBy(row => RouterJson.Text(row.Project, "name"), StringComparer.OrdinalIgnoreCase)
@@ -53,10 +60,13 @@ public sealed partial class RouterMonitorClient
             do
             {
                 var size = Math.Min(100, target - prefix.Count);
-                var page = history ? await HistoryAsync(key, kind, outcome, day, query, prefix.Count, token, size).ConfigureAwait(false)
+                var page = history ? await ProjectHistoryAsync(key, kind, outcome, day, query, prefix.Count, size, token, slotDetails: prefix.Count == 0).ConfigureAwait(false)
                     : await QueueAsync(key, prefix.Count, token, size).ConfigureAwait(false);
-                total = RouterJson.Integer(page, "total");
-                metadata = page;
+                if (!history || prefix.Count == 0)
+                {
+                    total = RouterJson.Integer(page, "total");
+                    metadata = page;
+                }
                 var rows = RouterJson.Rows(page, "items").ToArray();
                 prefix.AddRange(rows);
                 if (rows.Length == 0) break;
@@ -168,6 +178,10 @@ public sealed partial class RouterMonitorClient
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
+
+            if (history)
+                RouterSlotHistory.WriteCombined(writer, pages.Select(page => (
+                    RouterJson.Text(page.Project, "name"), RouterJson.Field(page.Metadata, "slotDetails"))).ToArray());
 
             writer.WriteStartArray("groups");
             writer.WriteEndArray();

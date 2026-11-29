@@ -135,7 +135,7 @@ internal static class MonitorStripPaint
     }
 }
 
-/// <summary>Compact owner-drawn KPI and 3-way slot breakdown bar for Router history.</summary>
+/// <summary>Slot timing and cross-project overlap for the selected Router history.</summary>
 internal sealed class RouterHistoryMetricsStrip : Control
 {
     private RouterDailyThroughput _data = new(0, 0, 0, null, "", "");
@@ -143,20 +143,23 @@ internal sealed class RouterHistoryMetricsStrip : Control
     private bool _compact;
     private RectangleF _warningBadgeBounds;
     private bool _warningBadgeHovered;
+    private Point? _lastMouseLocation;
+    private string _lastPointerTooltip = "";
 
     internal event EventHandler? ZeroEditorScriptsClicked;
+    internal event EventHandler<bool>? PointerTooltipChanged;
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal RouterDailyThroughput Data => _data;
 
     internal RectangleF WarningBadgeBounds => _warningBadgeBounds;
 
-    internal int DesiredLogicalHeight =>
-        _data.RangeKind == RouterHistoryRangeKind.All
-            ? (_data.ActiveDays == 0 ? 0 : (_data.HasDurations && !_compact ? 58 : 28))
-            : (_data.TotalProcessed == 0
-                ? (_data.HasAnyHistory ? 28 : 0)
-                : (_data.HasDurations && !_compact ? 58 : 28));
+    internal int DesiredLogicalHeight => _data.HasDurations
+        ? (_compact ? 28 : 55)
+        : (_data.TotalProcessed > 0 || _data.HasAnyHistory ? 28 : 0);
+
+    internal string PointerTooltip => _warningBadgeHovered && _data.SlotDetails is { } slots
+        ? slots.WithoutCliTooltip : AccessibleDescription ?? "";
 
     internal RouterHistoryMetricsStrip()
     {
@@ -174,11 +177,15 @@ internal sealed class RouterHistoryMetricsStrip : Control
     {
         _data = data;
         _compact = compact;
-        _warningBadgeBounds = RectangleF.Empty;
-        _warningBadgeHovered = false;
-        Cursor = Cursors.Default;
+        if (data.ZeroEditorScriptCount <= 0)
+        {
+            _warningBadgeBounds = RectangleF.Empty;
+            _warningBadgeHovered = false;
+            Cursor = Cursors.Default;
+        }
         Text = data.SummaryText;
         AccessibleDescription = accessibleDescription;
+        NotifyTooltipChanged(regionChanged: false);
         Invalidate();
     }
 
@@ -189,14 +196,46 @@ internal sealed class RouterHistoryMetricsStrip : Control
         Invalidate();
     }
 
+    private void NotifyTooltipChanged(bool regionChanged)
+    {
+        var current = PointerTooltip;
+        if (!regionChanged && string.Equals(current, _lastPointerTooltip, StringComparison.Ordinal)) return;
+        _lastPointerTooltip = current;
+        PointerTooltipChanged?.Invoke(this, regionChanged);
+    }
+
+    private void SyncBadgeHoverAfterPaint(RectangleF previousBadgeBounds)
+    {
+        if (previousBadgeBounds.IsEmpty || !_warningBadgeHovered) return;
+        _warningBadgeHovered = false;
+        if (IsHandleCreated) BeginInvoke(NotifyPaintHoverChange);
+    }
+
+    private void SyncBadgeHoverState(Point point)
+    {
+        var hit = _data.ZeroEditorScriptCount > 0 && !_warningBadgeBounds.IsEmpty && _warningBadgeBounds.Contains(point);
+        if (hit == _warningBadgeHovered) return;
+        _warningBadgeHovered = hit;
+        if (IsHandleCreated) BeginInvoke(NotifyPaintHoverChange);
+    }
+
+    private void NotifyPaintHoverChange()
+    {
+        if (IsDisposed || Disposing) return;
+        Cursor = _warningBadgeHovered ? Cursors.Hand : Cursors.Default;
+        NotifyTooltipChanged(regionChanged: true);
+    }
+
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        _lastMouseLocation = e.Location;
         var hit = _data.ZeroEditorScriptCount > 0 && !_warningBadgeBounds.IsEmpty && _warningBadgeBounds.Contains(e.Location);
         if (hit != _warningBadgeHovered)
         {
             _warningBadgeHovered = hit;
             Cursor = hit ? Cursors.Hand : Cursors.Default;
+            NotifyTooltipChanged(regionChanged: true);
             Invalidate(Rectangle.Ceiling(RectangleF.Inflate(_warningBadgeBounds, 2f, 2f)));
         }
     }
@@ -204,10 +243,12 @@ internal sealed class RouterHistoryMetricsStrip : Control
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
+        _lastMouseLocation = null;
         if (_warningBadgeHovered)
         {
             _warningBadgeHovered = false;
             Cursor = Cursors.Default;
+            NotifyTooltipChanged(regionChanged: true);
             Invalidate();
         }
     }
@@ -226,9 +267,14 @@ internal sealed class RouterHistoryMetricsStrip : Control
     {
         var g = e.Graphics;
         var s = RouterVisualGeometry.Scale(this);
+        var previousBadgeBounds = _warningBadgeBounds;
         _warningBadgeBounds = RectangleF.Empty;
         MonitorStripPaint.DrawInsetCard(g, this, _palette, s);
-        if (DesiredLogicalHeight == 0 || Width <= 24 || Height <= 10) return;
+        if (DesiredLogicalHeight == 0 || Width <= 24 || Height <= 10)
+        {
+            SyncBadgeHoverAfterPaint(previousBadgeBounds);
+            return;
+        }
 
         var padX = 10f * s;
         var left = padX;
@@ -244,6 +290,7 @@ internal sealed class RouterHistoryMetricsStrip : Control
 
         if (isSingleDay && _data.TotalProcessed == 0)
         {
+            SyncBadgeHoverAfterPaint(previousBadgeBounds);
             var emptyItems = new MonitorKpiItem[]
             {
                 new(dayLabel, "0 条", UiTokens.Muted),
@@ -254,18 +301,14 @@ internal sealed class RouterHistoryMetricsStrip : Control
         }
 
         var avgText = _data.AveragePerActiveDay?.ToString("0.#", CultureInfo.InvariantCulture) ?? "0";
-        if (!_data.HasDurations || _compact)
+        if (!_data.HasDurations)
         {
+            SyncBadgeHoverAfterPaint(previousBadgeBounds);
             var compactItems = new List<MonitorKpiItem>(3);
             if (isSingleDay)
             {
-                compactItems.Add(new(dayLabel, string.Create(CultureInfo.InvariantCulture, $"{_data.TotalProcessed:N0} 条"), UiTokens.TextStrong,
-                    _data.HasDurations && _data.TotalOccupiedSeconds > 0 ? "占 " + RouterTaskPresentation.FormatDuration(_data.TotalOccupiedSeconds) : null, UiTokens.Info));
-                if (_data.HasDurations && _data.AverageTaskOccupiedSeconds is { } singleAvg)
-                {
-                    compactItems.Add(new("单任务均占", RouterTaskPresentation.FormatDuration(singleAvg), UiTokens.TextStrong));
-                }
-                else if (_data.SelectedCompleted > 0 || _data.SelectedFailed > 0)
+                compactItems.Add(new(dayLabel, string.Create(CultureInfo.InvariantCulture, $"{_data.TotalProcessed:N0} 条"), UiTokens.TextStrong));
+                if (_data.SelectedCompleted > 0 || _data.SelectedFailed > 0)
                 {
                     compactItems.Add(new("成功", string.Create(CultureInfo.InvariantCulture, $"{_data.SelectedCompleted:N0}"), UiTokens.Positive));
                     compactItems.Add(new("失败", string.Create(CultureInfo.InvariantCulture, $"{_data.SelectedFailed:N0}"),
@@ -275,10 +318,7 @@ internal sealed class RouterHistoryMetricsStrip : Control
             else
             {
                 compactItems.Add(new("日均", string.Create(CultureInfo.InvariantCulture, $"{avgText} 条/天"), UiTokens.Info));
-                if (_data.HasDurations && _data.AverageTaskOccupiedSeconds is { } avgTask)
-                    compactItems.Add(new("单任务均占", RouterTaskPresentation.FormatDuration(avgTask), UiTokens.TextStrong));
-                else
-                    compactItems.Add(new("活跃", string.Create(CultureInfo.InvariantCulture, $"{_data.ActiveDays:N0} 天"), UiTokens.TextSecondary));
+                compactItems.Add(new("活跃", string.Create(CultureInfo.InvariantCulture, $"{_data.ActiveDays:N0} 天"), UiTokens.TextSecondary));
                 compactItems.Add(new("累计", string.Create(CultureInfo.InvariantCulture, $"{_data.TotalProcessed:N0} 条"), UiTokens.TextSecondary));
             }
             DrawCompactStripRow(g, left, right, compactItems, isSingleDay ? "悬停查看近14日明细" : "悬停查看每日明细", labelFont, valueFont, captionFont, s);
@@ -286,134 +326,105 @@ internal sealed class RouterHistoryMetricsStrip : Control
         }
 
         // Row 1: Scoped KPIs + right badge
-        var badgeText = _data.ZeroEditorScriptCount > 0
-            ? string.Create(CultureInfo.InvariantCulture, $"未见 CLI {_data.ZeroEditorScriptCount:N0} 条")
-            : _data.TotalUnmeasuredSeconds > 0.05 && _data.DispatchedCount > 0
+        var (cleanup, other) = RouterTaskPresentation.SplitOverhead(_data.TotalRouterOverheadSeconds, _data.TotalCleanupSeconds);
+        var otherOccupied = other + _data.TotalNonEditorScriptSeconds;
+        var unmeasured = Math.Max(0d, _data.TotalUnmeasuredSeconds);
+        var hasUnmeasured = unmeasured > 0.05;
+        var kpis = new MonitorKpiItem[]
+        {
+            new("槽位总占用", RouterTaskPresentation.FormatSlotDuration(_data.TotalOccupiedSeconds), UiTokens.Info),
+            new("Editor 实际执行", _data.MeasuredCount > 0 ? RouterTaskPresentation.FormatSlotDuration(_data.TotalEditorActiveSeconds) : "—", UiTokens.Positive),
+            new("清理等待", RouterTaskPresentation.FormatSlotDuration(cleanup), UiTokens.Warning),
+            new("其他占用", RouterTaskPresentation.FormatSlotDuration(otherOccupied), UiPalette.Indigo300),
+        };
+        var kpiRight = right;
+        if (_data.ZeroEditorScriptCount > 0)
+        {
+            var badgeText = string.Create(CultureInfo.InvariantCulture, $"未见 CLI {_data.ZeroEditorScriptCount:N0} 条");
+            var size = UiPaint.PillSize(badgeText, captionFont, s);
+            var badgeH = Math.Min(18f * s, size.Height);
+            var badgeY = _compact ? (Height - badgeH) / 2f : 3f * s;
+            _warningBadgeBounds = new(right - size.Width, badgeY, size.Width, badgeH);
+            if (_lastMouseLocation is { } pt && previousBadgeBounds != _warningBadgeBounds)
+                SyncBadgeHoverState(pt);
+            var pillBg = UiTokens.Mix(Parent?.BackColor ?? _palette.Surface, UiTokens.Warning, _warningBadgeHovered ? .17f : .09f);
+            UiPaint.Pill(g, _warningBadgeBounds, badgeText, captionFont, UiTokens.Warning, pillBg, s);
+            kpiRight = _warningBadgeBounds.Left - 9f * s;
+        }
+        else if (!previousBadgeBounds.IsEmpty)
+        {
+            SyncBadgeHoverAfterPaint(previousBadgeBounds);
+        }
+
+        var rowY = 2f * s;
+        var rowH = _compact ? Math.Max(1f, Height - 4f * s) : 20f * s;
+        MonitorStripPaint.DrawKpiItems(g, left, kpiRight, rowY, rowH, kpis, labelFont, valueFont, captionFont, s);
+        if (_compact) return;
+
+        DrawSlotBar(g, left, right, s, cleanup, otherOccupied, unmeasured);
+
+        var details = _data.SlotDetails;
+        var parallel = new List<MonitorKpiItem>(3) { new("跨项目并行", details?.ParallelProjects ?? "统计中", UiTokens.TextSecondary) };
+        if (details?.SavedTime is { Length: > 0 } saved)
+            parallel.Add(new("较串行省", saved, UiTokens.Info));
+        if (hasUnmeasured)
+        {
+            var coverage = _data.DispatchedCount > 0
                 ? string.Create(CultureInfo.InvariantCulture, $"已拆解 {_data.MeasuredCount:N0}/{_data.DispatchedCount:N0}")
-                : _data.DispatchedCount > 0
-                    ? string.Create(CultureInfo.InvariantCulture, $"已拆解 {_data.DispatchedCount:N0} 条")
-                    : "";
-        var isWarningBadge = _data.ZeroEditorScriptCount > 0;
-        var badgeW = 0f;
-        var badgeBounds = RectangleF.Empty;
-        if (badgeText.Length > 0)
-        {
-            if (isWarningBadge)
-            {
-                var pillSize = UiPaint.PillSize(badgeText, captionFont, s);
-                badgeW = pillSize.Width;
-                badgeBounds = new RectangleF(right - badgeW, 3f * s, badgeW, Math.Min(18f * s, pillSize.Height));
-            }
-            else
-            {
-                badgeW = MonitorStripPaint.MeasureWidth(g, badgeText, captionFont);
-                badgeBounds = new RectangleF(right - badgeW, 2f * s, badgeW, 19f * s);
-            }
+                : null;
+            parallel.Add(new("未拆分", RouterTaskPresentation.FormatSlotDuration(unmeasured), UiPalette.Slate400, coverage, UiTokens.Muted));
         }
+        MonitorStripPaint.DrawKpiItems(g, left, right, 32f * s, 20f * s, parallel,
+            labelFont, valueFont, captionFont, s);
+    }
 
-        var kpis = isSingleDay
-            ? new List<MonitorKpiItem>(3)
-            {
-                new(dayLabel, string.Create(CultureInfo.InvariantCulture, $"{_data.TotalProcessed:N0} 条"), UiTokens.TextStrong),
-                new("总占用", RouterTaskPresentation.FormatDuration(_data.TotalOccupiedSeconds), UiTokens.Info),
-                new("单任务均占", _data.AverageTaskOccupiedSeconds is { } singleTask ? RouterTaskPresentation.FormatDuration(singleTask) : "—", UiTokens.TextStrong),
-            }
-            : new List<MonitorKpiItem>(3)
-            {
-                new("日均", string.Create(CultureInfo.InvariantCulture, $"{avgText} 条"), UiTokens.TextStrong,
-                    _data.AverageDailyOccupiedSeconds is { } avgDay ? RouterTaskPresentation.FormatDuration(avgDay) + "/天" : null, UiTokens.TextSecondary),
-                new("单任务均占", _data.AverageTaskOccupiedSeconds is { } allTask ? RouterTaskPresentation.FormatDuration(allTask) : "—", UiTokens.Info),
-                new("累计", string.Create(CultureInfo.InvariantCulture, $"{_data.ActiveDays:N0} 天"), UiTokens.TextStrong,
-                    RouterTaskPresentation.FormatDuration(_data.TotalOccupiedSeconds), UiTokens.TextSecondary),
-            };
-        var leftMaxX = badgeText.Length > 0 ? right - badgeW - 10f * s : right;
-        var usedX = MonitorStripPaint.DrawKpiItems(g, left, leftMaxX, 2f * s, 19f * s, kpis, labelFont, valueFont, captionFont, s);
-        if (badgeText.Length > 0 && badgeBounds.Left >= usedX + 6f * s)
-        {
-            if (isWarningBadge)
-            {
-                _warningBadgeBounds = badgeBounds;
-                var pillBg = UiTokens.Mix(Parent?.BackColor ?? _palette.Surface, Color.White, _warningBadgeHovered ? .085f : .032f);
-                UiPaint.Pill(g, badgeBounds, badgeText, captionFont, UiTokens.Warning, pillBg, s);
-            }
-            else
-            {
-                TextRenderer.DrawText(g, badgeText, captionFont, Rectangle.Round(badgeBounds), UiTokens.Muted,
-                    MonitorStripPaint.MeasureFlags | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
-            }
-        }
-
-        // Row 2: Segmented stacked bar
-        var barRect = new RectangleF(left, 24f * s, Math.Max(8f, right - left), 5.5f * s);
+    private void DrawSlotBar(Graphics g, float left, float right, float s, double cleanup, double otherOccupied, double unmeasured)
+    {
+        var barRect = new RectangleF(left, 25f * s, Math.Max(8f, right - left), 4.5f * s);
         using (var trackBrush = new SolidBrush(UiPalette.Slate800))
             UiPaint.FillRounded(g, trackBrush, barRect, barRect.Height / 2f);
 
         var occupied = _data.TotalOccupiedSeconds;
-        var (cleanup, other) = RouterTaskPresentation.SplitOverhead(_data.TotalRouterOverheadSeconds, _data.TotalCleanupSeconds);
-        var segments = new List<(double Seconds, Color Color, string Label)>(5);
-        if (_data.TotalEditorActiveSeconds > 0.001) segments.Add((_data.TotalEditorActiveSeconds, UiTokens.Positive, "Editor 计时"));
-        if (cleanup > 0.001) segments.Add((cleanup, UiTokens.Warning, "清理确认"));
-        if (other > 0.001) segments.Add((other, UiPalette.Indigo300, "准备与等待"));
-        if (_data.TotalNonEditorScriptSeconds > 0.001) segments.Add((_data.TotalNonEditorScriptSeconds, UiPalette.Violet400, "脚本其他耗时"));
-        if (_data.TotalUnmeasuredSeconds > 0.05) segments.Add((_data.TotalUnmeasuredSeconds, UiPalette.Slate500, "旧未拆分"));
+        if (occupied <= 0) return;
+        var segments = new List<(double Seconds, Color Color)>(4);
+        if (_data.TotalEditorActiveSeconds > 0.001) segments.Add((_data.TotalEditorActiveSeconds, UiTokens.Positive));
+        if (cleanup > 0.001) segments.Add((cleanup, UiTokens.Warning));
+        if (otherOccupied > 0.001) segments.Add((otherOccupied, UiPalette.Indigo300));
+        if (unmeasured > 0.05) segments.Add((unmeasured, UiPalette.Slate500));
+        if (segments.Count == 0) return;
 
-        if (occupied > 0.001)
+        var gap = 1.5f * s;
+        var usableBarW = Math.Max(4f, barRect.Width - gap * (segments.Count - 1));
+        var minSegW = 3f * s;
+        var segTotal = Math.Max(occupied, segments.Sum(seg => seg.Seconds));
+        var rawWidths = segments.Select(seg => Math.Max(minSegW, (float)(usableBarW * seg.Seconds / segTotal))).ToArray();
+        var rawSum = rawWidths.Sum();
+        var scaleFactor = rawSum > usableBarW ? usableBarW / rawSum : 1f;
+
+        var state = g.Save();
+        try
         {
-            if (segments.Count > 0)
+            using var clip = UiPaint.RoundedPath(barRect, barRect.Height / 2f);
+            g.SetClip(clip, CombineMode.Intersect);
+            var x = barRect.X;
+            var fullCoverage = segments.Sum(seg => seg.Seconds) >= occupied - 0.06;
+            for (var i = 0; i < segments.Count; i++)
             {
-                var gap = 1.5f * s;
-                var usableBarW = Math.Max(4f, barRect.Width - gap * (segments.Count - 1));
-                var minSegW = 3f * s;
-                var segTotalSec = segments.Sum(seg => seg.Seconds);
-                var rawWidths = segments.Select(seg => Math.Max(minSegW, (float)(usableBarW * seg.Seconds / Math.Max(0.001, segTotalSec)))).ToArray();
-                var rawSum = rawWidths.Sum();
-                var scaleFactor = rawSum > usableBarW ? usableBarW / rawSum : 1f;
-                var segX = barRect.X;
-                for (var i = 0; i < segments.Count; i++)
-                {
-                    var w = rawWidths[i] * scaleFactor;
-                    if (w < 1f) continue;
-                    using var brush = new SolidBrush(segments[i].Color);
-                    var r = i == segments.Count - 1 ? Math.Max(w, barRect.Right - segX) : w;
-                    UiPaint.FillRounded(g, brush, new RectangleF(segX, barRect.Y, Math.Min(r, barRect.Right - segX), barRect.Height), barRect.Height / 2f);
-                    segX += w + gap;
-                    if (segX >= barRect.Right) break;
-                }
+                var w = rawWidths[i] * scaleFactor;
+                if (w <= 0) continue;
+                var drawW = Math.Min(w, barRect.Right - x);
+                if (i == segments.Count - 1 && fullCoverage && barRect.Right - (x + drawW) <= 0.5f)
+                    drawW = barRect.Right - x;
+                if (drawW <= 0) break;
+                using var brush = new SolidBrush(segments[i].Color);
+                g.FillRectangle(brush, x, barRect.Y, drawW, barRect.Height);
+                x += w + gap;
+                if (x >= barRect.Right) break;
             }
         }
-
-        // Row 3: Legend
-        var dotSize = 5.5f * s;
-        var legend = segments.Select(segment => (segment.Color,
-            Text: $"{segment.Label} {RouterTaskPresentation.FormatShare(segment.Seconds, occupied)} ({RouterTaskPresentation.FormatDuration(segment.Seconds)})")).ToArray();
-
-        var legendY = 33f * s;
-        var legendH = Math.Max(12f * s, Height - legendY - 2f * s);
-        var legendGap = 12f * s;
-        var lx = left;
-        var itemWidths = legend.Select(item => dotSize + 4.5f * s + MonitorStripPaint.MeasureWidth(g, item.Text, captionFont)).ToArray();
-        var neededLegend = itemWidths.Sum() + legendGap * Math.Max(0, legend.Length - 1);
-        if (legend.Length > 1 && neededLegend > right - left)
+        finally
         {
-            legendGap = 6f * s;
-            legend = segments.Select(segment => (segment.Color,
-                Text: $"{segment.Label} {RouterTaskPresentation.FormatShare(segment.Seconds, occupied)}")).ToArray();
-        }
-
-        for (var i = 0; i < legend.Length; i++)
-        {
-            if (lx + dotSize + 10f * s >= right) break;
-            using var dotBrush = new SolidBrush(legend[i].Color);
-            g.FillEllipse(dotBrush, lx, legendY + (legendH - dotSize) / 2f, dotSize, dotSize);
-            var textX = (int)Math.Round(lx + dotSize + 4.5f * s);
-            var availW = (int)Math.Max(0, Math.Floor(right - textX));
-            if (availW <= 8) break;
-            var measuredW = MonitorStripPaint.MeasureWidth(g, legend[i].Text, captionFont);
-            TextRenderer.DrawText(g, legend[i].Text, captionFont,
-                new Rectangle(textX, (int)Math.Round(legendY), Math.Min(measuredW, availW), (int)Math.Ceiling(legendH)),
-                UiTokens.TextSecondary,
-                measuredW <= availW ? MonitorStripPaint.DrawFlags : MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
-            lx += dotSize + 4.5f * s + measuredW + legendGap;
+            g.Restore(state);
         }
     }
 

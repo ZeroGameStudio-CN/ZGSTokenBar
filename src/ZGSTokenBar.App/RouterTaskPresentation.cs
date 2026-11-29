@@ -34,12 +34,87 @@ internal sealed record RouterDailyThroughput(
     int SelectedCompleted = 0,
     int SelectedFailed = 0,
     bool HasAnyHistory = false,
-    double TotalCleanupSeconds = 0);
+    double TotalCleanupSeconds = 0,
+    RouterHistoryDetails? SlotDetails = null);
+
+internal sealed record RouterHistoryDetails(
+    string ParallelProjects, string SavedTime, string ParallelTooltip, string WithoutCliTooltip, bool CanFilterWithoutCli);
 
 internal static class RouterTaskPresentation
 {
+    private const string OutsideSlotNote = "本统计只覆盖 Editor 槽位。槽位外的分拣、转码、归档可以和下一条 Editor 任务并行。";
+
     internal static RouterQueuePriority.Display Priority(string? priority, string? reason) =>
         RouterQueuePriority.Describe(priority, reason);
+
+    internal static string ProjectCaption(string name) => name switch { "ZGSProject_5" => "P5", "POB_Manual" => "Manual", _ => name };
+
+    internal static RouterHistoryDetails PreviewHistoryDetails(bool allProjects, int withoutCliCount, bool canFilter)
+    {
+        var warning = string.Create(CultureInfo.InvariantCulture,
+            $"未见 Unity CLI {withoutCliCount:N0} 条 · 正在读取任务明细…");
+        if (!allProjects)
+            return new("单项目串行", "", "同一项目的 Editor 任务按槽位串行。选择全部项目可查看跨项目并行。" + Environment.NewLine + OutsideSlotNote, warning, canFilter);
+        return new("统计中", "", "正在统计跨项目槽位并行情况…" + Environment.NewLine + OutsideSlotNote, warning, canFilter);
+    }
+
+    internal static RouterHistoryDetails HistoryDetails(JsonElement metadata, bool allProjects, int withoutCliCount)
+    {
+        var details = RouterJson.Field(metadata, "slotDetails");
+        var canFilter = RouterJson.Field(details, "withoutCli").ValueKind == JsonValueKind.Array;
+        var withoutCliTip = new List<string>
+        {
+            string.Create(CultureInfo.InvariantCulture, $"未见 Unity CLI {withoutCliCount:N0} 条 · 脚本运行期间观测到的 CLI 子进程为 0")
+        };
+        var shown = 0;
+        foreach (var row in RouterJson.Rows(details, "withoutCli"))
+        {
+            var task = RouterJson.Text(row, "task");
+            if (task.Length == 0) continue;
+            if (task.Length > 72) task = task[..71] + "…";
+            var project = ProjectCaption(RouterJson.Text(row, "projectName"));
+            var submitted = DateTimeOffset.TryParse(RouterJson.Text(row, "createdLocal"), CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out var at) ? at.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture) + "  " : "";
+            var outcome = RouterJson.Text(row, "outcome") switch { "completed" => "成功", "failed" => "失败", "cancelled" => "取消", _ => "—" };
+            withoutCliTip.Add(string.Create(CultureInfo.InvariantCulture,
+                $"{submitted}{(project.Length > 0 ? project + " · " : "")}{task} · {outcome} · 占 {FormatCellDuration(RouterJson.Number(row, "occupiedSeconds"))}"));
+            shown++;
+        }
+        if (canFilter && shown < withoutCliCount)
+            withoutCliTip.Add(string.Create(CultureInfo.InvariantCulture, $"另有 {withoutCliCount - shown:N0} 条 · 点击查看全部匹配任务"));
+        else if (canFilter && shown > 0)
+            withoutCliTip.Add("点击筛选这些任务");
+        else if (!canFilter)
+            withoutCliTip.Add("当前监视接口仅提供条数。点击查看脚本历史。");
+
+        var warning = string.Join(Environment.NewLine, withoutCliTip);
+        if (!allProjects)
+            return new("单项目串行", "", "同一项目的 Editor 任务按槽位串行。选择全部项目可查看跨项目并行。" + Environment.NewLine + OutsideSlotNote, warning, canFilter);
+
+        var wall = RouterJson.Number(details, "wallSeconds") ?? -1;
+        var parallel = RouterJson.Number(details, "parallelSeconds") ?? -1;
+        var saved = RouterJson.Number(details, "savedSeconds") ?? -1;
+        if (!canFilter)
+            return new("接口未提供", "", "当前监视接口暂未提供跨项目槽位区间，更新 Router 监视组件后可查看。" + Environment.NewLine + OutsideSlotNote, warning, false);
+        if (wall < 0 || parallel < 0 || saved < 0)
+            return new("区间暂不可用", "", "完整槽位区间超出单次统计上限或暂不可用，可切到具体日期查看。" + Environment.NewLine + OutsideSlotNote, warning, true);
+
+        var projects = RouterJson.Rows(details, "parallelProjects").Where(row => row.ValueKind == JsonValueKind.String)
+            .Select(row => ProjectCaption(row.GetString() ?? "")).Where(name => name.Length > 0).ToArray();
+        var names = string.Join(" × ", projects);
+        var caption = projects.Length == 0 ? "无重叠"
+            : projects.Length > 2 || names.Length > 24 ? string.Create(CultureInfo.InvariantCulture, $"{projects.Length} 个项目") : names;
+        var savedText = projects.Length > 0 && saved > 0 ? FormatSlotDuration(saved) : "";
+        var parallelTip = string.Join(Environment.NewLine, new[]
+        {
+            projects.Length == 0 ? "所选范围内无跨项目槽位重叠。" : "参与并行  " + string.Join("、", projects),
+            $"串行基线 {FormatSlotDuration(wall + saved)} · 合并时间轴 {FormatSlotDuration(wall)}",
+            $"实际重叠 {FormatSlotDuration(parallel)} · 较串行省 {FormatSlotDuration(saved)}",
+            "按所选已结束任务的槽位区间计算，含执行和清理。",
+            OutsideSlotNote,
+        });
+        return new(caption, savedText, parallelTip, warning, canFilter);
+    }
 
     internal static RouterTaskHeading Heading(string value)
     {
@@ -124,6 +199,15 @@ internal static class RouterTaskPresentation
                 : string.Create(CultureInfo.InvariantCulture, $"{minutes}m");
         }
         return string.Create(CultureInfo.InvariantCulture, $"{seconds / 3600d:0.#}h");
+    }
+
+    internal static string FormatSlotDuration(double seconds)
+    {
+        if (!double.IsFinite(seconds) || seconds < 3600) return FormatDuration(seconds);
+        var minutes = (long)Math.Round(seconds / 60d, MidpointRounding.AwayFromZero);
+        return minutes % 60 == 0
+            ? string.Create(CultureInfo.InvariantCulture, $"{minutes / 60}h")
+            : string.Create(CultureInfo.InvariantCulture, $"{minutes / 60}h{minutes % 60}m");
     }
 
     internal static (double Cleanup, double Other) SplitOverhead(double overhead, double cleanup)
@@ -473,18 +557,19 @@ internal static class RouterTaskPresentation
         {
             tipLines.Add("");
             tipLines.Add(string.Create(CultureInfo.InvariantCulture,
-                $"槽位时间拆解（仅统计任务占用期间，不含空闲；总计 {FormatDuration(totalOccupied)}，已拆解 {measuredCount:N0}/{totalDispatched:N0} 条）："));
+                $"从派发到释放的槽位占用共 {FormatSlotDuration(totalOccupied)}，已拆解 {measuredCount:N0}/{totalDispatched:N0} 条。排队和释放后处理另计。"));
             var (cleanup, other) = SplitOverhead(totalOverhead, totalCleanup);
-            tipLines.Add($"  Editor 计时    {FormatDuration(totalEditor)} ({FormatShare(totalEditor, totalOccupied)})");
+            tipLines.Add($"  Editor 计时    {FormatSlotDuration(totalEditor)} ({FormatShare(totalEditor, totalOccupied)})");
+            tipLines.Add("  实际执行按可观测的编译、测试和 Unity CLI 时长计入。");
             if (cleanup > 0.05)
-                tipLines.Add($"  清理确认       {FormatDuration(cleanup)} ({FormatShare(cleanup, totalOccupied)})");
-            tipLines.Add($"  准备与等待     {FormatDuration(other)} ({FormatShare(other, totalOccupied)})");
-            tipLines.Add($"  脚本其他耗时   {FormatDuration(totalNonEditor)} ({FormatShare(totalNonEditor, totalOccupied)})");
+                tipLines.Add($"  清理确认       {FormatSlotDuration(cleanup)} ({FormatShare(cleanup, totalOccupied)})");
+            tipLines.Add($"  准备与等待     {FormatSlotDuration(other)} ({FormatShare(other, totalOccupied)})");
+            tipLines.Add($"  脚本其他耗时   {FormatSlotDuration(totalNonEditor)} ({FormatShare(totalNonEditor, totalOccupied)})");
             tipLines.Add("  脚本其他耗时可能含联机、录制期间等待 Unity 的时间。");
             if (totalUnmeasured > 0.05)
             {
                 tipLines.Add(string.Create(CultureInfo.InvariantCulture,
-                    $"  旧未拆分历史    {FormatDuration(totalUnmeasured)} ({FormatShare(totalUnmeasured, totalOccupied)})"));
+                    $"  旧未拆分历史    {FormatSlotDuration(totalUnmeasured)} ({FormatShare(totalUnmeasured, totalOccupied)})"));
             }
         }
         if (readyToDispatchSamples > 0)

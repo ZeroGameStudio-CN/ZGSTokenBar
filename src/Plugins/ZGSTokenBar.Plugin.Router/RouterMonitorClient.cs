@@ -19,13 +19,14 @@ public sealed partial class RouterMonitorClient : IDisposable
     public async Task<JsonElement> ReadAsync(string route, CancellationToken cancellationToken = default)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(route.StartsWith("api/history", StringComparison.Ordinal) ? 12 : 4));
+        var history = route == "api/history" || route.StartsWith("api/history?", StringComparison.Ordinal);
+        deadline.CancelAfter(TimeSpan.FromSeconds(history ? 12 : 4));
         cancellationToken = deadline.Token;
         if (!route.StartsWith("api/", StringComparison.Ordinal) && route != "health")
             throw new ArgumentException("Use a fixed monitor route.", nameof(route));
         using var request = new HttpRequestMessage(HttpMethod.Get, route);
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-        var bytes = await ReadBodyAsync(response, 1024 * 1024, cancellationToken).ConfigureAwait(false);
+        var bytes = await ReadBodyAsync(response, (history ? 2 : 1) * 1024 * 1024, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
             throw RouterMonitorHttpException.From(response.StatusCode, bytes);
         using var json = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
@@ -82,8 +83,20 @@ public sealed partial class RouterMonitorClient : IDisposable
     public Task<JsonElement> HistoryAsync(string project, string kind, string outcome, string day, string query,
         int offset, CancellationToken cancellationToken = default, int limit = 25) =>
         project == AllProjects ? AllPageAsync(true, kind, outcome, day, query, offset, PageLimit(limit), cancellationToken)
-            : ReadAsync($"api/history?project={Project(project)}&category={Escape(kind)}&outcome={Escape(outcome)}"
-            + $"&day={Escape(day)}&query={Escape(query.Length > 160 ? query[..160] : query)}&offset={Math.Max(0, offset)}&limit={PageLimit(limit)}", cancellationToken);
+            : SingleProjectHistoryAsync(project, kind, outcome, day, query, offset, limit, cancellationToken);
+
+    private async Task<JsonElement> SingleProjectHistoryAsync(string project, string kind, string outcome, string day, string query,
+        int offset, int limit, CancellationToken token)
+    {
+        var page = await ProjectHistoryAsync(project, kind, outcome, day, query, offset, limit, token, slotDetails: true).ConfigureAwait(false);
+        return RouterSlotHistory.WithoutRanges(page);
+    }
+
+    private Task<JsonElement> ProjectHistoryAsync(string project, string kind, string outcome, string day, string query,
+        int offset, int limit, CancellationToken token, bool slotDetails) =>
+        ReadAsync($"api/history?project={Project(project)}&category={Escape(kind)}&outcome={Escape(outcome)}"
+            + $"&day={Escape(day)}&query={Escape(query.Length > 160 ? query[..160] : query)}&offset={Math.Max(0, offset)}&limit={PageLimit(limit)}"
+            + (slotDetails ? "&slot_details=true" : ""), token);
 
     public async Task<string> ExportAsync(string project, CancellationToken cancellationToken = default)
     {

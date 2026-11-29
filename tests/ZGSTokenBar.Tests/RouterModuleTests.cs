@@ -28,11 +28,13 @@ internal static class RouterModuleTests
         ExpandedSummary();
         MultiProjectQueueSummary();
         AllProjectPages();
+        AllProjectSnapshotSkipsKnownIdleViews();
         LocalQueueUnavailable();
         QueueBadgeDigits();
         QueueRefreshRecovery();
         OwnedFontScaling();
         DailyThroughputSummary();
+        CrossProjectSlotOverlap();
         DailyDurationBreakdown();
         using var handler = new Fixture();
         using var client = new RouterMonitorClient(handler);
@@ -148,6 +150,43 @@ internal static class RouterModuleTests
             "A project filter restores the original exact-project route and clock");
     }
 
+    private static void AllProjectSnapshotSkipsKnownIdleViews()
+    {
+        using var handler = new Fixture();
+        var firstIdle = 1.ToString("x64");
+        var handoff = new string('b', 64);
+        JsonElement Catalog(bool firstIdleHasWork) => JsonSerializer.SerializeToElement(
+            Enumerable.Range(1, 31).Select(index => new
+            {
+                key = index.ToString("x64"), name = $"Project {index}", mode = "direct",
+                pending = index == 1 && firstIdleHasWork ? 1 : 0, running = index == 1 && firstIdleHasWork, legacyTasks = 0,
+            })
+            .Append(new { key = Fixture.Project, name = "POB", mode = "direct", pending = 42, running = true, legacyTasks = 0 })
+            .Append(new { key = handoff, name = "Handoff", mode = "handoff", pending = 0, running = false, legacyTasks = 1 }));
+        handler.ProjectCatalog = Catalog(false);
+        handler.UnavailableProject = firstIdle;
+        handler.ProjectViews[handoff] = JsonSerializer.SerializeToElement(new
+        {
+            projectKey = handoff, observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+            requestId = "", queuedCount = 0, tone = "warning",
+        });
+        using var client = new RouterMonitorClient(handler);
+        var snapshot = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        var requests = handler.Routes.Where(uri => uri.AbsolutePath == "/api/view").Select(uri => uri.Query).ToArray();
+        Check(snapshot.Projects.GetArrayLength() == 33 && snapshot.QueuedCount == 41 && snapshot.ActiveProjects.Count == 1
+            && RouterJson.Text(snapshot.View, "tone") == "warning",
+            "Using the idle catalog rows retains the project selector, queue count and handoff warning");
+        Check(requests.Length == 2 && requests.Contains("?project=" + Fixture.Project) && requests.Contains("?project=" + handoff),
+            "The all-project snapshot reads active and handoff views, skipping 31 confirmed idle queues");
+
+        handler.ProjectCatalog = Catalog(true);
+        handler.UnavailableProject = null;
+        var refreshed = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        Check(refreshed.ActiveProjects.Count == 2
+            && handler.Routes.Any(uri => uri.AbsolutePath == "/api/view" && uri.Query == "?project=" + firstIdle),
+            "A formerly idle project is read on the first refresh whose catalog shows new work");
+    }
+
     private static Fixture TwoActiveProjects()
     {
         var second = new string('e', 64);
@@ -157,6 +196,87 @@ internal static class RouterModuleTests
         }) };
         handler.ProjectViews[second] = SecondActiveProject("2:46");
         return handler;
+    }
+
+    private static void AddSlotDetails(Fixture handler, string project, long startMs, int[] ranges, params string[] tasks)
+    {
+        handler.HistorySlotDetails[project] = JsonSerializer.SerializeToElement(new
+        {
+            startMs, ranges,
+            withoutCli = tasks.Select((task, index) => new
+            {
+                id = new string(project[0], 31) + index,
+                task, createdAt = startMs / 1000d + index, createdLocal = "2026-11-26T18:16:27+08:00",
+                outcome = "failed", occupiedSeconds = 16.921,
+            }),
+        });
+    }
+
+    private static void CrossProjectSlotOverlap()
+    {
+        using var handler = TwoActiveProjects();
+        var regular = handler.ProjectCatalog!.Value.EnumerateArray().ToArray();
+        var third = new string('a', 64);
+        var adjacent = new string('f', 64);
+        handler.ProjectCatalog = JsonSerializer.SerializeToElement(regular.Concat(new[]
+        {
+            JsonSerializer.SerializeToElement(new { key = third, name = "Third", recorded = 76 }),
+            JsonSerializer.SerializeToElement(new { key = adjacent, name = "Adjacent", recorded = 76 }),
+        }));
+        AddSlotDetails(handler, Fixture.Project, 1_000, [0, 10_000, 10_000, 5_000], "snapshot.py");
+        AddSlotDetails(handler, regular[1].GetProperty("key").GetString()!, 6_000, [0, 10_000], "apply.py");
+        AddSlotDetails(handler, third, 8_000, [0, 4_000]);
+        AddSlotDetails(handler, adjacent, 16_000, [0, 5_000]);
+        using var client = new RouterMonitorClient(handler);
+        JsonElement Read() => RouterJson.Field(client.HistoryAsync(RouterMonitorClient.AllProjects, "all", "finished", "all", "", 0,
+            limit: 1).GetAwaiter().GetResult(), "slotDetails");
+        var details = Read();
+        Check(RouterJson.Number(details, "wallSeconds") == 25 && RouterJson.Number(details, "parallelSeconds") == 6
+            && RouterJson.Number(details, "savedSeconds") == 9
+            && RouterJson.Rows(details, "parallelProjects").Select(row => row.GetString()).SequenceEqual(new[] { "POB", "Third", "ZGSProject_5" }),
+            "Concurrent slots exclude touching endpoints, and three-way overlap saves two slots per second");
+        Check(RouterJson.Rows(details, "withoutCli").Select(row => RouterJson.Text(row, "task")).SequenceEqual(new[] { "apply.py", "snapshot.py" }),
+            "A one-row history page still returns matching tasks from both projects in time order");
+        handler.HistoryTotal = 130;
+        var readsBeforePage = handler.Routes.Count;
+        var later = client.HistoryAsync(RouterMonitorClient.AllProjects, "all", "finished", "all", "", 110,
+            limit: 1).GetAwaiter().GetResult();
+        Check(RouterJson.Number(RouterJson.Field(later, "slotDetails"), "savedSeconds") == 9
+            && handler.Routes.Skip(readsBeforePage).Count(uri => uri.Query.Contains("slot_details=true")) == 4,
+            "Paging across multiple windows asks for the timeline only once per project");
+        AddSlotDetails(handler, third, 8_000, [0]);
+        details = Read();
+        Check(RouterJson.Number(details, "savedSeconds") is null && RouterJson.Rows(details, "withoutCli").Count() == 2,
+            "Incomplete slot intervals preserve warning details without publishing a partial saving");
+        AddSlotDetails(handler, third, 8_000, [0, 0]);
+        AddSlotDetails(handler, Fixture.Project, 1_000, [0, 5_000], "zero-overlap.py");
+        AddSlotDetails(handler, regular[1].GetProperty("key").GetString()!, 7_000, [0, 5_000]);
+        AddSlotDetails(handler, third, 13_000, [0, 5_000]);
+        AddSlotDetails(handler, adjacent, 19_000, [0, 5_000]);
+        var noOverlapPage = client.HistoryAsync(RouterMonitorClient.AllProjects, "all", "finished", "all", "", 0, limit: 1).GetAwaiter().GetResult();
+        var noOverlap = RouterTaskPresentation.HistoryDetails(noOverlapPage, allProjects: true, withoutCliCount: 1);
+        Check(noOverlap.ParallelProjects == "无重叠" && noOverlap.SavedTime == ""
+            && noOverlap.WithoutCliTooltip.Contains("zero-overlap.py") && noOverlap.WithoutCliTooltip.Contains("点击筛选这些任务"),
+            "Zero cross-project overlap hides saved time and 1-to-8 missing CLI lists include click hint");
+
+        var singlePage = client.HistoryAsync(Fixture.Project, "all", "finished", "all", "", 0, limit: 1).GetAwaiter().GetResult();
+        var singleSlot = RouterJson.Field(singlePage, "slotDetails");
+        Check(singleSlot.TryGetProperty("withoutCli", out _)
+            && !singleSlot.TryGetProperty("ranges", out _) && !singleSlot.TryGetProperty("startMs", out _),
+            "Single-project history strips unused interval arrays before buffering");
+        var singleDetails = RouterTaskPresentation.HistoryDetails(singlePage, allProjects: false, withoutCliCount: 1);
+        Check(singleDetails.ParallelProjects == "单项目串行" && singleDetails.SavedTime == ""
+            && singleDetails.WithoutCliTooltip.Contains("zero-overlap.py") && singleDetails.WithoutCliTooltip.Contains("点击筛选这些任务"),
+            "Single-project slot details describe serial project slots and retain missing CLI tasks");
+
+        handler.HistorySlotDetails.Remove(third);
+        Check(Read().ValueKind == JsonValueKind.Undefined, "Old monitor responses remain readable without fabricated overlap");
+        var legacyAllDetails = RouterTaskPresentation.HistoryDetails(
+            client.HistoryAsync(RouterMonitorClient.AllProjects, "all", "finished", "all", "", 0, limit: 1).GetAwaiter().GetResult(),
+            allProjects: true, withoutCliCount: 2);
+        Check(legacyAllDetails.ParallelProjects == "接口未提供" && !legacyAllDetails.CanFilterWithoutCli
+            && !legacyAllDetails.ParallelTooltip.Contains("具体日期"),
+            "Old monitors clearly report missing interface support rather than hinting at date switching");
     }
 
     private static JsonElement SecondActiveProject(string? elapsed) => JsonSerializer.SerializeToElement(new
@@ -583,6 +703,7 @@ internal static class RouterModuleTests
         Directory.CreateDirectory(directory);
         CaptureIcons(directory);
         CaptureHoverAndCloseUp(directory);
+        DailyDurationBreakdown(directory);
         foreach (var dpi in new[] { 96, 144, 192 })
         {
             using var form = new RouterMonitorForm(new RouterMonitorClient(new Fixture()), observe: false, initialProject: Fixture.Project)
@@ -699,8 +820,9 @@ internal static class RouterModuleTests
                 var todayScope = AllControls(durationForm).OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
                 var allScope = AllControls(durationForm).OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
                 Check(todayScope.Selected && !allScope.Selected && metricsStrip.Visible && metricsStrip.Height > 0
-                    && metricsStrip.Text.StartsWith("今日 597 条", StringComparison.Ordinal),
-                    "Metrics strip defaults to today's scoped occupancy and separate cleanup timing");
+                    && metricsStrip.Text.StartsWith("今日 597 条", StringComparison.Ordinal)
+                    && metricsStrip.AccessibleDescription!.Contains("Editor 计时    1h50m"),
+                    "Metrics strip defaults to today's scoped occupancy and consistent slot duration formatting");
                 foreach (var table in AllControls(durationForm).OfType<RouterGrid>().Where(t => t.Visible))
                 {
                     Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(r => r.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
@@ -716,8 +838,9 @@ internal static class RouterModuleTests
                 durationForm.PerformLayout();
                 System.Windows.Forms.Application.DoEvents();
                 Check(allScope.Selected && !todayScope.Selected && metricsStrip.Visible && metricsStrip.Height > 0
-                    && metricsStrip.Text.StartsWith("日均 626.5 条/天", StringComparison.Ordinal),
-                    "Switching to All scope renders multi-day averages and cumulative split");
+                    && metricsStrip.Text.StartsWith("日均 626.5 条/天", StringComparison.Ordinal)
+                    && metricsStrip.AccessibleDescription!.Contains("Editor 计时    3h59m"),
+                    "Switching to All scope updates cumulative slot occupancy and unmeasured split");
                 foreach (var table in AllControls(durationForm).OfType<RouterGrid>().Where(t => t.Visible))
                     Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(r => r.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
                         "All-scope duration metrics strip also leaves history grid scroll-free");
@@ -826,6 +949,68 @@ internal static class RouterModuleTests
             Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
                 "Short desktops retain bounded visible pages without scrollbars");
         Save(compact, Path.Combine(directory, "router-short-desktop-192.png")); compact.Close();
+
+        var compactToday = DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        using var compactDurationsHandler = new Fixture
+        {
+            HistoryDays =
+            [
+                new
+                {
+                    date = compactToday,
+                    total = 20,
+                    counts = new { completed = 18, failed = 2, cancelled = 0, pending = 0 },
+                    durations = new
+                    {
+                        dispatchedCount = 20,
+                        measuredCount = 15,
+                        occupiedSeconds = 3600.0,
+                        executionSeconds = 3000.0,
+                        cleanupSeconds = 600.0,
+                        editorActiveSeconds = 1800.0,
+                        routerOverheadSeconds = 720.0,
+                        nonEditorScriptSeconds = 720.0,
+                        unmeasuredSeconds = 360.0,
+                        zeroEditorScriptCount = 2,
+                    },
+                },
+            ],
+        };
+        AddSlotDetails(compactDurationsHandler, Fixture.Project, 1_000, [0, 1_800_000], "compact-script.py");
+        using var compactDurations = new RouterMonitorForm(new RouterMonitorClient(compactDurationsHandler), observe: false, initialProject: Fixture.Project)
+        { StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        compactDurations.SetPinned(true);
+        compactDurations.ConfigureFor(new Rectangle(400, 980, 48, 44), true, 2,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), smallArea);
+        compactDurations.Show();
+        compactDurations.ConfigureFor(new Rectangle(400, 980, 48, 44), true, 2,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), smallArea);
+        Pump(compactDurations.RefreshViewAsync());
+        compactDurations.PerformLayout();
+        System.Windows.Forms.Application.DoEvents();
+        var compactStrip = AllControls(compactDurations).OfType<RouterHistoryMetricsStrip>().Single();
+        Check(compactStrip.DesiredLogicalHeight == 28 && compactStrip.Height <= 57,
+            "Compact viewport caps duration strip to single-row logical height");
+        foreach (var table in AllControls(compactDurations).OfType<RouterGrid>())
+            Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
+                "Compact duration strip retains scroll-free tables at 192 DPI");
+        Save(compactDurations, Path.Combine(directory, "router-compact-durations-192.png"));
+        var compactFilterBtn = AllControls(compactDurations).OfType<RouterButton>().Single(b => b.AccessibleName == "筛选记录");
+        compactFilterBtn.PerformClick();
+        Pump(compactDurations.HistoryAsync());
+        compactDurations.PerformLayout();
+        System.Windows.Forms.Application.DoEvents();
+        Check(!compactStrip.Visible, "Expanding filters on a compact viewport yields the metrics strip");
+        foreach (var table in AllControls(compactDurations).OfType<RouterGrid>())
+            Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
+                "Compact duration strip with filters retains scroll-free tables at 192 DPI");
+        compactFilterBtn.PerformClick();
+        Pump(compactDurations.HistoryAsync());
+        compactDurations.PerformLayout();
+        System.Windows.Forms.Application.DoEvents();
+        Check(compactStrip.Visible && compactStrip.DesiredLogicalHeight == 28,
+            "Collapsing filters on a compact viewport restores the single-row metrics strip");
+        compactDurations.Close();
     }
     private static void OwnedFontScaling()
     {
@@ -1120,10 +1305,11 @@ internal static class RouterModuleTests
         internal JsonElement? ProjectCatalog;
         internal JsonElement[]? HistoryItems;
         internal object[]? HistoryDays;
+        internal readonly Dictionary<string, JsonElement> HistorySlotDetails = new(StringComparer.Ordinal);
         internal readonly Dictionary<string, JsonElement> ProjectViews = new(StringComparer.Ordinal);
         internal string? UnavailableProject, FirstSource;
         internal string Elapsed = "1:25";
-        internal bool FailQueue, EmptyQueue, QueuePriorities;
+        internal bool FailQueue, FailHistory, EmptyQueue, QueuePriorities;
         internal bool LoseControlReply, OldApi, WrongProject, Stale, Oversized, Empty, NativeError, PreflightRefusal, LocalQueueUnavailable;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -1184,6 +1370,8 @@ internal static class RouterModuleTests
                     queuePriorityReason = QueuePriorities ? i switch { 0 => "解除共享编译阻塞", 1 => "可推迟的对比", _ => null } : null,
                 }),
             });
+            if (route == "/api/history" && FailHistory)
+                return new(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{\"error\":\"History unavailable\"}", Encoding.UTF8, "application/json") };
             if (route == "/api/history" && HistoryItems is { } historyItems)
             {
                 var outcome = parameters.GetValueOrDefault("outcome", "all");
@@ -1210,6 +1398,7 @@ internal static class RouterModuleTests
                     executionSeconds = 41.2, cleanupSeconds = 3.1, cleanupVerified = true }),
                 counts = new { completed = 74, failed = 2, cancelled = 0, pending = 0 },
                 days = HistoryDays ?? [new { date = "2026-10-27", total = 76 }],
+                slotDetails = HistorySlotDetails.TryGetValue(selectedProject, out var details) ? details : (JsonElement?)null,
                 groups = new[] { new { count = 76, category = "PlayMode", queueSecondsP95 = 12.5, executionSecondsP95 = 41.2, cleanupSecondsP95 = 3.1 } },
             });
             if (route == "/api/export") return new(HttpStatusCode.OK) { Content = new StringContent("id,task\noriginal-request,synthetic\n", Encoding.UTF8, "text/csv") };
@@ -1304,18 +1493,27 @@ internal static class RouterModuleTests
         form.Close();
     }
 
-    private static void DailyDurationBreakdown()
+    private static void DailyDurationBreakdown(string? captureDirectory = null)
     {
         Check(RouterTaskPresentation.FormatDuration(3.5) == "3.5s"
             && RouterTaskPresentation.FormatDuration(48) == "48s"
             && RouterTaskPresentation.FormatDuration(84) == "1m24s"
             && RouterTaskPresentation.FormatDuration(11520) == "3.2h"
+            && RouterTaskPresentation.FormatSlotDuration(-1) == "0s"
+            && RouterTaskPresentation.FormatSlotDuration(double.NaN) == "0s"
+            && RouterTaskPresentation.FormatSlotDuration(0) == "0s"
+            && RouterTaskPresentation.FormatSlotDuration(48) == "48s"
+            && RouterTaskPresentation.FormatSlotDuration(3599.4) == "59m59s"
+            && RouterTaskPresentation.FormatSlotDuration(3599.6) == "1h"
+            && RouterTaskPresentation.FormatSlotDuration(3600) == "1h"
+            && RouterTaskPresentation.FormatSlotDuration(3630) == "1h1m"
+            && RouterTaskPresentation.FormatSlotDuration(5400) == "1h30m"
             && RouterTaskPresentation.FormatShare(0.3, 100) == "<1%"
             && RouterTaskPresentation.FormatShare(0, 100) == "0%"
             && RouterTaskPresentation.FormatCellDuration(41.2) == "41.2s"
             && RouterTaskPresentation.FormatCellDuration(85) == "1m25s"
             && RouterTaskPresentation.FormatCellDuration(null) == "—",
-            "FormatDuration, FormatShare and FormatCellDuration format cleanly");
+            "FormatDuration, FormatSlotDuration, FormatShare and FormatCellDuration format cleanly");
 
         var daysDoc = JsonSerializer.SerializeToElement(new object[]
         {
@@ -1367,7 +1565,7 @@ internal static class RouterModuleTests
             && summary.ZeroEditorScriptCount == 4 && summary.MeasuredCount == 25
             && summary.SummaryText == "日均 15 条/天（45m/天）· 均占 3m · 累计 1.5h"
             && summary.TooltipSection.Contains("日均 15 条/天 · 日均占 45m · 单任务均占 3m")
-            && summary.TooltipSection.Contains("槽位时间拆解（仅统计任务占用期间，不含空闲；总计 1.5h，已拆解 25/30 条）：")
+            && summary.TooltipSection.Contains("从派发到释放的槽位占用共 1h30m，已拆解 25/30 条。排队和释放后处理另计。")
             && summary.TooltipSection.Contains("Editor 计时    45m (50%)")
             && summary.TooltipSection.Contains("清理确认       15m (17%)")
             && summary.TooltipSection.Contains("准备与等待     3m (3%)")
@@ -1391,53 +1589,82 @@ internal static class RouterModuleTests
             && todaySplit.TooltipSection.Contains("未观测到 Unity CLI 的脚本 3 条"),
             "Today-scoped breakdown isolates today's occupied hours, cleanup share and percentages cleanly");
 
+        var singleDayPreviewSummary = RouterTaskPresentation.SummarizeDailyThroughput(
+            JsonSerializer.SerializeToElement(new[]
+            {
+                new
+                {
+                    date = "2026-11-22",
+                    total = 10,
+                    durations = new
+                    {
+                        dispatchedCount = 10, measuredCount = 10, occupiedSeconds = 7200.0,
+                        executionSeconds = 6600.0, cleanupSeconds = 600.0, editorActiveSeconds = 6600.0,
+                        routerOverheadSeconds = 600.0, nonEditorScriptSeconds = 0.0, unmeasuredSeconds = 0.0,
+                    },
+                },
+            }).EnumerateArray(),
+            new DateOnly(2026, 11, 22), "2026-11-22");
+        Check(singleDayPreviewSummary.TooltipSection.Contains("Editor 计时    1h50m"),
+            "Breakdown tooltip uses slot duration formatting for hour-scale spans");
+
         var todayDate = DateOnly.FromDateTime(DateTime.Now);
         var todayStr = todayDate.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
         var yesterdayStr = todayDate.AddDays(-1).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
-        using var handler = TwoActiveProjects();
-        handler.HistoryDays =
-        [
-            new
+        Fixture CreateDurationFixture(bool withSlotDetails = true)
+        {
+            var f = TwoActiveProjects();
+            if (withSlotDetails)
             {
-                date = todayStr,
-                total = 10,
-                counts = new { completed = 9, failed = 1, cancelled = 0, pending = 0 },
-                durations = new
-                {
-                    dispatchedCount = 10,
-                    measuredCount = 10,
-                    occupiedSeconds = 1800.0,
-                    executionSeconds = 1500.0,
-                    cleanupSeconds = 300.0,
-                    readyToDispatchSeconds = 0.086,
-                    readyToDispatchSamples = 1,
-                    editorActiveSeconds = 900.0,
-                    routerOverheadSeconds = 300.0,
-                    nonEditorScriptSeconds = 600.0,
-                    unmeasuredSeconds = 0.0,
-                    zeroEditorScriptCount = 2,
-                },
-            },
-            new
-            {
-                date = yesterdayStr,
-                total = 5,
-                counts = new { completed = 5, failed = 0, cancelled = 0, pending = 0 },
-                durations = new
-                {
-                    dispatchedCount = 5,
-                    measuredCount = 5,
-                    occupiedSeconds = 900.0,
-                    executionSeconds = 750.0,
-                    cleanupSeconds = 150.0,
-                    editorActiveSeconds = 600.0,
-                    routerOverheadSeconds = 150.0,
-                    nonEditorScriptSeconds = 150.0,
-                    unmeasuredSeconds = 0.0,
-                    zeroEditorScriptCount = 0,
-                },
+                AddSlotDetails(f, Fixture.Project, 1_000, [0, 1_800_000], "POB 菜单整理前截图", "direct-verified-apply.py");
+                AddSlotDetails(f, new string('e', 64), 1_201_000, [0, 1_800_000], "P5 测试入口", "P5 参数校验");
             }
-        ];
+            f.HistoryDays =
+            [
+                new
+                {
+                    date = todayStr,
+                    total = 10,
+                    counts = new { completed = 9, failed = 1, cancelled = 0, pending = 0 },
+                    durations = new
+                    {
+                        dispatchedCount = 10,
+                        measuredCount = 10,
+                        occupiedSeconds = 1800.0,
+                        executionSeconds = 1500.0,
+                        cleanupSeconds = 300.0,
+                        readyToDispatchSeconds = 0.086,
+                        readyToDispatchSamples = 1,
+                        editorActiveSeconds = 900.0,
+                        routerOverheadSeconds = 300.0,
+                        nonEditorScriptSeconds = 600.0,
+                        unmeasuredSeconds = 0.0,
+                        zeroEditorScriptCount = 2,
+                    },
+                },
+                new
+                {
+                    date = yesterdayStr,
+                    total = 5,
+                    counts = new { completed = 5, failed = 0, cancelled = 0, pending = 0 },
+                    durations = new
+                    {
+                        dispatchedCount = 5,
+                        measuredCount = 5,
+                        occupiedSeconds = 900.0,
+                        executionSeconds = 750.0,
+                        cleanupSeconds = 150.0,
+                        editorActiveSeconds = 600.0,
+                        routerOverheadSeconds = 150.0,
+                        nonEditorScriptSeconds = 150.0,
+                        unmeasuredSeconds = 0.0,
+                        zeroEditorScriptCount = 0,
+                    },
+                }
+            ];
+            return f;
+        }
+        using var handler = CreateDurationFixture();
         using var client = new RouterMonitorClient(handler);
         var mergedHistory = client.HistoryAsync(RouterMonitorClient.AllProjects, "all", "finished", "all", "", 0, limit: 25).GetAwaiter().GetResult();
         var mergedFirstItem = RouterJson.Rows(mergedHistory, "items").First();
@@ -1459,6 +1686,9 @@ internal static class RouterModuleTests
 
         using var durationForm = new RouterMonitorForm(client, observe: false)
         { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        if (captureDirectory is not null)
+            durationForm.ConfigureFor(new Rectangle(400, 900, 48, 44), false, 1.5f,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new Rectangle(0, 0, 1920, 1200));
         durationForm.Show();
         Pump(durationForm.RefreshViewAsync());
         var durationControls = AllControls(durationForm).ToArray();
@@ -1471,9 +1701,20 @@ internal static class RouterModuleTests
             && durationStrip.Visible && durationStrip.Height > 0
             && durationStrip.AccessibleDescription!.Contains("Editor 计时    30m (50%)")
             && durationStrip.AccessibleDescription!.Contains("就绪到派发均值 86ms（2 条")
+            && durationStrip.Data.SlotDetails is { ParallelProjects: "POB × P5", SavedTime: "10m" }
             && durationControls.OfType<System.Windows.Forms.ComboBox>().Single(c => c.AccessibleName == "日期")
                 .Items.Cast<object>().Any(item => item.ToString() == $"{todayStr} (20 · 1h)"),
             "RouterMonitorForm defaults to Today scope showing today-only occupancy and separate cleanup timing");
+        if (captureDirectory is not null) Save(durationForm, Path.Combine(captureDirectory, "router-slot-occupancy.png"));
+        using (var bitmap = new Bitmap(durationStrip.Width, durationStrip.Height))
+            durationStrip.DrawToBitmap(bitmap, durationStrip.ClientRectangle);
+        var badge = durationStrip.WarningBadgeBounds;
+        Check(!badge.IsEmpty, "The missing CLI badge remains reachable with timing KPIs");
+        var historyReadsBeforeHover = handler.Routes.Count;
+        typeof(RouterHistoryMetricsStrip).GetMethod("OnMouseMove", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(durationStrip, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.None, 0, (int)badge.Left + 2, (int)badge.Top + 2, 0)]);
+        Check(durationStrip.PointerTooltip.Contains("POB 菜单整理前截图") && durationStrip.PointerTooltip.Contains("direct-verified-apply.py")
+            && handler.Routes.Count == historyReadsBeforeHover, "Hover shows the actual missing CLI tasks from the existing snapshot");
 
         handler.HoldHistory = new(TaskCreationOptions.RunContinuationsAsynchronously);
         allBtn.PerformClick();
@@ -1522,10 +1763,77 @@ internal static class RouterModuleTests
 
         durationStrip.ActivateZeroEditorFilter();
         Pump(durationForm.HistoryAsync());
-        Check(handler.Routes.Last(u => u.AbsolutePath == "/api/history").Query.Contains("category=script")
-            && durationControls.OfType<System.Windows.Forms.ComboBox>().Single(c => c.AccessibleName == "任务类型").Text == "脚本",
-            "Clicking the zero-Editor scripts pill opens filters and isolates script history");
+        Check(handler.Routes.Last(u => u.AbsolutePath == "/api/history").Query.Contains("category=script_no_cli")
+            && durationControls.OfType<System.Windows.Forms.ComboBox>().Single(c => c.AccessibleName == "任务类型").Text == "未见 CLI",
+            "Clicking the badge opens the exact missing CLI filter");
+
+        durationForm.ApplySnapshot(durationForm.Snapshot! with { InstanceId = new string('9', 32) });
+        var kindFilter = durationControls.OfType<System.Windows.Forms.ComboBox>().Single(c => c.AccessibleName == "任务类型");
+        Check(kindFilter.Text == "全部类型" && !kindFilter.Items.Cast<object>().Any(item => item.ToString() == "未见 CLI"),
+            "Server instance changes remove dynamic missing-CLI filter items cleanly");
         durationForm.Close();
+
+        using var rollbackHandler = CreateDurationFixture();
+        using var rollbackForm = new RouterMonitorForm(new RouterMonitorClient(rollbackHandler), observe: false)
+        { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        rollbackForm.Show();
+        Pump(rollbackForm.RefreshViewAsync());
+        var rollbackControls = AllControls(rollbackForm).ToArray();
+        var rollbackAllBtn = rollbackControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
+        var rollbackStrip = rollbackControls.OfType<RouterHistoryMetricsStrip>().Single();
+        var rollbackSummary = rollbackControls.OfType<System.Windows.Forms.Label>().Single(l => l.AccessibleDescription?.Contains("记录快照") == true);
+        rollbackHandler.HoldHistory = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        rollbackHandler.FailHistory = true;
+        rollbackAllBtn.PerformClick();
+        System.Windows.Forms.Application.DoEvents();
+        Check(rollbackStrip.Data.SlotDetails?.ParallelProjects == "统计中",
+            "All-project cold Today->All preview marks cross-project overlap as loading");
+        rollbackHandler.HoldHistory.SetResult();
+        rollbackHandler.HoldHistory = null;
+        var rollbackDeadline = Stopwatch.StartNew();
+        while (!rollbackSummary.Text.Contains("上次记录") && rollbackDeadline.Elapsed < TimeSpan.FromSeconds(6))
+        {
+            System.Windows.Forms.Application.DoEvents();
+            Thread.Sleep(1);
+        }
+        Check(rollbackSummary.Text.Contains("上次记录")
+            && rollbackStrip.Data.SlotDetails is { ParallelProjects: "POB × P5", SavedTime: "10m" }
+            && rollbackStrip.Text == "今日 20 条 · 总占 1h · 均占 3m",
+            "Failed cold Today->All read rolls back metrics strip to match the retained table rows");
+        rollbackForm.Close();
+
+        using var singleRollbackHandler = CreateDurationFixture();
+        using var singleRollbackForm = new RouterMonitorForm(new RouterMonitorClient(singleRollbackHandler), observe: false, initialProject: Fixture.Project)
+        { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        singleRollbackForm.Show();
+        Pump(singleRollbackForm.RefreshViewAsync());
+        var singleControls = AllControls(singleRollbackForm).ToArray();
+        var singleAllBtn = singleControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
+        var singleStrip = singleControls.OfType<RouterHistoryMetricsStrip>().Single();
+        singleRollbackHandler.HoldHistory = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        singleAllBtn.PerformClick();
+        System.Windows.Forms.Application.DoEvents();
+        Check(singleStrip.Data.SlotDetails?.ParallelProjects == "单项目串行",
+            "Single-project cold Today->All preview retains serial slot label without flashing loading");
+        singleRollbackHandler.HoldHistory.SetResult();
+        singleRollbackHandler.HoldHistory = null;
+        Pump(singleRollbackForm.HistoryAsync());
+        singleRollbackForm.Close();
+
+        using var legacyHandler = CreateDurationFixture(withSlotDetails: false);
+        using var legacyForm = new RouterMonitorForm(new RouterMonitorClient(legacyHandler), observe: false, initialProject: Fixture.Project)
+        { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        legacyForm.Show();
+        Pump(legacyForm.RefreshViewAsync());
+        var legacyStrip = AllControls(legacyForm).OfType<RouterHistoryMetricsStrip>().Single();
+        legacyStrip.ActivateZeroEditorFilter();
+        Pump(legacyForm.HistoryAsync());
+        var legacyKind = AllControls(legacyForm).OfType<System.Windows.Forms.ComboBox>().Single(c => c.AccessibleName == "任务类型");
+        Check(legacyHandler.Routes.Last(u => u.AbsolutePath == "/api/history").Query.Contains("category=script")
+            && legacyKind.Text == "脚本"
+            && !legacyKind.Items.Cast<object>().Any(item => item.ToString() == "未见 CLI"),
+            "Old monitors fall back to script filter when clicking the missing-CLI badge");
+        legacyForm.Close();
 
         var zeroScriptRow = JsonSerializer.SerializeToElement(new
         {
