@@ -34,8 +34,57 @@ internal sealed partial class BarForm
     private RectangleF _glassChipBounds;
     /// <summary>When the hover timer (not a click) opened the overflow; a click right after keeps it open.</summary>
     private HashSet<string> _hiddenDockItems = new(StringComparer.Ordinal);
+    private string _dockRingWindowMode = DockRingWindowPolicy.Auto;
+    private Dictionary<string, string> _dockRingProviderWindowModes = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Raised when the user expands or collapses the overflow, so the state is saved.</summary>
     public event EventHandler<bool>? GlassExpandedChanged;
+    /// <summary>Raised when the user changes the global (providerId=null), single-provider, or reset-all ("*") ring window mode.</summary>
+    public event EventHandler<(string? ProviderId, string? WindowMode)>? DockRingWindowModeChanged;
+
+    internal string DockRingWindowMode => _dockRingWindowMode;
+    internal IReadOnlyDictionary<string, string> DockRingProviderWindowModes => _dockRingProviderWindowModes;
+
+    internal (string EffectiveMode, bool IsOverride) ResolveDockRingMode(string? providerId) =>
+        DockRingWindowPolicy.Resolve(_dockRingWindowMode, _dockRingProviderWindowModes, providerId);
+
+    internal void ApplyDockRingWindowSelection(string? providerId, string? mode, bool notify = true)
+    {
+        if (providerId is null)
+        {
+            var normalized = DockRingWindowPolicy.NormalizeMode(mode);
+            if (string.Equals(_dockRingWindowMode, normalized, StringComparison.Ordinal)) return;
+            _dockRingWindowMode = normalized;
+        }
+        else if (string.Equals(providerId, "*", StringComparison.Ordinal) && mode is null)
+        {
+            if (_dockRingProviderWindowModes.Count == 0) return;
+            _dockRingProviderWindowModes.Clear();
+        }
+        else
+        {
+            var key = DockRingWindowPolicy.NormalizeProviderId(providerId);
+            if (key.Length == 0) return;
+            if (mode is null)
+            {
+                if (!_dockRingProviderWindowModes.Remove(key)) return;
+            }
+            else
+            {
+                var normalized = DockRingWindowPolicy.NormalizeMode(mode);
+                if (_dockRingProviderWindowModes.TryGetValue(key, out var existing)
+                    && string.Equals(existing, normalized, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                _dockRingProviderWindowModes[key] = normalized;
+            }
+        }
+
+        if (_systemUsagePopover?.Visible == true && _systemAnchorIsLive)
+            _systemUsagePopover.UpdateContent(SystemPopoverContent(_systemUsage, _popoverPinned), _text);
+        Invalidate();
+        if (notify) DockRingWindowModeChanged?.Invoke(this, (providerId, mode));
+    }
     private readonly Dictionary<string, Image?> _glassIcons = new(StringComparer.Ordinal);
     private bool GlassLayered => !_renderOnly;
 
@@ -92,10 +141,18 @@ internal sealed partial class BarForm
         var codexCount = cards.Count(card => card.Provider == ProviderKind.Codex && !card.IsService);
         foreach (var card in cards)
         {
-            var window = card.Windows.Where(item => item.UsedPercent is not null)
-                .OrderByDescending(item => item.UsedPercent)
-                .FirstOrDefault();
-            double? remaining = window?.UsedPercent is { } used ? Math.Clamp(100 - used, 0, 100) : null;
+            var providerId = card.Provider switch
+            {
+                ProviderKind.Claude => UsageProviderIds.Claude,
+                ProviderKind.Codex => UsageProviderIds.Codex,
+                ProviderKind.AiGateway => "zgstokenbar.provider.ai-gateway",
+                _ => card.Key,
+            };
+            var (ringMode, _) = ResolveDockRingMode(providerId);
+            var selection = DockRingWindowPolicy.Select(card.Windows, ringMode);
+            var window = selection.Primary;
+            double? remaining = DockRingWindowPolicy.RemainingOf(window);
+            double? secondaryRemaining = DockRingWindowPolicy.RemainingOf(selection.Secondary);
             var balance = card.Balance is { TotalBalance: { } amount } money
                 ? UsageFormatting.Money(money.Currency, amount)
                 : null;
@@ -104,18 +161,12 @@ internal sealed partial class BarForm
             window ??= card.Windows.FirstOrDefault() ?? UnknownDockWindow();
             var multi = card.Provider == ProviderKind.Codex && !card.IsService && codexCount > 1;
             var ordinal = multi && int.TryParse(CodexAccountOrdinal(card), out var number) ? number : 0;
-            var providerId = card.Provider switch
-            {
-                ProviderKind.Claude => UsageProviderIds.Claude,
-                ProviderKind.Codex => UsageProviderIds.Codex,
-                ProviderKind.AiGateway => "zgstokenbar.provider.ai-gateway",
-                _ => card.Key,
-            };
             var title = card.Provider == ProviderKind.Codex ? "Codex" : card.DisplayLabel;
             var activityId = card.Provider == ProviderKind.AiGateway ? UsageProviderIds.DeepSeek : providerId;
             var inUse = DockAccountInUse(activityId, card.Active,
                 card.Provider != ProviderKind.AiGateway && _activeProviders.Contains(card.Provider));
             var needsAttention = remaining is < 20 || remaining is null && balance is null
+                || selection.WeeklyBlocked
                 || card.Balance?.TotalBalance is <= 0
                 || _snapshot.Health.Any(health => health.Provider == card.Provider && !health.Connected);
             var ring = new GlassDockRing(
@@ -129,6 +180,10 @@ internal sealed partial class BarForm
                 string.IsNullOrWhiteSpace(card.Accent) ? "#10a37f" : card.Accent)
             {
                 ExpectedRemaining = RingPace(remaining, window),
+                SecondaryRemainingPercent = secondaryRemaining,
+                PrimaryWindowLabel = window is null ? null : DockRingWindowPolicy.Classify(window),
+                SecondaryWindowLabel = selection.Secondary is null ? null : DockRingWindowPolicy.Classify(selection.Secondary),
+                WeeklyBlocked = selection.WeeklyBlocked,
                 Warn = needsAttention,
                 InUse = inUse,
                 OverflowOnly = !inUse,
@@ -165,46 +220,58 @@ internal sealed partial class BarForm
     /// One usage-board account as a quota card. Its key is stable per provider/account, so the pace
     /// tracker (QuotaApplicationContext.ObserveUsagePace) samples the same series the hover reads.
     /// </summary>
-    internal static (QuotaCard Card, QuotaWindow Window)? UsageQuotaCard(UsageProviderSnapshot provider, UsageAccountSnapshot account, string title)
+    internal static (QuotaCard Card, QuotaWindow Window)? UsageQuotaCard(
+        UsageProviderSnapshot provider,
+        UsageAccountSnapshot account,
+        string title,
+        string ringWindowMode = DockRingWindowPolicy.Auto)
     {
+        var resolved = UsageQuotaCardWithSelection(provider, account, title, ringWindowMode);
+        return resolved is { } r ? (r.Card, r.Window) : null;
+    }
+
+    internal static (QuotaCard Card, QuotaWindow Window, UsageWindow? Secondary, bool WeeklyBlocked)? UsageQuotaCardWithSelection(
+        UsageProviderSnapshot provider,
+        UsageAccountSnapshot account,
+        string title,
+        string ringWindowMode = DockRingWindowPolicy.Auto)
+    {
+        var selection = DockRingWindowPolicy.SelectUsage(
+            account.Windows,
+            ringWindowMode,
+            scopeToHighlightedGroup: provider.ProviderId == UsageProviderIds.Antigravity);
+        var window = selection.Primary is { UsedPercent: not null, Unlimited: false } chosen
+            ? chosen
+            : null;
+        if (window is null) return null;
+        // Every window is listed; ones the provider highlighted (the ring's group) are starred.
+        // The pace series is keyed by the provider's own label, never by the star marker.
+        QuotaWindow Project(UsageWindow item) => new(
+            item.Highlighted ? "★ " + item.Label : item.Label,
+            item.UsedPercent, item.ResetsAt, item.Duration ?? TimeSpan.Zero)
         {
-            // The headline is the provider's primary window, the same one the ring's % comes from
-            // (UsageProjection.MiniCard), so ring and hover always agree; every window is listed below it.
-            var window = UsageFormatting.Primary(account) is { UsedPercent: not null, Unlimited: false } primary
-                ? primary
-                : account.Windows.Where(item => item.UsedPercent is not null && !item.Unlimited)
-                    .OrderByDescending(item => item.UsedPercent)
-                    .FirstOrDefault();
-            if (window is null) return null;
-            // Every window is listed; ones the provider highlighted (the ring's group) are starred.
-            // The pace series is keyed by the provider's own label, never by the star marker.
-            QuotaWindow Project(UsageWindow item) => new(
-                item.Highlighted ? "★ " + item.Label : item.Label,
-                item.UsedPercent, item.ResetsAt, item.Duration ?? TimeSpan.Zero)
-            {
-                SeriesId = item.Label,
-            };
-            var quotaWindow = Project(window);
-            var windows = new List<QuotaWindow> { quotaWindow };
-            windows.AddRange(account.Windows.Where(item => !ReferenceEquals(item, window) && !item.Unlimited && item.UsedPercent is not null).Select(Project));
-            var card = new QuotaCard(
-                "usage:" + provider.ProviderId + ":" + account.AccountId,
-                ProviderKind.Claude,
-                title,
-                account.Plan,
-                string.IsNullOrWhiteSpace(provider.Accent) ? "#8b5cf6" : provider.Accent,
-                true,
-                windows)
-            {
-                CapturedAt = account.SampledAt,
-                Subscription = account.Period,
-                // Same masked "a***b@domain" form the Codex rings show.
-                AccountHint = string.Equals(account.Label, title, StringComparison.OrdinalIgnoreCase)
-                    ? null
-                    : account.Label?.Contains('@') == true ? CodexAccountFormatting.MaskEmail(account.Label) : account.Label,
-            };
-            return (card, quotaWindow);
-        }
+            SeriesId = item.Label,
+        };
+        var quotaWindow = Project(window);
+        var windows = new List<QuotaWindow> { quotaWindow };
+        windows.AddRange(account.Windows.Where(item => !ReferenceEquals(item, window) && !item.Unlimited && item.UsedPercent is not null).Select(Project));
+        var card = new QuotaCard(
+            "usage:" + provider.ProviderId + ":" + account.AccountId,
+            ProviderKind.Claude,
+            title,
+            account.Plan,
+            string.IsNullOrWhiteSpace(provider.Accent) ? "#8b5cf6" : provider.Accent,
+            true,
+            windows)
+        {
+            CapturedAt = account.SampledAt,
+            Subscription = account.Period,
+            // Same masked "a***b@domain" form the Codex rings show.
+            AccountHint = string.Equals(account.Label, title, StringComparison.OrdinalIgnoreCase)
+                ? null
+                : account.Label?.Contains('@') == true ? CodexAccountFormatting.MaskEmail(account.Label) : account.Label,
+        };
+        return (card, quotaWindow, selection.Secondary, selection.WeeklyBlocked);
     }
 
     private static string? CodexAccountOrdinal(QuotaCard card)
@@ -688,6 +755,31 @@ internal sealed partial class BarForm
             Enabled = HasCodexStrategy,
         };
         _glassMenu.Items.Add(strategyItem);
+        var ringMenu = new ToolStripMenuItem(_text.IsChinese ? "配额环窗口" : "Ring window");
+        foreach (var (mode, label) in new[]
+        {
+            (DockRingWindowPolicy.Auto, _text.IsChinese ? "自动（最紧）" : "Auto (tightest)"),
+            (DockRingWindowPolicy.FiveHour, _text.IsChinese ? "5 小时（5h）" : "5-hour (5h)"),
+            (DockRingWindowPolicy.SevenDay, _text.IsChinese ? "7 天（7d）" : "7-day (7d)"),
+        })
+        {
+            var chosenMode = mode;
+            ringMenu.DropDownItems.Add(new ToolStripMenuItem(label, null, (_, _) => ApplyDockRingWindowSelection(null, chosenMode))
+            {
+                Checked = string.Equals(_dockRingWindowMode, mode, StringComparison.Ordinal),
+            });
+        }
+        if (_dockRingProviderWindowModes.Count > 0)
+        {
+            ringMenu.DropDownItems.Add(new ToolStripSeparator());
+            ringMenu.DropDownItems.Add(new ToolStripMenuItem(
+                _text.IsChinese
+                    ? $"清除单工具覆盖（{_dockRingProviderWindowModes.Count}）"
+                    : $"Clear per-tool overrides ({_dockRingProviderWindowModes.Count})",
+                null,
+                (_, _) => ApplyDockRingWindowSelection("*", null)));
+        }
+        _glassMenu.Items.Add(ringMenu);
         _glassMenu.Items.Add(_text.IsChinese ? "设置" : "Settings", null, (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty));
         _glassMenu.Items.Add(_text.IsChinese ? "用量面板" : "Usage panel", null, (_, _) => OverviewRequested?.Invoke(this, EventArgs.Empty));
         _glassMenu.Items.Add(_text.IsChinese ? "显示/隐藏项目（设置）…" : "Show/hide items (Settings)…", null, (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty));

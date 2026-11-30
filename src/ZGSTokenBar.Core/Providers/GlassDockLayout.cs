@@ -31,6 +31,18 @@ public sealed record GlassDockRing(
     /// as a thin pace tick on the ring; null without a reset time and duration, or after the reset.
     /// </summary>
     public double? ExpectedRemaining { get; init; }
+
+    /// <summary>Complementary quota window remaining % (e.g. 7d when outer ring shows 5h) drawn as a concentric inner arc.</summary>
+    public double? SecondaryRemainingPercent { get; init; }
+
+    /// <summary>Short label of the primary ring window ("5h" / "7d") when classified.</summary>
+    public string? PrimaryWindowLabel { get; init; }
+
+    /// <summary>Short label of the secondary inner ring window ("5h" / "7d") when present.</summary>
+    public string? SecondaryWindowLabel { get; init; }
+
+    /// <summary>True when viewing 5h while the complementary 7d window is exhausted.</summary>
+    public bool WeeklyBlocked { get; init; }
 }
 
 /// <summary>A dock slot: a ring or the +N/collapse chip.</summary>

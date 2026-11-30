@@ -33,15 +33,17 @@ internal sealed partial class BarForm
                 .Where(account => account.SourceKind is not ("quota-card" or "codex-account"))
                 .OrderBy(account => account.AccountId, StringComparer.Ordinal).ToArray();
             var icon = GlassPluginIcon(view);
+            var (ringMode, _) = ResolveDockRingMode(provider.ProviderId);
             for (var index = 0; index < accounts.Length; index++)
             {
                 var account = accounts[index];
-                var projected = UsageQuotaCard(provider, account, view.Title);
+                var projected = UsageQuotaCardWithSelection(provider, account, view.Title, ringMode);
                 var window = projected?.Window ?? UnknownDockWindow();
                 var card = projected?.Card ?? new QuotaCard("usage:" + provider.ProviderId + ":" + account.AccountId,
                     ProviderKind.Claude, view.Title, account.Plan, provider.Accent, true, [window])
                     { HasAccountIdentity = true, CapturedAt = account.SampledAt };
                 double? remaining = window.UsedPercent is { } used ? Math.Clamp(100 - used, 0, 100) : null;
+                double? secondaryRemaining = DockRingWindowPolicy.RemainingOf(projected?.Secondary);
                 var balance = remaining is null && account.Credits?.PrepaidBalance is { } money
                     ? UsageFormatting.Money(account.Credits.Currency, money) : null;
                 var id = accounts.Length == 1 ? provider.ProviderId : DockUsageId(provider.ProviderId, account.AccountId);
@@ -50,8 +52,12 @@ internal sealed partial class BarForm
                 var ring = new GlassDockRing(provider.ProviderId, view.Title, label,
                     accounts.Length > 1 ? index + 1 : 0, remaining, window.ResetsAt, balance, provider.Accent)
                 {
-                    Warn = account.Warning || account.Freshness is UsageFreshness.Unavailable or UsageFreshness.Stale,
+                    Warn = account.Warning || projected?.WeeklyBlocked == true || account.Freshness is UsageFreshness.Unavailable or UsageFreshness.Stale,
                     ExpectedRemaining = RingPace(remaining, window), InUse = inUse, OverflowOnly = !inUse,
+                    SecondaryRemainingPercent = secondaryRemaining,
+                    PrimaryWindowLabel = DockRingWindowPolicy.Classify(window),
+                    SecondaryWindowLabel = projected?.Secondary is { } sec ? DockRingWindowPolicy.Classify(sec) : null,
+                    WeeklyBlocked = projected?.WeeklyBlocked == true,
                     ProviderOrder = provider.Order, StableId = DockUsageId(provider.ProviderId, account.AccountId),
                 };
                 items.Add(balance is not null && projected is null

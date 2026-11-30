@@ -470,9 +470,48 @@ internal static class GlassDockPainter
             else graphics.DrawArc(ink, ellipse, GlassDockLayout.RingStart(arcRemaining), sweep);
         }
 
+        var hasSecondaryRing = !balanceOnly && below && ring.SecondaryRemainingPercent is not null;
+        var innerRingInset = 0f;
+        if (hasSecondaryRing)
+        {
+            var secondary = ring.SecondaryRemainingPercent!.Value;
+            var innerStroke = Math.Clamp(size * .058f, 1.35f, 1.65f);
+            innerRingInset = stroke * .5f + innerStroke * .5f + 1.35f;
+            var innerEllipse = RectangleF.Inflate(ellipse, -innerRingInset, -innerRingInset);
+            if (innerEllipse.Width > 4f && innerEllipse.Height > 4f)
+            {
+                var innerTrackColor = ring.WeeklyBlocked
+                    ? Color.FromArgb(150, 255, 90, 90)
+                    : (light ? UiPalette.Slate900.WithAlpha(28) : Color.FromArgb(32, 255, 255, 255));
+                using (var innerTrack = new Pen(innerTrackColor, innerStroke))
+                {
+                    graphics.DrawEllipse(innerTrack, innerEllipse);
+                }
+
+                var innerSweep = GlassDockLayout.RingSweep(secondary);
+                if (innerSweep > 0)
+                {
+                    var secColor = Band(secondary, light);
+                    using var innerInk = new Pen(Color.FromArgb(224, secColor), innerStroke)
+                    {
+                        StartCap = LineCap.Round,
+                        EndCap = LineCap.Round,
+                    };
+                    if (innerSweep >= 360f) graphics.DrawEllipse(innerInk, innerEllipse);
+                    else graphics.DrawArc(innerInk, innerEllipse, GlassDockLayout.RingStart(secondary), innerSweep);
+                }
+            }
+            else
+            {
+                hasSecondaryRing = false;
+            }
+        }
+
         var inner = RectangleF.Inflate(ringBounds, -stroke - 2.5f, -stroke - 2.5f);
         using var valueBrush = new SolidBrush(ValueColor(ring, light));
-        var core = RectangleF.Inflate(ringBounds, -stroke - 1f, -stroke - 1f);
+        var core = hasSecondaryRing
+            ? RectangleF.Inflate(ellipse, -(innerRingInset + Math.Clamp(size * .058f, 1.35f, 1.65f) * .5f + 1.1f), -(innerRingInset + Math.Clamp(size * .058f, 1.35f, 1.65f) * .5f + 1.1f))
+            : RectangleF.Inflate(ringBounds, -stroke - 1f, -stroke - 1f);
         if (below)
         {
             DrawWatermark(graphics, core, item, light, 1f, .86f);

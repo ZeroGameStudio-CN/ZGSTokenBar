@@ -27,6 +27,15 @@ public sealed record ProviderOutputRateShare(
     double Estimated,
     double SharePercent);
 
+public sealed record ProviderLiveStatus(
+    string ProviderId,
+    string DisplayName,
+    double Measured,
+    double Estimated,
+    int Generating,
+    int Tools,
+    DateTimeOffset? RecordedAt);
+
 public sealed record CodexLiveRateFeed(DateTimeOffset CapturedAt, IReadOnlyList<CodexResponseSample> Responses,
     IReadOnlyList<CodexLiveSession> Sessions, int Pending);
 
@@ -38,6 +47,8 @@ public sealed record LiveOutputRate(DateTimeOffset CapturedAt, double? Total, do
     public DateTimeOffset? RecordedAt { get; init; }
     public IReadOnlyList<ConversationOutputRate> Conversations { get; init; } = [];
     public IReadOnlyList<ProviderOutputRateShare> ProviderRates { get; init; } = [];
+    public IReadOnlyDictionary<string, ProviderLiveStatus> ProviderStatuses { get; init; } =
+        new Dictionary<string, ProviderLiveStatus>(StringComparer.Ordinal);
     public bool HasEstimate => Estimated > 0;
     public double EstimatedShare => Total is > 0 ? Estimated / Total.Value : 0;
 }
@@ -166,14 +177,48 @@ public sealed class ObservedOutputRate
             && !(unavailable.Count > 0 && rates.All(rate => rate.Total == 0));
         var totalMeasured = rates.Sum(r => r.Measured);
         var providerRates = BuildProviderShares(rates, totalMeasured);
+        var activeTools = sessions.Where(s => s.Phase == "tools" && s.LastActivity <= now && now - s.LastActivity <= TimeSpan.FromSeconds(15)).ToArray();
+        var providerStatuses = BuildProviderStatuses(rates, generating, activeTools);
 
         return new(now, known ? rates.Sum(r => r.Total) : null, totalMeasured, rates.Sum(r => r.Estimated), generating.Length,
-            sessions.Count(s => s.Phase == "tools" && s.LastActivity <= now && now - s.LastActivity <= TimeSpan.FromSeconds(15)), sessions.Length, feed.Pending)
+            activeTools.Length, sessions.Length, feed.Pending)
             {
                 Conversations = rates,
                 RecordedAt = recorded.Values.Select(r => (DateTimeOffset?)r.End).Max(),
                 ProviderRates = providerRates,
+                ProviderStatuses = providerStatuses,
             };
+    }
+
+    private static IReadOnlyDictionary<string, ProviderLiveStatus> BuildProviderStatuses(
+        ConversationOutputRate[] rates,
+        CodexLiveSession[] generating,
+        CodexLiveSession[] activeTools)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var r in rates) ids.Add(NormalizeProviderId(r.ProviderId));
+        foreach (var s in generating) ids.Add(NormalizeProviderId(s.ProviderId));
+        foreach (var s in activeTools) ids.Add(NormalizeProviderId(s.ProviderId));
+        if (ids.Count == 0) return new Dictionary<string, ProviderLiveStatus>(StringComparer.Ordinal);
+
+        var result = new Dictionary<string, ProviderLiveStatus>(ids.Count, StringComparer.Ordinal);
+        foreach (var id in ids)
+        {
+            double measured = 0;
+            double estimated = 0;
+            DateTimeOffset? latest = null;
+            foreach (var r in rates)
+            {
+                if (!string.Equals(NormalizeProviderId(r.ProviderId), id, StringComparison.Ordinal)) continue;
+                measured += r.Measured;
+                estimated += r.Estimated;
+                if (r.RecordedAt is { } rec && (latest is null || rec > latest)) latest = rec;
+            }
+            var genCount = generating.Count(s => string.Equals(NormalizeProviderId(s.ProviderId), id, StringComparison.Ordinal));
+            var toolsCount = activeTools.Count(s => string.Equals(NormalizeProviderId(s.ProviderId), id, StringComparison.Ordinal));
+            result[id] = new ProviderLiveStatus(id, DisplayName(id), measured, estimated, genCount, toolsCount, latest);
+        }
+        return result;
     }
 
     private static IReadOnlyList<ProviderOutputRateShare> BuildProviderShares(

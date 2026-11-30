@@ -277,6 +277,7 @@ internal sealed partial class BarForm
         {
             _quotaPopover = new QuotaPopoverForm();
             _quotaPopover.CodexStrategyRequested += (_, _) => OnQuotaPopoverStrategyRequested();
+            _quotaPopover.RingWindowSelected += (_, selection) => OnQuotaPopoverRingWindowSelected(selection.ProviderId, selection.Mode);
         }
         _quotaPopover.ApplyTheme(_backgroundTheme);
         var anchor = QuotaTargetScreenBounds(target.Bounds);
@@ -300,19 +301,69 @@ internal sealed partial class BarForm
     }
 
     /// <summary>Content of the shared quota card for one ring (live hover and offscreen captures).</summary>
-    private QuotaPopoverContent QuotaPopoverContentFor(MiniQuotaTarget target, bool pinned, DateTimeOffset now) => new(
-        WithSubscription(target.Card),
-        target.Window,
-        QuotaDisplayFormatting.WeeklyBlockReset(target.Card, target.Window, now),
-        target.Card.CapturedAt ?? _snapshot.CapturedAt,
-        _quotaPaceEstimates.GetValueOrDefault(target.PaceKey),
-        pinned,
-        target.Card.Provider == ProviderKind.AiGateway ? _aiGatewayUsage : null,
-        target.Card.Provider == ProviderKind.Codex
-            ? _codexQuotaTokenSummaries.GetValueOrDefault(target.PaceKey)
-            : null,
-        ResetCardsFor(target.Card, now),
-        CanOpenCodexStrategy: target.Card is { Provider: ProviderKind.Codex, IsService: false } && HasCodexStrategy);
+    private QuotaPopoverContent QuotaPopoverContentFor(MiniQuotaTarget target, bool pinned, DateTimeOffset now)
+    {
+        var ringProviderId = RingProviderIdFor(target.Card);
+        var (effectiveRingMode, hasOverride) = ResolveDockRingMode(ringProviderId);
+        return new(
+            WithSubscription(target.Card),
+            target.Window,
+            QuotaDisplayFormatting.WeeklyBlockReset(target.Card, target.Window, now),
+            target.Card.CapturedAt ?? _snapshot.CapturedAt,
+            _quotaPaceEstimates.GetValueOrDefault(target.PaceKey),
+            pinned,
+            target.Card.Provider == ProviderKind.AiGateway ? _aiGatewayUsage : null,
+            target.Card.Provider == ProviderKind.Codex
+                ? _codexQuotaTokenSummaries.GetValueOrDefault(target.PaceKey)
+                : null,
+            ResetCardsFor(target.Card, now),
+            CanOpenCodexStrategy: target.Card is { Provider: ProviderKind.Codex, IsService: false } && HasCodexStrategy,
+            RingProviderId: ringProviderId,
+            EffectiveRingWindowMode: effectiveRingMode,
+            HasProviderRingOverride: hasOverride);
+    }
+
+    private static string? RingProviderIdFor(QuotaCard card)
+    {
+        if (card.IsService) return null;
+        if (card.Key.StartsWith("usage:", StringComparison.Ordinal))
+        {
+            var rest = card.Key["usage:".Length..];
+            var colon = rest.IndexOf(':');
+            return colon > 0 ? rest[..colon] : rest;
+        }
+        return card.Provider switch
+        {
+            ProviderKind.Codex => UsageProviderIds.Codex,
+            ProviderKind.Claude => UsageProviderIds.Claude,
+            _ => null,
+        };
+    }
+
+    private void OnQuotaPopoverRingWindowSelected(string providerId, string? mode)
+    {
+        var current = _popoverTargetId is { } id ? ResolveQuotaTarget(id) : null;
+        ApplyDockRingWindowSelection(providerId, mode, notify: true);
+        if (current is null || _quotaPopover?.Visible != true) return;
+        var updated = BuildGlassItems().FirstOrDefault(item =>
+            item.Card is not null && item.Window is not null
+            && string.Equals(item.Card.Key, current.Card.Key, StringComparison.Ordinal));
+        if (updated?.Card is not { } card || updated.Window is not { } window) return;
+        var nextTarget = new MiniQuotaTarget(current.Bounds, card, window, null, updated.Logo ?? current.Logo);
+        _popoverTargetId = nextTarget.Id;
+        var existingIndex = _taskbarWindowBounds.FindIndex(item => string.Equals(item.Card.Key, card.Key, StringComparison.Ordinal));
+        if (existingIndex >= 0) _taskbarWindowBounds[existingIndex] = nextTarget;
+        var logo = nextTarget.Logo ?? ProviderLogo(nextTarget.Card.Provider);
+        _quotaPopover.ShowFor(
+            this,
+            QuotaTargetScreenBounds(nextTarget.Bounds),
+            QuotaPopoverContentFor(nextTarget, _popoverPinned, DateTimeOffset.UtcNow),
+            _text,
+            logo,
+            _resetClockIcon,
+            _scale,
+            animateEntrance: false);
+    }
 
     private void OnQuotaPopoverStrategyRequested()
     {

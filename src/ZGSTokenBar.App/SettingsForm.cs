@@ -59,6 +59,7 @@ internal sealed partial class SettingsForm : Form
     private readonly SettingsComboBox _refreshMinutes;
     private readonly SettingsComboBox _locale;
     private readonly SettingsComboBox _antigravityGroup;
+    private readonly SettingsComboBox _dockRingWindowMode;
     private readonly PaletteGrid _paletteGrid;
     private readonly Dictionary<string, PaletteChoiceButton> _backgroundPaletteButtons = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ToggleSwitch> _externalPluginToggles = new(StringComparer.Ordinal);
@@ -184,6 +185,20 @@ internal sealed partial class SettingsForm : Form
                 _antigravityGroup.Items.Add(selected);
             }
             _antigravityGroup.SelectedItem = selected;
+        }
+
+        _dockRingWindowMode = CreateComboBox(DockRingWindowModeTitle, DockRingWindowModeHint);
+        _dockRingWindowMode.Tag = "settings.display.ring-window-mode";
+        {
+            var currentMode = DockRingWindowPolicy.NormalizeMode(settings.DockRingWindowMode);
+            var choices = new[]
+            {
+                new RingWindowChoice(DockRingWindowPolicy.Auto, _text.IsChinese ? "自动（最紧）" : "Auto (tightest)"),
+                new RingWindowChoice(DockRingWindowPolicy.FiveHour, _text.IsChinese ? "5 小时（5h）" : "5-hour (5h)"),
+                new RingWindowChoice(DockRingWindowPolicy.SevenDay, _text.IsChinese ? "7 天（7d）" : "7-day (7d)"),
+            };
+            foreach (var choice in choices) _dockRingWindowMode.Items.Add(choice);
+            _dockRingWindowMode.SelectedItem = choices.FirstOrDefault(c => string.Equals(c.Value, currentMode, StringComparison.Ordinal)) ?? choices[0];
         }
 
         _systemMetrics = CreateToggle(
@@ -366,6 +381,7 @@ internal sealed partial class SettingsForm : Form
         _locale.SelectedIndexChanged += (_, _) => RefreshDirtyState();
         _refreshMinutes.SelectedIndexChanged += (_, _) => RefreshDirtyState();
         _antigravityGroup.SelectedIndexChanged += (_, _) => RefreshDirtyState();
+        _dockRingWindowMode.SelectedIndexChanged += (_, _) => RefreshDirtyState();
 
         UpdateCodexDependencies(initializing: true);
         RefreshDirtyState();
@@ -796,9 +812,20 @@ internal sealed partial class SettingsForm : Form
         public override string ToString() => Label;
     }
 
+    private sealed record RingWindowChoice(string Value, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
     private string AntigravityGroupTitle => _text.IsChinese ? "Antigravity 主分组" : "Antigravity primary group";
 
     private string AntigravityGroupHint => _text.IsChinese
         ? "圆环跟随此组；其他组快用完时角标变色"
         : "Ring follows this group; chip warns if another runs low";
+
+    private string DockRingWindowModeTitle => _text.IsChinese ? "配额环默认窗口" : "Default ring window";
+
+    private string DockRingWindowModeHint => _text.IsChinese
+        ? "外环主显示窗口（双环内弧显示另一周期）；悬停配额卡可按工具覆盖"
+        : "Primary outer ring window (inner arc shows the other); click a hover card row to override per tool";
 }

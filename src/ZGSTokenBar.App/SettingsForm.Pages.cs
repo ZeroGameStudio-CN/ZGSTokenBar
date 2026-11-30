@@ -84,6 +84,13 @@ internal sealed partial class SettingsForm
             _paletteGrid,
             _theme,
             _scale));
+        display.Add(new ValueSettingRow(
+            DockRingWindowModeTitle,
+            DockRingWindowModeHint,
+            _dockRingWindowMode,
+            Scale(196),
+            _theme,
+            _scale));
 
         display.Add(new SectionNote(_text.IsChinese
             ? "Codex 显示档位：仅筛选任务栏和折叠区，不影响读取、统计和日志；账号的手动隐藏仍优先。"

@@ -8,6 +8,7 @@ internal static class DockPolicyTests
     internal static void Run(string? captures = null)
     {
         ProcessObservations();
+        RingWindowPolicyAndDualRing();
         foreach (var dpi in new[] { 96, 192 })
         {
             foreach (var definition in ProviderCatalog.All) AccountStates(definition, dpi, captures);
@@ -15,6 +16,151 @@ internal static class DockPolicyTests
             NativeAccounts(dpi);
             ExpandedLoading(dpi);
         }
+    }
+
+    private static void RingWindowPolicyAndDualRing()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var windows = new QuotaWindow[]
+        {
+            new("5h", 18, now.AddHours(3), TimeSpan.FromHours(5)),
+            new("7d", 82, now.AddDays(2), TimeSpan.FromDays(7)),
+        };
+
+        var autoSel = DockRingWindowPolicy.Select(windows, DockRingWindowPolicy.Auto);
+        Check(autoSel.Primary?.Label == "7d" && autoSel.Secondary?.Label == "5h" && !autoSel.WeeklyBlocked,
+            "Auto ring window selects tightest (7d) as primary and 5h as secondary.");
+
+        var fiveSel = DockRingWindowPolicy.Select(windows, DockRingWindowPolicy.FiveHour);
+        Check(fiveSel.Primary?.Label == "5h" && fiveSel.Secondary?.Label == "7d" && !fiveSel.WeeklyBlocked,
+            "5h ring mode selects 5h as primary and 7d as secondary.");
+
+        var sevenSel = DockRingWindowPolicy.Select(windows, DockRingWindowPolicy.SevenDay);
+        Check(sevenSel.Primary?.Label == "7d" && sevenSel.Secondary?.Label == "5h",
+            "7d ring mode selects 7d as primary and 5h as secondary.");
+
+        var weeklyBlockedSel = DockRingWindowPolicy.Select(
+            [new("5h", 15, now.AddHours(3), TimeSpan.FromHours(5)), new("7d", 100, now.AddDays(1), TimeSpan.FromDays(7))],
+            DockRingWindowPolicy.FiveHour);
+        Check(weeklyBlockedSel.Primary?.Label == "5h" && weeklyBlockedSel.Secondary?.Label == "7d" && weeklyBlockedSel.WeeklyBlocked,
+            "Viewing 5h while 7d is exhausted preserves WeeklyBlocked warning.");
+
+        // Antigravity group-scoped selection stays inside the highlighted group.
+        var agyWindows = new UsageWindow[]
+        {
+            new("argon-7d", "Argon · 7d", 54, now.AddDays(3), TimeSpan.FromDays(7)) { Highlighted = true },
+            new("argon-5h", "Argon · 5h", 9, now.AddHours(3), TimeSpan.FromHours(5)) { Highlighted = true },
+            new("other-5h", "Other · 5h", 95, now.AddHours(2), TimeSpan.FromHours(5)) { Highlighted = false },
+        };
+        var agy5h = DockRingWindowPolicy.SelectUsage(agyWindows, DockRingWindowPolicy.FiveHour, scopeToHighlightedGroup: true);
+        Check(agy5h.Primary?.Id == "argon-5h" && agy5h.Secondary?.Id == "argon-7d",
+            "Antigravity 5h mode stays inside the highlighted primary group.");
+
+        // AppSettings normalization & round-trip persistence.
+        var tempDir = Path.Combine(Path.GetTempPath(), $"zgstokenbar-ring-settings-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new AppSettingsStore(tempDir);
+            var settings = new AppSettings
+            {
+                DockRingWindowMode = "7D",
+                DockRingProviderWindowModes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Antigravity"] = "5h",
+                    ["  "] = "5h",
+                },
+            };
+            store.Save(settings);
+            var loaded = store.Load();
+            Check(loaded.DockRingWindowMode == DockRingWindowPolicy.SevenDay
+                && loaded.DockRingProviderWindowModes.Count == 1
+                && loaded.DockRingProviderWindowModes["antigravity"] == DockRingWindowPolicy.FiveHour,
+                "DockRingWindowMode and per-provider overrides normalize and survive JSON persistence.");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+        }
+
+        // BarForm builds concentric dual-ring data and syncs CodexConversationDisplay + QuotaPopoverForm click switching.
+        var codexCard = new QuotaCard("codex:active", ProviderKind.Codex, "Codex · 1", "pro", "#10a37f", true, windows)
+        {
+            HasAccountIdentity = true,
+        };
+        using var bar = new BarForm(
+            new AppSettings { EnableAnimations = false, DockRingWindowMode = DockRingWindowPolicy.SevenDay },
+            new QuotaSnapshot([codexCard], [], now),
+            renderOnly: true,
+            renderDpi: 144,
+            activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex });
+        bar.SetUsageProviderActivity(UsageProviderIds.Codex, true);
+        Paint(bar);
+        var ring7d = Plan(bar).Visible.Single();
+        Check(ring7d.RemainingPercent is { } r7 && Math.Abs(r7 - 18) < 0.01
+            && ring7d.SecondaryRemainingPercent is { } s5 && Math.Abs(s5 - 82) < 0.01
+            && ring7d.PrimaryWindowLabel == "7d" && ring7d.SecondaryWindowLabel == "5h",
+            "7d dock ring exposes 7d outer remaining (18%) and 5h inner remaining (82%).");
+
+        bar.ApplyDockRingWindowSelection(UsageProviderIds.Codex, DockRingWindowPolicy.FiveHour, notify: false);
+        Paint(bar);
+        var ring5h = Plan(bar).Visible.Single();
+        Check(ring5h.RemainingPercent is { } r5 && Math.Abs(r5 - 82) < 0.01
+            && ring5h.SecondaryRemainingPercent is { } s7 && Math.Abs(s7 - 18) < 0.01,
+            "Per-provider 5h override swaps outer/inner arcs cleanly.");
+
+        // Dual-ring painter renders cleanly at 96 and 192 DPI with distinct pixels vs single-ring.
+        foreach (var dpi in new[] { 96, 192 })
+        {
+            using var dualBmp = RenderSingleRing(ring5h, dpi);
+            using var singleBmp = RenderSingleRing(ring5h with { SecondaryRemainingPercent = null }, dpi);
+            var diffPixels = 0;
+            for (var y = 0; y < dualBmp.Height; y++)
+                for (var x = 0; x < dualBmp.Width; x++)
+                    if (dualBmp.GetPixel(x, y) != singleBmp.GetPixel(x, y)) diffPixels++;
+            Check(diffPixels > 15, $"Concentric dual-ring draws a visible inner arc at {dpi} DPI.");
+        }
+
+        // QuotaPopoverForm emits RingWindowSelected when clicking top window chip or detail row.
+        using var quotaPopover = new QuotaPopoverForm();
+        using var logo = new Bitmap(16, 16);
+        using var clock = new Bitmap(16, 16);
+        (string ProviderId, string? Mode)? picked = null;
+        quotaPopover.RingWindowSelected += (_, e) => picked = e;
+        var popContent = new QuotaPopoverContent(
+            codexCard,
+            windows[0],
+            null,
+            now,
+            null,
+            true,
+            RingProviderId: UsageProviderIds.Codex,
+            EffectiveRingWindowMode: DockRingWindowPolicy.FiveHour,
+            HasProviderRingOverride: true);
+        using (var _ = quotaPopover.RenderForTest(popContent, NativeText.For("zh-CN"), logo, clock, 96, now)) { }
+        var chip = quotaPopover.WindowChipBoundsForAcceptance;
+        Check(chip.Width > 0 && quotaPopover.WindowRowTargetsForAcceptance.Count == 2,
+            "QuotaPopoverForm exposes clickable window chip and 5h/7d detail rows.");
+        Check(quotaPopover.ActivateAtLogicalPoint(new PointF(chip.X + 4f, chip.Y + 4f))
+            && picked == (UsageProviderIds.Codex, DockRingWindowPolicy.SevenDay),
+            "Clicking window chip advances provider override from 5h to 7d.");
+        var row5h = quotaPopover.WindowRowTargetsForAcceptance.First(r => r.WindowKind == DockRingWindowPolicy.FiveHour);
+        Check(quotaPopover.ActivateAtLogicalPoint(new PointF(row5h.Bounds.X + 10f, row5h.Bounds.Y + 5f))
+            && picked == (UsageProviderIds.Codex, null),
+            "Clicking the already-pinned 5h row clears the provider override back to global.");
+    }
+
+    private static Bitmap RenderSingleRing(GlassDockRing ring, int dpi)
+    {
+        var scale = dpi / 96f;
+        var plan = GlassDockLayout.Plan([ring], 4, false, false);
+        var bmp = new Bitmap((int)Math.Ceiling(plan.Width * scale), (int)Math.Ceiling((GlassDockLayout.Height + 6) * scale));
+        using var g = Graphics.FromImage(bmp);
+        g.ScaleTransform(scale, scale);
+        using var font = new Font("Segoe UI", 9f, FontStyle.Bold, GraphicsUnit.Pixel);
+        GlassDockPainter.Draw(g, new GlassDockScene(false, plan.Width, 1f / scale, plan, [new(ring, null, "Codex", false)],
+            false, false, null, false, null, null, null, null, false, null, false, false), font);
+        return bmp;
     }
 
     private static void ProcessObservations()

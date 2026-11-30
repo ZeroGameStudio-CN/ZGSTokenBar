@@ -378,7 +378,8 @@ internal static class UiPaint
         TokenActivityView activity,
         Font captionFont,
         bool chinese,
-        PointF? hoverPoint = null)
+        PointF? hoverPoint = null,
+        Color? accentColor = null)
     {
         var layout = ComputeActivityHeatmapLayout(bounds, activity);
         var weekdays = chinese
@@ -408,6 +409,14 @@ internal static class UiPaint
         {
             if (tokens <= 0 || peak <= 0) return Color.FromArgb(38, 42, 52);
             var t = tokens / (double)peak;
+            if (accentColor is { } accent)
+            {
+                var bg = Color.FromArgb(38, 42, 52);
+                if (t < 0.15) return UiTokens.Mix(bg, accent, 0.28f);
+                if (t < 0.35) return UiTokens.Mix(bg, accent, 0.52f);
+                if (t < 0.65) return UiTokens.Mix(bg, accent, 0.78f);
+                return UiTokens.Mix(accent, Color.White, 0.28f);
+            }
             if (t < 0.15) return Color.FromArgb(55, 48, 120);
             if (t < 0.35) return Color.FromArgb(67, 56, 202);
             if (t < 0.65) return Color.FromArgb(99, 102, 241);
@@ -415,7 +424,10 @@ internal static class UiPaint
         }
 
         using var todayPen = new Pen(Color.White.WithAlpha(200), 1);
-        using var hoverGlowPen = new Pen(Color.FromArgb(70, 199, 210, 254), 2f);
+        var glowBase = accentColor is { } glowAccent
+            ? UiTokens.Mix(glowAccent, Color.White, 0.35f)
+            : Color.FromArgb(199, 210, 254);
+        using var hoverGlowPen = new Pen(Color.FromArgb(70, glowBase), 2f);
         using var hoverPen = new Pen(Color.White.WithAlpha(235), 1.3f);
         static Color Brighten(Color color, int delta) => Color.FromArgb(
             color.A,
