@@ -105,9 +105,11 @@ internal sealed class SystemUsagePopoverForm : Form
     private Color _hoverRateBreakdownAccent = RecordedAccent;
     private string? _selectedProviderId;
     private readonly List<(RectangleF Bounds, string? ProviderId, string DisplayName)> _scopePillTargets = [];
-    private RectangleF _cacheTileBounds;
-    private string? _hoverCacheLabel;
-    private Color _hoverCacheAccent = RecordedAccent;
+    private RectangleF _baselineStripBounds;
+    private RectangleF _breakdownSummaryBounds;
+    private string? _breakdownSummaryTotalForAcceptance;
+    private double? _breakdownSummaryCacheHitForAcceptance;
+    private RectangleF _lastHoverTooltipBounds;
     private const int MaximumSessionRows = 10;
     private const int SessionRowHeight = 38;
     private const int SessionHeaderHeight = 30;
@@ -218,8 +220,11 @@ internal sealed class SystemUsagePopoverForm : Form
         {
             _selectedProviderId = null;
             _scopePillTargets.Clear();
-            _cacheTileBounds = RectangleF.Empty;
-            _hoverCacheLabel = null;
+            _baselineStripBounds = RectangleF.Empty;
+            _breakdownSummaryBounds = RectangleF.Empty;
+            _breakdownSummaryTotalForAcceptance = null;
+            _breakdownSummaryCacheHitForAcceptance = null;
+            _lastHoverTooltipBounds = RectangleF.Empty;
             _grainToggleBounds = RectangleF.Empty;
             _heatmapBounds = RectangleF.Empty;
             _hoverHeatmapLabel = null;
@@ -319,37 +324,6 @@ internal sealed class SystemUsagePopoverForm : Form
         return _content?.Activity;
     }
 
-    private TokenCacheStats? EffectiveCacheStats()
-    {
-        if (_selectedProviderId is { } id)
-        {
-            if (_content?.Aggregated?.ByProvider.TryGetValue(id, out var provider) == true
-                && provider.Cache is { } provCache)
-            {
-                return new TokenCacheStats(provCache.TodayRead, provCache.TodayWrite, provCache.TodayHitPercent, provCache.TotalHitPercent);
-            }
-            if (_content?.ProviderBreakdown is { } breakdown)
-            {
-                var todayShare = breakdown.For(TokenBreakdownPeriod.Today).FirstOrDefault(s => string.Equals(s.ProviderId, id, StringComparison.Ordinal));
-                var allShare = breakdown.For(TokenBreakdownPeriod.AllTime).FirstOrDefault(s => string.Equals(s.ProviderId, id, StringComparison.Ordinal));
-                if (todayShare?.CacheHitPercent is not null || allShare?.CacheHitPercent is not null)
-                {
-                    return new TokenCacheStats(
-                        todayShare?.CacheReadTokens ?? allShare?.CacheReadTokens,
-                        todayShare?.CacheWriteTokens ?? allShare?.CacheWriteTokens,
-                        todayShare?.CacheHitPercent,
-                        allShare?.CacheHitPercent);
-                }
-            }
-            return null;
-        }
-        if (_content?.Aggregated?.AllCache is { } allCache)
-        {
-            return new TokenCacheStats(allCache.TodayRead, allCache.TodayWrite, allCache.TodayHitPercent, allCache.TotalHitPercent);
-        }
-        return _content?.Cache;
-    }
-
     private ProviderLiveStatus? SelectedProviderLiveStatus(LiveOutputRate? live)
     {
         if (_selectedProviderId is not { } id || live is null) return null;
@@ -390,9 +364,15 @@ internal sealed class SystemUsagePopoverForm : Form
     internal IReadOnlyList<(RectangleF Bounds, string? ProviderId)> ScopePillBoundsForAcceptance =>
         _scopePillTargets.Select(t => (t.Bounds, t.ProviderId)).ToArray();
 
-    internal RectangleF CacheTileBoundsForAcceptance => _cacheTileBounds;
+    internal RectangleF BaselineStripBoundsForAcceptance => _baselineStripBounds;
 
-    internal string? HoverCacheLabelForAcceptance => _hoverCacheLabel;
+    internal RectangleF BreakdownSummaryBoundsForAcceptance => _breakdownSummaryBounds;
+
+    internal string? BreakdownSummaryTotalForAcceptance => _breakdownSummaryTotalForAcceptance;
+
+    internal double? BreakdownSummaryCacheHitForAcceptance => _breakdownSummaryCacheHitForAcceptance;
+
+    internal RectangleF LastHoverTooltipBoundsForAcceptance => _lastHoverTooltipBounds;
 
     internal RectangleF ActivityGrainToggleBoundsForAcceptance => _grainToggleBounds;
 
@@ -403,7 +383,7 @@ internal sealed class SystemUsagePopoverForm : Form
     internal IReadOnlyList<(RectangleF Bounds, string ProviderId)> BreakdownRowBoundsForAcceptance =>
         _breakdownHitTargets.Select(t => (t.Bounds, t.ProviderId)).ToArray();
 
-    private const int TokenSectionHeight = 154;
+    private const int TokenSectionHeight = 134;
 
     private bool HasProviderBreakdown => _content?.LiveRates == true && _content.ProviderBreakdown is { HasAnyTokens: true };
 
@@ -416,11 +396,9 @@ internal sealed class SystemUsagePopoverForm : Form
         get
         {
             if (!HasProviderBreakdown) return 0;
-            if (_selectedProviderId is not null) return 84;
+            if (_selectedProviderId is not null) return 105;
             var rows = CurrentBreakdownRowCount;
-            var pitch = rows <= 3 ? 23 : 20;
-            var footer = rows <= 3 ? 16 : 6;
-            return 38 + rows * pitch + footer;
+            return rows <= 3 ? 80 + rows * 22 : 146;
         }
     }
 
@@ -695,8 +673,6 @@ internal sealed class SystemUsagePopoverForm : Form
 
         string? nextLabel = null;
         var nextBounds = RectangleF.Empty;
-        string? nextCacheLabel = null;
-        var nextCacheAccent = RecordedAccent;
         string? nextBreakdownLabel = null;
         var nextBreakdownBounds = RectangleF.Empty;
         var nextBreakdownAccent = RecordedAccent;
@@ -716,13 +692,7 @@ internal sealed class SystemUsagePopoverForm : Form
                 }
             }
 
-            if (nextLabel is null && _cacheTileBounds.Width > 0 && _cacheTileBounds.Contains(point))
-            {
-                nextCacheLabel = FormatCacheHoverLabel();
-                nextCacheAccent = _selectedProviderId is { } scopeId ? ProviderAccent(scopeId) : RecordedAccent;
-            }
-
-            if (nextLabel is null && nextCacheLabel is null && HasProviderBreakdown)
+            if (nextLabel is null && HasProviderBreakdown)
             {
                 foreach (var target in _breakdownHitTargets)
                 {
@@ -734,7 +704,7 @@ internal sealed class SystemUsagePopoverForm : Form
                 }
             }
 
-            if (nextLabel is null && nextCacheLabel is null && nextBreakdownLabel is null)
+            if (nextLabel is null && nextBreakdownLabel is null)
             {
                 foreach (var target in _rateBreakdownHitTargets)
                 {
@@ -748,8 +718,6 @@ internal sealed class SystemUsagePopoverForm : Form
         }
         if (!string.Equals(_hoverHeatmapLabel, nextLabel, StringComparison.Ordinal)
             || _hoverHeatmapTargetBounds != nextBounds
-            || !string.Equals(_hoverCacheLabel, nextCacheLabel, StringComparison.Ordinal)
-            || _hoverCacheAccent != nextCacheAccent
             || !string.Equals(_hoverBreakdownLabel, nextBreakdownLabel, StringComparison.Ordinal)
             || _hoverBreakdownTargetBounds != nextBreakdownBounds
             || _hoverBreakdownAccent != nextBreakdownAccent
@@ -759,8 +727,6 @@ internal sealed class SystemUsagePopoverForm : Form
         {
             _hoverHeatmapLabel = nextLabel;
             _hoverHeatmapTargetBounds = nextBounds;
-            _hoverCacheLabel = nextCacheLabel;
-            _hoverCacheAccent = nextCacheAccent;
             _hoverBreakdownLabel = nextBreakdownLabel;
             _hoverBreakdownTargetBounds = nextBreakdownBounds;
             _hoverBreakdownAccent = nextBreakdownAccent;
@@ -787,48 +753,6 @@ internal sealed class SystemUsagePopoverForm : Form
             }
         }
         return baseLabel;
-    }
-
-    private string? FormatCacheHoverLabel()
-    {
-        var zh = _text.IsChinese;
-        var cache = EffectiveCacheStats();
-        var hit = cache?.TodayHitPercent ?? cache?.TotalHitPercent;
-        if (hit is null) return null;
-        var isToday = cache?.TodayHitPercent is not null;
-        var hitText = NativeText.FormatCacheHitPercent(hit);
-
-        if (_selectedProviderId is { } id)
-        {
-            var head = zh
-                ? $"{ProviderDisplayName(id)} {(isToday ? "今日缓存" : "总计缓存")}"
-                : $"{ProviderDisplayName(id)} {(isToday ? "today cache" : "all-time cache")}";
-            var rw = FormatCacheReadWrite(cache, zh);
-            return rw is null ? $"{head} · {hitText}" : $"{head} · {hitText} ({rw})";
-        }
-
-        var breakdown = _content?.ProviderBreakdown;
-        var shares = breakdown?.For(isToday ? TokenBreakdownPeriod.Today : TokenBreakdownPeriod.AllTime);
-        if (shares is not { Count: > 0 } || shares.All(s => s.CacheHitPercent is null))
-            shares = breakdown?.For(TokenBreakdownPeriod.AllTime);
-        var parts = shares?
-            .Where(s => s.CacheHitPercent is not null)
-            .Take(3)
-            .Select(s => $"{s.DisplayName} {NativeText.FormatCacheHitPercent(s.CacheHitPercent)}")
-            .ToArray() ?? [];
-        var label = zh ? (isToday ? "今日缓存" : "总计缓存") : (isToday ? "Today cache" : "All-time cache");
-        if (parts.Length >= 2)
-            return $"{label} · {hitText} ({string.Join(" · ", parts)})";
-        var readWrite = FormatCacheReadWrite(cache, zh);
-        return readWrite is null ? $"{label} · {hitText}" : $"{label} · {hitText} ({readWrite})";
-    }
-
-    private static string? FormatCacheReadWrite(TokenCacheStats? cache, bool zh)
-    {
-        if (cache?.TodayRead is not > 0 && cache?.TodayWrite is not > 0) return null;
-        var readPart = cache.TodayRead is > 0 ? $"{(zh ? "读" : "R")} {NativeText.FormatTokenCount(cache.TodayRead.Value)}" : null;
-        var writePart = cache.TodayWrite is > 0 ? $"{(zh ? "写" : "W")} {NativeText.FormatTokenCount(cache.TodayWrite.Value)}" : null;
-        return readPart is not null && writePart is not null ? $"{readPart} / {writePart}" : readPart ?? writePart;
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -1055,24 +979,24 @@ internal sealed class SystemUsagePopoverForm : Form
         TextAt(zh ? "工具中" : "Tools", _detailFont, primary, 171, 152, 70, 14);
         TextAt(toolsText, _metricValueFont, hero, 246, 152, 32, 14, StringAlignment.Far);
 
-        // Card 3: Token activity heatmap + 3x2 tiles + All breakdown OR Single-Agent cache detail.
+        // Card 3: Token activity heatmap + compact baseline strip + unified-period breakdown.
         var tokenSectionHeight = EffectiveTokenSectionHeight;
         Panel(180, tokenSectionHeight - 6);
         var activity = EffectiveActivityView();
         var grain = _grainOverride ?? activity?.Grain ?? TokenActivityGrain.Daily;
         var effectiveActivity = activity is null ? null : activity with { Grain = grain };
         var scopeAccent = _selectedProviderId is { } activeScopeId ? ProviderAccent(activeScopeId) : (Color?)null;
-        _grainToggleBounds = At(182, 186, 96, 18);
-        _heatmapBounds = effectiveActivity is null ? RectangleF.Empty : At(18, 209, 264, 72);
+        _grainToggleBounds = At(182, 185, 96, 18);
+        _heatmapBounds = effectiveActivity is null ? RectangleF.Empty : At(18, 206, 264, 72);
         var activityHeading = zh ? "用量活动" : "Token activity";
         var activityHeadingW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(activityHeading, _metricLabelFont).Width) + 2f, 44f, 96f);
-        TextAt(activityHeading, _metricLabelFont, primary, 22, 189, activityHeadingW, 13);
+        TextAt(activityHeading, _metricLabelFont, primary, 22, 188, activityHeadingW, 13);
         if (_selectedProviderId is { } badgeId)
         {
             var badgeText = ProviderDisplayName(badgeId);
             var badgeW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(badgeText, _subtitleFont).Width) + 10f, 28f, 58f);
             var badgeX = Math.Min(182f - badgeW - 6f, 22f + activityHeadingW + 5f);
-            var badgeRect = At(badgeX, 188, badgeW, 14);
+            var badgeRect = At(badgeX, 187, badgeW, 14);
             var accent = ProviderAccent(badgeId);
             using var badgePath = RoundedRectangle(badgeRect, 4.5f);
             using var badgeFill = new SolidBrush(UiTokens.Mix(GraphiteTileSurface, accent, 0.16f));
@@ -1089,7 +1013,11 @@ internal sealed class SystemUsagePopoverForm : Form
         string? hoverTip = null;
         var hoverTarget = RectangleF.Empty;
         var hoverAccent = scopeAccent ?? ProviderAccent(string.Empty);
-        _cacheTileBounds = RectangleF.Empty;
+        _baselineStripBounds = RectangleF.Empty;
+        _breakdownSummaryBounds = RectangleF.Empty;
+        _breakdownSummaryTotalForAcceptance = null;
+        _breakdownSummaryCacheHitForAcceptance = null;
+        _lastHoverTooltipBounds = RectangleF.Empty;
         if (effectiveActivity is not null)
         {
             if (_hoverLogicalPoint is { } hoverPt
@@ -1108,58 +1036,28 @@ internal sealed class SystemUsagePopoverForm : Form
             }
 
             UiPaint.ActivityHeatmap(graphics, _heatmapBounds, effectiveActivity, _subtitleFont, zh, _hoverLogicalPoint, scopeAccent);
-            using var tileFill = new SolidBrush(GraphiteTileSurface);
-            using var tileBorder = new Pen(GraphiteTileBorder, 1f);
-            using var tileHoverBorder = new Pen(GraphiteActivePillBorder, 1f);
-            RectangleF StatCard(float x, string topLabel, string topValue, string bottomLabel, string bottomValue, Font bottomFont, Brush bottomBrush, bool highlightBorder = false)
-            {
-                var box = At(x, 285, 82, 36);
-                using var tilePath = RoundedRectangle(box, 6f);
-                graphics.FillPath(tileFill, tilePath);
-                graphics.DrawPath(highlightBorder ? tileHoverBorder : tileBorder, tilePath);
-                TextAt(topLabel, _subtitleFont, dim, x + 6, 288, 34, 14);
-                TextAt(topValue, _tableValueFont, hero, x + 32, 288, 44, 14, StringAlignment.Far);
-                TextAt(bottomLabel, _subtitleFont, dim, x + 6, 304, 34, 13);
-                TextAt(bottomValue, bottomFont, bottomBrush, x + 32, 304, 44, 13, StringAlignment.Far);
-                return box;
-            }
 
-            var cache = EffectiveCacheStats();
-            var cacheHit = cache?.TodayHitPercent ?? cache?.TotalHitPercent;
-            var cacheText = cacheHit is { } hit ? NativeText.FormatCacheHitPercent(hit) : "—";
-            var cacheColor = cacheHit is { } ch ? CacheHitColor(ch) : GraphiteMutedText;
-            using var cacheValueBrush = new SolidBrush(cacheColor);
-            StatCard(
-                20,
-                zh ? "本周" : "Week",
-                NativeText.FormatTokenCount(effectiveActivity.ThisWeekTokens),
-                zh ? "周均" : "Wk avg",
-                NativeText.FormatTokenCount(effectiveActivity.WeekAverage),
-                _subtitleFont,
-                muted);
-            StatCard(
-                109,
-                zh ? "本日" : "Today",
-                NativeText.FormatTokenCount(effectiveActivity.TodayTokens),
-                zh ? "日均" : "Day avg",
-                NativeText.FormatTokenCount(effectiveActivity.DayAverage),
-                _subtitleFont,
-                muted);
-            _cacheTileBounds = StatCard(
-                198,
-                zh ? "总量" : "Total",
-                NativeText.FormatTokenCount(effectiveActivity.AllTimeTotal),
-                zh ? "缓存" : "Cache",
-                cacheText,
-                cacheHit is not null ? _tableValueFont : _subtitleFont,
-                cacheValueBrush,
-                highlightBorder: _hoverCacheLabel is { Length: > 0 });
-            if (hoverTip is null && _hoverCacheLabel is { Length: > 0 } && _cacheTileBounds.Width > 0)
+            // Compact historical baseline strip belonging directly to the 12-week heatmap (Day avg / Week avg).
+            _baselineStripBounds = At(20, 281, 260, 19);
+            using (var stripPath = RoundedRectangle(_baselineStripBounds, 5.5f))
+            using (var stripFill = new SolidBrush(GraphiteTileSurface))
+            using (var stripBorder = new Pen(GraphiteTileBorder, 1f))
             {
-                hoverTip = _hoverCacheLabel;
-                hoverTarget = _cacheTileBounds;
-                hoverAccent = _hoverCacheAccent;
+                graphics.FillPath(stripFill, stripPath);
+                graphics.DrawPath(stripBorder, stripPath);
             }
+            var midX = _baselineStripBounds.X + _baselineStripBounds.Width / 2f;
+            graphics.DrawLine(innerDivider, midX, _baselineStripBounds.Y + 4f, midX, _baselineStripBounds.Bottom - 4f);
+            var dayAvgBrush = grain == TokenActivityGrain.Daily ? hero : primary;
+            var weekAvgBrush = grain == TokenActivityGrain.Weekly ? hero : primary;
+            DrawString(graphics, zh ? "日均" : "Day avg", _subtitleFont, dim,
+                new RectangleF(_baselineStripBounds.X + 8f, _baselineStripBounds.Y, 46f, _baselineStripBounds.Height), StringAlignment.Near);
+            DrawString(graphics, NativeText.FormatTokenCount(effectiveActivity.DayAverage), _tableValueFont, dayAvgBrush,
+                new RectangleF(_baselineStripBounds.X + 54f, _baselineStripBounds.Y, 68f, _baselineStripBounds.Height), StringAlignment.Far);
+            DrawString(graphics, zh ? "周均" : "Wk avg", _subtitleFont, dim,
+                new RectangleF(midX + 8f, _baselineStripBounds.Y, 46f, _baselineStripBounds.Height), StringAlignment.Near);
+            DrawString(graphics, NativeText.FormatTokenCount(effectiveActivity.WeekAverage), _tableValueFont, weekAvgBrush,
+                new RectangleF(midX + 54f, _baselineStripBounds.Y, 68f, _baselineStripBounds.Height), StringAlignment.Far);
         }
         else
         {
@@ -1170,16 +1068,19 @@ internal sealed class SystemUsagePopoverForm : Form
 
         if (HasProviderBreakdown && _content?.ProviderBreakdown is { } breakdown)
         {
-            _breakdownPeriodBounds = At(114, 336, 164, 18);
-            _breakdownBarBounds = At(20, 360, 260, 5);
-            graphics.DrawLine(innerDivider, body.X + 20, body.Y + 329, body.X + 280, body.Y + 329);
+            _breakdownPeriodBounds = At(114, 313, 166, 18);
+            _breakdownSummaryBounds = At(20, 335, 260, 19);
+            _breakdownBarBounds = At(20, 358, 260, 5);
+            graphics.DrawLine(innerDivider, body.X + 20, body.Y + 307, body.X + 280, body.Y + 307);
             var subTitle = _selectedProviderId is { } subScopeId
-                ? (zh ? $"{ProviderDisplayName(subScopeId)} 缓存明细" : $"{ProviderDisplayName(subScopeId)} cache")
+                ? (zh ? $"{ProviderDisplayName(subScopeId)} 明细" : $"{ProviderDisplayName(subScopeId)} detail")
                 : (zh ? "各家明细" : "By tool");
-            TextAt(subTitle, _metricLabelFont, primary, 20, 338, 92, 14);
+            TextAt(subTitle, _metricLabelFont, primary, 20, 315, 92, 14);
             UiPaint.Segmented(graphics, _breakdownPeriodBounds,
                 zh ? new[] { "本日", "本周", "30天", "总量" } : new[] { "Day", "Wk", "30d", "All" },
                 (int)_breakdownPeriod, _subtitleFont, graphite: true);
+
+            DrawBreakdownSummaryRow(graphics, breakdown, hero, primary, muted, dim);
 
             if (_selectedProviderId is { } detailScopeId)
             {
@@ -1200,6 +1101,7 @@ internal sealed class SystemUsagePopoverForm : Form
         else
         {
             _breakdownPeriodBounds = RectangleF.Empty;
+            _breakdownSummaryBounds = RectangleF.Empty;
             _breakdownBarBounds = RectangleF.Empty;
             _backToAllBounds = RectangleF.Empty;
             _breakdownHitTargets.Clear();
@@ -1564,6 +1466,121 @@ internal sealed class SystemUsagePopoverForm : Form
         return result;
     }
 
+    internal static (long TotalTokens, double? CompositeCacheHitPercent) ComputePeriodSummary(
+        IReadOnlyList<ProviderTokenShare> shares,
+        string? selectedProviderId)
+    {
+        if (selectedProviderId is not null)
+        {
+            var single = shares.FirstOrDefault(s => string.Equals(s.ProviderId, selectedProviderId, StringComparison.Ordinal));
+            return (Math.Max(0L, single?.Tokens ?? 0L), single?.CacheHitPercent);
+        }
+
+        long totalTokens = 0;
+        long totalInput = 0;
+        long totalCacheRead = 0;
+        double weightedHitSum = 0;
+        double weightedTokenSum = 0;
+        foreach (var share in shares)
+        {
+            var tokens = Math.Max(0L, share.Tokens);
+            totalTokens = long.MaxValue - totalTokens < tokens ? long.MaxValue : totalTokens + tokens;
+            if (share.InputTokens is > 0 and var input
+                && share.CacheReadTokens is >= 0 and var read
+                && read <= input)
+            {
+                totalInput = long.MaxValue - totalInput < input ? long.MaxValue : totalInput + input;
+                totalCacheRead = long.MaxValue - totalCacheRead < read ? long.MaxValue : totalCacheRead + read;
+            }
+            if (share.CacheHitPercent is { } hit && tokens > 0)
+            {
+                weightedHitSum += hit * tokens;
+                weightedTokenSum += tokens;
+            }
+        }
+
+        double? compositeHit = totalInput > 0
+            ? Math.Clamp(totalCacheRead * 100d / totalInput, 0d, 100d)
+            : weightedTokenSum > 0
+                ? Math.Clamp(weightedHitSum / weightedTokenSum, 0d, 100d)
+                : null;
+        return (totalTokens, compositeHit);
+    }
+
+    private void DrawBreakdownSummaryRow(
+        Graphics graphics,
+        ProviderTokenBreakdown breakdown,
+        Brush hero,
+        Brush primary,
+        Brush muted,
+        Brush dim)
+    {
+        var zh = _text.IsChinese;
+        var shares = breakdown.For(_breakdownPeriod);
+        var (totalTokens, compositeHit) = ComputePeriodSummary(shares, _selectedProviderId);
+        var totalText = totalTokens > 0 ? NativeText.FormatTokenCount(totalTokens) : "—";
+        _breakdownSummaryTotalForAcceptance = totalText;
+        _breakdownSummaryCacheHitForAcceptance = compositeHit;
+
+        var periodCaption = _selectedProviderId is not null
+            ? _breakdownPeriod switch
+            {
+                TokenBreakdownPeriod.Today => zh ? "本日" : "Today",
+                TokenBreakdownPeriod.Week => zh ? "本周" : "Week",
+                TokenBreakdownPeriod.ThirtyDays => zh ? "30天" : "30d",
+                _ => zh ? "总量" : "All-time",
+            }
+            : _breakdownPeriod switch
+            {
+                TokenBreakdownPeriod.Today => zh ? "本日合计" : "Today",
+                TokenBreakdownPeriod.Week => zh ? "本周合计" : "Week",
+                TokenBreakdownPeriod.ThirtyDays => zh ? "30天合计" : "30d",
+                _ => zh ? "总量合计" : "All-time",
+            };
+
+        var row = _breakdownSummaryBounds;
+        var captionW = (float)Math.Ceiling(graphics.MeasureString(periodCaption, _subtitleFont).Width) + 2f;
+        DrawString(graphics, periodCaption, _subtitleFont, muted,
+            new RectangleF(row.X, row.Y, captionW, row.Height), StringAlignment.Near);
+        DrawString(graphics, totalText, _metricValueFont, totalTokens > 0 ? hero : dim,
+            new RectangleF(row.X + captionW + 5f, row.Y - 0.5f, Math.Max(32f, 132f - captionW), row.Height), StringAlignment.Near);
+
+        var cacheCaption = _selectedProviderId is not null
+            ? (zh ? "缓存" : "Cache")
+            : (zh ? "综合缓存" : "Cache");
+        var pillW = 64f;
+        var pillRect = new RectangleF(row.Right - pillW, row.Y + (row.Height - 15f) / 2f, pillW, 15f);
+        var cacheCaptionW = (float)Math.Ceiling(graphics.MeasureString(cacheCaption, _subtitleFont).Width) + 2f;
+        DrawString(graphics, cacheCaption, _subtitleFont, dim,
+            new RectangleF(pillRect.X - 5f - cacheCaptionW, row.Y, cacheCaptionW, row.Height), StringAlignment.Far);
+
+        if (compositeHit is { } hit)
+        {
+            var cacheText = NativeText.FormatCacheHitPercent(hit);
+            var cacheColor = CacheHitColor(hit);
+            var sm = graphics.SmoothingMode;
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var cachePath = RoundedRectangle(pillRect, 4.5f))
+            using (var cacheFill = new SolidBrush(UiTokens.Mix(GraphiteTileSurface, cacheColor, 0.15f)))
+            using (var cacheBorder = new Pen(Color.FromArgb(78, cacheColor), 1f))
+            {
+                graphics.FillPath(cacheFill, cachePath);
+                graphics.DrawPath(cacheBorder, cachePath);
+            }
+            UiIcons.Cache(graphics, new RectangleF(pillRect.X + 5f, pillRect.Y + 3f, 9f, 9f), cacheColor);
+            using (var cacheBrush = new SolidBrush(cacheColor))
+            {
+                DrawString(graphics, cacheText, _tableValueFont, cacheBrush,
+                    new RectangleF(pillRect.X + 15f, pillRect.Y, pillRect.Width - 19f, pillRect.Height), StringAlignment.Far);
+            }
+            graphics.SmoothingMode = sm;
+        }
+        else
+        {
+            DrawString(graphics, "—", _subtitleFont, dim, pillRect, StringAlignment.Center);
+        }
+    }
+
     private void DrawProviderBreakdown(
         Graphics graphics,
         ProviderTokenBreakdown breakdown,
@@ -1601,8 +1618,8 @@ internal sealed class SystemUsagePopoverForm : Form
         var legendX = _breakdownBarBounds.X;
         var legendY = _breakdownBarBounds.Bottom + 5f;
         var displayed = Math.Min(4, shares.Count);
-        var pitch = displayed <= 3 ? 23f : 20f;
-        var rowH = displayed <= 3 ? 20f : 18f;
+        var pitch = displayed <= 3 ? 22f : 20f;
+        var rowH = displayed <= 3 ? 19f : 18f;
         var rowSmoothing = graphics.SmoothingMode;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         for (var i = 0; i < displayed; i++)
@@ -1874,8 +1891,8 @@ internal sealed class SystemUsagePopoverForm : Form
         var legendX = _breakdownBarBounds.X;
         var legendY = _breakdownBarBounds.Bottom + 5f;
         var displayed = Math.Min(4, shares.Count);
-        var pitch = displayed <= 3 ? 23f : 20f;
-        var rowH = displayed <= 3 ? 20f : 18f;
+        var pitch = displayed <= 3 ? 22f : 20f;
+        var rowH = displayed <= 3 ? 19f : 18f;
         for (var i = 0; i < displayed; i++)
         {
             var share = shares[i];
@@ -1966,20 +1983,29 @@ internal sealed class SystemUsagePopoverForm : Form
         var dateText = split >= 0 ? tip[..split] : tip;
         var valueText = split >= 0 ? tip[(split + 3)..] : string.Empty;
 
-        var dateWidth = graphics.MeasureString(dateText, _detailFont).Width;
-        var valueWidth = valueText.Length > 0 ? graphics.MeasureString(valueText, _tableValueFont).Width : 0f;
+        var dateWidth = (float)Math.Ceiling(graphics.MeasureString(dateText, _detailFont).Width);
+        var valueWidth = valueText.Length > 0 ? (float)Math.Ceiling(graphics.MeasureString(valueText, _tableValueFont).Width) : 0f;
         const float height = 22f;
-        var width = 8f + 4f + 4f + dateWidth + (valueWidth > 0 ? 4f + valueWidth : 0f) + 6f;
+        var dateSlot = dateWidth + 2f;
+        var valueSlot = valueWidth > 0 ? valueWidth + 4f : 0f;
+        var desiredWidth = 16f + dateSlot + (valueSlot > 0 ? 4f + valueSlot : 0f) + 7f;
+
+        var inLeftColumn = target.X < body.X + 300f;
+        var minX = inLeftColumn ? body.X + 14f : body.X + 304f;
+        var maxRight = inLeftColumn ? Math.Min(body.Right - 14f, body.X + 286f) : body.Right - 14f;
+        var maxPillWidth = Math.Max(80f, maxRight - minX);
+        var clipped = desiredWidth > maxPillWidth;
+        var width = clipped ? maxPillWidth : desiredWidth;
 
         var centerX = target.X + target.Width / 2f;
-        var minX = body.X + 14f;
-        var maxX = body.Right - 14f - width;
-        var x = Math.Clamp(centerX - width / 2f, minX, Math.Max(minX, maxX));
+        var maxX = Math.Max(minX, maxRight - width);
+        var x = Math.Clamp(centerX - width / 2f, minX, maxX);
 
         const float gap = 5f;
         var placeAbove = target.Y >= body.Y + 180f && target.Y - height - gap >= body.Y + 180f;
         var y = placeAbove ? target.Y - height - gap : target.Bottom + gap;
         var pill = new RectangleF(x, y, width, height);
+        _lastHoverTooltipBounds = pill;
 
         var smoothing = graphics.SmoothingMode;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
@@ -2015,12 +2041,20 @@ internal sealed class SystemUsagePopoverForm : Form
         using var dotBrush = new SolidBrush(tipAccent);
         graphics.FillEllipse(dotBrush, pill.X + 8f, pill.Y + (pill.Height - 4f) / 2f, 4f, 4f);
         using var dateBrush = new SolidBrush(GraphitePrimaryText);
-        UiPaint.Text(graphics, dateText, _detailFont, dateBrush,
-            new RectangleF(pill.X + 16f, pill.Y + 3.5f, dateWidth + 2f, 15f), StringAlignment.Near, ellipsis: false);
-        if (valueText.Length > 0)
+        var innerWidth = Math.Max(20f, pill.Width - 23f);
+        if (valueText.Length == 0)
         {
+            UiPaint.Text(graphics, dateText, _detailFont, dateBrush,
+                new RectangleF(pill.X + 16f, pill.Y + 3.5f, innerWidth, 15f), StringAlignment.Near, ellipsis: clipped);
+        }
+        else
+        {
+            var dateBoxW = clipped ? Math.Min(dateSlot, Math.Max(36f, innerWidth * 0.45f)) : dateSlot;
+            var valueBoxW = clipped ? Math.Max(16f, innerWidth - dateBoxW - 4f) : valueSlot;
+            UiPaint.Text(graphics, dateText, _detailFont, dateBrush,
+                new RectangleF(pill.X + 16f, pill.Y + 3.5f, dateBoxW, 15f), StringAlignment.Near, ellipsis: clipped);
             UiPaint.Text(graphics, valueText, _tableValueFont, dotBrush,
-                new RectangleF(pill.X + 16f + dateWidth + 4f, pill.Y + 3.5f, valueWidth + 2f, 15f), StringAlignment.Near, ellipsis: false);
+                new RectangleF(pill.X + 16f + dateBoxW + 4f, pill.Y + 3.5f, valueBoxW, 15f), StringAlignment.Near, ellipsis: clipped);
         }
         graphics.SmoothingMode = smoothing;
     }

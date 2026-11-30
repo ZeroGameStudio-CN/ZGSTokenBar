@@ -40,6 +40,22 @@ public static class DockRingWindowPolicy
         _ => Auto,
     };
 
+    /// <summary>
+    /// Advances the ring window mode from the popover chip so that clicking while in Auto immediately
+    /// switches away from the window currently displayed (5h ↔ 7d) instead of appearing to stay put.
+    /// </summary>
+    public static string NextModeForDisplayed(string? effectiveMode, string? displayedWindowKind)
+    {
+        var normalized = NormalizeMode(effectiveMode);
+        if (normalized == Auto)
+        {
+            return displayedWindowKind == FiveHour ? SevenDay
+                : displayedWindowKind == SevenDay ? FiveHour
+                : FiveHour;
+        }
+        return NextMode(normalized);
+    }
+
     public static string NormalizeProviderId(string? providerId) =>
         string.IsNullOrWhiteSpace(providerId) ? string.Empty : providerId.Trim().ToLowerInvariant();
 

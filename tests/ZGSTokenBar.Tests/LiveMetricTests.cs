@@ -343,11 +343,29 @@ internal static class LiveMetricTests
             && popover.SelectedProviderScopeForAcceptance is null
             && !popover.SingleAgentCacheDetailVisibleForAcceptance,
             "Clicking Back-to-All cleanly restores the All-agent view.");
-        var cacheBox = popover.CacheTileBoundsForAcceptance;
-        Check(cacheBox.Width > 0, "Cache stat tile exposes hover target bounds.");
-        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(cacheBox.X + 10f, cacheBox.Y + 10f));
-        Check(popover.HoverCacheLabelForAcceptance is { Length: > 0 } cacheTip && cacheTip.Contains('%'),
-            "Hovering the cache stat tile surfaces a cache hit breakdown tooltip.");
+        using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        Check(popover.BaselineStripBoundsForAcceptance.Width > 0,
+            "Deduplicated activity card retains the compact Day avg / Week avg baseline strip.");
+        Check(popover.BreakdownSummaryBoundsForAcceptance.Width > 0
+            && popover.BreakdownSummaryTotalForAcceptance is { Length: > 0 } allTotalText
+            && popover.BreakdownSummaryCacheHitForAcceptance is { } allCacheHit
+            && Math.Abs(allCacheHit - 98.1) < 0.2,
+            "Breakdown summary row shows same-period AllTime total and weighted composite cache rate.");
+
+        var (todaySum, todayCompositeCache) = SystemUsagePopoverForm.ComputePeriodSummary(
+            breakdown.For(TokenBreakdownPeriod.Today), null);
+        Check(todaySum == 1_000_000_000L
+            && todayCompositeCache is { } tc
+            && Math.Abs(tc - 96.22) < 0.1,
+            "ComputePeriodSummary calculates exact same-period sum and input-weighted composite cache rate.");
+
+        // Hovering a long breakdown row (or rightmost heatmap cell) clamps tooltip strictly inside the left card column.
+        var claudeRow = popover.BreakdownRowBoundsForAcceptance.Last(t => t.ProviderId == ExternalProviderTokenLedger.ClaudeProviderId);
+        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(claudeRow.Bounds.Right - 10f, claudeRow.Bounds.Y + claudeRow.Bounds.Height / 2f));
+        using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        var tipBounds = popover.LastHoverTooltipBoundsForAcceptance;
+        Check(tipBounds.Width > 0 && tipBounds.Left >= 13.5f && tipBounds.Right <= 286.5f,
+            "Hover tooltip stays clamped inside the left card column and never overflows into the sessions panel.");
         popover.UpdateHoverAtLogicalPoint(null);
     }
     internal static void Render(string directory)
