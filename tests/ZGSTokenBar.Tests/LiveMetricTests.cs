@@ -283,9 +283,9 @@ internal static class LiveMetricTests
             Cache = new TokenCacheStats(900_000_000, 12_000_000, 96.4, 97.1),
         };
         using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
-        var fourRowHeight = popover.CurrentLogicalBodyHeight;
-        Check(fourRowHeight <= 540,
-            "Rates panel with 4-provider breakdown still fits inside the single unscrolled page budget.");
+        var unifiedHeight = popover.CurrentLogicalBodyHeight;
+        Check(unifiedHeight <= 510,
+            "Unified rates panel with period cache detail fits compactly inside the single unscrolled page budget.");
         var rateBar = popover.RateBreakdownBarBoundsForAcceptance;
         Check(rateBar.Width > 0, "Top speed card exposes non-empty rate breakdown bar bounds.");
         popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(rateBar.X + 10f, rateBar.Y + rateBar.Height / 2f));
@@ -303,27 +303,37 @@ internal static class LiveMetricTests
         Check(popover.SelectBreakdownPeriodAtLogicalPoint(new System.Drawing.PointF(bounds.X + slotW * 0.5f, slotY))
             && popover.SelectedBreakdownPeriodForAcceptance == TokenBreakdownPeriod.Today,
             "Clicking Day switches breakdown to Today.");
-        Check(popover.CurrentLogicalBodyHeight < fourRowHeight,
-            "Switching from a 4-provider period to a 2-provider period shrinks card height snugly with zero dead bottom void.");
+        Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
+            "Switching between 4-provider and 2-provider periods keeps popover height completely stable with zero jump.");
         Check(popover.SelectBreakdownPeriodAtLogicalPoint(new System.Drawing.PointF(bounds.X + slotW * 2.5f, slotY))
             && popover.SelectedBreakdownPeriodForAcceptance == TokenBreakdownPeriod.ThirtyDays,
             "Clicking 30d switches breakdown to ThirtyDays.");
         Check(popover.SelectBreakdownPeriodAtLogicalPoint(new System.Drawing.PointF(bounds.X + slotW * 3.5f, slotY))
             && popover.SelectedBreakdownPeriodForAcceptance == TokenBreakdownPeriod.AllTime,
             "Clicking All switches breakdown to AllTime.");
+        using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
+            "AllTime period keeps the exact same logical body height.");
 
-        // Hover AGY's spacious breakdown row in AllTime mode.
-        var agyRow = popover.BreakdownRowBoundsForAcceptance.Last(t => t.ProviderId == ExternalProviderTokenLedger.AntigravityProviderId);
-        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(agyRow.Bounds.X + 24f, agyRow.Bounds.Y + agyRow.Bounds.Height / 2f));
-        Check(popover.HoverBreakdownLabelForAcceptance is { Length: > 0 } agyTip
-            && agyTip.Contains("AGY", StringComparison.Ordinal)
-            && agyTip.Contains("<0.1%", StringComparison.Ordinal),
-            "Hovering a small-share breakdown item reports provider name and <0.1% pill readout.");
+        // All-scope view shows unified period cache bar (no per-agent rows), and hovering it shows aggregated total + cache rate clamped inside left column.
+        Check(popover.BreakdownRowBoundsForAcceptance.Count == 1
+            && popover.BreakdownRowBoundsForAcceptance[0].ProviderId.Length == 0,
+            "All-scope view replaces redundant per-agent list rows with one unified aggregated period cache bar.");
+        var allCacheBar = popover.BreakdownBarBoundsForAcceptance;
+        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(allCacheBar.Right - 10f, allCacheBar.Y + allCacheBar.Height / 2f));
+        Check(popover.HoverBreakdownLabelForAcceptance is { Length: > 0 } allTip
+            && allTip.Contains("合计", StringComparison.Ordinal)
+            && allTip.Contains("缓存", StringComparison.Ordinal),
+            "Hovering the unified period cache bar in All-scope reports aggregated total and composite cache rate.");
+        using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        var tipBounds = popover.LastHoverTooltipBoundsForAcceptance;
+        Check(tipBounds.Width > 0 && tipBounds.Left >= 13.5f && tipBounds.Right <= 286.5f,
+            "Hover tooltip stays clamped inside the left card column and never overflows into the sessions panel.");
         popover.UpdateHoverAtLogicalPoint(null);
         Check(popover.HoverBreakdownLabelForAcceptance is null,
             "Leaving the breakdown area clears the hover readout.");
 
-        // Scheme B + Single-Agent Isolation: top-bar scope pills, dedicated cache detail, and Back-to-All link.
+        // Top-bar scope pills: single-agent isolation, identical window height (no jump), Back-to-All, and drag-to-reorder.
         var scopePills = popover.ScopePillBoundsForAcceptance;
         Check(scopePills.Count >= 3 && scopePills[0].ProviderId is null,
             "Top bar exposes All plus per-agent scope pills when multiple providers exist.");
@@ -332,9 +342,11 @@ internal static class LiveMetricTests
             && popover.SelectedProviderScopeForAcceptance == ExternalProviderTokenLedger.AntigravityProviderId,
             "Clicking AGY top-bar scope pill filters the entire popover to AGY.");
         using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
+            "Switching between All and a single-agent scope keeps popover height 100% identical (zero resize jump).");
         Check(popover.SingleAgentCacheDetailVisibleForAcceptance
             && popover.BreakdownRowBoundsForAcceptance.All(t => t.ProviderId == ExternalProviderTokenLedger.AntigravityProviderId),
-            "Scoped single-agent view replaces multi-agent rows with dedicated single-agent cache detail (no other agents mixed in).");
+            "Scoped single-agent view renders dedicated single-agent cache detail (no other agents mixed in).");
         Check(popover.SessionRowCountForAcceptance == 0,
             "When scoped to AGY with Codex-only conversations, the active-sessions list filters strictly to AGY.");
         var backToAll = popover.BackToAllBoundsForAcceptance;
@@ -344,6 +356,8 @@ internal static class LiveMetricTests
             && !popover.SingleAgentCacheDetailVisibleForAcceptance,
             "Clicking Back-to-All cleanly restores the All-agent view.");
         using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
+            "Returning to All-scope keeps popover height identical.");
         Check(popover.BaselineStripBoundsForAcceptance.Width > 0,
             "Deduplicated activity card retains the compact Day avg / Week avg baseline strip.");
         Check(popover.BreakdownSummaryBoundsForAcceptance.Width > 0
@@ -359,14 +373,29 @@ internal static class LiveMetricTests
             && Math.Abs(tc - 96.22) < 0.1,
             "ComputePeriodSummary calculates exact same-period sum and input-weighted composite cache rate.");
 
-        // Hovering a long breakdown row (or rightmost heatmap cell) clamps tooltip strictly inside the left card column.
-        var claudeRow = popover.BreakdownRowBoundsForAcceptance.Last(t => t.ProviderId == ExternalProviderTokenLedger.ClaudeProviderId);
-        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(claudeRow.Bounds.Right - 10f, claudeRow.Bounds.Y + claudeRow.Bounds.Height / 2f));
+        // Drag-to-reorder provider tabs: All remains pinned at index 0, drag commits persisted order without changing selected scope.
+        string[]? persistedOrder = null;
+        popover.ProviderOrderChanged += (_, order) => persistedOrder = order;
+        var pillsBefore = popover.ScopePillBoundsForAcceptance;
+        var firstProvider = pillsBefore[1];
+        var secondProvider = pillsBefore[2];
+        var dragDown = new System.Drawing.PointF(secondProvider.Bounds.X + secondProvider.Bounds.Width / 2f, secondProvider.Bounds.Y + secondProvider.Bounds.Height / 2f);
+        var dragMove = new System.Drawing.PointF(firstProvider.Bounds.X + 2f, dragDown.Y);
+        Check(popover.SimulateScopePillDragForAcceptance(dragDown, dragMove, dragMove),
+            "Dragging a provider pill past its neighbor completes cleanly.");
+        Check(popover.SelectedProviderScopeForAcceptance is null,
+            "Dragging a provider pill reorders tabs without triggering an accidental scope switch.");
+        Check(persistedOrder is { Length: >= 2 }
+            && string.Equals(persistedOrder[0], secondProvider.ProviderId, StringComparison.Ordinal),
+            "Reordering emits the new provider order with the dragged provider moved first.");
         using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
-        var tipBounds = popover.LastHoverTooltipBoundsForAcceptance;
-        Check(tipBounds.Width > 0 && tipBounds.Left >= 13.5f && tipBounds.Right <= 286.5f,
-            "Hover tooltip stays clamped inside the left card column and never overflows into the sessions panel.");
-        popover.UpdateHoverAtLogicalPoint(null);
+        var pillsAfter = popover.ScopePillBoundsForAcceptance;
+        Check(pillsAfter[0].ProviderId is null
+            && string.Equals(pillsAfter[1].ProviderId, secondProvider.ProviderId, StringComparison.Ordinal),
+            "After drag reorder, All remains pinned at index 0 and the dragged provider renders in slot 1.");
+        Check(AppSettings.CopyUsageProviderOrder(["  AGY ", "codex", "AGY", "../bad", "grok"])
+            .SequenceEqual(["agy", "codex", "grok"], StringComparer.Ordinal),
+            "AppSettings.CopyUsageProviderOrder normalizes, deduplicates, and rejects invalid provider IDs.");
     }
     internal static void Render(string directory)
     {

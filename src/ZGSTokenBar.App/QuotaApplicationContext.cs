@@ -165,6 +165,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         };
         _bar.GlassExpandedChanged += (_, expanded) => SaveGlassExpanded(expanded);
         _bar.DockRingWindowModeChanged += (_, change) => SaveDockRingWindowMode(change.ProviderId, change.WindowMode);
+        _bar.UsageProviderOrderChanged += (_, order) => SaveUsageProviderOrder(order);
         _bar.FormClosing += BarFormClosing;
         _bar.FormClosed += (_, _) => Quit();
 

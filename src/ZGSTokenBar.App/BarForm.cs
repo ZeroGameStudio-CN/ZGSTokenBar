@@ -70,6 +70,8 @@ internal sealed partial class BarForm : Form
     private readonly Dictionary<string, byte[]> _pluginIconBytes = new(StringComparer.Ordinal);
     private Dictionary<string, MiniAreaLayout> _miniAreaLayouts;
     private string[] _miniAreaOrder;
+    private string[] _usageProviderOrder;
+    public event EventHandler<string[]>? UsageProviderOrderChanged;
     private bool _showSystemMetrics;
     private CodexAccountInfo[] _codexAccounts;
     private TaskbarMiniAreaContent[] _taskbarContentAreas = [];
@@ -196,6 +198,8 @@ internal sealed partial class BarForm : Form
         _taskbarDocked = settings.TaskbarDocked;
         _miniAreaLayouts = AppSettings.CopyMiniAreaLayouts(settings.MiniAreaLayouts);
         _miniAreaOrder = AppSettings.CopyMiniAreaOrder(settings.MiniAreaOrder);
+        _usageProviderOrder = AppSettings.CopyUsageProviderOrder(settings.UsageProviderOrder);
+        _systemUsagePopover?.SetProviderOrder(_usageProviderOrder);
         _showSystemMetrics = settings.IsPluginEnabled("zgstokenbar.metrics.system", true);
         _glassMaxRings = NormalizeGlassMax(settings.GlassDockMaxRings);
         _codexDockVisibleTiers = CodexDockTierFilter.Normalize(settings.CodexDockVisibleTiers).ToHashSet(StringComparer.Ordinal);
@@ -721,6 +725,8 @@ internal sealed partial class BarForm : Form
         _codexDockVisibleTiers = CodexDockTierFilter.Normalize(settings.CodexDockVisibleTiers).ToHashSet(StringComparer.Ordinal);
         _miniAreaLayouts = AppSettings.CopyMiniAreaLayouts(settings.MiniAreaLayouts);
         _miniAreaOrder = AppSettings.CopyMiniAreaOrder(settings.MiniAreaOrder);
+        _usageProviderOrder = AppSettings.CopyUsageProviderOrder(settings.UsageProviderOrder);
+        _systemUsagePopover?.SetProviderOrder(_usageProviderOrder);
         _showSystemMetrics = settings.IsPluginEnabled("zgstokenbar.metrics.system", true);
         _glassMaxRings = NormalizeGlassMax(settings.GlassDockMaxRings);
         _hiddenDockItems = new HashSet<string>(AppSettings.CopyHiddenDockItems(settings.HiddenDockItems), StringComparer.Ordinal);

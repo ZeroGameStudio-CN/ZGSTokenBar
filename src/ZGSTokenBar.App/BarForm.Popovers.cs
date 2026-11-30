@@ -162,7 +162,16 @@ internal sealed partial class BarForm
         if (_codexAccountsPopover?.Visible == true) HideCodexAccountsPopover();
         if (_quotaPopover?.Visible == true || _popoverTargetId is not null) HideQuotaPopover();
         if (_codexStrategyPopover?.IsOpen == true) HideCodexStrategyPopover();
-        _systemUsagePopover ??= new SystemUsagePopoverForm();
+        if (_systemUsagePopover is null)
+        {
+            _systemUsagePopover = new SystemUsagePopoverForm();
+            _systemUsagePopover.SetProviderOrder(_usageProviderOrder);
+            _systemUsagePopover.ProviderOrderChanged += (_, order) =>
+            {
+                _usageProviderOrder = AppSettings.CopyUsageProviderOrder(order);
+                UsageProviderOrderChanged?.Invoke(this, AppSettings.CopyUsageProviderOrder(_usageProviderOrder));
+            };
+        }
         _systemUsagePopover.ApplyTheme(_backgroundTheme);
         _systemUsagePopover.ShowFor(
             this,
@@ -514,6 +523,15 @@ internal sealed partial class BarForm
         }
         if (_systemUsagePopover is { Visible: true, IsClosing: false } && _hoverSystemUsage)
         {
+            if (_systemUsagePopover.IsDraggingScopePill)
+            {
+                var newEscape = escapeDown && !_popoverEscapeWasDown;
+                _popoverMouseWasDown = mouseDown;
+                _popoverEscapeWasDown = escapeDown;
+                _popoverLeaveStarted = null;
+                if (newEscape) _systemUsagePopover.CancelScopePillDrag();
+                return;
+            }
             MonitorSimplePopover(_systemUsagePopover, QuotaTargetScreenBounds(SystemUsageAnchorBounds),
                 HideSystemUsagePopover, cursor, mouseDown, escapeDown, now);
             return;

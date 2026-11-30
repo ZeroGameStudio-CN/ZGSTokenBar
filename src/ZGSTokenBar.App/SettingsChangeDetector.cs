@@ -31,6 +31,7 @@ internal static class SettingsChangeDetector
             && PluginEnabledEqual(previous.PluginEnabled, next.PluginEnabled)
             && MiniAreaLayoutsEqual(previous.MiniAreaLayouts, next.MiniAreaLayouts)
             && previous.MiniAreaOrder.SequenceEqual(next.MiniAreaOrder, StringComparer.Ordinal)
+            && previous.UsageProviderOrder.SequenceEqual(next.UsageProviderOrder, StringComparer.Ordinal)
             && previous.HiddenDockItems.SequenceEqual(next.HiddenDockItems, StringComparer.Ordinal)
             && CodexDockTierFilter.Normalize(previous.CodexDockVisibleTiers).SequenceEqual(CodexDockTierFilter.Normalize(next.CodexDockVisibleTiers))
             && string.Equals(previous.AntigravityPrimaryGroup, next.AntigravityPrimaryGroup, StringComparison.Ordinal)

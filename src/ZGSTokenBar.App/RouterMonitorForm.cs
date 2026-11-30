@@ -36,7 +36,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     private readonly ComboBox _kind = Combo(110), _outcome = Combo(110), _day = Combo(135);
     private readonly TextBox _query = new() { Width = 190, MaxLength = 160, PlaceholderText = "搜索任务或对话" };
     private readonly ToolStripMenuItem _cancel, _release, _nativeStop;
-    private readonly Button _queueCancel, _top, _up, _down, _currentMenuButton, _filterToggle, _queuePrevious, _queueNext, _historyPrevious, _historyNext;
+    private readonly Button _queueCancel, _top, _up, _down, _currentMenuButton, _filterToggle, _export, _queuePrevious, _queueNext, _historyPrevious, _historyNext;
     private readonly RouterButton _historyToday, _historyAll;
     private readonly ContextMenuStrip _currentMenu = new() { ShowImageMargin = false };
     private readonly TableLayoutPanel _root;
@@ -225,7 +225,8 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         historyLeft.Controls.Add(_historyHeading, 0, 0);
         historyLeft.Controls.Add(scopeFlow, 1, 0);
         historyLeft.Controls.Add(_historySummary, 2, 0);
-        _historyBody.Controls.Add(Header(historyLeft, Flow(_filterToggle, IconButton(RouterButtonIcon.Export, "导出 CSV", ExportAsync), _historyPrevious, _historyPage, _historyNext), 184), 0, 0);
+        _export = IconButton(RouterButtonIcon.Export, "导出 CSV", ExportAsync);
+        _historyBody.Controls.Add(Header(historyLeft, Flow(_filterToggle, _export, _historyPrevious, _historyPage, _historyNext), 184), 0, 0);
         _historyBody.Controls.Add(_historyMetrics, 0, 1);
         _historyMetrics.ZeroEditorScriptsClicked += async (_, _) => await FilterZeroEditorScriptsAsync();
         _historyMetrics.PointerTooltipChanged += (_, regionChanged) =>
@@ -423,9 +424,10 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         var projects = snapshot.ActiveProjects;
         var hasWindow = RouterMonitorClient.HasActiveEditorWindow(snapshot.View);
         var active = RouterJson.IsHex(RouterJson.Text(snapshot.View, "requestId"), 32) || hasWindow;
-        _root.RowStyles[1].Height = (active || projects.Count > 0 ? 110 : 56) * _popoverScale;
+        // Keep the top "Current" card height stable across active/idle and project switches so queue/history never jump.
+        _root.RowStyles[1].Height = 110 * _popoverScale;
         _active.Visible = projects.Count > 0;
-        _singleTask.Visible = active;
+        _singleTask.Visible = projects.Count == 0;
         _currentMenuButton.Visible = !all;
         var hadSelection = _active.CurrentCell is not null;
         for (var index = 0; index < projects.Count; index++)
@@ -457,8 +459,11 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _tips.SetToolTip(_source, owner); _source.AccessibleDescription = owner;
         var observation = Observation(snapshot.View);
         var progress = fresh ? RouterJson.Text(snapshot.View, "progressClock") : "";
-        _detail.Text = string.Join("  ·  ", new[] { progress, observation.Length == 0 ? taskHeading.Context : observation }
+        var detailText = string.Join("  ·  ", new[] { progress, observation.Length == 0 ? taskHeading.Context : observation }
             .Where(text => !string.IsNullOrWhiteSpace(text)));
+        _detail.Text = !active && projects.Count == 0 && string.IsNullOrWhiteSpace(detailText)
+            ? (fresh ? "当前无运行中任务" : "")
+            : detailText;
         _tips.SetToolTip(_detail, JoinDetails(taskHeading.Context, progress, observation));
         _tips.SetToolTip(_headline, observation);
         _tips.SetToolTip(_metrics, progress);
@@ -1232,6 +1237,9 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _historyPrevious.Enabled = _available && _historyOffset > 0;
         _historyNext.Enabled = _available && _historyOffset + _historyPageSize < _historyTotal;
         _filterToggle.Enabled = _pinned && !_controlling;
+        var canExport = _available && !_controlling && _project != RouterMonitorClient.AllProjects;
+        _export.Enabled = canExport;
+        _tips.SetToolTip(_export, _project == RouterMonitorClient.AllProjects ? "导出 CSV（请先选择单个项目）" : "导出 CSV");
         _historyToday.Enabled = _historyAll.Enabled = !_controlling;
         _projects.Enabled = !_controlling;
         _query.Enabled = _kind.Enabled = _outcome.Enabled = _day.Enabled = _pinned;
