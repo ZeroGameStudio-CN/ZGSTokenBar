@@ -28,6 +28,10 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
             detail = RouterJson.Text(snapshot.View, "task");
             waiting = snapshot.QueuedCount;
             var phase = RouterJson.Text(RouterJson.Field(snapshot.View, "currentExecution"), "phase");
+            var window = RouterJson.Field(snapshot.View, "editorWindow");
+            var hasWindow = RouterMonitorClient.HasActiveEditorWindow(snapshot.View);
+            var windowPhase = hasWindow ? RouterJson.Text(window, "phase") : "";
+            var windowManualPause = hasWindow && RouterJson.Boolean(window, "manualPause");
             project = snapshot.Projects.EnumerateArray().Where(row => RouterJson.Text(row, "key") == snapshot.ProjectKey)
                 .Select(row => RouterJson.Text(row, "name")).FirstOrDefault() ?? "Router";
             iconState = !connected ? "offline" : phase switch
@@ -36,15 +40,22 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
                 "settling" => "cleanup",
                 "running" => RouterJson.Text(snapshot.View, "progressState") switch
                 { "unconfirmed" => "unknown", "native_error" => "attention", _ => "running" },
+                _ when hasWindow => windowPhase == "blocked" ? "attention"
+                    : windowManualPause ? "waiting"
+                    : windowPhase == "running" ? "running" : "waiting",
                 _ => waiting > 0 || RouterJson.Field(snapshot.View, "waitingForEditor").ValueKind == System.Text.Json.JsonValueKind.Object ? "waiting" : "idle",
             };
-            phaseLabel = !connected ? "状态未确认" : iconState switch
-            {
-                "cleanup" => "清理", "attention" => phase == "blocked" ? "待处理" : "有错误", "waiting" => "等待", "idle" => "空闲", "unknown" => "进度未确认",
-                _ => RouterJson.Text(RouterJson.Field(snapshot.View, "currentExecution"), "kind") switch
-                { "compile" => "编译", "test" => "测试", _ => "脚本" },
-            };
-            if (connected && RouterJson.Field(snapshot.View, "currentExecution").ValueKind == System.Text.Json.JsonValueKind.Object)
+            phaseLabel = !connected ? "状态未确认" : hasWindow && string.IsNullOrEmpty(phase)
+                ? windowPhase == "blocked" ? "窗口待处理"
+                    : windowManualPause ? "维护暂停"
+                    : windowPhase == "running" ? "外部窗口" : "窗口准备"
+                : iconState switch
+                {
+                    "cleanup" => "清理", "attention" => phase == "blocked" ? "待处理" : "有错误", "waiting" => "等待", "idle" => "空闲", "unknown" => "进度未确认",
+                    _ => RouterJson.Text(RouterJson.Field(snapshot.View, "currentExecution"), "kind") switch
+                    { "compile" => "编译", "test" => "测试", _ => "脚本" },
+                };
+            if (connected && (RouterJson.Field(snapshot.View, "currentExecution").ValueKind == System.Text.Json.JsonValueKind.Object || hasWindow))
                 elapsed = RouterJson.Text(snapshot.View, "elapsed");
             if (waiting > 0) state += $" · 等待 {waiting}";
         }
@@ -57,6 +68,8 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
             phaseLabel = "状态未确认";
         }
         catch (RouterCompatibilityException error) { _seen = true; state = "接口待更新"; detail = error.Message; }
+        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+        { state = "响应超时"; detail = "监视响应超时，原任务继续运行。"; iconState = "unknown"; phaseLabel = "状态未确认"; }
         catch (Exception error) when (error is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidDataException)
         { state = "连接中断"; detail = "状态未确认，原任务继续运行。"; }
         var summary = new ContributionSummaryItem[]

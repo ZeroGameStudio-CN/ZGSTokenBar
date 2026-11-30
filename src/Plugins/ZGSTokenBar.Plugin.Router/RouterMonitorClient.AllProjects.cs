@@ -10,18 +10,33 @@ public sealed partial class RouterMonitorClient
     private sealed record Catalog(JsonElement Projects, DateTimeOffset At);
     private Catalog? _allCatalog;
 
+    public static bool HasActiveEditorWindow(JsonElement view) =>
+        RouterJson.Boolean(RouterJson.Field(view, "editorWindow"), "admissionPaused");
+
+    private static bool ProjectNeedsViewRead(JsonElement row) =>
+        RouterJson.Text(row, "mode") != "direct"
+        || RouterJson.Number(row, "pending") != 0
+        || RouterJson.Field(row, "running").ValueKind != JsonValueKind.False
+        || RouterJson.Number(row, "legacyTasks") != 0
+        || RouterJson.Text(row, "windowPhase").Length > 0;
+
+    private static bool ProjectMayHaveQueue(JsonElement row) =>
+        RouterJson.Number(row, "pending") is null or > 0
+        || (RouterJson.Text(row, "mode") is { Length: > 0 } mode && mode != "direct");
+
+    private static bool ProjectMayHaveHistory(JsonElement row) =>
+        RouterJson.Number(row, "recorded") is null or > 0
+        || RouterJson.Number(row, "pending") is null or > 0;
+
     private async Task<RouterSnapshot> AllSnapshotAsync(string instance, JsonElement projects, CancellationToken token)
     {
         // This poll's project catalog already covers idle direct queues. Keep
-        // individual reads for work, handoff, and incomplete catalog metadata.
-        var projectsToRead = projects.EnumerateArray().Where(row =>
-            RouterJson.Text(row, "mode") != "direct"
-            || RouterJson.Number(row, "pending") != 0
-            || RouterJson.Field(row, "running").ValueKind != JsonValueKind.False
-            || RouterJson.Number(row, "legacyTasks") != 0).ToArray();
+        // individual reads for work, handoff, active external windows, and incomplete catalog metadata.
+        var projectsToRead = projects.EnumerateArray().Where(ProjectNeedsViewRead).ToArray();
         var views = await MapProjectsAsync(projectsToRead, async row =>
             (Project: row, View: await ProjectViewAsync(RouterJson.Text(row, "key"), token).ConfigureAwait(false)), token).ConfigureAwait(false);
-        var active = views.Where(row => RouterJson.IsHex(RouterJson.Text(row.View, "requestId"), 32))
+        var active = views.Where(row => RouterJson.IsHex(RouterJson.Text(row.View, "requestId"), 32)
+                || HasActiveEditorWindow(row.View))
             .OrderBy(row => RouterJson.Text(row.Project, "name"), StringComparer.OrdinalIgnoreCase)
             .ThenBy(row => RouterJson.Text(row.Project, "key"), StringComparer.Ordinal)
             .Select(row => new RouterActiveProject(RouterJson.Text(row.Project, "name"), row.View)).ToArray();
@@ -31,9 +46,14 @@ public sealed partial class RouterMonitorClient
         var tone = tones.Any(value => value is "negative" or "failed" or "attention" or "danger") ? "negative"
             : tones.Any(value => value is "warning" or "cleanup") ? "warning"
             : active.Length > 0 ? "running" : queued > 0 ? "waiting" : "idle";
+        var jobCount = active.Count(item => RouterJson.IsHex(RouterJson.Text(item.View, "requestId"), 32));
+        var headline = jobCount > 0 ? $"{active.Length} 个任务"
+            : active.Length == 1 ? RouterJson.Text(active[0].View, "headline", "外部窗口")
+            : active.Length > 1 ? $"{active.Length} 个外部窗口"
+            : queued > 0 ? "等待调度" : "空闲";
         var view = Element(new JsonObject {
             ["projectKey"] = AllProjects, ["observedAt"] = observed, ["queuedCount"] = queued, ["activeCount"] = active.Length,
-            ["headline"] = active.Length > 0 ? $"{active.Length} 个任务" : queued > 0 ? "等待调度" : "空闲",
+            ["headline"] = headline,
             ["tone"] = tone, ["requestId"] = "",
         });
         return new(instance, AllProjects, projects, view, DateTimeOffset.UtcNow)
@@ -50,7 +70,8 @@ public sealed partial class RouterMonitorClient
         var projects = cached is not null && DateTimeOffset.UtcNow - cached.At < TimeSpan.FromSeconds(10)
             ? cached.Projects : await ReadAsync("api/projects", token).ConfigureAwait(false);
         if (projects.ValueKind != JsonValueKind.Array || projects.GetArrayLength() > 128) throw new InvalidDataException("Invalid project catalog.");
-        var pages = await MapProjectsAsync(projects.EnumerateArray().ToArray(), async project =>
+        var candidateProjects = projects.EnumerateArray().Where(history ? ProjectMayHaveHistory : ProjectMayHaveQueue).ToArray();
+        var pages = await MapProjectsAsync(candidateProjects, async project =>
         {
             var key = RouterJson.Text(project, "key");
             var prefix = new List<JsonElement>();
