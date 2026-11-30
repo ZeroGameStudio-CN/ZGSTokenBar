@@ -148,6 +148,11 @@ internal static class DockPolicyTests
         Check(quotaPopover.ActivateAtLogicalPoint(new PointF(row5h.Bounds.X + 10f, row5h.Bounds.Y + 5f))
             && picked == (UsageProviderIds.Codex, null),
             "Clicking the already-pinned 5h row clears the provider override back to global.");
+
+        // Clicking window chip while in Auto immediately flips to the complementary window (5h <-> 7d).
+        Check(DockRingWindowPolicy.NextModeForDisplayed(DockRingWindowPolicy.Auto, DockRingWindowPolicy.FiveHour) == DockRingWindowPolicy.SevenDay
+            && DockRingWindowPolicy.NextModeForDisplayed(DockRingWindowPolicy.Auto, DockRingWindowPolicy.SevenDay) == DockRingWindowPolicy.FiveHour,
+            "NextModeForDisplayed flips immediately to the opposite window when starting from Auto.");
     }
 
     private static Bitmap RenderSingleRing(GlassDockRing ring, int dpi)

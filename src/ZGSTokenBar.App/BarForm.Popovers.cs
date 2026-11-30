@@ -351,6 +351,7 @@ internal sealed partial class BarForm
         if (updated?.Card is not { } card || updated.Window is not { } window) return;
         var nextTarget = new MiniQuotaTarget(current.Bounds, card, window, null, updated.Logo ?? current.Logo);
         _popoverTargetId = nextTarget.Id;
+        _hoverQuotaTarget = nextTarget;
         var existingIndex = _taskbarWindowBounds.FindIndex(item => string.Equals(item.Card.Key, card.Key, StringComparison.Ordinal));
         if (existingIndex >= 0) _taskbarWindowBounds[existingIndex] = nextTarget;
         var logo = nextTarget.Logo ?? ProviderLogo(nextTarget.Card.Provider);

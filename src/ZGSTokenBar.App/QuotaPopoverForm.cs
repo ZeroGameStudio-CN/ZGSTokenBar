@@ -441,7 +441,9 @@ internal sealed partial class QuotaPopoverForm : Form
         {
             if (!_windowChipBounds.IsEmpty && _windowChipBounds.Contains(logical))
             {
-                var next = DockRingWindowPolicy.NextMode(content.EffectiveRingWindowMode);
+                var next = DockRingWindowPolicy.NextModeForDisplayed(
+                    content.EffectiveRingWindowMode,
+                    DockRingWindowPolicy.Classify(content.Window));
                 RingWindowSelected?.Invoke(this, (providerId, next));
                 return true;
             }
