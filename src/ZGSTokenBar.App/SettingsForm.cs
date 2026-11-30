@@ -193,9 +193,9 @@ internal sealed partial class SettingsForm : Form
             var currentMode = DockRingWindowPolicy.NormalizeMode(settings.DockRingWindowMode);
             var choices = new[]
             {
+                new RingWindowChoice(DockRingWindowPolicy.SevenDay, _text.IsChinese ? "7 天（7d）" : "7-day (7d)"),
                 new RingWindowChoice(DockRingWindowPolicy.Auto, _text.IsChinese ? "自动（最紧）" : "Auto (tightest)"),
                 new RingWindowChoice(DockRingWindowPolicy.FiveHour, _text.IsChinese ? "5 小时（5h）" : "5-hour (5h)"),
-                new RingWindowChoice(DockRingWindowPolicy.SevenDay, _text.IsChinese ? "7 天（7d）" : "7-day (7d)"),
             };
             foreach (var choice in choices) _dockRingWindowMode.Items.Add(choice);
             _dockRingWindowMode.SelectedItem = choices.FirstOrDefault(c => string.Equals(c.Value, currentMode, StringComparison.Ordinal)) ?? choices[0];

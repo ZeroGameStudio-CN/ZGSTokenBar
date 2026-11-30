@@ -19,17 +19,19 @@ public static class DockRingWindowPolicy
     public const string Auto = "auto";
     public const string FiveHour = "5h";
     public const string SevenDay = "7d";
+    public const string Default = SevenDay;
 
-    public static readonly string[] AllModes = [Auto, FiveHour, SevenDay];
+    public static readonly string[] AllModes = [SevenDay, Auto, FiveHour];
 
     public static string NormalizeMode(string? value)
     {
-        if (string.IsNullOrWhiteSpace(value)) return Auto;
+        if (string.IsNullOrWhiteSpace(value)) return Default;
         return value.Trim().ToLowerInvariant() switch
         {
+            "auto" => Auto,
             "5h" or "5hr" or "5hour" or "session" or "primary" => FiveHour,
             "7d" or "1w" or "week" or "weekly" => SevenDay,
-            _ => Auto,
+            _ => Default,
         };
     }
 

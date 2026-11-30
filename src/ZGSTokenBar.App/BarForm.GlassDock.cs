@@ -34,7 +34,7 @@ internal sealed partial class BarForm
     private RectangleF _glassChipBounds;
     /// <summary>When the hover timer (not a click) opened the overflow; a click right after keeps it open.</summary>
     private HashSet<string> _hiddenDockItems = new(StringComparer.Ordinal);
-    private string _dockRingWindowMode = DockRingWindowPolicy.Auto;
+    private string _dockRingWindowMode = DockRingWindowPolicy.Default;
     private Dictionary<string, string> _dockRingProviderWindowModes = new(StringComparer.OrdinalIgnoreCase);
     /// <summary>Raised when the user expands or collapses the overflow, so the state is saved.</summary>
     public event EventHandler<bool>? GlassExpandedChanged;
@@ -758,9 +758,9 @@ internal sealed partial class BarForm
         var ringMenu = new ToolStripMenuItem(_text.IsChinese ? "配额环窗口" : "Ring window");
         foreach (var (mode, label) in new[]
         {
+            (DockRingWindowPolicy.SevenDay, _text.IsChinese ? "7 天（7d）" : "7-day (7d)"),
             (DockRingWindowPolicy.Auto, _text.IsChinese ? "自动（最紧）" : "Auto (tightest)"),
             (DockRingWindowPolicy.FiveHour, _text.IsChinese ? "5 小时（5h）" : "5-hour (5h)"),
-            (DockRingWindowPolicy.SevenDay, _text.IsChinese ? "7 天（7d）" : "7-day (7d)"),
         })
         {
             var chosenMode = mode;

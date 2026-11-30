@@ -315,23 +315,29 @@ internal static class LiveMetricTests
         Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
             "AllTime period keeps the exact same logical body height.");
 
-        // All-scope view shows unified period cache bar (no per-agent rows), and hovering it shows aggregated total + cache rate clamped inside left column.
-        Check(popover.BreakdownRowBoundsForAcceptance.Count == 1
-            && popover.BreakdownRowBoundsForAcceptance[0].ProviderId.Length == 0,
-            "All-scope view replaces redundant per-agent list rows with one unified aggregated period cache bar.");
+        // Unified period cache bar omits obstructing hover tooltips (figures are already inline above/below the bar).
+        Check(popover.BreakdownRowBoundsForAcceptance.Count == 0,
+            "Unified view removes duplicate breakdown rows and obstructing cache bar hover tooltips.");
         var allCacheBar = popover.BreakdownBarBoundsForAcceptance;
         popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(allCacheBar.Right - 10f, allCacheBar.Y + allCacheBar.Height / 2f));
-        Check(popover.HoverBreakdownLabelForAcceptance is { Length: > 0 } allTip
-            && allTip.Contains("合计", StringComparison.Ordinal)
-            && allTip.Contains("缓存", StringComparison.Ordinal),
-            "Hovering the unified period cache bar in All-scope reports aggregated total and composite cache rate.");
+        Check(popover.HoverBreakdownLabelForAcceptance is null,
+            "Hovering the cache bar never pops up a redundant tooltip covering the summary row.");
+        popover.UpdateHoverAtLogicalPoint(null);
+
+        // Hovering the rightmost heatmap cell still renders a tooltip clamped strictly inside the left card column.
+        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(268f, 245f));
         using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
         var tipBounds = popover.LastHoverTooltipBoundsForAcceptance;
         Check(tipBounds.Width > 0 && tipBounds.Left >= 13.5f && tipBounds.Right <= 286.5f,
-            "Hover tooltip stays clamped inside the left card column and never overflows into the sessions panel.");
+            "Heatmap hover tooltip stays clamped inside the left card column and never overflows into the sessions panel.");
         popover.UpdateHoverAtLogicalPoint(null);
-        Check(popover.HoverBreakdownLabelForAcceptance is null,
-            "Leaving the breakdown area clears the hover readout.");
+
+        // Pinned header text ("已固定 · Esc 关闭") stays clear of the draggable scope pills without clipping.
+        using (var _ = popover.RenderForTest(breakdownContent with { Pinned = true }, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        var pinnedPills = popover.ScopePillBoundsForAcceptance;
+        Check(pinnedPills.Count >= 3 && pinnedPills[^1].Bounds.Right <= 525f,
+            "Pinned header leaves ample room for the full Esc hint without colliding with scope pills.");
+        using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
 
         // Top-bar scope pills: single-agent isolation, identical window height (no jump), Back-to-All, and drag-to-reorder.
         var scopePills = popover.ScopePillBoundsForAcceptance;
@@ -345,8 +351,8 @@ internal static class LiveMetricTests
         Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
             "Switching between All and a single-agent scope keeps popover height 100% identical (zero resize jump).");
         Check(popover.SingleAgentCacheDetailVisibleForAcceptance
-            && popover.BreakdownRowBoundsForAcceptance.All(t => t.ProviderId == ExternalProviderTokenLedger.AntigravityProviderId),
-            "Scoped single-agent view renders dedicated single-agent cache detail (no other agents mixed in).");
+            && popover.BreakdownRowBoundsForAcceptance.Count == 0,
+            "Scoped single-agent view renders dedicated single-agent cache detail without redundant hover rows.");
         Check(popover.SessionRowCountForAcceptance == 0,
             "When scoped to AGY with Codex-only conversations, the active-sessions list filters strictly to AGY.");
         var backToAll = popover.BackToAllBoundsForAcceptance;

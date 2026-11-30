@@ -149,6 +149,12 @@ internal static class DockPolicyTests
             && picked == (UsageProviderIds.Codex, null),
             "Clicking the already-pinned 5h row clears the provider override back to global.");
 
+        // Default ring window mode is 7d (weekly), while explicit Auto/5h remain selectable.
+        Check(new AppSettings().DockRingWindowMode == DockRingWindowPolicy.SevenDay
+            && DockRingWindowPolicy.NormalizeMode(null) == DockRingWindowPolicy.SevenDay
+            && DockRingWindowPolicy.NormalizeMode("auto") == DockRingWindowPolicy.Auto,
+            "Default taskbar ring window mode is 7d while explicit auto remains supported.");
+
         // Clicking window chip while in Auto immediately flips to the complementary window (5h <-> 7d).
         Check(DockRingWindowPolicy.NextModeForDisplayed(DockRingWindowPolicy.Auto, DockRingWindowPolicy.FiveHour) == DockRingWindowPolicy.SevenDay
             && DockRingWindowPolicy.NextModeForDisplayed(DockRingWindowPolicy.Auto, DockRingWindowPolicy.SevenDay) == DockRingWindowPolicy.FiveHour,

@@ -10,7 +10,7 @@ public static class CodexConversationDisplay
 
     public static IReadOnlyList<CodexConversationTurn> Select(IReadOnlyList<CodexConversationTurn> turns,
         LiveOutputRate? liveRate, DateTimeOffset now, QuotaSnapshot? quotaSnapshot = null,
-        string codexRingWindowMode = DockRingWindowPolicy.Auto)
+        string codexRingWindowMode = DockRingWindowPolicy.Default)
     {
         var rates = liveRate is { } live && now >= live.CapturedAt
             && now - live.CapturedAt <= TimeSpan.FromSeconds(15)
@@ -74,7 +74,7 @@ public static class CodexConversationDisplay
         QuotaSnapshot snapshot,
         IReadOnlyDictionary<string, string>? homeAccountIdsOverride = null,
         IReadOnlyList<string>? instanceHomesOverride = null,
-        string codexRingWindowMode = DockRingWindowPolicy.Auto)
+        string codexRingWindowMode = DockRingWindowPolicy.Default)
     {
         if (rows.Count == 0) return rows;
         var codexCards = snapshot.Cards

@@ -52,8 +52,8 @@ public sealed class AppSettings
     public string BackgroundPalette { get; set; } = DefaultBackgroundPalette;
     /// <summary>Antigravity group the bar ring follows (matched case-insensitively in the group name); "auto" = most usable.</summary>
     public string AntigravityPrimaryGroup { get; set; } = AntigravityGroups.DefaultPrimary;
-    /// <summary>Default quota window displayed on taskbar rings: "auto" (tightest), "5h", or "7d".</summary>
-    public string DockRingWindowMode { get; set; } = DockRingWindowPolicy.Auto;
+    /// <summary>Default quota window displayed on taskbar rings: "7d" (default), "auto" (tightest), or "5h".</summary>
+    public string DockRingWindowMode { get; set; } = DockRingWindowPolicy.Default;
     /// <summary>Optional per-provider ring window overrides (providerId -> "auto" | "5h" | "7d").</summary>
     public Dictionary<string, string> DockRingProviderWindowModes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string Locale { get; set; } = "zh-CN";
