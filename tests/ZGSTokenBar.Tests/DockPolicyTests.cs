@@ -56,6 +56,17 @@ internal static class DockPolicyTests
         Check(agy5h.Primary?.Id == "argon-5h" && agy5h.Secondary?.Id == "argon-7d",
             "Antigravity 5h mode stays inside the highlighted primary group.");
 
+        // Antigravity Auto mode picks the tightest window inside the highlighted group rather than candidates[0].
+        var agyAutoWindows = new UsageWindow[]
+        {
+            new("argon-5h", "Argon · 5h", 10, now.AddHours(3), TimeSpan.FromHours(5)) { Highlighted = true },
+            new("argon-7d", "Argon · 7d", 95, now.AddDays(3), TimeSpan.FromDays(7)) { Highlighted = true },
+            new("other-5h", "Other · 5h", 99, now.AddHours(2), TimeSpan.FromHours(5)) { Highlighted = false },
+        };
+        var agyAuto = DockRingWindowPolicy.SelectUsage(agyAutoWindows, DockRingWindowPolicy.Auto, scopeToHighlightedGroup: true);
+        Check(agyAuto.Primary?.Id == "argon-7d" && agyAuto.Secondary?.Id == "argon-5h",
+            "Antigravity Auto mode selects the tightest window (95% used) within the highlighted group.");
+
         // AppSettings normalization & round-trip persistence.
         var tempDir = Path.Combine(Path.GetTempPath(), $"zgstokenbar-ring-settings-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
@@ -159,6 +170,56 @@ internal static class DockPolicyTests
         Check(DockRingWindowPolicy.NextModeForDisplayed(DockRingWindowPolicy.Auto, DockRingWindowPolicy.FiveHour) == DockRingWindowPolicy.SevenDay
             && DockRingWindowPolicy.NextModeForDisplayed(DockRingWindowPolicy.Auto, DockRingWindowPolicy.SevenDay) == DockRingWindowPolicy.FiveHour,
             "NextModeForDisplayed flips immediately to the opposite window when starting from Auto.");
+
+        // Popover switchable check agrees with ring policy: null-usage windows are not switchable, while
+        // duration-less ID-classified usage windows remain switchable via projected WindowKind.
+        var null7dCard = codexCard with
+        {
+            Windows = [new("5h", 20, now.AddHours(3), TimeSpan.FromHours(5)), new("7d", null, now.AddDays(2), TimeSpan.FromDays(7))],
+        };
+        using (var _ = quotaPopover.RenderForTest(
+            popContent with { Card = null7dCard, Window = null7dCard.Windows[0] },
+            NativeText.For("zh-CN"), logo, clock, 96, now)) { }
+        Check(quotaPopover.WindowChipBoundsForAcceptance.IsEmpty && quotaPopover.WindowRowTargetsForAcceptance.Count == 0,
+            "A null-usage 7d window cannot enable dead ring-window switching controls in the popover.");
+
+        var idClassifiedProvider = new UsageProviderSnapshot("grok", "Grok", "#4cc9e0", 1, []);
+        var idClassifiedAccount = new UsageAccountSnapshot("acc", "grok@example.test", "Pro", "auth",
+            [
+                new("5h", "Session", 25, now.AddHours(3), null),
+                new("7d", "Weekly quota", 65, now.AddDays(4), null),
+            ],
+            null, null, [], UsageFreshness.Current, now, null);
+        var projectedIdCard = BarForm.UsageQuotaCardWithSelection(idClassifiedProvider, idClassifiedAccount, "Grok", DockRingWindowPolicy.SevenDay)!.Value;
+        using (var _ = quotaPopover.RenderForTest(
+            popContent with { Card = projectedIdCard.Card, Window = projectedIdCard.Window, RingProviderId = "grok" },
+            NativeText.For("zh-CN"), logo, clock, 96, now)) { }
+        Check(quotaPopover.WindowChipBoundsForAcceptance.Width > 0 && quotaPopover.WindowRowTargetsForAcceptance.Count == 2,
+            "Duration-less usage windows classified by ID retain WindowKind so popover switching matches the dual-ring dock.");
+
+        // Saving Settings preserves live non-dialog UsageProviderOrder, DockRingProviderWindowModes, and unedited DockRingWindowMode.
+        var dialogResult = new AppSettings
+        {
+            DockRingWindowMode = DockRingWindowPolicy.SevenDay,
+            UsageProviderOrder = ["codex", "agy"],
+            DockRingProviderWindowModes = new Dictionary<string, string> { ["codex"] = "7d" },
+        };
+        var liveNow = new AppSettings
+        {
+            DockRingWindowMode = DockRingWindowPolicy.FiveHour,
+            UsageProviderOrder = ["grok", "codex", "agy"],
+            DockRingProviderWindowModes = new Dictionary<string, string> { ["claude"] = "5h" },
+        };
+        QuotaApplicationContext.MergeLiveNonDialogSettings(dialogResult, liveNow, preserveDockRingWindowMode: true);
+        Check(dialogResult.DockRingWindowMode == DockRingWindowPolicy.FiveHour
+            && dialogResult.UsageProviderOrder.SequenceEqual(["grok", "codex", "agy"], StringComparer.Ordinal)
+            && dialogResult.DockRingProviderWindowModes.Count == 1
+            && dialogResult.DockRingProviderWindowModes["claude"] == DockRingWindowPolicy.FiveHour,
+            "Saving unrelated Settings edits preserves live dock ring mode, per-provider overrides, and tab order.");
+        var editedDialogResult = new AppSettings { DockRingWindowMode = DockRingWindowPolicy.Auto };
+        QuotaApplicationContext.MergeLiveNonDialogSettings(editedDialogResult, liveNow, preserveDockRingWindowMode: false);
+        Check(editedDialogResult.DockRingWindowMode == DockRingWindowPolicy.Auto,
+            "Explicitly editing DockRingWindowMode inside Settings still applies the chosen value.");
     }
 
     private static Bitmap RenderSingleRing(GlassDockRing ring, int dpi)

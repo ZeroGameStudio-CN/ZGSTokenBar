@@ -167,6 +167,9 @@ public sealed class ExternalProviderTokenLedger
     private readonly IUsageEnvironment _environment;
     private readonly object _sync = new();
     private ExternalProviderTokenState? _state;
+    private volatile ExternalProviderTokenSummary? _cachedSummary;
+    private volatile bool _stateLoaded;
+    private bool _dirty;
 
     public ExternalProviderTokenLedger(string dataDirectory)
         : this(dataDirectory, UsagePaths.Current(), ProcessUsageEnvironment.Instance)
@@ -182,10 +185,14 @@ public sealed class ExternalProviderTokenLedger
 
     public ExternalProviderTokenSummary? Snapshot()
     {
+        if (_stateLoaded) return _cachedSummary;
         lock (_sync)
         {
             var state = EnsureStateLoaded();
-            return Summarize(state);
+            var summary = Summarize(state);
+            _cachedSummary = summary;
+            _stateLoaded = true;
+            return summary;
         }
     }
 
@@ -198,12 +205,6 @@ public sealed class ExternalProviderTokenLedger
             var changed = false;
 
             var discovered = DiscoverSourceFiles(cancellationToken);
-            foreach (var stalePath in discovered.SupersededPaths)
-            {
-                if (files.Remove(stalePath))
-                    changed = true;
-            }
-
             foreach (var source in discovered.Sources)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -211,7 +212,12 @@ public sealed class ExternalProviderTokenLedger
                 try
                 {
                     info = new FileInfo(source.Path);
-                    if (!info.Exists || info.Length <= 0) continue;
+                    if (!info.Exists || info.Length <= 0)
+                    {
+                        if (source.FallbackSource is { } fallbackEmpty)
+                            changed |= RefreshSingleSource(fallbackEmpty, files, cancellationToken);
+                        continue;
+                    }
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
@@ -225,33 +231,22 @@ public sealed class ExternalProviderTokenLedger
                     && cached.Length == length
                     && cached.LastWriteUtcTicks == ticks)
                 {
+                    if (source.SupersedesPath is { } supersededCached && files.Remove(supersededCached))
+                        changed = true;
                     continue;
                 }
 
-                if (!TryParseSourceFile(source, info, out var byDay, out var byDayCache))
+                files.TryGetValue(source.Path, out var previousEntry);
+                if (!TryParseSourceFile(source, info, previousEntry, out var byDay, out var byDayCache))
+                {
+                    if (source.FallbackSource is { } fallbackBroken)
+                        changed |= RefreshSingleSource(fallbackBroken, files, cancellationToken);
                     continue;
-
-                var dayStrings = new Dictionary<string, long>(byDay.Count, StringComparer.Ordinal);
-                foreach (var pair in byDay)
-                {
-                    if (pair.Value <= 0) continue;
-                    dayStrings[pair.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)] = pair.Value;
                 }
 
-                Dictionary<string, ExternalProviderDayCache>? cacheStrings = null;
-                if (byDayCache.Count > 0)
-                {
-                    cacheStrings = new Dictionary<string, ExternalProviderDayCache>(byDayCache.Count, StringComparer.Ordinal);
-                    foreach (var pair in byDayCache)
-                    {
-                        if (!pair.Value.HasInput) continue;
-                        cacheStrings[pair.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)] =
-                            new ExternalProviderDayCache(pair.Value.InputTokens, pair.Value.CachedReadTokens, pair.Value.CacheWriteTokens);
-                    }
-                    if (cacheStrings.Count == 0) cacheStrings = null;
-                }
-
-                files[source.Path] = new ExternalProviderTokenFileEntry(source.Provider, length, ticks, dayStrings, cacheStrings);
+                StoreParsedSource(source, length, ticks, byDay, byDayCache, files);
+                if (source.SupersedesPath is { } supersededPath)
+                    files.Remove(supersededPath);
                 changed = true;
             }
 
@@ -259,12 +254,87 @@ public sealed class ExternalProviderTokenLedger
             {
                 var nextState = new ExternalProviderTokenState(CurrentSchemaVersion, now, files);
                 _state = nextState;
-                TryPersistState(nextState);
+                _dirty = true;
                 state = nextState;
             }
 
-            return Summarize(state);
+            if (_dirty)
+            {
+                if (TryPersistState(state))
+                    _dirty = false;
+            }
+
+            var summary = Summarize(state);
+            _cachedSummary = summary;
+            _stateLoaded = true;
+            return summary;
         }
+    }
+
+    private static bool RefreshSingleSource(
+        SourceFile source,
+        Dictionary<string, ExternalProviderTokenFileEntry> files,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        FileInfo info;
+        try
+        {
+            info = new FileInfo(source.Path);
+            if (!info.Exists || info.Length <= 0) return false;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+
+        var length = info.Length;
+        var ticks = info.LastWriteTimeUtc.Ticks;
+        if (files.TryGetValue(source.Path, out var cached)
+            && string.Equals(cached.Provider, source.Provider, StringComparison.Ordinal)
+            && cached.Length == length
+            && cached.LastWriteUtcTicks == ticks)
+        {
+            return false;
+        }
+
+        files.TryGetValue(source.Path, out var previousEntry);
+        if (!TryParseSourceFile(source, info, previousEntry, out var byDay, out var byDayCache))
+            return false;
+
+        StoreParsedSource(source, length, ticks, byDay, byDayCache, files);
+        return true;
+    }
+
+    private static void StoreParsedSource(
+        SourceFile source,
+        long length,
+        long ticks,
+        Dictionary<DateOnly, long> byDay,
+        Dictionary<DateOnly, TokenCacheCounters> byDayCache,
+        Dictionary<string, ExternalProviderTokenFileEntry> files)
+    {
+        var dayStrings = new Dictionary<string, long>(byDay.Count, StringComparer.Ordinal);
+        foreach (var pair in byDay)
+        {
+            if (pair.Value <= 0) continue;
+            dayStrings[pair.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)] = pair.Value;
+        }
+
+        Dictionary<string, ExternalProviderDayCache>? cacheStrings = null;
+        if (byDayCache.Count > 0)
+        {
+            cacheStrings = new Dictionary<string, ExternalProviderDayCache>(byDayCache.Count, StringComparer.Ordinal);
+            foreach (var pair in byDayCache)
+            {
+                if (!pair.Value.HasInput) continue;
+                cacheStrings[pair.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)] =
+                    new ExternalProviderDayCache(pair.Value.InputTokens, pair.Value.CachedReadTokens, pair.Value.CacheWriteTokens);
+            }
+            if (cacheStrings.Count == 0) cacheStrings = null;
+        }
+
+        files[source.Path] = new ExternalProviderTokenFileEntry(source.Provider, length, ticks, dayStrings, cacheStrings);
     }
 
     private ExternalProviderTokenState EnsureStateLoaded()
@@ -305,18 +375,20 @@ public sealed class ExternalProviderTokenLedger
         }
     }
 
-    private void TryPersistState(ExternalProviderTokenState state)
+    private bool TryPersistState(ExternalProviderTokenState state)
     {
         try
         {
             using var writeLock = CredentialSupport.AcquireWriteLockFor(_path);
-            if (writeLock is null) return;
+            if (writeLock is null) return false;
             CredentialSupport.AtomicWriteLockedStream(_path, stream =>
                 JsonSerializer.Serialize(stream, state, ExternalProviderTokenJsonContext.Default.ExternalProviderTokenState));
+            return true;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            // Keep updated in-memory summary if another writer momentarily holds the lock.
+            // Keep dirty flag set so the next refresh retries persistence even if file stats are unchanged.
+            return false;
         }
     }
 
@@ -407,7 +479,12 @@ public sealed class ExternalProviderTokenLedger
         };
     }
 
-    private sealed record SourceFile(string Provider, string Path, SourceKind Kind);
+    private sealed record SourceFile(
+        string Provider,
+        string Path,
+        SourceKind Kind,
+        string? SupersedesPath = null,
+        SourceFile? FallbackSource = null);
 
     private enum SourceKind
     {
@@ -417,12 +494,11 @@ public sealed class ExternalProviderTokenLedger
         ClaudeJsonl,
     }
 
-    private sealed record DiscoveryResult(List<SourceFile> Sources, List<string> SupersededPaths);
+    private sealed record DiscoveryResult(List<SourceFile> Sources);
 
     private DiscoveryResult DiscoverSourceFiles(CancellationToken cancellationToken)
     {
         var sources = new List<SourceFile>();
-        var superseded = new List<string>();
 
         // 1. Antigravity: <agyRoot>/brain/<conv>/.system_generated/logs/transcript.jsonl (never transcript_full.jsonl).
         var agyRoot = NonEmpty(_environment.Get("ANTIGRAVITY_DATA_DIR"))
@@ -449,6 +525,7 @@ public sealed class ExternalProviderTokenLedger
         }
 
         // 2. Grok CLI: <grokRoot>/sessions/**/usage.json (preferred) else updates.jsonl (never both in one session dir).
+        // Eviction happens atomically only after the active sibling parses cleanly, symmetrically in both directions.
         var grokRoot = NonEmpty(_environment.Get("GROK_HOME"))
             ?? (string.IsNullOrWhiteSpace(_paths.Home) ? null : Path.Combine(_paths.Home, ".grok"));
         if (!string.IsNullOrWhiteSpace(grokRoot))
@@ -462,12 +539,20 @@ public sealed class ExternalProviderTokenLedger
                 var hasUpdates = SafeFileExists(updatesPath);
                 if (hasUsage)
                 {
-                    sources.Add(new SourceFile(GrokProviderId, Path.GetFullPath(usagePath), SourceKind.GrokUsageJson));
-                    superseded.Add(Path.GetFullPath(updatesPath));
+                    var fullUsage = Path.GetFullPath(usagePath);
+                    var fullUpdates = Path.GetFullPath(updatesPath);
+                    var fallback = hasUpdates
+                        ? new SourceFile(GrokProviderId, fullUpdates, SourceKind.GrokUpdatesJsonl)
+                        : null;
+                    sources.Add(new SourceFile(GrokProviderId, fullUsage, SourceKind.GrokUsageJson, fullUpdates, fallback));
                 }
                 else if (hasUpdates)
                 {
-                    sources.Add(new SourceFile(GrokProviderId, Path.GetFullPath(updatesPath), SourceKind.GrokUpdatesJsonl));
+                    sources.Add(new SourceFile(
+                        GrokProviderId,
+                        Path.GetFullPath(updatesPath),
+                        SourceKind.GrokUpdatesJsonl,
+                        Path.GetFullPath(usagePath)));
                 }
             }
         }
@@ -494,7 +579,7 @@ public sealed class ExternalProviderTokenLedger
             }
         }
 
-        return new DiscoveryResult(sources, superseded);
+        return new DiscoveryResult(sources);
     }
 
     private static IEnumerable<string> EnumerateDirectoriesSafe(string root, CancellationToken cancellationToken)
@@ -538,6 +623,7 @@ public sealed class ExternalProviderTokenLedger
     private static bool TryParseSourceFile(
         SourceFile source,
         FileInfo info,
+        ExternalProviderTokenFileEntry? previousEntry,
         out Dictionary<DateOnly, long> byDay,
         out Dictionary<DateOnly, TokenCacheCounters> byDayCache)
     {
@@ -549,7 +635,7 @@ public sealed class ExternalProviderTokenLedger
             return source.Kind switch
             {
                 SourceKind.AgyTranscript => ParseAgyTranscript(source.Path, fallbackDay, byDay, byDayCache),
-                SourceKind.GrokUsageJson => ParseGrokUsageJson(source.Path, info.Length, fallbackDay, byDay, byDayCache),
+                SourceKind.GrokUsageJson => ParseGrokUsageJson(source.Path, info.Length, fallbackDay, previousEntry, byDay, byDayCache),
                 SourceKind.GrokUpdatesJsonl => ParseGrokUpdatesJsonl(source.Path, fallbackDay, byDay, byDayCache),
                 SourceKind.ClaudeJsonl => ParseClaudeJsonl(source.Path, fallbackDay, byDay, byDayCache),
                 _ => false,
@@ -606,6 +692,7 @@ public sealed class ExternalProviderTokenLedger
         string path,
         long length,
         DateOnly fallbackDay,
+        ExternalProviderTokenFileEntry? previousEntry,
         Dictionary<DateOnly, long> byDay,
         Dictionary<DateOnly, TokenCacheCounters> byDayCache)
     {
@@ -618,6 +705,7 @@ public sealed class ExternalProviderTokenLedger
         var updatedDay = ParseLocalDate(root, "updatedAt", fallbackDay);
         long turnsSum = 0;
         TokenCacheCounters turnsCache = default;
+        var hasDatedTurns = false;
 
         if (root.TryGetProperty("turns", out var turns) && turns.ValueKind == JsonValueKind.Array)
         {
@@ -626,6 +714,7 @@ public sealed class ExternalProviderTokenLedger
                 if (turn.ValueKind != JsonValueKind.Object) continue;
                 ReadGrokUsageObject(turn, out var turnTokens, out var turnCache);
                 if (turnTokens <= 0) continue;
+                hasDatedTurns = true;
                 var day = ParseLocalDate(turn, "endedAt", ParseLocalDate(turn, "startedAt", updatedDay));
                 AddDay(byDay, day, turnTokens);
                 turnsSum = TokenActivityView.SaturatingAdd(turnsSum, turnTokens);
@@ -641,13 +730,96 @@ public sealed class ExternalProviderTokenLedger
         {
             ReadGrokUsageObject(session, out var sessionTotal, out var sessionCache);
             if (sessionTotal > turnsSum)
-                AddDay(byDay, updatedDay, sessionTotal - turnsSum);
-            if (sessionCache.InputTokens > turnsCache.InputTokens)
             {
-                var deltaIn = sessionCache.InputTokens - turnsCache.InputTokens;
-                var deltaRead = Math.Min(deltaIn, Math.Max(0, sessionCache.CachedReadTokens - turnsCache.CachedReadTokens));
-                var deltaWrite = Math.Min(deltaIn, Math.Max(0, sessionCache.CacheWriteTokens - turnsCache.CacheWriteTokens));
-                AddDayCache(byDayCache, updatedDay, NormalizeCacheCounters(deltaIn, deltaRead, deltaWrite));
+                var residual = sessionTotal - turnsSum;
+                long preservedEarlier = 0;
+                if (!hasDatedTurns && previousEntry?.ByDay is { Count: > 0 } prevDays)
+                {
+                    var earlierBuckets = new List<(DateOnly Day, long Tokens)>();
+                    foreach (var pair in prevDays)
+                    {
+                        if (pair.Value <= 0) continue;
+                        if (!DateOnly.TryParseExact(pair.Key, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var prevDay))
+                            continue;
+                        if (prevDay < updatedDay)
+                        {
+                            earlierBuckets.Add((prevDay, pair.Value));
+                            preservedEarlier = TokenActivityView.SaturatingAdd(preservedEarlier, pair.Value);
+                        }
+                    }
+                    if (preservedEarlier > 0 && preservedEarlier <= residual)
+                    {
+                        foreach (var (prevDay, prevTokens) in earlierBuckets)
+                            AddDay(byDay, prevDay, prevTokens);
+                        residual -= preservedEarlier;
+                    }
+                }
+                if (residual > 0)
+                    AddDay(byDay, updatedDay, residual);
+            }
+
+            if (sessionCache.HasInput)
+            {
+                if (sessionCache.InputTokens > turnsCache.InputTokens)
+                {
+                    var deltaIn = sessionCache.InputTokens - turnsCache.InputTokens;
+                    var deltaRead = Math.Min(deltaIn, Math.Max(0, sessionCache.CachedReadTokens - turnsCache.CachedReadTokens));
+                    var deltaWrite = Math.Min(deltaIn, Math.Max(0, sessionCache.CacheWriteTokens - turnsCache.CacheWriteTokens));
+                    if (!hasDatedTurns && previousEntry?.ByDayCache is { Count: > 0 } prevCacheDays)
+                    {
+                        TokenCacheCounters earlierCacheSum = default;
+                        var earlierCacheBuckets = new List<(DateOnly Day, TokenCacheCounters Cache)>();
+                        foreach (var pair in prevCacheDays)
+                        {
+                            if (pair.Value is null || pair.Value.InputTokens <= 0) continue;
+                            if (!DateOnly.TryParseExact(pair.Key, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var prevDay))
+                                continue;
+                            if (prevDay < updatedDay)
+                            {
+                                var norm = NormalizeCacheCounters(pair.Value.InputTokens, pair.Value.CachedReadTokens, pair.Value.CacheWriteTokens);
+                                if (!norm.HasInput) continue;
+                                earlierCacheBuckets.Add((prevDay, norm));
+                                earlierCacheSum = earlierCacheSum.Add(norm);
+                            }
+                        }
+                        if (earlierCacheSum.HasInput && earlierCacheSum.InputTokens <= deltaIn)
+                        {
+                            foreach (var (prevDay, prevCache) in earlierCacheBuckets)
+                                AddDayCache(byDayCache, prevDay, prevCache);
+                            deltaIn -= earlierCacheSum.InputTokens;
+                            deltaRead = Math.Min(deltaIn, Math.Max(0, deltaRead - earlierCacheSum.CachedReadTokens));
+                            deltaWrite = Math.Min(deltaIn, Math.Max(0, deltaWrite - earlierCacheSum.CacheWriteTokens));
+                        }
+                    }
+                    if (deltaIn > 0)
+                        AddDayCache(byDayCache, updatedDay, NormalizeCacheCounters(deltaIn, deltaRead, deltaWrite));
+                }
+                else if (sessionCache.InputTokens == turnsCache.InputTokens
+                    && (sessionCache.CachedReadTokens > turnsCache.CachedReadTokens
+                        || sessionCache.CacheWriteTokens > turnsCache.CacheWriteTokens)
+                    && byDayCache.Count > 0)
+                {
+                    // Session summary carries fuller cache read/write counts than per-turn entries;
+                    // distribute the missing cache delta onto recorded day buckets without exceeding each day's input.
+                    var extraRead = Math.Max(0L, sessionCache.CachedReadTokens - turnsCache.CachedReadTokens);
+                    var extraWrite = Math.Max(0L, sessionCache.CacheWriteTokens - turnsCache.CacheWriteTokens);
+                    foreach (var day in byDayCache.Keys.OrderByDescending(d => d).ToArray())
+                    {
+                        if (extraRead == 0 && extraWrite == 0) break;
+                        var current = byDayCache[day];
+                        var addRead = Math.Min(extraRead, Math.Max(0L, current.InputTokens - current.CachedReadTokens));
+                        var addWrite = Math.Min(extraWrite, Math.Max(0L, current.InputTokens - current.CacheWriteTokens));
+                        if (addRead > 0 || addWrite > 0)
+                        {
+                            byDayCache[day] = NormalizeCacheCounters(
+                                current.InputTokens,
+                                TokenActivityView.SaturatingAdd(current.CachedReadTokens, addRead),
+                                TokenActivityView.SaturatingAdd(current.CacheWriteTokens, addWrite));
+                            extraRead -= addRead;
+                            extraWrite -= addWrite;
+                        }
+                    }
+                }
             }
         }
 
@@ -758,15 +930,15 @@ public sealed class ExternalProviderTokenLedger
 
     private static void ReadGrokUsageObject(JsonElement obj, out long total, out TokenCacheCounters cache)
     {
-        TryReadNonNegativeInt64(obj, "inputTokens", out var input);
+        var hasInput = TryReadNonNegativeInt64(obj, "inputTokens", out var input);
         TryReadNonNegativeInt64(obj, "outputTokens", out var output);
         TryReadNonNegativeInt64(obj, "cachedReadTokens", out var cacheRead);
         TryReadNonNegativeInt64(obj, "cacheCreationTokens", out var cacheWrite);
         if (!TryReadNonNegativeInt64(obj, "totalTokens", out total))
             total = TokenActivityView.SaturatingAdd(input, output);
-        if (input == 0 && total > output)
-            input = total - output;
-        cache = input > 0 && cacheRead <= input
+        // Only record cache counters when inputTokens was actually reported; a totalTokens-only
+        // record lacks input/cache fields and must not fabricate a measured 0% cache hit rate.
+        cache = hasInput && input > 0 && cacheRead <= input
             ? NormalizeCacheCounters(input, cacheRead, cacheWrite <= input ? cacheWrite : 0)
             : default;
     }
@@ -929,7 +1101,9 @@ public static class MultiProviderTokenAggregator
                 }
             }
 
-            var codexToday = Math.Max(0, codex.TodayTokens);
+            var codexTodayFresh = codex.CapturedAt == DateTimeOffset.MinValue
+                || DateOnly.FromDateTime(codex.CapturedAt.ToLocalTime().Date) >= today;
+            var codexToday = codexTodayFresh ? Math.Max(0, codex.TodayTokens) : 0;
             if (codexToday > codexByDay.GetValueOrDefault(today))
                 codexByDay[today] = codexToday;
         }
@@ -955,11 +1129,15 @@ public static class MultiProviderTokenAggregator
 
         var weekStart = TokenActivityCalendar.StartMonday(today, 1);
         var thirtyDaysStart = today.AddDays(-29);
+        var codexCapturedTodayOrLater = codex is not null
+            && (codex.CapturedAt == DateTimeOffset.MinValue
+                || DateOnly.FromDateTime(codex.CapturedAt.ToLocalTime().Date) >= today);
 
         TokenCacheCounters CodexTodayCache()
         {
             var activityToday = codexCacheByDay.GetValueOrDefault(today);
-            if (codex?.TodayInputTokens is > 0
+            if (codexCapturedTodayOrLater
+                && codex?.TodayInputTokens is > 0
                 && codex.TodayCachedInputTokens is >= 0
                 && codex.TodayCachedInputTokens <= codex.TodayInputTokens)
             {
@@ -1007,10 +1185,10 @@ public static class MultiProviderTokenAggregator
                 if (start == today && end == today) return CodexTodayCache();
                 var summed = SumCacheRange(codexCacheByDay, start, end);
                 if (start == thirtyDaysStart && end == today
-                    && !summed.HasInput
                     && codex?.Last30DaysSpend is { InputTokens: > 0 } spend
                     && spend.CachedInputTokens >= 0
-                    && spend.CachedInputTokens <= spend.InputTokens)
+                    && spend.CachedInputTokens <= spend.InputTokens
+                    && spend.InputTokens > summed.InputTokens)
                 {
                     return new TokenCacheCounters(spend.InputTokens, spend.CachedInputTokens, Math.Max(0, spend.CacheWriteInputTokens));
                 }
@@ -1020,6 +1198,24 @@ public static class MultiProviderTokenAggregator
             if (external is not null && external.ByProviderDayCache.TryGetValue(providerId, out var dayCaches))
                 return SumCacheRange(dayCaches, start, end);
             return default;
+        }
+
+        long ProviderSingleDayTokens(string providerId, DateOnly date)
+        {
+            if (string.Equals(providerId, ExternalProviderTokenLedger.CodexProviderId, StringComparison.Ordinal))
+                return codexByDay.GetValueOrDefault(date);
+            return external is not null && external.ByProviderDay.TryGetValue(providerId, out var days)
+                ? days.GetValueOrDefault(date)
+                : 0;
+        }
+
+        TokenCacheCounters ProviderSingleDayCache(string providerId, DateOnly date)
+        {
+            if (string.Equals(providerId, ExternalProviderTokenLedger.CodexProviderId, StringComparison.Ordinal))
+                return date == today ? CodexTodayCache() : codexCacheByDay.GetValueOrDefault(date);
+            return external is not null && external.ByProviderDayCache.TryGetValue(providerId, out var dayCaches)
+                ? dayCaches.GetValueOrDefault(date)
+                : default;
         }
 
         long ProviderAllTimeTokens(string providerId)
@@ -1123,7 +1319,7 @@ public static class MultiProviderTokenAggregator
         var dailyProviderShares = new Dictionary<DateOnly, IReadOnlyList<ProviderTokenShare>>();
         for (var date = activity.StartMonday; date <= today; date = date.AddDays(1))
         {
-            var shares = BuildShares(id => ProviderWindowTokens(id, date, date), id => ProviderWindowCache(id, date, date));
+            var shares = BuildShares(id => ProviderSingleDayTokens(id, date), id => ProviderSingleDayCache(id, date));
             if (shares.Count > 0) dailyProviderShares[date] = shares;
         }
 

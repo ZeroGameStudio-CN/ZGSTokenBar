@@ -10,6 +10,13 @@ namespace ZGSTokenBar.App;
 /// <summary>Settings form state ⇄ AppSettings: building, copying and comparing the editable settings.</summary>
 internal sealed partial class SettingsForm
 {
+    /// <summary>True only when the user explicitly changed the global ring window mode selector in this dialog.</summary>
+    internal bool DockRingWindowModeEdited =>
+        !string.Equals(
+            DockRingWindowPolicy.NormalizeMode(_original.DockRingWindowMode),
+            DockRingWindowPolicy.NormalizeMode((_dockRingWindowMode.SelectedItem as RingWindowChoice)?.Value ?? _original.DockRingWindowMode),
+            StringComparison.Ordinal);
+
     /// <summary>Hidden ids: items switched off here, plus hidden ids not listed (e.g. a disabled provider).</summary>
     private string[] BuildHiddenDockItems()
     {

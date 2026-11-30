@@ -262,7 +262,12 @@ internal sealed class SystemUsagePopoverForm : Form
         BackColor = content.LiveRates ? GraphitePopoverSurface : UiTokens.CardSurface;
         _capturedAt = _text.SystemUsageCapturedAt(snapshot.CapturedAt);
         if (_breakdownBarBounds.Width > 0) RebuildBreakdownHitTargets();
-        if (content.LiveRates && _rateBarBounds.Width > 0) RebuildRateBreakdownBarHitTargets();
+        if (content.LiveRates && _rateBarBounds.Width > 0)
+        {
+            RebuildRateBreakdownBarHitTargets();
+            if (_hoverLogicalPoint is { } hoverPt && _hoverRateBreakdownLabel is not null)
+                UpdateHoverAtLogicalPoint(hoverPt);
+        }
         Invalidate();
     }
 
@@ -370,16 +375,24 @@ internal sealed class SystemUsagePopoverForm : Form
         Invalidate();
     }
 
-    private int ComputeDragTargetProviderIndex(float logicalX)
+    private int ComputeDragTargetProviderIndex(string dragId, float logicalX)
     {
         var providerPills = _scopePillTargets.Where(t => t.ProviderId is not null).ToList();
         if (providerPills.Count <= 1) return 0;
+        var currentIdx = providerPills.FindIndex(p => string.Equals(p.ProviderId, dragId, StringComparison.Ordinal));
+        if (currentIdx >= 0
+            && logicalX >= providerPills[currentIdx].Bounds.Left
+            && logicalX <= providerPills[currentIdx].Bounds.Right)
+        {
+            return currentIdx;
+        }
         var target = 0;
         for (var i = 0; i < providerPills.Count; i++)
         {
+            if (i == currentIdx) continue;
             var pill = providerPills[i];
             if (logicalX > pill.Bounds.X + pill.Bounds.Width / 2f)
-                target = i;
+                target++;
         }
         return Math.Clamp(target, 0, providerPills.Count - 1);
     }
@@ -404,10 +417,11 @@ internal sealed class SystemUsagePopoverForm : Form
 
     private TokenActivityView? EffectiveActivityView()
     {
-        if (_selectedProviderId is { } id
-            && _content?.Aggregated?.ByProvider.TryGetValue(id, out var provider) == true)
+        if (_selectedProviderId is { } id)
         {
-            return provider.Activity;
+            return _content?.Aggregated?.ByProvider.TryGetValue(id, out var provider) == true
+                ? provider.Activity
+                : null;
         }
         return _content?.Activity;
     }
@@ -736,7 +750,7 @@ internal sealed class SystemUsagePopoverForm : Form
         if (_dragActive)
         {
             _hoverLogicalPoint = logicalPoint;
-            var targetIdx = ComputeDragTargetProviderIndex(logicalPoint.X);
+            var targetIdx = ComputeDragTargetProviderIndex(dragId, logicalPoint.X);
             MoveProviderInOrder(dragId, targetIdx);
             Invalidate();
         }
@@ -1243,6 +1257,7 @@ internal sealed class SystemUsagePopoverForm : Form
         }
         else
         {
+            _allScopeBarSegmentCount = 0;
             _breakdownPeriodBounds = RectangleF.Empty;
             _breakdownSummaryBounds = RectangleF.Empty;
             _breakdownBarBounds = RectangleF.Empty;
@@ -1750,7 +1765,7 @@ internal sealed class SystemUsagePopoverForm : Form
             if (item.InputTokens is > 0 and var inp)
             {
                 input = long.MaxValue - input < inp ? long.MaxValue : input + inp;
-                var r = Math.Max(0L, item.CacheReadTokens ?? 0L);
+                var r = Math.Min(inp, Math.Max(0L, item.CacheReadTokens ?? 0L));
                 var w = Math.Min(Math.Max(0L, item.CacheWriteTokens ?? 0L), Math.Max(0L, inp - r));
                 read = long.MaxValue - read < r ? long.MaxValue : read + r;
                 write = long.MaxValue - write < w ? long.MaxValue : write + w;
@@ -1826,24 +1841,18 @@ internal sealed class SystemUsagePopoverForm : Form
                 if (write > 0) segs.Add((write, writeColor));
                 if (uncached > 0) segs.Add((uncached, missColor));
 
-                if (segs.Count > 0)
+                var laidOut = LayoutProportionalBar(_breakdownBarBounds, segs);
+                if (laidOut.Count > 0)
                 {
                     var state = graphics.Save();
                     var smoothing = graphics.SmoothingMode;
                     graphics.SmoothingMode = SmoothingMode.AntiAlias;
                     using (var clipPath = RoundedRectangle(_breakdownBarBounds, 2.5f))
                         graphics.SetClip(clipPath);
-                    var gap = segs.Count > 1 ? 1.5f : 0f;
-                    var usable = Math.Max(1f, w - (segs.Count - 1) * gap);
-                    var cursorX = x;
-                    for (var i = 0; i < segs.Count; i++)
+                    foreach (var (segColor, segRect) in laidOut)
                     {
-                        var segW = i == segs.Count - 1
-                            ? Math.Max(2f, _breakdownBarBounds.Right - cursorX)
-                            : Math.Max(3f, (float)(usable * (segs[i].Value / (double)input)));
-                        using var segBrush = new SolidBrush(segs[i].Color);
-                        graphics.FillRectangle(segBrush, cursorX, _breakdownBarBounds.Y, segW, _breakdownBarBounds.Height);
-                        cursorX += segW + gap;
+                        using var segBrush = new SolidBrush(segColor);
+                        graphics.FillRectangle(segBrush, segRect);
                     }
                     graphics.SmoothingMode = smoothing;
                     graphics.Restore(state);
@@ -1991,13 +2000,68 @@ internal sealed class SystemUsagePopoverForm : Form
         }
     }
 
-    private static string FormatCompactSharePercent(double sharePercent, int providerCount)
+    internal static IReadOnlyList<(Color Color, RectangleF Rect)> LayoutProportionalBar(
+        RectangleF barBounds,
+        IReadOnlyList<(long Value, Color Color)> segments)
+    {
+        if (segments.Count == 0 || barBounds.Width <= 0 || barBounds.Height <= 0) return [];
+        double total = 0;
+        for (var i = 0; i < segments.Count; i++)
+            total += Math.Max(0d, segments[i].Value);
+        if (total <= 0) return [];
+
+        var count = segments.Count;
+        var gap = count > 1 ? 1.5f : 0f;
+        var usable = Math.Max(1f, barBounds.Width - (count - 1) * gap);
+        var minWidth = count > 1 ? Math.Min(3f, usable / count) : usable;
+
+        var widths = new float[count];
+        var deficit = 0f;
+        var spareCapacity = 0f;
+        for (var i = 0; i < count; i++)
+        {
+            var raw = (float)(usable * (Math.Max(0d, segments[i].Value) / total));
+            if (raw < minWidth)
+            {
+                deficit += minWidth - raw;
+                widths[i] = minWidth;
+            }
+            else
+            {
+                spareCapacity += raw - minWidth;
+                widths[i] = raw;
+            }
+        }
+        if (deficit > 0 && spareCapacity > 0)
+        {
+            for (var i = 0; i < count; i++)
+            {
+                if (widths[i] <= minWidth) continue;
+                var spare = widths[i] - minWidth;
+                widths[i] -= deficit * (spare / spareCapacity);
+            }
+        }
+
+        var result = new (Color, RectangleF)[count];
+        var x = barBounds.X;
+        for (var i = 0; i < count; i++)
+        {
+            var width = i == count - 1
+                ? Math.Max(1f, barBounds.Right - x)
+                : Math.Max(1f, widths[i]);
+            result[i] = (segments[i].Color, new RectangleF(x, barBounds.Y, width, barBounds.Height));
+            x += width + gap;
+        }
+        return result;
+    }
+
+    internal static string FormatCompactSharePercent(double sharePercent, int providerCount)
     {
         if (sharePercent <= 0) return "0%";
         if (sharePercent < 0.5) return "<1%";
         if (sharePercent >= 99.5 && providerCount > 1) return ">99%";
         if (sharePercent >= 99.5) return "100%";
-        return $"{Math.Round(sharePercent).ToString("0", System.Globalization.CultureInfo.InvariantCulture)}%";
+        return $"{Math.Round(sharePercent, MidpointRounding.AwayFromZero).ToString("0", System.Globalization.CultureInfo.InvariantCulture)}%";
     }
 
     private static Color CacheHitColor(double hitPercent) => hitPercent switch

@@ -251,6 +251,7 @@ internal sealed partial class BarForm
             item.UsedPercent, item.ResetsAt, item.Duration ?? TimeSpan.Zero)
         {
             SeriesId = item.Label,
+            WindowKind = DockRingWindowPolicy.Classify(item),
         };
         var quotaWindow = Project(window);
         var windows = new List<QuotaWindow> { quotaWindow };

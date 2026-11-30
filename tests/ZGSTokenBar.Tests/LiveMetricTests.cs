@@ -27,6 +27,13 @@ internal static class LiveMetricTests
         var replacement = tracker.Observe(Feed([realSample, Response("real", -1, 0, 10)]), at);
         Check(replacement.RecordedTotal == 10 && replacement.RecordedAt == at,
             "A new response replaces the previous session sample rather than summing it twice.");
+        var multiTurnSameSession = tracker.Observe(Feed(
+        [
+            new CodexResponseSample("same-sess", "model", at.AddSeconds(-20), at.AddSeconds(-18), 60) { TurnId = "turn-1" },
+            new CodexResponseSample("same-sess", "model", at.AddSeconds(-5), at.AddSeconds(-3), 80) { TurnId = "turn-2" },
+        ]), at);
+        Check(multiTurnSameSession.RecordedTotal is { } latestTurnRate && Math.Abs(latestTurnRate - 40.0) < 0.001,
+            "Two completed turns from the same session within 60 seconds report only the newest response rather than summing both.");
         Check(tracker.Observe(Feed([Response("zero", -1, 0, 0)]), at).RecordedTotal == 0,
             "A real recorded zero is distinct from a missing or expired response.");
         var active = new CodexLiveSession("a", "model", "generating", at.AddSeconds(-2), at);
@@ -351,6 +358,8 @@ internal static class LiveMetricTests
         using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
         Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
             "Switching between All and a single-agent scope keeps popover height 100% identical (zero resize jump).");
+        Check(popover.BaselineStripBoundsForAcceptance.IsEmpty,
+            "Selecting a single agent without its own Aggregated.ByProvider snapshot never falls back to the All-scope heatmap or baseline.");
         Check(popover.SingleAgentCacheDetailVisibleForAcceptance
             && popover.BreakdownRowBoundsForAcceptance.Count == 0
             && popover.AllScopeBarSegmentCountForAcceptance == 0,
@@ -401,6 +410,27 @@ internal static class LiveMetricTests
         Check(pillsAfter[0].ProviderId is null
             && string.Equals(pillsAfter[1].ProviderId, secondProvider.ProviderId, StringComparison.Ordinal),
             "After drag reorder, All remains pinned at index 0 and the dragged provider renders in slot 1.");
+        // Slight rightward drag from the left half of tab 2 must NOT jump tab 2 leftward to slot 0.
+        var orderBeforeNudge = popover.CurrentProviderOrderForAcceptance;
+        var tab2 = pillsAfter[2];
+        var nudgeDown = new System.Drawing.PointF(tab2.Bounds.Left + 2f, tab2.Bounds.Y + tab2.Bounds.Height / 2f);
+        var nudgeMove = new System.Drawing.PointF(nudgeDown.X + 5f, nudgeDown.Y);
+        Check(popover.SimulateScopePillDragForAcceptance(nudgeDown, nudgeMove, nudgeMove)
+            && popover.CurrentProviderOrderForAcceptance.SequenceEqual(orderBeforeNudge, StringComparer.Ordinal),
+            "Dragging the second provider tab slightly rightward inside its own bounds never jumps it leftward to index 0.");
+
+        // Proportional cache bar keeps all 3 segments inside bar bounds even at 99.8% / 0.1% / 0.1% ratios,
+        // and compact share percent rounds 0.5% away from zero instead of to 0%.
+        var extremeSegs = SystemUsagePopoverForm.LayoutProportionalBar(
+            new System.Drawing.RectangleF(20f, 358f, 260f, 5f),
+            [(9980L, System.Drawing.Color.Green), (10L, System.Drawing.Color.Blue), (10L, System.Drawing.Color.Gray)]);
+        Check(extremeSegs.Count == 3
+            && extremeSegs.All(s => s.Rect.Width >= 2.9f)
+            && extremeSegs[^1].Rect.Right <= 280.1f,
+            "Single-agent 3-segment cache bar redistributes minimum-width deficit so the trailing segment never clips outside bounds.");
+        Check(SystemUsagePopoverForm.FormatCompactSharePercent(0.5, 3) == "1%",
+            "Compact provider legend rounds exact 0.5% away from zero to 1% rather than 0%.");
+
         Check(AppSettings.CopyUsageProviderOrder(["  AGY ", "codex", "AGY", "../bad", "grok"])
             .SequenceEqual(["agy", "codex", "grok"], StringComparer.Ordinal),
             "AppSettings.CopyUsageProviderOrder normalizes, deduplicates, and rejects invalid provider IDs.");

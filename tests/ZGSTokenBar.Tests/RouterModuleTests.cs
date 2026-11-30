@@ -2024,6 +2024,29 @@ internal static class RouterModuleTests
             && RouterJson.Text(all.View, "headline") == "外部窗口待处理",
             "All-project overview surfaces active or blocked external windows without needing a job requestId");
 
+        // Mixed 1 active job + 1 active external-window-only project distinguishes jobCount from windowCount.
+        var savedCatalog = handler.ProjectCatalog;
+        handler.ProjectCatalog = JsonSerializer.SerializeToElement(new[]
+        {
+            new { key = Fixture.Project, name = "POB", mode = "direct", pending = 0, running = false, recorded = 1000, legacyTasks = 0, windowPhase = (string?)"running" },
+            new { key = idleKey, name = "Other", mode = "direct", pending = 1, running = true, recorded = 10, legacyTasks = 0, windowPhase = (string?)null },
+        });
+        handler.ProjectViews[idleKey] = JsonSerializer.SerializeToElement(new
+        {
+            projectKey = idleKey,
+            observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+            requestId = new string('a', 32),
+            queuedCount = 0,
+            headline = "运行中",
+            tone = "running",
+        });
+        var mixedAll = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        Check(mixedAll.ActiveProjects.Count == 2
+            && RouterJson.Text(mixedAll.View, "headline") == "1 个任务 · 1 个窗口",
+            "All-project overview separates running job count from external-window-only projects.");
+        handler.ProjectCatalog = savedCatalog;
+        handler.ProjectViews.Remove(idleKey);
+
         using var form = new RouterMonitorForm(client, observe: false, initialProject: Fixture.Project)
         { ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
         form.SetPinned(true);
