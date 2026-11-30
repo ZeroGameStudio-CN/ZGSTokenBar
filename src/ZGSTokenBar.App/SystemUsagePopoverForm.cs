@@ -116,6 +116,7 @@ internal sealed class SystemUsagePopoverForm : Form
     private string? _breakdownSummaryTotalForAcceptance;
     private double? _breakdownSummaryCacheHitForAcceptance;
     private RectangleF _lastHoverTooltipBounds;
+    private int _allScopeBarSegmentCount;
     internal event EventHandler<string[]>? ProviderOrderChanged;
     private const int MaximumSessionRows = 10;
     private const int SessionRowHeight = 38;
@@ -232,6 +233,7 @@ internal sealed class SystemUsagePopoverForm : Form
             _breakdownSummaryTotalForAcceptance = null;
             _breakdownSummaryCacheHitForAcceptance = null;
             _lastHoverTooltipBounds = RectangleF.Empty;
+            _allScopeBarSegmentCount = 0;
             _grainToggleBounds = RectangleF.Empty;
             _heatmapBounds = RectangleF.Empty;
             _hoverHeatmapLabel = null;
@@ -459,6 +461,8 @@ internal sealed class SystemUsagePopoverForm : Form
     internal double? BreakdownSummaryCacheHitForAcceptance => _breakdownSummaryCacheHitForAcceptance;
 
     internal RectangleF LastHoverTooltipBoundsForAcceptance => _lastHoverTooltipBounds;
+
+    internal int AllScopeBarSegmentCountForAcceptance => _allScopeBarSegmentCount;
 
     internal RectangleF ActivityGrainToggleBoundsForAcceptance => _grainToggleBounds;
 
@@ -1791,69 +1795,103 @@ internal sealed class SystemUsagePopoverForm : Form
         var x = _breakdownBarBounds.X;
         var w = _breakdownBarBounds.Width;
 
-        if (input > 0)
+        // Bar: All-scope segments by provider share (mirroring the top speed bar); single-agent segments by cache composition.
+        if (providerId is null)
         {
-            var segs = new List<(long Value, Color Color)>(3);
-            if (read > 0) segs.Add((read, accent));
-            if (write > 0) segs.Add((write, writeColor));
-            if (uncached > 0) segs.Add((uncached, missColor));
-
-            if (segs.Count > 0)
+            var providerSegs = LayoutBreakdownBar(_breakdownBarBounds, shares);
+            _allScopeBarSegmentCount = providerSegs.Count;
+            if (providerSegs.Count > 0)
             {
                 var state = graphics.Save();
                 var smoothing = graphics.SmoothingMode;
                 graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 using (var clipPath = RoundedRectangle(_breakdownBarBounds, 2.5f))
                     graphics.SetClip(clipPath);
-                var gap = segs.Count > 1 ? 1.5f : 0f;
-                var usable = Math.Max(1f, w - (segs.Count - 1) * gap);
-                var cursorX = x;
-                for (var i = 0; i < segs.Count; i++)
+                foreach (var (share, rect) in providerSegs)
                 {
-                    var segW = i == segs.Count - 1
-                        ? Math.Max(2f, _breakdownBarBounds.Right - cursorX)
-                        : Math.Max(3f, (float)(usable * (segs[i].Value / (double)input)));
-                    using var segBrush = new SolidBrush(segs[i].Color);
-                    graphics.FillRectangle(segBrush, cursorX, _breakdownBarBounds.Y, segW, _breakdownBarBounds.Height);
-                    cursorX += segW + gap;
+                    using var segBrush = new SolidBrush(ProviderAccent(share.ProviderId));
+                    graphics.FillRectangle(segBrush, rect);
                 }
                 graphics.SmoothingMode = smoothing;
                 graphics.Restore(state);
             }
+        }
+        else
+        {
+            _allScopeBarSegmentCount = 0;
+            if (input > 0)
+            {
+                var segs = new List<(long Value, Color Color)>(3);
+                if (read > 0) segs.Add((read, accent));
+                if (write > 0) segs.Add((write, writeColor));
+                if (uncached > 0) segs.Add((uncached, missColor));
 
-            void DrawDotMetric(float mx, float mw, Color dotColor, string label, string value, StringAlignment align = StringAlignment.Near)
+                if (segs.Count > 0)
+                {
+                    var state = graphics.Save();
+                    var smoothing = graphics.SmoothingMode;
+                    graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var clipPath = RoundedRectangle(_breakdownBarBounds, 2.5f))
+                        graphics.SetClip(clipPath);
+                    var gap = segs.Count > 1 ? 1.5f : 0f;
+                    var usable = Math.Max(1f, w - (segs.Count - 1) * gap);
+                    var cursorX = x;
+                    for (var i = 0; i < segs.Count; i++)
+                    {
+                        var segW = i == segs.Count - 1
+                            ? Math.Max(2f, _breakdownBarBounds.Right - cursorX)
+                            : Math.Max(3f, (float)(usable * (segs[i].Value / (double)input)));
+                        using var segBrush = new SolidBrush(segs[i].Color);
+                        graphics.FillRectangle(segBrush, cursorX, _breakdownBarBounds.Y, segW, _breakdownBarBounds.Height);
+                        cursorX += segW + gap;
+                    }
+                    graphics.SmoothingMode = smoothing;
+                    graphics.Restore(state);
+                }
+            }
+        }
+
+        // Row 1: Cache read / write / uncached figures. Omit colored dots in All-scope so they never clash with provider colors on the bar.
+        if (input > 0)
+        {
+            var showCacheDots = providerId is not null;
+            void DrawCacheMetric(float mx, float mw, Color dotColor, string label, string value, StringAlignment align = StringAlignment.Near)
             {
                 var labelW = (float)Math.Ceiling(graphics.MeasureString(label, _subtitleFont).Width);
                 var valW = (float)Math.Ceiling(graphics.MeasureString(value, _tableValueFont).Width);
-                var totalW = 5f + 4f + labelW + 3f + valW;
+                var dotLead = showCacheDots ? 7.5f : 0f;
+                var totalW = dotLead + labelW + 4f + valW;
                 var drawX = align == StringAlignment.Far
                     ? Math.Max(mx, mx + mw - totalW)
                     : align == StringAlignment.Center
                         ? mx + Math.Max(0f, (mw - totalW) / 2f)
                         : mx;
-                var sm = graphics.SmoothingMode;
-                graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                using (var dotBrush = new SolidBrush(dotColor))
-                    graphics.FillEllipse(dotBrush, drawX, row1Y + 5f, 4.5f, 4.5f);
-                graphics.SmoothingMode = sm;
+                if (showCacheDots)
+                {
+                    var sm = graphics.SmoothingMode;
+                    graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (var dotBrush = new SolidBrush(dotColor))
+                        graphics.FillEllipse(dotBrush, drawX, row1Y + 5f, 4.5f, 4.5f);
+                    graphics.SmoothingMode = sm;
+                }
                 DrawString(graphics, label, _subtitleFont, muted,
-                    new RectangleF(drawX + 7.5f, row1Y, labelW + 2f, 15f), StringAlignment.Near);
+                    new RectangleF(drawX + dotLead, row1Y, labelW + 2f, 15f), StringAlignment.Near);
                 DrawString(graphics, value, _tableValueFont, hero,
-                    new RectangleF(drawX + 7.5f + labelW + 2f, row1Y, valW + 4f, 15f), StringAlignment.Near);
+                    new RectangleF(drawX + dotLead + labelW + 3f, row1Y, valW + 4f, 15f), StringAlignment.Near);
             }
 
             if (write > 0)
             {
-                DrawDotMetric(x, 90f, accent, zh ? "缓存读" : "Read", NativeText.FormatTokenCount(read), StringAlignment.Near);
-                DrawDotMetric(x + 92f, 84f, writeColor, zh ? "缓存写" : "Write", NativeText.FormatTokenCount(write), StringAlignment.Center);
-                DrawDotMetric(x + 176f, 84f, missColor, zh ? "未命中" : "Miss", NativeText.FormatTokenCount(uncached), StringAlignment.Far);
+                DrawCacheMetric(x, 90f, accent, zh ? "缓存读" : "Read", NativeText.FormatTokenCount(read), StringAlignment.Near);
+                DrawCacheMetric(x + 92f, 84f, writeColor, zh ? "缓存写" : "Write", NativeText.FormatTokenCount(write), StringAlignment.Center);
+                DrawCacheMetric(x + 176f, 84f, missColor, zh ? "未命中" : "Miss", NativeText.FormatTokenCount(uncached), StringAlignment.Far);
             }
             else
             {
                 var hitText = hitPercent is { } h ? $" ({NativeText.FormatCacheHitPercent(h)})" : string.Empty;
                 var missPct = Math.Clamp(uncached * 100d / input, 0d, 100d);
-                DrawDotMetric(x, 146f, accent, zh ? "缓存读" : "Cache read", NativeText.FormatTokenCount(read) + hitText, StringAlignment.Near);
-                DrawDotMetric(x + 148f, 112f, missColor, zh ? "未命中" : "Uncached",
+                DrawCacheMetric(x, 146f, accent, zh ? "缓存读" : "Cache read", NativeText.FormatTokenCount(read) + hitText, StringAlignment.Near);
+                DrawCacheMetric(x + 148f, 112f, missColor, zh ? "未命中" : "Uncached",
                     $"{NativeText.FormatTokenCount(uncached)} ({missPct.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)}%)", StringAlignment.Far);
             }
         }
@@ -1872,7 +1910,7 @@ internal sealed class SystemUsagePopoverForm : Form
             DrawString(graphics, empty, _subtitleFont, dim, new RectangleF(x, row1Y, w, 15f), StringAlignment.Near);
         }
 
-        // Row 2: Unified footer line (single-agent share + Back-to-All, or All-scope active summary + drag hint).
+        // Row 2: Unified footer line (single-agent share + Back-to-All, or All-scope colored provider legend matching the segmented bar).
         if (providerId is not null)
         {
             var backLabel = zh ? "切回全部 ›" : "All tools ›";
@@ -1907,25 +1945,59 @@ internal sealed class SystemUsagePopoverForm : Form
         }
 
         _backToAllBounds = RectangleF.Empty;
-        var activeNames = shares.Where(s => s.Tokens > 0).Select(s => s.DisplayName).ToArray();
-        var scopeSummary = activeNames.Length switch
+        var activeShares = shares.Where(s => s.Tokens > 0).Take(4).ToArray();
+        if (activeShares.Length == 0)
         {
-            0 => zh ? "全部 Agent 汇总" : "All agents combined",
-            <= 3 => (zh ? "覆盖 " : "Covers ") + string.Join(" · ", activeNames),
-            _ => zh ? $"覆盖 {activeNames.Length} 个 Agent" : $"Covers {activeNames.Length} agents",
-        };
-        var canDrag = _scopePillTargets.Count >= 3;
-        var dragHint = canDrag ? (zh ? "顶部可拖动排序" : "Drag tabs to sort") : string.Empty;
-        var hintW = dragHint.Length > 0
-            ? Math.Clamp((float)Math.Ceiling(graphics.MeasureString(dragHint, _subtitleFont).Width) + 4f, 60f, 108f)
-            : 0f;
-        DrawString(graphics, scopeSummary, _subtitleFont, dim,
-            new RectangleF(x, row2Y, Math.Max(40f, w - (hintW > 0 ? hintW + 6f : 0f)), 15f), StringAlignment.Near);
-        if (hintW > 0)
-        {
-            DrawString(graphics, dragHint, _subtitleFont, dim,
-                new RectangleF(_breakdownBarBounds.Right - hintW, row2Y, hintW, 15f), StringAlignment.Far);
+            DrawString(graphics, zh ? "全部 Agent 汇总" : "All agents combined", _subtitleFont, dim,
+                new RectangleF(x, row2Y, w, 15f), StringAlignment.Near);
+            return;
         }
+
+        var compactPct = activeShares.Length >= 3;
+        var legendX = x;
+        var maxLegendRight = _breakdownBarBounds.Right;
+        var smLegend = graphics.SmoothingMode;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        for (var i = 0; i < activeShares.Length; i++)
+        {
+            var share = activeShares[i];
+            var pctLabel = compactPct
+                ? FormatCompactSharePercent(share.SharePercent, activeShares.Length)
+                : FormatSharePercent(share.SharePercent, activeShares.Length);
+            var itemText = $"{share.DisplayName} {pctLabel}";
+            var textW = (float)Math.Ceiling(graphics.MeasureString(itemText, _subtitleFont).Width) + 1f;
+            const float dotSize = 4.5f;
+            const float dotGap = 3f;
+            var itemW = dotSize + dotGap + textW;
+            if (i > 0 && legendX + itemW > maxLegendRight) break;
+            var availTextW = Math.Max(12f, Math.Min(textW, maxLegendRight - (legendX + dotSize + dotGap)));
+            using (var dotBrush = new SolidBrush(ProviderAccent(share.ProviderId)))
+                graphics.FillEllipse(dotBrush, legendX, row2Y + 5f, dotSize, dotSize);
+            DrawString(graphics, itemText, _subtitleFont, muted,
+                new RectangleF(legendX + dotSize + dotGap, row2Y, availTextW, 15f), StringAlignment.Near);
+            legendX += dotSize + dotGap + availTextW + (compactPct ? 6f : 9f);
+        }
+        graphics.SmoothingMode = smLegend;
+
+        if (_scopePillTargets.Count >= 3)
+        {
+            var dragHint = zh ? "顶部可拖动排序" : "Drag tabs";
+            var hintW = (float)Math.Ceiling(graphics.MeasureString(dragHint, _subtitleFont).Width) + 2f;
+            if (legendX + 4f + hintW <= _breakdownBarBounds.Right)
+            {
+                DrawString(graphics, dragHint, _subtitleFont, dim,
+                    new RectangleF(_breakdownBarBounds.Right - hintW, row2Y, hintW, 15f), StringAlignment.Far);
+            }
+        }
+    }
+
+    private static string FormatCompactSharePercent(double sharePercent, int providerCount)
+    {
+        if (sharePercent <= 0) return "0%";
+        if (sharePercent < 0.5) return "<1%";
+        if (sharePercent >= 99.5 && providerCount > 1) return ">99%";
+        if (sharePercent >= 99.5) return "100%";
+        return $"{Math.Round(sharePercent).ToString("0", System.Globalization.CultureInfo.InvariantCulture)}%";
     }
 
     private static Color CacheHitColor(double hitPercent) => hitPercent switch
