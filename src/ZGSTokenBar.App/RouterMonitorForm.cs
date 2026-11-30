@@ -60,7 +60,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     private Task<JsonElement>? _historyLoad, _prefetchLoad;
     private string _historyLoadKey = "", _prefetchKey = "";
     private int _historyLoadOffset = -1, _queueGeneration;
-    private bool _queueLoading, _applyingQueue, _queueReady;
+    private bool _queueLoading, _applyingQueue, _queueReady, _historyDeferredWhileHidden;
     private string _viewFailureNotice = "";
     private string _historySignature = "";
     private RouterDailyThroughput? _committedHistoryMetrics;
@@ -300,7 +300,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         if (Visible || _refreshing || _controlling || IsDisposed) return Task.CompletedTask;
         if (_snapshot is not null && (DateTimeOffset.UtcNow - _snapshot.ReceivedAt).TotalSeconds < 6)
             return Task.CompletedTask;
-        return RefreshViewAsync();
+        return RefreshViewAsync(backgroundWarm: true);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -407,7 +407,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _headline.Accent = RouterVisualPalette.State(tone); _headline.Invalidate();
         _brand.State = tone switch
         {
-            "running" => "running", "warning" => "cleanup", "negative" or "failed" => "attention", "waiting" => "waiting", _ => "idle",
+            "running" or "positive" => "running", "warning" => "cleanup", "negative" or "failed" => "attention", "waiting" => "waiting", _ => "idle",
         };
         _brand.Invalidate();
         ApplyCurrentTasks(snapshot, fresh);
@@ -421,7 +421,8 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     {
         var all = snapshot.ProjectKey == RouterMonitorClient.AllProjects;
         var projects = snapshot.ActiveProjects;
-        var active = RouterJson.IsHex(RouterJson.Text(snapshot.View, "requestId"), 32);
+        var hasWindow = RouterMonitorClient.HasActiveEditorWindow(snapshot.View);
+        var active = RouterJson.IsHex(RouterJson.Text(snapshot.View, "requestId"), 32) || hasWindow;
         _root.RowStyles[1].Height = (active || projects.Count > 0 ? 110 : 56) * _popoverScale;
         _active.Visible = projects.Count > 0;
         _singleTask.Visible = active;
@@ -715,7 +716,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         return $"{snapshot.InstanceId}|{snapshot.ProjectKey}|{recorded}|{pending}|{RouterJson.Text(snapshot.View, "requestId")}";
     }
 
-    internal async Task RefreshViewAsync(bool forceHistory = false)
+    internal async Task RefreshViewAsync(bool forceHistory = false, bool backgroundWarm = false)
     {
         if (_controlling || IsDisposed) return;
         if (_refreshing)
@@ -752,20 +753,28 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _refreshHistoryRequested = false;
         if (generation != _generation)
         {
-            await RefreshViewAsync(forceHistory);
+            await RefreshViewAsync(forceHistory, backgroundWarm);
             return;
         }
         if (!_available || _snapshot is null) return;
 
         var now = DateTimeOffset.UtcNow;
         var historyIdle = _historyLoad is not { IsCompleted: false };
-        var historyDue = historyIdle && _historyOffset == 0 && (_historyReadAt == default
-            || !InteractionOpen && now - _historyAttemptAt >= HistoryRetryInterval
-                && (now - _historyReadAt >= HistoryRefreshInterval || _historySignature != ComputeHistorySignature(_snapshot)));
-        var queue = RefreshQueueAsync();
+        var signatureChanged = _historySignature != ComputeHistorySignature(_snapshot);
+        if (backgroundWarm && _historyReadAt != default && signatureChanged)
+            _historyDeferredWhileHidden = true;
+        var historyDue = backgroundWarm
+            ? historyIdle && _historyOffset == 0 && _historyReadAt == default
+            : historyIdle && _historyOffset == 0 && (_historyReadAt == default
+                || !InteractionOpen && ((_historyDeferredWhileHidden && signatureChanged)
+                    || (now - _historyAttemptAt >= HistoryRetryInterval
+                        && (now - _historyReadAt >= HistoryRefreshInterval || signatureChanged))));
+        if (!backgroundWarm && historyDue) _historyDeferredWhileHidden = false;
+        var queueDue = !backgroundWarm || !_queueReady || _snapshot.QueuedCount > 0 || _queueTotal > 0;
+        var queue = queueDue ? RefreshQueueAsync() : Task.CompletedTask;
         var history = forceHistory ? HistoryAsync(forceRefresh: true)
             : historyDue ? HistoryAsync(forceRefresh: _historyReadAt != default)
-            : historyIdle && _historyReadAt != default && PageRows(_history) != _historyPageSize ? HistoryAsync()
+            : !backgroundWarm && historyIdle && _historyReadAt != default && PageRows(_history) != _historyPageSize ? HistoryAsync()
             : Task.CompletedTask;
         // Pane reads keep their own cancellation and identity guards. A slow list never holds the current-state gate.
         await Task.WhenAll(queue, history);
@@ -1042,7 +1051,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
 
     private void StartSiblingPrefetch(RouterSnapshot snapshot, string project, string kind, string outcome, string day, string query, int offset, DateOnly today, string daysScopeKey, int generation)
     {
-        if (!_observe || IsDisposed || _controlling || offset != 0 || kind != "all" || outcome != "finished" || !string.IsNullOrEmpty(query)) return;
+        if (!_observe || !Visible || IsDisposed || _controlling || offset != 0 || kind != "all" || outcome != "finished" || !string.IsNullOrEmpty(query)) return;
         var todayKey = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         if (day != "all" && day != todayKey) return;
         var siblingDay = day == "all" ? todayKey : "all";

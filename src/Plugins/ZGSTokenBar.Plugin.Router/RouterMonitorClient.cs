@@ -20,7 +20,7 @@ public sealed partial class RouterMonitorClient : IDisposable
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var history = route == "api/history" || route.StartsWith("api/history?", StringComparison.Ordinal);
-        deadline.CancelAfter(TimeSpan.FromSeconds(history ? 12 : 4));
+        deadline.CancelAfter(TimeSpan.FromSeconds(history ? 12 : 6));
         cancellationToken = deadline.Token;
         if (!route.StartsWith("api/", StringComparison.Ordinal) && route != "health")
             throw new ArgumentException("Use a fixed monitor route.", nameof(route));
@@ -47,6 +47,8 @@ public sealed partial class RouterMonitorClient : IDisposable
         var selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Text(row, "key") == projectKey);
         if (selected.ValueKind == JsonValueKind.Undefined)
             selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Integer(row, "pending") > 0);
+        if (selected.ValueKind == JsonValueKind.Undefined)
+            selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Text(row, "windowPhase").Length > 0);
         if (selected.ValueKind == JsonValueKind.Undefined) selected = projects.EnumerateArray().FirstOrDefault();
         if (selected.ValueKind == JsonValueKind.Undefined) throw new InvalidDataException("No registered projects.");
         var key = RouterJson.Text(selected, "key");

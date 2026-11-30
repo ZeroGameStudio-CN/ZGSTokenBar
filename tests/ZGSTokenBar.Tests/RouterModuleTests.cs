@@ -29,6 +29,9 @@ internal static class RouterModuleTests
         MultiProjectQueueSummary();
         AllProjectPages();
         AllProjectSnapshotSkipsKnownIdleViews();
+        AllProjectPagesSkipIdleQueuesAndEmptyHistory();
+        HiddenWarmUpSkipsRepeatedHistoryLoops();
+        EditorWindowVisibilityAcrossBarAndPanel();
         LocalQueueUnavailable();
         QueueBadgeDigits();
         QueueRefreshRecovery();
@@ -1875,5 +1878,163 @@ internal static class RouterModuleTests
             && dialogText.Contains("Unity CLI 调用 0 次（0s）")
             && dialogText.Contains("本次未观测到 Unity CLI 进程"),
             "Record dialog displays structured sections, distinct cleanup timing and a zero-CLI observation");
+    }
+
+    private static void AllProjectPagesSkipIdleQueuesAndEmptyHistory()
+    {
+        using var handler = new Fixture();
+        var handoff = new string('b', 64);
+        var archivedOnly = new string('9', 64);
+        handler.ProjectCatalog = JsonSerializer.SerializeToElement(
+            Enumerable.Range(1, 31).Select(index => new
+            {
+                key = index.ToString("x64"), name = $"Idle {index}", mode = "direct",
+                pending = 0, running = false, recorded = 0, legacyTasks = 0,
+            })
+            .Append(new { key = Fixture.Project, name = "POB", mode = "direct", pending = 41, running = true, recorded = 1000, legacyTasks = 0 })
+            .Append(new { key = archivedOnly, name = "Archived", mode = "direct", pending = 0, running = false, recorded = 10, legacyTasks = 0 })
+            .Append(new { key = handoff, name = "Handoff", mode = "handoff", pending = 0, running = false, recorded = 0, legacyTasks = 1 }));
+        handler.ProjectViews[handoff] = JsonSerializer.SerializeToElement(new
+        {
+            projectKey = handoff, observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+            requestId = "", queuedCount = 0, tone = "warning",
+        });
+        using var client = new RouterMonitorClient(handler);
+        _ = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        handler.Routes.Clear();
+
+        var queue = client.QueueAsync(RouterMonitorClient.AllProjects, 0, limit: 20).GetAwaiter().GetResult();
+        var queueRoutes = handler.Routes.Where(uri => uri.AbsolutePath == "/api/queue").Select(uri => uri.Query).ToArray();
+        Check(queueRoutes.Length == 2
+            && queueRoutes.Any(q => q.Contains("project=" + Fixture.Project))
+            && queueRoutes.Any(q => q.Contains("project=" + handoff))
+            && RouterJson.Integer(queue, "total") == 82,
+            "All-project queue skips 32 confirmed idle direct projects");
+
+        handler.Routes.Clear();
+        _ = client.HistoryAsync(RouterMonitorClient.AllProjects, "all", "finished", "all", "", 0, limit: 25).GetAwaiter().GetResult();
+        var historyRoutes = handler.Routes.Where(uri => uri.AbsolutePath == "/api/history").Select(uri => uri.Query).ToArray();
+        Check(historyRoutes.Length == 2
+            && historyRoutes.Any(q => q.Contains("project=" + Fixture.Project))
+            && historyRoutes.Any(q => q.Contains("project=" + archivedOnly)),
+            "All-project history skips projects with zero recorded and zero pending jobs");
+
+        handler.ProjectCatalog = JsonSerializer.SerializeToElement(new[]
+        {
+            new { key = 1.ToString("x64"), name = "Idle 1", mode = "direct", pending = 0, running = false, recorded = 0, legacyTasks = 0 },
+        });
+        _ = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        handler.Routes.Clear();
+        var emptyQueue = client.QueueAsync(RouterMonitorClient.AllProjects, 0, limit: 20).GetAwaiter().GetResult();
+        Check(handler.Routes.Count == 0 && RouterJson.Integer(emptyQueue, "total") == 0 && !RouterJson.Rows(emptyQueue, "items").Any(),
+            "All-idle direct catalog returns an empty global queue with zero HTTP fan-out");
+    }
+
+    private static void HiddenWarmUpSkipsRepeatedHistoryLoops()
+    {
+        using var handler = new Fixture { EmptyQueue = true };
+        using var form = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false, initialProject: Fixture.Project)
+        { ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        Pump(form.WarmInBackgroundAsync());
+        var initialHistoryReads = handler.Routes.Count(uri => uri.AbsolutePath == "/api/history");
+        var initialQueueReads = handler.Routes.Count(uri => uri.AbsolutePath == "/api/queue");
+        Check(initialHistoryReads == 1 && initialQueueReads == 1 && !form.Visible,
+            "First hidden warm-up populates snapshot, queue, and initial history once");
+
+        handler.ProjectCatalog = JsonSerializer.SerializeToElement(new[]
+        {
+            new { key = Fixture.Project, name = "POB", mode = "direct", pending = 0, running = false, recorded = 1001, legacyTasks = 0 },
+        });
+        Pump(form.RefreshViewAsync(backgroundWarm: true));
+        Check(handler.Routes.Count(uri => uri.AbsolutePath == "/api/history") == initialHistoryReads
+            && handler.Routes.Count(uri => uri.AbsolutePath == "/api/queue") == initialQueueReads,
+            "Subsequent hidden warm-ups keep snapshot fresh without repeating idle queue or history loops");
+
+        form.Show();
+        Pump(form.RefreshViewAsync());
+        Check(handler.Routes.Count(uri => uri.AbsolutePath == "/api/history") == initialHistoryReads + 1,
+            "Opening the panel immediately refreshes history when the recorded signature changed");
+        form.Close();
+    }
+
+    private static void EditorWindowVisibilityAcrossBarAndPanel()
+    {
+        var idleKey = 1.ToString("x64");
+        using var handler = new Fixture
+        {
+            ProjectCatalog = JsonSerializer.SerializeToElement(new[]
+            {
+                new { key = idleKey, name = "Idle", mode = "direct", pending = 0, running = false, recorded = 10, legacyTasks = 0, windowPhase = (string?)null },
+                new { key = Fixture.Project, name = "POB", mode = "direct", pending = 0, running = false, recorded = 1000, legacyTasks = 0, windowPhase = (string?)"running" },
+            }),
+        };
+        JsonElement WindowView(string phase, string headline, string tone, string error = "") => JsonSerializer.SerializeToElement(new
+        {
+            projectKey = Fixture.Project,
+            observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+            requestId = "",
+            headline,
+            tone,
+            progressState = phase == "blocked" ? "window_blocked" : "window_running",
+            task = "ZOS-1206 复现",
+            elapsed = "1:45",
+            detail = phase == "blocked" ? "外部窗口未释放，后续派发已暂停" : "外部窗口占用中，后续队列自动等待",
+            error,
+            queuedCount = 0,
+            currentExecution = (object?)null,
+            owner = new { label = "pro2 · ZOS-1206 复现" },
+            editorWindow = new
+            {
+                id = new string('f', 32),
+                phase,
+                admissionPaused = true,
+                manualPause = false,
+                reason = "ZOS-1206 复现",
+                error = string.IsNullOrEmpty(error) ? null : error,
+            },
+        });
+        handler.ProjectViews[Fixture.Project] = WindowView("running", "外部窗口运行中", "warning");
+
+        var plugin = new RouterPlugin(new RouterMonitorClient(handler));
+        try
+        {
+            var running = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
+            var runningSummary = running.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
+            Check(running.Health.Code == PluginHealthCode.Current
+                && runningSummary["router.project"].Value.Text == "POB"
+                && runningSummary["router.state"].Status == "running"
+                && runningSummary["router.phase"].Value.Text == "外部窗口"
+                && runningSummary["router.elapsed"].Value.Text == "1:45",
+                "Taskbar card selects and displays an active external window even with zero pending jobs");
+
+            handler.ProjectViews[Fixture.Project] = WindowView("blocked", "外部窗口待处理", "negative", "Packages/manifest.json 未恢复");
+            var blocked = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
+            var blockedSummary = blocked.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
+            Check(blockedSummary["router.state"].Status == "attention"
+                && blockedSummary["router.phase"].Value.Text == "窗口待处理",
+                "Blocked external window surfaces attention icon and status on the taskbar card");
+        }
+        finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+
+        using var client = new RouterMonitorClient(handler);
+        var all = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        Check(all.ActiveProjects.Count == 1
+            && all.ActiveProjects[0].Name == "POB"
+            && RouterJson.Text(all.View, "tone") == "negative"
+            && RouterJson.Text(all.View, "headline") == "外部窗口待处理",
+            "All-project overview surfaces active or blocked external windows without needing a job requestId");
+
+        using var form = new RouterMonitorForm(client, observe: false, initialProject: Fixture.Project)
+        { ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        form.SetPinned(true);
+        form.Show();
+        Pump(form.RefreshViewAsync());
+        var labels = AllControls(form).OfType<System.Windows.Forms.Label>().ToArray();
+        var currentMenu = AllControls(form).OfType<RouterButton>().Single(b => b.AccessibleName == "当前任务操作");
+        Check(labels.Any(l => l.Visible && l.Text == "ZOS-1206 复现")
+            && labels.Any(l => l.Visible && l.Text == "用时 1:45")
+            && !currentMenu.Enabled,
+            "Single-project view displays external window reason and elapsed clock without enabling job controls");
+        form.Close();
     }
 }
