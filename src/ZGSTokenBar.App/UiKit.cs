@@ -347,19 +347,33 @@ internal static class UiPaint
     }
 
     /// <summary>Compact two-or-more segment toggle (Daily / Weekly), painted in logical pixels.</summary>
-    internal static void Segmented(Graphics g, RectangleF bounds, IReadOnlyList<string> options, int selected, Font font)
+    internal static void Segmented(Graphics g, RectangleF bounds, IReadOnlyList<string> options, int selected, Font font, bool graphite = false)
     {
         if (options.Count == 0) return;
         selected = Math.Clamp(selected, 0, options.Count - 1);
-        using (var fill = new SolidBrush(UiPalette.Slate500.WithAlpha(28)))
-            FillRounded(g, fill, bounds, bounds.Height / 2);
+        var radius = graphite ? 5.5f : bounds.Height / 2f;
+        using (var fill = new SolidBrush(graphite ? Color.FromArgb(14, 16, 21) : UiPalette.Slate500.WithAlpha(28)))
+            FillRounded(g, fill, bounds, radius);
+        if (graphite)
+        {
+            using var outerPath = RoundedPath(bounds, radius);
+            using var outerBorder = new Pen(Color.FromArgb(17, 255, 255, 255), 1f);
+            g.DrawPath(outerBorder, outerPath);
+        }
         var slot = bounds.Width / options.Count;
         var pad = 1.5f;
         var thumb = new RectangleF(bounds.X + selected * slot + pad, bounds.Y + pad, slot - pad * 2, bounds.Height - pad * 2);
-        using (var brush = new SolidBrush(UiPalette.Slate500.WithAlpha(70)))
-            FillRounded(g, brush, thumb, thumb.Height / 2);
-        using var muted = new SolidBrush(UiTokens.Muted);
-        using var strong = new SolidBrush(UiTokens.TextStrong);
+        var thumbRadius = graphite ? 4f : thumb.Height / 2f;
+        using (var brush = new SolidBrush(graphite ? Color.FromArgb(30, 33, 43) : UiPalette.Slate500.WithAlpha(70)))
+            FillRounded(g, brush, thumb, thumbRadius);
+        if (graphite)
+        {
+            using var thumbPath = RoundedPath(thumb, thumbRadius);
+            using var thumbBorder = new Pen(Color.FromArgb(34, 255, 255, 255), 1f);
+            g.DrawPath(thumbBorder, thumbPath);
+        }
+        using var muted = new SolidBrush(graphite ? Color.FromArgb(115, 123, 138) : UiTokens.Muted);
+        using var strong = new SolidBrush(graphite ? Color.FromArgb(247, 248, 250) : UiTokens.TextStrong);
         for (var i = 0; i < options.Count; i++)
         {
             var cell = new RectangleF(bounds.X + i * slot, bounds.Y, slot, bounds.Height);
@@ -370,7 +384,8 @@ internal static class UiPaint
     /// <summary>
     /// Compact GitHub-style activity grid: 7 weekday rows, one column per week, Monday-first.
     /// Weekly grain collapses each column to a single rounded cell. Intensity is relative to the
-    /// visible window (four steps above empty), in the indigo scale used across the app.
+    /// visible window (four calibrated steps above empty), using a restrained periwinkle-indigo
+    /// ramp for aggregate usage or a velvety agent-tinted ramp when scoped.
     /// </summary>
     internal static void ActivityHeatmap(
         Graphics g,
@@ -386,14 +401,16 @@ internal static class UiPaint
             ? new[] { "一", "二", "三", "四", "五", "六", "日" }
             : new[] { "M", "T", "W", "T", "F", "S", "S" };
 
-        using var muted = new SolidBrush(UiTokens.Muted);
+        using var muted = new SolidBrush(Color.FromArgb(105, 113, 128));
         if (!layout.Weekly)
         {
+            var sparseLabels = layout.CellH < 8.6f;
             for (var row = 0; row < 7; row++)
             {
-                var y = layout.OriginY + row * (layout.Cell + layout.VGap);
+                if (sparseLabels && (row & 1) == 1) continue;
+                var y = layout.OriginY + row * (layout.CellH + layout.VGap);
                 Text(g, weekdays[row], captionFont, muted,
-                    new RectangleF(bounds.X, y - 1, layout.LabelWidth, layout.Cell + 2), StringAlignment.Near, ellipsis: false);
+                    new RectangleF(bounds.X, y - 1.5f, layout.LabelWidth, layout.CellH + 3f), StringAlignment.Near, ellipsis: false);
             }
         }
 
@@ -407,28 +424,32 @@ internal static class UiPaint
 
         Color Level(long tokens)
         {
-            if (tokens <= 0 || peak <= 0) return Color.FromArgb(38, 42, 52);
+            if (tokens <= 0 || peak <= 0) return Color.FromArgb(23, 26, 34);
             var t = tokens / (double)peak;
             if (accentColor is { } accent)
             {
-                var bg = Color.FromArgb(38, 42, 52);
-                if (t < 0.15) return UiTokens.Mix(bg, accent, 0.28f);
-                if (t < 0.35) return UiTokens.Mix(bg, accent, 0.52f);
-                if (t < 0.65) return UiTokens.Mix(bg, accent, 0.78f);
-                return UiTokens.Mix(accent, Color.White, 0.28f);
+                var bg = Color.FromArgb(21, 25, 31);
+                if (t < 0.15) return UiTokens.Mix(bg, accent, 0.24f);
+                if (t < 0.35) return UiTokens.Mix(bg, accent, 0.46f);
+                if (t < 0.65) return UiTokens.Mix(bg, accent, 0.72f);
+                return UiTokens.Mix(accent, Color.FromArgb(232, 245, 242), 0.36f);
             }
-            if (t < 0.15) return Color.FromArgb(55, 48, 120);
-            if (t < 0.35) return Color.FromArgb(67, 56, 202);
-            if (t < 0.65) return Color.FromArgb(99, 102, 241);
-            return Color.FromArgb(165, 180, 252);
+            // Calibrated Graphite Platinum periwinkle-indigo ramp (calm, zero neon magenta).
+            if (t < 0.15) return Color.FromArgb(40, 48, 77);
+            if (t < 0.35) return Color.FromArgb(68, 83, 136);
+            if (t < 0.65) return Color.FromArgb(111, 130, 199);
+            return Color.FromArgb(189, 201, 250);
         }
 
-        using var todayPen = new Pen(Color.White.WithAlpha(200), 1);
+        var todayOutlineColor = accentColor is { } todayAccent
+            ? UiTokens.Mix(todayAccent, Color.White, 0.72f)
+            : Color.FromArgb(230, 236, 255);
+        using var todayPen = new Pen(Color.FromArgb(220, todayOutlineColor), 1.1f);
         var glowBase = accentColor is { } glowAccent
             ? UiTokens.Mix(glowAccent, Color.White, 0.35f)
             : Color.FromArgb(199, 210, 254);
-        using var hoverGlowPen = new Pen(Color.FromArgb(70, glowBase), 2f);
-        using var hoverPen = new Pen(Color.White.WithAlpha(235), 1.3f);
+        using var hoverGlowPen = new Pen(Color.FromArgb(72, glowBase), 2f);
+        using var hoverPen = new Pen(Color.White.WithAlpha(235), 1.25f);
         static Color Brighten(Color color, int delta) => Color.FromArgb(
             color.A,
             Math.Min(255, color.R + delta),
@@ -436,12 +457,12 @@ internal static class UiPaint
             Math.Min(255, color.B + delta));
         for (var week = 0; week < layout.Weeks; week++)
         {
-            var x = layout.OriginX + week * (layout.Cell + layout.HGap);
+            var x = layout.OriginX + week * (layout.CellW + layout.HGap);
             if (layout.Weekly)
             {
                 var tokens = week < values.Count ? values[week] : 0;
                 var box = WeeklyBarBounds(layout, week, tokens, peak);
-                var radius = Math.Min(3, layout.Cell / 3);
+                var radius = Math.Min(3f, layout.CellW / 3f);
                 var hovered = week == hitWeek;
                 using var brush = new SolidBrush(hovered ? Brighten(Level(tokens), 28) : Level(tokens));
                 FillRounded(g, brush, box, radius);
@@ -460,24 +481,24 @@ internal static class UiPaint
                 var index = week * 7 + row;
                 var date = activity.StartMonday.AddDays(index);
                 var tokens = index < activity.Days.Count && date <= activity.Today ? activity.Days[index] : 0;
-                var box = new RectangleF(x, layout.OriginY + row * (layout.Cell + layout.VGap), layout.Cell, layout.Cell);
+                var box = new RectangleF(x, layout.OriginY + row * (layout.CellH + layout.VGap), layout.CellW, layout.CellH);
                 var emptyFuture = date > activity.Today;
                 var hovered = !emptyFuture && week == hitWeek && row == hitDay;
-                var radius = Math.Min(2.4f, layout.Cell / 3);
-                var fill = emptyFuture ? Color.FromArgb(28, 31, 38) : Level(tokens);
+                var radius = Math.Min(2.2f, Math.Min(layout.CellW, layout.CellH) / 3f);
+                var fill = emptyFuture ? Color.FromArgb(17, 19, 25) : Level(tokens);
                 if (hovered) fill = Brighten(fill, 28);
                 using (var brush = new SolidBrush(fill))
                     FillRounded(g, brush, box, radius);
                 if (hovered)
                 {
-                    using var glow = RoundedPath(RectangleF.Inflate(box, 0.9f, 0.9f), Math.Min(3f, layout.Cell / 3 + 0.6f));
+                    using var glow = RoundedPath(RectangleF.Inflate(box, 0.8f, 0.8f), radius + 0.6f);
                     g.DrawPath(hoverGlowPen, glow);
-                    using var outline = RoundedPath(RectangleF.Inflate(box, -0.3f, -0.3f), Math.Min(2.2f, layout.Cell / 3));
+                    using var outline = RoundedPath(RectangleF.Inflate(box, -0.3f, -0.3f), radius);
                     g.DrawPath(hoverPen, outline);
                 }
                 else if (index == todayIndex)
                 {
-                    using var outline = RoundedPath(RectangleF.Inflate(box, -0.4f, -0.4f), Math.Min(2f, layout.Cell / 3));
+                    using var outline = RoundedPath(RectangleF.Inflate(box, -0.4f, -0.4f), radius);
                     g.DrawPath(todayPen, outline);
                 }
             }
@@ -492,9 +513,9 @@ internal static class UiPaint
             var label = chinese
                 ? $"{date.Month}月"
                 : date.ToString("MMM", System.Globalization.CultureInfo.GetCultureInfo("en-US"));
-            var x = layout.OriginX + week * (layout.Cell + layout.HGap);
+            var x = layout.OriginX + week * (layout.CellW + layout.HGap);
             Text(g, label, captionFont, muted,
-                new RectangleF(x, bounds.Bottom - layout.MonthH, layout.Cell * 3 + layout.HGap * 2, layout.MonthH), StringAlignment.Near, ellipsis: false);
+                new RectangleF(x, bounds.Bottom - layout.MonthH, layout.CellW * 3 + layout.HGap * 2, layout.MonthH), StringAlignment.Near, ellipsis: false);
         }
     }
 
@@ -530,8 +551,8 @@ internal static class UiPaint
             var peak = values.Count == 0 ? 0 : values.Max();
             for (var week = 0; week < layout.Weeks; week++)
             {
-                var x = layout.OriginX + week * (layout.Cell + layout.HGap);
-                var column = new RectangleF(x - layout.HGap / 2f, layout.OriginY, layout.Cell + layout.HGap, layout.Grid.Height);
+                var x = layout.OriginX + week * (layout.CellW + layout.HGap);
+                var column = new RectangleF(x - layout.HGap / 2f, layout.OriginY, layout.CellW + layout.HGap, layout.Grid.Height);
                 if (!column.Contains(point)) continue;
 
                 var weekStart = activity.StartMonday.AddDays(week * 7);
@@ -550,14 +571,14 @@ internal static class UiPaint
         var enWeekdays = new[] { "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
         for (var week = 0; week < layout.Weeks; week++)
         {
-            var x = layout.OriginX + week * (layout.Cell + layout.HGap);
+            var x = layout.OriginX + week * (layout.CellW + layout.HGap);
             for (var row = 0; row < 7; row++)
             {
                 var index = week * 7 + row;
                 var date = activity.StartMonday.AddDays(index);
                 if (date > activity.Today) continue;
-                var box = new RectangleF(x, layout.OriginY + row * (layout.Cell + layout.VGap), layout.Cell, layout.Cell);
-                if (!RectangleF.Inflate(box, 1.2f, 1.2f).Contains(point)) continue;
+                var box = new RectangleF(x, layout.OriginY + row * (layout.CellH + layout.VGap), layout.CellW, layout.CellH);
+                if (!RectangleF.Inflate(box, 1.3f, 1.2f).Contains(point)) continue;
 
                 var tokens = index < activity.Days.Count ? activity.Days[index] : 0;
                 var dayName = chinese ? $"周{zhWeekdays[row]}" : enWeekdays[row];
@@ -578,7 +599,8 @@ internal static class UiPaint
         RectangleF Grid,
         int Weeks,
         float VGap,
-        float Cell,
+        float CellW,
+        float CellH,
         float HGap,
         float OriginX,
         float OriginY);
@@ -586,27 +608,28 @@ internal static class UiPaint
     private static ActivityHeatmapLayout ComputeActivityHeatmapLayout(RectangleF bounds, TokenActivityView activity)
     {
         var weekly = activity.Grain == TokenActivityGrain.Weekly;
-        const float labelW = 14f;
+        const float labelW = 13f;
         const float monthH = 12f;
         var labelWidth = weekly ? 0f : labelW;
         var grid = new RectangleF(bounds.X + labelWidth, bounds.Y, Math.Max(8, bounds.Width - labelWidth), Math.Max(8, bounds.Height - monthH));
         var weeks = activity.WeekCount;
         var vGap = weeks >= 12 ? 2.2f : 3f;
-        var cell = weekly
-            ? Math.Max(6, (grid.Width - vGap * (weeks - 1)) / weeks)
-            : Math.Min((grid.Width - vGap * (weeks - 1)) / weeks, (grid.Height - vGap * 6) / 7);
-        var hGap = weeks > 1 ? Math.Max(vGap, (grid.Width - cell * weeks) / (weeks - 1)) : vGap;
-        var gridH = weekly ? grid.Height : cell * 7 + vGap * 6;
+        var hGap = weeks >= 12 ? 2.6f : 3.2f;
+        var cellW = Math.Max(6f, (grid.Width - hGap * Math.Max(0, weeks - 1)) / Math.Max(1, weeks));
+        var cellH = weekly
+            ? cellW
+            : Math.Max(5f, (grid.Height - vGap * 6) / 7f);
+        var gridH = weekly ? grid.Height : cellH * 7 + vGap * 6;
         var originX = grid.X;
-        var originY = grid.Y + (weekly ? 0 : Math.Max(0, (grid.Height - gridH) / 2));
-        return new(weekly, labelW, monthH, grid, weeks, vGap, cell, hGap, originX, originY);
+        var originY = grid.Y + (weekly ? 0 : Math.Max(0, (grid.Height - gridH) / 2f));
+        return new(weekly, labelW, monthH, grid, weeks, vGap, cellW, cellH, hGap, originX, originY);
     }
 
     private static RectangleF WeeklyBarBounds(ActivityHeatmapLayout layout, int week, long tokens, long peak)
     {
-        var x = layout.OriginX + week * (layout.Cell + layout.HGap);
-        var barH = Math.Max(layout.Cell, layout.Grid.Height * 0.55f + layout.Grid.Height * 0.45f * (peak > 0 ? tokens / (float)peak : 0));
-        return new RectangleF(x, layout.OriginY + layout.Grid.Height - barH, layout.Cell, barH);
+        var x = layout.OriginX + week * (layout.CellW + layout.HGap);
+        var barH = Math.Max(layout.CellH, layout.Grid.Height * 0.55f + layout.Grid.Height * 0.45f * (peak > 0 ? tokens / (float)peak : 0));
+        return new RectangleF(x, layout.OriginY + layout.Grid.Height - barH, layout.CellW, barH);
     }
 }
 

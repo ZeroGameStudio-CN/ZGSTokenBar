@@ -90,30 +90,30 @@ internal static class PanelCaptures
             {
                 [TokenBreakdownPeriod.Today] =
                 [
-                    new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 1_640_000_000, 89.1) { CacheHitPercent = 98.8 },
-                    new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 120_000_000, 6.5) { CacheHitPercent = 85.4 },
-                    new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 80_000_000, 4.4) { CacheHitPercent = 89.0 },
+                    new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 1_640_000_000, 89.1) { CacheHitPercent = 98.8, InputTokens = 1_620_000_000, CacheReadTokens = 1_600_560_000 },
+                    new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 120_000_000, 6.5) { CacheHitPercent = 85.4, InputTokens = 116_000_000, CacheReadTokens = 99_064_000 },
+                    new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 80_000_000, 4.4) { CacheHitPercent = 89.0, InputTokens = 78_000_000, CacheReadTokens = 69_420_000 },
                 ],
                 [TokenBreakdownPeriod.Week] =
                 [
-                    new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 9_120_000_000, 82.9) { CacheHitPercent = 98.7 },
-                    new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 1_040_000_000, 9.5) { CacheHitPercent = 88.2 },
-                    new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 610_000_000, 5.5) { CacheHitPercent = 86.1 },
-                    new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 230_000_000, 2.1) { CacheHitPercent = 91.4 },
+                    new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 9_120_000_000, 82.9) { CacheHitPercent = 98.7, InputTokens = 9_000_000_000, CacheReadTokens = 8_883_000_000 },
+                    new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 1_040_000_000, 9.5) { CacheHitPercent = 88.2, InputTokens = 1_020_000_000, CacheReadTokens = 899_640_000 },
+                    new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 610_000_000, 5.5) { CacheHitPercent = 86.1, InputTokens = 595_000_000, CacheReadTokens = 512_295_000 },
+                    new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 230_000_000, 2.1) { CacheHitPercent = 91.4, InputTokens = 224_000_000, CacheReadTokens = 204_736_000, CacheWriteTokens = 11_500_000 },
                 ],
                 [TokenBreakdownPeriod.ThirtyDays] =
                 [
-                    new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 42_500_000_000, 94.4) { CacheHitPercent = 98.4 },
-                    new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 1_400_000_000, 3.1) { CacheHitPercent = 87.9 },
-                    new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 780_000_000, 1.7) { CacheHitPercent = 86.8 },
-                    new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 350_000_000, 0.8) { CacheHitPercent = 92.1 },
+                    new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 42_500_000_000, 94.4) { CacheHitPercent = 98.4, InputTokens = 42_000_000_000, CacheReadTokens = 41_328_000_000 },
+                    new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 1_400_000_000, 3.1) { CacheHitPercent = 87.9, InputTokens = 1_380_000_000, CacheReadTokens = 1_213_020_000 },
+                    new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 780_000_000, 1.7) { CacheHitPercent = 86.8, InputTokens = 760_000_000, CacheReadTokens = 659_680_000 },
+                    new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 350_000_000, 0.8) { CacheHitPercent = 92.1, InputTokens = 342_000_000, CacheReadTokens = 314_982_000, CacheWriteTokens = 16_000_000 },
                 ],
                 [TokenBreakdownPeriod.AllTime] =
                 [
-                    new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 880_000_000_000, 99.94) { CacheHitPercent = 98.2 },
-                    new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 320_000_000, 0.04) { CacheHitPercent = 87.5 },
-                    new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 128_000_000, 0.014) { CacheHitPercent = 86.5 },
-                    new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 52_000_000, 0.006) { CacheHitPercent = 91.8 },
+                    new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 880_000_000_000, 99.94) { CacheHitPercent = 98.2, InputTokens = 870_000_000_000, CacheReadTokens = 854_340_000_000 },
+                    new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 320_000_000, 0.04) { CacheHitPercent = 87.5, InputTokens = 310_000_000, CacheReadTokens = 271_250_000 },
+                    new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 128_000_000, 0.014) { CacheHitPercent = 86.5, InputTokens = 124_000_000, CacheReadTokens = 107_260_000 },
+                    new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 52_000_000, 0.006) { CacheHitPercent = 91.8, InputTokens = 50_000_000, CacheReadTokens = 45_900_000, CacheWriteTokens = 2_400_000 },
                 ],
             });
             var rateContent = new SystemUsagePopoverContent(snapshot, false, true)
@@ -126,16 +126,24 @@ internal static class PanelCaptures
             };
             Save(directory, $"panel-rates-{locale}.png", popover => popover.RenderForTest(rateContent, text, theme, 144));
             Save(directory, $"panel-rates-sessions-{locale}.png", popover => popover.RenderForTest(rateContent with { Conversations = turns }, text, theme, 144));
+            Save(directory, $"panel-rates-codex-scoped-{locale}.png", popover =>
+            {
+                using (popover.RenderForTest(rateContent with { Conversations = turns }, text, theme, 144)) { }
+                var codexPill = popover.ScopePillBoundsForAcceptance.FirstOrDefault(p => p.ProviderId == ExternalProviderTokenLedger.CodexProviderId);
+                if (codexPill.Bounds.Width > 0)
+                    popover.SelectProviderScopeAtLogicalPoint(new PointF(codexPill.Bounds.X + 4f, codexPill.Bounds.Y + 4f));
+                return popover.RenderForTest(rateContent with { Conversations = turns }, text, theme, 144);
+            });
             Save(directory, $"panel-rates-activity-daily-{locale}.png", popover =>
             {
                 using (popover.RenderForTest(rateContent with { Conversations = turns }, text, theme, 144)) { }
-                popover.UpdateHoverAtLogicalPoint(new PointF(214, 262));
+                popover.UpdateHoverAtLogicalPoint(new PointF(214, 246));
                 return popover.RenderForTest(rateContent with { Conversations = turns }, text, theme, 144);
             });
             Save(directory, $"panel-rates-activity-weekly-{locale}.png", popover =>
             {
                 using (popover.RenderForTest(rateContent with { Conversations = turns, Activity = weekly }, text, theme, 144)) { }
-                popover.UpdateHoverAtLogicalPoint(new PointF(214, 262));
+                popover.UpdateHoverAtLogicalPoint(new PointF(214, 246));
                 return popover.RenderForTest(rateContent with { Conversations = turns, Activity = weekly }, text, theme, 144);
             });
             Save(directory, $"panel-system-{locale}.png", popover => popover.RenderForTest(new SystemUsagePopoverContent(snapshot, false), text, theme, 144));

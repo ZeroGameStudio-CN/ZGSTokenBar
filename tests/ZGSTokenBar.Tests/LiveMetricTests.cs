@@ -196,17 +196,19 @@ internal static class LiveMetricTests
         using (var _ = popover.RenderForTest(rateContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
         Check(popover.SessionRowCountForAcceptance == 5,
             "Active session lists backfill recent completed turns up to ten rows.");
-        Check(popover.SelectActivityGrainAtLogicalPoint(new System.Drawing.PointF(250, 221))
+        var grainBounds = popover.ActivityGrainToggleBoundsForAcceptance;
+        Check(grainBounds.Width > 0, "Activity card exposes non-empty grain toggle bounds.");
+        Check(popover.SelectActivityGrainAtLogicalPoint(new System.Drawing.PointF(grainBounds.Right - 10f, grainBounds.Y + grainBounds.Height / 2f))
             && popover.EffectiveActivityGrain == TokenActivityGrain.Weekly,
             "Clicking Weekly on the segmented toggle switches the activity chart grain.");
-        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(276, 260));
+        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(250, 245));
         Check(popover.HoverHeatmapLabelForAcceptance is { Length: > 0 } weeklyLabel && weeklyLabel.Contains('–') && weeklyLabel.Contains('·')
                 && popover.HoverHeatmapBoundsForAcceptance.Width > 0,
             "Hovering a weekly bar reports its week range, token total and target bounds.");
-        Check(popover.SelectActivityGrainAtLogicalPoint(new System.Drawing.PointF(195, 221))
+        Check(popover.SelectActivityGrainAtLogicalPoint(new System.Drawing.PointF(grainBounds.X + 10f, grainBounds.Y + grainBounds.Height / 2f))
             && popover.EffectiveActivityGrain == TokenActivityGrain.Daily,
             "Clicking Daily on the segmented toggle switches back to the daily heatmap.");
-        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(276, 260));
+        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(250, 245));
         Check(popover.HoverHeatmapLabelForAcceptance is { Length: > 0 } dailyLabel && dailyLabel.Contains('/') && dailyLabel.Contains('周') && dailyLabel.Contains('·')
                 && popover.HoverHeatmapBoundsForAcceptance.Width > 0,
             "Hovering a daily heatmap cell reports its date, weekday, token total and target bounds.");
@@ -222,27 +224,39 @@ internal static class LiveMetricTests
         {
             [TokenBreakdownPeriod.Today] =
             [
-                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 800_000_000, 80.0) { CacheHitPercent = 98.5 },
-                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 200_000_000, 20.0) { CacheHitPercent = 87.0 },
+                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 800_000_000, 80.0)
+                { CacheHitPercent = 98.5, InputTokens = 790_000_000, CacheReadTokens = 778_150_000 },
+                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 200_000_000, 20.0)
+                { CacheHitPercent = 87.0, InputTokens = 195_000_000, CacheReadTokens = 169_650_000 },
             ],
             [TokenBreakdownPeriod.Week] =
             [
-                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 6_800_000_000, 68.0) { CacheHitPercent = 98.4 },
-                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 2_000_000_000, 20.0) { CacheHitPercent = 88.0 },
-                new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 800_000_000, 8.0) { CacheHitPercent = 85.2 },
-                new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 400_000_000, 4.0) { CacheHitPercent = 91.5 },
+                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 6_800_000_000, 68.0)
+                { CacheHitPercent = 98.4, InputTokens = 6_700_000_000, CacheReadTokens = 6_592_800_000 },
+                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 2_000_000_000, 20.0)
+                { CacheHitPercent = 88.0, InputTokens = 1_950_000_000, CacheReadTokens = 1_716_000_000 },
+                new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 800_000_000, 8.0)
+                { CacheHitPercent = 85.2, InputTokens = 780_000_000, CacheReadTokens = 664_560_000 },
+                new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 400_000_000, 4.0)
+                { CacheHitPercent = 91.5, InputTokens = 390_000_000, CacheReadTokens = 356_850_000, CacheWriteTokens = 21_000_000 },
             ],
             [TokenBreakdownPeriod.ThirtyDays] =
             [
-                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 24_000_000_000, 96.0) { CacheHitPercent = 98.2 },
-                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 1_000_000_000, 4.0) { CacheHitPercent = 86.5 },
+                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 24_000_000_000, 96.0)
+                { CacheHitPercent = 98.2, InputTokens = 23_800_000_000, CacheReadTokens = 23_371_600_000 },
+                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 1_000_000_000, 4.0)
+                { CacheHitPercent = 86.5, InputTokens = 980_000_000, CacheReadTokens = 847_700_000 },
             ],
             [TokenBreakdownPeriod.AllTime] =
             [
-                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 880_000_000_000, 99.94) { CacheHitPercent = 98.1 },
-                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 350_000_000, 0.04) { CacheHitPercent = 86.0 },
-                new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 120_000_000, 0.014) { CacheHitPercent = 84.8 },
-                new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 50_000_000, 0.006) { CacheHitPercent = 91.0 },
+                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 880_000_000_000, 99.94)
+                { CacheHitPercent = 98.1, InputTokens = 870_000_000_000, CacheReadTokens = 853_470_000_000 },
+                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 350_000_000, 0.04)
+                { CacheHitPercent = 86.0, InputTokens = 340_000_000, CacheReadTokens = 292_400_000 },
+                new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 120_000_000, 0.014)
+                { CacheHitPercent = 84.8, InputTokens = 115_000_000, CacheReadTokens = 97_520_000 },
+                new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 50_000_000, 0.006)
+                { CacheHitPercent = 91.0, InputTokens = 48_000_000, CacheReadTokens = 43_680_000, CacheWriteTokens = 2_800_000 },
             ],
         });
         // Rate-breakdown bar in top headline card + hover tooltip without breaking height/heatmap tests.
@@ -269,8 +283,9 @@ internal static class LiveMetricTests
             Cache = new TokenCacheStats(900_000_000, 12_000_000, 96.4, 97.1),
         };
         using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
-        Check(popover.CurrentLogicalBodyHeight <= 540,
-            "Rates panel with multi-provider breakdown still fits inside the single unscrolled page budget.");
+        var fourRowHeight = popover.CurrentLogicalBodyHeight;
+        Check(fourRowHeight <= 540,
+            "Rates panel with 4-provider breakdown still fits inside the single unscrolled page budget.");
         var rateBar = popover.RateBreakdownBarBoundsForAcceptance;
         Check(rateBar.Width > 0, "Top speed card exposes non-empty rate breakdown bar bounds.");
         popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(rateBar.X + 10f, rateBar.Y + rateBar.Height / 2f));
@@ -288,6 +303,8 @@ internal static class LiveMetricTests
         Check(popover.SelectBreakdownPeriodAtLogicalPoint(new System.Drawing.PointF(bounds.X + slotW * 0.5f, slotY))
             && popover.SelectedBreakdownPeriodForAcceptance == TokenBreakdownPeriod.Today,
             "Clicking Day switches breakdown to Today.");
+        Check(popover.CurrentLogicalBodyHeight < fourRowHeight,
+            "Switching from a 4-provider period to a 2-provider period shrinks card height snugly with zero dead bottom void.");
         Check(popover.SelectBreakdownPeriodAtLogicalPoint(new System.Drawing.PointF(bounds.X + slotW * 2.5f, slotY))
             && popover.SelectedBreakdownPeriodForAcceptance == TokenBreakdownPeriod.ThirtyDays,
             "Clicking 30d switches breakdown to ThirtyDays.");
@@ -295,8 +312,9 @@ internal static class LiveMetricTests
             && popover.SelectedBreakdownPeriodForAcceptance == TokenBreakdownPeriod.AllTime,
             "Clicking All switches breakdown to AllTime.");
 
-        // In AllTime mode, AGY sits on row 2 of the single-column breakdown (y = 423..436).
-        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(60, 426));
+        // Hover AGY's spacious breakdown row in AllTime mode.
+        var agyRow = popover.BreakdownRowBoundsForAcceptance.Last(t => t.ProviderId == ExternalProviderTokenLedger.AntigravityProviderId);
+        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(agyRow.Bounds.X + 24f, agyRow.Bounds.Y + agyRow.Bounds.Height / 2f));
         Check(popover.HoverBreakdownLabelForAcceptance is { Length: > 0 } agyTip
             && agyTip.Contains("AGY", StringComparison.Ordinal)
             && agyTip.Contains("<0.1%", StringComparison.Ordinal),
@@ -305,7 +323,7 @@ internal static class LiveMetricTests
         Check(popover.HoverBreakdownLabelForAcceptance is null,
             "Leaving the breakdown area clears the hover readout.");
 
-        // Scheme B: top-bar scope pills + breakdown row toggle + cache tile hover breakdown.
+        // Scheme B + Single-Agent Isolation: top-bar scope pills, dedicated cache detail, and Back-to-All link.
         var scopePills = popover.ScopePillBoundsForAcceptance;
         Check(scopePills.Count >= 3 && scopePills[0].ProviderId is null,
             "Top bar exposes All plus per-agent scope pills when multiple providers exist.");
@@ -314,11 +332,17 @@ internal static class LiveMetricTests
             && popover.SelectedProviderScopeForAcceptance == ExternalProviderTokenLedger.AntigravityProviderId,
             "Clicking AGY top-bar scope pill filters the entire popover to AGY.");
         using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        Check(popover.SingleAgentCacheDetailVisibleForAcceptance
+            && popover.BreakdownRowBoundsForAcceptance.All(t => t.ProviderId == ExternalProviderTokenLedger.AntigravityProviderId),
+            "Scoped single-agent view replaces multi-agent rows with dedicated single-agent cache detail (no other agents mixed in).");
         Check(popover.SessionRowCountForAcceptance == 0,
             "When scoped to AGY with Codex-only conversations, the active-sessions list filters strictly to AGY.");
-        Check(popover.SelectProviderScopeAtLogicalPoint(new System.Drawing.PointF(agyPill.Bounds.X + 4f, agyPill.Bounds.Y + 4f))
-            && popover.SelectedProviderScopeForAcceptance is null,
-            "Clicking the active provider scope pill again restores All-agent view.");
+        var backToAll = popover.BackToAllBoundsForAcceptance;
+        Check(backToAll.Width > 0, "Single-agent cache detail exposes a clickable Back-to-All action.");
+        Check(popover.SelectProviderScopeAtLogicalPoint(new System.Drawing.PointF(backToAll.X + 4f, backToAll.Y + 4f))
+            && popover.SelectedProviderScopeForAcceptance is null
+            && !popover.SingleAgentCacheDetailVisibleForAcceptance,
+            "Clicking Back-to-All cleanly restores the All-agent view.");
         var cacheBox = popover.CacheTileBoundsForAcceptance;
         Check(cacheBox.Width > 0, "Cache stat tile exposes hover target bounds.");
         popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(cacheBox.X + 10f, cacheBox.Y + 10f));
