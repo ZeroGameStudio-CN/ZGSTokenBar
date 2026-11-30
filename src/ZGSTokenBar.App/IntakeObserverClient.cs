@@ -26,6 +26,15 @@ internal sealed record IntakeTransition(DateTimeOffset? Timestamp, string Comman
 internal sealed record IntakeDiagnosticEvent(DateTimeOffset? Timestamp, string Name, string Phase, string Outcome, string Error);
 internal sealed record IntakeDiagnostics(string Status, int FactCount, bool HasMore,
     IReadOnlyList<IntakeDiagnosticEvent> Events);
+internal sealed record IntakeEvidenceRequest(string ItemId, string Number, string Question);
+internal sealed record IntakeGatewaySummary(
+    int ProcessingCount,
+    int PendingTriage,
+    int QueuedExecution,
+    int RunningExecution,
+    int Blocked,
+    int PendingAcceptance,
+    DateTimeOffset ObservedAt);
 internal enum IntakeItemsView { Recent, Triage, Pending, Running }
 
 internal sealed class IntakeReadException(string code) : Exception(code)
@@ -74,6 +83,30 @@ internal sealed class IntakeObserverClient
             .ToDictionary(group => group.Key, group => Text(group.First(), "title", 80), StringComparer.Ordinal);
         return new(subject, revision, Time(value, "expires_at"), access.Select(key => new IntakeProject(key,
             titles.GetValueOrDefault(key) is { Length: > 0 } title ? title : key)).ToArray());
+    }
+
+    internal async Task<IntakeGatewaySummary> SummaryAsync(CancellationToken token)
+    {
+        var value = await _read(["counts"], token).ConfigureAwait(false);
+        if (value.ValueKind != JsonValueKind.Object) throw new IntakeReadException("invalid");
+        var pendingTriage = NonNegativeInt(value, "pending_triage");
+        var queuedExecution = NonNegativeInt(value, "queued_execution");
+        var runningExecution = NonNegativeInt(value, "running_execution");
+        var waitingExecution = NonNegativeInt(value, "resource_waiting_execution");
+        var reconcilingExecution = NonNegativeInt(value, "reconciling_execution");
+        var blocked = NonNegativeInt(value, "blocked");
+        var pendingAcceptance = NonNegativeInt(value, "pending_acceptance");
+        var processing = pendingTriage + queuedExecution + runningExecution + waitingExecution + reconcilingExecution;
+        return new(processing, pendingTriage, queuedExecution, runningExecution, blocked, pendingAcceptance, DateTimeOffset.UtcNow);
+    }
+
+    private static int NonNegativeInt(JsonElement value, string key)
+    {
+        var field = Field(value, key);
+        if (field.ValueKind == JsonValueKind.Undefined || field.ValueKind == JsonValueKind.Null) return 0;
+        if (field.ValueKind != JsonValueKind.Number || !field.TryGetInt32(out var parsed) || parsed < 0 || parsed > 100_000)
+            throw new IntakeReadException("invalid");
+        return parsed;
     }
 
     internal async Task<IReadOnlyList<IntakeItem>> RecentAsync(string project, bool blocked, CancellationToken token)
