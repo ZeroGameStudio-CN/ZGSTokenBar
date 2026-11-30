@@ -107,15 +107,20 @@ public sealed class ObservedOutputRate
 
         var window = now.AddSeconds(-3);
         // Reuse the recorded intervals without padding/dividing by the polling window.
-        // A value changes on the next response, not every second after its completion.
-        var recorded = responses.Where(r => now - r.End <= TimeSpan.FromSeconds(RecordedResponseMaxAgeSeconds))
-            .GroupBy(r =>
+        // Select the single newest response per (provider, session) first so successive turns
+        // within 60 seconds never sum together; then project onto the session's active turn row.
+        var latestBySession = responses
+            .Where(r => now - r.End <= TimeSpan.FromSeconds(RecordedResponseMaxAgeSeconds))
+            .GroupBy(r => (Provider: NormalizeProviderId(r.ProviderId), r.SessionId))
+            .Select(g => g.First());
+        var recorded = latestBySession.ToDictionary(
+            r =>
             {
                 var provider = NormalizeProviderId(r.ProviderId);
                 var turnId = sessionsByKey.GetValueOrDefault((provider, r.SessionId))?.TurnId ?? r.TurnId;
                 return (Provider: provider, r.SessionId, TurnId: turnId);
-            })
-            .ToDictionary(g => g.Key, g => g.First());
+            },
+            r => r);
         var measured = recorded.ToDictionary(pair => pair.Key,
             pair => pair.Value.Output / (pair.Value.End - pair.Value.Start).TotalSeconds);
 

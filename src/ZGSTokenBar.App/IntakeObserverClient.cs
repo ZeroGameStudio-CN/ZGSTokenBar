@@ -89,21 +89,26 @@ internal sealed class IntakeObserverClient
     {
         var value = await _read(["counts"], token).ConfigureAwait(false);
         if (value.ValueKind != JsonValueKind.Object) throw new IntakeReadException("invalid");
-        var pendingTriage = NonNegativeInt(value, "pending_triage");
-        var queuedExecution = NonNegativeInt(value, "queued_execution");
-        var runningExecution = NonNegativeInt(value, "running_execution");
-        var waitingExecution = NonNegativeInt(value, "resource_waiting_execution");
-        var reconcilingExecution = NonNegativeInt(value, "reconciling_execution");
-        var blocked = NonNegativeInt(value, "blocked");
-        var pendingAcceptance = NonNegativeInt(value, "pending_acceptance");
+        var seenKnownField = false;
+        var pendingTriage = NonNegativeInt(value, "pending_triage", ref seenKnownField);
+        var queuedExecution = NonNegativeInt(value, "queued_execution", ref seenKnownField);
+        var runningExecution = NonNegativeInt(value, "running_execution", ref seenKnownField);
+        var waitingExecution = NonNegativeInt(value, "resource_waiting_execution", ref seenKnownField);
+        var reconcilingExecution = NonNegativeInt(value, "reconciling_execution", ref seenKnownField);
+        var blocked = NonNegativeInt(value, "blocked", ref seenKnownField);
+        var pendingAcceptance = NonNegativeInt(value, "pending_acceptance", ref seenKnownField);
+        if (!seenKnownField && Field(value, "total").ValueKind == JsonValueKind.Undefined)
+            throw new IntakeReadException("invalid");
         var processing = pendingTriage + queuedExecution + runningExecution + waitingExecution + reconcilingExecution;
         return new(processing, pendingTriage, queuedExecution, runningExecution, blocked, pendingAcceptance, DateTimeOffset.UtcNow);
     }
 
-    private static int NonNegativeInt(JsonElement value, string key)
+    private static int NonNegativeInt(JsonElement value, string key, ref bool seenKnownField)
     {
         var field = Field(value, key);
-        if (field.ValueKind == JsonValueKind.Undefined || field.ValueKind == JsonValueKind.Null) return 0;
+        if (field.ValueKind == JsonValueKind.Undefined) return 0;
+        seenKnownField = true;
+        if (field.ValueKind == JsonValueKind.Null) return 0;
         if (field.ValueKind != JsonValueKind.Number || !field.TryGetInt32(out var parsed) || parsed < 0 || parsed > 100_000)
             throw new IntakeReadException("invalid");
         return parsed;

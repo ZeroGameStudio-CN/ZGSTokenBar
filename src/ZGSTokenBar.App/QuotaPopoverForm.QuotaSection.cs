@@ -125,7 +125,7 @@ internal sealed partial class QuotaPopoverForm
             var current = string.Equals(detail.Label, content.Window.Label, StringComparison.Ordinal)
                 && detail.Duration == content.Window.Duration;
             var tone = detailRemaining is null ? CardDim : QuotaColorScale.ForRemaining(detailRemaining.Value);
-            var rowKind = canSwitchWindow ? DockRingWindowPolicy.Classify(detail) : null;
+            var rowKind = canSwitchWindow && detail.UsedPercent is not null ? DockRingWindowPolicy.Classify(detail) : null;
             var rowSwitchable = rowKind is DockRingWindowPolicy.FiveHour or DockRingWindowPolicy.SevenDay
                 && (!hasStarredDetails || detail.Label.StartsWith("★ ", StringComparison.Ordinal));
             var rowBounds = new RectangleF(left - 2, rowY, right - left + 4, DetailRowHeight);
@@ -214,12 +214,12 @@ internal sealed partial class QuotaPopoverForm
     private static bool CanSwitchRingWindow(QuotaPopoverContent content)
     {
         if (content.Card.IsService || string.IsNullOrWhiteSpace(content.RingProviderId)) return false;
-        var windows = DetailWindows(content.Card);
-        if (windows.Count < 2) return false;
-        var hasStarred = windows.Any(w => w.Label.StartsWith("★ ", StringComparison.Ordinal));
+        var usable = content.Card.Windows.Where(w => w.UsedPercent is not null).ToArray();
+        if (usable.Length < 2) return false;
+        var hasStarred = usable.Any(w => w.Label.StartsWith("★ ", StringComparison.Ordinal));
         var scoped = hasStarred
-            ? windows.Where(w => w.Label.StartsWith("★ ", StringComparison.Ordinal))
-            : windows;
+            ? usable.Where(w => w.Label.StartsWith("★ ", StringComparison.Ordinal))
+            : usable;
         var has5h = false;
         var has7d = false;
         foreach (var w in scoped)

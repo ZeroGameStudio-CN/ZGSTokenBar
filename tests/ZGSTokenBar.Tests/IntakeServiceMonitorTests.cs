@@ -52,6 +52,9 @@ internal static class IntakeServiceMonitorTests
 
         var invalidClient = new IntakeObserverClient((_, _) => Task.FromResult(Json("""{"pending_triage":-1}""")));
         Throws(() => invalidClient.SummaryAsync(CancellationToken.None).GetAwaiter().GetResult());
+
+        var emptyObjectClient = new IntakeObserverClient((_, _) => Task.FromResult(Json("""{}""")));
+        Throws(() => emptyObjectClient.SummaryAsync(CancellationToken.None).GetAwaiter().GetResult());
     }
 
     private static void CheckEvidenceNotices()

@@ -153,7 +153,18 @@ internal static class MultiProviderTokenLedgerTests
             "Legacy schema v1 external ledger cleanly rebuilds into schema v2 with cache counters.");
 
         // Now session-a finalizes usage.json with 1500 tokens: updates.jsonl (1200) must be superseded, not added!
-        File.WriteAllText(Path.Combine(grokSessionA, "usage.json"),
+        // First verify that an empty or partial usage.json NEVER evicts the previously valid updates.jsonl.
+        var grokUsageA = Path.Combine(grokSessionA, "usage.json");
+        File.WriteAllText(grokUsageA, string.Empty);
+        var duringEmptyUsage = ledger.Refresh(localToday.AddMinutes(1).AddSeconds(30))!;
+        Check(duringEmptyUsage.ByProviderTotal[ExternalProviderTokenLedger.GrokProviderId] == 1200 + 5000,
+            "An empty usage.json cannot evict a previously parsed updates.jsonl entry.");
+        File.WriteAllText(grokUsageA, "{partial-json");
+        var duringPartialUsage = ledger.Refresh(localToday.AddMinutes(1).AddSeconds(45))!;
+        Check(duringPartialUsage.ByProviderTotal[ExternalProviderTokenLedger.GrokProviderId] == 1200 + 5000,
+            "A half-written malformed usage.json cannot evict a previously parsed updates.jsonl entry.");
+
+        File.WriteAllText(grokUsageA,
             $$"""
             {
               "updatedAt": "{{todayIso}}",
@@ -163,6 +174,62 @@ internal static class MultiProviderTokenLedgerTests
         var third = ledger.Refresh(localToday.AddMinutes(2))!;
         Check(third.ByProviderTotal[ExternalProviderTokenLedger.GrokProviderId] == 1500 + 5000,
             "Promoting a Grok session from updates.jsonl to usage.json evicts updates.jsonl instead of double-counting.");
+
+        // Reverse direction: if usage.json disappears and updates.jsonl remains, stale usage.json must be evicted symmetrically.
+        File.Delete(grokUsageA);
+        var reverted = ledger.Refresh(localToday.AddMinutes(2).AddSeconds(30))!;
+        Check(reverted.ByProviderTotal[ExternalProviderTokenLedger.GrokProviderId] == 1200 + 5000,
+            "Falling back from a deleted usage.json to updates.jsonl evicts the stale usage.json instead of double-counting.");
+
+        // Grok undated cumulative session across days preserves prior day's total and allocates only the delta to today,
+        // and totalTokens-only records do not fabricate a measured 0% cache hit rate.
+        var grokSessionC = Path.Combine(homeDir, ".grok", "sessions", "proj-c", "sess-c");
+        Directory.CreateDirectory(grokSessionC);
+        var grokUsageC = Path.Combine(grokSessionC, "usage.json");
+        File.WriteAllText(grokUsageC,
+            $$"""
+            {
+              "updatedAt": "{{yesterdayIso}}",
+              "session": { "totalTokens": 100 }
+            }
+            """);
+        var day1Snap = ledger.Refresh(localToday.AddMinutes(3))!;
+        Check(day1Snap.ByProviderDay[ExternalProviderTokenLedger.GrokProviderId][yesterday] == 2000 + 100
+            && (!day1Snap.ByProviderDayCache[ExternalProviderTokenLedger.GrokProviderId].TryGetValue(yesterday, out var yCache)
+                || yCache.InputTokens == 1800),
+            "TotalTokens-only Grok session counts tokens without fabricating a 0% cache input denominator.");
+
+        File.WriteAllText(grokUsageC,
+            $$"""
+            {
+              "updatedAt": "{{todayIso}}",
+              "session": { "totalTokens": 105 }
+            }
+            """);
+        var day2Snap = ledger.Refresh(localToday.AddMinutes(4))!;
+        Check(day2Snap.ByProviderDay[ExternalProviderTokenLedger.GrokProviderId][yesterday] == 2000 + 100
+            && day2Snap.ByProviderDay[ExternalProviderTokenLedger.GrokProviderId][today] == 1200 + 3000 + 5,
+            "Updating an undated cumulative Grok session on a later day preserves yesterday's bucket and allocates only the +5 delta to today.");
+
+        // Transient save failure (held lock) retains dirty state and persists on the next unchanged refresh once unlocked.
+        var lockDataDir = Path.Combine(tempRoot, "lock-retry-data");
+        Directory.CreateDirectory(lockDataDir);
+        var lockLedger = new ExternalProviderTokenLedger(lockDataDir, paths, env);
+        var lockLedgerPath = Path.Combine(lockDataDir, ExternalProviderTokenLedger.FileName);
+        var heldLock = CredentialSupport.AcquireWriteLockFor(lockLedgerPath);
+        try
+        {
+            var inMem = lockLedger.Refresh(localToday)!;
+            Check(inMem.TotalTokens > 0 && !File.Exists(lockLedgerPath),
+                "A transiently locked ledger keeps its in-memory summary without crashing.");
+        }
+        finally
+        {
+            heldLock?.Dispose();
+        }
+        var retried = lockLedger.Refresh(localToday.AddSeconds(5))!;
+        Check(retried.TotalTokens > 0 && File.Exists(lockLedgerPath),
+            "Once the transient lock clears, the dirty ledger persists on the next refresh even with unchanged source file stats.");
 
         // Test environment variable override precedence (ANTIGRAVITY_DATA_DIR / GROK_HOME / CLAUDE_CONFIG_DIR).
         var customDataDir = Path.Combine(tempRoot, "custom-data");
@@ -293,6 +360,31 @@ internal static class MultiProviderTokenLedgerTests
         var segments = SystemUsagePopoverForm.LayoutBreakdownBar(new RectangleF(20, 395, 260, 6), allShares);
         Check(segments.Count == 3 && segments.All(s => s.Rect.Width >= 4.9f),
             "Stacked bar preserves visible minimum segment width for small non-zero shares.");
+
+        // Stale pre-midnight Codex summary does not mirror yesterday's TodayTokens into today,
+        // and fuller Last30DaysSpend overrides partial ActivityDays cache coverage for the 30-day window.
+        var yesterdayDate = today.AddDays(-1);
+        var staleCodex = new CodexTokenUsageSummary(
+            TodayTokens: 500_000,
+            LocalTokens: 2_000_000,
+            SessionCount: 3,
+            CapturedAt: new DateTimeOffset(yesterdayDate.Year, yesterdayDate.Month, yesterdayDate.Day, 23, 55, 0, TimeZoneInfo.Local.GetUtcOffset(DateTimeOffset.Now)),
+            TodayInputTokens: 400_000,
+            TodayCachedInputTokens: 360_000)
+        {
+            ActivityDays =
+            [
+                new(yesterdayDate.ToString("yyyy-MM-dd"), CodexSpendPeriod.Empty with { InputTokens = 100_000, CachedInputTokens = 100_000 }),
+            ],
+            Last30DaysSpend = CodexSpendPeriod.Empty with { InputTokens = 1_000_000, CachedInputTokens = 500_000 },
+        };
+        var staleAgg = MultiProviderTokenAggregator.Build(staleCodex, null, today)!;
+        Check(staleAgg.TodayTokens == 0,
+            "A Codex summary captured before midnight does not copy yesterday's TodayTokens into today.");
+        var thirtyDayCodex = staleAgg.Breakdown.For(TokenBreakdownPeriod.ThirtyDays).Single();
+        Check(thirtyDayCodex.InputTokens == 1_000_000
+            && thirtyDayCodex.CacheHitPercent is { } hit30 && Math.Abs(hit30 - 50.0) < 0.05,
+            "30-day Codex cache coverage uses fuller Last30DaysSpend counters instead of a single retained ActivityDay.");
     }
 
     private static void TestBarFormCombinedTotal()

@@ -47,7 +47,9 @@ public sealed partial class RouterMonitorClient
             : tones.Any(value => value is "warning" or "cleanup") ? "warning"
             : active.Length > 0 ? "running" : queued > 0 ? "waiting" : "idle";
         var jobCount = active.Count(item => RouterJson.IsHex(RouterJson.Text(item.View, "requestId"), 32));
-        var headline = jobCount > 0 ? $"{active.Length} 个任务"
+        var windowCount = active.Length - jobCount;
+        var headline = jobCount > 0 && windowCount > 0 ? $"{jobCount} 个任务 · {windowCount} 个窗口"
+            : jobCount > 0 ? $"{jobCount} 个任务"
             : active.Length == 1 ? RouterJson.Text(active[0].View, "headline", "外部窗口")
             : active.Length > 1 ? $"{active.Length} 个外部窗口"
             : queued > 0 ? "等待调度" : "空闲";

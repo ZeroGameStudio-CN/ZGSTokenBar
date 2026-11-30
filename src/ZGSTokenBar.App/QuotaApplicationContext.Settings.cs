@@ -49,11 +49,11 @@ internal sealed partial class QuotaApplicationContext
     }
 
     /// <summary>The Settings "Save" path: persist, apply to the bar, sync plugins, refresh.</summary>
-    private void ApplySavedSettings(AppSettings nextSettings)
+    private void ApplySavedSettings(AppSettings nextSettings, bool preserveDockRingWindowMode = false)
     {
         nextSettings.CopyPlacementStateFrom(_settings);
         nextSettings.CopyMiniAreaLayoutsFrom(_settings);
-        nextSettings.GlassDockExpanded = _settings.GlassDockExpanded;
+        MergeLiveNonDialogSettings(nextSettings, _settings, preserveDockRingWindowMode);
         if (!TrySaveSettings(nextSettings, true)) return;
         var localeOnlyChange = IsLocaleOnlyChange(_settings, nextSettings);
         ApplySettingsSnapshot(nextSettings);
@@ -62,6 +62,20 @@ internal sealed partial class QuotaApplicationContext
         {
             _ = RefreshAsync();
         }
+    }
+
+    internal static void MergeLiveNonDialogSettings(
+        AppSettings nextSettings,
+        AppSettings liveSettings,
+        bool preserveDockRingWindowMode)
+    {
+        nextSettings.CopyPlacementStateFrom(liveSettings);
+        nextSettings.CopyMiniAreaLayoutsFrom(liveSettings);
+        nextSettings.GlassDockExpanded = liveSettings.GlassDockExpanded;
+        nextSettings.UsageProviderOrder = AppSettings.CopyUsageProviderOrder(liveSettings.UsageProviderOrder);
+        nextSettings.DockRingProviderWindowModes = AppSettings.CopyDockRingProviderWindowModes(liveSettings.DockRingProviderWindowModes);
+        if (preserveDockRingWindowMode)
+            nextSettings.DockRingWindowMode = DockRingWindowPolicy.NormalizeMode(liveSettings.DockRingWindowMode);
     }
 
     /// <summary>
@@ -101,7 +115,7 @@ internal sealed partial class QuotaApplicationContext
         try
         {
             if (_quitting || dialog.DialogResult != DialogResult.OK || dialog.ResultSettings is null) return;
-            ApplySavedSettings(dialog.ResultSettings);
+            ApplySavedSettings(dialog.ResultSettings, preserveDockRingWindowMode: !dialog.DockRingWindowModeEdited);
         }
         finally
         {

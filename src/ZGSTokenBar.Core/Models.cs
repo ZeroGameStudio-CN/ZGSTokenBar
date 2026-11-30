@@ -174,6 +174,11 @@ public sealed record QuotaWindow(
     /// "★ " marker on the ring's group), so persisted samples survive marker or pin changes.
     /// </summary>
     public string? SeriesId { get; init; }
+    /// <summary>
+    /// Normalized ring window kind ("5h" / "7d") carried across projection so duration-less
+    /// or decorated windows retain exact classification between taskbar rings and popovers.
+    /// </summary>
+    public string? WindowKind { get; init; }
 }
 
 /// <summary>Codex credits from the usage response's "credits" object (has_credits / unlimited / balance), as CodexBar reads them.</summary>

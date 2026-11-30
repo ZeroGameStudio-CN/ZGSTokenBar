@@ -87,7 +87,7 @@ public static class DockRingWindowPolicy
     }
 
     public static string? Classify(QuotaWindow window) =>
-        Classify(window.Label, window.Duration);
+        window.WindowKind ?? Classify(window.Label, window.Duration) ?? Classify(window.SeriesId, TimeSpan.Zero);
 
     public static string? Classify(UsageWindow window) =>
         Classify(string.IsNullOrWhiteSpace(window.Label) ? window.Id : window.Label, window.Duration ?? TimeSpan.Zero)
@@ -101,7 +101,7 @@ public static class DockRingWindowPolicy
             if (duration >= TimeSpan.FromDays(6) && duration <= TimeSpan.FromDays(8)) return SevenDay;
         }
         if (string.IsNullOrWhiteSpace(label)) return null;
-        var text = label.Trim().ToLowerInvariant();
+        var text = label.Trim().TrimStart('★').Trim().ToLowerInvariant();
         if (text is "5h" or "5hr" or "5hour" or "5 hours" or "5小时"
             || text.EndsWith(" · 5h", StringComparison.Ordinal)
             || text.EndsWith("-5h", StringComparison.Ordinal)
@@ -207,7 +207,8 @@ public static class DockRingWindowPolicy
         }
         else
         {
-            primary = scopeToHighlightedGroup ? candidates[0] : tightest;
+            // Inside Auto mode, always pick the tightest window within the already-scoped candidate set.
+            primary = tightest;
             var primaryKind = Classify(primary);
             secondary = primaryKind == FiveHour
                 ? w7d
