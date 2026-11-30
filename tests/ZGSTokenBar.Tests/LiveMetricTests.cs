@@ -315,9 +315,10 @@ internal static class LiveMetricTests
         Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
             "AllTime period keeps the exact same logical body height.");
 
-        // Unified period cache bar omits obstructing hover tooltips (figures are already inline above/below the bar).
-        Check(popover.BreakdownRowBoundsForAcceptance.Count == 0,
-            "Unified view removes duplicate breakdown rows and obstructing cache bar hover tooltips.");
+        // Unified period bar: All-scope segments by active providers without obstructing tooltips.
+        Check(popover.BreakdownRowBoundsForAcceptance.Count == 0
+            && popover.AllScopeBarSegmentCountForAcceptance == 4,
+            "All-scope view segments the period bar across all 4 active providers without duplicate rows or hover tooltips.");
         var allCacheBar = popover.BreakdownBarBoundsForAcceptance;
         popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(allCacheBar.Right - 10f, allCacheBar.Y + allCacheBar.Height / 2f));
         Check(popover.HoverBreakdownLabelForAcceptance is null,
@@ -351,8 +352,9 @@ internal static class LiveMetricTests
         Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
             "Switching between All and a single-agent scope keeps popover height 100% identical (zero resize jump).");
         Check(popover.SingleAgentCacheDetailVisibleForAcceptance
-            && popover.BreakdownRowBoundsForAcceptance.Count == 0,
-            "Scoped single-agent view renders dedicated single-agent cache detail without redundant hover rows.");
+            && popover.BreakdownRowBoundsForAcceptance.Count == 0
+            && popover.AllScopeBarSegmentCountForAcceptance == 0,
+            "Scoped single-agent view switches the bar to single-agent cache composition without redundant hover rows.");
         Check(popover.SessionRowCountForAcceptance == 0,
             "When scoped to AGY with Codex-only conversations, the active-sessions list filters strictly to AGY.");
         var backToAll = popover.BackToAllBoundsForAcceptance;
