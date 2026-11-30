@@ -34,6 +34,8 @@ internal static class SettingsChangeDetector
             && previous.HiddenDockItems.SequenceEqual(next.HiddenDockItems, StringComparer.Ordinal)
             && CodexDockTierFilter.Normalize(previous.CodexDockVisibleTiers).SequenceEqual(CodexDockTierFilter.Normalize(next.CodexDockVisibleTiers))
             && string.Equals(previous.AntigravityPrimaryGroup, next.AntigravityPrimaryGroup, StringComparison.Ordinal)
+            && string.Equals(DockRingWindowPolicy.NormalizeMode(previous.DockRingWindowMode), DockRingWindowPolicy.NormalizeMode(next.DockRingWindowMode), StringComparison.Ordinal)
+            && StringDictionaryEqual(previous.DockRingProviderWindowModes, next.DockRingProviderWindowModes)
             && previous.WindowX == next.WindowX
             && previous.WindowY == next.WindowY
             && previous.TaskbarPosition == next.TaskbarPosition
@@ -49,6 +51,16 @@ internal static class SettingsChangeDetector
         IReadOnlyDictionary<string, bool> right) =>
         left.Count == right.Count
         && left.All(entry => right.TryGetValue(entry.Key, out var value) && value == entry.Value);
+
+    internal static bool StringDictionaryEqual(
+        IReadOnlyDictionary<string, string>? left,
+        IReadOnlyDictionary<string, string>? right)
+    {
+        var a = DockRingWindowPolicy.NormalizeOverrides(left);
+        var b = DockRingWindowPolicy.NormalizeOverrides(right);
+        return a.Count == b.Count
+            && a.All(entry => b.TryGetValue(entry.Key, out var value) && string.Equals(entry.Value, value, StringComparison.Ordinal));
+    }
 
     internal static bool TaskbarPositionsEqual(
         IReadOnlyDictionary<string, double>? left,

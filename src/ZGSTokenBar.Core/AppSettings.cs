@@ -50,6 +50,10 @@ public sealed class AppSettings
     public string BackgroundPalette { get; set; } = DefaultBackgroundPalette;
     /// <summary>Antigravity group the bar ring follows (matched case-insensitively in the group name); "auto" = most usable.</summary>
     public string AntigravityPrimaryGroup { get; set; } = AntigravityGroups.DefaultPrimary;
+    /// <summary>Default quota window displayed on taskbar rings: "auto" (tightest), "5h", or "7d".</summary>
+    public string DockRingWindowMode { get; set; } = DockRingWindowPolicy.Auto;
+    /// <summary>Optional per-provider ring window overrides (providerId -> "auto" | "5h" | "7d").</summary>
+    public Dictionary<string, string> DockRingProviderWindowModes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string Locale { get; set; } = "zh-CN";
     public int? WindowX { get; set; }
     public int? WindowY { get; set; }
@@ -273,6 +277,8 @@ public sealed class AppSettings
         AntigravityPrimaryGroup = string.IsNullOrWhiteSpace(AntigravityPrimaryGroup)
             ? AntigravityGroups.DefaultPrimary
             : AntigravityPrimaryGroup.Trim();
+        DockRingWindowMode = DockRingWindowPolicy.NormalizeMode(DockRingWindowMode);
+        DockRingProviderWindowModes = DockRingWindowPolicy.NormalizeOverrides(DockRingProviderWindowModes);
         Locale = string.Equals(Locale?.Trim(), "en", StringComparison.OrdinalIgnoreCase)
             ? "en"
             : "zh-CN";
@@ -402,6 +408,10 @@ public sealed class AppSettings
         }
         return copy;
     }
+
+    public static Dictionary<string, string> CopyDockRingProviderWindowModes(
+        IReadOnlyDictionary<string, string>? source) =>
+        DockRingWindowPolicy.NormalizeOverrides(source);
 
     public static string NormalizeBackgroundPalette(string? value)
     {

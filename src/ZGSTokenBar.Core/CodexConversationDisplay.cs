@@ -9,7 +9,8 @@ public static class CodexConversationDisplay
     }
 
     public static IReadOnlyList<CodexConversationTurn> Select(IReadOnlyList<CodexConversationTurn> turns,
-        LiveOutputRate? liveRate, DateTimeOffset now, QuotaSnapshot? quotaSnapshot = null)
+        LiveOutputRate? liveRate, DateTimeOffset now, QuotaSnapshot? quotaSnapshot = null,
+        string codexRingWindowMode = DockRingWindowPolicy.Auto)
     {
         var rates = liveRate is { } live && now >= live.CapturedAt
             && now - live.CapturedAt <= TimeSpan.FromSeconds(15)
@@ -21,7 +22,7 @@ public static class CodexConversationDisplay
                 var rate = rates?.GetValueOrDefault((turn.SessionId, (string?)turn.TurnId));
                 return ReferenceEquals(turn.LiveRate, rate) ? turn : turn with { LiveRate = rate };
             }).Where(HasMetrics).ToArray();
-        return quotaSnapshot is null ? selected : AttachInstances(selected, quotaSnapshot);
+        return quotaSnapshot is null ? selected : AttachInstances(selected, quotaSnapshot, codexRingWindowMode: codexRingWindowMode);
     }
 
     private static readonly object HomeAccountsGate = new();
@@ -72,7 +73,8 @@ public static class CodexConversationDisplay
         IReadOnlyList<CodexConversationTurn> rows,
         QuotaSnapshot snapshot,
         IReadOnlyDictionary<string, string>? homeAccountIdsOverride = null,
-        IReadOnlyList<string>? instanceHomesOverride = null)
+        IReadOnlyList<string>? instanceHomesOverride = null,
+        string codexRingWindowMode = DockRingWindowPolicy.Auto)
     {
         if (rows.Count == 0) return rows;
         var codexCards = snapshot.Cards
@@ -82,12 +84,10 @@ public static class CodexConversationDisplay
         var instanceHomes = instanceHomesOverride ?? (homeAccountIdsOverride is null
             ? InteractiveCodexHomes.Read(InteractiveCodexHomes.RegistryPath) : []);
         var defaultHome = CockpitCodexInstanceActivity.NormalizeDirectory(CodexQuotaService.CodexHome());
-        static double? RemainingOf(IReadOnlyList<QuotaWindow> windows)
+        double? RemainingOf(IReadOnlyList<QuotaWindow> windows)
         {
-            var window = windows.Where(item => item.UsedPercent is not null)
-                .OrderByDescending(item => item.UsedPercent)
-                .FirstOrDefault();
-            return window?.UsedPercent is { } used ? Math.Clamp(100 - used, 0, 100) : null;
+            var selection = DockRingWindowPolicy.Select(windows, codexRingWindowMode);
+            return DockRingWindowPolicy.RemainingOf(selection.Primary);
         }
         static int AccountOrdinal(QuotaCard card, QuotaCard[] cards)
         {

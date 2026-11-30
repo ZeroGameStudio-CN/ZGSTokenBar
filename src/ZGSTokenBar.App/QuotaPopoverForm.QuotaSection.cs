@@ -31,19 +31,30 @@ internal sealed partial class QuotaPopoverForm
         using var tealBrush = new SolidBrush(CardTeal);
         using var hairline = new Pen(CardHairline, 1f);
 
+        _windowChipBounds = RectangleF.Empty;
+        _windowRowTargets.Clear();
+        var canSwitchWindow = CanSwitchRingWindow(content);
+        var hasStarredDetails = DetailWindows(content.Card).Any(w => w.Label.StartsWith("★ ", StringComparison.Ordinal));
+
         // Header.
         DrawLogo(graphics, _providerLogo!, new RectangleF(left, y + 13, 28, 28));
         var window = QuotaDisplayFormatting.FormatWindowShort(content.Window);
-        var chipWidth = graphics.MeasureString(window, _cardChipFont, PointF.Empty, StringFormat.GenericTypographic).Width + 12;
+        var chipText = content.HasProviderRingOverride ? $"★ {window}" : window;
+        var chipWidth = graphics.MeasureString(chipText, _cardChipFont, PointF.Empty, StringFormat.GenericTypographic).Width + 12;
         var chip = new RectangleF(right - chipWidth, y + 14, chipWidth, 16);
+        if (canSwitchWindow) _windowChipBounds = chip;
         using (var chipPath = RoundedRectangle(chip, 8))
-        using (var chipFill = new SolidBrush(Color.FromArgb(14, 255, 255, 255)))
-        using (var chipEdge = new Pen(Color.FromArgb(40, 255, 255, 255), 1f))
+        using (var chipFill = new SolidBrush(_windowChipHovered
+            ? Color.FromArgb(36, 129, 140, 248)
+            : content.HasProviderRingOverride ? Color.FromArgb(24, 129, 140, 248) : Color.FromArgb(14, 255, 255, 255)))
+        using (var chipEdge = new Pen(_windowChipHovered
+            ? Color.FromArgb(165, 129, 140, 248)
+            : content.HasProviderRingOverride ? Color.FromArgb(115, 129, 140, 248) : Color.FromArgb(40, 255, 255, 255), 1f))
         {
             graphics.FillPath(chipFill, chipPath);
             graphics.DrawPath(chipEdge, chipPath);
         }
-        DrawString(graphics, window, _cardChipFont, mutedBrush, chip, StringAlignment.Center);
+        DrawString(graphics, chipText, _cardChipFont, _windowChipHovered || content.HasProviderRingOverride ? valueBrush : mutedBrush, chip, StringAlignment.Center);
         var titleRight = chip.X - 6;
         if (content.Pinned)
         {
@@ -114,6 +125,21 @@ internal sealed partial class QuotaPopoverForm
             var current = string.Equals(detail.Label, content.Window.Label, StringComparison.Ordinal)
                 && detail.Duration == content.Window.Duration;
             var tone = detailRemaining is null ? CardDim : QuotaColorScale.ForRemaining(detailRemaining.Value);
+            var rowKind = canSwitchWindow ? DockRingWindowPolicy.Classify(detail) : null;
+            var rowSwitchable = rowKind is DockRingWindowPolicy.FiveHour or DockRingWindowPolicy.SevenDay
+                && (!hasStarredDetails || detail.Label.StartsWith("★ ", StringComparison.Ordinal));
+            var rowBounds = new RectangleF(left - 2, rowY, right - left + 4, DetailRowHeight);
+            if (rowSwitchable)
+            {
+                var targetIndex = _windowRowTargets.Count;
+                _windowRowTargets.Add((rowBounds, rowKind!));
+                if (targetIndex == _hoveredWindowRowIndex)
+                {
+                    using var hoverPath = RoundedRectangle(rowBounds, 4f);
+                    using var hoverFill = new SolidBrush(Color.FromArgb(24, 255, 255, 255));
+                    graphics.FillPath(hoverFill, hoverPath);
+                }
+            }
             using (var dot = new SolidBrush(current ? tone : Color.FromArgb(120, tone)))
                 graphics.FillEllipse(dot, left + 1, rowY + 6, 6, 6);
             DrawString(graphics, DetailWindowLabel(detail), _cardRowFont, current ? valueBrush : mutedBrush,
@@ -183,6 +209,26 @@ internal sealed partial class QuotaPopoverForm
             new RectangleF(left, footerY + 170, 110, 12), StringAlignment.Near);
         DrawString(graphics, content.Pinned ? _text.ClosePinnedHint : _text.PinHint, _cardSmallFont, mutedBrush,
             new RectangleF(right - 110, footerY + 170, 110, 12), StringAlignment.Far);
+    }
+
+    private static bool CanSwitchRingWindow(QuotaPopoverContent content)
+    {
+        if (content.Card.IsService || string.IsNullOrWhiteSpace(content.RingProviderId)) return false;
+        var windows = DetailWindows(content.Card);
+        if (windows.Count < 2) return false;
+        var hasStarred = windows.Any(w => w.Label.StartsWith("★ ", StringComparison.Ordinal));
+        var scoped = hasStarred
+            ? windows.Where(w => w.Label.StartsWith("★ ", StringComparison.Ordinal))
+            : windows;
+        var has5h = false;
+        var has7d = false;
+        foreach (var w in scoped)
+        {
+            var kind = DockRingWindowPolicy.Classify(w);
+            if (kind == DockRingWindowPolicy.FiveHour) has5h = true;
+            else if (kind == DockRingWindowPolicy.SevenDay) has7d = true;
+        }
+        return has5h && has7d;
     }
 
     /// <summary>"Gemini · 7d" stays as the provider named it; plain windows use the short chip text (5h / 7d).</summary>

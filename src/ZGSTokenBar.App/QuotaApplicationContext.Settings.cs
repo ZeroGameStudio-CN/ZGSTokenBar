@@ -217,6 +217,37 @@ internal sealed partial class QuotaApplicationContext
         if (!TrySaveSettings(_settings)) _settings.GlassDockExpanded = !expanded;
     }
 
+    private void SaveDockRingWindowMode(string? providerId, string? mode)
+    {
+        if (_quitting) return;
+        var previousGlobal = _settings.DockRingWindowMode;
+        var previousOverrides = AppSettings.CopyDockRingProviderWindowModes(_settings.DockRingProviderWindowModes);
+        if (providerId is null)
+        {
+            _settings.DockRingWindowMode = DockRingWindowPolicy.NormalizeMode(mode);
+        }
+        else if (string.Equals(providerId, "*", StringComparison.Ordinal) && mode is null)
+        {
+            _settings.DockRingProviderWindowModes.Clear();
+        }
+        else
+        {
+            var key = DockRingWindowPolicy.NormalizeProviderId(providerId);
+            if (key.Length == 0) return;
+            if (mode is null) _settings.DockRingProviderWindowModes.Remove(key);
+            else _settings.DockRingProviderWindowModes[key] = DockRingWindowPolicy.NormalizeMode(mode);
+        }
+
+        if (!TrySaveSettings(_settings))
+        {
+            _settings.DockRingWindowMode = previousGlobal;
+            _settings.DockRingProviderWindowModes = previousOverrides;
+            _bar.ApplySettings(_settings);
+            return;
+        }
+        _bar.SetQuotaPaceEstimates(QuotaPaceEstimates(_snapshot, DateTimeOffset.UtcNow));
+    }
+
     private bool TrySaveSettings(AppSettings settings, bool showError = false)
     {
         try

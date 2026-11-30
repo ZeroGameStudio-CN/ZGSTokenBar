@@ -48,6 +48,8 @@ internal sealed partial class SettingsForm
             GlassDockExpanded = _original.GlassDockExpanded,
             BackgroundPalette = _backgroundPalette,
             AntigravityPrimaryGroup = (_antigravityGroup.SelectedItem as AntigravityGroupChoice)?.Value ?? _original.AntigravityPrimaryGroup,
+            DockRingWindowMode = (_dockRingWindowMode.SelectedItem as RingWindowChoice)?.Value ?? _original.DockRingWindowMode,
+            DockRingProviderWindowModes = AppSettings.CopyDockRingProviderWindowModes(_original.DockRingProviderWindowModes),
             Locale = (_locale.SelectedItem as LocaleChoice)?.Locale ?? _original.Locale,
             PluginEnabled = new Dictionary<string, bool>(_original.PluginEnabled, StringComparer.Ordinal),
             PluginEnablementDecisions = [.. _original.PluginEnablementDecisions],
@@ -113,6 +115,8 @@ internal sealed partial class SettingsForm
         && DictionaryEqual(left.PluginEnabled, right.PluginEnabled)
         && string.Equals(left.BackgroundPalette, right.BackgroundPalette, StringComparison.Ordinal)
         && string.Equals(left.AntigravityPrimaryGroup, right.AntigravityPrimaryGroup, StringComparison.Ordinal)
+        && string.Equals(DockRingWindowPolicy.NormalizeMode(left.DockRingWindowMode), DockRingWindowPolicy.NormalizeMode(right.DockRingWindowMode), StringComparison.Ordinal)
+        && SettingsChangeDetector.StringDictionaryEqual(left.DockRingProviderWindowModes, right.DockRingProviderWindowModes)
         && string.Equals(left.Locale, right.Locale, StringComparison.Ordinal);
 
     private static AppSettings Copy(AppSettings settings)
@@ -137,6 +141,8 @@ internal sealed partial class SettingsForm
             GlassDockExpanded = settings.GlassDockExpanded,
             BackgroundPalette = AppSettings.NormalizeBackgroundPalette(settings.BackgroundPalette),
             AntigravityPrimaryGroup = settings.AntigravityPrimaryGroup,
+            DockRingWindowMode = DockRingWindowPolicy.NormalizeMode(settings.DockRingWindowMode),
+            DockRingProviderWindowModes = AppSettings.CopyDockRingProviderWindowModes(settings.DockRingProviderWindowModes),
             Locale = settings.Locale,
             PluginEnabled = new Dictionary<string, bool>(settings.PluginEnabled, StringComparer.Ordinal),
             PluginEnablementDecisions = [.. settings.PluginEnablementDecisions],

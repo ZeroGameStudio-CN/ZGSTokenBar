@@ -111,6 +111,19 @@ internal static class MultiProviderTokenLedgerTests
         Check(first.ByProviderTotal[ExternalProviderTokenLedger.ClaudeProviderId] == (100 + 200 + 700 + 50) + (50 + 150 + 25),
             "Claude deduplicates streaming chunks sharing message.id and sums all four usage components.");
 
+        // Schema v2 cache counters across AGY, Grok, and Claude.
+        var agyTodayCache = first.ByProviderDayCache[ExternalProviderTokenLedger.AntigravityProviderId][today];
+        Check(agyTodayCache.InputTokens == 5000 && agyTodayCache.CachedReadTokens == 4000
+            && Math.Abs(agyTodayCache.CacheHitPercent!.Value - 80.0) < 0.01,
+            "AGY ledger records input + cache_read denominator and exact 80% today cache hit rate.");
+        var grokTodayCache = first.ByProviderDayCache[ExternalProviderTokenLedger.GrokProviderId][today];
+        Check(grokTodayCache.InputTokens == 3700 && grokTodayCache.CachedReadTokens == 2500,
+            "Grok ledger tracks input and cachedReadTokens without double-counting cachedReadTokens.");
+        var claudeTodayCache = first.ByProviderDayCache[ExternalProviderTokenLedger.ClaudeProviderId][today];
+        Check(claudeTodayCache.InputTokens == 1000 && claudeTodayCache.CachedReadTokens == 700 && claudeTodayCache.CacheWriteTokens == 200
+            && Math.Abs(claudeTodayCache.CacheHitPercent!.Value - 70.0) < 0.01,
+            "Claude ledger deduplicates cache read/write tokens per message.id.");
+
         var ledgerPath = Path.Combine(dataDir, ExternalProviderTokenLedger.FileName);
         Check(File.Exists(ledgerPath), "External provider ledger persists to its own JSON file.");
         Check(!File.Exists(Path.Combine(dataDir, "codex-token-usage-index.json")),
@@ -124,7 +137,20 @@ internal static class MultiProviderTokenLedgerTests
             "Unchanged stat refresh does not rewrite the persisted ledger file.");
 
         var restored = new ExternalProviderTokenLedger(dataDir, paths, env).Snapshot()!;
-        Check(restored.TotalTokens == first.TotalTokens, "Cold Snapshot loads totals directly without rescanning logs.");
+        Check(restored.TotalTokens == first.TotalTokens
+            && restored.ByProviderCacheTotal[ExternalProviderTokenLedger.AntigravityProviderId].CachedReadTokens == 5500
+            && restored.ByProviderCacheTotal[ExternalProviderTokenLedger.ClaudeProviderId].CachedReadTokens == 850,
+            "Cold Snapshot loads totals and schema v2 cache counters directly without rescanning logs.");
+
+        // Legacy schema v1 ledger cleanly upgrades to schema v2 with populated cache stats on refresh.
+        var upgradeDataDir = Path.Combine(tempRoot, "upgrade-data");
+        Directory.CreateDirectory(upgradeDataDir);
+        File.WriteAllText(Path.Combine(upgradeDataDir, ExternalProviderTokenLedger.FileName),
+            "{\"schemaVersion\":1,\"updatedAt\":\"2026-11-01T00:00:00Z\",\"files\":{}}");
+        var upgraded = new ExternalProviderTokenLedger(upgradeDataDir, paths, env).Refresh(localToday)!;
+        Check(upgraded.TotalTokens == first.TotalTokens
+            && upgraded.ByProviderCacheTotal[ExternalProviderTokenLedger.AntigravityProviderId].CachedReadTokens == 5500,
+            "Legacy schema v1 external ledger cleanly rebuilds into schema v2 with cache counters.");
 
         // Now session-a finalizes usage.json with 1500 tokens: updates.jsonl (1200) must be superseded, not added!
         File.WriteAllText(Path.Combine(grokSessionA, "usage.json"),
@@ -168,14 +194,18 @@ internal static class MultiProviderTokenLedgerTests
             TodayTokens: 1_000_000_000,
             LocalTokens: 880_000_000_000,
             SessionCount: 10,
-            CapturedAt: DateTimeOffset.UtcNow)
+            CapturedAt: DateTimeOffset.UtcNow,
+            InputTokens: 800_000_000_000,
+            CachedInputTokens: 784_000_000_000,
+            TodayInputTokens: 900_000_000,
+            TodayCachedInputTokens: 891_000_000)
         {
             ActivityDays =
             [
-                new(oldDay.ToString("yyyy-MM-dd"), CodexSpendPeriod.Empty with { InputTokens = 800_000_000_000 }),
-                new(monthDay.ToString("yyyy-MM-dd"), CodexSpendPeriod.Empty with { InputTokens = 4_000_000_000 }),
-                new(weekDay.ToString("yyyy-MM-dd"), CodexSpendPeriod.Empty with { InputTokens = 2_000_000_000 }),
-                new(today.ToString("yyyy-MM-dd"), CodexSpendPeriod.Empty with { InputTokens = 1_000_000_000 }),
+                new(oldDay.ToString("yyyy-MM-dd"), CodexSpendPeriod.Empty with { InputTokens = 800_000_000_000, CachedInputTokens = 784_000_000_000 }),
+                new(monthDay.ToString("yyyy-MM-dd"), CodexSpendPeriod.Empty with { InputTokens = 4_000_000_000, CachedInputTokens = 3_920_000_000 }),
+                new(weekDay.ToString("yyyy-MM-dd"), CodexSpendPeriod.Empty with { InputTokens = 2_000_000_000, CachedInputTokens = 1_960_000_000 }),
+                new(today.ToString("yyyy-MM-dd"), CodexSpendPeriod.Empty with { InputTokens = 1_000_000_000, CachedInputTokens = 990_000_000 }),
             ],
         };
         var external = new ExternalProviderTokenSummary(
@@ -198,18 +228,49 @@ internal static class MultiProviderTokenLedgerTests
                 [ExternalProviderTokenLedger.AntigravityProviderId] = 200_000_000,
                 [ExternalProviderTokenLedger.GrokProviderId] = 500_000_000,
             },
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow)
+        {
+            ByProviderDayCache = new Dictionary<string, IReadOnlyDictionary<DateOnly, TokenCacheCounters>>
+            {
+                [ExternalProviderTokenLedger.AntigravityProviderId] = new Dictionary<DateOnly, TokenCacheCounters>
+                {
+                    [today] = new(100_000_000, 80_000_000, 5_000_000),
+                    [weekDay] = new(50_000_000, 40_000_000, 2_000_000),
+                },
+                [ExternalProviderTokenLedger.GrokProviderId] = new Dictionary<DateOnly, TokenCacheCounters>
+                {
+                    [weekDay] = new(400_000_000, 360_000_000, 0),
+                },
+            },
+            ByProviderCacheTotal = new Dictionary<string, TokenCacheCounters>
+            {
+                [ExternalProviderTokenLedger.AntigravityProviderId] = new(150_000_000, 120_000_000, 7_000_000),
+                [ExternalProviderTokenLedger.GrokProviderId] = new(400_000_000, 360_000_000, 0),
+            },
+        };
 
         var agg = MultiProviderTokenAggregator.Build(codex, external, today)!;
         Check(agg.TodayTokens == 1_100_000_000, "Today total combines Codex + AGY.");
         Check(agg.AllTimeTotal == 880_700_000_000, "All-time total combines Codex + all external tools.");
         Check(agg.Activity.ThisWeekTokens == 3_650_000_000, "This-week total merges Codex + external daily buckets.");
+        // Weighted today cache: (891M + 80M) / (900M + 100M) = 97.1%.
+        Check(agg.AllCache?.TodayHitPercent is { } allTodayHit && Math.Abs(allTodayHit - 97.1) < 0.05,
+            "AllCache computes weighted today cache hit across Codex and external providers.");
+        Check(agg.ByProvider.TryGetValue(ExternalProviderTokenLedger.AntigravityProviderId, out var agySnap)
+            && agySnap.Activity.TodayTokens == 100_000_000
+            && agySnap.Activity.AllTimeTotal == 200_000_000
+            && agySnap.Cache?.TodayHitPercent is { } agyTodayHit && Math.Abs(agyTodayHit - 80.0) < 0.05,
+            "ByProvider exposes independent per-agent TokenActivityView and cache summary.");
+        Check(agg.DailyProviderShares.TryGetValue(today, out var todaySplit) && todaySplit.Count == 2,
+            "DailyProviderShares retains per-day provider splits for heatmap hover.");
 
         var todayShares = agg.Breakdown.For(TokenBreakdownPeriod.Today);
         Check(todayShares.Count == 2
             && todayShares[0].ProviderId == ExternalProviderTokenLedger.CodexProviderId
-            && todayShares[1].ProviderId == ExternalProviderTokenLedger.AntigravityProviderId,
-            "Zero-token providers in a period (Grok/Claude today) are omitted cleanly.");
+            && todayShares[0].CacheHitPercent is { } cToday && Math.Abs(cToday - 99.0) < 0.05
+            && todayShares[1].ProviderId == ExternalProviderTokenLedger.AntigravityProviderId
+            && todayShares[1].CacheHitPercent is { } aToday && Math.Abs(aToday - 80.0) < 0.05,
+            "Zero-token providers in a period are omitted cleanly and active providers carry period cache hit rates.");
 
         var weekShares = agg.Breakdown.For(TokenBreakdownPeriod.Week);
         Check(weekShares.Count == 3

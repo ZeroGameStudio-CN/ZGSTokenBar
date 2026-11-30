@@ -13,7 +13,10 @@ internal sealed record QuotaPopoverContent(
     AiGatewayUsageSummary? AiGatewayUsage = null,
     CodexQuotaTokenSummary? CodexQuotaTokens = null,
     CodexResetCards? ResetCards = null,
-    bool CanOpenCodexStrategy = false);
+    bool CanOpenCodexStrategy = false,
+    string? RingProviderId = null,
+    string? EffectiveRingWindowMode = null,
+    bool HasProviderRingOverride = false);
 
 /// <summary>
 /// Codex reset cards (重置卡) of one account: the count from the usage response's
@@ -76,7 +79,15 @@ internal sealed partial class QuotaPopoverForm : Form
     private DateTimeOffset? _renderNow;
     private RectangleF _strategyButtonBounds;
     private bool _strategyButtonHovered;
+    private RectangleF _windowChipBounds;
+    private bool _windowChipHovered;
+    private readonly List<(RectangleF Bounds, string WindowKind)> _windowRowTargets = [];
+    private int _hoveredWindowRowIndex = -1;
     public event EventHandler? CodexStrategyRequested;
+    public event EventHandler<(string ProviderId, string? Mode)>? RingWindowSelected;
+
+    internal RectangleF WindowChipBoundsForAcceptance => _windowChipBounds;
+    internal IReadOnlyList<(RectangleF Bounds, string WindowKind)> WindowRowTargetsForAcceptance => _windowRowTargets;
 
     private (string Label, string Value, string Detail)? QuotaTokenUsage =>
         _content is { Card: { Provider: ProviderKind.Codex, IsService: false } } content
@@ -236,6 +247,8 @@ internal sealed partial class QuotaPopoverForm : Form
         _resetClockIcon = resetClockIcon;
         _scale = Math.Max(1, scale);
         _strategyButtonHovered = false;
+        _windowChipHovered = false;
+        _hoveredWindowRowIndex = -1;
         Cursor = Cursors.Default;
 
         var bodySize = new Size(Scale(LogicalBodyWidth), Scale(ContentBodyHeight));
@@ -371,11 +384,28 @@ internal sealed partial class QuotaPopoverForm : Form
     {
         base.OnMouseMove(e);
         var logical = new PointF(e.X / Math.Max(1f, _scale), e.Y / Math.Max(1f, _scale));
-        var hovered = !_strategyButtonBounds.IsEmpty && _strategyButtonBounds.Contains(logical);
-        if (hovered != _strategyButtonHovered)
+        var strategyHovered = !_strategyButtonBounds.IsEmpty && _strategyButtonBounds.Contains(logical);
+        var chipHovered = !strategyHovered && !_windowChipBounds.IsEmpty && _windowChipBounds.Contains(logical);
+        var rowIndex = -1;
+        if (!strategyHovered && !chipHovered)
         {
-            _strategyButtonHovered = hovered;
-            Cursor = hovered ? Cursors.Hand : Cursors.Default;
+            for (var i = 0; i < _windowRowTargets.Count; i++)
+            {
+                if (_windowRowTargets[i].Bounds.Contains(logical))
+                {
+                    rowIndex = i;
+                    break;
+                }
+            }
+        }
+        if (strategyHovered != _strategyButtonHovered
+            || chipHovered != _windowChipHovered
+            || rowIndex != _hoveredWindowRowIndex)
+        {
+            _strategyButtonHovered = strategyHovered;
+            _windowChipHovered = chipHovered;
+            _hoveredWindowRowIndex = rowIndex;
+            Cursor = strategyHovered || chipHovered || rowIndex >= 0 ? Cursors.Hand : Cursors.Default;
             Invalidate();
         }
     }
@@ -383,9 +413,11 @@ internal sealed partial class QuotaPopoverForm : Form
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (_strategyButtonHovered)
+        if (_strategyButtonHovered || _windowChipHovered || _hoveredWindowRowIndex >= 0)
         {
             _strategyButtonHovered = false;
+            _windowChipHovered = false;
+            _hoveredWindowRowIndex = -1;
             Cursor = Cursors.Default;
             Invalidate();
         }
@@ -394,12 +426,38 @@ internal sealed partial class QuotaPopoverForm : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if (e.Button != MouseButtons.Left || _strategyButtonBounds.IsEmpty) return;
-        var logical = new PointF(e.X / Math.Max(1f, _scale), e.Y / Math.Max(1f, _scale));
-        if (_strategyButtonBounds.Contains(logical))
+        if (e.Button != MouseButtons.Left) return;
+        ActivateAtLogicalPoint(new PointF(e.X / Math.Max(1f, _scale), e.Y / Math.Max(1f, _scale)));
+    }
+
+    internal bool ActivateAtLogicalPoint(PointF logical)
+    {
+        if (!_strategyButtonBounds.IsEmpty && _strategyButtonBounds.Contains(logical))
         {
             CodexStrategyRequested?.Invoke(this, EventArgs.Empty);
+            return true;
         }
+        if (_content is { RingProviderId: { Length: > 0 } providerId } content)
+        {
+            if (!_windowChipBounds.IsEmpty && _windowChipBounds.Contains(logical))
+            {
+                var next = DockRingWindowPolicy.NextMode(content.EffectiveRingWindowMode);
+                RingWindowSelected?.Invoke(this, (providerId, next));
+                return true;
+            }
+            for (var i = 0; i < _windowRowTargets.Count; i++)
+            {
+                var target = _windowRowTargets[i];
+                if (!target.Bounds.Contains(logical)) continue;
+                var next = content.HasProviderRingOverride
+                    && string.Equals(content.EffectiveRingWindowMode, target.WindowKind, StringComparison.Ordinal)
+                        ? null
+                        : target.WindowKind;
+                RingWindowSelected?.Invoke(this, (providerId, next));
+                return true;
+            }
+        }
+        return false;
     }
 
     protected override void OnResize(EventArgs e)
@@ -423,12 +481,16 @@ internal sealed partial class QuotaPopoverForm : Form
         if (_content is not { } content || _providerLogo is null || _resetClockIcon is null)
         {
             _strategyButtonBounds = RectangleF.Empty;
+            _windowChipBounds = RectangleF.Empty;
+            _windowRowTargets.Clear();
             return;
         }
 
         if (content.Card.IsService)
         {
             _strategyButtonBounds = RectangleF.Empty;
+            _windowChipBounds = RectangleF.Empty;
+            _windowRowTargets.Clear();
             DrawServiceContent(graphics, body, content);
             return;
         }

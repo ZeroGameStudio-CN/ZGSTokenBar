@@ -200,6 +200,8 @@ internal sealed partial class BarForm : Form
         _glassMaxRings = NormalizeGlassMax(settings.GlassDockMaxRings);
         _codexDockVisibleTiers = CodexDockTierFilter.Normalize(settings.CodexDockVisibleTiers).ToHashSet(StringComparer.Ordinal);
         _hiddenDockItems = new HashSet<string>(AppSettings.CopyHiddenDockItems(settings.HiddenDockItems), StringComparer.Ordinal);
+        _dockRingWindowMode = DockRingWindowPolicy.NormalizeMode(settings.DockRingWindowMode);
+        _dockRingProviderWindowModes = AppSettings.CopyDockRingProviderWindowModes(settings.DockRingProviderWindowModes);
         _glassExpanded = settings.GlassDockExpanded;
         _animationsEnabled = settings.EnableAnimations && SystemInformation.IsMenuAnimationEnabled;
         _animationTimer.Tick += (_, _) => AdvanceAnimation();
@@ -514,14 +516,20 @@ internal sealed partial class BarForm : Form
     {
         var now = DateTimeOffset.Now;
         var aggregated = _systemAnchorIsLive ? CurrentAggregatedTokens(now) : null;
+        var cache = _systemAnchorIsLive
+            ? (aggregated?.AllCache is { } allCache
+                ? new TokenCacheStats(allCache.TodayRead, allCache.TodayWrite, allCache.TodayHitPercent, allCache.TotalHitPercent)
+                : _codexTokenUsage is { } usage ? CacheStats(usage, now) : null)
+            : null;
         return new(snapshot, pinned, _systemAnchorIsLive)
         {
             Conversations = _systemAnchorIsLive ? LiveConversationRows(snapshot) : null,
             TodayTokens = aggregated?.TodayTokens,
             HourlyTokens = _systemAnchorIsLive ? HourlyTokens(now) : null,
-            Cache = _systemAnchorIsLive && _codexTokenUsage is { } usage ? CacheStats(usage, now) : null,
+            Cache = cache,
             Activity = aggregated?.Activity,
             ProviderBreakdown = aggregated?.Breakdown is { HasAnyTokens: true } breakdown ? breakdown : null,
+            Aggregated = aggregated,
         };
     }
 
@@ -588,12 +596,14 @@ internal sealed partial class BarForm : Form
     /// <summary>Codex and external tool conversations joined with live output rates and taskbar quota identity.</summary>
     private IReadOnlyList<CodexConversationTurn> LiveConversationRows(SystemUsageSnapshot snapshot)
     {
+        var (codexRingMode, _) = ResolveDockRingMode(UsageProviderIds.Codex);
         var codexRows = _codexTokenUsage is { } usage && _activeProviders.Contains(ProviderKind.Codex)
             ? CodexConversationDisplay.Select(
                 usage.ConversationTurns,
                 snapshot.CurrentOutputRate is not null ? snapshot.LiveRate : null,
                 DateTimeOffset.UtcNow,
-                _snapshot)
+                _snapshot,
+                codexRingMode)
             : [];
 
         if (_externalConversations.Count == 0) return codexRows;
@@ -646,12 +656,12 @@ internal sealed partial class BarForm : Form
         var provider = _usageBoard.Providers.FirstOrDefault(item => string.Equals(item.ProviderId, providerId, StringComparison.Ordinal));
         if (provider is null || provider.Accounts.Count == 0) return null;
         var account = provider.Accounts.FirstOrDefault(KnownUsageAccount) ?? provider.Accounts[0];
-        var window = UsageFormatting.Primary(account) is { UsedPercent: not null, Unlimited: false } primary
-            ? primary
-            : account.Windows.Where(item => item.UsedPercent is not null && !item.Unlimited)
-                .OrderByDescending(item => item.UsedPercent)
-                .FirstOrDefault();
-        return UsageFormatting.Remaining(window);
+        var (ringMode, _) = ResolveDockRingMode(providerId);
+        var selection = DockRingWindowPolicy.SelectUsage(
+            account.Windows,
+            ringMode,
+            scopeToHighlightedGroup: string.Equals(providerId, UsageProviderIds.Antigravity, StringComparison.Ordinal));
+        return UsageFormatting.Remaining(selection.Primary);
     }
 
     private double? ClaudeRemainingPercent()
@@ -659,10 +669,9 @@ internal sealed partial class BarForm : Form
         var card = _snapshot.Cards.FirstOrDefault(item => item.Provider == ProviderKind.Claude && !item.IsService);
         if (card is not null)
         {
-            var window = card.Windows.Where(item => item.UsedPercent is not null)
-                .OrderByDescending(item => item.UsedPercent)
-                .FirstOrDefault();
-            if (window?.UsedPercent is { } used) return Math.Clamp(100 - used, 0, 100);
+            var (ringMode, _) = ResolveDockRingMode(UsageProviderIds.Claude);
+            var selection = DockRingWindowPolicy.Select(card.Windows, ringMode);
+            if (DockRingWindowPolicy.RemainingOf(selection.Primary) is { } remaining) return remaining;
         }
         return UsageBoardRemaining(UsageProviderIds.Claude);
     }
@@ -715,6 +724,8 @@ internal sealed partial class BarForm : Form
         _showSystemMetrics = settings.IsPluginEnabled("zgstokenbar.metrics.system", true);
         _glassMaxRings = NormalizeGlassMax(settings.GlassDockMaxRings);
         _hiddenDockItems = new HashSet<string>(AppSettings.CopyHiddenDockItems(settings.HiddenDockItems), StringComparer.Ordinal);
+        _dockRingWindowMode = DockRingWindowPolicy.NormalizeMode(settings.DockRingWindowMode);
+        _dockRingProviderWindowModes = AppSettings.CopyDockRingProviderWindowModes(settings.DockRingProviderWindowModes);
         _glassExpanded = settings.GlassDockExpanded;
         _placementCoordinator.Reload(settings);
         WindowPlacementActivation? activation = null;

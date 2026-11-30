@@ -102,8 +102,12 @@ internal static class LiveMetricTests
             && Math.Abs(combinedObserved.ProviderRates[1].SharePercent - 30.0) < 0.01
             && combinedObserved.ProviderRates[2].ProviderId == ExternalProviderTokenLedger.GrokProviderId
             && Math.Abs(combinedObserved.ProviderRates[2].SharePercent - 20.0) < 0.01
-            && Math.Abs(combinedObserved.ProviderRates.Sum(p => p.SharePercent) - 100.0) < 0.05,
-            "CombineFeeds merges Codex + external feeds into one RecordedTotal with exact ProviderRates breakdown.");
+            && Math.Abs(combinedObserved.ProviderRates.Sum(p => p.SharePercent) - 100.0) < 0.05
+            && combinedObserved.ProviderStatuses[ExternalProviderTokenLedger.CodexProviderId].Generating == 1
+            && combinedObserved.ProviderStatuses[ExternalProviderTokenLedger.CodexProviderId].Tools == 0
+            && combinedObserved.ProviderStatuses[ExternalProviderTokenLedger.AntigravityProviderId].Generating == 0
+            && combinedObserved.ProviderStatuses[ExternalProviderTokenLedger.AntigravityProviderId].Tools == 1,
+            "CombineFeeds merges Codex + external feeds into one RecordedTotal with exact ProviderRates and per-provider Generating/Tools statuses.");
 
         ReaderIntervals(at);
         AllRunningConversations(at);
@@ -218,27 +222,27 @@ internal static class LiveMetricTests
         {
             [TokenBreakdownPeriod.Today] =
             [
-                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 800_000_000, 80.0),
-                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 200_000_000, 20.0),
+                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 800_000_000, 80.0) { CacheHitPercent = 98.5 },
+                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 200_000_000, 20.0) { CacheHitPercent = 87.0 },
             ],
             [TokenBreakdownPeriod.Week] =
             [
-                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 6_800_000_000, 68.0),
-                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 2_000_000_000, 20.0),
-                new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 800_000_000, 8.0),
-                new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 400_000_000, 4.0),
+                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 6_800_000_000, 68.0) { CacheHitPercent = 98.4 },
+                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 2_000_000_000, 20.0) { CacheHitPercent = 88.0 },
+                new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 800_000_000, 8.0) { CacheHitPercent = 85.2 },
+                new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 400_000_000, 4.0) { CacheHitPercent = 91.5 },
             ],
             [TokenBreakdownPeriod.ThirtyDays] =
             [
-                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 24_000_000_000, 96.0),
-                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 1_000_000_000, 4.0),
+                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 24_000_000_000, 96.0) { CacheHitPercent = 98.2 },
+                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 1_000_000_000, 4.0) { CacheHitPercent = 86.5 },
             ],
             [TokenBreakdownPeriod.AllTime] =
             [
-                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 880_000_000_000, 99.94),
-                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 350_000_000, 0.04),
-                new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 120_000_000, 0.014),
-                new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 50_000_000, 0.006),
+                new(ExternalProviderTokenLedger.CodexProviderId, "Codex", 880_000_000_000, 99.94) { CacheHitPercent = 98.1 },
+                new(ExternalProviderTokenLedger.GrokProviderId, "Grok", 350_000_000, 0.04) { CacheHitPercent = 86.0 },
+                new(ExternalProviderTokenLedger.AntigravityProviderId, "AGY", 120_000_000, 0.014) { CacheHitPercent = 84.8 },
+                new(ExternalProviderTokenLedger.ClaudeProviderId, "Claude", 50_000_000, 0.006) { CacheHitPercent = 91.0 },
             ],
         });
         // Rate-breakdown bar in top headline card + hover tooltip without breaking height/heatmap tests.
@@ -258,7 +262,12 @@ internal static class LiveMetricTests
                 ],
             },
         };
-        var breakdownContent = rateContent with { Snapshot = multiRateSnapshot, ProviderBreakdown = breakdown };
+        var breakdownContent = rateContent with
+        {
+            Snapshot = multiRateSnapshot,
+            ProviderBreakdown = breakdown,
+            Cache = new TokenCacheStats(900_000_000, 12_000_000, 96.4, 97.1),
+        };
         using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
         Check(popover.CurrentLogicalBodyHeight <= 540,
             "Rates panel with multi-provider breakdown still fits inside the single unscrolled page budget.");
@@ -286,7 +295,7 @@ internal static class LiveMetricTests
             && popover.SelectedBreakdownPeriodForAcceptance == TokenBreakdownPeriod.AllTime,
             "Clicking All switches breakdown to AllTime.");
 
-        // In AllTime mode, AGY sits in row 1 col 0 of the 2x2 legend (x = 20..146, y = 420..433).
+        // In AllTime mode, AGY sits on row 2 of the single-column breakdown (y = 423..436).
         popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(60, 426));
         Check(popover.HoverBreakdownLabelForAcceptance is { Length: > 0 } agyTip
             && agyTip.Contains("AGY", StringComparison.Ordinal)
@@ -295,6 +304,27 @@ internal static class LiveMetricTests
         popover.UpdateHoverAtLogicalPoint(null);
         Check(popover.HoverBreakdownLabelForAcceptance is null,
             "Leaving the breakdown area clears the hover readout.");
+
+        // Scheme B: top-bar scope pills + breakdown row toggle + cache tile hover breakdown.
+        var scopePills = popover.ScopePillBoundsForAcceptance;
+        Check(scopePills.Count >= 3 && scopePills[0].ProviderId is null,
+            "Top bar exposes All plus per-agent scope pills when multiple providers exist.");
+        var agyPill = scopePills.First(p => p.ProviderId == ExternalProviderTokenLedger.AntigravityProviderId);
+        Check(popover.SelectProviderScopeAtLogicalPoint(new System.Drawing.PointF(agyPill.Bounds.X + 4f, agyPill.Bounds.Y + 4f))
+            && popover.SelectedProviderScopeForAcceptance == ExternalProviderTokenLedger.AntigravityProviderId,
+            "Clicking AGY top-bar scope pill filters the entire popover to AGY.");
+        using (var _ = popover.RenderForTest(breakdownContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        Check(popover.SessionRowCountForAcceptance == 0,
+            "When scoped to AGY with Codex-only conversations, the active-sessions list filters strictly to AGY.");
+        Check(popover.SelectProviderScopeAtLogicalPoint(new System.Drawing.PointF(agyPill.Bounds.X + 4f, agyPill.Bounds.Y + 4f))
+            && popover.SelectedProviderScopeForAcceptance is null,
+            "Clicking the active provider scope pill again restores All-agent view.");
+        var cacheBox = popover.CacheTileBoundsForAcceptance;
+        Check(cacheBox.Width > 0, "Cache stat tile exposes hover target bounds.");
+        popover.UpdateHoverAtLogicalPoint(new System.Drawing.PointF(cacheBox.X + 10f, cacheBox.Y + 10f));
+        Check(popover.HoverCacheLabelForAcceptance is { Length: > 0 } cacheTip && cacheTip.Contains('%'),
+            "Hovering the cache stat tile surfaces a cache hit breakdown tooltip.");
+        popover.UpdateHoverAtLogicalPoint(null);
     }
     internal static void Render(string directory)
     {
