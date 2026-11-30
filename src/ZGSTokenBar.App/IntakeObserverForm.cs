@@ -206,7 +206,10 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
                 if (!_pinned) RequestPinChange(true);
                 var selectedKey = project.Key.Length == 0 ? null : project.Key;
                 if (_projectKey == selectedKey) return;
-                _projectKey = selectedKey; ClearItem(); await LoadRecentAsync();
+                _projectKey = selectedKey;
+                ApplyProjects();
+                ClearItem();
+                await LoadRecentAsync();
             };
             _projects.Controls.Add(button);
         }
@@ -215,12 +218,31 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         foreach (var project in catalog.Except(shown))
         {
             var item = new ToolStripMenuItem(project.Title);
-            item.Click += async (_, _) => { if (!_pinned) RequestPinChange(true); _projectKey = project.Key.Length == 0 ? null : project.Key; ClearItem(); await LoadRecentAsync(); };
+            item.Click += async (_, _) =>
+            {
+                if (!_pinned) RequestPinChange(true);
+                var selectedKey = project.Key.Length == 0 ? null : project.Key;
+                if (_projectKey == selectedKey) return;
+                _projectKey = selectedKey;
+                ApplyProjects();
+                ClearItem();
+                await LoadRecentAsync();
+            };
             _projectMenu.Items.Add(item);
         }
         if (_projectMenu.Items.Count > 0)
         {
-            var more = new RouterButton { Text = T("更多", "More"), Font = (Font)Font.Clone() };
+            var moreText = T("更多", "More");
+            var more = new RouterButton
+            {
+                Text = moreText,
+                AccessibleName = T("更多项目", "More projects"),
+                Font = (Font)Font.Clone(),
+                AutoSize = false,
+                Height = (int)(26 * _popoverScale),
+                Width = Math.Min((int)(96 * _popoverScale), TextRenderer.MeasureText(moreText, Font).Width + (int)(20 * _popoverScale)),
+                Palette = new(UiTokens.CardSurface),
+            };
             more.Click += (_, _) => _projectMenu.Show(more, new Point(0, more.Height));
             _projects.Controls.Add(more);
         }

@@ -217,6 +217,20 @@ internal sealed partial class QuotaApplicationContext
         if (!TrySaveSettings(_settings)) _settings.GlassDockExpanded = !expanded;
     }
 
+    private void SaveUsageProviderOrder(string[] order)
+    {
+        if (_quitting) return;
+        var normalized = AppSettings.CopyUsageProviderOrder(order);
+        if (_settings.UsageProviderOrder.SequenceEqual(normalized, StringComparer.Ordinal)) return;
+        var previous = AppSettings.CopyUsageProviderOrder(_settings.UsageProviderOrder);
+        _settings.UsageProviderOrder = normalized;
+        if (!TrySaveSettings(_settings))
+        {
+            _settings.UsageProviderOrder = previous;
+            _bar.ApplySettings(_settings);
+        }
+    }
+
     private void SaveDockRingWindowMode(string? providerId, string? mode)
     {
         if (_quitting) return;

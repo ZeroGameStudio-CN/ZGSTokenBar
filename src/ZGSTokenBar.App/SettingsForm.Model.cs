@@ -43,6 +43,7 @@ internal sealed partial class SettingsForm
             EnableSub2ApiPool = _codex.Checked && _sub2ApiPool.Checked,
             MiniAreaLayouts = AppSettings.CopyMiniAreaLayouts(_original.MiniAreaLayouts),
             MiniAreaOrder = AppSettings.CopyMiniAreaOrder(_original.MiniAreaOrder),
+            UsageProviderOrder = AppSettings.CopyUsageProviderOrder(_original.UsageProviderOrder),
             HiddenDockItems = BuildHiddenDockItems(),
             CodexDockVisibleTiers = CodexDockTierFilter.All.Where(tier => _codexTierToggles[tier].Checked).ToArray(),
             GlassDockExpanded = _original.GlassDockExpanded,
@@ -110,6 +111,7 @@ internal sealed partial class SettingsForm
             == right.IsPluginEnabled("zgstokenbar.usage.codex-local", right.IsEnabled(ProviderKind.Codex))
         && MiniAreaLayoutsEqual(left.MiniAreaLayouts, right.MiniAreaLayouts)
         && left.MiniAreaOrder.SequenceEqual(right.MiniAreaOrder, StringComparer.Ordinal)
+        && left.UsageProviderOrder.SequenceEqual(right.UsageProviderOrder, StringComparer.Ordinal)
         && left.HiddenDockItems.SequenceEqual(right.HiddenDockItems, StringComparer.Ordinal)
         && CodexDockTierFilter.Normalize(left.CodexDockVisibleTiers).SequenceEqual(CodexDockTierFilter.Normalize(right.CodexDockVisibleTiers))
         && DictionaryEqual(left.PluginEnabled, right.PluginEnabled)
@@ -136,6 +138,7 @@ internal sealed partial class SettingsForm
             EnableSub2ApiPool = settings.EnableSub2ApiPool,
             MiniAreaLayouts = AppSettings.CopyMiniAreaLayouts(settings.MiniAreaLayouts),
             MiniAreaOrder = AppSettings.CopyMiniAreaOrder(settings.MiniAreaOrder),
+            UsageProviderOrder = AppSettings.CopyUsageProviderOrder(settings.UsageProviderOrder),
             HiddenDockItems = AppSettings.CopyHiddenDockItems(settings.HiddenDockItems),
             CodexDockVisibleTiers = CodexDockTierFilter.Normalize(settings.CodexDockVisibleTiers),
             GlassDockExpanded = settings.GlassDockExpanded,
