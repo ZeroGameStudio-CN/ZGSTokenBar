@@ -955,11 +955,10 @@ internal sealed class SystemUsagePopoverForm : Form
             var titleW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(Text, _titleFont).Width) + 2f, 64f, 128f);
             DrawString(graphics, Text, _titleFont, heroBrush,
                 new RectangleF(body.X + 24, body.Y + 9, titleW, 17), StringAlignment.Near);
-            DrawScopePills(graphics, body, body.X + 24f + titleW + 8f, heroBrush, muted, dimBrush);
-
             var pinLabel = _text.SystemUsagePopoverSubtitle(content.Pinned);
-            var pinTextW = Math.Min(64f, (float)Math.Ceiling(graphics.MeasureString(pinLabel, _subtitleFont).Width) + 2f);
+            var pinTextW = Math.Min(104f, (float)Math.Ceiling(graphics.MeasureString(pinLabel, _subtitleFont).Width) + 2f);
             var pinTextX = body.Right - 14f - pinTextW;
+            DrawScopePills(graphics, body, body.X + 24f + titleW + 8f, pinTextX - 18f, heroBrush, muted, dimBrush);
             UiIcons.Pin(graphics, new RectangleF(pinTextX - 12f, body.Y + 13f, 9f, 9f),
                 content.Pinned ? GraphitePrimaryText : GraphiteMutedText);
             DrawString(graphics, pinLabel, _subtitleFont, content.Pinned ? primary : dimBrush,
@@ -1228,8 +1227,8 @@ internal sealed class SystemUsagePopoverForm : Form
             _breakdownBarBounds = At(20, 358, 260, 5);
             graphics.DrawLine(innerDivider, body.X + 20, body.Y + 307, body.X + 280, body.Y + 307);
             var subTitle = _selectedProviderId is { } subScopeId
-                ? (zh ? $"{ProviderDisplayName(subScopeId)} 明细" : $"{ProviderDisplayName(subScopeId)} detail")
-                : (zh ? "周期明细" : "Period detail");
+                ? (zh ? $"{ProviderDisplayName(subScopeId)} 汇总" : $"{ProviderDisplayName(subScopeId)} summary")
+                : (zh ? "用量汇总" : "Summary");
             TextAt(subTitle, _metricLabelFont, primary, 20, 315, 92, 14);
             UiPaint.Segmented(graphics, _breakdownPeriodBounds,
                 zh ? new[] { "本日", "本周", "30天", "总量" } : new[] { "Day", "Wk", "30d", "All" },
@@ -1237,12 +1236,6 @@ internal sealed class SystemUsagePopoverForm : Form
 
             DrawBreakdownSummaryRow(graphics, breakdown, hero, primary, muted, dim);
             DrawPeriodCacheDetail(graphics, breakdown, _selectedProviderId, hero, primary, muted, dim);
-            if (hoverTip is null && _hoverBreakdownLabel is { Length: > 0 } && _hoverBreakdownTargetBounds.Width > 0)
-            {
-                hoverTip = _hoverBreakdownLabel;
-                hoverTarget = _hoverBreakdownTargetBounds;
-                hoverAccent = _hoverBreakdownAccent;
-            }
         }
         else
         {
@@ -1327,7 +1320,7 @@ internal sealed class SystemUsagePopoverForm : Form
         return false;
     }
 
-    private void DrawScopePills(Graphics graphics, RectangleF body, float minLeft, Brush hero, Brush muted, Brush dim)
+    private void DrawScopePills(Graphics graphics, RectangleF body, float minLeft, float maxRight, Brush hero, Brush muted, Brush dim)
     {
         _scopePillTargets.Clear();
         var providers = AvailableScopeProviders();
@@ -1344,7 +1337,6 @@ internal sealed class SystemUsagePopoverForm : Form
         const float pillH = 16f;
         const float padX = 2f;
         const float gap = 2f;
-        var maxRight = body.Right - 82f;
         var maxTrayW = Math.Max(80f, maxRight - minLeft);
         var widths = new List<(string? Id, string Label, Color Accent, bool ShowDot, bool ActiveToday, float Width)>(items.Count);
         var contentW = 0f;
@@ -1755,7 +1747,7 @@ internal sealed class SystemUsagePopoverForm : Form
             {
                 input = long.MaxValue - input < inp ? long.MaxValue : input + inp;
                 var r = Math.Max(0L, item.CacheReadTokens ?? 0L);
-                var w = Math.Max(0L, item.CacheWriteTokens ?? 0L);
+                var w = Math.Min(Math.Max(0L, item.CacheWriteTokens ?? 0L), Math.Max(0L, inp - r));
                 read = long.MaxValue - read < r ? long.MaxValue : read + r;
                 write = long.MaxValue - write < w ? long.MaxValue : write + w;
             }
@@ -1943,67 +1935,13 @@ internal sealed class SystemUsagePopoverForm : Form
         _ => EstimateAccent,
     };
 
-    private string FormatBreakdownTooltip(ProviderTokenShare share, int providerCount)
-    {
-        var baseText = $"{share.DisplayName} · {FormatSharePercent(share.SharePercent, providerCount)} · {NativeText.FormatTokenCount(share.Tokens)}";
-        if (share.CacheHitPercent is not { } hit) return baseText;
-        var zh = _text.IsChinese;
-        var cachePart = $"{(zh ? "缓存" : "Cache")} {NativeText.FormatCacheHitPercent(hit)}";
-        if (share.CacheReadTokens is > 0)
-        {
-            var rw = share.CacheWriteTokens is > 0
-                ? $"{(zh ? "读" : "R")} {NativeText.FormatTokenCount(share.CacheReadTokens.Value)} / {(zh ? "写" : "W")} {NativeText.FormatTokenCount(share.CacheWriteTokens.Value)}"
-                : $"{(zh ? "读" : "R")} {NativeText.FormatTokenCount(share.CacheReadTokens.Value)}";
-            return $"{baseText} · {cachePart} ({rw})";
-        }
-        return $"{baseText} · {cachePart}";
-    }
-
-    private string FormatAllPeriodCacheTooltip(IReadOnlyList<ProviderTokenShare> shares)
-    {
-        var zh = _text.IsChinese;
-        var (tokens, _, read, write, hitPercent) = AggregatePeriodCache(shares, null);
-        var baseText = $"{(zh ? "合计" : "Total")} · {NativeText.FormatTokenCount(tokens)}";
-        if (hitPercent is not { } hit) return baseText;
-        var cachePart = $"{(zh ? "缓存" : "Cache")} {NativeText.FormatCacheHitPercent(hit)}";
-        if (read > 0)
-        {
-            var rw = write > 0
-                ? $"{(zh ? "读" : "R")} {NativeText.FormatTokenCount(read)} / {(zh ? "写" : "W")} {NativeText.FormatTokenCount(write)}"
-                : $"{(zh ? "读" : "R")} {NativeText.FormatTokenCount(read)}";
-            return $"{baseText} · {cachePart} ({rw})";
-        }
-        return $"{baseText} · {cachePart}";
-    }
-
     private void RebuildBreakdownHitTargets()
     {
+        // Summary total, cache hit %, and read/write/uncached figures are already shown inline around the bar;
+        // omit hover tooltips here so nothing pops up to cover the summary row.
         _breakdownHitTargets.Clear();
-        if (!HasProviderBreakdown || _content?.ProviderBreakdown is not { } breakdown || _breakdownBarBounds.Width <= 0)
-        {
-            _hoverBreakdownLabel = null;
-            _hoverBreakdownTargetBounds = RectangleF.Empty;
-            return;
-        }
-
-        var shares = breakdown.For(_breakdownPeriod);
-        if (shares.Count == 0)
-        {
-            _hoverBreakdownLabel = null;
-            _hoverBreakdownTargetBounds = RectangleF.Empty;
-            return;
-        }
-
-        var hitRect = new RectangleF(_breakdownBarBounds.X, _breakdownBarBounds.Y - 3f, _breakdownBarBounds.Width, _breakdownBarBounds.Height + 6f);
-        if (_selectedProviderId is { } scopeId)
-        {
-            var single = shares.FirstOrDefault(s => string.Equals(s.ProviderId, scopeId, StringComparison.Ordinal));
-            if (single is not null)
-                _breakdownHitTargets.Add((hitRect, FormatBreakdownTooltip(single, shares.Count), ProviderAccent(scopeId), scopeId));
-            return;
-        }
-
-        _breakdownHitTargets.Add((hitRect, FormatAllPeriodCacheTooltip(shares), RecordedAccent, string.Empty));
+        _hoverBreakdownLabel = null;
+        _hoverBreakdownTargetBounds = RectangleF.Empty;
     }
 
     internal static IReadOnlyList<(ProviderTokenShare Share, RectangleF Rect)> LayoutBreakdownBar(
