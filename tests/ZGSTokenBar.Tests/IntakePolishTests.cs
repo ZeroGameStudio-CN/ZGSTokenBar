@@ -14,7 +14,7 @@ internal static class IntakePolishTests
     internal static void Run(string? captures = null)
     {
         var context = SynchronizationContext.Current;
-        try { QueryScopes(); Overview(); EmptyStates(captures); NoReadableProjects(); ContextChangeClearsRows(); SequentialSelection(); }
+        try { QueryScopes(); Overview(); TriageHistory(captures); EmptyStates(captures); NoReadableProjects(); ContextChangeClearsRows(); SequentialSelection(); }
         finally { SynchronizationContext.SetSynchronizationContext(context); }
     }
 
@@ -71,6 +71,78 @@ internal static class IntakePolishTests
         revision = "changed"; Wait(form.RefreshVisibleAsync());
         Check(form.Observation is { Recent: 0, ItemLoaded: false } && !Children(form).OfType<Label>().Any(label => label.Text.Contains("节点就绪")),
             "A changed authorization revision clears the previous items and node observation.");
+    }
+
+    private static void TriageHistory(string? captures)
+    {
+        var revision = "r1";
+        var reads = new List<string>();
+        var client = new IntakeObserverClient((args, _) =>
+        {
+            if (args[0] == "whoami") return Task.FromResult(Json(Access));
+            Check(args is ["api", "GET", "/work-items", "--query", "limit=24", "--query", _, "--query", "sort=updated_desc"],
+                "Triage history uses a bounded item page.");
+            reads.Add(args[6]);
+            return Task.FromResult(args[6] switch
+            {
+                "offset=0" => Json($$$"""
+                    {"authorization_revision":"{{{revision}}}","next_offset":24,"items":[
+                     {"work_item_id":"{{{First}}}","work_item_number":"ZOS-1","project_key":"LAB","status":"pending_execution",
+                      "triage":{"decision":"auto_execute","summary":"Confirmed reproduction"}},
+                     {"work_item_id":"{{{Second}}}","work_item_number":"ZOS-2","project_key":"LAB","status":"passed"},
+                     {"work_item_id":"00000000-0000-4000-8000-000000000003","project_key":"OTHER","triage_note":"Outside scope"}]}
+                    """),
+                "offset=24" => Json("""
+                    {"authorization_revision":"r1","next_offset":48,"items":[
+                     {"work_item_id":"00000000-0000-4000-8000-000000000004","project_key":"LAB","status":"passed"}]}
+                    """),
+                "offset=48" => Json($$"""
+                    {"authorization_revision":"r1","next_offset":null,"items":[
+                     {"work_item_id":"{{Second}}","work_item_number":"ZOS-2","project_key":"LAB","status":"screened_no_issue"},
+                     {"work_item_id":"00000000-0000-4000-8000-000000000005","project_key":"LAB","triage_note":"Original recorded note"}]}
+                    """),
+                _ => throw new InvalidOperationException("Unexpected history offset."),
+            });
+        });
+        using var form = new IntakeObserverForm(true, client, observeOnShow: false) { Opacity = 0 };
+        form.ConfigureFor(new(-29400, -27800, 52, 52), true, 1,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new(-30000, -30000, 3840, 2160));
+        form.Show();
+        Wait(form.SetItemsViewAsync(IntakeItemsView.History));
+        var grid = Children(form).OfType<RouterGrid>().Single(g => g.Columns.Count == 4);
+        var older = Children(form).OfType<RouterButton>().Single(b => b.Text == "更早");
+        var newer = Children(form).OfType<RouterButton>().Single(b => b.Text == "较新");
+        Check(form.TriageRecordCount == 1 && Equals(grid.Rows[0].Cells[2].Value, "决定自动执行")
+            && grid.Rows[0].Cells[2].ToolTipText == "Confirmed reproduction" && older.Enabled && !newer.Enabled,
+            "An active item with a real decision appears, while a closed item without a decision and items outside the current scope do not.");
+        older.PerformClick();
+        Check(form.TriageRecordCount == 0 && older.Enabled && newer.Enabled && grid.EmptyDetail.Contains("更早"),
+            "An empty candidate page can advance to earlier records.");
+        older.PerformClick();
+        Check(form.TriageRecordCount == 2 && Equals(grid.Rows[0].Cells[2].Value, "预检已归档")
+            && Equals(grid.Rows[1].Cells[2].Value, "原卡有记录") && !older.Enabled && newer.Enabled,
+            "Legacy prechecks and notes remain visible and terminal pagination settles.");
+        if (captures is not null)
+        {
+            Directory.CreateDirectory(captures);
+            foreach (var scale in new[] { 1f, 1.5f, 2f })
+            {
+                form.ConfigureFor(new(-29400, -27800, 52, 52), true, scale,
+                    QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new(-30000, -30000, 3840, 2160));
+                form.PerformLayout(); Application.DoEvents();
+                Check(older.Parent!.ClientRectangle.Contains(older.Bounds) && newer.Parent!.ClientRectangle.Contains(newer.Bounds),
+                    "History paging controls fit their footer at each DPI.");
+                using var image = new Bitmap(form.Width, form.Height);
+                form.DrawToBitmap(image, new Rectangle(Point.Empty, image.Size));
+                image.Save(Path.Combine(captures, $"intake-triage-history-{(int)(96 * scale)}dpi.png"));
+            }
+        }
+        newer.PerformClick(); newer.PerformClick();
+        Check(reads.SequenceEqual(new[] { "offset=0", "offset=24", "offset=48", "offset=24", "offset=0" }),
+            "The history controls read exactly one page per action.");
+        revision = "r2"; Wait(form.RefreshVisibleAsync());
+        Check(form.TriageRecordCount == 0 && form.Observation.Status.Contains("权限已变化"),
+            "A history response from another authorization revision clears the rows before display.");
     }
 
     private static void EmptyStates(string? captures)

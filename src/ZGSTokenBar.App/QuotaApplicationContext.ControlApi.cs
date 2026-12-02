@@ -295,7 +295,7 @@ internal sealed partial class QuotaApplicationContext
                 IntakeProjectCount = ActiveIntakePanel is IntakeObserverForm intake ? intake.Observation.Projects : 0,
                 IntakeWorkItemCount = ActiveIntakePanel is IntakeObserverForm items ? items.Observation.Recent : 0,
                 IntakeMode = ActiveIntakePanel is not null ? "work-items" : null,
-                IntakeHistoryCount = 0,
+                IntakeHistoryCount = ActiveIntakePanel is IntakeObserverForm history ? history.TriageRecordCount : 0,
                 IntakeInFlightCount = _intakeLastSummary?.ProcessingCount ?? 0,
                 IntakeServiceStatus = _intakeSummaryHealthy switch { true => "gateway_ok", false => "unavailable", null => null },
                 IntakePendingReviewCount = _intakeLastSummary?.PendingAcceptance,

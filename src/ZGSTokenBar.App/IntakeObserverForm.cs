@@ -47,7 +47,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         _observeOnShow = observeOnShow;
         Text = T("工单与分拣", "Work intake");
         SuspendLayout();
-        _root = CreatePanelLayout();
+        _root = CreatePanelLayout(footerHeight: 28);
         Controls.Add(_root);
         var brand = new MonitorBrandMark(Text, intake: true) { Width = 140, Height = 30, Margin = Padding.Empty };
         _projectSummary.Text = T("只读", "Read only"); _projectSummary.Width = 260;
@@ -99,7 +99,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         _timeline.AccessibleName = T("工单时间线", "Work item timeline");
         _root.Controls.Add(TableSection(T("工单", "Items"), _recent, Flow(_blocked)), 0, 2);
         _root.Controls.Add(TableSection(T("工单时间线", "Item timeline"), _timeline, Flow()), 0, 3);
-        _root.Controls.Add(_status, 0, 4);
+        _root.Controls.Add(CreateStatusRow(), 0, 4);
 
         _detail.Text = T("单击工单查看时间线", "Select a work item to view its timeline");
         SetTimelineEmpty();
@@ -141,7 +141,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         _diagnose.Click += async (_, _) => await ShowDiagnosticsAsync();
         _timer.Tick += async (_, _) =>
         {
-            if (!Visible || _request is not null || InteractionOpen) return;
+            if (!Visible || _request is not null || InteractionOpen || ShowingTriageRecords) return;
             await RefreshVisibleAsync();
         };
         VisibleChanged += (_, _) =>
@@ -158,15 +158,19 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
 
     private Control TableSection(string title, RouterGrid grid, Control actions)
     {
-        var heading = Label(title); heading.Width = 220;
-        SetLogicalFont(heading, "Segoe UI", UiTokens.FontBody, FontStyle.Bold);
+        Control left;
+        if (ReferenceEquals(grid, _recent)) left = Flow(CreateViews());
+        else
+        {
+            var heading = Label(title); heading.Width = 220;
+            SetLogicalFont(heading, "Segoe UI", UiTokens.FontBody, FontStyle.Bold);
+            left = heading;
+        }
         var body = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty };
         body.ColumnStyles.Add(new(SizeType.Percent, 100));
         body.RowStyles.Add(new(SizeType.Absolute, 30)); body.RowStyles.Add(new(SizeType.Percent, 100));
         var pager = new MonitorTablePager(grid);
         actions.Dock = DockStyle.None; actions.AutoSize = true;
-        Control left = ReferenceEquals(grid, _recent) ? Flow(heading, CreateViews()) : heading;
-        if (ReferenceEquals(grid, _recent)) heading.Width = 72;
         body.Controls.Add(CreateHeader(left, Flow(new[] { actions }.Concat(pager.Buttons).ToArray()), 300), 0, 0);
         body.Controls.Add(grid, 0, 1);
         var section = RouterSurface.Section(title); section.Controls.Add(body); return section;
@@ -268,7 +272,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
     private void PaintRecentState(object? sender, DataGridViewCellPaintingEventArgs e)
     {
         if (e.RowIndex < 0 || e.ColumnIndex != 2 || _recent.Rows[e.RowIndex].Tag is not IntakeItem item) return;
-        _recent.PaintPill(e, StateAccent(item.Blocked, item.Phase, item.Status));
+        _recent.PaintPill(e, ShowingTriageRecords ? UiTokens.Info : StateAccent(item.Blocked, item.Phase, item.Status));
     }
 
     private void PaintTimelineResult(object? sender, DataGridViewCellPaintingEventArgs e)
@@ -313,8 +317,10 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         await LoadItemAsync(text);
     }
 
-    internal Task LoadRecentAsync() => ReadAsync(async token =>
+    internal Task LoadRecentAsync(int triageOffset = 0) => ReadAsync(async token =>
     {
+        _triageOffset = triageOffset;
+        _triageNextOffset = null;
         _recent.Rows.Clear();
         ClearItem();
         var access = await RefreshAccessAsync(token);
@@ -333,16 +339,27 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
             T("请检查 ZOS 账号的项目读取权限后刷新", "Check your ZOS account's project read access, then refresh"));
     }
 
-    private string RecentMessage(int count) => count == 0
-        ? T("当前视图没有匹配工单", "No matching work items in this view")
-        : T($"显示最近 {count} 条 · 单击查看时间线", $"Latest {count} items · Select for timeline");
+    private string RecentMessage(int count)
+    {
+        if (ShowingTriageRecords)
+            return T($"本批 {count} 条分拣记录 · 按工单更新时间排列", $"{count} triage records in this batch · Ordered by item update");
+        return count == 0
+            ? T("当前视图没有匹配工单", "No matching work items in this view")
+            : T($"显示最近 {count} 条 · 单击查看时间线", $"Latest {count} items · Select for timeline");
+    }
 
     private void ApplyRecentRows(IReadOnlyList<IntakeItem> items)
     {
-        SetGridRows(_recent, items.Select(row =>
-            (new object?[] { row.Number, row.Title, ItemState(row), At(row.UpdatedAt) }, (object?)row)).ToArray());
+        SetGridRows(_recent, items.Select(row => (new object?[] { row.Number, row.Title,
+            ShowingTriageRecords && row.Triage is { } record ? TriageResult(record) : ItemState(row),
+            At(row.UpdatedAt) }, (object?)row)).ToArray());
+        if (ShowingTriageRecords)
+            for (var index = 0; index < items.Count; index++)
+                _recent.Rows[index].Cells[2].ToolTipText = items[index].Triage?.Summary ?? "";
         _fresh = true;
-        SetRecentEmpty(ViewEmptyTitle(), T("切换视图或项目查看其他工单", "Switch view or project to see other items"));
+        SetRecentEmpty(ViewEmptyTitle(), ShowingTriageRecords && _triageNextOffset.HasValue
+            ? T("点“更早”继续查看", "Choose Older to continue")
+            : T("切换视图或项目查看其他工单", "Switch view or project to see other items"));
     }
 
     internal Task LoadItemAsync(string reference) => ReadAsync(async token =>
@@ -374,8 +391,11 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         _item = item;
         _detail.Text = $"{item.Number} · {item.Project} · {item.Title}";
         _detail.ForeColor = UiTokens.TextStrong;
-        _tips.SetToolTip(_detail, _detail.Text);
-        _detail.AccessibleDescription = _detail.Text;
+        var detailTip = item.Triage is { Summary.Length: > 0 } record
+            ? $"{_detail.Text}{Environment.NewLine}{TriageResult(record)} · {record.Summary}"
+            : _detail.Text;
+        _tips.SetToolTip(_detail, detailTip);
+        _detail.AccessibleDescription = detailTip;
         SetGridRows(_timeline, rows);
         _detailFresh = true;
         return history.Count == IntakeObserverClient.HistoryLimit;
@@ -535,6 +555,8 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         _projectMenu.Close();
         _projectCatalog = []; _projectKey = null; ApplyProjects();
         _access = null;
+        _triageOffset = 0;
+        _triageNextOffset = null;
         _observed = null;
         _freshness.Text = "";
         ClearItem();
@@ -556,6 +578,8 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
     private void UpdateButtons()
     {
         _reference.Enabled = _search.Enabled = _blocked.Enabled = _pinned && _request is null;
+        _triageNewer.Enabled = _pinned && _request is null && _triageOffset > 0;
+        _triageOlder.Enabled = _pinned && _request is null && _triageNextOffset.HasValue;
         _copy.Enabled = _pinned && _request is null && _detailFresh && _item is { Number.Length: > 0 };
         _open.Enabled = _pinned && _request is null && _detailFresh && _item is { } value && _client.WorkItemLink(value.Id) is not null;
         _thread.Enabled = _pinned && _request is null && _detailFresh && _item?.Thread is not null;
@@ -597,6 +621,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
     {
         "create" => T("录入工单", "Item created"),
         "triage" => T("分拣决定", "Triage decision"),
+        "record_precheck_no_issue" => T("预检归档", "Precheck archived"),
         "request_execution" => T("请求执行", "Execution requested"),
         "rework" => T("人工退回返工", "Rework requested"),
         "mark_blocked" => T("报告阻塞", "Blocker recorded"),
