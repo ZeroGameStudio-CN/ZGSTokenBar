@@ -45,16 +45,17 @@ internal static class IntakeServiceMonitorTests
                  "blocked":4,"pending_acceptance":9}
                 """));
         });
-        var summary = client.SummaryAsync(CancellationToken.None).GetAwaiter().GetResult();
+        var summary = client.LegacySummaryAsync(CancellationToken.None).GetAwaiter().GetResult();
         Check(summary.ProcessingCount == 7 && summary.PendingTriage == 1 && summary.QueuedExecution == 2
             && summary.RunningExecution == 3 && summary.Blocked == 4 && summary.PendingAcceptance == 9,
             "Gateway counts project active processing, blocked, and acceptance totals without SSH.");
 
         var invalidClient = new IntakeObserverClient((_, _) => Task.FromResult(Json("""{"pending_triage":-1}""")));
-        Throws(() => invalidClient.SummaryAsync(CancellationToken.None).GetAwaiter().GetResult());
+        Throws(() => invalidClient.LegacySummaryAsync(CancellationToken.None).GetAwaiter().GetResult());
 
         var emptyObjectClient = new IntakeObserverClient((_, _) => Task.FromResult(Json("""{}""")));
-        Throws(() => emptyObjectClient.SummaryAsync(CancellationToken.None).GetAwaiter().GetResult());
+        Throws(() => emptyObjectClient.LegacySummaryAsync(CancellationToken.None).GetAwaiter().GetResult());
+        Throws(() => emptyObjectClient.OverviewAsync(null, default).GetAwaiter().GetResult());
     }
 
     private static void CheckEvidenceNotices()

@@ -7,6 +7,7 @@ namespace ZGSTokenBar.App;
 internal sealed partial class IntakeObserverForm : MonitorPanelForm
 {
     private readonly IntakeObserverClient _client;
+    private readonly Func<IntakeAccess, CancellationToken, Task<IntakeGatewayOverview>>? _readGlobalOverview;
     private readonly bool _recordReadFailures;
     private readonly bool _zh;
     private readonly FlowLayoutPanel _projects = Flow();
@@ -36,18 +37,20 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         (_projectCatalog.Count, _recent.RowCount, _timeline.RowCount, _detailFresh, _status.Text);
     private bool _diagnosticsOpen;
     public override bool InteractionOpen => _diagnosticsOpen || _projectMenu.Visible || _reference.Focused;
-    internal IntakeObserverForm(bool chinese, IntakeObserverClient? client = null, bool observeOnShow = true)
+    internal IntakeObserverForm(bool chinese, IntakeObserverClient? client = null, bool observeOnShow = true,
+        Func<IntakeAccess, CancellationToken, Task<IntakeGatewayOverview>>? readGlobalOverview = null)
     {
         _zh = chinese;
         _recordReadFailures = client is null && observeOnShow;
         _client = client ?? new();
+        _readGlobalOverview = readGlobalOverview;
         _observeOnShow = observeOnShow;
         Text = T("工单与分拣", "Work intake");
         SuspendLayout();
         _root = CreatePanelLayout();
         Controls.Add(_root);
         var brand = new MonitorBrandMark(Text, intake: true) { Width = 140, Height = 30, Margin = Padding.Empty };
-        _projectSummary.Text = T("只读", "Read only"); _projectSummary.Width = 200;
+        _projectSummary.Text = T("只读", "Read only"); _projectSummary.Width = 260;
         _freshness.Width = 140;
         var header = CreateHeader(Flow(brand, _projectSummary), Flow(_freshness, _refresh, _pin, _close), 240);
         _root.Controls.Add(CreateNavigation(header, _projects, T("项目", "Project")), 0, 0);
@@ -59,6 +62,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         _close.AccessibleName = T("收起弹层", "Close");
         _search.Text = T("查工单", "Find");
         _blocked.Text = T("仅阻塞", "Blocked only");
+        _blocked.Visible = false;
         _open.Text = T("打开 ZOS", "Open in ZOS");
         _copy.Text = T("复制卡号", "Copy number");
         _thread.Text = T("打开原对话", "Open conversation");
@@ -100,7 +104,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         _detail.Text = T("单击工单查看时间线", "Select a work item to view its timeline");
         SetTimelineEmpty();
         _status.Text = T("连接 ZOS…", "Connecting to ZOS…");
-        SetRecentEmpty(T("正在连接 ZOS…", "Connecting to ZOS…"), T("连接后显示近期工单", "Recent items appear after connection"));
+        SetRecentEmpty(T("正在连接 ZOS…", "Connecting to ZOS…"), T("连接后显示工单", "Items appear after connection"));
         _refresh.Click += async (_, _) => await RefreshVisibleAsync();
         _pin.Click += (_, _) => RequestPinChange(!_pinned);
         _close.Click += (_, _) => RequestClose();
@@ -246,8 +250,11 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
             more.Click += (_, _) => _projectMenu.Show(more, new Point(0, more.Height));
             _projects.Controls.Add(more);
         }
-        _projectSummary.Text = T($"只读 · {_projectCatalog.Count} 个项目", $"Read only · {_projectCatalog.Count} projects");
+        ResetProjectSummary();
     }
+
+    private void ResetProjectSummary() =>
+        _projectSummary.Text = T($"只读 · {_projectCatalog.Count} 个项目", $"Read only · {_projectCatalog.Count} projects");
 
     protected override void ApplyPalette(QuotaBackgroundTheme theme)
     {
@@ -285,7 +292,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         if (access.Projects.Count == 0) { NoReadableProjects(); return; }
         // RefreshAccess may clear the selection after an identity or permission change.
         var selected = _item;
-        var rows = await _client.ItemsAsync(access, _projectKey, _itemsView, _blocked.Checked, token);
+        var rows = await ReadVisibleRowsAsync(access, token);
         token.ThrowIfCancellationRequested();
         ApplyRecentRows(rows);
         var historyCapped = selected is not null && await ReadItemDataAsync(selected.Id.ToString("D"), access, token);
@@ -312,7 +319,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         ClearItem();
         var access = await RefreshAccessAsync(token);
         if (access.Projects.Count == 0) { NoReadableProjects(); return; }
-        var rows = await _client.ItemsAsync(access, _projectKey, _itemsView, _blocked.Checked, token);
+        var rows = await ReadVisibleRowsAsync(access, token);
         token.ThrowIfCancellationRequested();
         ApplyRecentRows(rows);
         Observe(RecentMessage(rows.Count));
@@ -483,9 +490,10 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
             if (operation.IsCancellationRequested || IsDisposed) return;
             if (_recordReadFailures)
                 AppDiagnostics.RecordMonitorFailure("intake", diagnosticOnly ? "diagnostics" : "work-items", _projectKey ?? "all", error.Code);
-            if (error.Code is "signed_out" or "not_installed" or "install_invalid"
+            if (error.Code is "signed_out" or "not_installed" or "install_invalid" or "account_changed"
                 || error.Code == "denied" && !diagnosticOnly || _access?.ExpiresAt <= DateTimeOffset.UtcNow)
                 ClearSensitive();
+            if (!diagnosticOnly && _itemsView == IntakeItemsView.Overview) ResetProjectSummary();
             _status.Text = error.Code switch
             {
                 "denied" when diagnosticOnly => T("当前账号无诊断权限；工单记录仍可查看", "Diagnostics are restricted; item history is still available"),

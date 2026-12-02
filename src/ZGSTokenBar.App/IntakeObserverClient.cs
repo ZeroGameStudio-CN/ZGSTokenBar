@@ -35,7 +35,9 @@ internal sealed record IntakeGatewaySummary(
     int Blocked,
     int PendingAcceptance,
     DateTimeOffset ObservedAt);
-internal enum IntakeItemsView { Recent, Triage, Pending, Running }
+internal sealed record IntakeGatewayOverview(IntakeGatewaySummary Summary, string Revision,
+    IReadOnlyList<IntakeItem> Items, int ReadyNodes, int VisibleNodes);
+internal enum IntakeItemsView { Overview, Recent, Triage, Pending, Running }
 
 internal sealed class IntakeReadException(string code) : Exception(code)
 {
@@ -85,7 +87,34 @@ internal sealed class IntakeObserverClient
             titles.GetValueOrDefault(key) is { Length: > 0 } title ? title : key)).ToArray());
     }
 
-    internal async Task<IntakeGatewaySummary> SummaryAsync(CancellationToken token)
+    internal async Task<IntakeGatewayOverview> OverviewAsync(string? project, CancellationToken token)
+    {
+        var args = new List<string> { "api", "GET", "/work-items/intake-overview", "--query", $"limit={RecentLimit}" };
+        if (project is not null)
+        {
+            if (!ProjectKey.IsMatch(project)) throw new IntakeReadException("invalid");
+            args.AddRange(["--query", "project_key=" + project]);
+        }
+        var value = await _read(args, token).ConfigureAwait(false);
+        var counts = Field(value, "counts");
+        var items = Field(value, "active_items");
+        var nodes = Field(value, "nodes");
+        var revision = Text(value, "authorization_revision");
+        if (Field(value, "schema_version") is not { ValueKind: JsonValueKind.Number } schema || !schema.TryGetInt32(out var version) || version != 1
+            || Time(value, "observed_at_ms") is not { } observed || revision.Length == 0
+            || items.ValueKind != JsonValueKind.Array || nodes.ValueKind != JsonValueKind.Array)
+            throw new IntakeReadException("invalid");
+        int Count(string key) => Field(counts, key) is { ValueKind: JsonValueKind.Number } field
+            && field.TryGetInt32(out var count) && count >= 0 ? count : throw new IntakeReadException("invalid");
+        var summary = new IntakeGatewaySummary(Count("processing_count"), Count("pending_triage"), Count("queued_execution"),
+            Count("running_execution"), Count("blocked"), Count("pending_acceptance"), observed);
+        var ready = nodes.EnumerateArray().Count(node => Text(node, "freshness") == "live"
+            && Field(node, "dispatch_ready").ValueKind == JsonValueKind.True);
+        return new(summary, revision, items.EnumerateArray().Take(RecentLimit).Select(ParseItem).ToArray(), ready, nodes.GetArrayLength());
+    }
+
+    // Older Gateways have no unified overview route. Use their counts only when that route is absent.
+    internal async Task<IntakeGatewaySummary> LegacySummaryAsync(CancellationToken token)
     {
         var value = await _read(["counts"], token).ConfigureAwait(false);
         if (value.ValueKind != JsonValueKind.Object) throw new IntakeReadException("invalid");
@@ -200,7 +229,7 @@ internal sealed class IntakeObserverClient
         if (!Guid.TryParseExact(id, "D", out var uuid) || !ProjectKey.IsMatch(project))
             throw new IntakeReadException("invalid");
         var execution = Field(value, "execution");
-        var phase = Text(execution, "phase", 48);
+        var phase = Text(execution.ValueKind == JsonValueKind.Object ? execution : value, "phase", 48);
         var evidence = Field(value, "agent_evidence");
         if (evidence.ValueKind == JsonValueKind.String && evidence.GetString() is { Length: > 0 and <= 65_536 } encoded)
         {
@@ -211,7 +240,7 @@ internal sealed class IntakeObserverClient
         var mode = Text(evidence, "mode");
         if (mode is not ("verified_original_blocked_continuation" or "verified_original_gui_report_adoption")) mode = "";
         return new(uuid, Text(value, "work_item_number", 32), project, Text(value, "title", 160),
-            Text(value, "status", 48), phase, phase == "blocked" || Rows(value, "blocker_tags").Any(),
+            Text(value, "status", 48), phase, phase == "blocked" || Field(value, "blocked").ValueKind == JsonValueKind.True || Rows(value, "blocker_tags").Any(),
             Time(value, "updated_at"), thread, mode);
     }
 

@@ -64,14 +64,21 @@ public sealed partial class RouterMonitorClient
         };
     }
 
+    private async Task<JsonElement> ProjectCatalogAsync(CancellationToken token)
+    {
+        var cached = _allCatalog;
+        if (cached is not null && DateTimeOffset.UtcNow - cached.At < TimeSpan.FromSeconds(10)) return cached.Projects;
+        var projects = await ReadAsync("api/projects", token).ConfigureAwait(false);
+        if (projects.ValueKind != JsonValueKind.Array || projects.GetArrayLength() > 128) throw new InvalidDataException("Invalid project catalog.");
+        _allCatalog = new(projects, DateTimeOffset.UtcNow);
+        return projects;
+    }
+
     private async Task<JsonElement> AllPageAsync(bool history, string kind, string outcome, string day, string query,
         int offset, int limit, CancellationToken token)
     {
         offset = Math.Max(0, offset);
-        var cached = _allCatalog;
-        var projects = cached is not null && DateTimeOffset.UtcNow - cached.At < TimeSpan.FromSeconds(10)
-            ? cached.Projects : await ReadAsync("api/projects", token).ConfigureAwait(false);
-        if (projects.ValueKind != JsonValueKind.Array || projects.GetArrayLength() > 128) throw new InvalidDataException("Invalid project catalog.");
+        var projects = await ProjectCatalogAsync(token).ConfigureAwait(false);
         var candidateProjects = projects.EnumerateArray().Where(history ? ProjectMayHaveHistory : ProjectMayHaveQueue).ToArray();
         var pages = await MapProjectsAsync(candidateProjects, async project =>
         {
@@ -83,7 +90,7 @@ public sealed partial class RouterMonitorClient
             do
             {
                 var size = Math.Min(100, target - prefix.Count);
-                var page = history ? await ProjectHistoryAsync(key, kind, outcome, day, query, prefix.Count, size, token, slotDetails: prefix.Count == 0).ConfigureAwait(false)
+                var page = history ? await ProjectHistoryAsync(key, kind, HistoryOutcome(project, outcome), day, query, prefix.Count, size, token, slotDetails: prefix.Count == 0).ConfigureAwait(false)
                     : await QueueAsync(key, prefix.Count, token, size).ConfigureAwait(false);
                 if (!history || prefix.Count == 0)
                 {
@@ -105,7 +112,7 @@ public sealed partial class RouterMonitorClient
                 ProjectName: projectName,
                 Row: row,
                 CreatedAt: history && DateTimeOffset.TryParse(
-                    RouterJson.Text(row, "createdLocal"),
+                    RouterJson.HistoryCreatedLocal(row),
                     CultureInfo.InvariantCulture,
                     DateTimeStyles.None,
                     out var at)
@@ -140,7 +147,7 @@ public sealed partial class RouterMonitorClient
                 }
                 writer.WriteString("projectKey", entry.ProjectKey);
                 writer.WriteString("projectName", entry.ProjectName);
-                writer.WriteString("task", entry.ProjectName + " · " + RouterJson.Text(entry.Row, "task"));
+                writer.WriteString("task", entry.ProjectName + " · " + RouterJson.HistoryTask(entry.Row));
                 writer.WriteEndObject();
             }
             writer.WriteEndArray();
@@ -149,14 +156,18 @@ public sealed partial class RouterMonitorClient
             writer.WriteNumber("offset", offset);
             writer.WriteNumber("limit", limit);
 
-            writer.WriteStartObject("counts");
-            writer.WriteNumber("completed", pages.Sum(page => RouterJson.Integer(RouterJson.Field(page.Metadata, "counts"), "completed")));
-            writer.WriteNumber("failed", pages.Sum(page => RouterJson.Integer(RouterJson.Field(page.Metadata, "counts"), "failed")));
-            writer.WriteNumber("cancelled", pages.Sum(page => RouterJson.Integer(RouterJson.Field(page.Metadata, "counts"), "cancelled")));
-            writer.WriteEndObject();
+            if (pages.All(page => page.Total == 0 || RouterJson.Field(page.Metadata, "counts").ValueKind == JsonValueKind.Object))
+            {
+                writer.WriteStartObject("counts");
+                writer.WriteNumber("completed", pages.Sum(page => RouterJson.Integer(RouterJson.Field(page.Metadata, "counts"), "completed")));
+                writer.WriteNumber("failed", pages.Sum(page => RouterJson.Integer(RouterJson.Field(page.Metadata, "counts"), "failed")));
+                writer.WriteNumber("cancelled", pages.Sum(page => RouterJson.Integer(RouterJson.Field(page.Metadata, "counts"), "cancelled")));
+                writer.WriteEndObject();
+            }
 
             writer.WriteStartArray("days");
-            foreach (var group in pages.SelectMany(page => RouterJson.Rows(page.Metadata, "days"))
+            var completeDays = pages.All(page => RouterJson.Field(page.Metadata, "days").ValueKind == JsonValueKind.Array);
+            foreach (var group in (completeDays ? pages : []).SelectMany(page => RouterJson.Rows(page.Metadata, "days"))
                 .Select(row => (Row: row, Date: RouterJson.Text(row, "date")))
                 .Where(entry => entry.Date.Length > 0)
                 .GroupBy(entry => entry.Date, StringComparer.Ordinal)

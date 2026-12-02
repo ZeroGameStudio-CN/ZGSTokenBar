@@ -168,8 +168,10 @@ Current execution, queue and recent history share one page with no tab navigatio
 or scrollbars. Queue pages request the visible row count and bypass background
 snapshot polling. History requests only finished requests (successful, failed or
 cancelled), excluding queued, running and cleanup-pending work before totals,
-date groups, statistics and paging are calculated. Its result filter uses the
-monitor's `finished` outcome rather than the full request journal's `all` scope.
+date groups, statistics and paging are calculated. The result filter uses
+`all` for Direct Core's terminal-only history and `finished` for the legacy
+journal. Rows from both engines use their original submission time for display
+and cross-project ordering. Result breakdowns require totals from the monitor.
 History reads one bounded 100-record window and slices visible
 pages locally, keyed by server instance, project and filters. Obsolete read requests
 are cancelled; matching in-flight history reads are shared. Outside text or menu
@@ -235,7 +237,7 @@ leave no empty slot. The visible panel makes bounded reads; leaving the icon
 and panel dismisses the unpinned view. Clicking pins it. Escape and the close
 button dismiss either view; text lookup and item actions require a pinned panel.
 
-The intake summary badge refreshes every thirty seconds through the installed Zero OS CLI (`zgs-ops --json counts`), reading the caller's RBAC-filtered active processing count (`pending_triage + queued_execution + running_execution + resource_waiting_execution + reconciling_execution`) without SSH, remote SQLite access, or duplicate service tables. Clicking or hovering opens the single read-only Zero OS work-item observer (`IntakeObserverForm`), which deep-links directly into Zero OS Web (`/#/tasks?work_item_id=...`). `window inspect --json` reports `intakeInFlightCount`, `intakeServiceStatus`, `intakePendingReviewCount`, `intakeUnconfirmedCount`, and `intakeObservedAt` from that same Gateway summary.
+The intake badge reads the Gateway's `processing_count` every thirty seconds through the installed Zero OS CLI (`api GET /work-items/intake-overview`). The default panel uses the same authorized overview for active items and ready/visible dispatch nodes. A project selection requests that project's overview. Selecting an item opens its original details and timeline. A Gateway that reports the route missing uses the previous counts and recent-item queries. `window inspect --json` exposes the summary counts, status and observation time.
 
 The intake taskbar icon follows that same Gateway observation. A positive count shows a highlighted arrow, a verified idle queue shows an empty tray, and an unavailable observation shows a dim tray with a slash. Like Router, the slot contains an icon with an optional number; its width does not change with status.
 
@@ -272,7 +274,7 @@ Rows are updated in place; changed access
 clears both surfaces before another read. Closing the window stops reads.
 The client stores no work item data on disk.
 The default scope is all projects available to the current CLI session. Recent
-items merge bounded project reads by update time; a project chip narrows the
+items in the Recent view merge bounded project reads by update time; a project chip narrows the
 scope. Router also starts in its all-project read-only overview: queue rows keep
 their project's original order, history merges by submission time, and execution
 controls/CSV require a concrete project. Per-project P95 values are not combined.

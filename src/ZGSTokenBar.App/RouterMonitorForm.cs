@@ -966,15 +966,17 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             }
             if (day != "all" && !seenDays.Contains(day))
             {
-                dayChoices.Insert(1, (day, $"{day} (0)"));
+                dayChoices.Insert(1, (day, $"{day} ({total:N0})"));
             }
             SyncChoices(_day, dayChoices, day);
             var counts = RouterJson.Field(metadata, "counts");
             var failed = RouterJson.Integer(counts, "failed");
             var groupLines = string.Join(Environment.NewLine, RouterJson.Rows(metadata, "groups").Where(g => RouterJson.Integer(g, "count") > 0)
                 .Select(FormatGroupStats));
-            var statistics = $"结果合计：成功 {RouterJson.Integer(counts, "completed")} · 失败 {failed} · 取消 {RouterJson.Integer(counts, "cancelled")}"
-                + (groupLines.Length > 0 ? Environment.NewLine + groupLines : "");
+            var statistics = counts.ValueKind == JsonValueKind.Object
+                ? $"结果合计：成功 {RouterJson.Integer(counts, "completed")} · 失败 {failed} · 取消 {RouterJson.Integer(counts, "cancelled")}"
+                : "Router 未提供结果分项统计";
+            if (groupLines.Length > 0) statistics += Environment.NewLine + groupLines;
             _historySummary.Text = outcome != "failed" && failed > 0 ? $"{total:N0} 条  ·  {failed:N0} 失败" : $"{total:N0} 条";
             var throughput = RouterTaskPresentation.SummarizeDailyThroughput(
                 RouterJson.Rows(metadata, "days"),
@@ -1115,15 +1117,15 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
                 if (i >= _history.RowCount)
                 {
                     var n = _history.Rows.Add(
-                        SubmittedTime(RouterJson.Text(rowData, "createdLocal")),
-                        RouterJson.Text(rowData, "task"),
+                        SubmittedTime(RouterJson.HistoryCreatedLocal(rowData)),
+                        RouterJson.HistoryTask(rowData),
                         RouterTaskPresentation.Source(RouterJson.Text(rowData, "source", RouterJson.Text(rowData, "threadId"))),
                         ResultName(rowData),
                         RouterTaskPresentation.FormatCellDuration(RouterJson.Number(rowData, "occupiedSeconds") ?? RouterJson.Number(rowData, "executionSeconds")),
                         RouterJson.Boolean(rowData, "cleanupVerified") ? "✓" : "待确认");
                     var added = _history.Rows[n];
                     added.Tag = rowData;
-                    added.Cells[0].ToolTipText = RouterJson.Text(rowData, "createdLocal");
+                    added.Cells[0].ToolTipText = RouterJson.HistoryCreatedLocal(rowData);
                     added.Cells[4].ToolTipText = TimingDetails(rowData, includeSectionHeaders: false);
                     added.Selected = selectedHistory.Length > 0 && id == selectedHistory;
                     continue;
@@ -1137,18 +1139,19 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
                     && RouterJson.Boolean(prev, "cleanupVerified") == RouterJson.Boolean(rowData, "cleanupVerified")
                     && RouterJson.Number(prev, "occupiedSeconds") == RouterJson.Number(rowData, "occupiedSeconds")
                     && RouterJson.Number(prev, "executionSeconds") == RouterJson.Number(rowData, "executionSeconds")
-                    && RouterJson.Text(prev, "task") == RouterJson.Text(rowData, "task");
+                    && RouterJson.HistoryCreatedLocal(prev) == RouterJson.HistoryCreatedLocal(rowData)
+                    && RouterJson.HistoryTask(prev) == RouterJson.HistoryTask(rowData);
                 existing.Tag = rowData;
                 if (!unchanged)
                 {
                     existing.SetValues(
-                        SubmittedTime(RouterJson.Text(rowData, "createdLocal")),
-                        RouterJson.Text(rowData, "task"),
+                        SubmittedTime(RouterJson.HistoryCreatedLocal(rowData)),
+                        RouterJson.HistoryTask(rowData),
                         RouterTaskPresentation.Source(RouterJson.Text(rowData, "source", RouterJson.Text(rowData, "threadId"))),
                         ResultName(rowData),
                         RouterTaskPresentation.FormatCellDuration(RouterJson.Number(rowData, "occupiedSeconds") ?? RouterJson.Number(rowData, "executionSeconds")),
                         RouterJson.Boolean(rowData, "cleanupVerified") ? "✓" : "待确认");
-                    existing.Cells[0].ToolTipText = RouterJson.Text(rowData, "createdLocal");
+                    existing.Cells[0].ToolTipText = RouterJson.HistoryCreatedLocal(rowData);
                     existing.Cells[4].ToolTipText = TimingDetails(rowData, includeSectionHeaders: false);
                 }
                 existing.Selected = selectedHistory.Length > 0 && id == selectedHistory;
@@ -1257,8 +1260,8 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     }
     internal static MonitorRecordDialog CreateRecordDialog(JsonElement row)
     {
-        var task = RouterJson.Text(row, "task", "任务记录");
-        var submitted = SubmittedTime(RouterJson.Text(row, "createdLocal", "—"));
+        var task = RouterJson.HistoryTask(row);
+        var submitted = SubmittedTime(RouterJson.HistoryCreatedLocal(row));
         var released = RouterJson.Boolean(row, "cleanupVerified") ? "已确认" : "待确认";
         var source = RouterTaskPresentation.Source(RouterJson.Text(row, "source"));
         var basic = JoinDetails(
@@ -1268,7 +1271,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             $"资源释放  {released}",
             source.Length > 0 ? "来源  " + source : "");
         var summary = basic + Environment.NewLine + Environment.NewLine + TimingDetails(row, includeSectionHeaders: true);
-        return new("任务记录", task, summary, row.GetRawText());
+        return new("任务记录", task.Length > 0 ? task : "任务记录", summary, row.GetRawText());
     }
     private static string ResultName(JsonElement row) => RouterJson.Text(row, "failureClass") switch
     {

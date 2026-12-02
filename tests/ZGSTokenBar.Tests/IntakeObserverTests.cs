@@ -95,7 +95,7 @@ internal static class IntakeObserverTests
             form.Show();
             System.Windows.Forms.Application.DoEvents();
         }
-        RunOnUi(form.LoadRecentAsync());
+        RunOnUi(form.SetItemsViewAsync(IntakeItemsView.Recent));
         Check(form.Observation is { Projects: 2, Recent: 1, ItemLoaded: false },
             "Projects use read permissions and cross-project rows do not appear");
         RunOnUi(form.LoadItemAsync("ZOS-27"));
@@ -160,6 +160,7 @@ internal static class IntakeObserverTests
         var client = new IntakeObserverClient((args, _) =>
         {
             if (args[0] == "whoami") return Task.FromResult(Json("""{"subject":"fixture","authorization_revision":"same","project_access":[{"project_key":"LAB","capabilities":["work_item.read"]},{"project_key":"SYS","capabilities":["work_item.read"]}]}"""));
+            if (args[0] == "api") throw new IntakeReadException("not_found");
             if (args[0] != "list") throw new InvalidOperationException("Unexpected all-project fixture read");
             var project = args[2]; projects.Add(project);
             return Task.FromResult(Json(JsonSerializer.Serialize(new { items = new[] { new {
@@ -171,7 +172,7 @@ internal static class IntakeObserverTests
         Check(form.Observation is { Projects: 2, Recent: 2 }
             && projects.Order().SequenceEqual(new[] { "LAB", "SYS" })
             && Controls(form).OfType<RouterButton>().Single(button => button.Text == "全部项目").Selected,
-            "Intake defaults to all authorized projects while issuing only bounded exact-project reads");
+            "An older Gateway without an overview retains bounded recent reads across authorized projects");
     }
 
     private static void RefreshSelectedAndRecent()
@@ -212,7 +213,7 @@ internal static class IntakeObserverTests
         form.ConfigureFor(new(400, 1000, 48, 44), true, 1,
             QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new(0, 0, 1280, 1032));
         form.Show();
-        RunOnUi(form.LoadRecentAsync());
+        RunOnUi(form.SetItemsViewAsync(IntakeItemsView.Recent));
         RunOnUi(form.LoadItemAsync(ItemId));
         System.Windows.Forms.Application.DoEvents();
         var grid = Controls(form).OfType<RouterGrid>().Single(table => table.Columns.Count == 4);
@@ -264,7 +265,7 @@ internal static class IntakeObserverTests
         using var form = new IntakeObserverForm(true, client, observeOnShow: false) { Opacity = 0 };
         form.ConfigureFor(new(400, 1000, 48, 44), true, 1,
             QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new(0, 0, 1280, 1032));
-        form.Show(); RunOnUi(form.LoadRecentAsync());
+        form.Show(); RunOnUi(form.SetItemsViewAsync(IntakeItemsView.Recent));
         System.Windows.Forms.Application.DoEvents();
         var grid = Controls(form).OfType<RouterGrid>().Single(table => table.Columns.Count == 4);
         SelectFirst();

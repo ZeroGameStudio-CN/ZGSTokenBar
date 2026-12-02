@@ -12,6 +12,7 @@ internal sealed partial class QuotaApplicationContext
     private bool? _intakeSummaryHealthy;
     private long _intakeSummaryObservedAt;
     private IntakeGatewaySummary? _intakeLastSummary;
+    private IntakeGatewayOverview? _intakeOverview;
     private MonitorPanelForm? ActiveIntakePanel => _intakeObserver is { Visible: true, IsDisposed: false } ? _intakeObserver : null;
     private bool IntakeEnabled => _settings.IsPluginEnabled(MiniAreaIds.Intake, IntakeObserverPlugin.DefaultEnabled)
         && _pluginHost.DescribePlugin(MiniAreaIds.Intake) is { Enabled: true };
@@ -35,7 +36,7 @@ internal sealed partial class QuotaApplicationContext
     {
         if (_intakeObserver is null || _intakeObserver.IsDisposed)
         {
-            _intakeObserver = new(_text.IsChinese);
+            _intakeObserver = new(_text.IsChinese, readGlobalOverview: ReadGlobalOverviewAsync);
             _intakeObserver.PinChanged += (_, pinned) => _bar.PinPluginPopover(pinned);
             _intakeObserver.CloseRequested += (_, _) => _bar.HidePluginPopover(MiniAreaIds.Intake);
         }
@@ -54,32 +55,54 @@ internal sealed partial class QuotaApplicationContext
             return;
         }
         _bar.SetIntakeServiceConfigured(true);
-        var client = _intakeSummaryClient ??= new IntakeObserverClient();
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
         _intakeSummaryRead = operation;
+        var previous = _intakeLastSummary;
         try
         {
-            var summary = await client.SummaryAsync(operation.Token);
-            if (!operation.IsCancellationRequested && !_quitting && IntakeEnabled)
+            try { await ReadGlobalOverviewAsync(null, operation.Token); }
+            catch (IntakeReadException error) when (error.Code == "not_found")
             {
-                _intakeLastSummary = summary;
-                PublishIntakeCount(summary.ProcessingCount);
+                var summary = await _intakeSummaryClient!.LegacySummaryAsync(operation.Token);
+                if (!operation.IsCancellationRequested && !_quitting && IntakeEnabled && ReferenceEquals(previous, _intakeLastSummary))
+                {
+                    _intakeOverview = null;
+                    _intakeLastSummary = summary;
+                    PublishIntakeCount(summary.ProcessingCount);
+                }
             }
         }
         catch (OperationCanceledException) when (operation.IsCancellationRequested) { }
         catch (IntakeReadException error)
         {
             AppDiagnostics.RecordMonitorFailure("intake", "gateway-summary", "zgs-ops", error.Code);
-            if (!operation.IsCancellationRequested && !_quitting && IntakeEnabled)
+            if (!operation.IsCancellationRequested && !_quitting && IntakeEnabled && ReferenceEquals(previous, _intakeLastSummary))
                 PublishIntakeCount(null);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             AppDiagnostics.RecordMonitorFailure("intake", "gateway-summary", "zgs-ops", AppDiagnostics.MonitorFailureCode(error));
-            if (!operation.IsCancellationRequested && !_quitting && IntakeEnabled)
+            if (!operation.IsCancellationRequested && !_quitting && IntakeEnabled && ReferenceEquals(previous, _intakeLastSummary))
                 PublishIntakeCount(null);
         }
         finally { _intakeSummaryRead = null; }
+    }
+
+    private async Task<IntakeGatewayOverview> ReadGlobalOverviewAsync(IntakeAccess? access, CancellationToken token)
+    {
+        if (access is not null && _intakeSummaryHealthy == true && _intakeOverview is { } cached && cached.Revision == access.Revision
+            && (DateTimeOffset.UtcNow - cached.Summary.ObservedAt).TotalSeconds is >= 0 and < 10) return cached;
+        var client = _intakeSummaryClient ??= new IntakeObserverClient();
+        var overview = await client.OverviewAsync(null, token);
+        token.ThrowIfCancellationRequested();
+        if (access is not null && overview.Revision != access.Revision) throw new IntakeReadException("account_changed");
+        if (!_quitting && IntakeEnabled && (_intakeOverview is null || overview.Summary.ObservedAt >= _intakeOverview.Summary.ObservedAt))
+        {
+            _intakeOverview = overview;
+            _intakeLastSummary = overview.Summary;
+            PublishIntakeCount(overview.Summary.ProcessingCount);
+        }
+        return overview;
     }
 
     private void PublishIntakeCount(int? count)
@@ -94,6 +117,7 @@ internal sealed partial class QuotaApplicationContext
     {
         if (_intakeSummaryRead is { } reading) _ = reading.CancelAsync();
         _intakeSummaryHealthy = null;
+        _intakeOverview = null;
         _intakeLastSummary = null;
         _bar.SetIntakeProcessingCount(null);
     }

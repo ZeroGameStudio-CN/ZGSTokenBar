@@ -14,7 +14,7 @@ internal static class IntakePolishTests
     internal static void Run(string? captures = null)
     {
         var context = SynchronizationContext.Current;
-        try { QueryScopes(); EmptyStates(captures); NoReadableProjects(); ContextChangeClearsRows(); SequentialSelection(); }
+        try { QueryScopes(); Overview(); EmptyStates(captures); NoReadableProjects(); ContextChangeClearsRows(); SequentialSelection(); }
         finally { SynchronizationContext.SetSynchronizationContext(context); }
     }
 
@@ -23,7 +23,7 @@ internal static class IntakePolishTests
         var reads = new List<string[]>();
         var client = new IntakeObserverClient((args, _) => { reads.Add(args.ToArray()); return Task.FromResult(Json("""{"items":[]} """)); });
         var access = new IntakeAccess("fixture", "r1", null, [new("LAB", "Lab"), new("SYS", "Sys")]);
-        foreach (var view in Enum.GetValues<IntakeItemsView>())
+        foreach (var view in new[] { IntakeItemsView.Recent, IntakeItemsView.Triage, IntakeItemsView.Pending, IntakeItemsView.Running })
         {
             reads.Clear(); client.ItemsAsync(access, null, view, true, default).GetAwaiter().GetResult();
             Check(reads.Count == 2 && reads.All(a => a[0] == "list" && a[1] == "--project-key" && a.Contains("--limit")
@@ -45,6 +45,34 @@ internal static class IntakePolishTests
         Check(rejected, "Missing list data cannot become a successful empty queue.");
     }
 
+    private static void Overview()
+    {
+        var reads = new List<string>();
+        var revision = "r1";
+        var client = new IntakeObserverClient((args, _) =>
+        {
+            reads.Add(args[0]);
+            if (args[0] == "whoami") return Task.FromResult(Json(Access));
+            Check(args is ["api", "GET", "/work-items/intake-overview", "--query", "limit=16"], "The default overview is a single bounded Gateway query.");
+            return Task.FromResult(Json($$"""
+                {"schema_version":1,"observed_at_ms":1794688800000,"authorization_revision":"{{revision}}",
+                 "counts":{"processing_count":8,"pending_triage":1,"queued_execution":0,"running_execution":0,"blocked":1,"pending_acceptance":2},
+                 "active_items":[{"work_item_id":"{{First}}","work_item_number":"ZOS-1","project_key":"LAB","status":"rework","phase":"running","blocked":true}],
+                 "nodes":[{"freshness":"live","dispatch_ready":true},{"freshness":"stale","dispatch_ready":true}]}
+                """));
+        });
+        using var form = new IntakeObserverForm(true, client, observeOnShow: false);
+        Wait(form.LoadRecentAsync());
+        var grid = Children(form).OfType<RouterGrid>().Single(g => g.Columns.Count == 4);
+        Check(reads.SequenceEqual(new[] { "whoami", "api" }) && form.Observation is { Recent: 1, ItemLoaded: false }
+            && grid.Rows[0].Tag is IntakeItem { Phase: "running", Blocked: true }
+            && Children(form).OfType<Label>().Any(label => label.Text == "处理中 8 · 节点就绪 1/2"),
+            "The overview uses server totals and fresh node readiness without requesting individual items.");
+        revision = "changed"; Wait(form.RefreshVisibleAsync());
+        Check(form.Observation is { Recent: 0, ItemLoaded: false } && !Children(form).OfType<Label>().Any(label => label.Text.Contains("节点就绪")),
+            "A changed authorization revision clears the previous items and node observation.");
+    }
+
     private static void EmptyStates(string? captures)
     {
         var waiting = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -55,7 +83,7 @@ internal static class IntakePolishTests
         var grids = Children(form).OfType<RouterGrid>().ToArray();
         var recent = grids.Single(g => g.Columns.Count == 4); var history = grids.Single(g => g.Columns.Count == 3);
         Check(history.EmptyTitle == "尚未选择工单" && !history.EmptyDetail.Contains("新的任务"), "An unselected history is not presented as an empty execution queue.");
-        var operation = form.LoadRecentAsync();
+        var operation = form.SetItemsViewAsync(IntakeItemsView.Recent);
         Check(recent.EmptyTitle.Contains("读取") && form.Observation.Status.Contains("读取"), "Pending data is explicitly loading, not an empty queue.");
         Capture("loading");
         waiting.SetResult(Json("""{"items":[]} """)); Wait(operation);
@@ -119,7 +147,7 @@ internal static class IntakePolishTests
             _ => throw new InvalidOperationException("Unexpected read."),
         });
         using var form = new IntakeObserverForm(true, client, observeOnShow: false);
-        Wait(form.LoadRecentAsync()); Wait(form.LoadItemAsync(First));
+        Wait(form.SetItemsViewAsync(IntakeItemsView.Recent)); Wait(form.LoadItemAsync(First));
         Check(form.Observation.Recent == 1 && form.Observation.ItemLoaded, "The previous scope has loaded rows and an item.");
         holdAccess = true;
         var operation = form.LoadRecentAsync();
@@ -143,7 +171,7 @@ internal static class IntakePolishTests
             throw new InvalidOperationException("Unexpected read.");
         });
         using var form = new IntakeObserverForm(true, client, observeOnShow: false) { Opacity = 0 };
-        form.SetPinned(true); Wait(form.LoadRecentAsync());
+        form.SetPinned(true); Wait(form.SetItemsViewAsync(IntakeItemsView.Recent));
         var grid = Children(form).OfType<RouterGrid>().Single(g => g.Columns.Count == 4);
         foreach (var index in new[] { 0, 1 })
             typeof(DataGridView).GetMethod("OnCellClick", BindingFlags.Instance | BindingFlags.NonPublic)!
