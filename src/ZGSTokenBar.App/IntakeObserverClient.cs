@@ -21,7 +21,12 @@ internal sealed record IntakeAccess(string Subject, string Revision, DateTimeOff
 }
 
 internal sealed record IntakeItem(Guid Id, string Number, string Project, string Title, string Status,
-    string Phase, bool Blocked, DateTimeOffset? UpdatedAt, Guid? Thread, string EvidenceMode);
+    string Phase, bool Blocked, DateTimeOffset? UpdatedAt, Guid? Thread, string EvidenceMode)
+{
+    internal IntakeTriageRecord? Triage { get; init; }
+}
+internal sealed record IntakeTriageRecord(string Result, string Summary);
+internal sealed record IntakeTriagePage(IReadOnlyList<IntakeItem> Records, int? NextOffset);
 internal sealed record IntakeTransition(DateTimeOffset? Timestamp, string Command, string Status);
 internal sealed record IntakeDiagnosticEvent(DateTimeOffset? Timestamp, string Name, string Phase, string Outcome, string Error);
 internal sealed record IntakeDiagnostics(string Status, int FactCount, bool HasMore,
@@ -37,7 +42,7 @@ internal sealed record IntakeGatewaySummary(
     DateTimeOffset ObservedAt);
 internal sealed record IntakeGatewayOverview(IntakeGatewaySummary Summary, string Revision,
     IReadOnlyList<IntakeItem> Items, int ReadyNodes, int VisibleNodes);
-internal enum IntakeItemsView { Overview, Recent, Triage, Pending, Running }
+internal enum IntakeItemsView { Overview, Recent, Triage, Pending, Running, History }
 
 internal sealed class IntakeReadException(string code) : Exception(code)
 {
@@ -47,6 +52,7 @@ internal sealed class IntakeReadException(string code) : Exception(code)
 internal sealed class IntakeObserverClient
 {
     private const int RecentLimit = 16;
+    internal const int TriagePageSize = 24;
     internal const int HistoryLimit = 60;
     private const int BodyLimit = 4 * 1024 * 1024;
     private static readonly Regex ProjectKey = new(@"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z", RegexOptions.CultureInvariant);
@@ -181,6 +187,35 @@ internal sealed class IntakeObserverClient
             .OrderByDescending(item => item.UpdatedAt).Take(RecentLimit).ToArray();
     }
 
+    internal async Task<IntakeTriagePage> TriageRecordsAsync(IntakeAccess access, string? project, bool blocked,
+        int offset, CancellationToken token)
+    {
+        if (offset < 0 || offset > int.MaxValue - TriagePageSize) throw new IntakeReadException("invalid");
+        var args = new List<string> { "api", "GET", "/work-items", "--query", $"limit={TriagePageSize}",
+            "--query", "offset=" + offset.ToString(CultureInfo.InvariantCulture), "--query", "sort=updated_desc" };
+        if (project is not null)
+        {
+            if (!ProjectKey.IsMatch(project) || !access.Projects.Any(entry => entry.Key == project))
+                throw new IntakeReadException("denied");
+            args.AddRange(["--query", "project_key=" + project]);
+        }
+        if (blocked) args.AddRange(["--query", "blocked=true"]);
+        var value = await _read(args, token).ConfigureAwait(false);
+        var revision = Text(value, "authorization_revision");
+        var items = Field(value, "items");
+        var next = Field(value, "next_offset");
+        if (revision.Length == 0 || items.ValueKind != JsonValueKind.Array || items.GetArrayLength() > TriagePageSize
+            || (next.ValueKind != JsonValueKind.Null && (next.ValueKind != JsonValueKind.Number
+                || !next.TryGetInt32(out var nextOffset) || nextOffset != offset + TriagePageSize)))
+            throw new IntakeReadException("invalid");
+        if (revision != access.Revision) throw new IntakeReadException("account_changed");
+        var records = items.EnumerateArray().Select(ParseItem)
+            .Where(item => item.Triage is not null && (project is null || item.Project == project)
+                && access.Projects.Any(entry => entry.Key == item.Project))
+            .DistinctBy(item => item.Id).ToArray();
+        return new(records, next.ValueKind == JsonValueKind.Number ? next.GetInt32() : null);
+    }
+
     internal async Task<IntakeItem> ItemAsync(string reference, CancellationToken token)
     {
         if (!IsReference(reference)) throw new IntakeReadException("reference");
@@ -239,9 +274,26 @@ internal sealed class IntakeObserverClient
         Guid? thread = Guid.TryParseExact(Text(evidence, "thread_id"), "D", out var found) ? found : null;
         var mode = Text(evidence, "mode");
         if (mode is not ("verified_original_blocked_continuation" or "verified_original_gui_report_adoption")) mode = "";
+        var status = Text(value, "status", 48);
         return new(uuid, Text(value, "work_item_number", 32), project, Text(value, "title", 160),
-            Text(value, "status", 48), phase, phase == "blocked" || Field(value, "blocked").ValueKind == JsonValueKind.True || Rows(value, "blocker_tags").Any(),
-            Time(value, "updated_at"), thread, mode);
+            status, phase, phase == "blocked" || Field(value, "blocked").ValueKind == JsonValueKind.True || Rows(value, "blocker_tags").Any(),
+            Time(value, "updated_at"), thread, mode) { Triage = ParseTriage(value, status) };
+    }
+
+    private static IntakeTriageRecord? ParseTriage(JsonElement item, string status)
+    {
+        var triage = Field(item, "triage");
+        var decision = Text(triage, "decision", 48);
+        var note = Text(item, "triage_note", 500);
+        if (Text(triage, "phase", 48) == "canceled") return new("canceled", note);
+        if (decision.Length > 0)
+        {
+            var summary = Text(triage, "summary", 500);
+            if (summary.Length == 0) summary = Text(triage, "human_reason", 500);
+            return new(decision, summary.Length > 0 ? summary : note);
+        }
+        if (status == "screened_no_issue") return new("archived", note);
+        return note.Length > 0 ? new("recorded", note) : null;
     }
 
     private static JsonElement Field(JsonElement value, string key) =>
@@ -281,14 +333,15 @@ internal sealed class IntakeObserverClient
                 RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(launcher)!,
             },
         };
-        foreach (var arg in new[] { "-E", "-s", "-X", "utf8", "-B", launcher, "--timeout", "12", "--json" }.Concat(command))
+        var timeout = command is ["api", "GET", "/work-items", ..] ? 24 : 12;
+        foreach (var arg in new[] { "-E", "-s", "-X", "utf8", "-B", launcher, "--timeout", timeout.ToString(CultureInfo.InvariantCulture), "--json" }.Concat(command))
             process.StartInfo.ArgumentList.Add(arg);
         token.ThrowIfCancellationRequested();
         try { if (!process.Start()) throw new IntakeReadException("unavailable"); }
         catch (Win32Exception) { throw new IntakeReadException("unavailable"); }
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(16));
+        deadline.CancelAfter(TimeSpan.FromSeconds(timeout + 4));
         using var halt = deadline.Token.Register(() => Stop(process));
         try
         {

@@ -254,6 +254,13 @@ limits. The diagnosis dialog can copy the bounded, selected-item diagnostics as
 JSON. The Zero OS diagnostic-bundle command remains the source of the original
 evidence. The timeline presents work-item transitions and current state.
 
+The History view reads up to 24 work items per Gateway page and shows recorded
+triage decisions, original notes and archived prechecks. It uses the item's
+update order and the current project and blocked filters. Newer and Older
+change the Gateway page. History reads occur on opening, paging and explicit
+refresh. Selecting a row opens the original item and its transition times.
+The previous service journal's runtime and archive receipts require their own Gateway projection.
+
 Handled monitor read failures append timestamp, component, operation, target
 identifier, failure code and any HTTP status or collector exit code to
 `%LOCALAPPDATA%/ZGSTokenBar/diagnostics/monitor-reads.jsonl`. Repeated identical
