@@ -20,6 +20,7 @@ internal static class RouterModuleTests
         TaskHeading();
         HistoryBuffer();
         FinishedHistory();
+        DirectCoreHistory();
         PagingReads();
         QueuePriorityRows();
         IndependentPaneRefresh();
@@ -105,6 +106,33 @@ internal static class RouterModuleTests
         Check(grid.Columns[4].HeaderText == "占用" && grid.Rows[0].Cells[4].ToolTipText.Contains("原生操作未执行")
             && grid.Rows[0].Cells[4].ToolTipText.Contains("派发恢复等待 2999s"), "Occupied time remains visible with the known preflight/recovery split");
         form.Close();
+    }
+
+    private static void DirectCoreHistory()
+    {
+        var legacy = new string('e', 64);
+        using var handler = new Fixture
+        {
+            ProjectCatalog = JsonSerializer.SerializeToElement(new[] {
+                new { key = Fixture.Project, name = "Direct", engine = "direct-core", recorded = 1 },
+                new { key = legacy, name = "Legacy", engine = "", recorded = 2 },
+            }),
+            HistoryItems = [JsonSerializer.SerializeToElement(new { id = "1", outcome = "completed", createdLocal = "2026-01-01T00:00:00Z" }),
+                JsonSerializer.SerializeToElement(new { id = "0", outcome = "pending", createdLocal = "2028-01-01T00:00:00Z" })],
+        };
+        using var client = new RouterMonitorClient(handler);
+        var single = client.HistoryAsync(Fixture.Project, "all", "finished", "all", "", 0).GetAwaiter().GetResult();
+        var direct = RouterJson.Rows(single, "items").Single();
+        Check(RouterJson.HistoryTask(direct) == "compile" && DateTimeOffset.Parse(RouterJson.HistoryCreatedLocal(direct)).ToUnixTimeMilliseconds() == 1794688800250,
+            "Direct Core terminal history supplies Unix seconds and mode for the native row");
+        var both = client.HistoryAsync(RouterMonitorClient.AllProjects, "all", "finished", "all", "", 0).GetAwaiter().GetResult();
+        var rows = RouterJson.Rows(both, "items").ToArray();
+        Check(rows.Length == 2 && RouterJson.Text(rows[0], "projectName") == "Direct" && RouterJson.Text(rows[1], "id") == "1"
+            && RouterJson.Field(both, "counts").ValueKind == JsonValueKind.Undefined,
+            "Mixed histories sort by submission time, exclude legacy pending rows and do not invent result counts.");
+        var success = client.HistoryAsync(Fixture.Project, "all", "completed", "all", "", 0).GetAwaiter().GetResult();
+        Check(RouterJson.Integer(success, "total") == 1 && handler.Routes.Last().Query.Contains("outcome=completed"),
+            "An explicit outcome is preserved on Direct Core.");
     }
 
     private static void AllProjectPages()
@@ -1378,6 +1406,13 @@ internal static class RouterModuleTests
             if (route == "/api/history" && HistoryItems is { } historyItems)
             {
                 var outcome = parameters.GetValueOrDefault("outcome", "all");
+                if (ProjectCatalog is { } catalogWithEngines && catalogWithEngines.EnumerateArray().Any(row =>
+                    RouterJson.Text(row, "key") == selectedProject && RouterJson.Text(row, "engine") == "direct-core"))
+                {
+                    var directRows = new[] { new { id = "9", kind = "job", mode = "compile", outcome = "completed", createdAt = 1794688800.25 } }
+                        .Where(row => outcome == "all" || outcome == row.outcome).ToArray();
+                    return Json(new { total = directRows.Length, offset, items = directRows });
+                }
                 var selected = historyItems.Where(row => outcome == "all" || RouterJson.Text(row, "outcome") == outcome
                     || outcome == "finished" && RouterJson.Text(row, "outcome") is "completed" or "failed" or "cancelled").ToArray();
                 if (offset >= selected.Length) offset = Math.Max(0, (selected.Length - 1) / limit * limit);

@@ -90,9 +90,20 @@ public sealed partial class RouterMonitorClient : IDisposable
     private async Task<JsonElement> SingleProjectHistoryAsync(string project, string kind, string outcome, string day, string query,
         int offset, int limit, CancellationToken token)
     {
+        Project(project);
+        if (outcome == "finished")
+        {
+            var projects = await ProjectCatalogAsync(token).ConfigureAwait(false);
+            var entry = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Text(row, "key") == project);
+            outcome = HistoryOutcome(entry, outcome);
+        }
         var page = await ProjectHistoryAsync(project, kind, outcome, day, query, offset, limit, token, slotDetails: true).ConfigureAwait(false);
         return RouterSlotHistory.WithoutRanges(page);
     }
+
+    // Direct Core stores only terminal requests in history. Older monitors also return pending rows for "all".
+    private static string HistoryOutcome(JsonElement project, string outcome) =>
+        outcome == "finished" && RouterJson.Text(project, "engine") == "direct-core" ? "all" : outcome;
 
     private Task<JsonElement> ProjectHistoryAsync(string project, string kind, string outcome, string day, string query,
         int offset, int limit, CancellationToken token, bool slotDetails) =>
@@ -210,6 +221,16 @@ public sealed record RouterSnapshot(string InstanceId, string ProjectKey, JsonEl
 
 public static class RouterJson
 {
+    public static string HistoryCreatedLocal(JsonElement row)
+    {
+        var local = Text(row, "createdLocal");
+        if (local.Length != 0 || Number(row, "createdAt") is not { } seconds || seconds is < 0 or >= 253402300800)
+            return local;
+        return DateTimeOffset.FromUnixTimeMilliseconds((long)(seconds * 1000)).ToLocalTime().ToString("O");
+    }
+
+    public static string HistoryTask(JsonElement row) => Text(row, "task", Text(row, "mode", Text(row, "kind")));
+
     public static JsonElement Field(JsonElement value, string name) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var result) ? result : default;
     public static string Text(JsonElement value, string name, string fallback = "") => Field(value, name) is { ValueKind: JsonValueKind.String } text ? text.GetString() ?? fallback : fallback;
     public static double? Number(JsonElement value, string name) => Field(value, name).TryNumber();
