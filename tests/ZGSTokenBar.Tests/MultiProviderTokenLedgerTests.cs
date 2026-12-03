@@ -856,10 +856,21 @@ internal static class MultiProviderTokenLedgerTests
                 using var bitmap = popover.RenderForTest(content, NativeText.For("zh-CN"),
                     QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), dpi);
                 Check(bitmap.Width > 0 && bitmap.Height > 0
-                    && popover.SessionRowCountForAcceptance == 10
-                    && popover.ActiveSessionCountForAcceptance == 13,
-                    "Mixed-provider popover renders cleanly and reports true total active count beyond 10.");
+                    && popover.SessionRowCountForAcceptance == 13
+                    && popover.ActiveSessionCountForAcceptance == 13
+                    && popover.VisibleSessionRowCountForAcceptance > 0
+                    && popover.VisibleSessionRowCountForAcceptance < 13
+                    && popover.MaxSessionScrollIndexForAcceptance == 13 - popover.VisibleSessionRowCountForAcceptance
+                    && popover.ModelSummaryForAcceptance.TotalSessions == 13
+                    && popover.ModelSummaryForAcceptance.KnownModelCount == 4,
+                    "Mixed-provider popover keeps all 13 active sessions scrollable and summarizes all 4 active models.");
             }
+            var rightCenter = new System.Drawing.PointF(
+                popover.SessionsPanelBoundsForAcceptance.X + popover.SessionsPanelBoundsForAcceptance.Width / 2f,
+                popover.SessionsPanelBoundsForAcceptance.Y + popover.SessionsPanelBoundsForAcceptance.Height / 2f);
+            Check(popover.ScrollSessionsByWheelDelta(-120, rightCenter)
+                && popover.SessionScrollIndexForAcceptance > 0,
+                "Mouse wheel over the mixed-provider sessions card scrolls down to reveal additional active sessions.");
         }
         finally
         {

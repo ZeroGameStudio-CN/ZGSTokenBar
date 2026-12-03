@@ -434,6 +434,131 @@ internal static class LiveMetricTests
         Check(AppSettings.CopyUsageProviderOrder(["  AGY ", "codex", "AGY", "../bad", "grok"])
             .SequenceEqual(["agy", "codex", "grok"], StringComparer.Ordinal),
             "AppSettings.CopyUsageProviderOrder normalizes, deduplicates, and rejects invalid provider IDs.");
+
+        // Scrollable active sessions (21 rows across 4 models) + model summary strip, hover breakdown card, chip filtering, and scrollbar drag.
+        var manyTurns = new List<CodexConversationTurn>(21);
+        for (var i = 1; i <= 14; i++)
+        {
+            manyTurns.Add(new CodexConversationTurn($"codex-{i:00}", $"t-c-{i}", "gpt-6.2-sol", "max", capturedAt.AddSeconds(-30), capturedAt.AddSeconds(-i), 600, 15, false, true)
+            {
+                ProviderId = ExternalProviderTokenLedger.CodexProviderId,
+                InstanceLabel = i % 2 == 0 ? "Codex · 2" : "Codex · 1",
+                InstanceNumber = i % 2 == 0 ? 2 : 1,
+                Title = $"Codex active task #{i}",
+                LiveRate = new ConversationOutputRate($"codex-{i:00}", $"t-c-{i}", 42.0 - i, 0),
+                InputTokens = 100_000,
+                CachedInputTokens = 96_000,
+            });
+        }
+        for (var i = 1; i <= 4; i++)
+        {
+            manyTurns.Add(new CodexConversationTurn($"agy-{i:00}", $"t-a-{i}", "gemini-4-neon-xhigh", null, capturedAt.AddSeconds(-25), capturedAt.AddSeconds(-i), 450, 12, false, false)
+            {
+                ProviderId = ExternalProviderTokenLedger.AntigravityProviderId,
+                InstanceLabel = "AGY",
+                Title = $"AGY active task #{i}",
+                LiveRate = new ConversationOutputRate($"agy-{i:00}", $"t-a-{i}", 35.5 - i, 0) { ProviderId = ExternalProviderTokenLedger.AntigravityProviderId },
+                InputTokens = 80_000,
+                CachedInputTokens = 76_000,
+            });
+        }
+        for (var i = 1; i <= 2; i++)
+        {
+            manyTurns.Add(new CodexConversationTurn($"claude-{i:00}", $"t-cl-{i}", "claude-opus-5-5", "high", capturedAt.AddSeconds(-20), capturedAt.AddSeconds(-i), 320, 10, false, false)
+            {
+                ProviderId = ExternalProviderTokenLedger.ClaudeProviderId,
+                InstanceLabel = "Claude",
+                Title = $"Claude active task #{i}",
+                LiveRate = new ConversationOutputRate($"claude-{i:00}", $"t-cl-{i}", 18.0 - i, 0) { ProviderId = ExternalProviderTokenLedger.ClaudeProviderId },
+            });
+        }
+        manyTurns.Add(new CodexConversationTurn("grok-01", "t-g-1", "grok-4.7", "high", capturedAt.AddSeconds(-15), capturedAt, 210, 8, false, false)
+        {
+            ProviderId = ExternalProviderTokenLedger.GrokProviderId,
+            InstanceLabel = "Grok",
+            Title = "Grok active task #1",
+            LiveRate = new ConversationOutputRate("grok-01", "t-g-1", 11.2, 0) { ProviderId = ExternalProviderTokenLedger.GrokProviderId },
+        });
+
+        var scrollableContent = breakdownContent with { Conversations = manyTurns };
+        using (var _ = popover.RenderForTest(scrollableContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        Check(popover.CurrentLogicalBodyHeight == unifiedHeight,
+            "Adding the model summary strip and scrollable session list never increases popover height.");
+        Check(popover.SessionRowCountForAcceptance == 21
+            && popover.ActiveSessionCountForAcceptance == 21
+            && popover.VisibleSessionRowCountForAcceptance == 10
+            && popover.MaxSessionScrollIndexForAcceptance == 11,
+            "All 21 active conversations remain accessible with 10 visible rows per viewport and max scroll index 11.");
+        Check(popover.ModelSummaryForAcceptance.TotalSessions == 21
+            && popover.ModelSummaryForAcceptance.KnownModelCount == 4
+            && popover.ModelSummaryForAcceptance.Models[0].Model == "gpt-6.2-sol"
+            && popover.ModelSummaryForAcceptance.Models[0].SessionCount == 14
+            && popover.ModelSummaryForAcceptance.Models[1].Model == "gemini-4-neon-xhigh"
+            && popover.ModelSummaryForAcceptance.Models[1].SessionCount == 4,
+            "Model summary aggregates total conversations and distinct models sorted by session count.");
+
+        var sessPanel = popover.SessionsPanelBoundsForAcceptance;
+        var modelBadge = popover.ModelSummaryBadgeBoundsForAcceptance;
+        var modelChips = popover.ModelChipBoundsForAcceptance;
+        Check(sessPanel.Width > 0 && modelBadge.Width > 0 && modelChips.Count >= 3
+            && modelChips.Any(chip => chip.IsOverflow),
+            "Header exposes the model-count badge and model chips with overflow indicator when 4 models exceed one line.");
+
+        // Wheel outside the right panel is ignored; partial wheel deltas accumulate; 120 delta advances 3 rows.
+        var leftPoint = new System.Drawing.PointF(120f, 200f);
+        var rightPoint = new System.Drawing.PointF(sessPanel.X + sessPanel.Width / 2f, sessPanel.Y + sessPanel.Height / 2f);
+        Check(!popover.ScrollSessionsByWheelDelta(-120, leftPoint) && popover.SessionScrollIndexForAcceptance == 0,
+            "Mouse wheel over the left column never scrolls the right sessions list.");
+        var initialFirstId = popover.VisibleSessionIdsForAcceptance[0];
+        Check(popover.ScrollSessionsByWheelDelta(-20, rightPoint) && popover.SessionScrollIndexForAcceptance == 0,
+            "Sub-threshold touchpad wheel delta accumulates without jumping.");
+        Check(popover.ScrollSessionsByWheelDelta(-20, rightPoint) && popover.SessionScrollIndexForAcceptance == 1,
+            "Accumulated touchpad wheel delta smoothly advances by one row.");
+        Check(popover.ScrollSessionsByWheelDelta(-120, rightPoint) && popover.SessionScrollIndexForAcceptance == 4
+            && popover.VisibleSessionIdsForAcceptance[0] != initialFirstId,
+            "Standard mouse wheel notch scrolls 3 rows down and updates visible session rows.");
+
+        // Live 1s refresh preserves current scroll offset.
+        popover.UpdateContent(scrollableContent with { TodayTokens = (scrollableContent.TodayTokens ?? 0) + 1 }, text);
+        Check(popover.SessionScrollIndexForAcceptance == 4,
+            "Live content refresh preserves the user's current session scroll offset.");
+
+        // Scrollbar thumb drag reaches the end of the 21-session list cleanly.
+        using (var _ = popover.RenderForTest(scrollableContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        var thumb = popover.ScrollbarThumbBoundsForAcceptance;
+        Check(thumb.Width > 0 && thumb.Height >= 22f, "Scrollable session list paints a slim thumb inside the right card.");
+        var dragThumbDown = new System.Drawing.PointF(thumb.X + thumb.Width / 2f, thumb.Y + thumb.Height / 2f);
+        var dragThumbBottom = new System.Drawing.PointF(dragThumbDown.X, sessPanel.Bottom - 20f);
+        Check(popover.SimulateScrollbarDragForAcceptance(dragThumbDown, dragThumbBottom, dragThumbBottom)
+            && popover.SessionScrollIndexForAcceptance == popover.MaxSessionScrollIndexForAcceptance,
+            "Dragging the scrollbar thumb reaches the final page of active sessions.");
+
+        // Hovering the model-count badge opens the full model summary breakdown strictly inside the sessions card.
+        var badgeHoverPt = new System.Drawing.PointF(modelBadge.X + modelBadge.Width / 2f, modelBadge.Y + modelBadge.Height / 2f);
+        popover.UpdateHoverAtLogicalPoint(badgeHoverPt);
+        using (var _ = popover.RenderForTest(scrollableContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        var modelCard = popover.LastModelSummaryTooltipBoundsForAcceptance;
+        Check(popover.HoverModelSummaryVisibleForAcceptance
+            && modelCard.Width > 0
+            && modelCard.Left >= sessPanel.Left
+            && modelCard.Right <= sessPanel.Right
+            && modelCard.Bottom <= sessPanel.Bottom,
+            "Hovering the model summary badge renders the multi-model breakdown card cleanly inside the right panel.");
+        popover.UpdateHoverAtLogicalPoint(null);
+
+        // Clicking a model chip filters the session list to that model and resets scroll to 0; clicking again clears.
+        var gptChip = modelChips.First(c => string.Equals(c.ModelKey, "gpt-6.2-sol", StringComparison.OrdinalIgnoreCase));
+        var gptChipPt = new System.Drawing.PointF(gptChip.Bounds.X + gptChip.Bounds.Width / 2f, gptChip.Bounds.Y + gptChip.Bounds.Height / 2f);
+        Check(popover.SelectModelFilterAtLogicalPoint(gptChipPt)
+            && popover.SelectedModelFilterForAcceptance == "gpt-6.2-sol"
+            && popover.SessionRowCountForAcceptance == 14
+            && popover.SessionScrollIndexForAcceptance == 0
+            && popover.MaxSessionScrollIndexForAcceptance == 4,
+            "Clicking a model chip filters the scrollable list strictly to that model and resets scroll.");
+        Check(popover.SelectModelFilterAtLogicalPoint(gptChipPt)
+            && popover.SelectedModelFilterForAcceptance is null
+            && popover.SessionRowCountForAcceptance == 21,
+            "Clicking the active model chip again clears the model filter.");
     }
     internal static void Render(string directory)
     {

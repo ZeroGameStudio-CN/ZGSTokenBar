@@ -208,6 +208,40 @@ public static class ReviewFixTests
         ]);
         Check(finished.Select(turn => turn.LiveRate!.Measured).SequenceEqual([100d, 80d, 30d]),
             "finished rows from different instances stay in descending speed order");
+
+        var manyActive = Enumerable.Range(1, 21)
+            .Select(index => new CodexConversationTurn(
+                $"active-{index:00}",
+                $"turn-{index}",
+                index <= 15 ? "gpt-6.2-sol" : index <= 19 ? "GPT-6.2-SOL" : index == 20 ? "gemini-4-neon-xhigh" : "",
+                "high",
+                at.AddSeconds(-20),
+                at.AddSeconds(-index),
+                200,
+                10,
+                false,
+                true)
+            {
+                LiveRate = new ConversationOutputRate($"active-{index:00}", $"turn-{index}", 40 - index, 0),
+            })
+            .ToArray();
+        var scrollable = CodexConversationDisplay.ScrollableActivityRows(manyActive, minimumRows: 10);
+        Check(scrollable.Count == 21
+            && scrollable[0].SessionId == "active-01"
+            && scrollable[^1].SessionId == "active-21",
+            "ScrollableActivityRows keeps every active conversation in descending activity order without a 10-row cap");
+
+        var modelSummary = CodexConversationDisplay.SummarizeModels(manyActive);
+        Check(modelSummary.TotalSessions == 21
+            && modelSummary.KnownModelCount == 2
+            && modelSummary.Models.Count == 3
+            && modelSummary.Models[0].Model == "gpt-6.2-sol"
+            && modelSummary.Models[0].SessionCount == 19
+            && modelSummary.Models[1].Model == "gemini-4-neon-xhigh"
+            && modelSummary.Models[1].SessionCount == 1
+            && modelSummary.Models[2].Model is null
+            && modelSummary.Models[2].SessionCount == 1,
+            "SummarizeModels deduplicates model names case-insensitively, counts known models, and keeps unknown models last");
     }
 
     private static void PlanHistory()

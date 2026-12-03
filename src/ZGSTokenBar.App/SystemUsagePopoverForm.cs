@@ -81,9 +81,32 @@ internal sealed class SystemUsagePopoverForm : Form
     private int _logicalBodyWidth = LogicalBodyWidth;
     private int _logicalBodyHeight = LogicalBodyHeight;
     private CodexConversationTurn[] _sessions = [];
+    private CodexConversationTurn[] _displayedSessions = [];
+    private ConversationModelSummary _modelSummary = ConversationModelSummary.Empty;
     private int _activeSessionCount;
     private bool _sessionsVisible;
     private bool _sessionsRecent;
+    private bool _hasModelFilter;
+    private string? _selectedModelFilter;
+    private int _sessionScrollIndex;
+    private int _sessionWheelRemainder;
+    private int _sessionVisibleCapacity = MaximumSessionRows;
+    private int _sessionVisibleCount;
+    private int _sessionMaxScroll;
+    private RectangleF _sessionsPanelBounds;
+    private RectangleF _modelSummaryBadgeBounds;
+    private RectangleF _modelSummaryStripBounds;
+    private readonly List<(RectangleF Bounds, string? ModelKey, ConversationModelBucket? Bucket, bool IsOverflow)> _modelChipTargets = [];
+    private bool _hoverModelSummary;
+    private RectangleF _hoverModelSummaryTargetBounds;
+    private Color _hoverModelSummaryAccent = RecordedAccent;
+    private RectangleF _lastModelSummaryTooltipBounds;
+    private RectangleF _scrollbarTrackBounds;
+    private RectangleF _scrollbarThumbBounds;
+    private RectangleF _scrollbarHitBounds;
+    private bool _scrollbarHover;
+    private bool _scrollbarDragging;
+    private float _scrollbarDragOffsetY;
     private TokenActivityGrain? _grainOverride;
     private RectangleF _grainToggleBounds;
     private RectangleF _heatmapBounds;
@@ -119,8 +142,11 @@ internal sealed class SystemUsagePopoverForm : Form
     private int _allScopeBarSegmentCount;
     internal event EventHandler<string[]>? ProviderOrderChanged;
     private const int MaximumSessionRows = 10;
-    private const int SessionRowHeight = 38;
+    private const int MaximumRecentSessionRows = 30;
+    private const int WheelDeltaPerSessionRow = 40;
+    private const int SessionRowHeight = 37;
     private const int SessionHeaderHeight = 30;
+    private const int SessionHeaderWithModelStripHeight = 51;
     private NativeText _text = NativeText.For("zh-CN");
     private PopoverTailSide _tailSide = PopoverTailSide.Bottom;
     private float _tailOffset = LogicalBodyWidth / 2f;
@@ -222,8 +248,11 @@ internal sealed class SystemUsagePopoverForm : Form
             && !AvailableScopeProviders().Any(p => string.Equals(p.ProviderId, _selectedProviderId, StringComparison.Ordinal)))
         {
             _selectedProviderId = null;
+            _hasModelFilter = false;
+            _selectedModelFilter = null;
+            _sessionScrollIndex = 0;
+            _sessionWheelRemainder = 0;
         }
-        RebuildSessions();
         if (!content.LiveRates)
         {
             _selectedProviderId = null;
@@ -248,6 +277,7 @@ internal sealed class SystemUsagePopoverForm : Form
             _rateBreakdownHitTargets.Clear();
             _hoverRateBreakdownLabel = null;
             _hoverRateBreakdownTargetBounds = RectangleF.Empty;
+            ResetSessionInteractionState();
         }
         else if (snapshot.CurrentOutputRate is not > 0 || snapshot.CurrentLiveRate?.ProviderRates is not { Count: > 0 })
         {
@@ -259,6 +289,7 @@ internal sealed class SystemUsagePopoverForm : Form
         _logicalBodyHeight = content.LiveRates
             ? LiveRateBodyHeight + EffectiveTokenSectionHeight
             : Math.Clamp(282 + Math.Max(0, _processes.Length - 1) * 18, 282, LogicalBodyHeight);
+        RebuildSessions();
         BackColor = content.LiveRates ? GraphitePopoverSurface : UiTokens.CardSurface;
         _capturedAt = _text.SystemUsageCapturedAt(snapshot.CapturedAt);
         if (_breakdownBarBounds.Width > 0) RebuildBreakdownHitTargets();
@@ -271,18 +302,106 @@ internal sealed class SystemUsagePopoverForm : Form
         Invalidate();
     }
 
+    private void ResetSessionInteractionState()
+    {
+        _hasModelFilter = false;
+        _selectedModelFilter = null;
+        _sessionScrollIndex = 0;
+        _sessionWheelRemainder = 0;
+        _sessionMaxScroll = 0;
+        _sessionVisibleCount = 0;
+        _sessionsPanelBounds = RectangleF.Empty;
+        _modelSummaryBadgeBounds = RectangleF.Empty;
+        _modelSummaryStripBounds = RectangleF.Empty;
+        _modelChipTargets.Clear();
+        _hoverModelSummary = false;
+        _hoverModelSummaryTargetBounds = RectangleF.Empty;
+        _lastModelSummaryTooltipBounds = RectangleF.Empty;
+        _scrollbarTrackBounds = RectangleF.Empty;
+        _scrollbarThumbBounds = RectangleF.Empty;
+        _scrollbarHitBounds = RectangleF.Empty;
+        _scrollbarHover = false;
+        CancelScrollbarDrag();
+    }
+
     private void RebuildSessions()
     {
         var all = _content?.Conversations ?? [];
         var scoped = _selectedProviderId is { } selectedId
             ? all.Where(turn => string.Equals(ObservedOutputRate.NormalizeProviderId(turn.ProviderId), selectedId, StringComparison.Ordinal)).ToArray()
             : all;
-        var rows = CodexConversationDisplay.ActivityRows(scoped, MaximumSessionRows);
-        var activeCount = scoped.Count(turn => turn.LiveRate is { Total: > 0 } || turn.State == "running");
-        _activeSessionCount = activeCount;
-        _sessionsRecent = activeCount == 0;
+        var active = scoped.Where(CodexConversationDisplay.IsActive).ToArray();
+        var rows = CodexConversationDisplay.ScrollableActivityRows(scoped, MaximumSessionRows, MaximumRecentSessionRows);
+        _activeSessionCount = active.Length;
+        _sessionsRecent = active.Length == 0;
         _sessions = _sessionsVisible ? rows.ToArray() : [];
+        var summarySource = !_sessionsVisible
+            ? Array.Empty<CodexConversationTurn>()
+            : active.Length > 0
+                ? active
+                : _sessions;
+        _modelSummary = CodexConversationDisplay.SummarizeModels(summarySource);
+        if (_hasModelFilter && !_modelSummary.Models.Any(bucket => MatchesModelKey(bucket.Model, _selectedModelFilter)))
+        {
+            _hasModelFilter = false;
+            _selectedModelFilter = null;
+            _sessionScrollIndex = 0;
+            _sessionWheelRemainder = 0;
+        }
+        RebuildDisplayedSessions();
     }
+
+    private void RebuildDisplayedSessions()
+    {
+        if (!_sessionsVisible || _sessions.Length == 0)
+        {
+            _displayedSessions = [];
+            _sessionScrollIndex = 0;
+            _sessionWheelRemainder = 0;
+            _sessionMaxScroll = 0;
+            _sessionVisibleCount = 0;
+            return;
+        }
+
+        if (_hasModelFilter)
+        {
+            var source = _activeSessionCount > 0
+                ? _sessions.Where(CodexConversationDisplay.IsActive)
+                : _sessions;
+            _displayedSessions = source
+                .Where(turn => CodexConversationDisplay.MatchesModel(turn, _selectedModelFilter))
+                .ToArray();
+        }
+        else
+        {
+            _displayedSessions = _sessions;
+        }
+
+        ClampSessionScroll();
+    }
+
+    private int ComputeSessionVisibleCapacity()
+    {
+        if (!_sessionsVisible) return MaximumSessionRows;
+        const float sessionTop = 40f;
+        const float footerHeight = 20f;
+        var sessionHeight = Math.Max(80f, _logicalBodyHeight - sessionTop - 10f);
+        var headerHeight = _modelSummary.Models.Count > 0 ? SessionHeaderWithModelStripHeight : SessionHeaderHeight;
+        var listHeight = Math.Max(SessionRowHeight, sessionHeight - headerHeight - footerHeight - 4f);
+        return Math.Max(1, (int)Math.Floor(listHeight / SessionRowHeight));
+    }
+
+    private void ClampSessionScroll()
+    {
+        _sessionVisibleCapacity = ComputeSessionVisibleCapacity();
+        _sessionMaxScroll = Math.Max(0, _displayedSessions.Length - _sessionVisibleCapacity);
+        _sessionScrollIndex = Math.Clamp(_sessionScrollIndex, 0, _sessionMaxScroll);
+        _sessionVisibleCount = Math.Min(Math.Max(0, _displayedSessions.Length - _sessionScrollIndex), _sessionVisibleCapacity);
+    }
+
+    private static bool MatchesModelKey(string? left, string? right) =>
+        left is null && right is null
+        || (left is not null && right is not null && string.Equals(left, right, StringComparison.OrdinalIgnoreCase));
 
     private IReadOnlyList<(string ProviderId, string DisplayName)> AvailableScopeProviders()
     {
@@ -338,8 +457,16 @@ internal sealed class SystemUsagePopoverForm : Form
 
     internal bool IsDraggingScopePill => _dragActive;
 
+    internal bool IsDraggingInteraction => _dragActive || _scrollbarDragging;
+
     internal IReadOnlyList<string> CurrentProviderOrderForAcceptance =>
         AvailableScopeProviders().Select(p => p.ProviderId).ToArray();
+
+    internal void CancelActiveDrag()
+    {
+        CancelScopePillDrag();
+        CancelScrollbarDrag();
+    }
 
     internal void CancelScopePillDrag()
     {
@@ -351,6 +478,14 @@ internal sealed class SystemUsagePopoverForm : Form
         _dragOriginalOrder = null;
         if (Capture) Capture = false;
         if (Cursor == Cursors.SizeWE) Cursor = Cursors.Default;
+        Invalidate();
+    }
+
+    internal void CancelScrollbarDrag()
+    {
+        if (!_scrollbarDragging) return;
+        _scrollbarDragging = false;
+        if (Capture) Capture = false;
         Invalidate();
     }
 
@@ -440,7 +575,33 @@ internal sealed class SystemUsagePopoverForm : Form
 
     internal bool LiveRatesContentForAcceptance => _content?.LiveRates == true;
 
-    internal int SessionRowCountForAcceptance => _sessions.Length;
+    internal int SessionRowCountForAcceptance => _displayedSessions.Length;
+
+    internal int VisibleSessionRowCountForAcceptance => _sessionVisibleCount;
+
+    internal int SessionScrollIndexForAcceptance => _sessionScrollIndex;
+
+    internal int MaxSessionScrollIndexForAcceptance => _sessionMaxScroll;
+
+    internal RectangleF SessionsPanelBoundsForAcceptance => _sessionsPanelBounds;
+
+    internal RectangleF ScrollbarThumbBoundsForAcceptance => _scrollbarThumbBounds;
+
+    internal ConversationModelSummary ModelSummaryForAcceptance => _modelSummary;
+
+    internal RectangleF ModelSummaryBadgeBoundsForAcceptance => _modelSummaryBadgeBounds;
+
+    internal IReadOnlyList<(RectangleF Bounds, string? ModelKey, bool IsOverflow)> ModelChipBoundsForAcceptance =>
+        _modelChipTargets.Select(t => (t.Bounds, t.ModelKey, t.IsOverflow)).ToArray();
+
+    internal bool HoverModelSummaryVisibleForAcceptance => _hoverModelSummary;
+
+    internal RectangleF LastModelSummaryTooltipBoundsForAcceptance => _lastModelSummaryTooltipBounds;
+
+    internal string? SelectedModelFilterForAcceptance => _hasModelFilter ? _selectedModelFilter ?? string.Empty : null;
+
+    internal IReadOnlyList<string> VisibleSessionIdsForAcceptance =>
+        _displayedSessions.Skip(_sessionScrollIndex).Take(_sessionVisibleCount).Select(t => t.SessionId).ToArray();
 
     internal int ActiveSessionCountForAcceptance => _activeSessionCount;
 
@@ -527,6 +688,7 @@ internal sealed class SystemUsagePopoverForm : Form
         var wasVisible = Visible;
         _exitTimer.Stop();
         _animateMotion = animateEntrance;
+        if (!wasVisible) ResetSessionInteractionState();
         UpdateContent(content, text);
         _scale = Math.Max(1, scale);
 
@@ -598,6 +760,9 @@ internal sealed class SystemUsagePopoverForm : Form
 
     public void HidePopover()
     {
+        CancelScrollbarDrag();
+        _hoverModelSummary = false;
+        _hoverModelSummaryTargetBounds = RectangleF.Empty;
         _entranceTimer.Stop();
         if (!Visible || IsClosing) return;
         if (!_animateMotion)
@@ -746,6 +911,8 @@ internal sealed class SystemUsagePopoverForm : Form
             _hoverHeatmapLabel = null;
             _hoverBreakdownLabel = null;
             _hoverRateBreakdownLabel = null;
+            _hoverModelSummary = false;
+            _hoverModelSummaryTargetBounds = RectangleF.Empty;
         }
         if (_dragActive)
         {
@@ -781,6 +948,12 @@ internal sealed class SystemUsagePopoverForm : Form
     {
         if (string.Equals(_selectedProviderId, nextProviderId, StringComparison.Ordinal)) return;
         _selectedProviderId = nextProviderId;
+        _hasModelFilter = false;
+        _selectedModelFilter = null;
+        _sessionScrollIndex = 0;
+        _sessionWheelRemainder = 0;
+        _hoverModelSummary = false;
+        _hoverModelSummaryTargetBounds = RectangleF.Empty;
         SyncDynamicPopoverSize();
         RebuildSessions();
         RebuildBreakdownHitTargets();
@@ -789,12 +962,163 @@ internal sealed class SystemUsagePopoverForm : Form
         Invalidate();
     }
 
+    internal bool SelectModelFilterAtLogicalPoint(PointF logicalPoint)
+    {
+        if (_content?.LiveRates != true || !_sessionsVisible || _modelChipTargets.Count == 0) return false;
+        foreach (var chip in _modelChipTargets)
+        {
+            if (!chip.Bounds.Contains(logicalPoint)) continue;
+            if (chip.IsOverflow)
+            {
+                if (!_hasModelFilter) return false;
+                _hasModelFilter = false;
+                _selectedModelFilter = null;
+            }
+            else if (_hasModelFilter && MatchesModelKey(_selectedModelFilter, chip.ModelKey))
+            {
+                _hasModelFilter = false;
+                _selectedModelFilter = null;
+            }
+            else
+            {
+                _hasModelFilter = true;
+                _selectedModelFilter = chip.ModelKey;
+            }
+            _sessionScrollIndex = 0;
+            _sessionWheelRemainder = 0;
+            RebuildDisplayedSessions();
+            UpdateHoverAtLogicalPoint(logicalPoint);
+            Invalidate();
+            return true;
+        }
+        return false;
+    }
+
+    internal bool ScrollSessionsByWheelDelta(int wheelDelta, PointF? logicalPoint = null)
+    {
+        if (_content?.LiveRates != true || !_sessionsVisible || _sessionMaxScroll <= 0 || wheelDelta == 0)
+            return false;
+        if (logicalPoint is { } pt && _sessionsPanelBounds.Width > 0 && !_sessionsPanelBounds.Contains(pt))
+            return false;
+
+        if ((_sessionWheelRemainder > 0 && wheelDelta < 0) || (_sessionWheelRemainder < 0 && wheelDelta > 0))
+            _sessionWheelRemainder = 0;
+
+        _sessionWheelRemainder += wheelDelta;
+        var stepRows = _sessionWheelRemainder / WheelDeltaPerSessionRow;
+        if (stepRows == 0) return true;
+        _sessionWheelRemainder -= stepRows * WheelDeltaPerSessionRow;
+
+        var next = Math.Clamp(_sessionScrollIndex - stepRows, 0, _sessionMaxScroll);
+        if (next == _sessionScrollIndex)
+        {
+            _sessionWheelRemainder = 0;
+            return false;
+        }
+
+        _sessionScrollIndex = next;
+        _sessionVisibleCount = Math.Min(Math.Max(0, _displayedSessions.Length - _sessionScrollIndex), _sessionVisibleCapacity);
+        _hoverModelSummary = false;
+        _hoverModelSummaryTargetBounds = RectangleF.Empty;
+        Invalidate();
+        return true;
+    }
+
+    internal bool SetSessionScrollIndexForAcceptance(int index)
+    {
+        if (_content?.LiveRates != true || !_sessionsVisible || _sessionMaxScroll <= 0) return false;
+        var next = Math.Clamp(index, 0, _sessionMaxScroll);
+        if (next == _sessionScrollIndex) return false;
+        _sessionScrollIndex = next;
+        _sessionWheelRemainder = 0;
+        _sessionVisibleCount = Math.Min(Math.Max(0, _displayedSessions.Length - _sessionScrollIndex), _sessionVisibleCapacity);
+        Invalidate();
+        return true;
+    }
+
+    private bool BeginScrollbarInteraction(PointF logicalPoint)
+    {
+        if (_content?.LiveRates != true || !_sessionsVisible || _sessionMaxScroll <= 0
+            || _scrollbarHitBounds.Width <= 0 || !_scrollbarHitBounds.Contains(logicalPoint))
+        {
+            return false;
+        }
+
+        if (logicalPoint.Y >= _scrollbarThumbBounds.Top - 2f && logicalPoint.Y <= _scrollbarThumbBounds.Bottom + 2f)
+        {
+            _scrollbarDragging = true;
+            _scrollbarDragOffsetY = logicalPoint.Y - _scrollbarThumbBounds.Top;
+            if (IsHandleCreated) Capture = true;
+            _hoverHeatmapLabel = null;
+            _hoverBreakdownLabel = null;
+            _hoverRateBreakdownLabel = null;
+            _hoverModelSummary = false;
+            _hoverModelSummaryTargetBounds = RectangleF.Empty;
+            Invalidate();
+            return true;
+        }
+
+        var pageStep = Math.Max(1, _sessionVisibleCapacity - 1);
+        var next = logicalPoint.Y < _scrollbarThumbBounds.Top
+            ? Math.Max(0, _sessionScrollIndex - pageStep)
+            : Math.Min(_sessionMaxScroll, _sessionScrollIndex + pageStep);
+        if (next != _sessionScrollIndex)
+        {
+            _sessionScrollIndex = next;
+            _sessionWheelRemainder = 0;
+            _sessionVisibleCount = Math.Min(Math.Max(0, _displayedSessions.Length - _sessionScrollIndex), _sessionVisibleCapacity);
+            Invalidate();
+        }
+        return true;
+    }
+
+    private bool UpdateScrollbarDrag(PointF logicalPoint, bool leftButtonDown)
+    {
+        if (!_scrollbarDragging) return false;
+        if (!leftButtonDown)
+        {
+            CompleteScrollbarInteraction(logicalPoint);
+            return true;
+        }
+
+        var travel = Math.Max(1f, _scrollbarTrackBounds.Height - _scrollbarThumbBounds.Height);
+        var fraction = Math.Clamp((logicalPoint.Y - _scrollbarDragOffsetY - _scrollbarTrackBounds.Top) / travel, 0f, 1f);
+        var next = Math.Clamp((int)Math.Round(fraction * _sessionMaxScroll), 0, _sessionMaxScroll);
+        if (next != _sessionScrollIndex)
+        {
+            _sessionScrollIndex = next;
+            _sessionWheelRemainder = 0;
+            _sessionVisibleCount = Math.Min(Math.Max(0, _displayedSessions.Length - _sessionScrollIndex), _sessionVisibleCapacity);
+            Invalidate();
+        }
+        return true;
+    }
+
+    private void CompleteScrollbarInteraction(PointF logicalPoint)
+    {
+        if (!_scrollbarDragging) return;
+        _scrollbarDragging = false;
+        if (Capture) Capture = false;
+        UpdateHoverAtLogicalPoint(logicalPoint);
+        Invalidate();
+    }
+
+    internal bool SimulateScrollbarDragForAcceptance(PointF down, PointF move, PointF up)
+    {
+        if (!BeginScrollbarInteraction(down)) return false;
+        if (!_scrollbarDragging) return true;
+        UpdateScrollbarDrag(move, leftButtonDown: true);
+        CompleteScrollbarInteraction(up);
+        return true;
+    }
+
     private void SyncDynamicPopoverSize()
     {
         if (_content?.LiveRates != true) return;
         var nextHeight = LiveRateBodyHeight + EffectiveTokenSectionHeight;
         if (nextHeight == _logicalBodyHeight) return;
         _logicalBodyHeight = nextHeight;
+        ClampSessionScroll();
         if (!IsHandleCreated) return;
         var nextWindowHeight = Scale(_logicalBodyHeight + LogicalTailSize);
         var deltaY = nextWindowHeight - ClientSize.Height;
@@ -820,11 +1144,18 @@ internal sealed class SystemUsagePopoverForm : Form
     internal void UpdateHoverAtLogicalPoint(PointF? logicalPoint)
     {
         _hoverLogicalPoint = logicalPoint;
+        var nextScrollbarHover = _content?.LiveRates == true
+            && _sessionMaxScroll > 0
+            && logicalPoint is { } scrollPt
+            && _scrollbarHitBounds.Width > 0
+            && _scrollbarHitBounds.Contains(scrollPt);
         var overInteractive = logicalPoint is { } pt
             && (_grainToggleBounds.Contains(pt)
                 || (HasProviderBreakdown && _breakdownPeriodBounds.Contains(pt))
                 || _scopePillTargets.Any(pill => pill.Bounds.Contains(pt))
-                || (_selectedProviderId is not null && _backToAllBounds.Width > 0 && _backToAllBounds.Contains(pt)));
+                || (_selectedProviderId is not null && _backToAllBounds.Width > 0 && _backToAllBounds.Contains(pt))
+                || _modelChipTargets.Any(chip => (!chip.IsOverflow || _hasModelFilter) && chip.Bounds.Contains(pt))
+                || nextScrollbarHover);
         var cursor = _dragActive ? Cursors.SizeWE : (overInteractive ? Cursors.Hand : Cursors.Default);
         if (Cursor != cursor) Cursor = cursor;
 
@@ -836,6 +1167,9 @@ internal sealed class SystemUsagePopoverForm : Form
         string? nextRateBreakdownLabel = null;
         var nextRateBreakdownBounds = RectangleF.Empty;
         var nextRateBreakdownAccent = RecordedAccent;
+        var nextModelHover = false;
+        var nextModelBounds = RectangleF.Empty;
+        var nextModelAccent = RecordedAccent;
         if (_content?.LiveRates == true && logicalPoint is { } point)
         {
             if (EffectiveActivityView() is { } activity)
@@ -872,6 +1206,30 @@ internal sealed class SystemUsagePopoverForm : Form
                     break;
                 }
             }
+
+            if (nextLabel is null && nextBreakdownLabel is null && nextRateBreakdownLabel is null
+                && _sessionsVisible && _modelSummary.TotalSessions > 0)
+            {
+                if (_modelSummaryBadgeBounds.Width > 0 && _modelSummaryBadgeBounds.Contains(point))
+                {
+                    nextModelHover = true;
+                    nextModelBounds = _modelSummaryBadgeBounds;
+                    nextModelAccent = _selectedProviderId is { } scopeId ? ProviderAccent(scopeId) : RecordedAccent;
+                }
+                else
+                {
+                    foreach (var chip in _modelChipTargets)
+                    {
+                        if (!chip.Bounds.Contains(point)) continue;
+                        nextModelHover = true;
+                        nextModelBounds = chip.Bounds;
+                        nextModelAccent = chip.ModelKey is { Length: > 0 } model
+                            ? ModelIdentityColors.Model(model)
+                            : (_selectedProviderId is { } scopeId ? ProviderAccent(scopeId) : RecordedAccent);
+                        break;
+                    }
+                }
+            }
         }
         if (!string.Equals(_hoverHeatmapLabel, nextLabel, StringComparison.Ordinal)
             || _hoverHeatmapTargetBounds != nextBounds
@@ -880,7 +1238,11 @@ internal sealed class SystemUsagePopoverForm : Form
             || _hoverBreakdownAccent != nextBreakdownAccent
             || !string.Equals(_hoverRateBreakdownLabel, nextRateBreakdownLabel, StringComparison.Ordinal)
             || _hoverRateBreakdownTargetBounds != nextRateBreakdownBounds
-            || _hoverRateBreakdownAccent != nextRateBreakdownAccent)
+            || _hoverRateBreakdownAccent != nextRateBreakdownAccent
+            || _hoverModelSummary != nextModelHover
+            || _hoverModelSummaryTargetBounds != nextModelBounds
+            || _hoverModelSummaryAccent != nextModelAccent
+            || _scrollbarHover != nextScrollbarHover)
         {
             _hoverHeatmapLabel = nextLabel;
             _hoverHeatmapTargetBounds = nextBounds;
@@ -890,6 +1252,10 @@ internal sealed class SystemUsagePopoverForm : Form
             _hoverRateBreakdownLabel = nextRateBreakdownLabel;
             _hoverRateBreakdownTargetBounds = nextRateBreakdownBounds;
             _hoverRateBreakdownAccent = nextRateBreakdownAccent;
+            _hoverModelSummary = nextModelHover;
+            _hoverModelSummaryTargetBounds = nextModelBounds;
+            _hoverModelSummaryAccent = nextModelAccent;
+            _scrollbarHover = nextScrollbarHover;
             Invalidate();
         }
     }
@@ -912,13 +1278,22 @@ internal sealed class SystemUsagePopoverForm : Form
         return baseLabel;
     }
 
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (e.Delta == 0) return;
+        ScrollSessionsByWheelDelta(e.Delta, new PointF(e.X / _scale, e.Y / _scale));
+    }
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
         var point = new PointF(e.X / _scale, e.Y / _scale);
         if (!SelectActivityGrainAtLogicalPoint(point)
-            && !SelectBreakdownPeriodAtLogicalPoint(point))
+            && !SelectBreakdownPeriodAtLogicalPoint(point)
+            && !SelectModelFilterAtLogicalPoint(point)
+            && !BeginScrollbarInteraction(point))
         {
             BeginScopePillInteraction(point);
         }
@@ -928,6 +1303,7 @@ internal sealed class SystemUsagePopoverForm : Form
     {
         base.OnMouseMove(e);
         var point = new PointF(e.X / _scale, e.Y / _scale);
+        if (UpdateScrollbarDrag(point, (e.Button & MouseButtons.Left) != 0)) return;
         if (UpdateScopePillDrag(point, (e.Button & MouseButtons.Left) != 0)) return;
         UpdateHoverAtLogicalPoint(point);
     }
@@ -935,20 +1311,28 @@ internal sealed class SystemUsagePopoverForm : Form
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
-        if (e.Button != MouseButtons.Left || _dragCandidateProviderId is null) return;
-        CompleteScopePillInteraction(new PointF(e.X / _scale, e.Y / _scale));
+        if (e.Button != MouseButtons.Left) return;
+        var point = new PointF(e.X / _scale, e.Y / _scale);
+        if (_scrollbarDragging)
+        {
+            CompleteScrollbarInteraction(point);
+            return;
+        }
+        if (_dragCandidateProviderId is null) return;
+        CompleteScopePillInteraction(point);
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
         base.OnMouseCaptureChanged(e);
         if (_dragActive && !Capture) CancelScopePillDrag();
+        if (_scrollbarDragging && !Capture) CancelScrollbarDrag();
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (_dragActive) return;
+        if (_dragActive || _scrollbarDragging) return;
         UpdateHoverAtLogicalPoint(null);
     }
 
@@ -1300,11 +1684,13 @@ internal sealed class SystemUsagePopoverForm : Form
             TextAt(TotalsSince(history.Since, snapshot.CapturedAt), _subtitleFont, dim, 212, 227, 66, 13, StringAlignment.Far);
         }
 
+        _lastModelSummaryTooltipBounds = RectangleF.Empty;
         if (_sessionsVisible)
         {
             var sessionTop = 40f;
             var sessionHeight = (LiveRateBodyHeight + tokenSectionHeight) - sessionTop - 10f;
             var sessRect = new RectangleF(body.X + rightX, body.Y + sessionTop, rightWidth, sessionHeight);
+            _sessionsPanelBounds = sessRect;
             using (var path = RoundedRectangle(sessRect, 8.5f))
             using (var fill = new SolidBrush(GraphiteCardSurface))
             {
@@ -1312,6 +1698,16 @@ internal sealed class SystemUsagePopoverForm : Form
                 graphics.DrawPath(cardBorder, path);
             }
             DrawSessions(graphics, sessRect, hero, primary, muted, dim);
+        }
+        else
+        {
+            _sessionsPanelBounds = RectangleF.Empty;
+            _modelSummaryBadgeBounds = RectangleF.Empty;
+            _modelSummaryStripBounds = RectangleF.Empty;
+            _modelChipTargets.Clear();
+            _scrollbarTrackBounds = RectangleF.Empty;
+            _scrollbarThumbBounds = RectangleF.Empty;
+            _scrollbarHitBounds = RectangleF.Empty;
         }
 
         if (hoverTip is null && _hoverRateBreakdownLabel is { Length: > 0 } && _hoverRateBreakdownTargetBounds.Width > 0)
@@ -1321,7 +1717,13 @@ internal sealed class SystemUsagePopoverForm : Form
             hoverAccent = _hoverRateBreakdownAccent;
         }
         if (hoverTip is { Length: > 0 } && hoverTarget.Width > 0)
+        {
             DrawHeatmapHoverOverlay(graphics, body, hoverTip, hoverTarget, hoverAccent);
+        }
+        else if (_hoverModelSummary && _sessionsVisible && _modelSummary.TotalSessions > 0 && _hoverModelSummaryTargetBounds.Width > 0)
+        {
+            DrawModelSummaryHoverOverlay(graphics, _sessionsPanelBounds, _hoverModelSummaryTargetBounds, _hoverModelSummaryAccent);
+        }
     }
 
     private bool IsProviderActiveToday(string providerId)
@@ -2280,6 +2682,13 @@ internal sealed class SystemUsagePopoverForm : Form
     /// </summary>
     private void DrawSessions(Graphics graphics, RectangleF panel, Brush hero, Brush primary, Brush muted, Brush dim)
     {
+        _modelSummaryBadgeBounds = RectangleF.Empty;
+        _modelSummaryStripBounds = RectangleF.Empty;
+        _modelChipTargets.Clear();
+        _scrollbarTrackBounds = RectangleF.Empty;
+        _scrollbarThumbBounds = RectangleF.Empty;
+        _scrollbarHitBounds = RectangleF.Empty;
+
         var zh = _text.IsChinese;
         string heading;
         int badgeCount;
@@ -2299,20 +2708,19 @@ internal sealed class SystemUsagePopoverForm : Form
             badgeCount = _sessionsRecent ? _sessions.Length : _activeSessionCount;
         }
         const float pad = 11f;
-        var hasNumberedInstance = _sessions.Any(s => s.InstanceNumber > 0 || (s.InstanceLabel is { Length: > 5 }));
-        var chipWidth = hasNumberedInstance ? 62f : 50f;
         const float speedWidth = 58f;
         const float footerHeight = 20f;
-        var chipLeft = panel.X + pad;
-        var speedLeft = panel.Right - pad - speedWidth;
-        var titleLeft = chipLeft + chipWidth + 6f;
-        var titleWidth = Math.Max(48f, speedLeft - 6f - titleLeft);
+        var sortHint = _sessionsRecent
+            ? (zh ? "按最近" : "Recent")
+            : (zh ? "按速率 ↓" : "By rate ↓");
+        var sortW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(sortHint, _subtitleFont).Width) + 2f, 36f, 62f);
+        var sortLeft = panel.Right - pad - sortW;
 
-        var headingW = Math.Min(panel.Width - pad * 2 - 80f, (float)Math.Ceiling(graphics.MeasureString(heading, _metricLabelFont).Width) + 2f);
+        var headingW = Math.Min(panel.Width - pad * 2 - sortW - 60f, (float)Math.Ceiling(graphics.MeasureString(heading, _metricLabelFont).Width) + 2f);
         DrawString(graphics, heading, _metricLabelFont, hero,
             new RectangleF(panel.X + pad, panel.Y + 8f, headingW, 15f), StringAlignment.Near);
-        var countText = badgeCount.ToString();
-        var countW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(countText, _subtitleFont).Width) + 10f, 20f, 36f);
+        var countText = badgeCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var countW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(countText, _subtitleFont).Width) + 10f, 20f, 38f);
         var countRect = new RectangleF(panel.X + pad + headingW + 5f, panel.Y + 8.5f, countW, 14f);
         using (var countPath = RoundedRectangle(countRect, 7f))
         using (var countFill = new SolidBrush(GraphiteTileSurface))
@@ -2323,15 +2731,37 @@ internal sealed class SystemUsagePopoverForm : Form
         }
         DrawString(graphics, countText, _subtitleFont, primary, countRect, StringAlignment.Center);
 
-        var sortHint = _sessionsRecent
-            ? (zh ? "按最近" : "Recent")
-            : (zh ? "按速率 ↓" : "By rate ↓");
+        if (_modelSummary.KnownModelCount > 0)
+        {
+            var modelBadgeText = zh
+                ? $"{_modelSummary.KnownModelCount} 模型"
+                : (_modelSummary.KnownModelCount == 1 ? "1 model" : $"{_modelSummary.KnownModelCount} models");
+            var modelBadgeW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(modelBadgeText, _subtitleFont).Width) + 10f, 32f, 72f);
+            var modelBadgeX = countRect.Right + 4f;
+            if (modelBadgeX + modelBadgeW <= sortLeft - 6f)
+            {
+                _modelSummaryBadgeBounds = new RectangleF(modelBadgeX, panel.Y + 8.5f, modelBadgeW, 14f);
+                var badgeHovered = _hoverLogicalPoint is { } bpt && _modelSummaryBadgeBounds.Contains(bpt);
+                var badgeAccent = _selectedProviderId is { } badgeScope ? ProviderAccent(badgeScope) : RecordedAccent;
+                using var mPath = RoundedRectangle(_modelSummaryBadgeBounds, 7f);
+                using var mFill = new SolidBrush(badgeHovered
+                    ? UiTokens.Mix(GraphiteTileSurface, badgeAccent, 0.16f)
+                    : GraphiteTileSurface);
+                using var mBorder = new Pen(badgeHovered ? Color.FromArgb(110, badgeAccent) : GraphiteTileBorder, 1f);
+                graphics.FillPath(mFill, mPath);
+                graphics.DrawPath(mBorder, mPath);
+                DrawString(graphics, modelBadgeText, _subtitleFont, badgeHovered ? hero : muted, _modelSummaryBadgeBounds, StringAlignment.Center);
+            }
+        }
+
         DrawString(graphics, sortHint, _subtitleFont, dim,
-            new RectangleF(panel.Right - pad - 62f, panel.Y + 9f, 62f, 13f), StringAlignment.Far);
+            new RectangleF(sortLeft, panel.Y + 9f, sortW, 13f), StringAlignment.Far);
 
         using var rowDivider = new Pen(GraphiteDivider, 1f);
         if (_sessions.Length == 0)
         {
+            _sessionVisibleCount = 0;
+            _sessionMaxScroll = 0;
             var emptyText = _selectedProviderId is { } emptyScope
                 ? (zh ? $"当前无活跃 {ProviderDisplayName(emptyScope)} 会话" : $"No active {ProviderDisplayName(emptyScope)} chats")
                 : (zh ? "暂无会话读数" : "No chat data yet");
@@ -2340,13 +2770,34 @@ internal sealed class SystemUsagePopoverForm : Form
             return;
         }
 
-        var listTop = panel.Y + SessionHeaderHeight;
+        var hasModelStrip = _modelSummary.Models.Count > 0;
+        if (hasModelStrip)
+        {
+            DrawModelSummaryStrip(graphics, panel, pad, hero, primary, muted, dim);
+            graphics.DrawLine(rowDivider, panel.X + pad, panel.Y + 48.5f, panel.Right - pad, panel.Y + 48.5f);
+        }
+
+        var listTop = panel.Y + (hasModelStrip ? SessionHeaderWithModelStripHeight : SessionHeaderHeight);
         var listBottom = panel.Bottom - footerHeight - 4f;
-        var fitCount = Math.Max(1, (int)Math.Floor((listBottom - listTop) / SessionRowHeight));
-        var visibleCount = Math.Min(_sessions.Length, fitCount);
-        var rowPitch = visibleCount > 0
-            ? Math.Clamp((listBottom - listTop) / visibleCount, 34f, 41f)
-            : SessionRowHeight;
+        var listHeight = Math.Max(SessionRowHeight, listBottom - listTop);
+        var fitCount = Math.Max(1, (int)Math.Floor(listHeight / SessionRowHeight));
+        _sessionVisibleCapacity = fitCount;
+        _sessionMaxScroll = Math.Max(0, _displayedSessions.Length - fitCount);
+        _sessionScrollIndex = Math.Clamp(_sessionScrollIndex, 0, _sessionMaxScroll);
+        var visibleCount = Math.Min(Math.Max(0, _displayedSessions.Length - _sessionScrollIndex), fitCount);
+        _sessionVisibleCount = visibleCount;
+        var isScrollable = _sessionMaxScroll > 0;
+        var rowPitch = isScrollable
+            ? listHeight / fitCount
+            : (visibleCount > 0 ? Math.Clamp(listHeight / visibleCount, 34f, 41f) : SessionRowHeight);
+
+        var contentRight = panel.Right - pad - (isScrollable ? 8f : 0f);
+        var hasNumberedInstance = _displayedSessions.Any(s => s.InstanceNumber > 0 || (s.InstanceLabel is { Length: > 5 }));
+        var chipWidth = hasNumberedInstance ? 62f : 50f;
+        var chipLeft = panel.X + pad;
+        var speedLeft = contentRight - speedWidth;
+        var titleLeft = chipLeft + chipWidth + 6f;
+        var titleWidth = Math.Max(48f, speedLeft - 6f - titleLeft);
 
         using var topSpeedBrush = new SolidBrush(TopSpeedAccent);
         using var midSpeedBrush = new SolidBrush(GraphiteHeroText);
@@ -2368,9 +2819,10 @@ internal sealed class SystemUsagePopoverForm : Form
 
         for (var index = 0; index < visibleCount; index++)
         {
-            var turn = _sessions[index];
+            var absIndex = _sessionScrollIndex + index;
+            var turn = _displayedSessions[absIndex];
             var top = listTop + index * rowPitch;
-            if (index > 0) graphics.DrawLine(rowDivider, panel.X + pad, top - 1f, panel.Right - pad, top - 1f);
+            if (index > 0) graphics.DrawLine(rowDivider, panel.X + pad, top - 1f, contentRight, top - 1f);
             var live = turn.LiveRate is { Total: > 0 } rate ? rate : null;
 
             // Line 1: mini quota-ring chip · trimmed title · right-aligned live speed.
@@ -2380,7 +2832,7 @@ internal sealed class SystemUsagePopoverForm : Form
             var ringColor = turn.InstanceRemainingPercent is not null
                 ? InstanceRingColor(turn.InstanceRemainingPercent)
                 : ProviderSessionAccent(turn.ProviderId);
-            var chip = new RectangleF(chipLeft, top + 3f, chipWidth, 15f);
+            var chip = new RectangleF(chipLeft, top + 2.5f, chipWidth, 15f);
             using (var path = RoundedRectangle(chip, 4.5f))
             using (var chipFill = new SolidBrush(UiTokens.Mix(GraphiteTileSurface, ringColor, 0.14f)))
             using (var chipBorder = new Pen(Color.FromArgb(72, ringColor), 1f))
@@ -2396,7 +2848,7 @@ internal sealed class SystemUsagePopoverForm : Form
             }
 
             graphics.DrawString(_text.CodexTurnName(turn), _detailFont, primary,
-                new RectangleF(titleLeft, top + 3f, titleWidth, 15f), trimmed);
+                new RectangleF(titleLeft, top + 2.5f, titleWidth, 15f), trimmed);
 
             string speed;
             Brush speedBrush;
@@ -2406,7 +2858,7 @@ internal sealed class SystemUsagePopoverForm : Form
                 speed = $"{live.Measured.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} tok/s";
                 speedBrush = live.Estimated > 0
                     ? estimated
-                    : index == 0 ? topSpeedBrush : index <= 4 ? midSpeedBrush : lowSpeedBrush;
+                    : absIndex == 0 ? topSpeedBrush : absIndex <= 4 ? midSpeedBrush : lowSpeedBrush;
             }
             else if (live is not null || turn.State == "running")
             {
@@ -2435,11 +2887,11 @@ internal sealed class SystemUsagePopoverForm : Form
                 speedFont = _subtitleFont;
             }
             DrawString(graphics, speed, speedFont, speedBrush,
-                new RectangleF(speedLeft, top + 2.5f, speedWidth, 16f), StringAlignment.Far);
+                new RectangleF(speedLeft, top + 2f, speedWidth, 16f), StringAlignment.Far);
 
             // Line 2: model · effort on left; only present metadata on right (omit absent first-token latency).
-            var metricsTop = top + 19.5f;
-            var cursorRight = panel.Right - pad;
+            var metricsTop = top + 19f;
+            var cursorRight = contentRight;
             var total = Math.Max(0, turn.OutputTokens) + Math.Max(0, turn.InputTokens ?? 0);
             var totalText = turn.InputTokens is null && turn.OutputTokens <= 0
                 ? null
@@ -2493,22 +2945,410 @@ internal sealed class SystemUsagePopoverForm : Form
                 new RectangleF(modelLeft, metricsTop, modelWidth, 13f), trimmed);
         }
 
+        if (isScrollable)
+            DrawSessionScrollbar(graphics, panel, listTop, listBottom);
+
         // Subtle footer strip aligning bottom rhythm cleanly with Card 4 on the left.
         var footY = panel.Bottom - footerHeight;
         graphics.DrawLine(rowDivider, panel.X + pad, footY - 1f, panel.Right - pad, footY - 1f);
-        var totalScopeCount = Math.Max(visibleCount, badgeCount);
-        var shownLabel = zh
-            ? $"显示 {visibleCount}/{totalScopeCount} 会话"
-            : $"Showing {visibleCount}/{totalScopeCount}";
-        DrawString(graphics, shownLabel, _subtitleFont, dim,
-            new RectangleF(panel.X + pad, footY + 2f, 140f, 15f), StringAlignment.Near);
         var liveLabel = zh ? "实时刷新 1s" : "Live 1s";
         var liveW = (float)Math.Ceiling(graphics.MeasureString(liveLabel, _subtitleFont).Width) + 2f;
         var liveX = panel.Right - pad - liveW;
+
+        var totalScopeCount = Math.Max(_sessions.Length, badgeCount);
+        var startNum = visibleCount > 0 ? _sessionScrollIndex + 1 : 0;
+        var endNum = _sessionScrollIndex + visibleCount;
+        string shownLabel;
+        if (_hasModelFilter)
+        {
+            shownLabel = isScrollable
+                ? (zh ? $"筛选 {startNum}–{endNum} / {_displayedSessions.Length} (共 {totalScopeCount})"
+                      : $"Filtered {startNum}–{endNum} / {_displayedSessions.Length} of {totalScopeCount}")
+                : (zh ? $"已筛选 {visibleCount} / {totalScopeCount} 会话"
+                      : $"Filtered {visibleCount} / {totalScopeCount}");
+        }
+        else if (isScrollable)
+        {
+            shownLabel = zh
+                ? $"显示 {startNum}–{endNum} / {_displayedSessions.Length} 会话 · 滚轮"
+                : $"Showing {startNum}–{endNum} / {_displayedSessions.Length} · Scroll";
+        }
+        else
+        {
+            shownLabel = zh
+                ? $"显示 {visibleCount}/{totalScopeCount} 会话"
+                : $"Showing {visibleCount}/{totalScopeCount}";
+        }
+        var shownWidth = Math.Max(80f, liveX - 14f - (panel.X + pad));
+        DrawString(graphics, shownLabel, _subtitleFont, dim,
+            new RectangleF(panel.X + pad, footY + 2f, shownWidth, 15f), StringAlignment.Near);
         using (var liveDotBrush = new SolidBrush(ProviderAccent(ExternalProviderTokenLedger.CodexProviderId)))
             graphics.FillEllipse(liveDotBrush, liveX - 8f, footY + 7.5f, 4.5f, 4.5f);
         DrawString(graphics, liveLabel, _subtitleFont, dim,
             new RectangleF(liveX, footY + 2f, liveW, 15f), StringAlignment.Far);
+    }
+
+    private void DrawModelSummaryStrip(
+        Graphics graphics,
+        RectangleF panel,
+        float pad,
+        Brush hero,
+        Brush primary,
+        Brush muted,
+        Brush dim)
+    {
+        var buckets = _modelSummary.Models;
+        if (buckets.Count == 0) return;
+
+        var zh = _text.IsChinese;
+        const float chipH = 16f;
+        const float gap = 4f;
+        var stripY = panel.Y + 28f;
+        var stripX = panel.X + pad;
+        var availW = Math.Max(60f, panel.Width - pad * 2);
+        _modelSummaryStripBounds = new RectangleF(stripX, stripY, availW, chipH);
+
+        // Keep natural count-descending order, promoting an active model filter only if it would otherwise overflow.
+        var ordered = new List<ConversationModelBucket>(buckets);
+        var measured = new List<(ConversationModelBucket Bucket, string Name, string CountText, float CountW, float ChromeW, float NaturalW)>(ordered.Count);
+        float totalNatural = 0f;
+        foreach (var bucket in ordered)
+        {
+            var name = bucket.Model ?? (zh ? "未知模型" : "Unknown");
+            var countText = bucket.SessionCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var nameW = (float)Math.Ceiling(graphics.MeasureString(name, _subtitleFont).Width) + 1f;
+            var countW = (float)Math.Ceiling(graphics.MeasureString(countText, _subtitleFont).Width) + 1f;
+            var chromeW = 6f + 4.5f + 3.5f + 5f + countW + 6f;
+            var naturalW = chromeW + nameW;
+            measured.Add((bucket, name, countText, countW, chromeW, naturalW));
+            totalNatural += naturalW;
+        }
+        totalNatural += Math.Max(0, measured.Count - 1) * gap;
+
+        var layout = new List<(ConversationModelBucket Bucket, string Name, string CountText, float CountW, float Width)>(measured.Count);
+        var overflowCount = 0;
+        if (totalNatural <= availW)
+        {
+            foreach (var item in measured)
+                layout.Add((item.Bucket, item.Name, item.CountText, item.CountW, item.NaturalW));
+        }
+        else if (measured.Count == 1)
+        {
+            var only = measured[0];
+            layout.Add((only.Bucket, only.Name, only.CountText, only.CountW, Math.Min(availW, only.NaturalW)));
+        }
+        else if (measured.Count == 2)
+        {
+            var first = measured[0];
+            var second = measured[1];
+            var pairBudget = availW - gap;
+            var half = pairBudget / 2f;
+            float w0, w1;
+            if (first.NaturalW <= half)
+            {
+                w0 = first.NaturalW;
+                w1 = Math.Max(48f, Math.Min(second.NaturalW, pairBudget - w0));
+            }
+            else if (second.NaturalW <= half)
+            {
+                w1 = second.NaturalW;
+                w0 = Math.Max(48f, Math.Min(first.NaturalW, pairBudget - w1));
+            }
+            else
+            {
+                w0 = half;
+                w1 = pairBudget - half;
+            }
+            layout.Add((first.Bucket, first.Name, first.CountText, first.CountW, w0));
+            layout.Add((second.Bucket, second.Name, second.CountText, second.CountW, w1));
+        }
+        else
+        {
+            const float overflowPillW = 28f;
+            var usedW = 0f;
+            for (var i = 0; i < measured.Count; i++)
+            {
+                var item = measured[i];
+                var remainingAfter = measured.Count - i - 1;
+                var reserve = remainingAfter > 0 ? (gap + overflowPillW) : 0f;
+                var leadGap = layout.Count > 0 ? gap : 0f;
+                var maxHere = availW - usedW - leadGap - reserve;
+                var capW = Math.Min(item.NaturalW, 132f);
+                var minChipW = Math.Max(item.ChromeW + 24f, 56f);
+                if (layout.Count > 0 && maxHere < minChipW)
+                {
+                    overflowCount = measured.Count - i;
+                    break;
+                }
+                var width = Math.Clamp(capW, Math.Min(minChipW, Math.Max(40f, maxHere)), Math.Max(40f, maxHere));
+                layout.Add((item.Bucket, item.Name, item.CountText, item.CountW, width));
+                usedW += leadGap + width;
+            }
+
+            if (overflowCount > 0 && _hasModelFilter
+                && !layout.Any(entry => MatchesModelKey(entry.Bucket.Model, _selectedModelFilter)))
+            {
+                var selectedIdx = measured.FindIndex(item => MatchesModelKey(item.Bucket.Model, _selectedModelFilter));
+                if (selectedIdx >= 0 && layout.Count > 0)
+                {
+                    var selectedItem = measured[selectedIdx];
+                    var lastWidth = layout[^1].Width;
+                    layout[^1] = (selectedItem.Bucket, selectedItem.Name, selectedItem.CountText, selectedItem.CountW, lastWidth);
+                }
+            }
+        }
+
+        using var trimmed = new StringFormat(StringFormatFlags.NoWrap)
+        {
+            Trimming = StringTrimming.EllipsisCharacter,
+            LineAlignment = StringAlignment.Center,
+        };
+        var smoothing = graphics.SmoothingMode;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        var x = stripX;
+        foreach (var item in layout)
+        {
+            var rect = new RectangleF(x, stripY, item.Width, chipH);
+            var accent = item.Bucket.Model is { Length: > 0 } modelName
+                ? ModelIdentityColors.Model(modelName)
+                : GraphiteSecondaryText;
+            var selected = _hasModelFilter && MatchesModelKey(item.Bucket.Model, _selectedModelFilter);
+            var hovered = !_dragActive && !_scrollbarDragging && _hoverLogicalPoint is { } pt && rect.Contains(pt);
+
+            using (var path = RoundedRectangle(rect, 4.5f))
+            using (var fill = new SolidBrush(selected
+                ? UiTokens.Mix(GraphiteTraySurface, accent, 0.22f)
+                : hovered
+                    ? Color.FromArgb(24, 255, 255, 255)
+                    : GraphiteTileSurface))
+            using (var border = new Pen(selected
+                ? Color.FromArgb(145, accent)
+                : hovered
+                    ? Color.FromArgb(80, accent)
+                    : GraphiteTileBorder, 1f))
+            {
+                graphics.FillPath(fill, path);
+                graphics.DrawPath(border, path);
+            }
+
+            using (var dotBrush = new SolidBrush(accent))
+                graphics.FillEllipse(dotBrush, rect.X + 6f, rect.Y + (chipH - 4.5f) / 2f, 4.5f, 4.5f);
+
+            var countX = rect.Right - 6f - item.CountW;
+            var nameX = rect.X + 14f;
+            var nameW = Math.Max(12f, countX - 4f - nameX);
+            graphics.DrawString(item.Name, _subtitleFont, selected || hovered ? primary : muted,
+                new RectangleF(nameX, rect.Y, nameW, chipH), trimmed);
+            DrawString(graphics, item.CountText, _subtitleFont, selected ? hero : primary,
+                new RectangleF(countX, rect.Y, item.CountW, chipH), StringAlignment.Far);
+
+            _modelChipTargets.Add((rect, item.Bucket.Model, item.Bucket, false));
+            x += item.Width + gap;
+        }
+
+        if (overflowCount > 0)
+        {
+            var overflowText = $"+{overflowCount}";
+            var overflowW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(overflowText, _subtitleFont).Width) + 10f, 24f, Math.Max(24f, stripX + availW - x));
+            var rect = new RectangleF(x, stripY, overflowW, chipH);
+            var hovered = !_dragActive && !_scrollbarDragging && _hoverLogicalPoint is { } pt && rect.Contains(pt);
+            using (var path = RoundedRectangle(rect, 4.5f))
+            using (var fill = new SolidBrush(hovered ? Color.FromArgb(26, 255, 255, 255) : GraphiteTileSurface))
+            using (var border = new Pen(hovered ? GraphiteActivePillBorder : GraphiteTileBorder, 1f))
+            {
+                graphics.FillPath(fill, path);
+                graphics.DrawPath(border, path);
+            }
+            DrawString(graphics, overflowText, _subtitleFont, hovered ? hero : muted, rect, StringAlignment.Center);
+            _modelChipTargets.Add((rect, null, null, true));
+        }
+
+        graphics.SmoothingMode = smoothing;
+    }
+
+    private void DrawSessionScrollbar(Graphics graphics, RectangleF panel, float listTop, float listBottom)
+    {
+        if (_sessionMaxScroll <= 0 || _displayedSessions.Length <= _sessionVisibleCapacity) return;
+
+        const float trackW = 3.5f;
+        var trackX = panel.Right - 7.5f;
+        var trackTop = listTop + 2f;
+        var trackH = Math.Max(24f, listBottom - listTop - 4f);
+        _scrollbarTrackBounds = new RectangleF(trackX, trackTop, trackW, trackH);
+        _scrollbarHitBounds = new RectangleF(panel.Right - 13f, trackTop - 2f, 12f, trackH + 4f);
+
+        var thumbRatio = Math.Clamp(_sessionVisibleCapacity / (float)_displayedSessions.Length, 0.14f, 1f);
+        var thumbH = Math.Clamp(trackH * thumbRatio, 22f, trackH);
+        var scrollFrac = _sessionMaxScroll > 0 ? _sessionScrollIndex / (float)_sessionMaxScroll : 0f;
+        var thumbY = trackTop + (trackH - thumbH) * scrollFrac;
+        _scrollbarThumbBounds = new RectangleF(trackX, thumbY, trackW, thumbH);
+
+        var smoothing = graphics.SmoothingMode;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var trackBrush = new SolidBrush(Color.FromArgb(14, 255, 255, 255)))
+            graphics.FillRoundedRectangle(trackBrush, _scrollbarTrackBounds, trackW / 2f);
+        var thumbColor = _scrollbarDragging
+            ? Color.FromArgb(165, 214, 222, 236)
+            : _scrollbarHover
+                ? Color.FromArgb(120, 192, 202, 220)
+                : Color.FromArgb(66, 166, 174, 191);
+        using (var thumbBrush = new SolidBrush(thumbColor))
+            graphics.FillRoundedRectangle(thumbBrush, _scrollbarThumbBounds, trackW / 2f);
+        graphics.SmoothingMode = smoothing;
+    }
+
+    private void DrawModelSummaryHoverOverlay(Graphics graphics, RectangleF panel, RectangleF target, Color accent)
+    {
+        if (_modelSummary.Models.Count == 0 || panel.Width <= 0) return;
+
+        var zh = _text.IsChinese;
+        var headerText = _modelSummary.KnownModelCount > 0
+            ? (zh ? $"模型汇总 · {_modelSummary.TotalSessions} 会话 · {_modelSummary.KnownModelCount} 模型"
+                  : $"Models · {_modelSummary.TotalSessions} {(_modelSummary.TotalSessions == 1 ? "chat" : "chats")} · {_modelSummary.KnownModelCount} {(_modelSummary.KnownModelCount == 1 ? "model" : "models")}")
+            : (zh ? $"会话汇总 · {_modelSummary.TotalSessions} 会话"
+                  : $"Chats · {_modelSummary.TotalSessions}");
+
+        var showFooterHint = _modelSummary.Models.Count >= 2 || _hasModelFilter;
+        var footerHint = _hasModelFilter
+            ? (zh ? "再次点击已选标签取消筛选" : "Click active chip again to clear")
+            : (zh ? "点击标签可按模型筛选列表" : "Click a model chip to filter");
+
+        var anchorBottom = _modelSummaryStripBounds.Width > 0 ? _modelSummaryStripBounds.Bottom : target.Bottom;
+        var cardY = anchorBottom + 5f;
+        const float topPad = 7f;
+        const float headerH = 16f;
+        const float dividerGap = 6f;
+        const float rowH = 17f;
+        const float bottomPad = 6f;
+        var footerH = showFooterHint ? 15f : 0f;
+        var availHeight = Math.Max(60f, panel.Bottom - 6f - cardY);
+        var maxRows = Math.Clamp((int)Math.Floor((availHeight - topPad - headerH - dividerGap - footerH - bottomPad) / rowH), 1, 10);
+
+        var rows = new List<(string? ModelKey, string Name, string Stats, Color DotColor, bool Selected)>(Math.Min(_modelSummary.Models.Count, maxRows));
+        static string FormatBucketStats(ConversationModelBucket bucket, bool isChinese)
+        {
+            var countPart = isChinese
+                ? $"{bucket.SessionCount} 会话"
+                : (bucket.SessionCount == 1 ? "1 chat" : $"{bucket.SessionCount} chats");
+            if (bucket.LiveMeasuredRate > 0)
+                return $"{countPart} · {bucket.LiveMeasuredRate.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} tok/s";
+            if (bucket.LiveEstimatedRate > 0)
+                return $"{countPart} · ≈{bucket.LiveEstimatedRate.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} tok/s";
+            return countPart;
+        }
+
+        if (_modelSummary.Models.Count <= maxRows)
+        {
+            foreach (var bucket in _modelSummary.Models)
+            {
+                var name = bucket.Model ?? (zh ? "未知模型" : "Unknown");
+                var color = bucket.Model is { Length: > 0 } m ? ModelIdentityColors.Model(m) : GraphiteSecondaryText;
+                var selected = _hasModelFilter && MatchesModelKey(bucket.Model, _selectedModelFilter);
+                rows.Add((bucket.Model, name, FormatBucketStats(bucket, zh), color, selected));
+            }
+        }
+        else
+        {
+            var keep = Math.Max(1, maxRows - 1);
+            for (var i = 0; i < keep; i++)
+            {
+                var bucket = _modelSummary.Models[i];
+                var name = bucket.Model ?? (zh ? "未知模型" : "Unknown");
+                var color = bucket.Model is { Length: > 0 } m ? ModelIdentityColors.Model(m) : GraphiteSecondaryText;
+                var selected = _hasModelFilter && MatchesModelKey(bucket.Model, _selectedModelFilter);
+                rows.Add((bucket.Model, name, FormatBucketStats(bucket, zh), color, selected));
+            }
+            var rest = _modelSummary.Models.Skip(keep).ToArray();
+            var restSessions = rest.Sum(b => b.SessionCount);
+            var restMeasured = rest.Sum(b => b.LiveMeasuredRate);
+            var restEstimated = rest.Sum(b => b.LiveEstimatedRate);
+            var restBucket = new ConversationModelBucket(null, restSessions, restMeasured, restEstimated);
+            var restName = zh ? $"其余 {rest.Length} 个模型" : $"+{rest.Length} more models";
+            rows.Add((null, restName, FormatBucketStats(restBucket, zh), GraphiteMutedText, false));
+        }
+
+        var maxCardW = Math.Max(160f, panel.Width - 16f);
+        var desiredW = (float)Math.Ceiling(graphics.MeasureString(headerText, _metricLabelFont).Width) + 22f;
+        if (showFooterHint)
+            desiredW = Math.Max(desiredW, (float)Math.Ceiling(graphics.MeasureString(footerHint, _subtitleFont).Width) + 22f);
+        foreach (var row in rows)
+        {
+            var nw = (float)Math.Ceiling(graphics.MeasureString(row.Name, _detailFont).Width);
+            var sw = (float)Math.Ceiling(graphics.MeasureString(row.Stats, _subtitleFont).Width);
+            desiredW = Math.Max(desiredW, 20f + 12f + nw + 12f + sw);
+        }
+        var cardW = Math.Clamp(desiredW, Math.Min(210f, maxCardW), maxCardW);
+        var cardH = topPad + headerH + dividerGap + rows.Count * rowH + footerH + bottomPad;
+
+        var targetCenterX = target.X + target.Width / 2f;
+        var cardX = Math.Clamp(targetCenterX - cardW / 2f, panel.X + 8f, panel.Right - 8f - cardW);
+        var card = new RectangleF(cardX, cardY, cardW, cardH);
+        _lastModelSummaryTooltipBounds = card;
+
+        var smoothing = graphics.SmoothingMode;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var shadowPath = RoundedRectangle(new RectangleF(card.X, card.Y + 2f, card.Width, card.Height), 7f))
+        using (var shadowBrush = new SolidBrush(Color.FromArgb(130, 0, 0, 0)))
+            graphics.FillPath(shadowBrush, shadowPath);
+
+        using var bgBrush = new SolidBrush(Color.FromArgb(255, 16, 18, 24));
+        using var borderPen = new Pen(Color.FromArgb(130, accent), 1f);
+        using (var cardPath = RoundedRectangle(card, 7f))
+        {
+            graphics.FillPath(bgBrush, cardPath);
+            graphics.DrawPath(borderPen, cardPath);
+        }
+
+        var tipX = Math.Clamp(targetCenterX, card.X + 9f, card.Right - 9f);
+        PointF[] fillTri = [new(tipX - 4f, card.Top + 0.6f), new(tipX + 4f, card.Top + 0.6f), new(tipX, card.Top - 3.6f)];
+        graphics.FillPolygon(bgBrush, fillTri);
+        graphics.DrawLine(borderPen, tipX - 4f, card.Top, tipX, card.Top - 3.6f);
+        graphics.DrawLine(borderPen, tipX, card.Top - 3.6f, tipX + 4f, card.Top);
+
+        using var heroBrush = new SolidBrush(GraphiteHeroText);
+        using var primaryBrush = new SolidBrush(GraphitePrimaryText);
+        using var mutedBrush = new SolidBrush(GraphiteSecondaryText);
+        using var dimBrush = new SolidBrush(GraphiteMutedText);
+        using var dividerPen = new Pen(GraphiteDivider, 1f);
+        using var trimmed = new StringFormat(StringFormatFlags.NoWrap)
+        {
+            Trimming = StringTrimming.EllipsisCharacter,
+            LineAlignment = StringAlignment.Center,
+        };
+
+        var innerX = card.X + 10f;
+        var innerW = card.Width - 20f;
+        DrawString(graphics, headerText, _metricLabelFont, heroBrush,
+            new RectangleF(innerX, card.Y + topPad, innerW, headerH), StringAlignment.Near);
+        var divY = card.Y + topPad + headerH + 2.5f;
+        graphics.DrawLine(dividerPen, innerX, divY, card.Right - 10f, divY);
+
+        var y = card.Y + topPad + headerH + dividerGap;
+        foreach (var row in rows)
+        {
+            if (row.Selected)
+            {
+                using var selBrush = new SolidBrush(UiTokens.Mix(GraphiteTileSurface, row.DotColor, 0.16f));
+                graphics.FillRoundedRectangle(selBrush, new RectangleF(card.X + 6f, y + 0.5f, card.Width - 12f, rowH - 1f), 4f);
+            }
+            using (var dotBrush = new SolidBrush(row.DotColor))
+                graphics.FillEllipse(dotBrush, innerX, y + (rowH - 4.5f) / 2f, 4.5f, 4.5f);
+
+            var statW = Math.Min(innerW * 0.52f, (float)Math.Ceiling(graphics.MeasureString(row.Stats, _subtitleFont).Width) + 2f);
+            var nameW = Math.Max(36f, innerW - 10f - statW - 6f);
+            graphics.DrawString(row.Name, _detailFont, row.Selected ? heroBrush : primaryBrush,
+                new RectangleF(innerX + 9f, y, nameW, rowH), trimmed);
+            DrawString(graphics, row.Stats, _subtitleFont, mutedBrush,
+                new RectangleF(card.Right - 10f - statW, y, statW, rowH), StringAlignment.Far);
+            y += rowH;
+        }
+
+        if (showFooterHint)
+        {
+            DrawString(graphics, footerHint, _subtitleFont, dimBrush,
+                new RectangleF(innerX, y + 1f, innerW, footerH), StringAlignment.Near);
+        }
+        graphics.SmoothingMode = smoothing;
     }
 
     private static bool IsExternalProvider(string? providerId) =>

@@ -126,6 +126,24 @@ internal static class PanelCaptures
             };
             Save(directory, $"panel-rates-{locale}.png", popover => popover.RenderForTest(rateContent, text, theme, 144));
             Save(directory, $"panel-rates-sessions-{locale}.png", popover => popover.RenderForTest(rateContent with { Conversations = turns }, text, theme, 144));
+            var scrollableTurns = turns.Concat(Enumerable.Range(8, 11).Select(index =>
+                Turn(index, $"并发构建与验收任务 #{index}", "gpt-5.5", index % 2 == 0 ? "high" : "medium",
+                    4_200 + index * 300, 90 + index * 5, Math.Max(4.2, 22.0 - index * 1.1), 0, null,
+                    12_000 + index * 1_500, 10_800 + index * 1_400, instance: index % 2 == 0 ? 2 : 1, remaining: index % 2 == 0 ? 54 : 19)))
+                .ToArray();
+            Save(directory, $"panel-rates-sessions-scroll-{locale}.png", popover =>
+            {
+                using (popover.RenderForTest(rateContent with { Conversations = scrollableTurns }, text, theme, 144)) { }
+                popover.SetSessionScrollIndexForAcceptance(popover.MaxSessionScrollIndexForAcceptance);
+                return popover.RenderForTest(rateContent with { Conversations = scrollableTurns }, text, theme, 144);
+            });
+            Save(directory, $"panel-rates-models-hover-{locale}.png", popover =>
+            {
+                using (popover.RenderForTest(rateContent with { Conversations = scrollableTurns }, text, theme, 144)) { }
+                var badge = popover.ModelSummaryBadgeBoundsForAcceptance;
+                popover.UpdateHoverAtLogicalPoint(new PointF(badge.X + badge.Width / 2f, badge.Y + badge.Height / 2f));
+                return popover.RenderForTest(rateContent with { Conversations = scrollableTurns }, text, theme, 144);
+            });
             Save(directory, $"panel-rates-codex-scoped-{locale}.png", popover =>
             {
                 using (popover.RenderForTest(rateContent with { Conversations = turns }, text, theme, 144)) { }

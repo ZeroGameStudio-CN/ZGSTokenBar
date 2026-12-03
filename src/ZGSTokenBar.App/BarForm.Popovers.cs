@@ -523,13 +523,13 @@ internal sealed partial class BarForm
         }
         if (_systemUsagePopover is { Visible: true, IsClosing: false } && _hoverSystemUsage)
         {
-            if (_systemUsagePopover.IsDraggingScopePill)
+            if (_systemUsagePopover.IsDraggingInteraction)
             {
                 var newEscape = escapeDown && !_popoverEscapeWasDown;
                 _popoverMouseWasDown = mouseDown;
                 _popoverEscapeWasDown = escapeDown;
                 _popoverLeaveStarted = null;
-                if (newEscape) _systemUsagePopover.CancelScopePillDrag();
+                if (newEscape) _systemUsagePopover.CancelActiveDrag();
                 return;
             }
             MonitorSimplePopover(_systemUsagePopover, QuotaTargetScreenBounds(SystemUsageAnchorBounds),

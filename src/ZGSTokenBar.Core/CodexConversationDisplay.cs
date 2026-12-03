@@ -1,7 +1,60 @@
 namespace ZGSTokenBar.Core;
 
+public sealed record ConversationModelBucket(
+    string? Model,
+    int SessionCount,
+    double LiveMeasuredRate,
+    double LiveEstimatedRate);
+
+public sealed record ConversationModelSummary(
+    int TotalSessions,
+    int KnownModelCount,
+    IReadOnlyList<ConversationModelBucket> Models)
+{
+    public static ConversationModelSummary Empty { get; } = new(0, 0, []);
+}
+
 public static class CodexConversationDisplay
 {
+    public static bool IsActive(CodexConversationTurn turn) =>
+        turn.LiveRate is { Total: > 0 } || turn.State == "running";
+
+    public static bool MatchesModel(CodexConversationTurn turn, string? modelFilter) =>
+        modelFilter is null
+            ? string.IsNullOrWhiteSpace(turn.Model)
+            : !string.IsNullOrWhiteSpace(turn.Model)
+                && string.Equals(turn.Model.Trim(), modelFilter, StringComparison.OrdinalIgnoreCase);
+
+    public static ConversationModelSummary SummarizeModels(IReadOnlyList<CodexConversationTurn> turns)
+    {
+        if (turns.Count == 0) return ConversationModelSummary.Empty;
+        var grouped = new Dictionary<string, (string? DisplayModel, int Count, double Measured, double Estimated)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var turn in turns)
+        {
+            var model = string.IsNullOrWhiteSpace(turn.Model) ? null : turn.Model.Trim();
+            var key = model ?? string.Empty;
+            var measured = turn.LiveRate is { Measured: > 0 } live && double.IsFinite(live.Measured) ? live.Measured : 0d;
+            var estimated = turn.LiveRate is { Estimated: > 0 } est && double.IsFinite(est.Estimated) ? est.Estimated : 0d;
+            if (grouped.TryGetValue(key, out var existing))
+            {
+                grouped[key] = (existing.DisplayModel, existing.Count + 1, existing.Measured + measured, existing.Estimated + estimated);
+            }
+            else
+            {
+                grouped[key] = (model, 1, measured, estimated);
+            }
+        }
+        var buckets = grouped.Values
+            .Select(entry => new ConversationModelBucket(entry.DisplayModel, entry.Count, entry.Measured, entry.Estimated))
+            .OrderBy(bucket => bucket.Model is null ? 1 : 0)
+            .ThenByDescending(bucket => bucket.SessionCount)
+            .ThenByDescending(bucket => bucket.LiveMeasuredRate + bucket.LiveEstimatedRate)
+            .ThenBy(bucket => bucket.Model, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var knownCount = buckets.Count(bucket => bucket.Model is not null);
+        return new ConversationModelSummary(turns.Count, knownCount, buckets);
+    }
+
     public static IReadOnlyList<CodexConversationTurn> Select(CodexTokenUsageSummary? usage, DateTimeOffset? now = null)
     {
         if (usage is null) return [];
@@ -158,10 +211,11 @@ public static class CodexConversationDisplay
     {
         if (conversations.Count == 0 || maximumRows <= 0) return [];
         var ranked = conversations
-            .Where(turn => turn.LiveRate is { Total: > 0 } || turn.State == "running")
+            .Where(IsActive)
             .OrderByDescending(turn => turn.State == "running")
             .ThenByDescending(ActivitySpeed)
             .ThenByDescending(turn => turn.ObservedAt)
+            .ThenBy(turn => turn.SessionId, StringComparer.Ordinal)
             .ToArray();
         var selected = new List<CodexConversationTurn>(Math.Min(maximumRows, Math.Max(ranked.Length, 1)));
         var externalReps = new List<CodexConversationTurn>();
@@ -224,13 +278,43 @@ public static class CodexConversationDisplay
         return selected;
     }
 
+    /// <summary>
+    /// Returns every active conversation sorted by live activity when active sessions exist
+    /// (backfilling up to <paramref name="minimumRows"/> with recent completed turns when fewer are active),
+    /// or up to <paramref name="maximumRecentRows"/> most recent turns when no session is currently active.
+    /// </summary>
+    public static IReadOnlyList<CodexConversationTurn> ScrollableActivityRows(
+        IReadOnlyList<CodexConversationTurn> conversations,
+        int minimumRows = 10,
+        int maximumRecentRows = 30)
+    {
+        if (conversations.Count == 0) return [];
+        var active = conversations.Where(IsActive).ToList();
+        if (active.Count == 0)
+        {
+            var limit = Math.Max(1, maximumRecentRows);
+            return conversations
+                .OrderByDescending(turn => turn.ObservedAt)
+                .ThenBy(turn => turn.SessionId, StringComparer.Ordinal)
+                .Take(limit)
+                .ToArray();
+        }
+        if (active.Count < Math.Max(1, minimumRows))
+            return ActivityRows(conversations, Math.Max(1, minimumRows));
+
+        active.Sort(CompareActivity);
+        return active;
+    }
+
     private static int CompareActivity(CodexConversationTurn left, CodexConversationTurn right)
     {
         var running = (right.State == "running").CompareTo(left.State == "running");
         if (running != 0) return running;
         var speed = ActivitySpeed(right).CompareTo(ActivitySpeed(left));
         if (speed != 0) return speed;
-        return right.ObservedAt.CompareTo(left.ObservedAt);
+        var observed = right.ObservedAt.CompareTo(left.ObservedAt);
+        if (observed != 0) return observed;
+        return string.CompareOrdinal(left.SessionId, right.SessionId);
     }
 
     private static double ActivitySpeed(CodexConversationTurn turn) => turn.LiveRate?.Measured ?? 0;
