@@ -110,16 +110,16 @@ internal static class RouterModuleTests
 
     private static void DirectCoreHistory()
     {
-        var legacy = new string('e', 64);
-        using var handler = new Fixture
+        Fixture CreateFixture() => new()
         {
             ProjectCatalog = JsonSerializer.SerializeToElement(new[] {
                 new { key = Fixture.Project, name = "Direct", engine = "direct-core", recorded = 1 },
-                new { key = legacy, name = "Legacy", engine = "", recorded = 2 },
+                new { key = new string('e', 64), name = "Legacy", engine = "", recorded = 2 },
             }),
             HistoryItems = [JsonSerializer.SerializeToElement(new { id = "1", outcome = "completed", createdLocal = "2026-01-01T00:00:00Z" }),
                 JsonSerializer.SerializeToElement(new { id = "0", outcome = "pending", createdLocal = "2028-01-01T00:00:00Z" })],
         };
+        using var handler = CreateFixture();
         using var client = new RouterMonitorClient(handler);
         var single = client.HistoryAsync(Fixture.Project, "all", "finished", "all", "", 0).GetAwaiter().GetResult();
         var direct = RouterJson.Rows(single, "items").Single();
@@ -133,6 +133,32 @@ internal static class RouterModuleTests
         var success = client.HistoryAsync(Fixture.Project, "all", "completed", "all", "", 0).GetAwaiter().GetResult();
         Check(RouterJson.Integer(success, "total") == 1 && handler.Routes.Last().Query.Contains("outcome=completed"),
             "An explicit outcome is preserved on Direct Core.");
+
+        foreach (var project in new[] { Fixture.Project, RouterMonitorClient.AllProjects })
+        {
+            using var filterHandler = CreateFixture();
+            using var form = new RouterMonitorForm(new RouterMonitorClient(filterHandler), observe: false, initialProject: project) { Opacity = 0 };
+            form.ConfigureFor(new(-29400, -27800, 52, 52), true, 1,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new(-30000, -30000, 3840, 2160));
+            form.Show();
+            Pump(form.RefreshViewAsync());
+            var date = AllControls(form).OfType<System.Windows.Forms.ComboBox>().Single(combo => combo.AccessibleName == "日期");
+            var choose = date.Items.Cast<object>().Single(option => option.ToString() == "指定日期…");
+            var previous = date.SelectedItem;
+            var readCount = filterHandler.Routes.Count;
+            date.SelectedItem = choose;
+            Pump(form.ApplyHistoryFiltersAsync(_ => null));
+            Check(Equals(date.SelectedItem, previous) && filterHandler.Routes.Count == readCount,
+                "Canceling a date selection preserves the previous filter and sends no request.");
+
+            var historicalDay = new DateOnly(2026, 11, 12);
+            date.SelectedItem = choose;
+            Pump(form.ApplyHistoryFiltersAsync(_ => historicalDay));
+            Check(filterHandler.Routes.Last(uri => uri.AbsolutePath == "/api/history").Query.Contains("day=2026-11-12")
+                && date.SelectedItem?.ToString()?.StartsWith("2026-11-12", StringComparison.Ordinal) == true,
+                "Direct Core and mixed history can query a custom date without daily metadata.");
+            form.Close();
+        }
     }
 
     private static void AllProjectPages()

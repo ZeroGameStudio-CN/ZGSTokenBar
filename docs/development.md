@@ -171,7 +171,9 @@ cancelled), excluding queued, running and cleanup-pending work before totals,
 date groups, statistics and paging are calculated. The result filter uses
 `all` for Direct Core's terminal-only history and `finished` for the legacy
 journal. Rows from both engines use their original submission time for display
-and cross-project ordering. Result breakdowns require totals from the monitor.
+and cross-project ordering. The date filter can open a calendar for a specific
+day, including when Direct Core omits daily metadata. Result breakdowns require
+totals from the monitor.
 History reads one bounded 100-record window and slices visible
 pages locally, keyed by server instance, project and filters. Obsolete read requests
 are cancelled; matching in-flight history reads are shared. Outside text or menu
@@ -258,7 +260,10 @@ The History view reads up to 24 work items per Gateway page and shows recorded
 triage decisions, original notes and archived prechecks. It uses the item's
 update order and the current project and blocked filters. Newer and Older
 change the Gateway page. History reads occur on opening, paging and explicit
-refresh. Selecting a row opens the original item and its transition times.
+refresh. The visible History view rechecks authorization between page reads and
+clears its rows and timeline when access changes or expires. Selecting a row
+opens the original item and its transition times. Prechecks display an archived
+event only for a transition into the historical archive state.
 The previous service journal's runtime and archive receipts require their own Gateway projection.
 
 Handled monitor read failures append timestamp, component, operation, target

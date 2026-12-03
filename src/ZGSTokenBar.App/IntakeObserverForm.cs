@@ -139,11 +139,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
             if (_detailFresh && _item?.Thread is { } id) OpenLink(new Uri("codex://threads/" + id.ToString("D")));
         };
         _diagnose.Click += async (_, _) => await ShowDiagnosticsAsync();
-        _timer.Tick += async (_, _) =>
-        {
-            if (!Visible || _request is not null || InteractionOpen || ShowingTriageRecords) return;
-            await RefreshVisibleAsync();
-        };
+        _timer.Tick += async (_, _) => await RefreshObservationAsync();
         VisibleChanged += (_, _) =>
         {
             if (!Visible) { _timer.Stop(); _request?.Cancel(); return; }
@@ -290,6 +286,30 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
                 : phase is "queued" or "starting" || status is "pending_triage" or "pending_execution"
                     ? UiTokens.Info
                     : UiTokens.Muted;
+    internal Task RefreshObservationAsync()
+    {
+        if (!Visible || _request is not null) return Task.CompletedTask;
+        if (ShowingTriageRecords)
+            return _access is { } access ? RecheckHistoryAccessAsync(access) : Task.CompletedTask;
+        return InteractionOpen ? Task.CompletedTask : RefreshVisibleAsync();
+    }
+
+    private Task RecheckHistoryAccessAsync(IntakeAccess previous) => ReadAsync(async token =>
+    {
+        if (previous.ExpiresAt <= DateTimeOffset.UtcNow) throw new IntakeReadException("signed_out");
+        var access = await RefreshAccessAsync(token);
+        if (access.Projects.Count == 0)
+        {
+            NoReadableProjects();
+            return;
+        }
+        if (!previous.SameSession(access))
+        {
+            _status.Text = T("账号权限已变化，请刷新工单列表", "Account access changed. Refresh the item list");
+            SetRecentEmpty(T("工单暂不可用", "Work items unavailable"), _status.Text);
+        }
+    }, accessOnly: true);
+
     internal Task RefreshVisibleAsync() => ReadAsync(async token =>
     {
         var access = await RefreshAccessAsync(token);
@@ -387,7 +407,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         if (item.EvidenceMode.Length > 0)
             rows.Add((new object?[] { "—", T("原对话补交已记录", "Original conversation delivery recorded"), "" }, null));
         foreach (var row in history)
-            rows.Add((new object?[] { At(row.Timestamp), Command(row.Command), State(row.Status) }, (object?)row.Status));
+            rows.Add((new object?[] { At(row.Timestamp), Command(row.Command, row.Status), State(row.Status) }, (object?)row.Status));
         _item = item;
         _detail.Text = $"{item.Number} · {item.Project} · {item.Title}";
         _detail.ForeColor = UiTokens.TextStrong;
@@ -479,6 +499,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
     {
         var access = await _client.AccessAsync(token);
         token.ThrowIfCancellationRequested();
+        if (access.ExpiresAt <= DateTimeOffset.UtcNow) throw new IntakeReadException("signed_out");
         if (_access is not null && !_access.SameSession(access)) ClearSensitive();
         _access = access;
         _projectCatalog = access.Projects;
@@ -487,22 +508,26 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         return access;
     }
 
-    private async Task ReadAsync(Func<CancellationToken, Task> work, bool diagnosticOnly = false, bool preserveRecent = false, bool refreshingRecent = false)
+    private async Task ReadAsync(Func<CancellationToken, Task> work, bool diagnosticOnly = false, bool preserveRecent = false,
+        bool refreshingRecent = false, bool accessOnly = false)
     {
         _request?.Cancel();
         using var operation = new CancellationTokenSource();
         _request = operation;
-        _status.Text = T("读取中…", "Reading…");
-        if (!diagnosticOnly)
+        if (!accessOnly)
         {
-            _detailFresh = false;
-            if (!preserveRecent)
+            _status.Text = T("读取中…", "Reading…");
+            if (!diagnosticOnly)
             {
-                _fresh = false;
-                SetRecentEmpty(T("正在读取工单…", "Reading work items…"), T("首次连接可能需要几秒", "The first connection can take a few seconds"));
+                _detailFresh = false;
+                if (!preserveRecent)
+                {
+                    _fresh = false;
+                    SetRecentEmpty(T("正在读取工单…", "Reading work items…"), T("首次连接可能需要几秒", "The first connection can take a few seconds"));
+                }
             }
+            UpdateButtons();
         }
-        UpdateButtons();
         try { await work(operation.Token); }
         catch (OperationCanceledException) when (operation.IsCancellationRequested) { }
         catch (IntakeReadException error)
@@ -551,6 +576,7 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
 
     private void ClearSensitive()
     {
+        _fresh = false;
         _recent.Rows.Clear();
         _projectMenu.Close();
         _projectCatalog = []; _projectKey = null; ApplyProjects();
@@ -617,11 +643,12 @@ internal sealed partial class IntakeObserverForm : MonitorPanelForm
         _ => "—",
     };
 
-    private string Command(string value) => value switch
+    private string Command(string value, string status) => value switch
     {
         "create" => T("录入工单", "Item created"),
         "triage" => T("分拣决定", "Triage decision"),
-        "record_precheck_no_issue" => T("预检归档", "Precheck archived"),
+        "record_precheck_no_issue" when status == "screened_no_issue" => T("预检归档", "Precheck archived"),
+        "record_precheck_no_issue" or "record_precheck_review" => T("预检待复核", "Precheck review requested"),
         "request_execution" => T("请求执行", "Execution requested"),
         "rework" => T("人工退回返工", "Rework requested"),
         "mark_blocked" => T("报告阻塞", "Blocker recorded"),

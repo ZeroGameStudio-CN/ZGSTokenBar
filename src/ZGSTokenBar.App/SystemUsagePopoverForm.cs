@@ -97,11 +97,9 @@ internal sealed class SystemUsagePopoverForm : Form
     private RectangleF _modelSummaryBadgeBounds;
     private RectangleF _modelSummaryStripBounds;
     private readonly List<(RectangleF Bounds, string? ModelKey, ConversationModelBucket? Bucket, bool IsOverflow)> _modelChipTargets = [];
-    private bool _hoverModelSummary;
-    private bool _hoverModelIsSingle;
-    private string? _hoverModelKey;
-    private RectangleF _hoverModelSummaryTargetBounds;
-    private Color _hoverModelSummaryAccent = RecordedAccent;
+    private readonly record struct ModelHoverTarget(RectangleF Bounds, ConversationModelBucket? Bucket, Color Accent);
+    private PointF? _modelHoverPoint;
+    private ModelHoverTarget? _modelHover;
     private RectangleF _lastModelSummaryTooltipBounds;
     private RectangleF _scrollbarTrackBounds;
     private RectangleF _scrollbarThumbBounds;
@@ -595,12 +593,12 @@ internal sealed class SystemUsagePopoverForm : Form
     internal IReadOnlyList<(RectangleF Bounds, string? ModelKey, bool IsOverflow)> ModelChipBoundsForAcceptance =>
         _modelChipTargets.Select(t => (t.Bounds, t.ModelKey, t.IsOverflow)).ToArray();
 
-    internal bool HoverModelSummaryVisibleForAcceptance => _hoverModelSummary;
+    internal bool HoverModelSummaryVisibleForAcceptance => _modelHover is not null;
 
-    internal bool HoverModelOverviewVisibleForAcceptance => _hoverModelSummary && !_hoverModelIsSingle;
+    internal bool HoverModelOverviewVisibleForAcceptance => _modelHover is { Bucket: null };
 
     internal string? HoverModelDetailKeyForAcceptance =>
-        _hoverModelSummary && _hoverModelIsSingle ? (_hoverModelKey ?? string.Empty) : null;
+        _modelHover?.Bucket is { } bucket ? bucket.Model ?? string.Empty : null;
 
     internal RectangleF LastModelSummaryTooltipBoundsForAcceptance => _lastModelSummaryTooltipBounds;
 
@@ -766,10 +764,24 @@ internal sealed class SystemUsagePopoverForm : Form
 
     private void ClearModelHover()
     {
-        _hoverModelSummary = false;
-        _hoverModelIsSingle = false;
-        _hoverModelKey = null;
-        _hoverModelSummaryTargetBounds = RectangleF.Empty;
+        _modelHoverPoint = null;
+        _modelHover = null;
+    }
+
+    private ModelHoverTarget? ResolveModelHover(PointF? logicalPoint)
+    {
+        if (logicalPoint is not { } point || !_sessionsVisible || _modelSummary.TotalSessions == 0
+            || _dragActive || _scrollbarDragging) return null;
+        var accent = _selectedProviderId is { } scopeId ? ProviderAccent(scopeId) : RecordedAccent;
+        if (_modelSummaryBadgeBounds.Contains(point))
+            return new(_modelSummaryBadgeBounds, null, accent);
+        foreach (var chip in _modelChipTargets)
+        {
+            if (!chip.Bounds.Contains(point)) continue;
+            if (chip.Bucket?.Model is { } model) accent = ModelIdentityColors.Model(model);
+            return new(chip.Bounds, chip.Bucket, accent);
+        }
+        return null;
     }
 
     public void HidePopover()
@@ -1176,11 +1188,6 @@ internal sealed class SystemUsagePopoverForm : Form
         string? nextRateBreakdownLabel = null;
         var nextRateBreakdownBounds = RectangleF.Empty;
         var nextRateBreakdownAccent = RecordedAccent;
-        var nextModelHover = false;
-        var nextModelIsSingle = false;
-        string? nextModelKey = null;
-        var nextModelBounds = RectangleF.Empty;
-        var nextModelAccent = RecordedAccent;
         if (_content?.LiveRates == true && logicalPoint is { } point)
         {
             if (EffectiveActivityView() is { } activity)
@@ -1218,34 +1225,10 @@ internal sealed class SystemUsagePopoverForm : Form
                 }
             }
 
-            if (nextLabel is null && nextBreakdownLabel is null && nextRateBreakdownLabel is null
-                && _sessionsVisible && _modelSummary.TotalSessions > 0)
-            {
-                if (_modelSummaryBadgeBounds.Width > 0 && _modelSummaryBadgeBounds.Contains(point))
-                {
-                    nextModelHover = true;
-                    nextModelIsSingle = false;
-                    nextModelKey = null;
-                    nextModelBounds = _modelSummaryBadgeBounds;
-                    nextModelAccent = _selectedProviderId is { } scopeId ? ProviderAccent(scopeId) : RecordedAccent;
-                }
-                else
-                {
-                    foreach (var chip in _modelChipTargets)
-                    {
-                        if (!chip.Bounds.Contains(point)) continue;
-                        nextModelHover = true;
-                        nextModelIsSingle = !chip.IsOverflow;
-                        nextModelKey = chip.IsOverflow ? null : chip.ModelKey;
-                        nextModelBounds = chip.Bounds;
-                        nextModelAccent = !chip.IsOverflow && chip.ModelKey is { Length: > 0 } model
-                            ? ModelIdentityColors.Model(model)
-                            : (_selectedProviderId is { } scopeId ? ProviderAccent(scopeId) : RecordedAccent);
-                        break;
-                    }
-                }
-            }
         }
+        _modelHoverPoint = nextLabel is null && nextBreakdownLabel is null && nextRateBreakdownLabel is null
+            ? logicalPoint : null;
+        var nextModelHover = ResolveModelHover(_modelHoverPoint);
         if (!string.Equals(_hoverHeatmapLabel, nextLabel, StringComparison.Ordinal)
             || _hoverHeatmapTargetBounds != nextBounds
             || !string.Equals(_hoverBreakdownLabel, nextBreakdownLabel, StringComparison.Ordinal)
@@ -1254,11 +1237,7 @@ internal sealed class SystemUsagePopoverForm : Form
             || !string.Equals(_hoverRateBreakdownLabel, nextRateBreakdownLabel, StringComparison.Ordinal)
             || _hoverRateBreakdownTargetBounds != nextRateBreakdownBounds
             || _hoverRateBreakdownAccent != nextRateBreakdownAccent
-            || _hoverModelSummary != nextModelHover
-            || _hoverModelIsSingle != nextModelIsSingle
-            || !MatchesModelKey(_hoverModelKey, nextModelKey)
-            || _hoverModelSummaryTargetBounds != nextModelBounds
-            || _hoverModelSummaryAccent != nextModelAccent
+            || _modelHover != nextModelHover
             || _scrollbarHover != nextScrollbarHover)
         {
             _hoverHeatmapLabel = nextLabel;
@@ -1269,11 +1248,7 @@ internal sealed class SystemUsagePopoverForm : Form
             _hoverRateBreakdownLabel = nextRateBreakdownLabel;
             _hoverRateBreakdownTargetBounds = nextRateBreakdownBounds;
             _hoverRateBreakdownAccent = nextRateBreakdownAccent;
-            _hoverModelSummary = nextModelHover;
-            _hoverModelIsSingle = nextModelIsSingle;
-            _hoverModelKey = nextModelKey;
-            _hoverModelSummaryTargetBounds = nextModelBounds;
-            _hoverModelSummaryAccent = nextModelAccent;
+            _modelHover = nextModelHover;
             _scrollbarHover = nextScrollbarHover;
             Invalidate();
         }
@@ -1735,13 +1710,16 @@ internal sealed class SystemUsagePopoverForm : Form
             hoverTarget = _hoverRateBreakdownTargetBounds;
             hoverAccent = _hoverRateBreakdownAccent;
         }
-        if (hoverTip is { Length: > 0 } && hoverTarget.Width > 0)
+        var hasOtherTooltip = hoverTip is { Length: > 0 } && hoverTarget.Width > 0;
+        // DrawSessions has rebuilt the chip bounds for this sample. The pointer can remain stationary between samples.
+        _modelHover = hasOtherTooltip ? null : ResolveModelHover(_modelHoverPoint);
+        if (hasOtherTooltip)
         {
-            DrawHeatmapHoverOverlay(graphics, body, hoverTip, hoverTarget, hoverAccent);
+            DrawHeatmapHoverOverlay(graphics, body, hoverTip!, hoverTarget, hoverAccent);
         }
-        else if (_hoverModelSummary && _sessionsVisible && _modelSummary.TotalSessions > 0 && _hoverModelSummaryTargetBounds.Width > 0)
+        else if (_modelHover is { } modelHover)
         {
-            DrawModelSummaryHoverOverlay(graphics, _sessionsPanelBounds, _hoverModelSummaryTargetBounds, _hoverModelSummaryAccent);
+            DrawModelSummaryHoverOverlay(graphics, _sessionsPanelBounds, modelHover);
         }
     }
 
@@ -3216,18 +3194,13 @@ internal sealed class SystemUsagePopoverForm : Form
         graphics.SmoothingMode = smoothing;
     }
 
-    private void DrawModelSummaryHoverOverlay(Graphics graphics, RectangleF panel, RectangleF target, Color accent)
+    private void DrawModelSummaryHoverOverlay(Graphics graphics, RectangleF panel, ModelHoverTarget hover)
     {
-        if (_modelSummary.Models.Count == 0 || panel.Width <= 0) return;
-
-        if (_hoverModelIsSingle)
+        var (target, hoveredBucket, accent) = hover;
+        if (hoveredBucket is not null)
         {
-            var bucket = _modelSummary.Models.FirstOrDefault(item => MatchesModelKey(item.Model, _hoverModelKey));
-            if (bucket is not null)
-            {
-                DrawSingleModelHoverOverlay(graphics, panel, target, accent, bucket);
-                return;
-            }
+            DrawSingleModelHoverOverlay(graphics, panel, target, accent, hoveredBucket);
+            return;
         }
 
         var zh = _text.IsChinese;

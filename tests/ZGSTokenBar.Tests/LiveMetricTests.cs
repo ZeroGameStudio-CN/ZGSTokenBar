@@ -589,6 +589,19 @@ internal static class LiveMetricTests
             && popover.SelectedModelFilterForAcceptance is null
             && popover.SessionRowCountForAcceptance == 21,
             "Clicking the active model chip again clears the model filter.");
+
+        var stationaryPointer = new System.Drawing.PointF(gptChip.Bounds.X + 8f, gptChipPt.Y);
+        popover.UpdateHoverAtLogicalPoint(stationaryPointer);
+        Check(popover.HoverModelDetailKeyForAcceptance == "gpt-6.2-sol", "The pointer initially targets the first model chip.");
+        var reordered = scrollableContent with
+        {
+            Conversations = manyTurns.Select((turn, index) => index < 8 ? turn with { Model = "gemini-4-neon-xhigh" } : turn).ToArray(),
+        };
+        using (var _ = popover.RenderForTest(reordered, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        Check(popover.ModelChipBoundsForAcceptance.Single(chip => chip.Bounds.Contains(stationaryPointer)).ModelKey == "gemini-4-neon-xhigh"
+            && popover.HoverModelDetailKeyForAcceptance == "gemini-4-neon-xhigh"
+            && !popover.LastModelSummaryTooltipBoundsForAcceptance.IsEmpty,
+            "Refreshing the chip order retargets the visible detail tooltip without a mouse move.");
     }
     internal static void Render(string directory)
     {
