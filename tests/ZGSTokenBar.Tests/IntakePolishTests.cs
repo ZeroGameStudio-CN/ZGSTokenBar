@@ -76,10 +76,25 @@ internal static class IntakePolishTests
     private static void TriageHistory(string? captures)
     {
         var revision = "r1";
+        var access = Access;
+        var whoamiReads = 0;
         var reads = new List<string>();
         var client = new IntakeObserverClient((args, _) =>
         {
-            if (args[0] == "whoami") return Task.FromResult(Json(Access));
+            if (args[0] == "whoami")
+            {
+                whoamiReads++;
+                if (access.Length == 0) throw new IntakeReadException("signed_out");
+                return Task.FromResult(Json(access));
+            }
+            if (args[0] == "get")
+                return Task.FromResult(Json($$$"""{"item":{"work_item_id":"{{{First}}}","work_item_number":"ZOS-1","project_key":"LAB","status":"pending_triage"}}"""));
+            if (args[0] == "history")
+                return Task.FromResult(Json("""
+                    {"transitions":[
+                      {"created_at":"2026-12-01T12:00:00Z","command":"record_precheck_no_issue","to_status":"pending_triage"},
+                      {"created_at":"2026-11-01T12:00:00Z","command":"record_precheck_no_issue","to_status":"screened_no_issue"}]}
+                    """));
             Check(args is ["api", "GET", "/work-items", "--query", "limit=24", "--query", _, "--query", "sort=updated_desc"],
                 "Triage history uses a bounded item page.");
             reads.Add(args[6]);
@@ -140,6 +155,39 @@ internal static class IntakePolishTests
         newer.PerformClick(); newer.PerformClick();
         Check(reads.SequenceEqual(new[] { "offset=0", "offset=24", "offset=48", "offset=24", "offset=0" }),
             "The history controls read exactly one page per action.");
+        Wait(form.LoadItemAsync(First));
+        var timeline = Children(form).OfType<RouterGrid>().Single(g => g.Columns.Count == 3);
+        Check(Equals(timeline.Rows[1].Cells[1].Value, "预检待复核") && Equals(timeline.Rows[1].Cells[2].Value, "待分拣")
+            && Equals(timeline.Rows[2].Cells[1].Value, "预检归档") && Equals(timeline.Rows[2].Cells[2].Value, "历史归档"),
+            "The same precheck command must follow the transition status for current and legacy records.");
+
+        var previousReadCount = reads.Count;
+        var previousWhoamiCount = whoamiReads;
+        Wait(form.RefreshObservationAsync());
+        Check(whoamiReads == previousWhoamiCount + 1 && reads.Count == previousReadCount && older.Enabled
+            && form.Observation is { Recent: 1, Timeline: 3, ItemLoaded: true },
+            "A periodic history check verifies access without reloading the page or losing the selected item.");
+        access = Access.Replace("\"r1\"", "\"r2\"", StringComparison.Ordinal);
+        Wait(form.RefreshObservationAsync());
+        Check(reads.Count == previousReadCount && form.Observation is { Recent: 0, Timeline: 0, ItemLoaded: false }
+            && form.Observation.Status.Contains("权限已变化") && !older.Enabled && !newer.Enabled,
+            "A changed session clears the history page, selected timeline, and paging state on the next timer check.");
+
+        access = Access;
+        Wait(form.LoadRecentAsync());
+        access = "";
+        Wait(form.RefreshObservationAsync());
+        Check(form.TriageRecordCount == 0 && form.Observation.Projects == 0 && form.Observation.Status.Contains("登录"),
+            "Signing out clears already-displayed history on the next timer check.");
+
+        access = Access;
+        Wait(form.LoadRecentAsync());
+        access = Access.Insert(1, "\"expires_at\":\"2000-01-01T00:00:00Z\",");
+        Wait(form.RefreshObservationAsync());
+        Check(form.TriageRecordCount == 0 && form.Observation.Projects == 0 && form.Observation.Status.Contains("登录"),
+            "An expired authorization cannot keep the history page visible.");
+
+        access = Access;
         revision = "r2"; Wait(form.RefreshVisibleAsync());
         Check(form.TriageRecordCount == 0 && form.Observation.Status.Contains("权限已变化"),
             "A history response from another authorization revision clears the rows before display.");

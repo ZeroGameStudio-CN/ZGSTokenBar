@@ -33,6 +33,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     private readonly RouterGrid _active = Grid();
     private readonly RouterGrid _queue = Grid();
     private readonly RouterGrid _history = Grid();
+    private const string PickDateKey = "pick-date";
     private readonly ComboBox _kind = Combo(110), _outcome = Combo(110), _day = Combo(135);
     private readonly TextBox _query = new() { Width = 190, MaxLength = 160, PlaceholderText = "搜索任务或对话" };
     private readonly ToolStripMenuItem _cancel, _release, _nativeStop;
@@ -239,10 +240,14 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         };
         Options(_kind, [("all", "全部类型"), ("compile", "编译"), ("editmode", "EditMode"), ("playmode", "PlayMode"), ("script", "脚本")]);
         Options(_outcome, [("finished", "全部结果"), ("completed", "成功"), ("failed", "失败"), ("cancelled", "取消")]);
-        Options(_day, [("all", "全部日期")]);
+        Options(_day, [("all", "全部日期"), (PickDateKey, "指定日期…")]);
+        _day.SelectionChangeCommitted += async (_, _) =>
+        {
+            if (Key(_day) == PickDateKey) await ApplyHistoryFiltersAsync();
+        };
         var search = new RouterSurface { Input = true, Width = 176, Height = 30, Padding = new Padding(8, 6, 8, 6) };
         _query.Dock = DockStyle.Fill; _query.BorderStyle = BorderStyle.None; search.Controls.Add(_query);
-        _filters = Flow(_kind, _outcome, _day, search, Button("筛选", async () => { ApplyScopeFromFilter(); _historyOffset = 0; await HistoryAsync(); }, RouterButtonKind.Primary));
+        _filters = Flow(_kind, _outcome, _day, search, Button("筛选", () => ApplyHistoryFiltersAsync(), RouterButtonKind.Primary));
         _filters.Visible = false; _historyBody.Controls.Add(_filters, 0, 2);
         _history.EmptyTitle = "正在读取历史…"; _history.EmptyDetail = "";
         _history.Columns.AddRange(Column("createdLocal", "提交时间", 115), Column("task", "任务", 240), Column("source", "来源对话", 150),
@@ -654,10 +659,25 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         await HistoryAsync();
     }
 
-    private void ApplyScopeFromFilter()
+    internal async Task ApplyHistoryFiltersAsync(Func<DateOnly, DateOnly?>? pickDate = null)
     {
+        if (_controlling || _modal || IsDisposed) return;
+        var today = DateOnly.FromDateTime(DateTime.Now);
         var pickedDay = Key(_day);
-        var todayKey = DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        if (pickedDay == PickDateKey)
+        {
+            var effectiveDay = EffectiveHistoryDay(today);
+            var initial = DateOnly.TryParseExact(effectiveDay, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var current)
+                ? current : today;
+            var date = (pickDate ?? ChooseHistoryDate)(initial);
+            if (date is null)
+            {
+                _day.SelectedItem = _day.Items.Cast<Choice>().FirstOrDefault(choice => choice.Key == effectiveDay) ?? _day.Items[0];
+                return;
+            }
+            pickedDay = HistoryDateKey(date.Value);
+        }
+        var todayKey = HistoryDateKey(today);
         if (pickedDay == "all")
         {
             _historyScope = RouterHistoryRangeKind.All;
@@ -673,7 +693,43 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             _historyScope = RouterHistoryRangeKind.Day;
             _customHistoryDay = pickedDay;
         }
+        _historyOffset = 0;
         SyncHistoryScopeButtons();
+        await HistoryAsync();
+    }
+
+    private static string HistoryDateKey(DateOnly date) => date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+    private DateOnly? ChooseHistoryDate(DateOnly initial)
+    {
+        _day.DroppedDown = false;
+        _modal = true;
+        try
+        {
+            using var dialog = new Form
+            {
+                Text = "选择历史日期", Font = SystemFonts.MessageBoxFont, BackColor = UiTokens.CardSurface,
+                ForeColor = UiTokens.Text, FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent,
+                ShowInTaskbar = false, ShowIcon = false, MinimizeBox = false, MaximizeBox = false,
+                AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi,
+                ClientSize = new Size(238, 86), Padding = new Padding(12),
+            };
+            var picker = new DateTimePicker
+            {
+                AccessibleName = "查询日期", Format = DateTimePickerFormat.Custom, CustomFormat = "yyyy-MM-dd",
+                Value = initial.ToDateTime(TimeOnly.MinValue), Dock = DockStyle.Top,
+            };
+            var confirm = new RouterButton { Text = "查询", DialogResult = DialogResult.OK, Kind = RouterButtonKind.Primary };
+            var cancel = new RouterButton { Text = "取消", DialogResult = DialogResult.Cancel };
+            var footer = Flow(confirm, cancel);
+            footer.Dock = DockStyle.Bottom;
+            footer.Height = 32;
+            dialog.Controls.AddRange([footer, picker]);
+            dialog.AcceptButton = confirm;
+            dialog.CancelButton = cancel;
+            return dialog.ShowDialog(this) == DialogResult.OK ? DateOnly.FromDateTime(picker.Value) : null;
+        }
+        finally { _modal = false; }
     }
 
     private void ClearHistoryMetrics()
@@ -968,6 +1024,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             {
                 dayChoices.Insert(1, (day, $"{day} ({total:N0})"));
             }
+            dayChoices.Add((PickDateKey, "指定日期…"));
             SyncChoices(_day, dayChoices, day);
             var counts = RouterJson.Field(metadata, "counts");
             var failed = RouterJson.Integer(counts, "failed");
