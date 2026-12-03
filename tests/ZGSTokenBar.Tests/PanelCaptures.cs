@@ -144,6 +144,20 @@ internal static class PanelCaptures
                 popover.UpdateHoverAtLogicalPoint(new PointF(badge.X + badge.Width / 2f, badge.Y + badge.Height / 2f));
                 return popover.RenderForTest(rateContent with { Conversations = scrollableTurns }, text, theme, 144);
             });
+            Save(directory, $"panel-rates-model-chip-gpt-hover-{locale}.png", popover =>
+            {
+                using (popover.RenderForTest(rateContent with { Conversations = scrollableTurns }, text, theme, 144)) { }
+                var chip = popover.ModelChipBoundsForAcceptance.First(c => string.Equals(c.ModelKey, "gpt-5.5", StringComparison.OrdinalIgnoreCase));
+                popover.UpdateHoverAtLogicalPoint(new PointF(chip.Bounds.X + chip.Bounds.Width / 2f, chip.Bounds.Y + chip.Bounds.Height / 2f));
+                return popover.RenderForTest(rateContent with { Conversations = scrollableTurns }, text, theme, 144);
+            });
+            Save(directory, $"panel-rates-model-chip-agy-hover-{locale}.png", popover =>
+            {
+                using (popover.RenderForTest(rateContent with { Conversations = scrollableTurns }, text, theme, 144)) { }
+                var chip = popover.ModelChipBoundsForAcceptance.First(c => string.Equals(c.ModelKey, "gemini-4-neon-xhigh", StringComparison.OrdinalIgnoreCase));
+                popover.UpdateHoverAtLogicalPoint(new PointF(chip.Bounds.X + chip.Bounds.Width / 2f, chip.Bounds.Y + chip.Bounds.Height / 2f));
+                return popover.RenderForTest(rateContent with { Conversations = scrollableTurns }, text, theme, 144);
+            });
             Save(directory, $"panel-rates-codex-scoped-{locale}.png", popover =>
             {
                 using (popover.RenderForTest(rateContent with { Conversations = turns }, text, theme, 144)) { }

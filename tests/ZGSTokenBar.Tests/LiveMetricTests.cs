@@ -533,22 +533,52 @@ internal static class LiveMetricTests
             && popover.SessionScrollIndexForAcceptance == popover.MaxSessionScrollIndexForAcceptance,
             "Dragging the scrollbar thumb reaches the final page of active sessions.");
 
-        // Hovering the model-count badge opens the full model summary breakdown strictly inside the sessions card.
+        // Hovering the model-count badge opens the all-models overview; hovering individual model chips opens each model's own detail card.
         var badgeHoverPt = new System.Drawing.PointF(modelBadge.X + modelBadge.Width / 2f, modelBadge.Y + modelBadge.Height / 2f);
         popover.UpdateHoverAtLogicalPoint(badgeHoverPt);
         using (var _ = popover.RenderForTest(scrollableContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
         var modelCard = popover.LastModelSummaryTooltipBoundsForAcceptance;
         Check(popover.HoverModelSummaryVisibleForAcceptance
+            && popover.HoverModelOverviewVisibleForAcceptance
+            && popover.HoverModelDetailKeyForAcceptance is null
             && modelCard.Width > 0
             && modelCard.Left >= sessPanel.Left
             && modelCard.Right <= sessPanel.Right
             && modelCard.Bottom <= sessPanel.Bottom,
-            "Hovering the model summary badge renders the multi-model breakdown card cleanly inside the right panel.");
+            "Hovering the model summary badge renders the multi-model overview card cleanly inside the right panel.");
+
+        var gptChip = modelChips.First(c => string.Equals(c.ModelKey, "gpt-6.2-sol", StringComparison.OrdinalIgnoreCase));
+        var gptChipPt = new System.Drawing.PointF(gptChip.Bounds.X + gptChip.Bounds.Width / 2f, gptChip.Bounds.Y + gptChip.Bounds.Height / 2f);
+        popover.UpdateHoverAtLogicalPoint(gptChipPt);
+        using (var _ = popover.RenderForTest(scrollableContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        var gptCard = popover.LastModelSummaryTooltipBoundsForAcceptance;
+        Check(popover.HoverModelSummaryVisibleForAcceptance
+            && !popover.HoverModelOverviewVisibleForAcceptance
+            && popover.HoverModelDetailKeyForAcceptance == "gpt-6.2-sol"
+            && gptCard.Width > 0
+            && gptCard.Left >= sessPanel.Left
+            && gptCard.Right <= sessPanel.Right,
+            "Hovering the gpt-6.2-sol chip renders a dedicated single-model detail card for gpt-6.2-sol.");
+
+        var agyChip = modelChips.First(c => string.Equals(c.ModelKey, "gemini-4-neon-xhigh", StringComparison.OrdinalIgnoreCase));
+        var agyChipPt = new System.Drawing.PointF(agyChip.Bounds.X + agyChip.Bounds.Width / 2f, agyChip.Bounds.Y + agyChip.Bounds.Height / 2f);
+        popover.UpdateHoverAtLogicalPoint(agyChipPt);
+        using (var _ = popover.RenderForTest(scrollableContent, text, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 96)) { }
+        Check(popover.HoverModelSummaryVisibleForAcceptance
+            && !popover.HoverModelOverviewVisibleForAcceptance
+            && popover.HoverModelDetailKeyForAcceptance == "gemini-4-neon-xhigh",
+            "Moving hover from one model chip to another updates the detail card to the newly hovered model.");
+
+        var overflowChip = modelChips.First(c => c.IsOverflow);
+        var overflowChipPt = new System.Drawing.PointF(overflowChip.Bounds.X + overflowChip.Bounds.Width / 2f, overflowChip.Bounds.Y + overflowChip.Bounds.Height / 2f);
+        popover.UpdateHoverAtLogicalPoint(overflowChipPt);
+        Check(popover.HoverModelSummaryVisibleForAcceptance
+            && popover.HoverModelOverviewVisibleForAcceptance
+            && popover.HoverModelDetailKeyForAcceptance is null,
+            "Hovering the +N overflow chip opens the all-models overview card.");
         popover.UpdateHoverAtLogicalPoint(null);
 
         // Clicking a model chip filters the session list to that model and resets scroll to 0; clicking again clears.
-        var gptChip = modelChips.First(c => string.Equals(c.ModelKey, "gpt-6.2-sol", StringComparison.OrdinalIgnoreCase));
-        var gptChipPt = new System.Drawing.PointF(gptChip.Bounds.X + gptChip.Bounds.Width / 2f, gptChip.Bounds.Y + gptChip.Bounds.Height / 2f);
         Check(popover.SelectModelFilterAtLogicalPoint(gptChipPt)
             && popover.SelectedModelFilterForAcceptance == "gpt-6.2-sol"
             && popover.SessionRowCountForAcceptance == 14

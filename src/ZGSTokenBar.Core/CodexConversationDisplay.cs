@@ -4,7 +4,18 @@ public sealed record ConversationModelBucket(
     string? Model,
     int SessionCount,
     double LiveMeasuredRate,
-    double LiveEstimatedRate);
+    double LiveEstimatedRate)
+{
+    public int RunningCount { get; init; }
+    public long TotalTokens { get; init; }
+    public long TotalInputTokens { get; init; }
+    public long TotalCachedInputTokens { get; init; }
+    public double? CacheHitPercent => TotalInputTokens > 0
+        ? Math.Clamp(TotalCachedInputTokens * 100d / TotalInputTokens, 0d, 100d)
+        : null;
+    public IReadOnlyList<(string Label, int Count)> Efforts { get; init; } = [];
+    public IReadOnlyList<(string ProviderId, int Count)> Providers { get; init; } = [];
+}
 
 public sealed record ConversationModelSummary(
     int TotalSessions,
@@ -16,6 +27,20 @@ public sealed record ConversationModelSummary(
 
 public static class CodexConversationDisplay
 {
+    private sealed class ModelBucketAccumulator(string? displayModel)
+    {
+        public string? DisplayModel { get; } = displayModel;
+        public int Count;
+        public int RunningCount;
+        public double Measured;
+        public double Estimated;
+        public long TotalTokens;
+        public long TotalInputTokens;
+        public long TotalCachedInputTokens;
+        public Dictionary<string, (string Display, int Count)> Efforts { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, int> Providers { get; } = new(StringComparer.Ordinal);
+    }
+
     public static bool IsActive(CodexConversationTurn turn) =>
         turn.LiveRate is { Total: > 0 } || turn.State == "running";
 
@@ -28,24 +53,66 @@ public static class CodexConversationDisplay
     public static ConversationModelSummary SummarizeModels(IReadOnlyList<CodexConversationTurn> turns)
     {
         if (turns.Count == 0) return ConversationModelSummary.Empty;
-        var grouped = new Dictionary<string, (string? DisplayModel, int Count, double Measured, double Estimated)>(StringComparer.OrdinalIgnoreCase);
+        var grouped = new Dictionary<string, ModelBucketAccumulator>(StringComparer.OrdinalIgnoreCase);
         foreach (var turn in turns)
         {
             var model = string.IsNullOrWhiteSpace(turn.Model) ? null : turn.Model.Trim();
             var key = model ?? string.Empty;
-            var measured = turn.LiveRate is { Measured: > 0 } live && double.IsFinite(live.Measured) ? live.Measured : 0d;
-            var estimated = turn.LiveRate is { Estimated: > 0 } est && double.IsFinite(est.Estimated) ? est.Estimated : 0d;
-            if (grouped.TryGetValue(key, out var existing))
+            if (!grouped.TryGetValue(key, out var acc))
             {
-                grouped[key] = (existing.DisplayModel, existing.Count + 1, existing.Measured + measured, existing.Estimated + estimated);
+                acc = new ModelBucketAccumulator(model);
+                grouped[key] = acc;
             }
-            else
+            acc.Count++;
+            if (turn.State == "running") acc.RunningCount++;
+            if (turn.LiveRate is { Measured: > 0 } live && double.IsFinite(live.Measured))
+                acc.Measured += live.Measured;
+            if (turn.LiveRate is { Estimated: > 0 } est && double.IsFinite(est.Estimated))
+                acc.Estimated += est.Estimated;
+            if (turn.InputTokens is not null || turn.OutputTokens > 0)
             {
-                grouped[key] = (model, 1, measured, estimated);
+                var turnTotal = Math.Max(0L, turn.OutputTokens) + Math.Max(0L, turn.InputTokens ?? 0L);
+                acc.TotalTokens = long.MaxValue - acc.TotalTokens < turnTotal ? long.MaxValue : acc.TotalTokens + turnTotal;
+            }
+            if (turn.InputTokens is > 0 and var input && turn.CachedInputTokens is >= 0 and var cached)
+            {
+                var clampedCached = Math.Min(input, cached);
+                acc.TotalInputTokens = long.MaxValue - acc.TotalInputTokens < input ? long.MaxValue : acc.TotalInputTokens + input;
+                acc.TotalCachedInputTokens = long.MaxValue - acc.TotalCachedInputTokens < clampedCached ? long.MaxValue : acc.TotalCachedInputTokens + clampedCached;
+            }
+            if (!string.IsNullOrWhiteSpace(turn.Effort))
+            {
+                var effort = turn.Effort.Trim();
+                acc.Efforts[effort] = acc.Efforts.TryGetValue(effort, out var existingEffort)
+                    ? (existingEffort.Display, existingEffort.Count + 1)
+                    : (effort, 1);
+            }
+            var providerId = ObservedOutputRate.NormalizeProviderId(turn.ProviderId);
+            if (!string.IsNullOrWhiteSpace(providerId))
+            {
+                acc.Providers[providerId] = acc.Providers.TryGetValue(providerId, out var existingProvider)
+                    ? existingProvider + 1
+                    : 1;
             }
         }
         var buckets = grouped.Values
-            .Select(entry => new ConversationModelBucket(entry.DisplayModel, entry.Count, entry.Measured, entry.Estimated))
+            .Select(acc => new ConversationModelBucket(acc.DisplayModel, acc.Count, acc.Measured, acc.Estimated)
+            {
+                RunningCount = acc.RunningCount,
+                TotalTokens = acc.TotalTokens,
+                TotalInputTokens = acc.TotalInputTokens,
+                TotalCachedInputTokens = acc.TotalCachedInputTokens,
+                Efforts = acc.Efforts.Values
+                    .OrderByDescending(e => e.Count)
+                    .ThenBy(e => e.Display, StringComparer.OrdinalIgnoreCase)
+                    .Select(e => (e.Display, e.Count))
+                    .ToArray(),
+                Providers = acc.Providers
+                    .OrderByDescending(p => p.Value)
+                    .ThenBy(p => p.Key, StringComparer.Ordinal)
+                    .Select(p => (p.Key, p.Value))
+                    .ToArray(),
+            })
             .OrderBy(bucket => bucket.Model is null ? 1 : 0)
             .ThenByDescending(bucket => bucket.SessionCount)
             .ThenByDescending(bucket => bucket.LiveMeasuredRate + bucket.LiveEstimatedRate)

@@ -237,11 +237,16 @@ public static class ReviewFixTests
             && modelSummary.Models.Count == 3
             && modelSummary.Models[0].Model == "gpt-6.2-sol"
             && modelSummary.Models[0].SessionCount == 19
+            && modelSummary.Models[0].Efforts.Count == 1
+            && modelSummary.Models[0].Efforts[0] == ("high", 19)
+            && modelSummary.Models[0].Providers.Count == 1
+            && modelSummary.Models[0].Providers[0].ProviderId == ExternalProviderTokenLedger.CodexProviderId
+            && modelSummary.Models[0].TotalTokens == 19 * 200
             && modelSummary.Models[1].Model == "gemini-4-neon-xhigh"
             && modelSummary.Models[1].SessionCount == 1
             && modelSummary.Models[2].Model is null
             && modelSummary.Models[2].SessionCount == 1,
-            "SummarizeModels deduplicates model names case-insensitively, counts known models, and keeps unknown models last");
+            "SummarizeModels deduplicates model names case-insensitively, counts known models, aggregates per-model efforts/tools/tokens, and keeps unknown models last");
     }
 
     private static void PlanHistory()
