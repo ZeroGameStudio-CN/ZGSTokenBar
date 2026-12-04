@@ -14,7 +14,7 @@ public sealed record ExternalConversationSnapshot(
 /// (Antigravity, Grok CLI, and Claude Code). Never touches <c>codex-token-usage-index.json</c> or writes
 /// conversation content to disk.
 /// </summary>
-public sealed class ExternalConversationTracker
+public sealed class ExternalConversationTracker : IDisposable
 {
     private const int MaxCandidatesPerProvider = 16;
     private const int MaxSamplesPerSession = 8;
@@ -33,6 +33,10 @@ public sealed class ExternalConversationTracker
     private readonly IUsageEnvironment _environment;
     private readonly object _sync = new();
     private readonly Dictionary<string, CachedEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ClaudeSessionCatalog _claudeCatalog = new();
+    internal bool UsingClaudeCatalog => _claudeCatalog.Ready;
+    internal int ClaudeCatalogFileQueries => _claudeCatalog.FileQueries;
+    internal int ClaudeCatalogDirectoriesVisited => _claudeCatalog.DirectoriesVisited;
     private string? _claudeProjectsDirectory;
     private int _claudeMetadataPartition;
 
@@ -75,6 +79,11 @@ public sealed class ExternalConversationTracker
                 : null;
             return new ExternalConversationSnapshot(now, results, feed);
         }
+    }
+
+    public void Dispose()
+    {
+        lock (_sync) _claudeCatalog.Dispose();
     }
 
     private void CollectAgy(
@@ -233,9 +242,70 @@ public sealed class ExternalConversationTracker
         if (!Directory.Exists(projectsDir))
         {
             _claudeProjectsDirectory = null;
+            _claudeCatalog.Dispose();
             return;
         }
 
+        var candidates = _claudeCatalog.Read(projectsDir, MaxCandidatesPerProvider, cancellationToken)
+            ?? FindClaudeCandidates(projectsDir, hardCutoffUtc, cancellationToken);
+        foreach (var candidate in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (candidate.WriteTicks < hardCutoffUtc.Ticks) continue;
+            var cacheKey = cachePrefix + candidate.Path;
+            _cache.TryGetValue(cacheKey, out var cached);
+            var sameRevision = cached is not null && (candidate.Id == 0 ||
+                (candidate.Id == cached.ClaudeId && candidate.Revision == cached.ClaudeRevision));
+            if (candidate.Id != 0 && sameRevision && cached!.PrimaryStamp == new FileStamp(candidate.Length, candidate.WriteTicks))
+            {
+                activeKeys.Add(cacheKey);
+                EmitCached(cached, now, results, responses, sessions);
+                continue;
+            }
+            try
+            {
+                using var stream = OpenReadShared(candidate.Path);
+                var writeUtc = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
+                var stamp = new FileStamp(stream.Length, writeUtc.Ticks);
+                if (stamp.Length <= 0 || writeUtc < hardCutoffUtc) continue;
+
+                activeKeys.Add(cacheKey);
+                if (sameRevision && cached!.PrimaryStamp == stamp)
+                {
+                    EmitCached(cached, now, results, responses, sessions);
+                    continue;
+                }
+
+                var keepHead = cached is not null && (candidate.Id == 0 || cached.ClaudeId == candidate.Id)
+                    && (stamp.Length > cached.PrimaryStamp.Length || (sameRevision && stamp.Length == cached.PrimaryStamp.Length));
+                var parsed = ParseClaudeSession(
+                    Path.GetFileNameWithoutExtension(candidate.Path),
+                    stream,
+                    stamp.Length,
+                    writeUtc,
+                    keepHead ? cached!.CachedTitle : null,
+                    keepHead ? cached!.CachedProject : null,
+                    keepHead ? cached!.CachedModel : null,
+                    now,
+                    out var nextTitle,
+                    out var nextProject,
+                    out var nextModel,
+                    out var nextSamples);
+                _cache[cacheKey] = new CachedEntry(stamp, default, default, nextTitle, nextProject, nextModel, nextSamples, parsed)
+                    { ClaudeId = candidate.Id, ClaudeRevision = candidate.Revision };
+                EmitParsed(parsed, nextSamples, now, results, responses, sessions);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+            }
+        }
+    }
+
+    // Network shares and volumes without a readable NTFS journal retain bounded polling.
+    private IReadOnlyList<ClaudeLogFile> FindClaudeCandidates(
+        string projectsDir, DateTime hardCutoffUtc, CancellationToken cancellationToken)
+    {
+        const string cachePrefix = "claude:";
         var firstScan = !string.Equals(_claudeProjectsDirectory, projectsDir, StringComparison.OrdinalIgnoreCase);
         _claudeProjectsDirectory = projectsDir;
         _claudeMetadataPartition ^= 1;
@@ -243,7 +313,7 @@ public sealed class ExternalConversationTracker
             .Where(key => key.StartsWith(cachePrefix, StringComparison.Ordinal))
             .Select(key => key[cachePrefix.Length..])
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var candidates = new List<(string Path, long WriteTicks)>();
+        var candidates = new List<ClaudeLogFile>();
         foreach (var dir in EnumerateDirectoriesSafe(projectsDir, cancellationToken))
         {
             try
@@ -264,7 +334,7 @@ public sealed class ExternalConversationTracker
 
                     var writeTicks = file.LastWriteTimeUtc.Ticks;
                     if (file.Exists && file.Length > 0 && writeTicks >= hardCutoffUtc.Ticks)
-                        candidates.Add((path, writeTicks));
+                        candidates.Add(new ClaudeLogFile(path, file.Length, writeTicks));
                 }
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -272,45 +342,7 @@ public sealed class ExternalConversationTracker
             }
         }
 
-        foreach (var candidate in candidates.OrderByDescending(c => c.WriteTicks).Take(MaxCandidatesPerProvider))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                using var stream = OpenReadShared(candidate.Path);
-                var writeUtc = File.GetLastWriteTimeUtc(stream.SafeFileHandle);
-                var stamp = new FileStamp(stream.Length, writeUtc.Ticks);
-                if (stamp.Length <= 0 || writeUtc < hardCutoffUtc) continue;
-
-                var cacheKey = cachePrefix + candidate.Path;
-                activeKeys.Add(cacheKey);
-                if (_cache.TryGetValue(cacheKey, out var cached) && cached.PrimaryStamp == stamp)
-                {
-                    EmitCached(cached, now, results, responses, sessions);
-                    continue;
-                }
-
-                var keepHead = cached is not null && stamp.Length >= cached.PrimaryStamp.Length;
-                var parsed = ParseClaudeSession(
-                    Path.GetFileNameWithoutExtension(candidate.Path),
-                    stream,
-                    stamp.Length,
-                    writeUtc,
-                    keepHead ? cached!.CachedTitle : null,
-                    keepHead ? cached!.CachedProject : null,
-                    keepHead ? cached!.CachedModel : null,
-                    now,
-                    out var nextTitle,
-                    out var nextProject,
-                    out var nextModel,
-                    out var nextSamples);
-                _cache[cacheKey] = new CachedEntry(stamp, default, default, nextTitle, nextProject, nextModel, nextSamples, parsed);
-                EmitParsed(parsed, nextSamples, now, results, responses, sessions);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-            }
-        }
+        return candidates.OrderByDescending(c => c.WriteTicks).Take(MaxCandidatesPerProvider).ToArray();
     }
 
     private static void EmitCached(
@@ -1532,7 +1564,11 @@ public sealed class ExternalConversationTracker
         string? CachedProject,
         string? CachedModel,
         IReadOnlyList<CodexResponseSample> CachedSamples,
-        CachedTurnData? Turn);
+        CachedTurnData? Turn)
+    {
+        public ulong ClaudeId { get; init; }
+        public long ClaudeRevision { get; init; }
+    }
 
     private sealed record CachedTurnData(
         string ProviderId,
