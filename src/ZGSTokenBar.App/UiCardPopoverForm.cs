@@ -3,42 +3,67 @@ using ZGSTokenBar.Core;
 
 namespace ZGSTokenBar.App;
 
-/// <summary>
-/// The shared hover-card window: graphite <see cref="UiTokens.CardSurface"/> body with a hairline and a
-/// pointer tail, placed against a bar anchor, never activated. Subclasses only size and draw the body.
-/// </summary>
 internal abstract class UiCardPopoverForm : Form
 {
     protected const int LogicalTailSize = 8;
-    private const int LogicalGap = 3;
-    private const int ToolWindowStyle = 0x00000080;
+    private const int EntranceDurationMs = 130;
+    private const int ExitDurationMs = 90;
+    private const int ToolWindowStyle = 0x80;
     private const int NoActivateStyle = 0x08000000;
     private const int WmMouseActivate = 0x0021;
     private const int MouseActivateNoActivate = 3;
+    private readonly System.Windows.Forms.Timer _entranceTimer = new() { Interval = 16 };
+    private System.Windows.Forms.Timer? _exitTimer;
+    private DateTime _entranceStarted;
+    private Point _entranceLocation, _exitStartLocation, _exitLocation;
+    private double _exitStartOpacity;
+    private bool _animateMotion;
+    private bool _reassertEntrance;
 
-    private PopoverTailSide _tailSide = PopoverTailSide.Bottom;
-    private float _tailOffset;
-    protected float UiScale { get; private set; } = 1;
-
-    protected UiCardPopoverForm(string title)
+    protected UiCardPopoverForm(float initialTailOffset)
     {
+        TailOffset = initialTailOffset;
         AutoScaleMode = AutoScaleMode.None;
-        BackColor = UiTokens.CardSurface;
         FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        DoubleBuffered = true;
+        _entranceTimer.Tick += (_, _) => AdvanceEntrance();
+    }
+
+    protected void ConfigureCardWindow(string title)
+    {
+        BackColor = UiTokens.CardSurface;
         MaximizeBox = false;
         MinimizeBox = false;
         ShowIcon = false;
-        ShowInTaskbar = false;
-        StartPosition = FormStartPosition.Manual;
         Text = title;
-        TopMost = true;
-        DoubleBuffered = true;
-        SetStyle(ControlStyles.AllPaintingInWmPaint
-            | ControlStyles.UserPaint
-            | ControlStyles.OptimizedDoubleBuffer
-            | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
+            | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
     }
 
+    protected PopoverTailSide TailSide { get; set; } = PopoverTailSide.Bottom;
+    protected float TailOffset { get; set; }
+    protected float UiScale { get; set; } = 1;
+    protected Point RestingLocation { get; set; }
+    protected bool IsEntering => _entranceTimer.Enabled;
+    internal DateTime ExitStarted { get; private set; }
+    internal bool IsClosing => _exitTimer?.Enabled == true;
+    protected QuotaBackgroundTheme BackgroundTheme { get; set; } = QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette);
+    protected virtual Color ThemeSurface => UiTokens.CardSurface;
+
+    internal void ApplyTheme(QuotaBackgroundTheme theme)
+    {
+        BackgroundTheme = theme;
+        BackColor = ThemeSurface;
+        Invalidate();
+    }
+
+    protected static void DrawUntrimmedText(Graphics graphics, string text, Font font, Brush brush, RectangleF bounds,
+        StringAlignment alignment) => UiPaint.Text(graphics, text, font, brush, bounds, alignment, ellipsis: false);
+
+    protected abstract SizeF LogicalBodySize { get; }
     protected override bool ShowWithoutActivation => true;
 
     protected override CreateParams CreateParams
@@ -51,89 +76,6 @@ internal abstract class UiCardPopoverForm : Form
         }
     }
 
-    /// <summary>Logical (96-dpi) body size for the current content.</summary>
-    protected abstract SizeF LogicalBodySize { get; }
-
-    protected abstract void DrawBody(Graphics graphics, RectangleF body);
-
-    protected RectangleF BodyBounds()
-    {
-        var size = LogicalBodySize;
-        return TaskbarPopoverMath.BodyBounds(_tailSide, (int)Math.Ceiling(size.Width), (int)Math.Ceiling(size.Height), LogicalTailSize);
-    }
-
-    /// <summary>Place (or re-place) the card against <paramref name="anchorScreen"/> and show it.</summary>
-    protected void ShowAt(BarForm owner, Rectangle anchorScreen, float scale)
-    {
-        UiScale = Math.Max(1, scale);
-        var size = LogicalBodySize;
-        var placement = TaskbarMiniPopoverMath.Place(
-            anchorScreen,
-            new Size(Scale(size.Width), Scale(size.Height)),
-            Scale(LogicalTailSize),
-            Scale(LogicalGap),
-            Screen.FromRectangle(anchorScreen).WorkingArea);
-        _tailSide = placement.TailSide;
-        _tailOffset = placement.TailOffset / UiScale;
-        if (ClientSize != placement.WindowSize) ClientSize = placement.WindowSize;
-        UpdateWindowRegion();
-        Invalidate();
-        if (!Visible) this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-        if (!TaskbarPlacement.ShowAt(Handle, placement.Location, placement.WindowSize)) Location = placement.Location;
-    }
-
-    /// <summary>Re-measure after the content changed while the card stays where it is.</summary>
-    protected void Relayout()
-    {
-        var size = LogicalBodySize;
-        var body = TaskbarPopoverMath.BodyBounds(_tailSide, (int)Math.Ceiling(size.Width), (int)Math.Ceiling(size.Height), LogicalTailSize);
-        var window = new Size(
-            Scale(_tailSide is PopoverTailSide.Left or PopoverTailSide.Right ? body.Width + LogicalTailSize : body.Width),
-            Scale(_tailSide is PopoverTailSide.Top or PopoverTailSide.Bottom ? body.Height + LogicalTailSize : body.Height));
-        if (_tailSide == PopoverTailSide.Bottom && Visible && window.Height != ClientSize.Height)
-        {
-            // Grow upwards so the tail keeps touching the anchor.
-            Top -= window.Height - ClientSize.Height;
-        }
-        if (ClientSize != window) ClientSize = window;
-        UpdateWindowRegion();
-        Invalidate();
-    }
-
-    /// <summary>Offscreen render of the card exactly as it paints (bottom tail, centred).</summary>
-    internal Bitmap RenderCard(int dpi)
-    {
-        UiScale = Math.Max(1, dpi / 96f);
-        _tailSide = PopoverTailSide.Bottom;
-        var size = LogicalBodySize;
-        _tailOffset = size.Width / 2f;
-        ClientSize = new Size(Scale(size.Width), Scale(size.Height + LogicalTailSize));
-        CreateControl();
-        UpdateWindowRegion();
-        var bitmap = new Bitmap(ClientSize.Width, ClientSize.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
-        DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
-        return bitmap;
-    }
-
-    protected PointF ToLogical(Point client) => new(client.X / UiScale, client.Y / UiScale);
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        var graphics = e.Graphics;
-        UiPaint.PrepareQuality(graphics);
-        graphics.ScaleTransform(UiScale, UiScale);
-        var body = BodyBounds();
-        UiPaint.TailedSurface(graphics, body, TailPoints(body), UiTokens.CardSurface, UiTokens.Hairline, UiTokens.RadiusPanel);
-        DrawBody(graphics, body);
-    }
-
-    protected override void OnResize(EventArgs e)
-    {
-        base.OnResize(e);
-        UpdateWindowRegion();
-    }
-
     protected override void WndProc(ref Message message)
     {
         if (message.Msg == WmMouseActivate)
@@ -144,9 +86,137 @@ internal abstract class UiCardPopoverForm : Form
         base.WndProc(ref message);
     }
 
-    private PointF[] TailPoints(RectangleF body) => TaskbarPopoverMath.TailPoints(_tailSide, body, _tailOffset, LogicalTailSize);
+    protected bool BeginShow(bool animate)
+    {
+        var wasVisible = Visible;
+        _exitTimer?.Stop();
+        _animateMotion = animate;
+        return wasVisible;
+    }
 
-    private void UpdateWindowRegion()
+    protected void ShowAtAnchor(BarForm owner, Rectangle anchor, bool wasVisible)
+    {
+        var body = LogicalBodySize;
+        var placement = TaskbarMiniPopoverMath.Place(anchor, new Size(Scale(body.Width), Scale(body.Height)),
+            Scale(LogicalTailSize), Scale(3), Screen.FromRectangle(anchor).WorkingArea);
+        TailSide = placement.TailSide;
+        TailOffset = placement.TailOffset / UiScale;
+        ClientSize = placement.WindowSize;
+        RestingLocation = placement.Location;
+        UpdateWindowRegion();
+        Invalidate();
+
+        StopEntrance();
+        if (!wasVisible && _animateMotion)
+        {
+            ShowEntrance(owner, placement.WindowSize, reassertPosition: true);
+            return;
+        }
+        Opacity = 1;
+        if (!wasVisible) this.ShowPopover(BarForm.PopoverOwnerFor(owner));
+        MoveTo(RestingLocation, placement.WindowSize);
+    }
+
+    protected void ShowEntrance(BarForm owner, Size size, bool reassertPosition)
+    {
+        _reassertEntrance = reassertPosition;
+        _entranceLocation = TaskbarPopoverMath.OffsetFromAnchor(RestingLocation, TailSide, Scale(3));
+        _entranceStarted = DateTime.UtcNow;
+        Opacity = .01;
+        Location = _entranceLocation;
+        this.ShowPopover(BarForm.PopoverOwnerFor(owner));
+        if (!TaskbarPlacement.ShowAt(Handle, _entranceLocation, size) && reassertPosition) Location = _entranceLocation;
+        _entranceTimer.Start();
+    }
+
+    protected void StopEntrance() => _entranceTimer.Stop();
+
+    protected void HideWithMotion()
+    {
+        StopEntrance();
+        if (!Visible || IsClosing) return;
+        if (!_animateMotion)
+        {
+            Opacity = 1;
+            Hide();
+            return;
+        }
+        _exitStartLocation = Location;
+        _exitLocation = TaskbarPopoverMath.OffsetFromAnchor(Location, TailSide, Scale(2));
+        _exitStartOpacity = Opacity;
+        ExitStarted = DateTime.UtcNow;
+        if (_exitTimer is null)
+        {
+            _exitTimer = new System.Windows.Forms.Timer { Interval = 16 };
+            _exitTimer.Tick += (_, _) => AdvanceExit();
+        }
+        _exitTimer.Start();
+    }
+
+    private void AdvanceEntrance()
+    {
+        var progress = Math.Clamp((DateTime.UtcNow - _entranceStarted).TotalMilliseconds / EntranceDurationMs, 0, 1);
+        var eased = TaskbarPopoverMath.EntranceEase(progress);
+        Opacity = TaskbarPopoverMath.FadeIn(.01, eased);
+        MoveTo(TaskbarPopoverMath.Interpolate(_entranceLocation, RestingLocation, eased), ClientSize);
+        if (progress < 1) return;
+        StopEntrance();
+        Opacity = 1;
+        if (_reassertEntrance) MoveTo(RestingLocation, ClientSize);
+    }
+
+    private void AdvanceExit()
+    {
+        var progress = Math.Clamp((DateTime.UtcNow - ExitStarted).TotalMilliseconds / ExitDurationMs, 0, 1);
+        var eased = TaskbarPopoverMath.ExitEase(progress);
+        Opacity = TaskbarPopoverMath.FadeOut(_exitStartOpacity, eased);
+        MoveTo(TaskbarPopoverMath.Interpolate(_exitStartLocation, _exitLocation, eased), ClientSize);
+        if (progress < 1) return;
+        _exitTimer!.Stop();
+        Opacity = 1;
+        Hide();
+    }
+
+    private void MoveTo(Point location, Size size)
+    {
+        if (!TaskbarPlacement.ShowAt(Handle, location, size)) Location = location;
+    }
+
+    protected RectangleF BodyBounds()
+    {
+        var size = LogicalBodySize;
+        return TaskbarPopoverMath.BodyBounds(TailSide, size.Width, size.Height, LogicalTailSize);
+    }
+
+    protected PointF[] TailPoints(RectangleF body) => TaskbarPopoverMath.TailPoints(TailSide, body, TailOffset, LogicalTailSize);
+    protected new int Scale(float value) => Math.Max(1, (int)Math.Round(value * UiScale));
+
+    protected void PaintCardSurface(Graphics graphics, RectangleF body, Color? surface = null, Color? border = null)
+    {
+        UiPaint.PrepareQuality(graphics);
+        graphics.ScaleTransform(UiScale, UiScale);
+        UiPaint.TailedSurface(graphics, body, TailPoints(body), surface ?? UiTokens.CardSurface,
+            border ?? UiTokens.Hairline, UiTokens.RadiusPanel);
+    }
+
+    protected abstract void DrawPopover(Graphics graphics, RectangleF body);
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        DrawPopover(e.Graphics, BodyBounds());
+    }
+
+    protected virtual void UpdateBodyLayout() { }
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        UpdateBodyLayout();
+        UpdateWindowRegion();
+    }
+
+    protected void UpdateWindowRegion()
     {
         if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
         var body = BodyBounds();
@@ -163,5 +233,13 @@ internal abstract class UiCardPopoverForm : Form
         Region = next;
     }
 
-    protected new int Scale(float value) => Math.Max(1, (int)Math.Round(value * UiScale));
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _entranceTimer.Dispose();
+            _exitTimer?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
 }

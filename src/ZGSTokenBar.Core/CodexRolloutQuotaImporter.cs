@@ -34,7 +34,7 @@ public static class CodexRolloutQuotaImporter
 {
     internal const int MaximumFiles = 64;
     internal const int MaximumDiscoveryFiles = MaximumFiles * 4;
-    internal const int MaximumLineBytes = 256 * 1024;
+    internal const int MaximumLineBytes = CodexJsonlReader.MaximumLineBytes;
     internal const long MaximumBytesPerFile = 8L * 1024 * 1024;
     internal const long MaximumTotalBytes = 64L * 1024 * 1024;
     internal static readonly TimeSpan CandidateFileAge = TimeSpan.FromHours(3);
@@ -472,88 +472,22 @@ public static class CodexRolloutQuotaImporter
         string sourceKey,
         CancellationToken cancellationToken)
     {
-        using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            64 * 1024,
-            FileOptions.SequentialScan);
-        var start = Math.Max(0, stream.Length - byteLimit);
-        stream.Seek(start, SeekOrigin.Begin);
-        var discardPartialLine = start > 0;
-        var readBuffer = new byte[64 * 1024];
-        using var lineBuffer = new MemoryStream(Math.Min(MaximumLineBytes, 64 * 1024));
-        var lineOversized = false;
-        long bytesRead = 0;
-        var parsedLines = 0;
-        var oversizedLines = 0;
+        using var stream = CodexJsonlReader.Open(path);
+        stream.Position = Math.Max(0, stream.Length - byteLimit);
         var events = new List<CodexRolloutRateLimitEvent>();
-
-        while (bytesRead < byteLimit)
+        var scan = CodexJsonlReader.Read(stream, byteLimit, discardFirst: stream.Position > 0, includeFinal: true, line =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var requested = (int)Math.Min(readBuffer.Length, byteLimit - bytesRead);
-            var count = stream.Read(readBuffer, 0, requested);
-            if (count <= 0) break;
-            bytesRead += count;
-            for (var index = 0; index < count; index++)
-            {
-                var value = readBuffer[index];
-                if (value == (byte)'\n')
-                {
-                    if (discardPartialLine)
-                    {
-                        discardPartialLine = false;
-                    }
-                    else if (lineOversized)
-                    {
-                        oversizedLines++;
-                    }
-                    else if (lineBuffer.Length > 0)
-                    {
-                        parsedLines++;
-                        ParseBufferedLine(lineBuffer, sourceKey, events);
-                    }
-                    lineBuffer.SetLength(0);
-                    lineOversized = false;
-                    continue;
-                }
-
-                if (discardPartialLine || lineOversized) continue;
-                if (lineBuffer.Length >= MaximumLineBytes)
-                {
-                    lineBuffer.SetLength(0);
-                    lineOversized = true;
-                    continue;
-                }
-                lineBuffer.WriteByte(value);
-            }
-        }
-
-        if (!discardPartialLine)
-        {
-            if (lineOversized)
-            {
-                oversizedLines++;
-            }
-            else if (lineBuffer.Length > 0)
-            {
-                parsedLines++;
-                ParseBufferedLine(lineBuffer, sourceKey, events);
-            }
-        }
-
-        return new FileScanResult(events, bytesRead, parsedLines, oversizedLines);
+            ParseBufferedLine(line, sourceKey, events);
+            return true;
+        }, cancellationToken);
+        return new FileScanResult(events, scan.BytesRead, scan.ParsedLines, scan.OversizedLines);
     }
 
     private static void ParseBufferedLine(
-        MemoryStream lineBuffer,
+        ReadOnlySpan<byte> span,
         string sourceKey,
         ICollection<CodexRolloutRateLimitEvent> events)
     {
-        var span = lineBuffer.GetBuffer().AsSpan(0, (int)lineBuffer.Length);
-        if (span.Length > 0 && span[^1] == (byte)'\r') span = span[..^1];
         if (span.Length == 0
             || span.IndexOf("\"token_count\""u8) < 0
             || span.IndexOf("\"rate_limits\""u8) < 0)

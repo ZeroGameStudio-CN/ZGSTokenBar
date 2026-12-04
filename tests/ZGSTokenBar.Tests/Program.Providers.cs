@@ -37,6 +37,26 @@ internal partial class Program
         Equal(DateTimeOffset.Parse("2026-07-20T00:01:00Z"), usage.FableWeekResetsAt, "Fable weekly reset");
     }
 
+    static void TestProcessFrameWireFormat()
+    {
+        var protocol = new ZGSTokenBar.Transport.ProcessFrameProtocol("invalid length", "frame too large");
+        var strings = (System.Text.Json.Serialization.Metadata.JsonTypeInfo<string>)JsonSerializerOptions.Default.GetTypeInfo(typeof(string));
+        using var wire = new MemoryStream();
+        protocol.WriteAsync(wire, "x", strings, CancellationToken.None).AsTask().GetAwaiter().GetResult();
+        Check(wire.ToArray().SequenceEqual(new byte[] { 3, 0, 0, 0, 34, 120, 34 }), "Wire uses a little-endian byte count and UTF-8 JSON.");
+        wire.Position = 0;
+        Equal("x", protocol.ReadElementAsync(wire, CancellationToken.None).AsTask().GetAwaiter().GetResult().GetString(), "Captured wire payload");
+        foreach (var bytes in new byte[][] { [], [3, 0], [3, 0, 0, 0, 34] })
+        {
+            using var truncated = new MemoryStream(bytes);
+            Throws<EndOfStreamException>(() => protocol.ReadAsync(truncated, strings, CancellationToken.None).AsTask().GetAwaiter().GetResult(),
+                "A truncated process frame retains its EOF contract.");
+        }
+        using var invalid = new MemoryStream(new byte[] { 255, 255, 255, 127 });
+        Throws<InvalidDataException>(() => protocol.ReadElementAsync(invalid, CancellationToken.None).AsTask().GetAwaiter().GetResult(),
+            "An oversized frame is rejected before the payload is read.");
+    }
+
     static void TestAiGatewayObserverPlugin()
     {
         var now = DateTimeOffset.Parse("2026-08-29T08:00:00Z", CultureInfo.InvariantCulture);
@@ -442,7 +462,7 @@ internal partial class Program
             var proxy = manager.LoadProcessPlugins(credentialBroker).OfType<ProcessPluginProxy>().Single();
             try
             {
-                Equal("1.2.4", proxy.Manifest.Version, "package advertises the patched-runtime local-discovery version");
+                Equal("1.2.5", proxy.Manifest.Version, "package advertises the shared frame protocol implementation");
                 Equal("DeepSeek Harness", proxy.Manifest.DisplayName, "package advertises the Harness provider name");
                 Equal(2, proxy.Manifest.Capabilities.Count, "package declares balance and local-discovery capabilities");
                 Equal(true, proxy.Manifest.Capabilities.Contains("balance"), "package declares generic balance data");

@@ -197,7 +197,7 @@ internal sealed record CodexForkBaselineRequest(
 
 public sealed class CodexTokenUsageReader
 {
-    internal const int MaximumLineBytes = 256 * 1024;
+    internal const int MaximumLineBytes = CodexJsonlReader.MaximumLineBytes;
     internal const int InitialTailBytes = 256 * 1024;
     internal const int MaximumTailProbeBytes = 8 * 1024 * 1024;
     internal const int MaximumCandidateFiles = 4096;
@@ -1205,75 +1205,17 @@ public sealed class CodexTokenUsageReader
         DateTimeOffset now,
         CancellationToken cancellationToken)
     {
-        using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            64 * 1024,
-            FileOptions.SequentialScan);
-        end = Math.Min(end, stream.Length);
-        start = Math.Clamp(start, 0, end);
-        stream.Seek(start, SeekOrigin.Begin);
-        var readBuffer = new byte[64 * 1024];
-        using var lineBuffer = new MemoryStream(Math.Min(MaximumLineBytes, 64 * 1024));
-        var lineOversized = false;
-        long bytesRead = 0;
-        var lastCompleteLineOffset = start;
-
-        while (start + bytesRead < end)
+        var scan = CodexJsonlReader.ReadRange(path, start, end, discardFirst: false, includeFinal: false, line =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var requested = (int)Math.Min(readBuffer.Length, end - start - bytesRead);
-            var count = stream.Read(readBuffer, 0, requested);
-            if (count <= 0) break;
-            bytesRead += count;
-            for (var index = 0; index < count; index++)
+            if (line.IndexOf("\"token_count\""u8) >= 0
+                || line.IndexOf("\"session_meta\""u8) >= 0
+                || line.IndexOf("\"turn_context\""u8) >= 0)
             {
-                var value = readBuffer[index];
-                if (value == (byte)'\n')
-                {
-                    if (!lineOversized && lineBuffer.Length > 0)
-                    {
-                        ParseSpendBufferedLine(lineBuffer, state, dailyUsage, now);
-                    }
-                    lineBuffer.SetLength(0);
-                    lineOversized = false;
-                    lastCompleteLineOffset = start + bytesRead - count + index + 1;
-                }
-                else if (!lineOversized)
-                {
-                    if (lineBuffer.Length >= MaximumLineBytes)
-                    {
-                        lineBuffer.SetLength(0);
-                        lineOversized = true;
-                    }
-                    else
-                    {
-                        lineBuffer.WriteByte(value);
-                    }
-                }
+                ProcessSpendLine(Encoding.UTF8.GetString(line), state, dailyUsage, now);
             }
-        }
-
-        return lastCompleteLineOffset;
-    }
-
-    private static void ParseSpendBufferedLine(
-        MemoryStream lineBuffer,
-        SpendScanState state,
-        ICollection<CodexDailyModelUsage> dailyUsage,
-        DateTimeOffset now)
-    {
-        var span = lineBuffer.GetBuffer().AsSpan(0, (int)lineBuffer.Length);
-        if (span.Length > 0 && span[^1] == (byte)'\r') span = span[..^1];
-        if (span.IndexOf("\"token_count\""u8) < 0
-            && span.IndexOf("\"session_meta\""u8) < 0
-            && span.IndexOf("\"turn_context\""u8) < 0)
-        {
-            return;
-        }
-        ProcessSpendLine(Encoding.UTF8.GetString(span), state, dailyUsage, now);
+            return true;
+        }, cancellationToken);
+        return scan.LastCompleteOffset;
     }
 
     private static void ProcessSpendLine(
@@ -1842,58 +1784,12 @@ public sealed class CodexTokenUsageReader
         bool discardPartialLine,
         CancellationToken cancellationToken)
     {
-        using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            64 * 1024,
-            FileOptions.SequentialScan);
-        end = Math.Min(end, stream.Length);
-        start = Math.Clamp(start, 0, end);
-        stream.Seek(start, SeekOrigin.Begin);
-        var readBuffer = new byte[64 * 1024];
-        using var lineBuffer = new MemoryStream(Math.Min(MaximumLineBytes, 64 * 1024));
-        var lineOversized = false;
         var events = new List<CodexTokenUsageEvent>();
-        long bytesRead = 0;
-
-        while (start + bytesRead < end)
+        CodexJsonlReader.ReadRange(path, start, end, discardPartialLine, includeFinal: true, line =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var requested = (int)Math.Min(readBuffer.Length, end - start - bytesRead);
-            var count = stream.Read(readBuffer, 0, requested);
-            if (count <= 0) break;
-            bytesRead += count;
-            for (var index = 0; index < count; index++)
-            {
-                var value = readBuffer[index];
-                if (value == (byte)'\n')
-                {
-                    if (discardPartialLine) discardPartialLine = false;
-                    else if (!lineOversized && lineBuffer.Length > 0) ParseBufferedLine(lineBuffer, events);
-                    lineBuffer.SetLength(0);
-                    lineOversized = false;
-                }
-                else if (!discardPartialLine && !lineOversized)
-                {
-                    if (lineBuffer.Length >= MaximumLineBytes)
-                    {
-                        lineBuffer.SetLength(0);
-                        lineOversized = true;
-                    }
-                    else
-                    {
-                        lineBuffer.WriteByte(value);
-                    }
-                }
-            }
-        }
-
-        if (!discardPartialLine && !lineOversized && lineBuffer.Length > 0)
-        {
-            ParseBufferedLine(lineBuffer, events);
-        }
+            if (ParseTokenLine(line) is { } item) events.Add(item);
+            return true;
+        }, cancellationToken);
         return events;
     }
 
@@ -1902,71 +1798,21 @@ public sealed class CodexTokenUsageReader
         DateTimeOffset latestAllowed,
         CancellationToken cancellationToken)
     {
-        using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            64 * 1024,
-            FileOptions.SequentialScan);
-        var readBuffer = new byte[64 * 1024];
-        using var lineBuffer = new MemoryStream(Math.Min(MaximumLineBytes, 64 * 1024));
-        var lineOversized = false;
-
-        while (true)
+        using var stream = CodexJsonlReader.Open(path);
+        CodexTokenUsageEvent? first = null;
+        CodexJsonlReader.Read(stream, long.MaxValue, discardFirst: false, includeFinal: true, line =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var count = stream.Read(readBuffer, 0, readBuffer.Length);
-            if (count <= 0) break;
-            for (var index = 0; index < count; index++)
-            {
-                var value = readBuffer[index];
-                if (value == (byte)'\n')
-                {
-                    if (!lineOversized && lineBuffer.Length > 0
-                        && ParseBufferedLine(lineBuffer) is { } item
-                        && item.CapturedAt <= latestAllowed)
-                    {
-                        return item;
-                    }
-                    lineBuffer.SetLength(0);
-                    lineOversized = false;
-                }
-                else if (!lineOversized)
-                {
-                    if (lineBuffer.Length >= MaximumLineBytes)
-                    {
-                        lineBuffer.SetLength(0);
-                        lineOversized = true;
-                    }
-                    else
-                    {
-                        lineBuffer.WriteByte(value);
-                    }
-                }
-            }
-        }
-
-        return !lineOversized && lineBuffer.Length > 0
-            && ParseBufferedLine(lineBuffer) is { } final
-            && final.CapturedAt <= latestAllowed
-                ? final
-                : null;
+            if (ParseTokenLine(line) is not { } item || item.CapturedAt > latestAllowed) return true;
+            first = item;
+            return false;
+        }, cancellationToken);
+        return first;
     }
 
-    private static void ParseBufferedLine(
-        MemoryStream lineBuffer,
-        ICollection<CodexTokenUsageEvent> events)
+    private static CodexTokenUsageEvent? ParseTokenLine(ReadOnlySpan<byte> line)
     {
-        if (ParseBufferedLine(lineBuffer) is { } item) events.Add(item);
-    }
-
-    private static CodexTokenUsageEvent? ParseBufferedLine(MemoryStream lineBuffer)
-    {
-        var span = lineBuffer.GetBuffer().AsSpan(0, (int)lineBuffer.Length);
-        if (span.Length > 0 && span[^1] == (byte)'\r') span = span[..^1];
-        if (span.IndexOf("\"token_count\""u8) < 0) return null;
-        return TryParseLine(Encoding.UTF8.GetString(span), out var item) ? item : null;
+        if (line.IndexOf("\"token_count\""u8) < 0) return null;
+        return TryParseLine(Encoding.UTF8.GetString(line), out var item) ? item : null;
     }
 
     private static DateTimeOffset? TryReadFirstTimestamp(string path, CancellationToken cancellationToken)

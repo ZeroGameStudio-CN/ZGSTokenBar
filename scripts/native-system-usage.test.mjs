@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 import { readPartialType } from './source-files.mjs';
 
+const cardWindow = fs.readFileSync('src/ZGSTokenBar.App/UiCardPopoverForm.cs', 'utf8');
 const read = (path) => fs.readFileSync(path, 'utf8');
 const sampler = read('src/ZGSTokenBar.App/SystemUsageSampler.cs');
 const bar = readPartialType('src/ZGSTokenBar.App/BarForm.cs');
@@ -49,9 +50,11 @@ test('system usage follows the existing delayed hover and temporary pin lifecycl
   assert.match(bar, /ShowSystemUsagePopover\(pinned: false\)/);
   assert.match(bar, /TogglePinnedSystemUsagePopover/);
   assert.match(bar, /MonitorSimplePopover\(_systemUsagePopover,[\s\S]*?HideSystemUsagePopover, cursor, mouseDown, escapeDown, now\)/);
-  assert.match(popover, /ShowWithoutActivation => true/);
-  assert.match(popover, /ToolWindowStyle \| NoActivateStyle/);
-  assert.match(popover, /TaskbarMiniPopoverMath\.Place/);
+  assert.match(popover, /class SystemUsagePopoverForm : UiCardPopoverForm/);
+  assert.match(popover, /ShowAtAnchor\(owner, anchorScreen, wasVisible\)/);
+  assert.match(cardWindow, /ShowWithoutActivation => true/);
+  assert.match(cardWindow, /ToolWindowStyle \| NoActivateStyle/);
+  assert.match(cardWindow, /TaskbarMiniPopoverMath\.Place/);
 });
 
 test('process-heavy details are sampled only for hover or pin and rendered as a compact Top 5 table', () => {

@@ -18,14 +18,14 @@ internal sealed partial class QuotaPopoverForm
         using var titleBrush = new SolidBrush(UiPalette.Slate100);
         using var mutedBrush = new SolidBrush(UiPalette.Slate400);
         using var valueBrush = new SolidBrush(Sub2ApiPoolStatusColor(pool.Status));
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Card.DisplayLabel,
             _titleFont,
             titleBrush,
             new RectangleF(x + 44, y + 8, body.Width - 118, 14),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiPool,
             _subtitleFont,
@@ -34,12 +34,12 @@ internal sealed partial class QuotaPopoverForm
             StringAlignment.Near);
 
         var statusBounds = new RectangleF(body.Right - 62, y + 9, 50, 16);
-        using var statusFill = new SolidBrush(_backgroundTheme.QuotaGroup);
+        using var statusFill = new SolidBrush(BackgroundTheme.QuotaGroup);
         using var statusBorder = new Pen(UiPalette.Slate600, 1);
         using var statusPath = RoundedRectangle(statusBounds, 5);
         graphics.FillPath(statusFill, statusPath);
         graphics.DrawPath(statusBorder, statusPath);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiPoolStatus(pool.Status),
             _statusFont,
@@ -47,35 +47,35 @@ internal sealed partial class QuotaPopoverForm
             statusBounds,
             StringAlignment.Center);
 
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiPoolAvailableAccounts(pool),
             _valueFont,
             valueBrush,
             new RectangleF(x + 12, y + 42, body.Width - 24, 23),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiPoolFreeConcurrency(pool),
             _detailFont,
             mutedBrush,
             new RectangleF(x + 12, y + 76, body.Width - 24, 18),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiPoolIssues(pool),
             _detailFont,
             mutedBrush,
             new RectangleF(x + 12, y + 94, body.Width - 24, 18),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiPoolUpdatedShort(pool.ObservedAt),
             _subtitleFont,
             mutedBrush,
             new RectangleF(x + 12, y + 112, 108, 10),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Pinned ? _text.ClosePinnedHint : _text.PinHint,
             _subtitleFont,
@@ -96,14 +96,14 @@ internal sealed partial class QuotaPopoverForm
         using var titleBrush = new SolidBrush(UiPalette.Slate100);
         using var mutedBrush = new SolidBrush(UiPalette.Slate400);
         using var valueBrush = new SolidBrush(Sub2ApiUsageStatusColor(usage.Status));
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Card.DisplayLabel,
             _titleFont,
             titleBrush,
             new RectangleF(x + 44, y + 8, body.Width - 118, 14),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiUsage,
             _subtitleFont,
@@ -112,12 +112,12 @@ internal sealed partial class QuotaPopoverForm
             StringAlignment.Near);
 
         var statusBounds = new RectangleF(body.Right - 62, y + 9, 50, 16);
-        using var statusFill = new SolidBrush(_backgroundTheme.QuotaGroup);
+        using var statusFill = new SolidBrush(BackgroundTheme.QuotaGroup);
         using var statusBorder = new Pen(UiPalette.Slate600, 1);
         using var statusPath = RoundedRectangle(statusBounds, 5);
         graphics.FillPath(statusFill, statusPath);
         graphics.DrawPath(statusBorder, statusPath);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiUsageStatus(usage.Status),
             _statusFont,
@@ -125,21 +125,21 @@ internal sealed partial class QuotaPopoverForm
             statusBounds,
             StringAlignment.Center);
 
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiUsageTodayTokens(usage),
             _valueFont,
             valueBrush,
             new RectangleF(x + 12, y + 42, body.Width - 24, 23),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiUsageTotalTokens(usage),
             _detailFont,
             mutedBrush,
             new RectangleF(x + 12, y + 76, body.Width - 24, 18),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiUsageRequests(usage),
             _detailFont,
@@ -148,14 +148,14 @@ internal sealed partial class QuotaPopoverForm
             StringAlignment.Near);
         if (content.Card.Sub2ApiPool is { } pool)
         {
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiUsagePool(pool),
                 _subtitleFont,
                 mutedBrush,
                 new RectangleF(x + 12, y + 112, body.Width - 24, 10),
                 StringAlignment.Near);
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiUsageUpdatedShort(usage.ObservedAt),
                 _subtitleFont,
@@ -165,7 +165,7 @@ internal sealed partial class QuotaPopoverForm
         }
         else
         {
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiUsageUpdatedShort(usage.ObservedAt),
                 _subtitleFont,
@@ -173,7 +173,7 @@ internal sealed partial class QuotaPopoverForm
                 new RectangleF(x + 12, y + 112, 108, 10),
                 StringAlignment.Near);
         }
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Pinned ? _text.ClosePinnedHint : _text.PinHint,
             _subtitleFont,
@@ -196,14 +196,14 @@ internal sealed partial class QuotaPopoverForm
         using var titleBrush = new SolidBrush(UiPalette.Slate100);
         using var mutedBrush = new SolidBrush(UiPalette.Slate400);
         using var valueBrush = new SolidBrush(Sub2ApiQuotaStatusColor(quota.Status));
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Card.DisplayLabel,
             _titleFont,
             titleBrush,
             new RectangleF(x + 44, y + 8, body.Width - 118, 14),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuota,
             _subtitleFont,
@@ -212,12 +212,12 @@ internal sealed partial class QuotaPopoverForm
             StringAlignment.Near);
 
         var statusBounds = new RectangleF(body.Right - 62, y + 9, 50, 16);
-        using var statusFill = new SolidBrush(_backgroundTheme.QuotaGroup);
+        using var statusFill = new SolidBrush(BackgroundTheme.QuotaGroup);
         using var statusBorder = new Pen(UiPalette.Slate600, 1);
         using var statusPath = RoundedRectangle(statusBounds, 5);
         graphics.FillPath(statusFill, statusPath);
         graphics.DrawPath(statusBorder, statusPath);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaStatus(quota.Status),
             _statusFont,
@@ -225,14 +225,14 @@ internal sealed partial class QuotaPopoverForm
             statusBounds,
             StringAlignment.Center);
 
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaHeadline(preferred),
             _valueFont,
             valueBrush,
             new RectangleF(x + 12, y + 42, body.Width - 24, 23),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaWindowDetails(preferred),
             _detailFont,
@@ -241,7 +241,7 @@ internal sealed partial class QuotaPopoverForm
             StringAlignment.Near);
         if (other is not null)
         {
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiQuotaWindowDetails(other),
                 _detailFont,
@@ -252,7 +252,7 @@ internal sealed partial class QuotaPopoverForm
         var poolRowY = other is null ? y + 94 : y + 130;
         if (content.Card.Sub2ApiUsage is { } usage)
         {
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiQuotaProxyTokens(usage),
                 _subtitleFont,
@@ -262,7 +262,7 @@ internal sealed partial class QuotaPopoverForm
         }
         if (content.Card.Sub2ApiPool is { } pool)
         {
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiUsagePool(pool),
                 _subtitleFont,
@@ -270,14 +270,14 @@ internal sealed partial class QuotaPopoverForm
                 new RectangleF(x + 12, poolRowY, body.Width - 24, 10),
                 StringAlignment.Near);
         }
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaUpdatedShort(quota.ObservedAt),
             _subtitleFont,
             mutedBrush,
             new RectangleF(x + 12, y + 148, 108, 10),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Pinned ? _text.ClosePinnedHint : _text.PinHint,
             _subtitleFont,
@@ -302,14 +302,14 @@ internal sealed partial class QuotaPopoverForm
         using var titleBrush = new SolidBrush(UiPalette.Slate100);
         using var mutedBrush = new SolidBrush(UiPalette.Slate400);
         using var valueBrush = new SolidBrush(Sub2ApiQuotaStatusColor(availability.Status));
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Card.DisplayLabel,
             _titleFont,
             titleBrush,
             new RectangleF(x + 44, y + 8, body.Width - 118, 14),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiAccountAvailability,
             _subtitleFont,
@@ -318,12 +318,12 @@ internal sealed partial class QuotaPopoverForm
             StringAlignment.Near);
 
         var statusBounds = new RectangleF(body.Right - 62, y + 9, 50, 16);
-        using var statusFill = new SolidBrush(_backgroundTheme.QuotaGroup);
+        using var statusFill = new SolidBrush(BackgroundTheme.QuotaGroup);
         using var statusBorder = new Pen(UiPalette.Slate600, 1);
         using var statusPath = RoundedRectangle(statusBounds, 5);
         graphics.FillPath(statusFill, statusPath);
         graphics.DrawPath(statusBorder, statusPath);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaStatus(availability.Status),
             _statusFont,
@@ -331,14 +331,14 @@ internal sealed partial class QuotaPopoverForm
             statusBounds,
             StringAlignment.Center);
 
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiAccountAvailabilityHeadline(availability),
             _valueFont,
             valueBrush,
             new RectangleF(x + 12, y + 42, body.Width - 24, 20),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiAccountAvailabilityCoverage(availability),
             _subtitleFont,
@@ -358,14 +358,14 @@ internal sealed partial class QuotaPopoverForm
                 ? QuotaColorScale.ForRemaining(remaining)
                 : UiPalette.Slate400;
             using var accountBrush = new SolidBrush(accountColor);
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiAccountAvailabilitySlot(account.Slot),
                 _subtitleFont,
                 mutedBrush,
                 new RectangleF(rowX, rowY, 20, 12),
                 StringAlignment.Near);
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiAccountAvailabilityPercent(account),
                 _metricFont,
@@ -388,7 +388,7 @@ internal sealed partial class QuotaPopoverForm
         var poolRowY = progressRailY + (includeProgressRail ? 14 : 0);
         if (content.Card.Sub2ApiPool is { } pool)
         {
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiUsagePool(pool),
                 _subtitleFont,
@@ -397,14 +397,14 @@ internal sealed partial class QuotaPopoverForm
                 StringAlignment.Near);
         }
         var footerY = poolRowY + 18;
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaUpdatedShort(availability.ObservedAt),
             _subtitleFont,
             mutedBrush,
             new RectangleF(x + 12, footerY, 108, 10),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Pinned ? _text.ClosePinnedHint : _text.PinHint,
             _subtitleFont,
@@ -426,14 +426,14 @@ internal sealed partial class QuotaPopoverForm
         using var titleBrush = new SolidBrush(UiPalette.Slate100);
         using var mutedBrush = new SolidBrush(UiPalette.Slate400);
         using var valueBrush = new SolidBrush(Sub2ApiQuotaStatusColor(status));
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Card.DisplayLabel,
             _titleFont,
             titleBrush,
             new RectangleF(x + 44, y + 8, body.Width - 118, 14),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuota,
             _subtitleFont,
@@ -442,12 +442,12 @@ internal sealed partial class QuotaPopoverForm
             StringAlignment.Near);
 
         var statusBounds = new RectangleF(body.Right - 62, y + 9, 50, 16);
-        using var statusFill = new SolidBrush(_backgroundTheme.QuotaGroup);
+        using var statusFill = new SolidBrush(BackgroundTheme.QuotaGroup);
         using var statusBorder = new Pen(UiPalette.Slate600, 1);
         using var statusPath = RoundedRectangle(statusBounds, 5);
         graphics.FillPath(statusFill, statusPath);
         graphics.DrawPath(statusBorder, statusPath);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaStatus(status),
             _statusFont,
@@ -455,7 +455,7 @@ internal sealed partial class QuotaPopoverForm
             statusBounds,
             StringAlignment.Center);
 
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiLegacyQuotaHeadline(legacy),
             _valueFont,
@@ -467,7 +467,7 @@ internal sealed partial class QuotaPopoverForm
             new RectangleF(x + 12, y + 68, body.Width - 24, 5),
             legacy.RemainingPercent,
             valueBrush.Color);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiLegacyQuotaDetails(legacy),
             _detailFont,
@@ -478,7 +478,7 @@ internal sealed partial class QuotaPopoverForm
         var poolRowY = y + 112;
         if (content.Card.Sub2ApiPool is { } pool)
         {
-            DrawString(
+            UiPaint.Text(
                 graphics,
                 _text.Sub2ApiUsagePool(pool),
                 _subtitleFont,
@@ -487,14 +487,14 @@ internal sealed partial class QuotaPopoverForm
                 StringAlignment.Near);
         }
         var footerY = content.Card.Sub2ApiPool is null ? y + 112 : y + 130;
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaUpdatedShort(content.Card.Sub2ApiQuota?.ObservedAt),
             _subtitleFont,
             mutedBrush,
             new RectangleF(x + 12, footerY, 108, 10),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Pinned ? _text.ClosePinnedHint : _text.PinHint,
             _subtitleFont,
@@ -514,14 +514,14 @@ internal sealed partial class QuotaPopoverForm
         using var titleBrush = new SolidBrush(UiPalette.Slate100);
         using var mutedBrush = new SolidBrush(UiPalette.Slate400);
         using var valueBrush = new SolidBrush(Sub2ApiQuotaStatusColor(Sub2ApiQuotaStatus.Unavailable));
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Card.DisplayLabel,
             _titleFont,
             titleBrush,
             new RectangleF(x + 44, y + 8, body.Width - 118, 14),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiAccountAvailability,
             _subtitleFont,
@@ -530,12 +530,12 @@ internal sealed partial class QuotaPopoverForm
             StringAlignment.Near);
 
         var statusBounds = new RectangleF(body.Right - 62, y + 9, 50, 16);
-        using var statusFill = new SolidBrush(_backgroundTheme.QuotaGroup);
+        using var statusFill = new SolidBrush(BackgroundTheme.QuotaGroup);
         using var statusBorder = new Pen(UiPalette.Slate600, 1);
         using var statusPath = RoundedRectangle(statusBounds, 5);
         graphics.FillPath(statusFill, statusPath);
         graphics.DrawPath(statusBorder, statusPath);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaStatus(Sub2ApiQuotaStatus.Unavailable),
             _statusFont,
@@ -543,21 +543,21 @@ internal sealed partial class QuotaPopoverForm
             statusBounds,
             StringAlignment.Center);
 
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiUnavailable,
             _valueFont,
             valueBrush,
             new RectangleF(x + 12, y + 42, body.Width - 24, 23),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             _text.Sub2ApiQuotaUpdatedShort(null),
             _detailFont,
             mutedBrush,
             new RectangleF(x + 12, y + 78, body.Width - 24, 18),
             StringAlignment.Near);
-        DrawString(
+        UiPaint.Text(
             graphics,
             content.Pinned ? _text.ClosePinnedHint : _text.PinHint,
             _subtitleFont,

@@ -1,13 +1,13 @@
-using System.Buffers.Binary;
 using System.Text.Json;
 using ZGSTokenBar.PluginSdk;
+using ZGSTokenBar.Transport;
 
 namespace ZGSTokenBar.Plugin.AiGatewayObserver;
 
 internal static class PluginIdentity
 {
     public const string Id = "zgstokenbar.provider.ai-gateway";
-    public const string Version = "1.2.4";
+    public const string Version = "1.2.5";
 }
 
 internal sealed class AiGatewayObserverPlugin : IDisposable
@@ -206,6 +206,8 @@ internal sealed class AiGatewayObserverPlugin : IDisposable
 
 public static class Program
 {
+    private static readonly ProcessFrameProtocol Frames = new("Plugin frame is invalid.", "Plugin frame exceeds the limit.");
+
     public static Task<int> Main() => RunAsync(
         Console.OpenStandardInput(),
         Console.OpenStandardOutput(),
@@ -222,7 +224,7 @@ public static class Program
             ApiRequestEnvelope? request;
             try
             {
-                request = await PluginFrameProtocol.ReadAsync(
+                request = await Frames.ReadAsync(
                     input,
                     ApiJsonContext.Default.ApiRequestEnvelope,
                     cancellationToken);
@@ -289,7 +291,7 @@ public static class Program
                     new PluginError("internal", "Plugin request failed.", true));
             }
 
-            await PluginFrameProtocol.WriteAsync(
+            await Frames.WriteAsync(
                 output,
                 response,
                 ApiJsonContext.Default.ApiResponseEnvelope,
@@ -388,56 +390,4 @@ internal sealed class PluginRequestException : Exception
 
     public string Code { get; }
     public bool Retryable { get; }
-}
-
-internal static class PluginFrameProtocol
-{
-    public static async ValueTask<T?> ReadAsync<T>(
-        Stream stream,
-        System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo,
-        CancellationToken cancellationToken)
-    {
-        var lengthBytes = new byte[4];
-        await ReadExactAsync(stream, lengthBytes, cancellationToken);
-        var length = BinaryPrimitives.ReadInt32LittleEndian(lengthBytes);
-        if (length is <= 0 or > ZgsHostApi.MaximumFrameBytes)
-        {
-            throw new InvalidDataException("Plugin frame is invalid.");
-        }
-        var payload = new byte[length];
-        await ReadExactAsync(stream, payload, cancellationToken);
-        return JsonSerializer.Deserialize(payload, typeInfo);
-    }
-
-    public static async ValueTask WriteAsync<T>(
-        Stream stream,
-        T value,
-        System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo,
-        CancellationToken cancellationToken)
-    {
-        var payload = JsonSerializer.SerializeToUtf8Bytes(value, typeInfo);
-        if (payload.Length is <= 0 or > ZgsHostApi.MaximumFrameBytes)
-        {
-            throw new InvalidDataException("Plugin frame exceeds the limit.");
-        }
-        var length = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(length, payload.Length);
-        await stream.WriteAsync(length, cancellationToken);
-        await stream.WriteAsync(payload, cancellationToken);
-        await stream.FlushAsync(cancellationToken);
-    }
-
-    private static async ValueTask ReadExactAsync(
-        Stream stream,
-        Memory<byte> buffer,
-        CancellationToken cancellationToken)
-    {
-        var offset = 0;
-        while (offset < buffer.Length)
-        {
-            var read = await stream.ReadAsync(buffer[offset..], cancellationToken);
-            if (read == 0) throw new EndOfStreamException();
-            offset += read;
-        }
-    }
 }
