@@ -26,19 +26,12 @@ internal sealed record SystemUsagePopoverContent(SystemUsageSnapshot Snapshot, b
 
 internal sealed record TokenCacheStats(long? TodayRead, long? TodayWrite, double? TodayHitPercent, double? TotalHitPercent);
 
-internal sealed class SystemUsagePopoverForm : Form
+internal sealed class SystemUsagePopoverForm : UiCardPopoverForm
 {
     internal const int LogicalBodyWidth = 300;
     internal const int LiveRateBodyWidth = 640;
     internal const int LogicalBodyHeight = 352;
     private const int LiveRateBodyHeight = 258;
-    private const int LogicalTailSize = 8;
-    private const int LogicalGap = 3;
-    private const int ToolWindowStyle = 0x00000080;
-    private const int NoActivateStyle = 0x08000000;
-    private const int WmMouseActivate = 0x0021;
-    private const int MouseActivateNoActivate = 3;
-    private const int ExitDurationMs = 90;
 
     private readonly Font _titleFont = new("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _subtitleFont = new("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -72,8 +65,6 @@ internal sealed class SystemUsagePopoverForm : Form
     private static readonly Color SendAccent = Color.FromArgb(167, 150, 248);
     private static readonly Image OpenAiLogo = BarForm.LoadEmbeddedImage("ZGSTokenBar.App.Assets.openai-official-ios-icon.png");
     private readonly AlignedStringFormats _textFormats = new();
-    private readonly System.Windows.Forms.Timer _entranceTimer = new() { Interval = 16 };
-    private readonly System.Windows.Forms.Timer _exitTimer = new() { Interval = 16 };
     private SystemUsagePopoverContent? _content;
     private MetricRow[] _metrics = [];
     private ProcessRow[] _processes = [];
@@ -148,58 +139,10 @@ internal sealed class SystemUsagePopoverForm : Form
     private const int SessionHeaderHeight = 30;
     private const int SessionHeaderWithModelStripHeight = 51;
     private NativeText _text = NativeText.For("zh-CN");
-    private PopoverTailSide _tailSide = PopoverTailSide.Bottom;
-    private float _tailOffset = LogicalBodyWidth / 2f;
-    private float _scale = 1;
-    private DateTime _entranceStarted;
-    private Point _entranceLocation;
-    private Point _restingLocation;
-    private DateTime _exitStarted;
-    private Point _exitStartLocation;
-    private Point _exitLocation;
-    private double _exitStartOpacity = 1;
-    private bool _animateMotion;
-    private QuotaBackgroundTheme _backgroundTheme = QuotaBackgroundPalette.Resolve(
-        AppSettings.DefaultBackgroundPalette);
 
-    public SystemUsagePopoverForm()
+    public SystemUsagePopoverForm() : base(LogicalBodyWidth / 2f)
     {
-        _entranceTimer.Tick += (_, _) => AdvanceEntrance();
-        _exitTimer.Tick += (_, _) => AdvanceExit();
-        AutoScaleMode = AutoScaleMode.None;
-        BackColor = UiTokens.CardSurface;
-        FormBorderStyle = FormBorderStyle.None;
-        MaximizeBox = false;
-        MinimizeBox = false;
-        ShowIcon = false;
-        ShowInTaskbar = false;
-        StartPosition = FormStartPosition.Manual;
-        Text = _text.SystemUsageTitle;
-        TopMost = true;
-        DoubleBuffered = true;
-        SetStyle(ControlStyles.AllPaintingInWmPaint
-            | ControlStyles.UserPaint
-            | ControlStyles.OptimizedDoubleBuffer
-            | ControlStyles.ResizeRedraw, true);
-    }
-
-    protected override bool ShowWithoutActivation => true;
-
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var parameters = base.CreateParams;
-            parameters.ExStyle |= ToolWindowStyle | NoActivateStyle;
-            return parameters;
-        }
-    }
-
-    internal void ApplyTheme(QuotaBackgroundTheme theme)
-    {
-        _backgroundTheme = theme;
-        BackColor = UiTokens.CardSurface;
-        Invalidate();
+        ConfigureCardWindow(_text.SystemUsageTitle);
     }
 
     public void UpdateContent(SystemUsagePopoverContent content, NativeText text)
@@ -689,46 +632,12 @@ internal sealed class SystemUsagePopoverForm : Form
         float scale,
         bool animateEntrance)
     {
-        var wasVisible = Visible;
-        _exitTimer.Stop();
-        _animateMotion = animateEntrance;
+        var wasVisible = BeginShow(animateEntrance);
         if (!wasVisible) ResetSessionInteractionState();
         UpdateContent(content, text);
-        _scale = Math.Max(1, scale);
+        UiScale = Math.Max(1, scale);
 
-        var bodySize = new Size(Scale(_logicalBodyWidth), Scale(_logicalBodyHeight));
-        var placement = TaskbarMiniPopoverMath.Place(
-            anchorScreen,
-            bodySize,
-            Scale(LogicalTailSize),
-            Scale(LogicalGap),
-            Screen.FromRectangle(anchorScreen).WorkingArea);
-        _tailSide = placement.TailSide;
-        _tailOffset = placement.TailOffset / _scale;
-        ClientSize = placement.WindowSize;
-        _restingLocation = placement.Location;
-        UpdateWindowRegion();
-        Invalidate();
-
-        _entranceTimer.Stop();
-        if (!wasVisible && animateEntrance)
-        {
-            _entranceLocation = TaskbarPopoverMath.OffsetFromAnchor(
-                _restingLocation,
-                _tailSide,
-                Math.Max(1, Scale(3)));
-            _entranceStarted = DateTime.UtcNow;
-            Opacity = .01;
-            Location = _entranceLocation;
-            this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-            if (!TaskbarPlacement.ShowAt(Handle, _entranceLocation, placement.WindowSize)) Location = _entranceLocation;
-            _entranceTimer.Start();
-            return;
-        }
-
-        Opacity = 1;
-        if (!wasVisible) this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-        if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, placement.WindowSize)) Location = _restingLocation;
+        ShowAtAnchor(owner, anchorScreen, wasVisible);
     }
 
     internal Bitmap RenderForTest(
@@ -738,11 +647,11 @@ internal sealed class SystemUsagePopoverForm : Form
         int dpi)
     {
         UpdateContent(content, text);
-        _backgroundTheme = theme;
+        BackgroundTheme = theme;
         BackColor = content.LiveRates ? GraphitePopoverSurface : UiTokens.CardSurface;
-        _scale = Math.Max(1, dpi / 96f);
-        _tailSide = PopoverTailSide.Bottom;
-        _tailOffset = _logicalBodyWidth / 2f;
+        UiScale = Math.Max(1, dpi / 96f);
+        TailSide = PopoverTailSide.Bottom;
+        TailOffset = _logicalBodyWidth / 2f;
         var size = new Size(Scale(_logicalBodyWidth), Scale(_logicalBodyHeight + LogicalTailSize));
         ClientSize = size;
         CreateControl();
@@ -759,8 +668,6 @@ internal sealed class SystemUsagePopoverForm : Form
         }
         return bitmap;
     }
-
-    internal bool IsClosing => _exitTimer.Enabled;
 
     private void ClearModelHover()
     {
@@ -788,63 +695,20 @@ internal sealed class SystemUsagePopoverForm : Form
     {
         CancelScrollbarDrag();
         ClearModelHover();
-        _entranceTimer.Stop();
-        if (!Visible || IsClosing) return;
-        if (!_animateMotion)
-        {
-            Opacity = 1;
-            Hide();
-            return;
-        }
-
-        _exitStartLocation = Location;
-        _exitLocation = TaskbarPopoverMath.OffsetFromAnchor(
-            Location,
-            _tailSide,
-            Math.Max(1, Scale(2)));
-        _exitStartOpacity = Opacity;
-        _exitStarted = DateTime.UtcNow;
-        _exitTimer.Start();
+        HideWithMotion();
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    protected override void DrawPopover(Graphics graphics, RectangleF body)
     {
-        base.OnPaint(e);
-        var graphics = e.Graphics;
-        UiPaint.PrepareQuality(graphics);
-        graphics.ScaleTransform(_scale, _scale);
-
-        var body = BodyBounds();
         var liveRates = _content?.LiveRates == true;
-        UiPaint.TailedSurface(
-            graphics,
-            body,
-            TailPoints(body),
-            liveRates ? GraphitePopoverSurface : UiTokens.CardSurface,
-            liveRates ? GraphitePopoverBorder : UiTokens.Hairline,
-            UiTokens.RadiusPanel);
+        PaintCardSurface(graphics, body, liveRates ? GraphitePopoverSurface : UiTokens.CardSurface,
+            liveRates ? GraphitePopoverBorder : UiTokens.Hairline);
         if (liveRates)
         {
             using var topSheen = new Pen(GraphiteTopSpecular, 1f);
             graphics.DrawLine(topSheen, body.X + UiTokens.RadiusPanel, body.Y + 0.6f, body.Right - UiTokens.RadiusPanel, body.Y + 0.6f);
         }
         DrawContent(graphics, body);
-    }
-
-    protected override void OnResize(EventArgs e)
-    {
-        base.OnResize(e);
-        UpdateWindowRegion();
-    }
-
-    protected override void WndProc(ref Message message)
-    {
-        if (message.Msg == WmMouseActivate)
-        {
-            message.Result = MouseActivateNoActivate;
-            return;
-        }
-        base.WndProc(ref message);
     }
 
     internal bool SelectActivityGrainAtLogicalPoint(PointF logicalPoint)
@@ -1145,19 +1009,19 @@ internal sealed class SystemUsagePopoverForm : Form
         var deltaY = nextWindowHeight - ClientSize.Height;
         var nextSize = new Size(Scale(_logicalBodyWidth), nextWindowHeight);
         ClientSize = nextSize;
-        if (_tailSide == PopoverTailSide.Bottom)
+        if (TailSide == PopoverTailSide.Bottom)
         {
-            _restingLocation = new Point(_restingLocation.X, _restingLocation.Y - deltaY);
-            if (Visible && !_entranceTimer.Enabled && !_exitTimer.Enabled)
+            RestingLocation = new Point(RestingLocation.X, RestingLocation.Y - deltaY);
+            if (Visible && !IsEntering && !IsClosing)
             {
-                if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, nextSize))
-                    Location = _restingLocation;
+                if (!TaskbarPlacement.ShowAt(Handle, RestingLocation, nextSize))
+                    Location = RestingLocation;
             }
         }
-        else if (Visible && !_entranceTimer.Enabled && !_exitTimer.Enabled)
+        else if (Visible && !IsEntering && !IsClosing)
         {
-            if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, nextSize))
-                Location = _restingLocation;
+            if (!TaskbarPlacement.ShowAt(Handle, RestingLocation, nextSize))
+                Location = RestingLocation;
         }
         UpdateWindowRegion();
     }
@@ -1276,14 +1140,14 @@ internal sealed class SystemUsagePopoverForm : Form
     {
         base.OnMouseWheel(e);
         if (e.Delta == 0) return;
-        ScrollSessionsByWheelDelta(e.Delta, new PointF(e.X / _scale, e.Y / _scale));
+        ScrollSessionsByWheelDelta(e.Delta, new PointF(e.X / UiScale, e.Y / UiScale));
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
-        var point = new PointF(e.X / _scale, e.Y / _scale);
+        var point = new PointF(e.X / UiScale, e.Y / UiScale);
         if (!SelectActivityGrainAtLogicalPoint(point)
             && !SelectBreakdownPeriodAtLogicalPoint(point)
             && !SelectModelFilterAtLogicalPoint(point)
@@ -1296,7 +1160,7 @@ internal sealed class SystemUsagePopoverForm : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        var point = new PointF(e.X / _scale, e.Y / _scale);
+        var point = new PointF(e.X / UiScale, e.Y / UiScale);
         if (UpdateScrollbarDrag(point, (e.Button & MouseButtons.Left) != 0)) return;
         if (UpdateScopePillDrag(point, (e.Button & MouseButtons.Left) != 0)) return;
         UpdateHoverAtLogicalPoint(point);
@@ -1306,7 +1170,7 @@ internal sealed class SystemUsagePopoverForm : Form
     {
         base.OnMouseUp(e);
         if (e.Button != MouseButtons.Left) return;
-        var point = new PointF(e.X / _scale, e.Y / _scale);
+        var point = new PointF(e.X / UiScale, e.Y / UiScale);
         if (_scrollbarDragging)
         {
             CompleteScrollbarInteraction(point);
@@ -1349,7 +1213,7 @@ internal sealed class SystemUsagePopoverForm : Form
             using (var stateBrush = new SolidBrush(statusColor))
                 graphics.FillEllipse(stateBrush, body.X + 14f, body.Y + 15f, 5f, 5f);
             var titleW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(Text, _titleFont).Width) + 2f, 64f, 128f);
-            DrawString(graphics, Text, _titleFont, heroBrush,
+            UiPaint.Text(graphics, Text, _titleFont, heroBrush,
                 new RectangleF(body.X + 24, body.Y + 9, titleW, 17), StringAlignment.Near);
             var pinLabel = _text.SystemUsagePopoverSubtitle(content.Pinned);
             var pinTextW = Math.Min(104f, (float)Math.Ceiling(graphics.MeasureString(pinLabel, _subtitleFont).Width) + 2f);
@@ -1357,7 +1221,7 @@ internal sealed class SystemUsagePopoverForm : Form
             DrawScopePills(graphics, body, body.X + 24f + titleW + 8f, pinTextX - 18f, heroBrush, muted, dimBrush);
             UiIcons.Pin(graphics, new RectangleF(pinTextX - 12f, body.Y + 13f, 9f, 9f),
                 content.Pinned ? GraphitePrimaryText : GraphiteMutedText);
-            DrawString(graphics, pinLabel, _subtitleFont, content.Pinned ? primary : dimBrush,
+            UiPaint.Text(graphics, pinLabel, _subtitleFont, content.Pinned ? primary : dimBrush,
                 new RectangleF(pinTextX, body.Y + 11f, pinTextW, 13f), StringAlignment.Far);
             graphics.DrawLine(divider, body.X + 12f, body.Y + 33f, body.Right - 12f, body.Y + 33f);
 
@@ -1367,10 +1231,10 @@ internal sealed class SystemUsagePopoverForm : Form
         else
         {
             _scopePillTargets.Clear();
-            DrawString(graphics, Text, _titleFont, primary,
+            UiPaint.Text(graphics, Text, _titleFont, primary,
                 new RectangleF(body.X + 16, body.Y + 12, 120, 18), StringAlignment.Near);
         }
-        DrawString(graphics, _text.SystemUsagePopoverSubtitle(content.Pinned), _subtitleFont, muted,
+        UiPaint.Text(graphics, _text.SystemUsagePopoverSubtitle(content.Pinned), _subtitleFont, muted,
             new RectangleF(body.Right - 96, body.Y + 15, 80, 14), StringAlignment.Far);
 
         for (var index = 0; index < _metrics.Length; index++)
@@ -1381,7 +1245,7 @@ internal sealed class SystemUsagePopoverForm : Form
         }
 
         graphics.DrawLine(divider, body.X + 16, body.Y + 204, body.Right - 16, body.Y + 204);
-        DrawString(graphics, _text.SystemUsageTopProcesses, _subtitleFont, muted,
+        UiPaint.Text(graphics, _text.SystemUsageTopProcesses, _subtitleFont, muted,
             new RectangleF(body.X + 16, body.Y + 216, 124, 14), StringAlignment.Near);
         DrawProcessValues(graphics, body, body.Y + 216, _subtitleFont, muted,
             _text.SystemUsageCpu, _text.SystemUsageMemory, _text.SystemUsageGpu);
@@ -1398,7 +1262,7 @@ internal sealed class SystemUsagePopoverForm : Form
             using var emptyBorder = new Pen(UiPalette.Slate500.WithAlpha(28), 1);
             graphics.FillPath(emptyFill, emptyPath);
             graphics.DrawPath(emptyBorder, emptyPath);
-            DrawString(graphics, _text.SystemUsageTopProcessesUnavailable, _detailFont, muted,
+            UiPaint.Text(graphics, _text.SystemUsageTopProcessesUnavailable, _detailFont, muted,
                 emptyBounds, StringAlignment.Center);
         }
         else
@@ -1409,7 +1273,7 @@ internal sealed class SystemUsagePopoverForm : Form
             }
         }
 
-        DrawString(graphics, _capturedAt, _subtitleFont, muted,
+        UiPaint.Text(graphics, _capturedAt, _subtitleFont, muted,
             new RectangleF(body.X + 16, body.Bottom - 18, body.Width - 32, 12), StringAlignment.Near);
     }
 
@@ -1433,7 +1297,7 @@ internal sealed class SystemUsagePopoverForm : Form
         var dy = 0f;
         RectangleF At(float x, float y, float width, float height) => new(body.X + x, body.Y + y + dy, width, height);
         void TextAt(string value, Font font, Brush brush, float x, float y, float width, float height,
-            StringAlignment align = StringAlignment.Near) => DrawString(graphics, value, font, brush, At(x, y, width, height), align);
+            StringAlignment align = StringAlignment.Near) => UiPaint.Text(graphics, value, font, brush, At(x, y, width, height), align);
         const float leftWidth = 300f;
         const float rightX = 300f;
         var rightWidth = Math.Max(120f, body.Width - rightX - 12f);
@@ -1505,7 +1369,7 @@ internal sealed class SystemUsagePopoverForm : Form
             using var chipTextBrush = new SolidBrush(scopedMeasured > 0 ? scopeAccentColor : GraphiteMutedText);
             graphics.FillPath(chipFill, chipPath);
             graphics.DrawPath(chipBorder, chipPath);
-            DrawString(graphics, shareChipText, _subtitleFont, chipTextBrush, chipRect, StringAlignment.Center);
+            UiPaint.Text(graphics, shareChipText, _subtitleFont, chipTextBrush, chipRect, StringAlignment.Center);
         }
 
         _rateBarBounds = At(22, _selectedProviderId is not null ? 94f : 88f, 256, 4.5f);
@@ -1554,7 +1418,7 @@ internal sealed class SystemUsagePopoverForm : Form
             using var badgeTextBrush = new SolidBrush(accent);
             graphics.FillPath(badgeFill, badgePath);
             graphics.DrawPath(badgeBorder, badgePath);
-            DrawString(graphics, badgeText, _subtitleFont, badgeTextBrush, badgeRect, StringAlignment.Center);
+            UiPaint.Text(graphics, badgeText, _subtitleFont, badgeTextBrush, badgeRect, StringAlignment.Center);
         }
         UiPaint.Segmented(graphics, _grainToggleBounds,
             zh ? new[] { "每日", "每周" } : new[] { "Daily", "Weekly" },
@@ -1600,13 +1464,13 @@ internal sealed class SystemUsagePopoverForm : Form
             graphics.DrawLine(innerDivider, midX, _baselineStripBounds.Y + 4f, midX, _baselineStripBounds.Bottom - 4f);
             var dayAvgBrush = grain == TokenActivityGrain.Daily ? hero : primary;
             var weekAvgBrush = grain == TokenActivityGrain.Weekly ? hero : primary;
-            DrawString(graphics, zh ? "日均" : "Day avg", _subtitleFont, dim,
+            UiPaint.Text(graphics, zh ? "日均" : "Day avg", _subtitleFont, dim,
                 new RectangleF(_baselineStripBounds.X + 8f, _baselineStripBounds.Y, 46f, _baselineStripBounds.Height), StringAlignment.Near);
-            DrawString(graphics, NativeText.FormatTokenCount(effectiveActivity.DayAverage), _tableValueFont, dayAvgBrush,
+            UiPaint.Text(graphics, NativeText.FormatTokenCount(effectiveActivity.DayAverage), _tableValueFont, dayAvgBrush,
                 new RectangleF(_baselineStripBounds.X + 54f, _baselineStripBounds.Y, 68f, _baselineStripBounds.Height), StringAlignment.Far);
-            DrawString(graphics, zh ? "周均" : "Wk avg", _subtitleFont, dim,
+            UiPaint.Text(graphics, zh ? "周均" : "Wk avg", _subtitleFont, dim,
                 new RectangleF(midX + 8f, _baselineStripBounds.Y, 46f, _baselineStripBounds.Height), StringAlignment.Near);
-            DrawString(graphics, NativeText.FormatTokenCount(effectiveActivity.WeekAverage), _tableValueFont, weekAvgBrush,
+            UiPaint.Text(graphics, NativeText.FormatTokenCount(effectiveActivity.WeekAverage), _tableValueFont, weekAvgBrush,
                 new RectangleF(midX + 54f, _baselineStripBounds.Y, 68f, _baselineStripBounds.Height), StringAlignment.Far);
         }
         else
@@ -1818,12 +1682,12 @@ internal sealed class SystemUsagePopoverForm : Form
                 var dotAlpha = dragging || active || hovered || item.ActiveToday ? 255 : 120;
                 using var dotBrush = new SolidBrush(Color.FromArgb(dotAlpha, item.Accent));
                 graphics.FillEllipse(dotBrush, bounds.X + 6f, bounds.Y + (pillH - 4.5f) / 2f, 4.5f, 4.5f);
-                DrawString(graphics, item.Label, _subtitleFont, textBrush,
+                UiPaint.Text(graphics, item.Label, _subtitleFont, textBrush,
                     new RectangleF(bounds.X + 13.5f, bounds.Y, bounds.Width - 18f, pillH), StringAlignment.Near);
             }
             else
             {
-                DrawString(graphics, item.Label, _subtitleFont, textBrush, bounds, StringAlignment.Center);
+                UiPaint.Text(graphics, item.Label, _subtitleFont, textBrush, bounds, StringAlignment.Center);
             }
 
             _scopePillTargets.Add((bounds, item.Id, item.Label));
@@ -1913,7 +1777,7 @@ internal sealed class SystemUsagePopoverForm : Form
             graphics.SmoothingMode = itemSmoothing;
 
             var availableTextWidth = Math.Max(1f, Math.Min(textWidth, maxX - (itemX + dotWidth + dotGap)));
-            DrawString(graphics, text, _subtitleFont, muted,
+            UiPaint.Text(graphics, text, _subtitleFont, muted,
                 new RectangleF(itemX + dotWidth + dotGap, y, availableTextWidth, 13f), StringAlignment.Near);
             _rateBreakdownHitTargets.Add((
                 new RectangleF(itemX, y, dotWidth + dotGap + availableTextWidth, 13f),
@@ -2101,9 +1965,9 @@ internal sealed class SystemUsagePopoverForm : Form
 
         var row = _breakdownSummaryBounds;
         var captionW = (float)Math.Ceiling(graphics.MeasureString(periodCaption, _subtitleFont).Width) + 2f;
-        DrawString(graphics, periodCaption, _subtitleFont, muted,
+        UiPaint.Text(graphics, periodCaption, _subtitleFont, muted,
             new RectangleF(row.X, row.Y, captionW, row.Height), StringAlignment.Near);
-        DrawString(graphics, totalText, _metricValueFont, totalTokens > 0 ? hero : dim,
+        UiPaint.Text(graphics, totalText, _metricValueFont, totalTokens > 0 ? hero : dim,
             new RectangleF(row.X + captionW + 5f, row.Y - 0.5f, Math.Max(32f, 132f - captionW), row.Height), StringAlignment.Near);
 
         var cacheCaption = _selectedProviderId is not null
@@ -2112,7 +1976,7 @@ internal sealed class SystemUsagePopoverForm : Form
         var pillW = 64f;
         var pillRect = new RectangleF(row.Right - pillW, row.Y + (row.Height - 15f) / 2f, pillW, 15f);
         var cacheCaptionW = (float)Math.Ceiling(graphics.MeasureString(cacheCaption, _subtitleFont).Width) + 2f;
-        DrawString(graphics, cacheCaption, _subtitleFont, dim,
+        UiPaint.Text(graphics, cacheCaption, _subtitleFont, dim,
             new RectangleF(pillRect.X - 5f - cacheCaptionW, row.Y, cacheCaptionW, row.Height), StringAlignment.Far);
 
         if (compositeHit is { } hit)
@@ -2131,14 +1995,14 @@ internal sealed class SystemUsagePopoverForm : Form
             UiIcons.Cache(graphics, new RectangleF(pillRect.X + 5f, pillRect.Y + 3f, 9f, 9f), cacheColor);
             using (var cacheBrush = new SolidBrush(cacheColor))
             {
-                DrawString(graphics, cacheText, _tableValueFont, cacheBrush,
+                UiPaint.Text(graphics, cacheText, _tableValueFont, cacheBrush,
                     new RectangleF(pillRect.X + 15f, pillRect.Y, pillRect.Width - 19f, pillRect.Height), StringAlignment.Far);
             }
             graphics.SmoothingMode = sm;
         }
         else
         {
-            DrawString(graphics, "—", _subtitleFont, dim, pillRect, StringAlignment.Center);
+            UiPaint.Text(graphics, "—", _subtitleFont, dim, pillRect, StringAlignment.Center);
         }
     }
 
@@ -2282,9 +2146,9 @@ internal sealed class SystemUsagePopoverForm : Form
                         graphics.FillEllipse(dotBrush, drawX, row1Y + 5f, 4.5f, 4.5f);
                     graphics.SmoothingMode = sm;
                 }
-                DrawString(graphics, label, _subtitleFont, muted,
+                UiPaint.Text(graphics, label, _subtitleFont, muted,
                     new RectangleF(drawX + dotLead, row1Y, labelW + 2f, 15f), StringAlignment.Near);
-                DrawString(graphics, value, _tableValueFont, hero,
+                UiPaint.Text(graphics, value, _tableValueFont, hero,
                     new RectangleF(drawX + dotLead + labelW + 3f, row1Y, valW + 4f, 15f), StringAlignment.Near);
             }
 
@@ -2308,14 +2172,14 @@ internal sealed class SystemUsagePopoverForm : Form
             var summary = zh
                 ? $"本周期共 {NativeText.FormatTokenCount(tokens)} · 暂无缓存细分记录"
                 : $"{NativeText.FormatTokenCount(tokens)} in period · no cache split";
-            DrawString(graphics, summary, _subtitleFont, dim, new RectangleF(x, row1Y, w, 15f), StringAlignment.Near);
+            UiPaint.Text(graphics, summary, _subtitleFont, dim, new RectangleF(x, row1Y, w, 15f), StringAlignment.Near);
         }
         else
         {
             var empty = providerId is not null
                 ? (zh ? $"本周期暂无 {ProviderDisplayName(providerId)} 用量" : $"No {ProviderDisplayName(providerId)} usage in this period")
                 : (zh ? "该周期暂无用量" : "No usage in this period");
-            DrawString(graphics, empty, _subtitleFont, dim, new RectangleF(x, row1Y, w, 15f), StringAlignment.Near);
+            UiPaint.Text(graphics, empty, _subtitleFont, dim, new RectangleF(x, row1Y, w, 15f), StringAlignment.Near);
         }
 
         // Row 2: Unified footer line (single-agent share + Back-to-All, or All-scope colored provider legend matching the segmented bar).
@@ -2345,10 +2209,10 @@ internal sealed class SystemUsagePopoverForm : Form
             {
                 contextText = zh ? "仅展示当前 Agent 统计" : "Scoped strictly to selected agent";
             }
-            DrawString(graphics, contextText, _subtitleFont, dim,
+            UiPaint.Text(graphics, contextText, _subtitleFont, dim,
                 new RectangleF(x, row2Y, Math.Max(40f, w - backW - 6f), 15f), StringAlignment.Near);
             using var backBrush = new SolidBrush(backHover ? GraphiteHeroText : accent);
-            DrawString(graphics, backLabel, _subtitleFont, backBrush, _backToAllBounds, StringAlignment.Far);
+            UiPaint.Text(graphics, backLabel, _subtitleFont, backBrush, _backToAllBounds, StringAlignment.Far);
             return;
         }
 
@@ -2356,7 +2220,7 @@ internal sealed class SystemUsagePopoverForm : Form
         var activeShares = shares.Where(s => s.Tokens > 0).Take(4).ToArray();
         if (activeShares.Length == 0)
         {
-            DrawString(graphics, zh ? "全部 Agent 汇总" : "All agents combined", _subtitleFont, dim,
+            UiPaint.Text(graphics, zh ? "全部 Agent 汇总" : "All agents combined", _subtitleFont, dim,
                 new RectangleF(x, row2Y, w, 15f), StringAlignment.Near);
             return;
         }
@@ -2381,7 +2245,7 @@ internal sealed class SystemUsagePopoverForm : Form
             var availTextW = Math.Max(12f, Math.Min(textW, maxLegendRight - (legendX + dotSize + dotGap)));
             using (var dotBrush = new SolidBrush(ProviderAccent(share.ProviderId)))
                 graphics.FillEllipse(dotBrush, legendX, row2Y + 5f, dotSize, dotSize);
-            DrawString(graphics, itemText, _subtitleFont, muted,
+            UiPaint.Text(graphics, itemText, _subtitleFont, muted,
                 new RectangleF(legendX + dotSize + dotGap, row2Y, availTextW, 15f), StringAlignment.Near);
             legendX += dotSize + dotGap + availTextW + (compactPct ? 6f : 9f);
         }
@@ -2393,7 +2257,7 @@ internal sealed class SystemUsagePopoverForm : Form
             var hintW = (float)Math.Ceiling(graphics.MeasureString(dragHint, _subtitleFont).Width) + 2f;
             if (legendX + 4f + hintW <= _breakdownBarBounds.Right)
             {
-                DrawString(graphics, dragHint, _subtitleFont, dim,
+                UiPaint.Text(graphics, dragHint, _subtitleFont, dim,
                     new RectangleF(_breakdownBarBounds.Right - hintW, row2Y, hintW, 15f), StringAlignment.Far);
             }
         }
@@ -2714,7 +2578,7 @@ internal sealed class SystemUsagePopoverForm : Form
         var sortLeft = panel.Right - pad - sortW;
 
         var headingW = Math.Min(panel.Width - pad * 2 - sortW - 60f, (float)Math.Ceiling(graphics.MeasureString(heading, _metricLabelFont).Width) + 2f);
-        DrawString(graphics, heading, _metricLabelFont, hero,
+        UiPaint.Text(graphics, heading, _metricLabelFont, hero,
             new RectangleF(panel.X + pad, panel.Y + 8f, headingW, 15f), StringAlignment.Near);
         var countText = badgeCount.ToString(System.Globalization.CultureInfo.InvariantCulture);
         var countW = Math.Clamp((float)Math.Ceiling(graphics.MeasureString(countText, _subtitleFont).Width) + 10f, 20f, 38f);
@@ -2726,7 +2590,7 @@ internal sealed class SystemUsagePopoverForm : Form
             graphics.FillPath(countFill, countPath);
             graphics.DrawPath(countBorder, countPath);
         }
-        DrawString(graphics, countText, _subtitleFont, primary, countRect, StringAlignment.Center);
+        UiPaint.Text(graphics, countText, _subtitleFont, primary, countRect, StringAlignment.Center);
 
         if (_modelSummary.KnownModelCount > 0)
         {
@@ -2747,11 +2611,11 @@ internal sealed class SystemUsagePopoverForm : Form
                 using var mBorder = new Pen(badgeHovered ? Color.FromArgb(110, badgeAccent) : GraphiteTileBorder, 1f);
                 graphics.FillPath(mFill, mPath);
                 graphics.DrawPath(mBorder, mPath);
-                DrawString(graphics, modelBadgeText, _subtitleFont, badgeHovered ? hero : muted, _modelSummaryBadgeBounds, StringAlignment.Center);
+                UiPaint.Text(graphics, modelBadgeText, _subtitleFont, badgeHovered ? hero : muted, _modelSummaryBadgeBounds, StringAlignment.Center);
             }
         }
 
-        DrawString(graphics, sortHint, _subtitleFont, dim,
+        UiPaint.Text(graphics, sortHint, _subtitleFont, dim,
             new RectangleF(sortLeft, panel.Y + 9f, sortW, 13f), StringAlignment.Far);
 
         using var rowDivider = new Pen(GraphiteDivider, 1f);
@@ -2762,7 +2626,7 @@ internal sealed class SystemUsagePopoverForm : Form
             var emptyText = _selectedProviderId is { } emptyScope
                 ? (zh ? $"当前无活跃 {ProviderDisplayName(emptyScope)} 会话" : $"No active {ProviderDisplayName(emptyScope)} chats")
                 : (zh ? "暂无会话读数" : "No chat data yet");
-            DrawString(graphics, emptyText, _detailFont, dim,
+            UiPaint.Text(graphics, emptyText, _detailFont, dim,
                 new RectangleF(panel.X + pad, panel.Y + SessionHeaderHeight + 16f, panel.Width - pad * 2, 18f), StringAlignment.Center);
             return;
         }
@@ -2883,7 +2747,7 @@ internal sealed class SystemUsagePopoverForm : Form
                 speedBrush = dim;
                 speedFont = _subtitleFont;
             }
-            DrawString(graphics, speed, speedFont, speedBrush,
+            UiPaint.Text(graphics, speed, speedFont, speedBrush,
                 new RectangleF(speedLeft, top + 2f, speedWidth, 16f), StringAlignment.Far);
 
             // Line 2: model · effort on left; only present metadata on right (omit absent first-token latency).
@@ -2899,7 +2763,7 @@ internal sealed class SystemUsagePopoverForm : Form
                 var segW = 12f + tw;
                 var segX = cursorRight - segW;
                 UiIcons.Tokens(graphics, new RectangleF(segX, metricsTop + 2f, 9.5f, 9.5f), GraphiteMutedText);
-                DrawString(graphics, totalText, _subtitleFont, muted,
+                UiPaint.Text(graphics, totalText, _subtitleFont, muted,
                     new RectangleF(segX + 11.5f, metricsTop, tw, 13f), StringAlignment.Near);
                 cursorRight = segX - 8f;
             }
@@ -2912,7 +2776,7 @@ internal sealed class SystemUsagePopoverForm : Form
                 var segX = cursorRight - segW;
                 var cacheCol = cacheHit >= 95 ? RecordedAccent : GraphiteSecondaryText;
                 UiIcons.Cache(graphics, new RectangleF(segX, metricsTop + 2f, 9.5f, 9.5f), cacheCol);
-                DrawString(graphics, cacheText, _subtitleFont, cacheHit >= 95 ? cacheHiBrush : muted,
+                UiPaint.Text(graphics, cacheText, _subtitleFont, cacheHit >= 95 ? cacheHiBrush : muted,
                     new RectangleF(segX + 11.5f, metricsTop, cw, 13f), StringAlignment.Near);
                 cursorRight = segX - 8f;
             }
@@ -2926,7 +2790,7 @@ internal sealed class SystemUsagePopoverForm : Form
                 var segW = 12f + fw;
                 var segX = cursorRight - segW;
                 UiIcons.Clock(graphics, new RectangleF(segX, metricsTop + 2f, 9.5f, 9.5f), GraphiteMutedText);
-                DrawString(graphics, firstText, _subtitleFont, muted,
+                UiPaint.Text(graphics, firstText, _subtitleFont, muted,
                     new RectangleF(segX + 11.5f, metricsTop, fw, 13f), StringAlignment.Near);
                 cursorRight = segX - 8f;
             }
@@ -2977,11 +2841,11 @@ internal sealed class SystemUsagePopoverForm : Form
                 : $"Showing {visibleCount}/{totalScopeCount}";
         }
         var shownWidth = Math.Max(80f, liveX - 14f - (panel.X + pad));
-        DrawString(graphics, shownLabel, _subtitleFont, dim,
+        UiPaint.Text(graphics, shownLabel, _subtitleFont, dim,
             new RectangleF(panel.X + pad, footY + 2f, shownWidth, 15f), StringAlignment.Near);
         using (var liveDotBrush = new SolidBrush(ProviderAccent(ExternalProviderTokenLedger.CodexProviderId)))
             graphics.FillEllipse(liveDotBrush, liveX - 8f, footY + 7.5f, 4.5f, 4.5f);
-        DrawString(graphics, liveLabel, _subtitleFont, dim,
+        UiPaint.Text(graphics, liveLabel, _subtitleFont, dim,
             new RectangleF(liveX, footY + 2f, liveW, 15f), StringAlignment.Far);
     }
 
@@ -3136,7 +3000,7 @@ internal sealed class SystemUsagePopoverForm : Form
             var nameW = Math.Max(12f, countX - 4f - nameX);
             graphics.DrawString(item.Name, _subtitleFont, selected || hovered ? primary : muted,
                 new RectangleF(nameX, rect.Y, nameW, chipH), trimmed);
-            DrawString(graphics, item.CountText, _subtitleFont, selected ? hero : primary,
+            UiPaint.Text(graphics, item.CountText, _subtitleFont, selected ? hero : primary,
                 new RectangleF(countX, rect.Y, item.CountW, chipH), StringAlignment.Far);
 
             _modelChipTargets.Add((rect, item.Bucket.Model, item.Bucket, false));
@@ -3156,7 +3020,7 @@ internal sealed class SystemUsagePopoverForm : Form
                 graphics.FillPath(fill, path);
                 graphics.DrawPath(border, path);
             }
-            DrawString(graphics, overflowText, _subtitleFont, hovered ? hero : muted, rect, StringAlignment.Center);
+            UiPaint.Text(graphics, overflowText, _subtitleFont, hovered ? hero : muted, rect, StringAlignment.Center);
             _modelChipTargets.Add((rect, null, null, true));
         }
 
@@ -3319,7 +3183,7 @@ internal sealed class SystemUsagePopoverForm : Form
 
         var innerX = card.X + 10f;
         var innerW = card.Width - 20f;
-        DrawString(graphics, headerText, _metricLabelFont, heroBrush,
+        UiPaint.Text(graphics, headerText, _metricLabelFont, heroBrush,
             new RectangleF(innerX, card.Y + topPad, innerW, headerH), StringAlignment.Near);
         var divY = card.Y + topPad + headerH + 2.5f;
         graphics.DrawLine(dividerPen, innerX, divY, card.Right - 10f, divY);
@@ -3339,14 +3203,14 @@ internal sealed class SystemUsagePopoverForm : Form
             var nameW = Math.Max(36f, innerW - 10f - statW - 6f);
             graphics.DrawString(row.Name, _detailFont, row.Selected ? heroBrush : primaryBrush,
                 new RectangleF(innerX + 9f, y, nameW, rowH), trimmed);
-            DrawString(graphics, row.Stats, _subtitleFont, mutedBrush,
+            UiPaint.Text(graphics, row.Stats, _subtitleFont, mutedBrush,
                 new RectangleF(card.Right - 10f - statW, y, statW, rowH), StringAlignment.Far);
             y += rowH;
         }
 
         if (showFooterHint)
         {
-            DrawString(graphics, footerHint, _subtitleFont, dimBrush,
+            UiPaint.Text(graphics, footerHint, _subtitleFont, dimBrush,
                 new RectangleF(innerX, y + 1f, innerW, footerH), StringAlignment.Near);
         }
         graphics.SmoothingMode = smoothing;
@@ -3512,7 +3376,7 @@ internal sealed class SystemUsagePopoverForm : Form
         var titleW = Math.Max(40f, innerW - 10f - countShareW - 6f);
         graphics.DrawString(modelName, _metricLabelFont, heroBrush,
             new RectangleF(innerX + 9f, card.Y + topPad, titleW, headerH), trimmed);
-        DrawString(graphics, countShareText, _subtitleFont, accentBrush,
+        UiPaint.Text(graphics, countShareText, _subtitleFont, accentBrush,
             new RectangleF(card.Right - 10f - countShareW, card.Y + topPad, countShareW, headerH), StringAlignment.Far);
 
         var divY = card.Y + topPad + headerH + 2.5f;
@@ -3523,23 +3387,23 @@ internal sealed class SystemUsagePopoverForm : Form
         {
             var labelW = Math.Min(innerW * 0.36f, (float)Math.Ceiling(graphics.MeasureString(row.Label, _subtitleFont).Width) + 4f);
             var valW = Math.Max(40f, innerW - labelW - 6f);
-            DrawString(graphics, row.Label, _subtitleFont, mutedBrush,
+            UiPaint.Text(graphics, row.Label, _subtitleFont, mutedBrush,
                 new RectangleF(innerX, y, labelW, rowH), StringAlignment.Near);
             if (row.ValueAccent is { } valColor)
             {
                 using var valBrush = new SolidBrush(valColor);
-                DrawString(graphics, row.Value, _subtitleFont, valBrush,
+                UiPaint.Text(graphics, row.Value, _subtitleFont, valBrush,
                     new RectangleF(card.Right - 10f - valW, y, valW, rowH), StringAlignment.Far);
             }
             else
             {
-                DrawString(graphics, row.Value, _subtitleFont, primaryBrush,
+                UiPaint.Text(graphics, row.Value, _subtitleFont, primaryBrush,
                     new RectangleF(card.Right - 10f - valW, y, valW, rowH), StringAlignment.Far);
             }
             y += rowH;
         }
 
-        DrawString(graphics, footerHint, _subtitleFont, dimBrush,
+        UiPaint.Text(graphics, footerHint, _subtitleFont, dimBrush,
             new RectangleF(innerX, y + 1f, innerW, footerH), StringAlignment.Near);
         graphics.SmoothingMode = smoothing;
     }
@@ -3571,8 +3435,8 @@ internal sealed class SystemUsagePopoverForm : Form
     {
         const float stroke = 1.4f;
         var core = RectangleF.Inflate(bounds, -stroke - .2f, -stroke - .2f);
-        var pixels = Math.Max(8, (int)MathF.Round(core.Width * _scale));
-        var baked = GlassDockPainter.BakedIcon(SessionLogo(providerId), pixels, .3f * _scale, .92f);
+        var pixels = Math.Max(8, (int)MathF.Round(core.Width * UiScale));
+        var baked = GlassDockPainter.BakedIcon(SessionLogo(providerId), pixels, .3f * UiScale, .92f);
         var interpolation = graphics.InterpolationMode;
         graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
         graphics.DrawImage(baked, core);
@@ -3599,14 +3463,14 @@ internal sealed class SystemUsagePopoverForm : Form
     {
         var color = metric.Percent is { } percent ? UsageColor(percent) : UiPalette.Slate500;
         using var valueBrush = new SolidBrush(color);
-        DrawString(graphics, metric.Label, _metricLabelFont, primary,
+        UiPaint.Text(graphics, metric.Label, _metricLabelFont, primary,
             new RectangleF(bounds.X, bounds.Y, 44, 14), StringAlignment.Near);
-        DrawString(graphics, metric.Value, _metricValueFont, valueBrush,
+        UiPaint.Text(graphics, metric.Value, _metricValueFont, valueBrush,
             new RectangleF(bounds.Right - 44, bounds.Y - 1, 44, 16), StringAlignment.Far);
 
         UiPaint.ProgressBar(graphics, new RectangleF(bounds.X + 44, bounds.Y + 6, bounds.Width - 96, 3),
             metric.Percent / 100, color, UiPalette.Slate500.WithAlpha(48));
-        DrawString(graphics, metric.Detail, _subtitleFont, muted,
+        UiPaint.Text(graphics, metric.Detail, _subtitleFont, muted,
             new RectangleF(bounds.X + 44, bounds.Y + 18, bounds.Width - 44, 14), StringAlignment.Near);
     }
 
@@ -3620,12 +3484,12 @@ internal sealed class SystemUsagePopoverForm : Form
     {
         var countWidth = process.Count.Length == 0 ? 0 : graphics.MeasureString(process.Count, _subtitleFont).Width;
         var nameWidth = 124 - (countWidth > 0 ? countWidth + 4 : 0);
-        DrawString(graphics, process.Name, _detailFont, primary,
+        UiPaint.Text(graphics, process.Name, _detailFont, primary,
             new RectangleF(body.X + 16, y, nameWidth, 15), StringAlignment.Near);
         if (countWidth > 0)
         {
             var nameEnd = Math.Min(nameWidth, graphics.MeasureString(process.Name, _detailFont).Width);
-            DrawString(graphics, process.Count, _subtitleFont, muted,
+            UiPaint.Text(graphics, process.Count, _subtitleFont, muted,
                 new RectangleF(body.X + 16 + nameEnd + 4, y + 1, countWidth, 14), StringAlignment.Near);
         }
         DrawProcessValues(graphics, body, y, _tableValueFont, primary, process.Cpu, process.Memory, process.Gpu);
@@ -3641,70 +3505,15 @@ internal sealed class SystemUsagePopoverForm : Form
         string memory,
         string gpu)
     {
-        DrawString(graphics, cpu, font, brush,
+        UiPaint.Text(graphics, cpu, font, brush,
             new RectangleF(body.X + 146, y, 34, 15), StringAlignment.Far);
-        DrawString(graphics, memory, font, brush,
+        UiPaint.Text(graphics, memory, font, brush,
             new RectangleF(body.X + 184, y, 62, 15), StringAlignment.Far);
-        DrawString(graphics, gpu, font, brush,
+        UiPaint.Text(graphics, gpu, font, brush,
             new RectangleF(body.X + 250, y, 34, 15), StringAlignment.Far);
     }
 
-    private void AdvanceEntrance()
-    {
-        var progress = Math.Clamp((DateTime.UtcNow - _entranceStarted).TotalMilliseconds / 130, 0, 1);
-        var eased = TaskbarPopoverMath.EntranceEase(progress);
-        var location = TaskbarPopoverMath.Interpolate(_entranceLocation, _restingLocation, eased);
-        Opacity = TaskbarPopoverMath.FadeIn(.01, eased);
-        if (!TaskbarPlacement.ShowAt(Handle, location, ClientSize)) Location = location;
-        if (progress < 1) return;
-        _entranceTimer.Stop();
-        Opacity = 1;
-        if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, ClientSize)) Location = _restingLocation;
-    }
-
-    private void AdvanceExit()
-    {
-        var progress = Math.Clamp((DateTime.UtcNow - _exitStarted).TotalMilliseconds / ExitDurationMs, 0, 1);
-        var eased = TaskbarPopoverMath.ExitEase(progress);
-        var location = TaskbarPopoverMath.Interpolate(_exitStartLocation, _exitLocation, eased);
-        Opacity = TaskbarPopoverMath.FadeOut(_exitStartOpacity, eased);
-        if (!TaskbarPlacement.ShowAt(Handle, location, ClientSize)) Location = location;
-        if (progress < 1) return;
-        _exitTimer.Stop();
-        Opacity = 1;
-        Hide();
-    }
-
-    private RectangleF BodyBounds() => TaskbarPopoverMath.BodyBounds(
-        _tailSide,
-        _logicalBodyWidth,
-        _logicalBodyHeight,
-        LogicalTailSize);
-
-    private PointF[] TailPoints(RectangleF body) => TaskbarPopoverMath.TailPoints(
-        _tailSide,
-        body,
-        _tailOffset,
-        LogicalTailSize);
-
-    private void UpdateWindowRegion()
-    {
-        if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
-        var body = BodyBounds();
-        using var bodyPath = RoundedRectangle(body, 10);
-        using var tailPath = new GraphicsPath();
-        tailPath.AddPolygon(TailPoints(body));
-        using var matrix = new Matrix();
-        matrix.Scale(_scale, _scale);
-        bodyPath.Transform(matrix);
-        tailPath.Transform(matrix);
-        var next = new Region(bodyPath);
-        next.Union(tailPath);
-        Region?.Dispose();
-        Region = next;
-    }
-
-    private int Scale(int value) => Math.Max(1, (int)Math.Round(value * _scale));
+    protected override SizeF LogicalBodySize => new(_logicalBodyWidth, _logicalBodyHeight);
 
     private static string FormatUsage(double? value)
     {
@@ -3733,23 +3542,10 @@ internal sealed class SystemUsagePopoverForm : Form
 
     private static GraphicsPath RoundedRectangle(RectangleF bounds, float radius) => UiPaint.RoundedPath(bounds, radius);
 
-    private void DrawString(
-        Graphics graphics,
-        string text,
-        Font font,
-        Brush brush,
-        RectangleF bounds,
-        StringAlignment alignment) =>
-        UiPaint.Text(graphics, text, font, brush, bounds, alignment);
-
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            _entranceTimer.Stop();
-            _entranceTimer.Dispose();
-            _exitTimer.Stop();
-            _exitTimer.Dispose();
             _titleFont.Dispose();
             _subtitleFont.Dispose();
             _metricLabelFont.Dispose();

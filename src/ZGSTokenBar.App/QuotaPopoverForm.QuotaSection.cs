@@ -54,33 +54,33 @@ internal sealed partial class QuotaPopoverForm
             graphics.FillPath(chipFill, chipPath);
             graphics.DrawPath(chipEdge, chipPath);
         }
-        DrawString(graphics, chipText, _cardChipFont, _windowChipHovered || content.HasProviderRingOverride ? valueBrush : mutedBrush, chip, StringAlignment.Center);
+        UiPaint.Text(graphics, chipText, _cardChipFont, _windowChipHovered || content.HasProviderRingOverride ? valueBrush : mutedBrush, chip, StringAlignment.Center);
         var titleRight = chip.X - 6;
         if (content.Pinned)
         {
             UiIcons.Pin(graphics, new RectangleF(chip.X - 17, y + 16, 12, 12), UiPalette.Slate400);
             titleRight -= 16;
         }
-        DrawString(graphics, content.Card.Label, _cardTitleFont, titleBrush,
+        UiPaint.Text(graphics, content.Card.Label, _cardTitleFont, titleBrush,
             new RectangleF(left + 38, y + 12, Math.Max(1, titleRight - left - 38), 18), StringAlignment.Near);
         DrawPlanAndAccount(graphics, content.Card, new RectangleF(left + 38, y + 31, right - left - 38, 14));
 
         // Hero: remaining % on the left, reset countdown on the right.
         var percent = remaining is null ? "--" : FormatPercent(remaining.Value);
         using var heroBrush = new SolidBrush(valueColor);
-        DrawString(graphics, percent, _cardHeroFont, heroBrush, new RectangleF(left - 1, y + 50, 110, 32), StringAlignment.Near);
+        UiPaint.Text(graphics, percent, _cardHeroFont, heroBrush, new RectangleF(left - 1, y + 50, 110, 32), StringAlignment.Near);
         var heroWidth = graphics.MeasureString(percent, _cardHeroFont, PointF.Empty, StringFormat.GenericTypographic).Width;
-        DrawString(graphics, _text.IsChinese ? "剩余" : "left", _cardRowFont, mutedBrush,
+        UiPaint.Text(graphics, _text.IsChinese ? "剩余" : "left", _cardRowFont, mutedBrush,
             new RectangleF(left + heroWidth + 4, y + 65, 40, 14), StringAlignment.Near);
         var countdown = blocked
             ? _text.FormatResetCountdown(content.WeeklyBlockResetAt!.Value, now)
             : content.Window.ResetsAt is { } reset ? _text.FormatResetCountdown(reset, now) : "—";
-        DrawString(graphics, countdown, _cardRowStrongFont, blocked || content.Window.ResetsAt is null ? dimBrush : valueBrush,
+        UiPaint.Text(graphics, countdown, _cardRowStrongFont, blocked || content.Window.ResetsAt is null ? dimBrush : valueBrush,
             new RectangleF(right - 120, y + 54, 120, 15), StringAlignment.Far);
         var resetText = blocked
             ? _text.WeeklyQuotaBlocked
             : content.Window.ResetsAt is { } resetAt ? _text.ResetAt(resetAt, now) : _text.ResetUnavailable;
-        DrawString(graphics, resetText, _cardSmallFont, mutedBrush,
+        UiPaint.Text(graphics, resetText, _cardSmallFont, mutedBrush,
             new RectangleF(right - 140, y + 70, 140, 12), StringAlignment.Far);
 
         // Progress rail.
@@ -97,21 +97,21 @@ internal sealed partial class QuotaPopoverForm
         var pace = _text.QuotaPace(content.Pace?.ForDisplay(now), now, content.Window.ResetsAt);
         var hasPace = pace.Right.Length > 0;
         UiIcons.Trend(graphics, new RectangleF(left, y + 115, 10, 10), hasPace ? CardTeal : CardMuted);
-        DrawString(graphics, pace.Left, _cardRowFont, hasPace ? tealBrush : mutedBrush,
+        UiPaint.Text(graphics, pace.Left, _cardRowFont, hasPace ? tealBrush : mutedBrush,
             new RectangleF(left + 16, y + 112, hasPace ? 110 : right - left - 16, 16), StringAlignment.Near);
-        DrawString(graphics, hasPace ? pace.Right : "—", _cardRowStrongFont, hasPace ? tealBrush : dimBrush,
+        UiPaint.Text(graphics, hasPace ? pace.Right : "—", _cardRowStrongFont, hasPace ? tealBrush : dimBrush,
             new RectangleF(right - 96, y + 112, 96, 16), StringAlignment.Far);
 
         // Row 2: tokens (label, value) + detail line.
         var tokens = QuotaTokenUsage;
         UiIcons.Tokens(graphics, new RectangleF(left, y + 135, 10, 10), tokens is null ? CardMuted : CardValue);
-        DrawString(graphics, tokens?.Label ?? (_text.IsChinese ? "Token 用量" : "Tokens"), _cardRowFont, mutedBrush,
+        UiPaint.Text(graphics, tokens?.Label ?? (_text.IsChinese ? "Token 用量" : "Tokens"), _cardRowFont, mutedBrush,
             new RectangleF(left + 16, y + 132, 120, 16), StringAlignment.Near);
-        DrawString(graphics, tokens?.Value ?? "—", _cardRowStrongFont, tokens is null ? dimBrush : valueBrush,
+        UiPaint.Text(graphics, tokens?.Value ?? "—", _cardRowStrongFont, tokens is null ? dimBrush : valueBrush,
             new RectangleF(right - 96, y + 132, 96, 16), StringAlignment.Far);
         // A provider without token stats keeps the row (one geometry for every ring) but only its dash.
         if (HasTokenNote(content) && tokens?.Detail is { Length: > 0 } tokenDetail)
-            DrawString(graphics, tokenDetail, _cardSmallFont, dimBrush, new RectangleF(left + 16, y + 149, right - left - 16, 12), StringAlignment.Near);
+            UiPaint.Text(graphics, tokenDetail, _cardSmallFont, dimBrush, new RectangleF(left + 16, y + 149, right - left - 16, 12), StringAlignment.Near);
 
         // Detail rows (CodexBar-style): every window with its own reset, credits, subscription dates.
         var lift = TokenNoteLift(content);
@@ -142,12 +142,12 @@ internal sealed partial class QuotaPopoverForm
             }
             using (var dot = new SolidBrush(current ? tone : Color.FromArgb(120, tone)))
                 graphics.FillEllipse(dot, left + 1, rowY + 6, 6, 6);
-            DrawString(graphics, DetailWindowLabel(detail), _cardRowFont, current ? valueBrush : mutedBrush,
+            UiPaint.Text(graphics, DetailWindowLabel(detail), _cardRowFont, current ? valueBrush : mutedBrush,
                 new RectangleF(left + 13, rowY, 100, DetailRowHeight), StringAlignment.Near);
-            DrawString(graphics, detail.ResetsAt is { } at ? CompactResetTime(at, now) : "—", _cardSmallFont, dimBrush,
+            UiPaint.Text(graphics, detail.ResetsAt is { } at ? CompactResetTime(at, now) : "—", _cardSmallFont, dimBrush,
                 new RectangleF(right - 140, rowY + 1, 96, DetailRowHeight), StringAlignment.Far);
             using (var percentBrush = new SolidBrush(detailRemaining is null ? CardDim : tone))
-                DrawString(graphics, detailRemaining is null ? "—" : FormatPercent(detailRemaining.Value), _cardRowStrongFont, percentBrush,
+                UiPaint.Text(graphics, detailRemaining is null ? "—" : FormatPercent(detailRemaining.Value), _cardRowStrongFont, percentBrush,
                     new RectangleF(right - 42, rowY, 42, DetailRowHeight), StringAlignment.Far);
             rowY += DetailRowHeight;
             rows++;
@@ -155,9 +155,9 @@ internal sealed partial class QuotaPopoverForm
         if (content.Card.Provider == ProviderKind.Codex && content.Card.Credits is { } credits)
         {
             UiIcons.Credits(graphics, new RectangleF(left, rowY + 4, 10, 10), credits.HasCredits || credits.Unlimited ? CardValue : CardMuted);
-            DrawString(graphics, _text.IsChinese ? "积分" : "Credits", _cardRowFont, mutedBrush,
+            UiPaint.Text(graphics, _text.IsChinese ? "积分" : "Credits", _cardRowFont, mutedBrush,
                 new RectangleF(left + 16, rowY, 90, DetailRowHeight), StringAlignment.Near);
-            DrawString(graphics, CreditsText(credits, _text.IsChinese), _cardRowStrongFont,
+            UiPaint.Text(graphics, CreditsText(credits, _text.IsChinese), _cardRowStrongFont,
                 credits.HasCredits || credits.Unlimited ? valueBrush : dimBrush,
                 new RectangleF(right - 120, rowY, 120, DetailRowHeight), StringAlignment.Far);
             rowY += DetailRowHeight;
@@ -167,9 +167,9 @@ internal sealed partial class QuotaPopoverForm
         {
             var hasCards = cards.Count > 0;
             UiIcons.ResetCard(graphics, new RectangleF(left, rowY + 4, 10, 10), hasCards ? CardTeal : CardMuted);
-            DrawString(graphics, _text.IsChinese ? "重置卡" : "Reset cards", _cardRowFont, mutedBrush,
+            UiPaint.Text(graphics, _text.IsChinese ? "重置卡" : "Reset cards", _cardRowFont, mutedBrush,
                 new RectangleF(left + 16, rowY, 90, DetailRowHeight), StringAlignment.Near);
-            DrawString(graphics, ResetCardsText(cards, now, _text.IsChinese), _cardRowStrongFont,
+            UiPaint.Text(graphics, ResetCardsText(cards, now, _text.IsChinese), _cardRowStrongFont,
                 hasCards ? valueBrush : dimBrush,
                 new RectangleF(right - 160, rowY, 160, DetailRowHeight), StringAlignment.Far);
             rowY += DetailRowHeight;
@@ -178,9 +178,9 @@ internal sealed partial class QuotaPopoverForm
         {
             var (label, value) = SubscriptionText(content.Card.Subscription, now, _text.IsChinese);
             UiIcons.Calendar(graphics, new RectangleF(left, rowY + 4, 10, 10), value is null ? CardMuted : CardValue);
-            DrawString(graphics, label, _cardRowFont, mutedBrush,
+            UiPaint.Text(graphics, label, _cardRowFont, mutedBrush,
                 new RectangleF(left + 16, rowY, 90, DetailRowHeight), StringAlignment.Near);
-            DrawString(graphics, value ?? "—", _cardRowStrongFont,
+            UiPaint.Text(graphics, value ?? "—", _cardRowStrongFont,
                 value is null ? dimBrush : valueBrush,
                 new RectangleF(right - 140, rowY, 140, DetailRowHeight), StringAlignment.Far);
             rows++;
@@ -196,7 +196,7 @@ internal sealed partial class QuotaPopoverForm
             graphics.FillPath(pillFill, pillPath);
             graphics.DrawPath(pillEdge, pillPath);
             var label = _text.IsChinese ? "查看 Codex 使用策略 ›" : "Codex usage strategy ›";
-            DrawString(graphics, label, _cardSmallFont, pillInk, _strategyButtonBounds, StringAlignment.Center);
+            UiPaint.Text(graphics, label, _cardSmallFont, pillInk, _strategyButtonBounds, StringAlignment.Center);
         }
         else
         {
@@ -205,9 +205,9 @@ internal sealed partial class QuotaPopoverForm
 
         // Footer.
         graphics.DrawLine(hairline, left, footerY + 166.5f, right, footerY + 166.5f);
-        DrawString(graphics, _text.Freshness(content.CapturedAt, now), _cardSmallFont, mutedBrush,
+        UiPaint.Text(graphics, _text.Freshness(content.CapturedAt, now), _cardSmallFont, mutedBrush,
             new RectangleF(left, footerY + 170, 110, 12), StringAlignment.Near);
-        DrawString(graphics, content.Pinned ? _text.ClosePinnedHint : _text.PinHint, _cardSmallFont, mutedBrush,
+        UiPaint.Text(graphics, content.Pinned ? _text.ClosePinnedHint : _text.PinHint, _cardSmallFont, mutedBrush,
             new RectangleF(right - 110, footerY + 170, 110, 12), StringAlignment.Far);
     }
 
@@ -307,13 +307,13 @@ internal sealed partial class QuotaPopoverForm
             using var ink = new SolidBrush(style.Text);
             graphics.FillPath(fill, path);
             graphics.DrawPath(edge, path);
-            DrawString(graphics, plan, _statusFont, ink, pill, StringAlignment.Center);
+            UiPaint.Text(graphics, plan, _statusFont, ink, pill, StringAlignment.Center);
             x = pill.Right + 6;
         }
         var account = HasAccountHint(card) ? card.AccountHint! : plan is null ? _text.LiveQuota : null;
         if (account is null) return;
         using var brush = new SolidBrush(Color.FromArgb(190, 198, 212));
-        DrawString(graphics, account, _subtitleFont, brush,
+        UiPaint.Text(graphics, account, _subtitleFont, brush,
             new RectangleF(x, bounds.Y, Math.Max(1, bounds.Right - x), bounds.Height), StringAlignment.Near);
     }
 

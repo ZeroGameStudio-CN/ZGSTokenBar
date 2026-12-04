@@ -176,6 +176,33 @@ internal partial class Program
             "null rate_limits is ignored");
     }
 
+    static void TestCodexJsonlBoundaries()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            var limit = CodexJsonlReader.MaximumLineBytes;
+            var data = "skip\n" + new string('x', limit - 1) + "\r\n" + new string('y', limit + 1) + "\n\n尾";
+            File.WriteAllText(path, data, new UTF8Encoding(false));
+            var end = new FileInfo(path).Length;
+            foreach (var includeFinal in new[] { false, true })
+            {
+                var lengths = new List<int>();
+                var scan = CodexJsonlReader.ReadRange(path, 1, end, discardFirst: true, includeFinal, line =>
+                {
+                    lengths.Add(line.Length);
+                    return true;
+                }, CancellationToken.None);
+                Check(lengths.SequenceEqual(includeFinal ? new[] { limit - 1, 3 } : [limit - 1]),
+                    "A line exactly at the byte limit survives CRLF and block boundaries.");
+                Equal(1, scan.OversizedLines, "An oversized line counts once");
+                Equal(end - 3, scan.LastCompleteOffset, "The resume offset excludes the unterminated UTF-8 tail");
+                Equal(end - 1, scan.BytesRead, "Range accounting starts at the requested byte");
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
     static void TestCodexRolloutBoundedScanner()
     {
         var now = DateTimeOffset.Parse("2026-07-31T12:00:00Z");

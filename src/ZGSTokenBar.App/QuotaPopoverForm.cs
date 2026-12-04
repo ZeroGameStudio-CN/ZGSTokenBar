@@ -25,7 +25,7 @@ internal sealed record QuotaPopoverContent(
 /// </summary>
 internal sealed record CodexResetCards(int Count, int? Applicable, DateTimeOffset? NextExpiry);
 
-internal sealed partial class QuotaPopoverForm : Form
+internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
 {
     internal const int LogicalBodyWidth = 240;
     internal const int LogicalBodyHeight = 144;
@@ -37,13 +37,6 @@ internal sealed partial class QuotaPopoverForm : Form
     internal const int LogicalSub2ApiAccountAvailabilityBodyHeight = 164;
     private const int AccountAvailabilityFirstRowY = 76;
     private const int AccountAvailabilityRowHeight = 18;
-    private const int LogicalTailSize = 8;
-    private const int LogicalGap = 3;
-    private const int ToolWindowStyle = 0x00000080;
-    private const int NoActivateStyle = 0x08000000;
-    private const int WmMouseActivate = 0x0021;
-    private const int MouseActivateNoActivate = 3;
-    private const int ExitDurationMs = 90;
 
     private readonly Font _titleFont = new("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _subtitleFont = new("Segoe UI", 8f, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -59,23 +52,10 @@ internal sealed partial class QuotaPopoverForm : Form
     private readonly Font _cardSmallFont = new("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Pixel);
     private readonly AlignedStringFormats _textFormats = new();
     private readonly System.Windows.Forms.Timer _clockTimer = new() { Interval = 30_000 };
-    private readonly System.Windows.Forms.Timer _entranceTimer = new() { Interval = 16 };
-    private readonly System.Windows.Forms.Timer _exitTimer = new() { Interval = 16 };
     private QuotaPopoverContent? _content;
     private NativeText _text = NativeText.For("zh-CN");
     private Image? _providerLogo;
     private Image? _resetClockIcon;
-    private PopoverTailSide _tailSide = PopoverTailSide.Bottom;
-    private float _tailOffset = LogicalBodyWidth / 2f;
-    private float _scale = 1;
-    private DateTime _entranceStarted;
-    private Point _entranceLocation;
-    private Point _restingLocation;
-    private DateTime _exitStarted;
-    private Point _exitStartLocation;
-    private Point _exitLocation;
-    private double _exitStartOpacity = 1;
-    private bool _animateMotion;
     private DateTimeOffset? _renderNow;
     private RectangleF _strategyButtonBounds;
     private bool _strategyButtonHovered;
@@ -183,48 +163,11 @@ internal sealed partial class QuotaPopoverForm : Form
         <= 18 => 3,
         _ => 4,
     };
-    private QuotaBackgroundTheme _backgroundTheme = QuotaBackgroundPalette.Resolve(
-        AppSettings.DefaultBackgroundPalette);
 
-    public QuotaPopoverForm()
+    public QuotaPopoverForm() : base(LogicalBodyWidth / 2f)
     {
         _clockTimer.Tick += (_, _) => Invalidate();
-        _entranceTimer.Tick += (_, _) => AdvanceEntrance();
-        _exitTimer.Tick += (_, _) => AdvanceExit();
-        AutoScaleMode = AutoScaleMode.None;
-        BackColor = UiTokens.CardSurface;
-        FormBorderStyle = FormBorderStyle.None;
-        MaximizeBox = false;
-        MinimizeBox = false;
-        ShowIcon = false;
-        ShowInTaskbar = false;
-        StartPosition = FormStartPosition.Manual;
-        Text = _text.QuotaDetailsTitle;
-        TopMost = true;
-        DoubleBuffered = true;
-        SetStyle(ControlStyles.AllPaintingInWmPaint
-            | ControlStyles.UserPaint
-            | ControlStyles.OptimizedDoubleBuffer
-            | ControlStyles.ResizeRedraw, true);
-    }
-
-    protected override bool ShowWithoutActivation => true;
-
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var parameters = base.CreateParams;
-            parameters.ExStyle |= ToolWindowStyle | NoActivateStyle;
-            return parameters;
-        }
-    }
-
-    internal void ApplyTheme(QuotaBackgroundTheme theme)
-    {
-        _backgroundTheme = theme;
-        BackColor = CardSurface;
-        Invalidate();
+        ConfigureCardWindow(_text.QuotaDetailsTitle);
     }
 
     public void ShowFor(
@@ -237,52 +180,19 @@ internal sealed partial class QuotaPopoverForm : Form
         float scale,
         bool animateEntrance)
     {
-        var wasVisible = Visible;
-        _exitTimer.Stop();
-        _animateMotion = animateEntrance;
+        var wasVisible = BeginShow(animateEntrance);
         _content = content;
         _text = text;
         Text = _text.QuotaDetailsTitle;
         _providerLogo = providerLogo;
         _resetClockIcon = resetClockIcon;
-        _scale = Math.Max(1, scale);
+        UiScale = Math.Max(1, scale);
         _strategyButtonHovered = false;
         _windowChipHovered = false;
         _hoveredWindowRowIndex = -1;
         Cursor = Cursors.Default;
 
-        var bodySize = new Size(Scale(LogicalBodyWidth), Scale(ContentBodyHeight));
-        var tailSize = Scale(LogicalTailSize);
-        var gap = Scale(LogicalGap);
-        var workingArea = Screen.FromRectangle(anchorScreen).WorkingArea;
-        var placement = TaskbarMiniPopoverMath.Place(anchorScreen, bodySize, tailSize, gap, workingArea);
-        _tailSide = placement.TailSide;
-        _tailOffset = placement.TailOffset / _scale;
-        ClientSize = placement.WindowSize;
-        _restingLocation = placement.Location;
-        UpdateWindowRegion();
-        Invalidate();
-
-        _entranceTimer.Stop();
-        if (!wasVisible && animateEntrance)
-        {
-            _entranceLocation = TaskbarPopoverMath.OffsetFromAnchor(
-                _restingLocation,
-                _tailSide,
-                Math.Max(1, Scale(3)));
-            _entranceStarted = DateTime.UtcNow;
-            Opacity = .01;
-            Location = _entranceLocation;
-            this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-            if (!TaskbarPlacement.ShowAt(Handle, _entranceLocation, placement.WindowSize)) Location = _entranceLocation;
-            _entranceTimer.Start();
-        }
-        else
-        {
-            Opacity = 1;
-            if (!wasVisible) this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-            if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, placement.WindowSize)) Location = _restingLocation;
-        }
+        ShowAtAnchor(owner, anchorScreen, wasVisible);
         _clockTimer.Start();
     }
 
@@ -298,9 +208,9 @@ internal sealed partial class QuotaPopoverForm : Form
         _text = text;
         _providerLogo = providerLogo;
         _resetClockIcon = resetClockIcon;
-        _scale = Math.Max(1, dpi / 96f);
-        _tailSide = PopoverTailSide.Bottom;
-        _tailOffset = LogicalBodyWidth / 2f;
+        UiScale = Math.Max(1, dpi / 96f);
+        TailSide = PopoverTailSide.Bottom;
+        TailOffset = LogicalBodyWidth / 2f;
         _renderNow = now;
         ClientSize = new Size(
             Scale(LogicalBodyWidth),
@@ -316,74 +226,16 @@ internal sealed partial class QuotaPopoverForm : Form
         return bitmap;
     }
 
-    internal bool IsClosing => _exitTimer.Enabled;
-
     public void HidePopover()
     {
         _clockTimer.Stop();
-        _entranceTimer.Stop();
-        if (!Visible || IsClosing) return;
-        if (!_animateMotion)
-        {
-            Opacity = 1;
-            Hide();
-            return;
-        }
-
-        _exitStartLocation = Location;
-        _exitLocation = TaskbarPopoverMath.OffsetFromAnchor(
-            Location,
-            _tailSide,
-            Math.Max(1, Scale(2)));
-        _exitStartOpacity = Opacity;
-        _exitStarted = DateTime.UtcNow;
-        _exitTimer.Start();
-    }
-
-    private void AdvanceEntrance()
-    {
-        var progress = Math.Clamp((DateTime.UtcNow - _entranceStarted).TotalMilliseconds / 130, 0, 1);
-        var eased = TaskbarPopoverMath.EntranceEase(progress);
-        var location = TaskbarPopoverMath.Interpolate(_entranceLocation, _restingLocation, eased);
-        Opacity = TaskbarPopoverMath.FadeIn(.01, eased);
-        if (!TaskbarPlacement.ShowAt(Handle, location, ClientSize)) Location = location;
-        if (progress < 1) return;
-        _entranceTimer.Stop();
-        Opacity = 1;
-        if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, ClientSize)) Location = _restingLocation;
-    }
-
-    private void AdvanceExit()
-    {
-        var progress = Math.Clamp((DateTime.UtcNow - _exitStarted).TotalMilliseconds / ExitDurationMs, 0, 1);
-        var eased = TaskbarPopoverMath.ExitEase(progress);
-        var location = TaskbarPopoverMath.Interpolate(_exitStartLocation, _exitLocation, eased);
-        Opacity = TaskbarPopoverMath.FadeOut(_exitStartOpacity, eased);
-        if (!TaskbarPlacement.ShowAt(Handle, location, ClientSize)) Location = location;
-        if (progress < 1) return;
-        _exitTimer.Stop();
-        Opacity = 1;
-        Hide();
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        var graphics = e.Graphics;
-        UiPaint.PrepareQuality(graphics);
-        graphics.ScaleTransform(_scale, _scale);
-
-        var body = BodyBounds();
-        // The shared hover-card surface: graphite card, white hairline, pointer tail.
-        UiPaint.TailedSurface(graphics, body, TailPoints(body), UiTokens.CardSurface, UiTokens.Hairline, UiTokens.RadiusPanel);
-
-        DrawContent(graphics, body);
+        HideWithMotion();
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        var logical = new PointF(e.X / Math.Max(1f, _scale), e.Y / Math.Max(1f, _scale));
+        var logical = new PointF(e.X / Math.Max(1f, UiScale), e.Y / Math.Max(1f, UiScale));
         var strategyHovered = !_strategyButtonBounds.IsEmpty && _strategyButtonBounds.Contains(logical);
         var chipHovered = !strategyHovered && !_windowChipBounds.IsEmpty && _windowChipBounds.Contains(logical);
         var rowIndex = -1;
@@ -427,7 +279,7 @@ internal sealed partial class QuotaPopoverForm : Form
     {
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left) return;
-        ActivateAtLogicalPoint(new PointF(e.X / Math.Max(1f, _scale), e.Y / Math.Max(1f, _scale)));
+        ActivateAtLogicalPoint(new PointF(e.X / Math.Max(1f, UiScale), e.Y / Math.Max(1f, UiScale)));
     }
 
     internal bool ActivateAtLogicalPoint(PointF logical)
@@ -462,24 +314,9 @@ internal sealed partial class QuotaPopoverForm : Form
         return false;
     }
 
-    protected override void OnResize(EventArgs e)
+    protected override void DrawPopover(Graphics graphics, RectangleF body)
     {
-        base.OnResize(e);
-        UpdateWindowRegion();
-    }
-
-    protected override void WndProc(ref Message message)
-    {
-        if (message.Msg == WmMouseActivate)
-        {
-            message.Result = MouseActivateNoActivate;
-            return;
-        }
-        base.WndProc(ref message);
-    }
-
-    private void DrawContent(Graphics graphics, RectangleF body)
-    {
+        PaintCardSurface(graphics, body);
         if (_content is not { } content || _providerLogo is null || _resetClockIcon is null)
         {
             _strategyButtonBounds = RectangleF.Empty;
@@ -537,49 +374,11 @@ internal sealed partial class QuotaPopoverForm : Form
         graphics.Restore(state);
     }
 
-    private RectangleF BodyBounds() => TaskbarPopoverMath.BodyBounds(
-        _tailSide,
-        LogicalBodyWidth,
-        ContentBodyHeight,
-        LogicalTailSize);
-
-    private PointF[] TailPoints(RectangleF body) => TaskbarPopoverMath.TailPoints(
-        _tailSide,
-        body,
-        _tailOffset,
-        LogicalTailSize);
-
-    private void UpdateWindowRegion()
-    {
-        if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
-        var body = BodyBounds();
-        using var bodyPath = RoundedRectangle(body, 10);
-        using var tailPath = new GraphicsPath();
-        tailPath.AddPolygon(TailPoints(body));
-        using var matrix = new Matrix();
-        matrix.Scale(_scale, _scale);
-        bodyPath.Transform(matrix);
-        tailPath.Transform(matrix);
-        var next = new Region(bodyPath);
-        next.Union(tailPath);
-        Region?.Dispose();
-        Region = next;
-    }
-
-    private int Scale(int value) => Math.Max(1, (int)Math.Round(value * _scale));
+    protected override SizeF LogicalBodySize => new(LogicalBodyWidth, ContentBodyHeight);
 
     private static string FormatPercent(double remaining) => PercentFormat.Remaining(remaining);
 
     private static GraphicsPath RoundedRectangle(RectangleF bounds, float radius) => UiPaint.RoundedPath(bounds, radius);
-
-    private void DrawString(
-        Graphics graphics,
-        string text,
-        Font font,
-        Brush brush,
-        RectangleF bounds,
-        StringAlignment alignment) =>
-        UiPaint.Text(graphics, text, font, brush, bounds, alignment);
 
     protected override void Dispose(bool disposing)
     {
@@ -587,10 +386,6 @@ internal sealed partial class QuotaPopoverForm : Form
         {
             _clockTimer.Stop();
             _clockTimer.Dispose();
-            _entranceTimer.Stop();
-            _entranceTimer.Dispose();
-            _exitTimer.Stop();
-            _exitTimer.Dispose();
             _titleFont.Dispose();
             _subtitleFont.Dispose();
             _statusFont.Dispose();

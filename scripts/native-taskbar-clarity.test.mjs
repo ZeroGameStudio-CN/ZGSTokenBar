@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 import { readPartialType } from './source-files.mjs';
 
+const cardWindow = fs.readFileSync('src/ZGSTokenBar.App/UiCardPopoverForm.cs', 'utf8');
 const models = fs.readFileSync('src/ZGSTokenBar.Core/Models.cs', 'utf8');
 const barForm = readPartialType('src/ZGSTokenBar.App/BarForm.cs');
 const applicationContext = readPartialType('src/ZGSTokenBar.App/QuotaApplicationContext.cs', ['SettingsWindowPlacement.cs', 'SettingsChangeDetector.cs']);
@@ -24,6 +25,7 @@ const codexQuotaService = fs.readFileSync('src/ZGSTokenBar.Core/CodexQuotaServic
 const quotaCoordinator = fs.readFileSync('src/ZGSTokenBar.Core/QuotaCoordinator.cs', 'utf8');
 const modelsSource = fs.readFileSync('src/ZGSTokenBar.Core/Models.cs', 'utf8');
 const aiGatewayBalance = fs.readFileSync('src/ZGSTokenBar.Core/AiGatewayBalanceService.cs', 'utf8');
+const sub2ApiObserver = fs.readFileSync('src/ZGSTokenBar.Core/Sub2ApiObserverClient.cs', 'utf8');
 const sub2ApiPool = fs.readFileSync('src/ZGSTokenBar.Core/Sub2ApiPoolService.cs', 'utf8');
 const sub2ApiUsage = fs.readFileSync('src/ZGSTokenBar.Core/Sub2ApiUsageService.cs', 'utf8');
 const sub2ApiQuota = fs.readFileSync('src/ZGSTokenBar.Core/Sub2ApiQuotaService.cs', 'utf8');
@@ -66,15 +68,16 @@ test('native quota surfaces use one opaque four-level background palette', () =>
   assert.match(backgroundPalette, /"graphite"[\s\S]*?8, 9, 11[\s\S]*?18, 19, 22[\s\S]*?27, 28, 31[\s\S]*?16, 17, 20/);
   assert.match(backgroundPalette, /"navy"/);
   assert.match(backgroundPalette, /"plum"/);
-  assert.match(popoverForm, /UiPaint\.TailedSurface\(graphics, body, TailPoints\(body\), UiTokens\.CardSurface, UiTokens\.Hairline/);
-  assert.match(popoverForm, /statusFill = new SolidBrush\(_backgroundTheme\.QuotaGroup\)/);
+  assert.match(popoverForm, /PaintCardSurface\(graphics, body\)/);
+  assert.match(cardWindow, /UiPaint\.TailedSurface\(graphics, body, TailPoints\(body\), surface \?\? UiTokens\.CardSurface,\s*border \?\? UiTokens\.Hairline/);
+  assert.match(popoverForm, /statusFill = new SolidBrush\(BackgroundTheme\.QuotaGroup\)/);
   assert.match(settingsForm, /QuotaBackgroundPalette\.All/);
   assert.match(settingsForm, /new PaletteChoiceButton\([\s\S]*?palette\.QuotaGroup/);
   assert.match(settingsForm, /BackgroundPalette = _backgroundPalette/);
   assert.match(settingsForm, /BorderSize = selected \? 2 : 1/);
   assert.match(nativeText, /背景配色/);
   // The glass dock is a per-pixel-alpha layered window painting its own opaque card; no DWM blur/acrylic.
-  assert.doesNotMatch(`${barForm}\n${popoverForm}`, /Acrylic|_glassBackdropEnabled|WindowBackdrop\.(?!TryPrepareLayered\b)/);
+  assert.doesNotMatch(`${barForm}\n${popoverForm}\n${cardWindow}`, /Acrylic|_glassBackdropEnabled|WindowBackdrop\.(?!TryPrepareLayered\b)/);
   assert.doesNotMatch(nativeProject, /PackageReference/);
 });
 
@@ -93,7 +96,7 @@ test('Sub2API observer renders anonymous account availability with aggregate fal
   assert.match(sub2ApiAccountAvailability, /\/internal\/v1\/sub2api-account-availability/);
   assert.match(boundedHttpBodyReader, /MaximumBytes = 32 \* 1024/);
   for (const service of [sub2ApiPool, sub2ApiUsage, sub2ApiQuota, sub2ApiAccountAvailability]) {
-    assert.match(service, /BoundedHttpBodyReader\.ReadAsync/);
+    assert.match(service, /_observer\.GetAsync\(/);
     assert.doesNotMatch(service, /ReadAsStreamAsync/);
   }
   assert.match(sub2ApiPool, /"available_accounts"/);
@@ -104,10 +107,10 @@ test('Sub2API observer renders anonymous account availability with aggregate fal
   assert.match(sub2ApiQuota, /"seven_day_remaining_account_equivalents"/);
   assert.match(sub2ApiAccountAvailability, /"accounts"/);
   assert.match(sub2ApiAccountAvailability, /"remaining_percent"/);
-  assert.match(sub2ApiPool, /HttpMethod\.Get/);
-  assert.match(sub2ApiUsage, /HttpMethod\.Get/);
-  assert.match(sub2ApiQuota, /HttpMethod\.Get/);
-  assert.match(sub2ApiAccountAvailability, /HttpMethod\.Get/);
+  assert.match(sub2ApiObserver, /BoundedHttpBodyReader\.ReadAsync/);
+  assert.doesNotMatch(sub2ApiObserver, /ReadAsStreamAsync/);
+  assert.match(sub2ApiObserver, /HttpMethod\.Get/);
+  assert.doesNotMatch(sub2ApiObserver, /HttpMethod\.Post|auth\/login/i);
   assert.doesNotMatch(sub2ApiPool, /HttpMethod\.Post|auth\/login|account_name/i);
   assert.doesNotMatch(sub2ApiUsage, /HttpMethod\.Post|auth\/login|account_name|api_key|total_cost/i);
   assert.doesNotMatch(sub2ApiQuota, /HttpMethod\.Post|auth\/login|account_id|account_name|api_key|used_percent|total_cost/i);
@@ -242,8 +245,10 @@ test('Codex row hover exposes a privacy-safe Cockpit account summary', () => {
   assert.doesNotMatch(barForm, /CodexAccountsTooltip/);
   assert.doesNotMatch(barForm, /ToolTip|TooltipFor|_lastToolTip/);
   assert.match(codexAccountsPopoverForm, /class CodexAccountsPopoverForm/);
-  assert.match(codexAccountsPopoverForm, /TaskbarMiniPopoverMath\.Place/);
-  assert.match(codexAccountsPopoverForm, /UiTokens\.CardSurface/);
+  assert.match(codexAccountsPopoverForm, /class CodexAccountsPopoverForm : UiCardPopoverForm/);
+  assert.match(codexAccountsPopoverForm, /ShowAtAnchor\(owner, anchorScreen, wasVisible\)/);
+  assert.match(cardWindow, /TaskbarMiniPopoverMath\.Place/);
+  assert.match(codexAccountsPopoverForm, /PaintCardSurface\(graphics, body\)/);
   assert.match(codexAccountsPopoverForm, /_text\.CodexAccountsHeading/);
   assert.doesNotMatch(codexAccountsPopoverForm, /CodexAccountMapping|LogicalMappingHeight/);
   assert.match(nativeText, /public string CodexAccountsHeading/);
@@ -259,7 +264,7 @@ test('Codex row hover exposes a privacy-safe Cockpit account summary', () => {
   assert.match(planBadgePresentation, /"FREE" or "API KEY"/);
   assert.match(popoverForm, /accountHint/);
   assert.match(hintPopoverForm, /class TaskbarHintPopoverForm/);
-  assert.match(hintPopoverForm, /UiTokens\.CardSurface/);
+  assert.match(hintPopoverForm, /PaintCardSurface\(graphics, body\)/);
 });
 
 test('Cockpit API services are displayed as informational cards without network access', () => {
@@ -336,8 +341,9 @@ test('native bar micro-motion stays subtle and follows the animation preference'
   assert.match(barForm, /SnapshotPulseAnimationMs = 560/);
   assert.match(barForm, /_quotaPopover\.ShowFor\([\s\S]*?_animationsEnabled\);/);
   assert.match(popoverForm, /animateEntrance/);
-  assert.match(popoverForm, /TotalMilliseconds \/ 130/);
-  assert.match(popoverForm, /ExitDurationMs = 90/);
+  assert.match(popoverForm, /BeginShow\(animateEntrance\)/);
+  assert.match(cardWindow, /EntranceDurationMs = 130/);
+  assert.match(cardWindow, /ExitDurationMs = 90/);
   assert.match(settingsForm, /_text\.Animations/);
   assert.match(nativeText, /Enable subtle transitions and refresh animation/);
 });

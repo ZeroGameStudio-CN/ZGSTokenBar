@@ -4,15 +4,10 @@ using ZGSTokenBar.Core;
 
 namespace ZGSTokenBar.App;
 
-internal sealed class CodexStrategyPopoverForm : Form
+internal sealed class CodexStrategyPopoverForm : UiCardPopoverForm
 {
     private const int LogicalWidth = 640;
     private const int LogicalRowHeight = 24;
-    private const int LogicalTailSize = 8;
-    private const int ToolWindowStyle = 0x00000080;
-    private const int NoActivateStyle = 0x08000000;
-    private readonly System.Windows.Forms.Timer _entranceTimer = new() { Interval = 16 };
-    private readonly System.Windows.Forms.Timer _exitTimer = new() { Interval = 16 };
     private readonly VScrollBar _scrollbar = new() { Visible = false, TabStop = false };
     private readonly ToolTip _detailsTip = new() { InitialDelay = 450, ReshowDelay = 150, AutoPopDelay = 12000, ShowAlways = true };
     private string? _hoverDetails;
@@ -22,63 +17,26 @@ internal sealed class CodexStrategyPopoverForm : Form
     private readonly Font _nameFont = new("Segoe UI", 14, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _rankFont = new("Segoe UI", 16, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly List<DisplayRow> _rows = [];
-    private QuotaBackgroundTheme _theme = QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette);
     private static readonly Color Accent = Color.FromArgb(147, 197, 253);
     private static readonly Color Muted = Color.FromArgb(161, 174, 193);
     private static readonly Color DeadlineColor = Color.FromArgb(251, 191, 108);
     private static readonly Color CriticalColor = UiPalette.Rose400;
-    private float _scale = 1;
     private int ContentHeight => 14 + _rows.Sum(row => row.Height);
     private NativeText _text = NativeText.For("zh-CN");
-    private PopoverTailSide _tailSide = PopoverTailSide.Bottom;
-    private float _tailOffset = LogicalWidth / 2f;
-    private bool _animateMotion;
-    private Point _restingLocation;
-    private Point _entranceLocation;
-    private DateTime _entranceStarted;
-    private Point _exitStartLocation;
-    private Point _exitLocation;
-    private DateTime _exitStarted;
-    private double _exitStartOpacity;
-    internal bool IsOpen => Visible && !_exitTimer.Enabled;
+    internal bool IsOpen => Visible && !IsClosing;
     internal string VisibleTextForAcceptance => string.Join(Environment.NewLine, _rows.Select(RowText));
 
-    internal CodexStrategyPopoverForm()
+    internal CodexStrategyPopoverForm() : base(LogicalWidth / 2f)
     {
-        _entranceTimer.Tick += (_, _) => AdvanceEntrance();
-        _exitTimer.Tick += (_, _) => AdvanceExit();
         _scrollbar.ValueChanged += (_, _) => Invalidate();
-        FormBorderStyle = FormBorderStyle.None;
-        StartPosition = FormStartPosition.Manual;
-        ShowInTaskbar = false;
-        TopMost = true;
-        AutoScaleMode = AutoScaleMode.None;
-        DoubleBuffered = true;
         Text = TitleFor(_text);
         Controls.Add(_scrollbar);
-    }
-
-    protected override bool ShowWithoutActivation => true;
-
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var parameters = base.CreateParams;
-            parameters.ExStyle |= ToolWindowStyle | NoActivateStyle;
-            return parameters;
-        }
     }
 
     internal static string TitleFor(NativeText text) =>
         text.Locale == "zh-CN" ? "Codex 使用策略" : "Codex usage strategy";
 
-    internal void ApplyTheme(QuotaBackgroundTheme theme)
-    {
-        _theme = theme;
-        BackColor = theme.Popover;
-        Invalidate();
-    }
+    protected override Color ThemeSurface => BackgroundTheme.Popover;
 
     internal void ShowFor(
         BarForm owner,
@@ -89,9 +47,7 @@ internal sealed class CodexStrategyPopoverForm : Form
         float scale,
         bool animateMotion)
     {
-        var wasVisible = Visible;
-        _exitTimer.Stop();
-        _animateMotion = animateMotion;
+        var wasVisible = BeginShow(animateMotion);
         SetContent(strategy, text, theme, Math.Max(1, scale));
         var area = Screen.FromRectangle(anchor).WorkingArea;
         var tail = Scale(LogicalTailSize);
@@ -99,29 +55,23 @@ internal sealed class CodexStrategyPopoverForm : Form
             Math.Min(Math.Max(1, area.Width - tail), Scale(LogicalWidth)),
             Math.Min(Math.Max(1, area.Height - tail), Scale(ContentHeight)));
         var placement = TaskbarMiniPopoverMath.Place(anchor, bodySize, tail, Scale(3), area);
-        _tailSide = placement.TailSide;
-        _tailOffset = placement.TailOffset / _scale;
+        TailSide = placement.TailSide;
+        TailOffset = placement.TailOffset / UiScale;
         ClientSize = placement.WindowSize;
         UpdateScrollBar();
-        _restingLocation = placement.Location;
+        RestingLocation = placement.Location;
         UpdateWindowRegion();
         Invalidate();
-        _entranceTimer.Stop();
+        StopEntrance();
         if (!wasVisible && animateMotion)
         {
-            _entranceLocation = TaskbarPopoverMath.OffsetFromAnchor(_restingLocation, _tailSide, Scale(3));
-            _entranceStarted = DateTime.UtcNow;
-            Opacity = .01;
-            Location = _entranceLocation;
-            this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-            TaskbarPlacement.ShowAt(Handle, _entranceLocation, placement.WindowSize);
-            _entranceTimer.Start();
+            ShowEntrance(owner, placement.WindowSize, reassertPosition: false);
             return;
         }
         Opacity = 1;
         if (!wasVisible) this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-        if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, placement.WindowSize))
-            Bounds = new Rectangle(_restingLocation, placement.WindowSize);
+        if (!TaskbarPlacement.ShowAt(Handle, RestingLocation, placement.WindowSize))
+            Bounds = new Rectangle(RestingLocation, placement.WindowSize);
         UpdateRowTip(PointToClient(Cursor.Position));
     }
 
@@ -129,21 +79,15 @@ internal sealed class CodexStrategyPopoverForm : Form
         int dpi = 96, PopoverTailSide tailSide = PopoverTailSide.Bottom)
     {
         SetContent(strategy, text, theme, Math.Max(1, dpi / 96f));
-        _tailSide = tailSide;
-        _tailOffset = VerticalTail ? LogicalWidth / 2f : ContentHeight / 2f;
+        TailSide = tailSide;
+        TailOffset = VerticalTail ? LogicalWidth / 2f : ContentHeight / 2f;
         ClientSize = new Size(Scale(LogicalWidth + (VerticalTail ? 0 : LogicalTailSize)),
             Scale(ContentHeight + (VerticalTail ? LogicalTailSize : 0)));
         UpdateWindowRegion();
         var bitmap = new Bitmap(ClientSize.Width, ClientSize.Height);
         using var graphics = Graphics.FromImage(bitmap);
-        DrawContent(graphics);
+        DrawPopover(graphics, BodyBounds());
         return bitmap;
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        DrawContent(e.Graphics);
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
@@ -178,9 +122,9 @@ internal sealed class CodexStrategyPopoverForm : Form
     internal string? DetailAt(Point point)
     {
         var body = BodyBounds();
-        var logical = new PointF(point.X / _scale, point.Y / _scale);
+        var logical = new PointF(point.X / UiScale, point.Y / UiScale);
         if (!body.Contains(logical) || logical.X > body.Right - 20) return null;
-        var contentY = logical.Y - body.Top + _scrollbar.Value / _scale;
+        var contentY = logical.Y - body.Top + _scrollbar.Value / UiScale;
         var top = 8;
         foreach (var row in _rows)
         {
@@ -191,12 +135,7 @@ internal sealed class CodexStrategyPopoverForm : Form
         return null;
     }
 
-    protected override void OnResize(EventArgs e)
-    {
-        base.OnResize(e);
-        UpdateScrollBar();
-        UpdateWindowRegion();
-    }
+    protected override void UpdateBodyLayout() => UpdateScrollBar();
 
     private void UpdateScrollBar()
     {
@@ -213,30 +152,19 @@ internal sealed class CodexStrategyPopoverForm : Form
         _scrollbar.Visible = contentHeight > viewportHeight;
     }
 
-    protected override void WndProc(ref Message message)
-    {
-        if (message.Msg == 0x0021)
-        {
-            message.Result = 3;
-            return;
-        }
-        base.WndProc(ref message);
-    }
-
     internal bool ContainsScreenPoint(Point point)
     {
         var local = PointToClient(point);
         return ClientRectangle.Contains(local) && (Region?.IsVisible(local) ?? true);
     }
 
-    private void DrawContent(Graphics graphics)
+    protected override void DrawPopover(Graphics graphics, RectangleF body)
     {
         var state = graphics.Save();
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-        graphics.ScaleTransform(_scale, _scale);
-        var body = BodyBounds();
-        var tail = TaskbarPopoverMath.TailPoints(_tailSide, body, _tailOffset, LogicalTailSize);
+        graphics.ScaleTransform(UiScale, UiScale);
+        var tail = TailPoints(body);
         using var bodyPath = RoundedRectangle(RectangleF.Inflate(body, -.5f, -.5f));
         using var surface = new GraphicsPath { FillMode = FillMode.Winding };
         surface.AddPath(bodyPath, false);
@@ -247,14 +175,14 @@ internal sealed class CodexStrategyPopoverForm : Form
         graphics.DrawPath(border, bodyPath);
         graphics.DrawLines(border, tail);
         graphics.SetClip(RectangleF.Inflate(body, -1, -1));
-        graphics.TranslateTransform(body.Left, body.Top - _scrollbar.Value / _scale);
+        graphics.TranslateTransform(body.Left, body.Top - _scrollbar.Value / UiScale);
         var contentWidth = Math.Max(1, body.Width - 32 - (_scrollbar.Maximum >= _scrollbar.LargeChange ? 16 : 0));
         DrawAccountSurfaces(graphics, contentWidth);
         var y = 8f;
         foreach (var row in _rows)
         {
-            if (y > _scrollbar.Value / _scale + body.Height) break;
-            if (y + row.Height >= _scrollbar.Value / _scale)
+            if (y > _scrollbar.Value / UiScale + body.Height) break;
+            if (y + row.Height >= _scrollbar.Value / UiScale)
                 DrawRow(graphics, row, new RectangleF(16, y, contentWidth, row.Height));
             y += row.Height;
         }
@@ -274,7 +202,7 @@ internal sealed class CodexStrategyPopoverForm : Form
                     height += _rows[next].Height;
                 var bounds = new RectangleF(16, y + 1, width, height - 2);
                 var first = row.Priority == 1;
-                using var fill = new SolidBrush(first ? _theme.QuotaGroup : Color.FromArgb(100, _theme.QuotaGroup));
+                using var fill = new SolidBrush(first ? BackgroundTheme.QuotaGroup : Color.FromArgb(100, BackgroundTheme.QuotaGroup));
                 graphics.FillRoundedRectangle(fill, bounds, 10);
                 if (first)
                 {
@@ -338,7 +266,7 @@ internal sealed class CodexStrategyPopoverForm : Form
             var track = new RectangleF(left + labelWidth + 6, bounds.Top + bounds.Height / 2 - 2, trackWidth, 4);
             DrawText(graphics, values[0], _bodyFont, Muted,
                 new RectangleF(left, bounds.Top, labelWidth, bounds.Height));
-            using var trackBrush = new SolidBrush(_theme.QuotaGroup);
+            using var trackBrush = new SolidBrush(BackgroundTheme.QuotaGroup);
             graphics.FillRoundedRectangle(trackBrush, track, 2);
             if (row.RemainingPercent is { } remaining)
             {
@@ -366,7 +294,7 @@ internal sealed class CodexStrategyPopoverForm : Form
 
         if (row.Kind == RowKind.Renewal)
         {
-            using var surface = new SolidBrush(_theme.QuotaGroup);
+            using var surface = new SolidBrush(BackgroundTheme.QuotaGroup);
             graphics.FillRoundedRectangle(surface, RectangleF.Inflate(bounds, 0, -3), 8);
             var left = bounds.Left + 14;
             var right = bounds.Right - 14;
@@ -454,28 +382,11 @@ internal sealed class CodexStrategyPopoverForm : Form
         graphics.DrawString(value, font, brush, bounds, format);
     }
 
-    private bool VerticalTail => _tailSide is PopoverTailSide.Top or PopoverTailSide.Bottom;
+    private bool VerticalTail => TailSide is PopoverTailSide.Top or PopoverTailSide.Bottom;
 
-    private RectangleF BodyBounds() => TaskbarPopoverMath.BodyBounds(_tailSide,
-        Math.Max(1, ClientSize.Width / _scale - (VerticalTail ? 0 : LogicalTailSize)),
-        Math.Max(1, ClientSize.Height / _scale - (VerticalTail ? LogicalTailSize : 0)), LogicalTailSize);
-
-    private void UpdateWindowRegion()
-    {
-        if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
-        var body = BodyBounds();
-        using var path = RoundedRectangle(body);
-        using var tail = new GraphicsPath();
-        tail.AddPolygon(TaskbarPopoverMath.TailPoints(_tailSide, body, _tailOffset, LogicalTailSize));
-        using var matrix = new Matrix();
-        matrix.Scale(_scale, _scale);
-        path.Transform(matrix);
-        tail.Transform(matrix);
-        var region = new Region(path);
-        region.Union(tail);
-        Region?.Dispose();
-        Region = region;
-    }
+    protected override SizeF LogicalBodySize => new(
+        Math.Max(1, ClientSize.Width / UiScale - (VerticalTail ? 0 : LogicalTailSize)),
+        Math.Max(1, ClientSize.Height / UiScale - (VerticalTail ? LogicalTailSize : 0)));
 
     private static GraphicsPath RoundedRectangle(RectangleF bounds) => UiPaint.RoundedPath(bounds, UiTokens.RadiusPanel);
 
@@ -483,47 +394,8 @@ internal sealed class CodexStrategyPopoverForm : Form
     {
         UpdateRowTip(null);
         _detailsTip.Hide(this);
-        _entranceTimer.Stop();
-        if (!IsOpen) return;
-        if (!_animateMotion)
-        {
-            Opacity = 1;
-            Hide();
-            return;
-        }
-        _exitStartLocation = Location;
-        _exitLocation = TaskbarPopoverMath.OffsetFromAnchor(Location, _tailSide, Scale(2));
-        _exitStartOpacity = Opacity;
-        _exitStarted = DateTime.UtcNow;
-        _exitTimer.Start();
+        HideWithMotion();
     }
-
-    private void AdvanceEntrance()
-    {
-        var progress = Math.Clamp((DateTime.UtcNow - _entranceStarted).TotalMilliseconds / 130, 0, 1);
-        var eased = TaskbarPopoverMath.EntranceEase(progress);
-        var location = TaskbarPopoverMath.Interpolate(_entranceLocation, _restingLocation, eased);
-        Opacity = TaskbarPopoverMath.FadeIn(.01, eased);
-        if (!TaskbarPlacement.ShowAt(Handle, location, ClientSize)) Location = location;
-        if (progress < 1) return;
-        _entranceTimer.Stop();
-        Opacity = 1;
-    }
-
-    private void AdvanceExit()
-    {
-        var progress = Math.Clamp((DateTime.UtcNow - _exitStarted).TotalMilliseconds / 90, 0, 1);
-        var eased = TaskbarPopoverMath.ExitEase(progress);
-        var location = TaskbarPopoverMath.Interpolate(_exitStartLocation, _exitLocation, eased);
-        Opacity = TaskbarPopoverMath.FadeOut(_exitStartOpacity, eased);
-        if (!TaskbarPlacement.ShowAt(Handle, location, ClientSize)) Location = location;
-        if (progress < 1) return;
-        _exitTimer.Stop();
-        Opacity = 1;
-        Hide();
-    }
-
-    private int Scale(int value) => Math.Max(1, (int)Math.Round(value * _scale));
 
     private void SetContent(
         CodexUsageStrategy strategy,
@@ -532,10 +404,10 @@ internal sealed class CodexStrategyPopoverForm : Form
         float scale)
     {
         _text = text;
-        _scale = scale;
+        UiScale = scale;
         Text = TitleFor(text);
         BackColor = theme.Popover;
-        _theme = theme;
+        BackgroundTheme = theme;
         ForeColor = UiPalette.Slate100;
         _rows.Clear();
         var now = strategy.EvaluatedAt;
@@ -870,8 +742,6 @@ internal sealed class CodexStrategyPopoverForm : Form
     {
         if (disposing)
         {
-            _entranceTimer.Dispose();
-            _exitTimer.Dispose();
             _headingFont.Dispose();
             _bodyFont.Dispose();
             _strongFont.Dispose();

@@ -4,7 +4,7 @@ using ZGSTokenBar.Core;
 
 namespace ZGSTokenBar.App;
 
-internal sealed class CodexAccountsPopoverForm : Form
+internal sealed class CodexAccountsPopoverForm : UiCardPopoverForm
 {
     // The width is content-driven between these bounds so short account lists do not leave empty space.
     internal const int LogicalBodyWidth = 360;
@@ -14,87 +14,30 @@ internal sealed class CodexAccountsPopoverForm : Form
     private const int LogicalHeadingHeight = 16;
     private const int LogicalRowsGap = 4;
     private const int LogicalBottomPadding = 10;
-    private const int LogicalTailSize = 8;
-    private const int LogicalGap = 3;
     private const int LogicalContentPadding = 14;
     private const int LogicalMarkerToEmailGap = 18;
     private const int LogicalColumnGap = 16;
     private const int LogicalMinimumEmailWidth = 84;
     private const int LogicalMinimumPlanWidth = 44;
     private const int LogicalMinimumQuotaWidth = 60;
-    private const int ToolWindowStyle = 0x00000080;
-    private const int NoActivateStyle = 0x08000000;
-    private const int WmMouseActivate = 0x0021;
-    private const int MouseActivateNoActivate = 3;
-    private const int ExitDurationMs = 90;
 
     private readonly Font _headingFont = new("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _rowFont = new("Segoe UI Semibold", 9.5f, FontStyle.Regular, GraphicsUnit.Pixel);
     private readonly Font _planFont = new("Cascadia Mono", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _quotaFont = new("Cascadia Mono", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _markerFont = new("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Pixel);
-    private readonly System.Windows.Forms.Timer _entranceTimer = new() { Interval = 16 };
-    private readonly System.Windows.Forms.Timer _exitTimer = new() { Interval = 16 };
     private CodexAccountInfo[] _accounts = [];
     private CodexAccountQuota[] _quotas = [];
     private NativeText _text = NativeText.For("zh-CN");
-    private PopoverTailSide _tailSide = PopoverTailSide.Bottom;
-    private float _tailOffset = LogicalBodyWidth / 2f;
-    private float _scale = 1;
     private int _logicalBodyWidth = LogicalBodyWidth;
     private int _logicalBodyHeight = BodyHeight(0);
     private int _emailColumnWidth = LogicalMinimumEmailWidth;
     private int _planColumnWidth = LogicalMinimumPlanWidth;
     private int _quotaColumnWidth;
-    private DateTime _entranceStarted;
-    private Point _entranceLocation;
-    private Point _restingLocation;
-    private DateTime _exitStarted;
-    private Point _exitStartLocation;
-    private Point _exitLocation;
-    private double _exitStartOpacity = 1;
-    private bool _animateMotion;
-    private QuotaBackgroundTheme _backgroundTheme = QuotaBackgroundPalette.Resolve(
-        AppSettings.DefaultBackgroundPalette);
 
-    public CodexAccountsPopoverForm()
+    public CodexAccountsPopoverForm() : base(LogicalBodyWidth / 2f)
     {
-        _entranceTimer.Tick += (_, _) => AdvanceEntrance();
-        _exitTimer.Tick += (_, _) => AdvanceExit();
-        AutoScaleMode = AutoScaleMode.None;
-        BackColor = UiTokens.CardSurface;
-        FormBorderStyle = FormBorderStyle.None;
-        MaximizeBox = false;
-        MinimizeBox = false;
-        ShowIcon = false;
-        ShowInTaskbar = false;
-        StartPosition = FormStartPosition.Manual;
-        Text = "Codex accounts";
-        TopMost = true;
-        DoubleBuffered = true;
-        SetStyle(ControlStyles.AllPaintingInWmPaint
-            | ControlStyles.UserPaint
-            | ControlStyles.OptimizedDoubleBuffer
-            | ControlStyles.ResizeRedraw, true);
-    }
-
-    protected override bool ShowWithoutActivation => true;
-
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var parameters = base.CreateParams;
-            parameters.ExStyle |= ToolWindowStyle | NoActivateStyle;
-            return parameters;
-        }
-    }
-
-    internal void ApplyTheme(QuotaBackgroundTheme theme)
-    {
-        _backgroundTheme = theme;
-        BackColor = UiTokens.CardSurface;
-        Invalidate();
+        ConfigureCardWindow("Codex accounts");
     }
 
     internal static int LogicalBodyHeightFor(int accountCount) => BodyHeight(accountCount);
@@ -111,49 +54,15 @@ internal sealed class CodexAccountsPopoverForm : Form
         bool animateMotion,
         IReadOnlyList<CodexAccountQuota>? quotas = null)
     {
-        var wasVisible = Visible;
-        _exitTimer.Stop();
-        _animateMotion = animateMotion;
+        var wasVisible = BeginShow(animateMotion);
         _accounts = accounts.ToArray();
         _quotas = (quotas ?? []).ToArray();
         _text = text;
-        _scale = Math.Max(1, scale);
+        UiScale = Math.Max(1, scale);
         _logicalBodyWidth = CalculateLogicalBodyWidth();
         _logicalBodyHeight = BodyHeight(_accounts.Length);
 
-        var bodySize = new Size(Scale(_logicalBodyWidth), Scale(_logicalBodyHeight));
-        var placement = TaskbarMiniPopoverMath.Place(
-            anchorScreen,
-            bodySize,
-            Scale(LogicalTailSize),
-            Scale(LogicalGap),
-            Screen.FromRectangle(anchorScreen).WorkingArea);
-        _tailSide = placement.TailSide;
-        _tailOffset = placement.TailOffset / _scale;
-        ClientSize = placement.WindowSize;
-        _restingLocation = placement.Location;
-        UpdateWindowRegion();
-        Invalidate();
-
-        _entranceTimer.Stop();
-        if (!wasVisible && animateMotion)
-        {
-            _entranceLocation = TaskbarPopoverMath.OffsetFromAnchor(
-                _restingLocation,
-                _tailSide,
-                Math.Max(1, Scale(3)));
-            _entranceStarted = DateTime.UtcNow;
-            Opacity = .01;
-            Location = _entranceLocation;
-            this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-            if (!TaskbarPlacement.ShowAt(Handle, _entranceLocation, placement.WindowSize)) Location = _entranceLocation;
-            _entranceTimer.Start();
-            return;
-        }
-
-        Opacity = 1;
-        if (!wasVisible) this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-        if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, placement.WindowSize)) Location = _restingLocation;
+        ShowAtAnchor(owner, anchorScreen, wasVisible);
     }
 
     internal Bitmap RenderForTest(
@@ -167,13 +76,13 @@ internal sealed class CodexAccountsPopoverForm : Form
         _accounts = accounts.ToArray();
         _quotas = (quotas ?? []).ToArray();
         _text = text;
-        _backgroundTheme = theme;
+        BackgroundTheme = theme;
         BackColor = UiTokens.CardSurface;
-        _scale = Math.Max(1, dpi / 96f);
+        UiScale = Math.Max(1, dpi / 96f);
         _logicalBodyWidth = CalculateLogicalBodyWidth();
         _logicalBodyHeight = BodyHeight(_accounts.Length);
-        _tailSide = PopoverTailSide.Bottom;
-        _tailOffset = _logicalBodyWidth / 2f;
+        TailSide = PopoverTailSide.Bottom;
+        TailOffset = _logicalBodyWidth / 2f;
         ClientSize = new Size(Scale(_logicalBodyWidth), Scale(_logicalBodyHeight + LogicalTailSize));
         CreateControl();
         UpdateWindowRegion();
@@ -186,61 +95,14 @@ internal sealed class CodexAccountsPopoverForm : Form
         return bitmap;
     }
 
-    internal bool IsClosing => _exitTimer.Enabled;
-
     public void HidePopover()
     {
-        _entranceTimer.Stop();
-        if (!Visible || IsClosing) return;
-        if (!_animateMotion)
-        {
-            Opacity = 1;
-            Hide();
-            return;
-        }
-
-        _exitStartLocation = Location;
-        _exitLocation = TaskbarPopoverMath.OffsetFromAnchor(
-            Location,
-            _tailSide,
-            Math.Max(1, Scale(2)));
-        _exitStartOpacity = Opacity;
-        _exitStarted = DateTime.UtcNow;
-        _exitTimer.Start();
+        HideWithMotion();
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    protected override void DrawPopover(Graphics graphics, RectangleF body)
     {
-        base.OnPaint(e);
-        var graphics = e.Graphics;
-        UiPaint.PrepareQuality(graphics);
-        graphics.ScaleTransform(_scale, _scale);
-
-        var body = BodyBounds();
-        // The shared hover-card surface: graphite card, white hairline, pointer tail.
-        UiPaint.TailedSurface(graphics, body, TailPoints(body), UiTokens.CardSurface, UiTokens.Hairline, UiTokens.RadiusPanel);
-
-        DrawContent(graphics, body);
-    }
-
-    protected override void OnResize(EventArgs e)
-    {
-        base.OnResize(e);
-        UpdateWindowRegion();
-    }
-
-    protected override void WndProc(ref Message message)
-    {
-        if (message.Msg == WmMouseActivate)
-        {
-            message.Result = MouseActivateNoActivate;
-            return;
-        }
-        base.WndProc(ref message);
-    }
-
-    private void DrawContent(Graphics graphics, RectangleF body)
-    {
+        PaintCardSurface(graphics, body);
         var x = body.X + LogicalContentPadding;
         var y = body.Y + LogicalTopPadding;
         using var headingBrush = new SolidBrush(UiPalette.Slate100);
@@ -249,7 +111,7 @@ internal sealed class CodexAccountsPopoverForm : Form
         using var currentBrush = new SolidBrush(UiPalette.Teal300);
         using var separatorPen = new Pen(UiPalette.Slate600.WithAlpha(48), 1);
 
-        DrawString(
+        DrawUntrimmedText(
             graphics,
             _text.CodexAccountsHeading,
             _headingFont,
@@ -269,14 +131,14 @@ internal sealed class CodexAccountsPopoverForm : Form
             var planLeft = planRight - _planColumnWidth;
             var emailLeft = rowBounds.X + LogicalMarkerToEmailGap;
             var emailRight = planLeft - LogicalColumnGap;
-            DrawString(
+            DrawUntrimmedText(
                 graphics,
                 account.Active ? "●" : "○",
                 _markerFont,
                 account.Active ? currentBrush : mutedBrush,
                 new RectangleF(rowBounds.X, rowBounds.Y, 14, rowBounds.Height),
                 StringAlignment.Near);
-            DrawString(
+            DrawUntrimmedText(
                 graphics,
                 AccountIdentity(account),
                 _rowFont,
@@ -292,7 +154,7 @@ internal sealed class CodexAccountsPopoverForm : Form
             if (quotaText is not null)
             {
                 var quota = QuotaFor(account);
-                DrawString(
+                DrawUntrimmedText(
                     graphics,
                     quotaText,
                     _quotaFont,
@@ -384,7 +246,7 @@ internal sealed class CodexAccountsPopoverForm : Form
         var label = PlanBadgePresentation.Label(account.Plan);
         if (!PlanBadgePresentation.TryGetStyle(label, out var style))
         {
-            DrawString(
+            DrawUntrimmedText(
                 graphics,
                 CodexAccountFormatting.PlanLabel(account.Plan),
                 _planFont,
@@ -405,7 +267,7 @@ internal sealed class CodexAccountsPopoverForm : Form
         graphics.FillPath(tagFill, tagPath);
         graphics.DrawPath(tagBorder, tagPath);
         using var tagTextBrush = new SolidBrush(style.Text);
-        DrawString(graphics, label, _planFont, tagTextBrush, tagBounds, StringAlignment.Center);
+        DrawUntrimmedText(graphics, label, _planFont, tagTextBrush, tagBounds, StringAlignment.Center);
     }
 
     private static string AccountIdentity(CodexAccountInfo account) =>
@@ -415,32 +277,6 @@ internal sealed class CodexAccountsPopoverForm : Form
             StringComparison.OrdinalIgnoreCase)
             ? $"API · {Math.Max(1, account.AccountCount)}"
             : CodexAccountFormatting.MaskEmail(account.Email);
-
-    private void AdvanceEntrance()
-    {
-        var progress = Math.Clamp((DateTime.UtcNow - _entranceStarted).TotalMilliseconds / 130, 0, 1);
-        var eased = TaskbarPopoverMath.EntranceEase(progress);
-        var location = TaskbarPopoverMath.Interpolate(_entranceLocation, _restingLocation, eased);
-        Opacity = TaskbarPopoverMath.FadeIn(.01, eased);
-        if (!TaskbarPlacement.ShowAt(Handle, location, ClientSize)) Location = location;
-        if (progress < 1) return;
-        _entranceTimer.Stop();
-        Opacity = 1;
-        if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, ClientSize)) Location = _restingLocation;
-    }
-
-    private void AdvanceExit()
-    {
-        var progress = Math.Clamp((DateTime.UtcNow - _exitStarted).TotalMilliseconds / ExitDurationMs, 0, 1);
-        var eased = TaskbarPopoverMath.ExitEase(progress);
-        var location = TaskbarPopoverMath.Interpolate(_exitStartLocation, _exitLocation, eased);
-        Opacity = TaskbarPopoverMath.FadeOut(_exitStartOpacity, eased);
-        if (!TaskbarPlacement.ShowAt(Handle, location, ClientSize)) Location = location;
-        if (progress < 1) return;
-        _exitTimer.Stop();
-        Opacity = 1;
-        Hide();
-    }
 
     private static int BodyHeight(int accountCount) =>
         LogicalTopPadding
@@ -479,56 +315,14 @@ internal sealed class CodexAccountsPopoverForm : Form
         return PercentFormat.RemainingFromUsed(usedPercent);
     }
 
-    private RectangleF BodyBounds() => TaskbarPopoverMath.BodyBounds(
-        _tailSide,
-        _logicalBodyWidth,
-        _logicalBodyHeight,
-        LogicalTailSize);
-
-    private PointF[] TailPoints(RectangleF body) => TaskbarPopoverMath.TailPoints(
-        _tailSide,
-        body,
-        _tailOffset,
-        LogicalTailSize);
-
-    private void UpdateWindowRegion()
-    {
-        if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
-        var body = BodyBounds();
-        using var bodyPath = RoundedRectangle(body, 10);
-        using var tailPath = new GraphicsPath();
-        tailPath.AddPolygon(TailPoints(body));
-        using var matrix = new Matrix();
-        matrix.Scale(_scale, _scale);
-        bodyPath.Transform(matrix);
-        tailPath.Transform(matrix);
-        var next = new Region(bodyPath);
-        next.Union(tailPath);
-        Region?.Dispose();
-        Region = next;
-    }
-
-    private int Scale(int value) => Math.Max(1, (int)Math.Round(value * _scale));
+    protected override SizeF LogicalBodySize => new(_logicalBodyWidth, _logicalBodyHeight);
 
     private static GraphicsPath RoundedRectangle(RectangleF bounds, float radius) => UiPaint.RoundedPath(bounds, radius);
-
-    private static void DrawString(
-        Graphics graphics,
-        string value,
-        Font font,
-        Brush brush,
-        RectangleF bounds,
-        StringAlignment alignment) =>
-        UiPaint.Text(graphics, value, font, brush, bounds, alignment, ellipsis: false);
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            _entranceTimer.Stop();
-            _entranceTimer.Dispose();
-            _exitTimer.Stop();
-            _exitTimer.Dispose();
             _headingFont.Dispose();
             _rowFont.Dispose();
             _planFont.Dispose();

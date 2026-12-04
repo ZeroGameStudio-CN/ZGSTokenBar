@@ -48,13 +48,13 @@ internal static class CrossPopoverHandoffTests
             var quota = Get<QuotaPopoverForm>(bar, "_quotaPopover");
             Check(quota.Visible, "The real native Codex quota hover opens first");
             bar.TrackMiniHover(nextPoint);
-            var started = Get<DateTime>(quota, "_exitStarted");
+            var started = quota.ExitStarted;
             for (var step = 0; step < 12; step++)
             {
                 Thread.Sleep(2);
                 bar.TrackMiniHover(nextPoint with { X = nextPoint.X + step % 2 });
             }
-            Check(Get<DateTime>(quota, "_exitStarted") == started,
+            Check(quota.ExitStarted == started,
                 "Moving over the destination cannot restart the old Codex fade or its leave deadline");
             bar.SetQuotaPaceEstimates(new Dictionary<string, QuotaPaceEstimate>());
             Check(!quota.Visible || quota.IsClosing, "A data refresh cannot resurrect the outgoing quota hover");
@@ -115,7 +115,7 @@ internal static class CrossPopoverHandoffTests
         }
     }
 
-    private static void VerifyLeave(BarForm bar, Form popup, Point inside, Action refresh)
+    private static void VerifyLeave(BarForm bar, UiCardPopoverForm popup, Point inside, Action refresh)
     {
         var now = DateTime.UtcNow;
         var outside = new Point(20000, 20000);
@@ -126,15 +126,15 @@ internal static class CrossPopoverHandoffTests
         bar.MonitorPopover(outside, false, false, now.AddMilliseconds(100));
         refresh();
         bar.MonitorPopover(outside, false, false, now.AddMilliseconds(251));
-        Check(!popup.Visible || (bool)popup.GetType().GetProperty("IsClosing", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(popup)!,
+        Check(!popup.Visible || popup.IsClosing,
             "Leaving any simple popup closes it after the grace period, even through a data refresh");
     }
 
-    private static void VerifyExitIsStable(Form popup, Action hide, bool animate)
+    private static void VerifyExitIsStable(UiCardPopoverForm popup, Action hide, bool animate)
     {
-        var started = Get<DateTime>(popup, "_exitStarted");
+        var started = popup.ExitStarted;
         Thread.Sleep(2); hide();
-        Check(Get<DateTime>(popup, "_exitStarted") == started, "Repeated dismissal preserves the original exit deadline");
+        Check(popup.ExitStarted == started, "Repeated dismissal preserves the original exit deadline");
         Check(!popup.Visible || animate, "Reduced-motion dismissal is immediate");
     }
 

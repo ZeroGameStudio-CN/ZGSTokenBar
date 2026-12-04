@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 import { readPartialType } from './source-files.mjs';
 
+const cardWindow = fs.readFileSync('src/ZGSTokenBar.App/UiCardPopoverForm.cs', 'utf8');
 const barForm = readPartialType('src/ZGSTokenBar.App/BarForm.cs');
 const applicationContext = readPartialType('src/ZGSTokenBar.App/QuotaApplicationContext.cs');
 const codexQuotaService = fs.readFileSync('src/ZGSTokenBar.Core/CodexQuotaService.cs', 'utf8');
@@ -62,13 +63,15 @@ test('glass ring targets remain the quota hover and pin targets', () => {
 
 test('Codex account hover uses the shared dark popover chrome and ordinal anchor', () => {
   assert.match(barForm, /private void ShowCodexAccountsPopover/);
-  assert.match(accountsPopover, /TaskbarMiniPopoverMath\.Place/);
-  assert.match(accountsPopover, /UiTokens\.CardSurface/);
+  assert.match(accountsPopover, /class CodexAccountsPopoverForm : UiCardPopoverForm/);
+  assert.match(accountsPopover, /ShowAtAnchor\(owner, anchorScreen, wasVisible\)/);
+  assert.match(accountsPopover, /PaintCardSurface\(graphics, body\)/);
   assert.match(accountsPopover, /CodexAccountFormatting\.MaskEmail/);
   assert.match(accountsPopover, /QuotaText\(account\)/);
   assert.match(accountsPopover, /API key/);
-  assert.match(hintPopover, /TaskbarMiniPopoverMath\.Place/);
-  assert.match(hintPopover, /UiTokens\.CardSurface/);
+  assert.match(hintPopover, /class TaskbarHintPopoverForm : UiCardPopoverForm/);
+  assert.match(hintPopover, /ShowAtAnchor\(owner, anchorScreen, wasVisible\)/);
+  assert.match(hintPopover, /PaintCardSurface\(graphics, body\)/);
   assert.match(barForm, /UpdateHintHover\(next\)/);
   assert.match(nativeText, /MiniCardCollapseHint/);
   assert.match(nativeText, /MiniCardReorderHint/);
@@ -108,15 +111,17 @@ test('Codex quota hover combines the 100 percent estimate with its recorded samp
 test('pinned quota bubble closes on outside click or Escape without global hooks', () => {
   assert.match(barForm, /Control\.MouseButtons/);
   assert.match(barForm, /GetAsyncKeyState\(VkEscape\)/);
-  assert.doesNotMatch(barForm + popover, /RegisterHotKey|SetWindowsHookEx/);
+  assert.doesNotMatch(barForm + popover + cardWindow, /RegisterHotKey|SetWindowsHookEx/);
 });
 
 test('quota bubble is a topmost no-activation tool window anchored by placement math', () => {
-  assert.match(popover, /ShowWithoutActivation => true/);
-  assert.match(popover, /ToolWindowStyle \| NoActivateStyle/);
-  assert.match(popover, /ShowInTaskbar = false/);
-  assert.match(popover, /TopMost = true/);
-  assert.match(popover, /TaskbarMiniPopoverMath\.Place/);
+  assert.match(popover, /class QuotaPopoverForm : UiCardPopoverForm/);
+  assert.match(popover, /ShowAtAnchor\(owner, anchorScreen, wasVisible\)/);
+  assert.match(cardWindow, /ShowWithoutActivation => true/);
+  assert.match(cardWindow, /ToolWindowStyle \| NoActivateStyle/);
+  assert.match(cardWindow, /ShowInTaskbar = false/);
+  assert.match(cardWindow, /TopMost = true/);
+  assert.match(cardWindow, /TaskbarMiniPopoverMath\.Place/);
   assert.match(models, /public static class TaskbarMiniPopoverMath/);
 });
 

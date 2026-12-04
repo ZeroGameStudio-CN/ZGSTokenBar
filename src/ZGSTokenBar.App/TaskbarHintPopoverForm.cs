@@ -3,7 +3,7 @@ using ZGSTokenBar.Core;
 
 namespace ZGSTokenBar.App;
 
-internal sealed class TaskbarHintPopoverForm : Form
+internal sealed class TaskbarHintPopoverForm : UiCardPopoverForm
 {
     // Keep long refresh diagnostics readable while sizing short hints to their content.
     internal const int LogicalBodyWidth = 300;
@@ -13,68 +13,19 @@ internal sealed class TaskbarHintPopoverForm : Form
     private const int LogicalDetailGap = 3;
     private const int LogicalLineHeight = 15;
     private const int LogicalBottomPadding = 10;
-    private const int LogicalTailSize = 8;
-    private const int LogicalGap = 3;
-    private const int ToolWindowStyle = 0x00000080;
-    private const int NoActivateStyle = 0x08000000;
-    private const int WmMouseActivate = 0x0021;
-    private const int MouseActivateNoActivate = 3;
     private const int WmNcHitTest = 0x0084;
     private const int HitTransparent = -1;
 
     private readonly Font _titleFont = new("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _detailFont = new("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Pixel);
-    private readonly System.Windows.Forms.Timer _entranceTimer = new() { Interval = 16 };
     private string _title = string.Empty;
     private string[] _detailLines = [];
-    private QuotaBackgroundTheme _backgroundTheme = QuotaBackgroundPalette.Resolve(
-        AppSettings.DefaultBackgroundPalette);
-    private PopoverTailSide _tailSide = PopoverTailSide.Bottom;
-    private float _tailOffset = LogicalBodyWidth / 2f;
-    private float _scale = 1;
     private int _logicalBodyWidth = LogicalBodyWidth;
     private int _logicalBodyHeight = BodyHeight("");
-    private DateTime _entranceStarted;
-    private Point _entranceLocation;
-    private Point _restingLocation;
 
-    public TaskbarHintPopoverForm()
+    public TaskbarHintPopoverForm() : base(LogicalBodyWidth / 2f)
     {
-        _entranceTimer.Tick += (_, _) => AdvanceEntrance();
-        AutoScaleMode = AutoScaleMode.None;
-        BackColor = UiTokens.CardSurface;
-        FormBorderStyle = FormBorderStyle.None;
-        MaximizeBox = false;
-        MinimizeBox = false;
-        ShowIcon = false;
-        ShowInTaskbar = false;
-        StartPosition = FormStartPosition.Manual;
-        Text = "Taskbar hint";
-        TopMost = true;
-        DoubleBuffered = true;
-        SetStyle(ControlStyles.AllPaintingInWmPaint
-            | ControlStyles.UserPaint
-            | ControlStyles.OptimizedDoubleBuffer
-            | ControlStyles.ResizeRedraw, true);
-    }
-
-    protected override bool ShowWithoutActivation => true;
-
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var parameters = base.CreateParams;
-            parameters.ExStyle |= ToolWindowStyle | NoActivateStyle;
-            return parameters;
-        }
-    }
-
-    internal void ApplyTheme(QuotaBackgroundTheme theme)
-    {
-        _backgroundTheme = theme;
-        BackColor = UiTokens.CardSurface;
-        Invalidate();
+        ConfigureCardWindow("Taskbar hint");
     }
 
     internal int CurrentLogicalBodyWidth => _logicalBodyWidth;
@@ -87,46 +38,14 @@ internal sealed class TaskbarHintPopoverForm : Form
         float scale,
         bool animateMotion)
     {
-        var wasVisible = Visible;
+        var wasVisible = BeginShow(animateMotion);
         _title = title;
         _detailLines = Lines(detail);
-        _scale = Math.Max(1, scale);
+        UiScale = Math.Max(1, scale);
         _logicalBodyWidth = CalculateLogicalBodyWidth();
         _logicalBodyHeight = BodyHeight(detail);
 
-        var bodySize = new Size(Scale(_logicalBodyWidth), Scale(_logicalBodyHeight));
-        var placement = TaskbarMiniPopoverMath.Place(
-            anchorScreen,
-            bodySize,
-            Scale(LogicalTailSize),
-            Scale(LogicalGap),
-            Screen.FromRectangle(anchorScreen).WorkingArea);
-        _tailSide = placement.TailSide;
-        _tailOffset = placement.TailOffset / _scale;
-        ClientSize = placement.WindowSize;
-        _restingLocation = placement.Location;
-        UpdateWindowRegion();
-        Invalidate();
-
-        _entranceTimer.Stop();
-        if (!wasVisible && animateMotion)
-        {
-            _entranceLocation = TaskbarPopoverMath.OffsetFromAnchor(
-                _restingLocation,
-                _tailSide,
-                Math.Max(1, Scale(3)));
-            _entranceStarted = DateTime.UtcNow;
-            Opacity = .01;
-            Location = _entranceLocation;
-            this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-            if (!TaskbarPlacement.ShowAt(Handle, _entranceLocation, placement.WindowSize)) Location = _entranceLocation;
-            _entranceTimer.Start();
-            return;
-        }
-
-        Opacity = 1;
-        if (!wasVisible) this.ShowPopover(BarForm.PopoverOwnerFor(owner));
-        if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, placement.WindowSize)) Location = _restingLocation;
+        ShowAtAnchor(owner, anchorScreen, wasVisible);
     }
 
     internal Bitmap RenderForTest(
@@ -137,13 +56,13 @@ internal sealed class TaskbarHintPopoverForm : Form
     {
         _title = title;
         _detailLines = Lines(detail);
-        _backgroundTheme = theme;
+        BackgroundTheme = theme;
         BackColor = UiTokens.CardSurface;
-        _scale = Math.Max(1, dpi / 96f);
+        UiScale = Math.Max(1, dpi / 96f);
         _logicalBodyWidth = CalculateLogicalBodyWidth();
         _logicalBodyHeight = BodyHeight(detail);
-        _tailSide = PopoverTailSide.Bottom;
-        _tailOffset = _logicalBodyWidth / 2f;
+        TailSide = PopoverTailSide.Bottom;
+        TailOffset = _logicalBodyWidth / 2f;
         ClientSize = new Size(Scale(_logicalBodyWidth), Scale(_logicalBodyHeight + LogicalTailSize));
         CreateControl();
         UpdateWindowRegion();
@@ -171,29 +90,9 @@ internal sealed class TaskbarHintPopoverForm : Form
 
     public void HideImmediately()
     {
-        _entranceTimer.Stop();
+        StopEntrance();
         Hide();
         Opacity = 1;
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        var graphics = e.Graphics;
-        UiPaint.PrepareQuality(graphics);
-        graphics.ScaleTransform(_scale, _scale);
-
-        var body = BodyBounds();
-        // The shared hover-card surface: graphite card, white hairline, pointer tail.
-        UiPaint.TailedSurface(graphics, body, TailPoints(body), UiTokens.CardSurface, UiTokens.Hairline, UiTokens.RadiusPanel);
-
-        DrawContent(graphics, body);
-    }
-
-    protected override void OnResize(EventArgs e)
-    {
-        base.OnResize(e);
-        UpdateWindowRegion();
     }
 
     protected override void WndProc(ref Message message)
@@ -203,21 +102,17 @@ internal sealed class TaskbarHintPopoverForm : Form
             message.Result = HitTransparent;
             return;
         }
-        if (message.Msg == WmMouseActivate)
-        {
-            message.Result = MouseActivateNoActivate;
-            return;
-        }
         base.WndProc(ref message);
     }
 
-    private void DrawContent(Graphics graphics, RectangleF body)
+    protected override void DrawPopover(Graphics graphics, RectangleF body)
     {
+        PaintCardSurface(graphics, body);
         var x = body.X + 14;
         var y = body.Y + LogicalTopPadding;
         using var titleBrush = new SolidBrush(UiPalette.Slate100);
         using var detailBrush = new SolidBrush(UiPalette.Slate300);
-        DrawString(
+        DrawUntrimmedText(
             graphics,
             _title,
             _titleFont,
@@ -228,7 +123,7 @@ internal sealed class TaskbarHintPopoverForm : Form
         var detailY = y + LogicalTitleHeight + LogicalDetailGap;
         for (var index = 0; index < _detailLines.Length; index++)
         {
-            DrawString(
+            DrawUntrimmedText(
                 graphics,
                 _detailLines[index],
                 _detailFont,
@@ -236,19 +131,6 @@ internal sealed class TaskbarHintPopoverForm : Form
                 new RectangleF(x, detailY + index * LogicalLineHeight, body.Width - 28, LogicalLineHeight),
                 StringAlignment.Near);
         }
-    }
-
-    private void AdvanceEntrance()
-    {
-        var progress = Math.Clamp((DateTime.UtcNow - _entranceStarted).TotalMilliseconds / 130, 0, 1);
-        var eased = TaskbarPopoverMath.EntranceEase(progress);
-        var location = TaskbarPopoverMath.Interpolate(_entranceLocation, _restingLocation, eased);
-        Opacity = TaskbarPopoverMath.FadeIn(.01, eased);
-        if (!TaskbarPlacement.ShowAt(Handle, location, ClientSize)) Location = location;
-        if (progress < 1) return;
-        _entranceTimer.Stop();
-        Opacity = 1;
-        if (!TaskbarPlacement.ShowAt(Handle, _restingLocation, ClientSize)) Location = _restingLocation;
     }
 
     private static int BodyHeight(string detail) =>
@@ -282,54 +164,14 @@ internal sealed class TaskbarHintPopoverForm : Form
     private static int MeasureText(Graphics graphics, string value, Font font) =>
         Math.Max(0, (int)Math.Ceiling(graphics.MeasureString(value, font).Width));
 
-    private RectangleF BodyBounds() => TaskbarPopoverMath.BodyBounds(
-        _tailSide,
-        _logicalBodyWidth,
-        _logicalBodyHeight,
-        LogicalTailSize);
-
-    private PointF[] TailPoints(RectangleF body) => TaskbarPopoverMath.TailPoints(
-        _tailSide,
-        body,
-        _tailOffset,
-        LogicalTailSize);
-
-    private void UpdateWindowRegion()
-    {
-        if (ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
-        var body = BodyBounds();
-        using var bodyPath = RoundedRectangle(body, 10);
-        using var tailPath = new GraphicsPath();
-        tailPath.AddPolygon(TailPoints(body));
-        using var matrix = new Matrix();
-        matrix.Scale(_scale, _scale);
-        bodyPath.Transform(matrix);
-        tailPath.Transform(matrix);
-        var next = new Region(bodyPath);
-        next.Union(tailPath);
-        Region?.Dispose();
-        Region = next;
-    }
-
-    private int Scale(int value) => Math.Max(1, (int)Math.Round(value * _scale));
+    protected override SizeF LogicalBodySize => new(_logicalBodyWidth, _logicalBodyHeight);
 
     private static GraphicsPath RoundedRectangle(RectangleF bounds, float radius) => UiPaint.RoundedPath(bounds, radius);
-
-    private static void DrawString(
-        Graphics graphics,
-        string value,
-        Font font,
-        Brush brush,
-        RectangleF bounds,
-        StringAlignment alignment) =>
-        UiPaint.Text(graphics, value, font, brush, bounds, alignment, ellipsis: false);
 
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
-            _entranceTimer.Stop();
-            _entranceTimer.Dispose();
             _titleFont.Dispose();
             _detailFont.Dispose();
         }

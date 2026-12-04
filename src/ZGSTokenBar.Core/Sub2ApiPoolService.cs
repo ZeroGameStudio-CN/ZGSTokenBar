@@ -1,7 +1,5 @@
-using System.Globalization;
-using System.Net;
-using System.Net.Http.Headers;
 using System.Text.Json;
+using static ZGSTokenBar.Core.Sub2ApiJson;
 
 namespace ZGSTokenBar.Core;
 
@@ -62,87 +60,23 @@ public sealed class Sub2ApiPoolService
         "max_concurrency",
         "observed_at",
     ];
-    private readonly HttpClient _httpClient;
-    private readonly ISub2ApiPoolConnectionStore _connectionStore;
+    private readonly Sub2ApiObserverClient _observer;
 
     public Sub2ApiPoolService(
         HttpClient httpClient,
         ISub2ApiPoolConnectionStore? connectionStore = null)
     {
-        _httpClient = httpClient;
-        _connectionStore = connectionStore ?? new Sub2ApiPoolConnectionStore();
+        _observer = new Sub2ApiObserverClient(httpClient, connectionStore);
     }
 
     public Task<Sub2ApiPoolFetchResult> FetchAsync(CancellationToken cancellationToken = default) =>
         FetchAsync(DateTimeOffset.UtcNow, cancellationToken);
 
-    internal async Task<Sub2ApiPoolFetchResult> FetchAsync(
-        DateTimeOffset now,
-        CancellationToken cancellationToken = default)
-    {
-        Sub2ApiPoolConnection? connection;
-        try
-        {
-            connection = _connectionStore.Read();
-        }
-        catch
-        {
-            return Failure(ProviderHealthCode.MissingCredentials);
-        }
+    internal Task<Sub2ApiPoolFetchResult> FetchAsync(
+        DateTimeOffset now, CancellationToken cancellationToken = default) =>
+        _observer.GetAsync("/internal/v1/sub2api-pool", now, Parse, Failure, cancellationToken);
 
-        if (connection is null) return Failure(ProviderHealthCode.MissingCredentials);
-        if (!Sub2ApiPoolEndpoint.TryNormalize(connection.Endpoint, out var endpoint))
-        {
-            return Failure(ProviderHealthCode.EndpointBlocked);
-        }
-
-        using var request = new HttpRequestMessage(
-            HttpMethod.Get,
-            $"{endpoint}/internal/v1/sub2api-pool");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", connection.Token);
-        try
-        {
-            using var response = await _httpClient.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
-            if (!response.IsSuccessStatusCode)
-            {
-                return Failure(response.StatusCode == HttpStatusCode.RequestTimeout
-                    ? ProviderHealthCode.Timeout
-                    : ProviderHealthCode.HttpError);
-            }
-
-            var pool = Parse(
-                await BoundedHttpBodyReader.ReadAsync(response, cancellationToken),
-                now);
-            var code = pool.Status switch
-            {
-                Sub2ApiPoolStatus.Available => ProviderHealthCode.Current,
-                Sub2ApiPoolStatus.Stale => ProviderHealthCode.Cached,
-                _ => ProviderHealthCode.Unavailable,
-            };
-            return new Sub2ApiPoolFetchResult(pool, code);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return Failure(ProviderHealthCode.Timeout);
-        }
-        catch (HttpRequestException)
-        {
-            return Failure(ProviderHealthCode.Unavailable);
-        }
-        catch (InvalidDataException)
-        {
-            return Failure(ProviderHealthCode.HttpError);
-        }
-        catch (JsonException)
-        {
-            return Failure(ProviderHealthCode.HttpError);
-        }
-    }
-
-    private static Sub2ApiPoolAvailability Parse(byte[] body, DateTimeOffset now)
+    private static Sub2ApiPoolFetchResult Parse(byte[] body, DateTimeOffset now)
     {
         using var document = JsonDocument.Parse(body);
         var root = document.RootElement;
@@ -177,7 +111,14 @@ public sealed class Sub2ApiPoolService
             OptionalNonNegativeInt(root, "max_concurrency"),
             OptionalUtc(root, "observed_at"));
         Validate(pool);
-        return pool with { Status = Sub2ApiPoolPolicy.EffectiveStatus(pool, now) };
+        pool = pool with { Status = Sub2ApiPoolPolicy.EffectiveStatus(pool, now) };
+        var code = pool.Status switch
+        {
+            Sub2ApiPoolStatus.Available => ProviderHealthCode.Current,
+            Sub2ApiPoolStatus.Stale => ProviderHealthCode.Cached,
+            _ => ProviderHealthCode.Unavailable,
+        };
+        return new Sub2ApiPoolFetchResult(pool, code);
     }
 
     private static void Validate(Sub2ApiPoolAvailability pool)
@@ -211,53 +152,6 @@ public sealed class Sub2ApiPoolService
         {
             throw new JsonException("Unavailable Sub2API pool contains data.");
         }
-    }
-
-    private static int RequiredInt(JsonElement root, string name) =>
-        root.TryGetProperty(name, out var value)
-        && value.ValueKind == JsonValueKind.Number
-        && value.TryGetInt32(out var parsed)
-            ? parsed
-            : throw new JsonException($"Missing integer {name}.");
-
-    private static string RequiredString(JsonElement root, string name) =>
-        root.TryGetProperty(name, out var value)
-        && value.ValueKind == JsonValueKind.String
-        && !string.IsNullOrWhiteSpace(value.GetString())
-            ? value.GetString()!
-            : throw new JsonException($"Missing string {name}.");
-
-    private static int? OptionalNonNegativeInt(JsonElement root, string name)
-    {
-        if (!root.TryGetProperty(name, out var value)) throw new JsonException($"Missing integer {name}.");
-        if (value.ValueKind == JsonValueKind.Null) return null;
-        return value.ValueKind == JsonValueKind.Number
-            && value.TryGetInt32(out var parsed)
-            && parsed >= 0
-                ? parsed
-                : throw new JsonException($"Invalid integer {name}.");
-    }
-
-    private static DateTimeOffset? OptionalUtc(JsonElement root, string name)
-    {
-        if (!root.TryGetProperty(name, out var element)) throw new JsonException($"Missing timestamp {name}.");
-        if (element.ValueKind == JsonValueKind.Null) return null;
-        if (element.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(element.GetString()))
-        {
-            throw new JsonException($"Invalid timestamp {name}.");
-        }
-        var value = element.GetString()!;
-        if ((!value.EndsWith('Z') && !value.EndsWith("+00:00", StringComparison.OrdinalIgnoreCase))
-            || !DateTimeOffset.TryParse(
-                value,
-                CultureInfo.InvariantCulture,
-                DateTimeStyles.RoundtripKind,
-                out var parsed)
-            || parsed.Offset != TimeSpan.Zero)
-        {
-            throw new JsonException($"Invalid UTC timestamp {name}.");
-        }
-        return parsed.ToUniversalTime();
     }
 
     private static Sub2ApiPoolFetchResult Failure(ProviderHealthCode code) => new(null, code);

@@ -3,11 +3,14 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ZGSTokenBar.PluginSdk;
+using ZGSTokenBar.Transport;
 
 namespace ZGSTokenBar.Host;
 
 public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContributor, ILocalCredentialProbe
 {
+    private static readonly ProcessFrameProtocol Frames = new("Invalid process plugin frame.", "Process plugin frame exceeds the limit.");
+
     private readonly string _installDirectory;
     private readonly IPluginCredentialBroker? _credentialBroker;
     private readonly SemaphoreSlim _callGate = new(1, 1);
@@ -269,7 +272,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
                 method,
                 parameters);
             requestMayHaveBeenWritten = true;
-            await ProcessFrameProtocol.WriteAsync(
+            await Frames.WriteAsync(
                 process.StandardInput.BaseStream,
                 request,
                 ApiJsonContext.Default.ApiRequestEnvelope,
@@ -277,7 +280,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
             ApiResponseEnvelope? response = null;
             for (var brokerRequests = 0; response is null && brokerRequests <= 8; brokerRequests++)
             {
-                var frame = await ProcessFrameProtocol.ReadElementAsync(
+                var frame = await Frames.ReadElementAsync(
                     process.StandardOutput.BaseStream,
                     deadline.Token);
                 if (frame.ValueKind is JsonValueKind.Object
@@ -403,7 +406,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
                         null);
             }
         }
-        await ProcessFrameProtocol.WriteAsync(
+        await Frames.WriteAsync(
             input,
             response,
             ApiJsonContext.Default.ApiResponseEnvelope,
