@@ -580,7 +580,7 @@ internal static class MultiProviderTokenLedgerTests
 
         var paths = new UsagePaths(homeDir, Path.Combine(tempRoot, "roaming"), Path.Combine(tempRoot, "local"));
         var env = new MapUsageEnvironment(new Dictionary<string, string>(StringComparer.Ordinal));
-        var tracker = new ExternalConversationTracker(paths, env);
+        using var tracker = new ExternalConversationTracker(paths, env);
         var snapshot = tracker.RefreshSnapshot(now);
         var turns = snapshot.Turns;
         var feed = snapshot.LiveRateFeed!;
@@ -710,9 +710,13 @@ internal static class MultiProviderTokenLedgerTests
             File.SetLastWriteTimeUtc(path, now.AddMinutes(-2).UtcDateTime);
         }
 
-        var tracker = new ExternalConversationTracker(new UsagePaths(home, home, home),
+        using var tracker = new ExternalConversationTracker(new UsagePaths(home, home, home),
             new MapUsageEnvironment(new Dictionary<string, string>()));
         var initial = tracker.RefreshSnapshot(now).Turns;
+        tracker.RefreshSnapshot(now);
+        if (tracker.UsingClaudeCatalog)
+            Check(tracker.ClaudeCatalogFileQueries == 0 && tracker.ClaudeCatalogDirectoriesVisited == 0,
+                "A quiet Claude poll performs no log metadata probes and no directory walks.");
         Check(initial.Single(t => t.SessionId == "active").OutputTokens == 40
             && initial.All(t => t.SessionId != "resumed"), "The newest Claude logs fill the shortlist before an old session resumes.");
         for (var i = 0; i < 16; i++)
@@ -740,6 +744,62 @@ internal static class MultiProviderTokenLedgerTests
         Append(resumed, AssistantLine(now.AddSeconds(6), 210) + "\n");
         Check(tracker.RefreshSnapshot(now.AddSeconds(6)).Turns.Single(t => t.SessionId == "resumed").OutputTokens == 210,
             "Subsequent writes to the resumed log refresh on the next poll even if its directory entry still looks old.");
+
+        // A tracker attaching after the writer's first DATA_EXTEND must keep probing it.
+        // A second append on the same still-open handle need not produce another journal record.
+        using (var attached = new ExternalConversationTracker(new UsagePaths(home, home, home),
+            new MapUsageEnvironment(new Dictionary<string, string>())))
+        {
+            attached.RefreshSnapshot(now.AddSeconds(6));
+            Append(resumed, AssistantLine(now.AddSeconds(7), 265) + "\n");
+            var nextPoll = attached.RefreshSnapshot(now.AddSeconds(7));
+            var following = attached.RefreshSnapshot(now.AddSeconds(8));
+            Check(nextPoll.Turns.Concat(following.Turns).Any(t => t.SessionId == "resumed" && t.OutputTokens == 265),
+                "A writer that was already open when the catalog attached is visible within two polls.");
+        }
+
+        // The file is off the shortlist and already has an outstanding data change
+        // before either the change cursor or the in-memory shortlist exists.
+        var preexisting = Path.Combine(project, "already-open.jsonl");
+        File.WriteAllText(preexisting, UserLine(now.AddDays(-35)) + "\n");
+        using (var writer = new FileStream(preexisting, FileMode.Append, FileAccess.Write, share))
+        {
+            Append(writer, AssistantLine(now.AddDays(-35), 17) + "\n");
+            File.SetLastWriteTimeUtc(preexisting, now.AddDays(-35).UtcDateTime);
+            using var attached = new ExternalConversationTracker(new UsagePaths(home, home, home),
+                new MapUsageEnvironment(new Dictionary<string, string>()));
+            Check(attached.RefreshSnapshot(now).Turns.All(t => t.SessionId != "already-open"),
+                "An old open file starts outside the shortlist.");
+            Append(writer, UserLine(now.AddSeconds(7)) + "\n" + AssistantLine(now.AddSeconds(8), 286) + "\n");
+            var one = attached.RefreshSnapshot(now.AddSeconds(8));
+            var two = attached.RefreshSnapshot(now.AddSeconds(9));
+            Check(one.Turns.Concat(two.Turns).Any(t => t.SessionId == "already-open" && t.OutputTokens == 286),
+                "An old writer opened and modified before attachment can rejoin within two polls.");
+        }
+
+        var nested = Path.Combine(project, "new-subtree");
+        Directory.CreateDirectory(nested);
+        var added = Path.Combine(nested, "created.jsonl");
+        File.WriteAllLines(added, [UserLine(now), AssistantLine(now.AddSeconds(9), 350)]);
+        var creation = tracker.RefreshSnapshot(now.AddSeconds(9)).Turns;
+        Check(creation.Any(t => t.SessionId == "created" && t.OutputTokens == 350), "A new subtree enters the catalog.");
+        var renamed = Path.Combine(nested, "renamed.jsonl");
+        File.Move(added, renamed);
+        var renamedTurns = tracker.RefreshSnapshot(now.AddSeconds(10)).Turns;
+        Check(renamedTurns.Any(t => t.SessionId == "renamed" && t.OutputTokens == 350)
+            && renamedTurns.All(t => t.SessionId != "created"), "A renamed session replaces its old path.");
+        var oldTime = File.GetLastWriteTimeUtc(renamed);
+        var replacement = Path.Combine(nested, "replacement.tmp");
+        File.WriteAllLines(replacement, [UserLine(now), AssistantLine(now.AddSeconds(9), 375)]);
+        File.SetLastWriteTimeUtc(replacement, oldTime);
+        File.Move(replacement, renamed, overwrite: true);
+        var replaced = tracker.RefreshSnapshot(now.AddSeconds(11)).Turns;
+        if (tracker.UsingClaudeCatalog)
+            Check(replaced.Any(t => t.SessionId == "renamed" && t.OutputTokens == 375),
+                "A new file identity invalidates a cached parse even at the same length and timestamp.");
+        Directory.Delete(nested, recursive: true);
+        Check(tracker.RefreshSnapshot(now.AddSeconds(12)).Turns.All(t => t.SessionId != "renamed"),
+            "Removing a subtree removes its conversation.");
 
         static string UserLine(DateTimeOffset at) => System.Text.Json.JsonSerializer.Serialize(new
         {

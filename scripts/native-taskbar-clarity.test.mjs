@@ -29,7 +29,7 @@ const sub2ApiUsage = fs.readFileSync('src/ZGSTokenBar.Core/Sub2ApiUsageService.c
 const sub2ApiQuota = fs.readFileSync('src/ZGSTokenBar.Core/Sub2ApiQuotaService.cs', 'utf8');
 const sub2ApiAccountAvailability = fs.readFileSync('src/ZGSTokenBar.Core/Sub2ApiAccountAvailabilityService.cs', 'utf8');
 const boundedHttpBodyReader = fs.readFileSync('src/ZGSTokenBar.Core/BoundedHttpBodyReader.cs', 'utf8');
-const testProgram = fs.readFileSync('tests/ZGSTokenBar.Tests/Program.cs', 'utf8');
+const taskbarCaptures = fs.readFileSync('tests/ZGSTokenBar.Tests/Program.TaskbarCaptures.cs', 'utf8');
 
 test('taskbar Mini reserves room for readable quota capsules', () => {
   assert.match(models, /public static class TaskbarMiniLayoutMath/);
@@ -134,8 +134,8 @@ test('Sub2API observer renders anonymous account availability with aggregate fal
   assert.match(nativeText, /Sub2ApiUsageTodayTokens/);
   assert.match(nativeText, /Sub2ApiPoolAvailableAccounts/);
   assert.match(nativeText, /可用账号/);
-  assert.match(testProgram, /Name: "complete"[\s\S]*?Name: "partial"[\s\S]*?Name: "known-none"[\s\S]*?Name: "unavailable"[\s\S]*?Name: "legacy-complete"[\s\S]*?Name: "generic-api"/);
-  assert.match(testProgram, /foreach \(var dpi in new\[\] \{ 96, 144, 192 \}\)[\s\S]*?taskbar-mini-sub2api-\{scenario\.Name\}-\{locale\}-\{dpi\}dpi\.png/);
+  assert.match(taskbarCaptures, /Name: "complete"[\s\S]*?Name: "partial"[\s\S]*?Name: "known-none"[\s\S]*?Name: "unavailable"[\s\S]*?Name: "legacy-complete"[\s\S]*?Name: "generic-api"/);
+  assert.match(taskbarCaptures, /foreach \(var dpi in new\[\] \{ 96, 144, 192 \}\)[\s\S]*?taskbar-mini-sub2api-\{scenario\.Name\}-\{locale\}-\{dpi\}dpi\.png/);
 });
 
 test('the retired Codex display mode leaves no setting or UI toggle behind', () => {

@@ -524,6 +524,15 @@ or reconstructed historical invoices.
 
 ## Token Ledger
 
+Claude’s recent-session view keeps the newest 16 logs in memory. On Windows NTFS it
+reads the unprivileged change journal and matches file IDs under the configured
+projects directory. Quiet polls reuse the shortlist. Files already open when the
+catalog attaches are checked directly because repeated buffered writes may share
+a journal record. Namespace changes or a lost cursor rebuild the catalog. On
+volumes without usable change records the existing two-poll metadata scan applies.
+The lifetime Token ledger still accounts for all source files.
+
+
 `codex-token-usage-index.json` is the local per-session ledger. It retains accounted
 sessions after source files move or disappear. Default and registered Cockpit
 homes are combined before deduplication. Each refresh keeps at most 4096 unique

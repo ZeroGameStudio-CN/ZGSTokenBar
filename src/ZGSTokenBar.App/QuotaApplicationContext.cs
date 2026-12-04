@@ -505,6 +505,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _refreshGate.Dispose();
             _codexTokenUsageGate.Dispose();
             _externalTokenUsageGate.Dispose();
+            _externalConversationTracker.Dispose();
             _externalConversationsGate.Dispose();
             _systemUsageGate.Dispose();
             _updateGate.Dispose();
