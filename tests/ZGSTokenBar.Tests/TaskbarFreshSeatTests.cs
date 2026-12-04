@@ -54,6 +54,9 @@ internal static class TaskbarFreshSeatTests
 
             AdaptiveGapFitting();
             CrowdedRowStaysEmbeddedInTaskbar();
+            foreach (var dpi in new[] { 96, 192 })
+                foreach (var overlay in new[] { false, true })
+                    OverflowClickKeepsRow(dpi, overlay);
             ProbeBurstDoesNotStarveAndFailuresEscalate();
 
             void Set(string name, object value) => typeof(BarForm).GetField(name, Instance)!.SetValue(bar, value);
@@ -211,6 +214,85 @@ internal static class TaskbarFreshSeatTests
 
         void Set(string field, object value) => typeof(BarForm).GetField(field, Instance)!.SetValue(bar, value);
         void Place() => typeof(BarForm).GetMethod("ApplyDockedTarget", Instance)!.Invoke(bar, [track, bar.Size, anchor, true]);
+    }
+
+    private static void OverflowClickKeepsRow(int dpi, bool overlay)
+    {
+        var scale = dpi / 96;
+        var now = DateTimeOffset.UtcNow;
+        var cards = Enumerable.Range(0, 8).Select(i => new QuotaCard($"acct-{i}", ProviderKind.Codex,
+            $"Quota {i}", "pro", "#10a37f", true, [new("7d", 20 + i, now.AddDays(2), TimeSpan.FromDays(7))])
+            { HasAccountIdentity = true }).ToArray();
+        var snapshot = new QuotaSnapshot(cards, [new(ProviderKind.Codex, true, "fixture", ProviderHealthCode.Current)], now);
+        using var parent = new Form { FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false,
+            StartPosition = FormStartPosition.Manual, Bounds = new(-30000, -30000, 1920 * scale, 48 * scale), Opacity = 0 };
+        parent.Show();
+        using var bar = new BarForm(new AppSettings { TaskbarDocked = true, EnableAnimations = false, GlassDockMaxRings = 2 },
+            snapshot, renderOnly: true, renderDpi: dpi, activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex })
+            { Location = new(-29500, -30000), Opacity = 0 };
+        bar.Show();
+        Check(TaskbarEmbedding.TryGetScreenBounds(parent.Handle, out var row), "Overflow fixture has a real row.");
+        var tray = new Rectangle(row.Right - 100 * scale, row.Top, 100 * scale, row.Height);
+        var screen = new Rectangle(row.Left, row.Bottom - 1080 * scale, row.Width, 1080 * scale);
+        var track = new TaskbarPlacement.PlacementTrack("fixture", screen, true, true, row.Left + 6,
+            tray.Left - bar.Width - 6, row.Top + (row.Height - bar.Height) / 2)
+            { TaskbarWindow = parent.Handle, TaskbarBounds = row, TrayBounds = tray };
+        var anchor = new Point(row.Left + 20 * scale, track.Fixed);
+        Set("_embedRequested", true);
+        Set("_watchedTaskbar", parent.Handle);
+        Set("_taskbarRowKey", (parent.Handle, row, tray));
+        Set("_taskbarRowProbePending", true);
+        Set("_primaryTaskbarProbe", (Func<nint>)(() => parent.Handle));
+        Set("_fullscreenWindowProbe", (Func<string?, bool>)(_ => false));
+        Set("_reservedTaskbarRowProbe", (Func<TaskbarPlacement.PlacementTrack, bool>)(_ => true));
+        if (overlay) Set("_embedIncompatibleTaskbar", parent.Handle);
+        Rectangle[] obstacles = [tray];
+        Sample(Environment.TickCount64 - TaskbarRowStability.ReturnDelayMs);
+        Place();
+        Sample(Environment.TickCount64);
+        Place();
+        var seat = bar.ScreenBounds;
+        var changes = new List<bool>();
+        var visibilityChanges = 0;
+        bar.GlassExpandedChanged += (_, expanded) => changes.Add(expanded);
+        bar.VisibleChanged += (_, _) => visibilityChanges++;
+        ClickChip();
+        Place();
+        Check(changes.SequenceEqual([true]) && bar.Width > seat.Width && row.Contains(bar.ScreenBounds),
+            "Clicking +N in a wide gap expands in the same row.");
+        ClickChip();
+        Place();
+        Check(changes.SequenceEqual([true, false]) && bar.ScreenBounds == seat, "Collapsing restores the seat.");
+        var stability = (TaskbarRowStability)Get("_taskbarRowStability")!;
+        stability.OnLayoutChanged(Environment.TickCount64);
+        ClickChip();
+        CheckMenu();
+        stability.ConfirmLayout(stability.LayoutRevision);
+        obstacles = [new Rectangle(seat.Right + 7 * scale, row.Top, tray.Left - seat.Right - 7 * scale, row.Height), tray];
+        Sample(Environment.TickCount64);
+        ClickChip();
+        CheckMenu();
+        Place();
+        Check(bar.Visible && visibilityChanges == 0 && bar.NativeTaskbarParentVerified == !overlay
+            && bar.TaskbarLastDetachReason is null, "Expansion keeps the original visible child or reserved overlay.");
+
+        void CheckMenu()
+        {
+            Check(Get("_overflowMenu") is ContextMenuStrip { Items.Count: 6 } && changes.Count == 2 && bar.ScreenBounds == seat,
+                "A stale or narrow gap lists only the six overflow accounts without changing the seat or preference.");
+        }
+        void ClickChip()
+        {
+            using var bitmap = new Bitmap(bar.Width, bar.Height);
+            bar.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+            var chip = (RectangleF)Get("_glassChipBounds")!;
+            Check(!chip.IsEmpty, "Overflow toggle has a hit target.");
+            bar.ActivateMiniTarget(new PointF(chip.Left + chip.Width / 2, chip.Top + chip.Height / 2));
+        }
+        void Sample(long stamp) => Set("_taskbarRowSample", (obstacles, stamp));
+        void Place() => typeof(BarForm).GetMethod("ApplyDockedTarget", Instance)!.Invoke(bar, [track, bar.Size, anchor, true]);
+        void Set(string field, object value) => typeof(BarForm).GetField(field, Instance)!.SetValue(bar, value);
+        object? Get(string field) => typeof(BarForm).GetField(field, Instance)!.GetValue(bar);
     }
 
     private static void ProbeBurstDoesNotStarveAndFailuresEscalate()

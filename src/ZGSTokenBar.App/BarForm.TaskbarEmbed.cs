@@ -33,6 +33,7 @@ internal sealed partial class BarForm
     private nint _embedFailedTray;
     private int _embedFailureCount;
     private nint _taskbarRowOverlayFor;
+    private TaskbarPlacement.PlacementTrack? _lastPlacedRow;
     private Func<TaskbarPlacement.PlacementTrack, bool> _reservedTaskbarRowProbe = static track =>
         TaskbarPlacement.HasReservedRow(track, Screen.FromHandle(track.TaskbarWindow).WorkingArea);
     private Func<nint> _primaryTaskbarProbe = TaskbarEmbedding.FindPrimaryTaskbar;
@@ -302,6 +303,7 @@ internal sealed partial class BarForm
         if (_taskbarRowHook != 0) _ = UnhookWinEvent(_taskbarRowHook);
         _taskbarRowHook = 0;
         _watchedTaskbar = 0;
+        _lastPlacedRow = null;
         _taskbarRowKey = null;
         InvalidateTaskbarRowSample();
     }

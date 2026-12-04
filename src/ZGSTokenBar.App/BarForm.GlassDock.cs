@@ -21,6 +21,8 @@ internal sealed partial class BarForm
     private int? _taskbarFitRingCap;
     private bool _taskbarUltraCompact;
     private ContextMenuStrip? _glassMenu;
+    private ContextMenuStrip? _overflowMenu;
+    private string? _overflowQuotaItem;
     private bool _glassExpanded;
     internal int? TaskbarFitRingCap => _taskbarFitRingCap;
     internal bool TaskbarUltraCompact => _taskbarUltraCompact;
@@ -325,7 +327,7 @@ internal sealed partial class BarForm
         var interacting = !_renderOnly && (_popoverPinned || _taskbarDragging
             || _quotaPopover is { Visible: true } || _pluginPopover is { Visible: true }
             || _systemUsagePopover is { Visible: true } || _codexAccountsPopover is { Visible: true }
-            || _glassMenu is { Visible: true }
+            || _overflowMenu is { Visible: true } || _glassMenu is { Visible: true }
             || IsHandleCreated && ClientRectangle.Contains(PointToClient(Cursor.Position)));
         var order = _glassAccountOrder.Update(items.Select(item => item.Ring).ToArray(), Environment.TickCount64, interacting);
         items = items.Select(item => item with { Ring = item.Ring with { AccountOrder = order[item.Ring.StableId] } }).ToArray();
@@ -337,28 +339,25 @@ internal sealed partial class BarForm
     {
         var items = CurrentGlassItemsOrdered(out var rings);
         var showRouter = RouterCard is not null;
-        GlassDockPlan plan;
+        var plan = CollapsedGlassPlan(rings, showRouter);
         if (_glassExpanded)
         {
-            plan = GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter);
-            if (plan.OverflowCount > 0) plan = GlassDockLayout.PlanExpanded(rings, _glassMaxRings, HasIntakeCard, showRouter);
-        }
-        else if (_taskbarDocked && _taskbarUltraCompact)
-        {
-            plan = GlassDockLayout.PlanUltraCompact(rings);
-        }
-        else if (_taskbarDocked && _taskbarFitRingCap is { } fitCap)
-        {
-            plan = GlassDockLayout.PlanWithRingCap(rings, Math.Min(_glassMaxRings, fitCap), HasIntakeCard, showRouter);
-        }
-        else
-        {
-            plan = GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter);
+            plan = plan.OverflowCount > 0
+                ? GlassDockLayout.PlanExpanded(rings, _glassMaxRings, HasIntakeCard, showRouter)
+                : GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter);
         }
         var byRing = new Dictionary<GlassDockRing, GlassItem>(ReferenceEqualityComparer.Instance);
         foreach (var item in items) byRing[item.Ring] = item;
         var visible = plan.Visible.Select(ring => byRing[ring]).ToArray();
         return (plan, visible);
+    }
+
+    private GlassDockPlan CollapsedGlassPlan(GlassDockRing[] rings, bool showRouter)
+    {
+        if (_taskbarDocked && _taskbarUltraCompact) return GlassDockLayout.PlanUltraCompact(rings);
+        if (_taskbarDocked && _taskbarFitRingCap is { } cap)
+            return GlassDockLayout.PlanWithRingCap(rings, Math.Min(_glassMaxRings, cap), HasIntakeCard, showRouter);
+        return GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter);
     }
 
     internal bool TryAdaptTaskbarRingCap(int? maxLogicalWidth, int expandHysteresisLogical = 16)

@@ -603,8 +603,15 @@ internal sealed partial class BarForm
         if (_codexStrategyPopover?.IsOpen == true) ShowCodexStrategyPopover(_popoverPinned);
     }
 
-    private MiniQuotaTarget? ResolveQuotaTarget(string id) =>
-        _taskbarWindowBounds.FirstOrDefault(target => string.Equals(target.Id, id, StringComparison.Ordinal));
+    private MiniQuotaTarget? ResolveQuotaTarget(string id)
+    {
+        var visible = _taskbarWindowBounds.FirstOrDefault(target => string.Equals(target.Id, id, StringComparison.Ordinal));
+        if (visible is not null || _overflowQuotaItem is null || _glassChipBounds.IsEmpty) return visible;
+        var item = CurrentGlassItemsOrdered(out _).FirstOrDefault(i => i.Id == _overflowQuotaItem);
+        if (item?.Card is not { } card || item.Window is not { } window) return null;
+        var hidden = new MiniQuotaTarget(_glassChipBounds, card, window, null, item.Logo);
+        return hidden.Id == id ? hidden : null;
+    }
 
     internal Rectangle QuotaTargetScreenBounds(RectangleF logicalBounds)
     {
@@ -619,6 +626,7 @@ internal sealed partial class BarForm
 
     private void HideQuotaPopover()
     {
+        _overflowQuotaItem = null;
         _popoverHoverTimer.Stop();
         if (_pluginPopover?.Visible != true) _popoverStateTimer.Stop();
         _quotaPopover?.HidePopover();
@@ -658,6 +666,7 @@ internal sealed partial class BarForm
 
     private void HidePopovers()
     {
+        _overflowMenu?.Close();
         HidePluginPopover();
         HideSystemUsagePopover();
         HideQuotaPopover();
