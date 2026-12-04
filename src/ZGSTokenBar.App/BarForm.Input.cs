@@ -174,7 +174,7 @@ internal sealed partial class BarForm
     {
         if (!_glassChipBounds.IsEmpty && _glassChipBounds.Contains(logical))
         {
-            SetGlassExpanded(!_glassExpanded, notify: true);
+            ToggleGlassOverflow();
             return;
         }
         if (SystemUsageTargetAt(logical))

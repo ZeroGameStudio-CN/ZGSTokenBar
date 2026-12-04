@@ -216,7 +216,11 @@ internal sealed partial class BarForm
             var sameNativeSeat = rowCandidate && alreadyEmbedded && !restoreWindow && wasVisible
                 && TaskbarEmbedStatus == "embedded" && oldBounds == new Rectangle(location, placementSize)
                 && TaskbarEmbedding.IsVisible(Handle) && TaskbarEmbedding.IsTopSibling(Handle);
-            if (sameNativeSeat) return;
+            if (sameNativeSeat)
+            {
+                _lastPlacedRow = track;
+                return;
+            }
 
             using (PerfTrace.Measure("placement.show-at"))
             {
@@ -247,6 +251,7 @@ internal sealed partial class BarForm
                     ? "overlay:crowded"
                     : remote ? "overlay:remote-session" : "overlay:embed-unavailable";
             }
+            _lastPlacedRow = inRow ? track : null;
             _adjacentTaskbarTrack = inRow ? null : track;
             _adjacentTaskbarAnchor = anchor;
             if (EmbeddedInTaskbar && !wasEmbedded && wasVisible) RepushLayeredFrame();

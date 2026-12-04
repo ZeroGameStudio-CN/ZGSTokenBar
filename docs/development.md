@@ -305,7 +305,9 @@ the existing animation setting disables the fades.
 The collapsed ring row keeps reporting accounts with usage, exhausted quotas,
 and accounts needing attention visible. Known zero-usage or inactive healthy
 accounts remain counted in +N and appear on explicit expansion, even below the
-normal ring limit. Signed-out modules still belong in Settings. This uses the
+normal ring limit. When already seated in the taskbar, +N expands in place only
+if the current row has a confirmed gap. Otherwise the chip opens an account
+list at the same seat, with access to each account's details. Signed-out modules still belong in Settings. This uses the
 reported quota window, never the momentary generation rate; manual hiding wins.
 
 For the optional **Open in ZOS** link, set
