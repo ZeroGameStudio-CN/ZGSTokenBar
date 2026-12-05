@@ -22,7 +22,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
     ];
     private readonly AppSettingsStore _store;
     private readonly PluginCredentialStore _pluginCredentialStore = new();
-    private readonly QuotaCoordinator _coordinator = new();
+    private readonly QuotaCoordinator _coordinator;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly SemaphoreSlim _codexTokenUsageGate = new(1, 1);
     private readonly SemaphoreSlim _externalTokenUsageGate = new(1, 1);
@@ -107,6 +107,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
     {
         _allowGlobalStartupRegistration = allowGlobalStartupRegistration;
         _store = store ?? new AppSettingsStore();
+        _coordinator = new(_store.DataDirectory);
         _networkTraffic = new(_store.DataDirectory);
         var now = DateTimeOffset.UtcNow;
         _settings = _store.Load();

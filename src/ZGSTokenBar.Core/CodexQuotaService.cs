@@ -14,31 +14,39 @@ public sealed class CodexQuotaService
     private const long MaximumRegistryBytes = 1 * 1024 * 1024;
     private const string DefaultBaseUrl = "https://chatgpt.com/backend-api";
     private const string TokenUrl = "https://auth.openai.com/oauth/token";
-    private const string DefaultClientId = "app_EMoamEEZ73f0CkXaXp7hrann";
+    internal const string DefaultClientId = "app_EMoamEEZ73f0CkXaXp7hrann";
     private readonly HttpClient _httpClient;
     private readonly string _cockpitHome;
     private readonly string? _interactiveRegistryPath;
+    private readonly ImportedCodexStore? _imports;
     private readonly Func<IReadOnlyList<string>, DateTimeOffset, IReadOnlySet<string>> _interactiveActiveHomes;
 
     public CodexQuotaService(HttpClient httpClient)
-        : this(httpClient, DefaultCockpitHome(), InteractiveCodexHomes.RegistryPath)
+        : this(httpClient, new ImportedCodexStore(new AppSettingsStore().DataDirectory))
     {
     }
+
+    internal CodexQuotaService(HttpClient httpClient, ImportedCodexStore imports)
+        : this(httpClient, DefaultCockpitHome(), InteractiveCodexHomes.RegistryPath, imports: imports) { }
 
     internal CodexQuotaService(
         HttpClient httpClient,
         string cockpitHome,
         string? interactiveRegistryPath = null,
-        Func<IReadOnlyList<string>, DateTimeOffset, IReadOnlySet<string>>? interactiveActiveHomes = null)
+        Func<IReadOnlyList<string>, DateTimeOffset, IReadOnlySet<string>>? interactiveActiveHomes = null,
+        ImportedCodexStore? imports = null)
     {
         _httpClient = httpClient;
         _cockpitHome = cockpitHome;
         _interactiveRegistryPath = interactiveRegistryPath;
+        _imports = imports;
         _interactiveActiveHomes = interactiveActiveHomes ?? ((homes, now) => InteractiveCodexHomes.ActiveHomes(homes, now));
     }
 
     public static bool HasLocalCredentials()
     {
+        var imports = new ImportedCodexStore(new AppSettingsStore().DataDirectory);
+        if (imports.Exists && imports.TryRead(out var imported) && imported.Count > 0) return true;
         if (ReadCredentials().Count > 0) return true;
         if (ReadInteractiveCredentials(InteractiveCodexHomes.RegistryPath, DateTimeOffset.UtcNow, (homes, now) => InteractiveCodexHomes.ActiveHomes(homes, now)).Count > 0) return true;
         return CockpitCodexQuotaReader.Read(DefaultCockpitHome(), DateTimeOffset.UtcNow)
@@ -86,9 +94,23 @@ public sealed class CodexQuotaService
                 DefaultClientId,
                 CredentialSupport.JwtExpiry(account.AccessToken)))
             .ToArray();
-        var credentials = MergeLiveCredentials(nativeCredentials, cockpitCredentials, interactiveAuthoritative: interactiveCredentials.Count > 0);
+        var credentials = MergeLiveCredentials(nativeCredentials, cockpitCredentials, interactiveAuthoritative: interactiveCredentials.Count > 0).ToList();
+        var importsUnavailable = false;
+        if (_imports is { Exists: true })
+        {
+            importsUnavailable = !_imports.TryRead(out var saved);
+            foreach (var login in saved.Values)
+            {
+                var imported = ImportedCredential(login);
+                var index = credentials.FindIndex(account => SameIdentity(account, imported));
+                if (index < 0) credentials.Add(imported);
+                else if (!credentials[index].Active || string.IsNullOrEmpty(credentials[index].Path))
+                    credentials[index] = imported with { Active = credentials[index].Active };
+            }
+        }
         if (credentials.Count == 0 && cockpitAccounts.Count == 0)
         {
+            if (importsUnavailable) return Missing("Saved Codex sign-ins are unavailable.", ProviderHealthCode.Unavailable);
             return Missing(
                 "Codex OAuth credentials were not found.",
                 ProviderHealthCode.MissingCredentials);
@@ -153,7 +175,7 @@ public sealed class CodexQuotaService
                     : account with { Credential = account.Credential with { Active = interactiveActive } };
             })
             .ToArray();
-        var visibleCandidates = accounts.Where(account => liveAccounts.Any(live =>
+        var visibleCandidates = accounts.Where(account => account.Credential.Imported || liveAccounts.Any(live =>
                 !string.IsNullOrWhiteSpace(live.Credential.AccessToken) && live.HttpStatus is not (401 or 403)
                 && SameIdentity(live.Credential, account.Credential))
             || account.Credential.Active && (interactiveCredentials.Count == 0
@@ -507,6 +529,13 @@ public sealed class CodexQuotaService
     {
         try
         {
+            using var lease = credential.Imported ? _imports!.AcquireRefreshLease(credential.AccountId!) : null;
+            if (credential.Imported)
+            {
+                if (!_imports!.Read().TryGetValue(credential.AccountId!, out var current)) return null;
+                if (credential.AccessToken != current.AccessToken || credential.RefreshToken != current.RefreshToken)
+                    return ImportedCredential(current) with { Active = credential.Active };
+            }
             using var request = new HttpRequestMessage(HttpMethod.Post, TokenUrl)
             {
                 Content = new FormUrlEncodedContent(new Dictionary<string, string>
@@ -523,6 +552,14 @@ public sealed class CodexQuotaService
             var refreshed = JsonNode.Parse(json)?.AsObject();
             var accessToken = refreshed?["access_token"]?.GetValue<string>();
             if (string.IsNullOrWhiteSpace(accessToken)) return null;
+            var rotatingRefreshToken = refreshed?["refresh_token"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(rotatingRefreshToken)) rotatingRefreshToken = null;
+            if (credential.Imported)
+            {
+                var updated = _imports!.SaveRotation(credential.AccountId!, credential.AccessToken, credential.RefreshToken!,
+                    accessToken, rotatingRefreshToken);
+                return updated is null ? null : ImportedCredential(updated) with { Active = credential.Active };
+            }
 
             var currentContents = File.ReadAllText(credential.Path);
             var root = JsonNode.Parse(currentContents)?.AsObject();
@@ -541,7 +578,6 @@ public sealed class CodexQuotaService
                     credential.Active);
             }
             tokens["access_token"] = accessToken;
-            var rotatingRefreshToken = refreshed?["refresh_token"]?.GetValue<string>();
             if (!string.IsNullOrWhiteSpace(rotatingRefreshToken)) tokens["refresh_token"] = rotatingRefreshToken;
             var idToken = refreshed?["id_token"]?.GetValue<string>();
             if (!string.IsNullOrWhiteSpace(idToken)) tokens["id_token"] = idToken;
@@ -752,7 +788,7 @@ public sealed class CodexQuotaService
         }
     }
 
-    private static string? OpenAiAccountId(string? token) =>
+    internal static string? OpenAiAccountId(string? token) =>
         CredentialSupport.JwtNestedString(token, "https://api.openai.com/auth", "chatgpt_account_id")
         ?? CredentialSupport.JwtString(
             token,
@@ -985,7 +1021,11 @@ public sealed class CodexQuotaService
     {
         if (account.Usage is null)
         {
-            return PlaceholderCard(account.Credential, visibleAccountCount, visibleIndex);
+            return PlaceholderCard(account.Credential, visibleAccountCount, visibleIndex) with
+            {
+                CodexImport = !account.Credential.Imported ? null : account.HttpStatus is 401 or 403
+                    ? CodexImportState.SignInRequired : CodexImportState.Saved,
+            };
         }
 
         var usage = account.Usage;
@@ -993,13 +1033,14 @@ public sealed class CodexQuotaService
             StableCardKey(account.Credential.Key),
             ProviderKind.Codex,
             CodexDisplayFormatting.AccountLabel(visibleAccountCount, visibleIndex),
-            account.Credential.Plan ?? usage.Plan ?? (account.Credential.Active ? "Active" : null),
+            (account.Credential.Imported ? usage.Plan : null) ?? account.Credential.Plan ?? usage.Plan ?? (account.Credential.Active ? "Active" : null),
             "#10a37f",
             account.Credential.Active,
             usage.Windows)
         {
             AccountHint = CodexAccountFormatting.MaskEmail(account.Credential.Email),
             HasAccountIdentity = !string.IsNullOrWhiteSpace(account.Credential.AccountId),
+            CodexImport = account.Credential.Imported ? CodexImportState.Saved : null,
             Credits = usage.Credits,
         };
         return account.CapturedAt is { } capturedAt
@@ -1057,6 +1098,10 @@ public sealed class CodexQuotaService
         new ProviderHealth(ProviderKind.Codex, false, detail, code))
         { ReplaceCachedCards = code == ProviderHealthCode.MissingCredentials };
 
+    private static CodexCredential ImportedCredential(ImportedCodexLogin login) =>
+        new("", "interactive:" + login.AccountId, "Codex", login.Plan, false, login.AccessToken, login.RefreshToken,
+            login.AccountId, login.Email, login.ClientId, CredentialSupport.JwtExpiry(login.AccessToken), Imported: true);
+
     private sealed record CodexCredential(
         string Path,
         string Key,
@@ -1068,7 +1113,8 @@ public sealed class CodexQuotaService
         string? AccountId,
         string? Email,
         string ClientId,
-        DateTimeOffset? ExpiresAt);
+        DateTimeOffset? ExpiresAt,
+        bool Imported = false);
 
     private sealed record ProfileTokenStats(
         long LifetimeTokens,

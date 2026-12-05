@@ -77,6 +77,7 @@ internal sealed partial class SettingsForm : Form
     private bool _applyingLayout;
 
     public AppSettings? ResultSettings { get; private set; }
+    public event Action? ManageCodexImports;
 
     public SettingsForm(
         AppSettings settings,

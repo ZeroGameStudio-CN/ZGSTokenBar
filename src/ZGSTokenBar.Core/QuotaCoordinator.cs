@@ -8,13 +8,18 @@ public sealed class QuotaCoordinator : IDisposable
     private readonly HttpClient _httpClient = QuotaHttp.Create();
     private readonly ClaudeQuotaService _claude;
     private readonly CodexQuotaService _codex;
+    private readonly ImportedCodexStore _imports;
+    public bool HasImportedCodexAccounts => _imports.Exists;
     private readonly Dictionary<ProviderKind, DateTimeOffset> _lastProviderAttemptAt = [];
     private readonly object _providerAttemptSync = new();
 
-    public QuotaCoordinator()
+    public QuotaCoordinator() : this(new AppSettingsStore().DataDirectory) { }
+
+    public QuotaCoordinator(string dataDirectory)
     {
+        _imports = new(dataDirectory);
         _claude = new ClaudeQuotaService(_httpClient);
-        _codex = new CodexQuotaService(_httpClient);
+        _codex = new CodexQuotaService(_httpClient, _imports);
     }
 
     public async Task<QuotaSnapshot> RefreshAsync(
@@ -246,6 +251,8 @@ public sealed class QuotaCoordinator : IDisposable
                     .ToArray() ?? []
                 : previous?.Cards
                     .Where(card => card.Provider == result.Provider && HasUsage(card))
+                    .Where(card => !providerCards.Any(current => current.Key == card.Key && current.CodexImport == CodexImportState.SignInRequired)
+                        && (card.CodexImport is null || providerCards.Any(current => current.Key == card.Key)))
                     .Select(card => card.CapturedAt is null
                         ? card with { CapturedAt = previous.CapturedAt }
                         : card)
@@ -254,7 +261,8 @@ public sealed class QuotaCoordinator : IDisposable
                     .Where(HasUsage)
                     .ToArray() ?? [];
             cards.AddRange(cachedCards.Length > 0
-                ? cachedCards
+                ? cachedCards.Concat(providerCards.Where(card => card.CodexImport == CodexImportState.SignInRequired
+                    && !cachedCards.Any(cached => cached.Key == card.Key)))
                 : result.Cards.Select(card => card with { CapturedAt = now }));
             if (cachedCards.Length > 0)
             {

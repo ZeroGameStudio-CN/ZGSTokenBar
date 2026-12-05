@@ -5,6 +5,16 @@
   "releases": [],
   "records": [
     {
+      "id": "cockpit-codex-account-import",
+      "title": "One-time import of selected Cockpit Codex accounts",
+      "stage": "Previewable",
+      "availability": "InternalOnly",
+      "targetReleaseId": "",
+      "entrance": "Settings → Modules → Import from Cockpit. Save the desired accounts and open +N for idle quotas.",
+      "resourcePath": "src/ZGSTokenBar.App/CodexImportDialog.cs",
+      "nextAction": "The user chooses their own accounts from a Cockpit export in the local app."
+    },
+    {
       "id": "local-other-tools-status",
       "title": "Grok and Antigravity quota modules",
       "stage": "Previewable",

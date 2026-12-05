@@ -184,6 +184,8 @@ public sealed record QuotaWindow(
 /// <summary>Codex credits from the usage response's "credits" object (has_credits / unlimited / balance), as CodexBar reads them.</summary>
 public sealed record CodexCreditBalance(bool HasCredits, bool Unlimited, double? Balance);
 
+public enum CodexImportState { Saved, SignInRequired }
+
 public sealed record QuotaCard(
     string Key,
     ProviderKind Provider,
@@ -197,6 +199,7 @@ public sealed record QuotaCard(
     public string? AccountHint { get; init; }
     /// <summary>An authenticated account is known even when its quota read is unavailable.</summary>
     public bool HasAccountIdentity { get; init; }
+    public CodexImportState? CodexImport { get; init; }
     public bool IsService { get; init; }
     public int ServiceCount { get; init; }
     public string? ServiceDisplayName { get; init; }

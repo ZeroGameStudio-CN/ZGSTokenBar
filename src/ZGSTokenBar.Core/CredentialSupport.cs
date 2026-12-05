@@ -54,7 +54,8 @@ internal static class CredentialSupport
     public static string? JwtAudience(string? token)
     {
         using var payload = JwtPayload(token);
-        if (payload is null || !payload.RootElement.TryGetProperty("aud", out var audience)) return null;
+        if (payload is null || payload.RootElement.ValueKind != JsonValueKind.Object
+            || !payload.RootElement.TryGetProperty("aud", out var audience)) return null;
         if (audience.ValueKind == JsonValueKind.String) return audience.GetString();
         if (audience.ValueKind == JsonValueKind.Array)
         {
