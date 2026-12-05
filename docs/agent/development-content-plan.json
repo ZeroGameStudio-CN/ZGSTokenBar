@@ -10,9 +10,9 @@
       "stage": "Previewable",
       "availability": "InternalOnly",
       "targetReleaseId": "",
-      "entrance": "Settings → Modules → Sync Cockpit accounts or ZGSTokenBar.Cli codex-accounts preview. Select accounts from the local library and read idle quotas through +N or codex-accounts quota.",
+      "entrance": "Settings → Modules → Sync local accounts or ZGSTokenBar.Cli codex-accounts sync --all. Read idle quotas through +N or codex-accounts quota.",
       "resourcePath": "src/ZGSTokenBar.App/CodexImportDialog.cs",
-      "nextAction": "Select the desired local Cockpit accounts using the picker or CLI."
+      "nextAction": "Use the one-click sync or manage individual accounts under Advanced."
     },
     {
       "id": "local-other-tools-status",

@@ -399,11 +399,11 @@ internal sealed partial class QuotaApplicationContext
         {
             var snapshot = request.Action == "quota" ? await InvokeOnUiAsync(() => _snapshot, cancellationToken) : null;
             var result = await Task.Run(() => CodexAccountsCommands.Execute(_store.DataDirectory, request, snapshot, cancellationToken), cancellationToken);
-            if (result.Changed == 0) return result;
+            if (result.Changed == 0 && request.Action != "sync") return result;
             var scheduled = await InvokeOnUiAsync(() =>
             {
                 if (_quitting || !_settings.IsEnabled(ProviderKind.Codex)) return false;
-                _ = RefreshAsync(forceProviderRefresh: true, codexOnly: true, importsChanged: true);
+                _ = RefreshAsync(forceProviderRefresh: true, codexOnly: true, importsChanged: result.Changed > 0);
                 return true;
             }, CancellationToken.None);
             return result with { RefreshRequested = scheduled };

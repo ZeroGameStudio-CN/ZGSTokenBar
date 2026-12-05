@@ -170,6 +170,7 @@ internal partial class Program
             }
         }
 
+        var syncCalls = 0;
         using var draft = new SettingsForm(
             new AppSettings
             {
@@ -188,11 +189,22 @@ internal partial class Program
             },
             96,
             renderOnly: true,
-            plugins: [AiGatewayTestPluginStatus(enabled: false)]);
+            plugins: [AiGatewayTestPluginStatus(enabled: false)],
+            syncCockpitAccounts: () =>
+            {
+                syncCalls++;
+                return ValueTask.FromResult(new CodexAccountsResult([], 5, Changed: 5));
+            });
         draft.Show();
         System.Windows.Forms.Application.DoEvents();
         LayoutControlTree(draft);
         var controls = DescendantControls(draft).ToArray();
+        draft.SelectPageForRendering("providers");
+        var syncAccounts = controls.Single(control => Equals(control.Tag, "settings.codex.sync"));
+        PerformClick(syncAccounts);
+        Equal(1, syncCalls, "the Modules button invokes the account sync directly");
+        Equal(true, DescendantControls(syncAccounts.Parent!).Any(control => control.Text == "Added 5 accounts"),
+            "the sync result is shown in the same settings row");
         var pageKeys = new[] { "general", "providers", "notifications", "display", "advanced", "about" };
         for (var pass = 0; pass < 4; pass++)
         {
