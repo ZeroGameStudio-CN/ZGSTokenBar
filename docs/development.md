@@ -302,6 +302,12 @@ is ready after a short 75 ms dwell. Geometry refresh does not restart that lifec
 Pinning, Escape, module disable and dragging still dismiss or settle immediately;
 the existing animation setting disables the fades.
 
+The first All Projects hover paints the prepared history grid and timing strip
+before starting a stale-data refresh. A fresh page keeps its normal polling
+cadence. While hidden, the first history read requests enough rows per project
+for the viewport and its next page. Totals and timing still cover the full
+selection, and paging beyond the prepared rows loads the normal history window.
+
 The collapsed ring row keeps reporting accounts with usage, exhausted quotas,
 and accounts needing attention visible. Known zero-usage or inactive healthy
 accounts remain counted in +N and appear on explicit expansion, even below the

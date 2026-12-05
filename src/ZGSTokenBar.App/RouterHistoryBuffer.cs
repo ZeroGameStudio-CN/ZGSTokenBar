@@ -15,11 +15,11 @@ internal sealed class RouterHistoryBuffer
 
     private readonly List<Entry> _entries = new(MaxCachedKeys);
 
-    internal void Store(string key, JsonElement metadata)
+    internal void Store(string key, JsonElement metadata, int requested = Capacity)
     {
         var items = RouterJson.Rows(metadata, "items").ToArray();
         var offset = RouterJson.Integer(metadata, "offset"); var total = RouterJson.Integer(metadata, "total");
-        if (items.Length > Capacity || offset < 0 || total < 0 || items.Length != Math.Min(Capacity, Math.Max(0, total - offset)))
+        if (requested is < 1 or > Capacity || offset < 0 || total < 0 || items.Length != Math.Min(requested, Math.Max(0, total - offset)))
             throw new InvalidDataException("History window exceeds its bound or is incomplete.");
         for (var i = _entries.Count - 1; i >= 0; i--)
             if (_entries[i].Key == key) _entries.RemoveAt(i);
