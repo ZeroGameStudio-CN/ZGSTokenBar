@@ -111,6 +111,9 @@ const commands = [
   ['node', [
     'scripts/retired-commands-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), retiredCommandsOutput,
   ]],
+  ['node', [
+    'scripts/codex-accounts-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'codex-account-cli'),
+  ]],
   ['dotnet', [
     'run',
     '--project', 'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',

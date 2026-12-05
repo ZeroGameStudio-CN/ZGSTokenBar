@@ -283,6 +283,7 @@ internal sealed partial class QuotaApplicationContext
                 NetworkHistorySaveFailed = _bar.LiveMetrics.NetworkHistorySaveFailed,
                 DisplayedTokenTotal = _bar.DisplayedTokenTotal,
                 SettingsVisible = _settingsDialog is { Visible: true },
+                CodexImportVisible = _codexImportDialog is { Visible: true },
                 SettingsFontsMatchLayout = _settingsDialog?.FontsMatchLayout,
                 RouterVisible = _routerModule.Visible,
                 IntakeVisible = ActiveIntakePanel is not null,
@@ -365,6 +366,50 @@ internal sealed partial class QuotaApplicationContext
                 return true;
             },
             cancellationToken));
+
+    public ValueTask OpenCodexImportsAsync(CancellationToken cancellationToken) =>
+        new(InvokeOnUiAsync(() => { QueueCodexImportPicker(); return true; }, cancellationToken));
+
+    public ValueTask<DockAccountDisplay> ConfigureAccountDisplayAsync(DockAccountDisplayRequest request, CancellationToken cancellationToken) =>
+        new(InvokeOnUiAsync(() =>
+        {
+            if (request.VisibleTiers is { } tiers)
+            {
+                var normalized = CodexDockTierFilter.Normalize(tiers);
+                if (normalized.Length != tiers.Length) throw new HostCommandException("invalid_arguments", "Unknown or repeated Codex tier.");
+                var previous = _settings.CodexDockVisibleTiers;
+                if (!normalized.SequenceEqual(previous))
+                {
+                    _settings.CodexDockVisibleTiers = normalized;
+                    if (!TrySaveSettings(_settings))
+                    {
+                        _settings.CodexDockVisibleTiers = previous;
+                        throw new HostCommandException("settings_write_failed", "Could not save Codex display tiers.");
+                    }
+                    _bar.ApplySettings(_settings);
+                }
+            }
+            var overflow = _bar.ConfigureGlassOverflow(request.OpenOverflow);
+            return new DockAccountDisplay(_settings.CodexDockVisibleTiers.ToArray(), overflow.Mode, overflow.Hidden);
+        }, cancellationToken));
+
+    public async ValueTask<CodexAccountsResult> ManageCodexAccountsAsync(CodexAccountsRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var snapshot = request.Action == "quota" ? await InvokeOnUiAsync(() => _snapshot, cancellationToken) : null;
+            var result = await Task.Run(() => CodexAccountsCommands.Execute(_store.DataDirectory, request, snapshot, cancellationToken), cancellationToken);
+            if (result.Changed == 0) return result;
+            var scheduled = await InvokeOnUiAsync(() =>
+            {
+                if (_quitting || !_settings.IsEnabled(ProviderKind.Codex)) return false;
+                _ = RefreshAsync(forceProviderRefresh: true, codexOnly: true, importsChanged: true);
+                return true;
+            }, CancellationToken.None);
+            return result with { RefreshRequested = scheduled };
+        }
+        catch (CodexAccountsException error) { throw new HostCommandException(error.Code, error.Message); }
+    }
 
     public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken) =>
         new(InvokeOnUiAsync(() => { _routerModule.SetVisible(visible); return true; }, cancellationToken));

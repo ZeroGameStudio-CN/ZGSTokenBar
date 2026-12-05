@@ -588,6 +588,7 @@ internal sealed class WindowPlacementProfilesJsonConverter
     PropertyNameCaseInsensitive = true,
     WriteIndented = true)]
 [JsonSerializable(typeof(AppSettings))]
+[JsonSerializable(typeof(QuotaSnapshot))]
 [JsonSerializable(typeof(WindowPlacementProfile))]
 [JsonSerializable(typeof(CodexTokenUsageIndex))]
 [JsonSerializable(typeof(string))]
@@ -807,7 +808,7 @@ public sealed class AppSettingsStore
         try
         {
             if (!File.Exists(CachePath)) return null;
-            var snapshot = JsonSerializer.Deserialize<QuotaSnapshot>(File.ReadAllText(CachePath), JsonOptions);
+            var snapshot = JsonSerializer.Deserialize(File.ReadAllText(CachePath), SettingsJsonContext.QuotaSnapshot);
             if (snapshot is null || snapshot.CapturedAt > now.AddMinutes(1) || now - snapshot.CapturedAt > TimeSpan.FromDays(7))
             {
                 return null;

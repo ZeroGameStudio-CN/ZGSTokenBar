@@ -10,6 +10,9 @@ namespace ZGSTokenBar.App;
 /// <summary>Settings form state ⇄ AppSettings: building, copying and comparing the editable settings.</summary>
 internal sealed partial class SettingsForm
 {
+    internal bool CodexTiersEdited => !CodexDockTierFilter.Normalize(_original.CodexDockVisibleTiers)
+        .SequenceEqual(CodexDockTierFilter.All.Where(tier => _codexTierToggles[tier].Checked));
+
     /// <summary>True only when the user explicitly changed the global ring window mode selector in this dialog.</summary>
     internal bool DockRingWindowModeEdited =>
         !string.Equals(

@@ -8,6 +8,7 @@ namespace ZGSTokenBar.Core;
 internal sealed record ImportedCodexLogin(string AccountId, string? Email, string? Plan,
     string AccessToken, string RefreshToken, string ClientId, DateTimeOffset? UpdatedAt)
 {
+    public string? ExportFingerprint { get; init; }
     public override string ToString() => nameof(ImportedCodexLogin);
 }
 
@@ -57,19 +58,26 @@ internal sealed class ImportedCodexStore(string dataDirectory)
         finally { CryptographicOperations.ZeroMemory(plaintext); }
     }
 
-    internal void SaveSelection(IEnumerable<string> removed, IEnumerable<ImportedCodexLogin> added)
+    internal int SaveSelection(IEnumerable<string> removed, IEnumerable<ImportedCodexLogin> added)
     {
         using var lease = CredentialSupport.AcquireWriteLockFor(_path) ?? throw new IOException("Account store is busy.");
         var rows = Read();
-        foreach (var id in removed) rows.Remove(id);
+        var changed = 0;
+        foreach (var id in removed) if (rows.Remove(id)) changed++;
         foreach (var login in added)
         {
-            if (rows.TryGetValue(login.AccountId, out var previous) && previous.UpdatedAt is { } updated
-                && login.UpdatedAt is { } sourceTime && updated > sourceTime) continue;
+            if (rows.TryGetValue(login.AccountId, out var previous))
+            {
+                // A repeated file import must not roll a rotated token back, even for an undated export.
+                if (previous == login || (previous.ExportFingerprint is { } fingerprint && fingerprint == login.ExportFingerprint)
+                    || (previous.UpdatedAt is { } updated && login.UpdatedAt is { } sourceTime && updated > sourceTime)) continue;
+            }
             rows[login.AccountId] = login;
+            changed++;
         }
         if (rows.Count > Capacity) throw new InvalidDataException("Too many selected accounts.");
-        Write(rows);
+        if (changed > 0) Write(rows);
+        return changed;
     }
 
     // Serialize refresh-token rotation for the same account across both app and headless readers.

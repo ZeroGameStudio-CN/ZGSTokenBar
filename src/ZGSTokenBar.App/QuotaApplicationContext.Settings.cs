@@ -14,6 +14,8 @@ namespace ZGSTokenBar.App;
 /// <summary>Settings: dialog lifecycle, persistence, placement and applying changes.</summary>
 internal sealed partial class QuotaApplicationContext
 {
+    private CodexImportDialog? _codexImportDialog;
+    private bool _codexImportOpening;
     private void OpenSettings()
     {
         if (_quitting) return;
@@ -51,18 +53,41 @@ internal sealed partial class QuotaApplicationContext
 
     private async void ManageCodexImports(SettingsForm owner)
     {
+        if (_codexImportDialog is { IsDisposed: false } existing)
+        {
+            existing.Activate();
+            return;
+        }
+        bool saved;
         try
         {
             using var picker = new CodexImportDialog(new CockpitAccountImport(_store.DataDirectory), _text.IsChinese);
-            if (picker.ShowDialog(owner) == DialogResult.OK)
-                await RefreshAsync(forceProviderRefresh: true, codexOnly: true, importsChanged: true);
+            _codexImportDialog = picker;
+            saved = picker.ShowDialog(owner) == DialogResult.OK;
         }
         catch (Exception e) when (CodexImportDialog.IsImportError(e))
         {
             MessageBox.Show(owner, _text.IsChinese ? "无法读取已保存的导入账号。请使用原 Windows 用户重试。"
                 : "Could not read saved accounts. Retry using the original Windows user.", "Codex",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
         }
+        finally { _codexImportDialog = null; }
+        if (saved) await RefreshAsync(forceProviderRefresh: true, codexOnly: true, importsChanged: true);
+    }
+
+    private void QueueCodexImportPicker()
+    {
+        if (_codexImportDialog is { Visible: true } shown) { shown.Activate(); return; }
+        if (_codexImportOpening || _quitting) return;
+        _codexImportOpening = true;
+        _bar.BeginInvoke(() =>
+        {
+            _codexImportOpening = false;
+            if (_quitting) return;
+            OpenSettings();
+            if (_settingsDialog is { IsDisposed: false } owner) ManageCodexImports(owner);
+        });
     }
 
     /// <summary>The Settings "Save" path: persist, apply to the bar, sync plugins, refresh.</summary>
@@ -132,6 +157,7 @@ internal sealed partial class QuotaApplicationContext
         try
         {
             if (_quitting || dialog.DialogResult != DialogResult.OK || dialog.ResultSettings is null) return;
+            if (!dialog.CodexTiersEdited) dialog.ResultSettings.CodexDockVisibleTiers = _settings.CodexDockVisibleTiers.ToArray();
             ApplySavedSettings(dialog.ResultSettings, preserveDockRingWindowMode: !dialog.DockRingWindowModeEdited);
         }
         finally

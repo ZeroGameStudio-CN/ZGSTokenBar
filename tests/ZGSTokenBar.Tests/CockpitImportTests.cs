@@ -78,12 +78,17 @@ internal static class CockpitImportTests
                 return bar.VisibleCodexAccountCount;
             }
             Check(VisibleCount() == 1, "idle login is folded");
-            bar.SetGlassExpandedForAcceptance(true);
-            Check(VisibleCount() == 2, "+N reveals imported quota");
+            Check(bar.ConfigureGlassOverflow(null) == ("collapsed", 1), "CLI reports the hidden account");
+            Check(bar.ConfigureGlassOverflow(true) == ("expanded", 1) && VisibleCount() == 2, "+N reveals imported quota through the CLI action");
+            Check(bar.ConfigureGlassOverflow(true).Mode == "expanded" && bar.ConfigureGlassOverflow(false).Mode == "collapsed",
+                "explicit CLI expansion and collapse are idempotent");
             File.WriteAllText(exported, inputs);
             reopened.ReadExports([exported]);
             reopened.Save(["idle", "active"]);
             Check(store.Read()["idle"].RefreshToken == "next-renewal", "old backup cannot roll back rotated login");
+            File.WriteAllText(exported, """{"type":"codex","account_id":"idle","access_token":"fixture-old","refresh_token":"first-renewal"}""");
+            var retry = CodexAccountsCommands.Execute(data, new("import", [exported], All: true));
+            Check(retry.Changed == 0 && store.Read()["idle"].RefreshToken == "next-renewal", "replayed undated CLI export preserves rotated login");
             handler.RejectIdle = true;
             var failed = service.FetchAsync(default).GetAwaiter().GetResult();
             Check(failed.Cards.Any(card => card.CodexImport == CodexImportState.SignInRequired && card.Windows.All(window => window.UsedPercent is null)),

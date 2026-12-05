@@ -4,6 +4,20 @@ namespace ZGSTokenBar.App;
 
 internal sealed partial class BarForm
 {
+    internal (string Mode, int Hidden) ConfigureGlassOverflow(bool? open)
+    {
+        CurrentGlassItemsOrdered(out var rings);
+        var hidden = CollapsedGlassPlan(rings, RouterCard is not null).OverflowCount;
+        if (open == true && hidden > 0 && !_glassExpanded && _overflowMenu is not { Visible: true }) ToggleGlassOverflow();
+        if (open == false)
+        {
+            _overflowMenu?.Close();
+            if (_glassExpanded) SetGlassExpanded(false, notify: true);
+        }
+        var mode = _overflowMenu is { Visible: true } ? "menu" : _glassExpanded ? "expanded" : "collapsed";
+        return (mode, hidden);
+    }
+
     private void ToggleGlassOverflow()
     {
         if (!_glassExpanded && _embedRequested && _taskbarDocked && Visible

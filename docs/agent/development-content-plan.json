@@ -10,9 +10,9 @@
       "stage": "Previewable",
       "availability": "InternalOnly",
       "targetReleaseId": "",
-      "entrance": "Settings → Modules → Import from Cockpit. Save the desired accounts and open +N for idle quotas.",
+      "entrance": "Settings → Modules → Import from Cockpit or ZGSTokenBar.Cli codex-accounts help. Select accounts from an export and read idle quotas through +N or codex-accounts quota.",
       "resourcePath": "src/ZGSTokenBar.App/CodexImportDialog.cs",
-      "nextAction": "The user chooses their own accounts from a Cockpit export in the local app."
+      "nextAction": "Select the desired accounts from the user's Cockpit export using the local app or CLI."
     },
     {
       "id": "local-other-tools-status",

@@ -200,6 +200,7 @@ public sealed record QuotaCard(
     /// <summary>An authenticated account is known even when its quota read is unavailable.</summary>
     public bool HasAccountIdentity { get; init; }
     public CodexImportState? CodexImport { get; init; }
+    public string? CodexAccountSelector { get; init; }
     public bool IsService { get; init; }
     public int ServiceCount { get; init; }
     public string? ServiceDisplayName { get; init; }

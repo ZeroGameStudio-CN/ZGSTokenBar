@@ -168,7 +168,7 @@ public sealed class ZgsTokenBarHost : IAsyncDisposable
                 _productVersion,
                 Environment.ProcessId,
                 _profile.Name,
-                ["plugins", "snapshots", "commands", "events", .. _desktop is null ? [] : new[] { "desktop", "mini", "mini-order", "window" }],
+                ["plugins", "snapshots", "commands", "events", .. _desktop is null ? [] : new[] { "desktop", "mini", "mini-order", "window", "codex-accounts" }],
                 RevisionsLocked());
         }
     }
@@ -713,6 +713,9 @@ public sealed class ZgsTokenBarHost : IAsyncDisposable
                 "ui.mini.moveArea" => await MiniAreaMoveAsync(request.Params, cancellationToken),
                 "window.inspect" => await WindowInspectAsync(cancellationToken),
                 "ui.codex.history.export" => await CodexHistoryExportAsync(request.Params, cancellationToken),
+                "codex.accounts.manage" => await CodexAccountsAsync(request.Params, cancellationToken),
+                "ui.codex.import.open" => await OpenCodexImportsAsync(request.Params, cancellationToken),
+                "ui.dock.accountDisplay" => await DockAccountDisplayAsync(request.Params, cancellationToken),
                 "app.requestRefresh" => await RequestRefreshAsync(request.Params, cancellationToken),
                 "app.openSettings" => await OpenSettingsAsync(cancellationToken),
                 "ui.router.setVisible" => await MonitorVisibleAsync(request.Params, intake: false, cancellationToken),
@@ -982,6 +985,32 @@ public sealed class ZgsTokenBarHost : IAsyncDisposable
             || request.Project?.Length > 512 || request.Snapshot is { Length: not 64 })
             throw new HostCommandException("invalid_request", "History export parameters are invalid.");
         return ToElement(await desktop.ReadCodexHistoryAsync(request, cancellationToken), ApiJsonContext.Default.CodexHistoryExportChunk);
+    }
+
+    private async ValueTask<JsonElement> CodexAccountsAsync(JsonElement? parameters, CancellationToken cancellationToken)
+    {
+        EnsureFields(parameters, ["action", "files", "ids", "all", "offset"]);
+        CodexAccountsRequest? command;
+        try { command = parameters?.Deserialize(ApiJsonContext.Default.CodexAccountsRequest); }
+        catch (JsonException) { throw new HostCommandException("invalid_arguments", "Invalid Codex account parameters."); }
+        if (command is null) throw new HostCommandException("invalid_arguments", "Account action is required.");
+        return ToElement(await RequireDesktop().ManageCodexAccountsAsync(command, cancellationToken), ApiJsonContext.Default.CodexAccountsResult);
+    }
+
+    private async ValueTask<JsonElement> DockAccountDisplayAsync(JsonElement? parameters, CancellationToken cancellationToken)
+    {
+        EnsureFields(parameters, ["visibleTiers", "openOverflow"]);
+        DockAccountDisplayRequest request;
+        try { request = parameters?.Deserialize(ApiJsonContext.Default.DockAccountDisplayRequest) ?? new(); }
+        catch (JsonException) { throw new HostCommandException("invalid_arguments", "Invalid dock account options."); }
+        return ToElement(await RequireDesktop().ConfigureAccountDisplayAsync(request, cancellationToken), ApiJsonContext.Default.DockAccountDisplay);
+    }
+
+    private async ValueTask<JsonElement> OpenCodexImportsAsync(JsonElement? parameters, CancellationToken cancellationToken)
+    {
+        EnsureFields(parameters, []);
+        await RequireDesktop().OpenCodexImportsAsync(cancellationToken);
+        return ObjectElement(("requested", true));
     }
 
     private async ValueTask<JsonElement> RequestRefreshAsync(

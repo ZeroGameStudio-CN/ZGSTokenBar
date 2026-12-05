@@ -339,6 +339,12 @@ actually painted on the bar.
 
 All acceptance is non-interactive and CLI-only. Do not use desktop automation, injected pointer/keyboard input, or user-performed GUI interaction as required evidence.
 
+Each user-facing feature has a supported operation in the shipped CLI, discoverable in help, with a machine-readable result and exit status. Verify the actual command against isolated state, including its readback. A UI shortcut also exposes its visible state. Instructions for clicking a control and internal fixture switches alone do not provide a production CLI operation.
+
+For Cockpit imports, `codex-accounts preview --file <export.json>` lists masked labels and selection IDs. Repeat `--file` for a batch. Call `codex-accounts import --file <export.json> --id <id>` with one or more IDs, or explicitly select the whole batch with `--all`. Read the saved selection with `codex-accounts list`, inspect observed windows and sample times with `codex-accounts quota`, and remove a saved selection with `codex-accounts remove --id <id>`. List results include a `nextOffset` for the following page. Desktop operations use the running app's data root. For offline operations put `--profile headless` before the command. A desktop import refreshes enabled Codex quota in the background. `codex-accounts open` opens the same picker as Settings, and `window inspect --json` reports `codexImportVisible`.
+
+Use `codex-accounts tiers` to read the desktop display filter and `codex-accounts tiers --set free,plus,pro,other` to set it. `mini overflow status|expand|collapse` controls the same +N display as the taskbar, including the account menu when the row has insufficient space.
+
 Delegation skills and their policy, prices and installation belong entirely to
 their external source repositories. TokenBar has no skill discovery, status UI,
 configuration inspector or delegation commands. Removed commands use the normal
