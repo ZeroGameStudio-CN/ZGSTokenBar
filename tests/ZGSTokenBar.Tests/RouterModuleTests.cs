@@ -32,6 +32,7 @@ internal static class RouterModuleTests
         AllProjectSnapshotSkipsKnownIdleViews();
         AllProjectPagesSkipIdleQueuesAndEmptyHistory();
         HiddenWarmUpSkipsRepeatedHistoryLoops();
+        WarmAllProjectsHistoryOpensAndPages();
         EditorWindowVisibilityAcrossBarAndPanel();
         LocalQueueUnavailable();
         QueueBadgeDigits();
@@ -558,6 +559,9 @@ internal static class RouterModuleTests
             Check(index >= 2 ? tip == (index == 2 ? "普通优先级" : "") : tip.Contains(labels[index]) && tip.Contains(reasons[index]),
                 "Queue priority hover reason");
         }
+        Pump(form.RefreshQueueAsync(userInitiated: true));
+        Check(rows.SequenceEqual(queue.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Take(rows.Length)),
+            "Unchanged queue observations keep the existing rows");
         handler.QueuePriorities = false;
         Pump(form.RefreshQueueAsync(userInitiated: true));
         Check(queue.Rows.Cast<System.Windows.Forms.DataGridViewRow>().All(row =>
@@ -2015,6 +2019,80 @@ internal static class RouterModuleTests
         Pump(form.RefreshViewAsync());
         Check(handler.Routes.Count(uri => uri.AbsolutePath == "/api/history") == initialHistoryReads + 1,
             "Opening the panel immediately refreshes history when the recorded signature changed");
+        form.Close();
+    }
+
+    private static void WarmAllProjectsHistoryOpensAndPages()
+    {
+        var rows = Enumerable.Range(0, 76).Select(i => JsonSerializer.SerializeToElement(new {
+            id = i.ToString("x32"), task = "Task " + i, outcome = "completed",
+            createdAt = 100000 - i, occupiedSeconds = 12, editorActiveSeconds = 4.79,
+        })).ToArray();
+        using var handler = new Fixture
+        {
+            EmptyQueue = true, HistoryItems = rows,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new[] {
+                new { key = Fixture.Project, name = "POB", mode = "scheduler",
+                      pending = 0, running = false, recorded = rows.Length, legacyTasks = 0 },
+            }),
+        };
+        using var form = new RouterMonitorForm(new RouterMonitorClient(handler))
+            { StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        form.Prewarm(1, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette));
+        Pump(form.WarmInBackgroundAsync());
+        var first = handler.Routes.Single(uri => uri.AbsolutePath == "/api/history");
+        var limit = int.Parse(System.Web.HttpUtility.ParseQueryString(first.Query)["limit"]!);
+        var history = AllControls(form).OfType<System.Windows.Forms.DataGridView>().Single(grid => grid.Columns.Count == 6);
+        Check(limit >= 2 * history.RowCount && limit < RouterHistoryBuffer.Capacity && history.RowCount > 0,
+            "A hidden all-project window warms the viewport and the next page without fetching 100 rows per project");
+        var reads = handler.Routes.Count;
+        var firstPaintReads = -1;
+        history.Paint += (_, _) =>
+        {
+            if (firstPaintReads < 0 && history.Visible && history.RowCount > 0) firstPaintReads = handler.Routes.Count;
+        };
+        form.Show(); form.Refresh();
+        using (var frame = new Bitmap(history.Width, history.Height))
+            history.DrawToBitmap(frame, history.ClientRectangle);
+        System.Windows.Forms.Application.DoEvents();
+        Check(firstPaintReads == reads, $"The cached populated grid paints before opening reads ({reads}, {firstPaintReads})");
+
+        form.SetPinned(true);
+        var next = AllControls(form).OfType<System.Windows.Forms.Button>().Single(button => button.AccessibleName == "历史下一页");
+        var ids = new List<string>();
+        for (var page = 0; page < rows.Length; page++)
+        {
+            foreach (System.Windows.Forms.DataGridViewRow row in history.Rows)
+            {
+                var item = (JsonElement)row.Tag!;
+                Check(RouterJson.Number(item, "editorActiveSeconds") == 4.79, "Warm and later history pages retain measured time");
+                ids.Add(RouterJson.Text(item, "id"));
+            }
+            if (!next.Enabled) break;
+            next.PerformClick();
+            System.Windows.Forms.Application.DoEvents();
+        }
+        Check(ids.SequenceEqual(rows.Select(row => RouterJson.Text(row, "id"))) && !next.Enabled,
+            "Paging across the edge of the smaller warm window preserves every ID, order and final boundary");
+        var previous = AllControls(form).OfType<System.Windows.Forms.Button>().Single(button => button.AccessibleName == "历史上一页");
+        for (var i = 0; i < rows.Length && previous.Enabled; i++) previous.PerformClick();
+        Check(!previous.Enabled, "Fixture returned to the first page before hiding");
+        form.Hide(); form.SetPinned(false);
+        var incoming = JsonSerializer.SerializeToElement(new { id = "newest", task = "New task", outcome = "completed", createdAt = 100001 });
+        handler.HistoryItems = [incoming, .. rows];
+        handler.ProjectCatalog = JsonSerializer.SerializeToElement(new[] {
+            new { key = Fixture.Project, name = "POB", mode = "scheduler", pending = 0,
+                  running = false, recorded = rows.Length + 1, legacyTasks = 0 },
+        });
+        Pump(form.RefreshViewAsync(backgroundWarm: true));
+        form.Show(); form.Refresh();
+        using (var frame = new Bitmap(form.Width, form.Height))
+            form.DrawToBitmap(frame, form.ClientRectangle);
+        var opened = new TaskCompletionSource();
+        form.BeginInvoke(() => opened.SetResult());
+        Pump(opened.Task);
+        Check(RouterJson.Text((JsonElement)history.Rows[0].Tag!, "id") == "newest",
+            "A changed hidden history is refreshed on opening without waiting for the next timer poll");
         form.Close();
     }
 
