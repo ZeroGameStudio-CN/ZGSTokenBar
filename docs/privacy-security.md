@@ -10,7 +10,7 @@ Local Codex rollout logs are scanned on the machine, and only bounded date/model
 
 Application state is stored under `%APPDATA%\ZGSTokenBar`. Explicit plugin credential slots use Windows Credential Manager targets under `ZGSTokenBar:plugin:<plugin-id>:<slot>`. The current-user named-pipe API never returns credentials.
 
-**Settings → Modules → Sync Cockpit accounts** follows the selected accounts in the current user's local Cockpit library. TokenBar stores the selection and its identifying metadata in `codex-imports.v1.dpapi`, encrypted for the current Windows user. Quota reads use the current local authorization. Cockpit manages renewal, and TokenBar adopts the renewed login on the next refresh.
+**Settings → Modules → Sync local accounts** follows the current subscriptions in the current user's local Cockpit library. TokenBar stores the selection and its identifying metadata in `codex-imports.v1.dpapi`, encrypted for the current Windows user. Quota reads use the current local authorization. Cockpit manages renewal, and TokenBar adopts the renewed login on the next refresh.
 
 The picker also accepts Cockpit Codex and official Codex JSON backups. An explicitly imported sign-in is encrypted in the same store and can renew directly with the provider. Uncheck a saved choice and save to remove it from this store.
 

@@ -31,7 +31,8 @@ internal sealed partial class QuotaApplicationContext
             _bar.DeviceDpi,
             plugins: pluginStatuses,
             dockItems: _bar.DockVisibilityEntries(),
-            antigravityGroups: _otherToolsModule.AntigravityGroupNames());
+            antigravityGroups: _otherToolsModule.AntigravityGroupNames(),
+            syncCockpitAccounts: () => ManageCodexAccountsAsync(new("sync", All: true), _shutdown.Token));
         dialog.ManageCodexImports += () => ManageCodexImports(dialog);
         _settingsDialog = dialog;
         dialog.FormClosed += SettingsDialogClosed;

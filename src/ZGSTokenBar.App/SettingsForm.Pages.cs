@@ -3,6 +3,7 @@ using System.Reflection;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using ZGSTokenBar.Core;
+using ZGSTokenBar.Host;
 using ZGSTokenBar.PluginSdk;
 
 namespace ZGSTokenBar.App;
@@ -29,17 +30,18 @@ internal sealed partial class SettingsForm
             _scale));
         providers.Add(new ToggleSettingRow(_claude, "Claude", _text.ClaudeProviderHint, _theme, _scale));
         providers.Add(new ToggleSettingRow(_codex, "Codex", _text.CodexProviderHint, _theme, _scale));
-        var importAccounts = new RoundedButton(_theme, _scale, primary: false)
+        var syncAccounts = new RoundedButton(_theme, _scale, primary: false)
         {
-            Text = _text.IsChinese ? "同步 Cockpit 账号…" : "Sync Cockpit accounts…",
-            Tag = "settings.codex.import",
+            Text = _text.IsChinese ? "同步本机账号" : "Sync local accounts",
+            Tag = "settings.codex.sync",
             Size = new Size(Scale(166), Scale(34)),
         };
-        importAccounts.Click += (_, _) => ManageCodexImports?.Invoke();
-        providers.Add(new ActionSettingRow(_text.IsChinese ? "Codex 账号" : "Codex accounts",
-            _text.IsChinese ? "直接选择本机 Cockpit 的 Codex 订阅账号" : "Choose Codex subscription accounts from the local Cockpit library",
-            _text.IsChinese ? "选中的账号自动刷新额度，闲置账号收在 +N" : "Selected quotas refresh automatically. Idle accounts appear in +N",
-            importAccounts, _theme, _scale));
+        var cockpitSync = new ActionSettingRow(_text.IsChinese ? "Codex 账号" : "Codex accounts",
+            _text.IsChinese ? "同步本机 Cockpit 的订阅账号" : "Sync subscriptions from the local Cockpit library",
+            _text.IsChinese ? "额度会自动刷新，闲置账号在 +N" : "Quotas refresh automatically. Open +N for idle accounts.",
+            syncAccounts, _theme, _scale);
+        syncAccounts.Click += async (_, _) => await SyncLocalCockpitAccountsAsync(cockpitSync, syncAccounts);
+        providers.Add(cockpitSync);
         providers.Add(new ToggleSettingRow(_grok, "Grok",
             _text.IsChinese ? "读取本机 Grok 登录的套餐额度和预付余额" : "Reads the local Grok sign-in for plan quota and prepaid balance", _theme, _scale));
         providers.Add(new ToggleSettingRow(_antigravity, "Antigravity",
@@ -111,6 +113,16 @@ internal sealed partial class SettingsForm
             display.Add(new ToggleSettingRow(toggle, CodexTierTitle(tier), CodexTierHint, _theme, _scale));
 
         var advanced = AddPage("advanced", _text.Advanced);
+        var manageAccounts = new RoundedButton(_theme, _scale, primary: false)
+        {
+            Text = _text.IsChinese ? "管理账号…" : "Manage accounts…",
+            Tag = "settings.codex.import",
+            Size = new Size(Scale(166), Scale(34)),
+        };
+        manageAccounts.Click += (_, _) => ManageCodexImports?.Invoke();
+        advanced.Add(new ActionSettingRow(_text.IsChinese ? "Codex 账号" : "Codex accounts",
+            _text.IsChinese ? "管理单个账号的同步和导入备份" : "Manage individual accounts and import backups",
+            string.Empty, manageAccounts, _theme, _scale));
         advanced.Add(new ToggleSettingRow(
             _refreshClaudeOAuth,
             _text.AllowClaudeRefresh,
@@ -125,6 +137,34 @@ internal sealed partial class SettingsForm
             _text.LocalFirstPrivacy,
             _theme,
             _scale));
+    }
+
+    private async Task SyncLocalCockpitAccountsAsync(ActionSettingRow row, RoundedButton button)
+    {
+        if (_syncCockpitAccounts is not { } sync) return;
+        button.Enabled = false;
+        row.SetRuntime(_text.IsChinese ? "正在同步本机账号…" : "Syncing local accounts…");
+        string status;
+        try
+        {
+            var result = await sync();
+            status = result.Changed > 0
+                ? (_text.IsChinese ? $"新增 {result.Changed} 个账号" : $"Added {result.Changed} accounts")
+                : (_text.IsChinese ? "本机账号已同步" : "Local accounts are synced");
+        }
+        catch (HostCommandException e)
+        {
+            status = e.Code == "no_importable_accounts"
+                ? (_text.IsChinese ? "本机 Cockpit 中没有可同步的订阅账号" : "No subscriptions found in the local Cockpit library")
+                : (_text.IsChinese ? "同步失败，请重试" : "Sync failed. Try again.");
+        }
+        catch (OperationCanceledException)
+        {
+            status = _text.IsChinese ? "同步已取消" : "Sync canceled";
+        }
+        if (row.IsDisposed) return;
+        row.SetRuntime(status);
+        button.Enabled = true;
     }
 
     private SettingsPage AddPage(string key, string title)

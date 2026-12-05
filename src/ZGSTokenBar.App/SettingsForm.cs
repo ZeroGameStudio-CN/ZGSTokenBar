@@ -64,6 +64,7 @@ internal sealed partial class SettingsForm : Form
     private readonly Dictionary<string, PaletteChoiceButton> _backgroundPaletteButtons = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ToggleSwitch> _externalPluginToggles = new(StringComparer.Ordinal);
     private readonly IReadOnlyList<PluginStatus> _plugins;
+    private readonly Func<ValueTask<CodexAccountsResult>>? _syncCockpitAccounts;
     private readonly RoundedButton _save;
     private readonly Label _dirtyLabel;
     private SettingsPage _activePage = null!;
@@ -86,7 +87,8 @@ internal sealed partial class SettingsForm : Form
         Rectangle? renderWorkingArea = null,
         IReadOnlyList<PluginStatus>? plugins = null,
         IReadOnlyList<DockVisibilityEntry>? dockItems = null,
-        IReadOnlyList<string>? antigravityGroups = null)
+        IReadOnlyList<string>? antigravityGroups = null,
+        Func<ValueTask<CodexAccountsResult>>? syncCockpitAccounts = null)
     {
         if (!renderOnly && renderWorkingArea is not null)
         {
@@ -95,6 +97,7 @@ internal sealed partial class SettingsForm : Form
 
         _original = Copy(settings);
         _plugins = plugins ?? [];
+        _syncCockpitAccounts = syncCockpitAccounts;
         foreach (var plugin in _plugins.Where(plugin => !BuiltinPluginIds.Contains(plugin.Manifest.Id)))
         {
             _original.SetPluginEnabled(plugin.Manifest.Id, plugin.Enabled, explicitChoice: false);
