@@ -10,7 +10,9 @@ Local Codex rollout logs are scanned on the machine, and only bounded date/model
 
 Application state is stored under `%APPDATA%\ZGSTokenBar`. Explicit plugin credential slots use Windows Credential Manager targets under `ZGSTokenBar:plugin:<plugin-id>:<slot>`. The current-user named-pipe API never returns credentials.
 
-**Settings → Modules → Import from Cockpit** accepts Cockpit Tools Codex JSON exports and exported Codex auth JSON files. Saving the selection stores the selected subscription sign-ins in `codex-imports.v1.dpapi` under the active TokenBar data directory, encrypted for the current Windows user. TokenBar reads quotas and renews those sign-ins directly with the provider after Cockpit closes. Uncheck an account and save to remove its imported sign-in. If authorization expires, sign in again and import a fresh export.
+**Settings → Modules → Sync Cockpit accounts** follows the selected accounts in the current user's local Cockpit library. TokenBar stores the selection and its identifying metadata in `codex-imports.v1.dpapi`, encrypted for the current Windows user. Quota reads use the current local authorization. Cockpit manages renewal, and TokenBar adopts the renewed login on the next refresh.
+
+The picker also accepts Cockpit Codex and official Codex JSON backups. An explicitly imported sign-in is encrypted in the same store and can renew directly with the provider. Uncheck a saved choice and save to remove it from this store.
 
 Desktop startup isolation diagnostics are stored only under `%LOCALAPPDATA%\ZGSTokenBar\diagnostics\startup-isolation.jsonl`, rotated at approximately 64 KiB with one previous file. They contain timestamps, process/module IDs, isolation outcomes, Job flags and numeric error codes, never command lines, environment variables, account data or exception messages. Custom-data-directory test instances do not write this default log.
 

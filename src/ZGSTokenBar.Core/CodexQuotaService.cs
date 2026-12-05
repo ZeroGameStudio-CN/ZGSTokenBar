@@ -16,7 +16,7 @@ public sealed class CodexQuotaService
     private const string TokenUrl = "https://auth.openai.com/oauth/token";
     internal const string DefaultClientId = "app_EMoamEEZ73f0CkXaXp7hrann";
     private readonly HttpClient _httpClient;
-    private readonly string _cockpitHome;
+    private readonly string? _cockpitHome;
     private readonly string? _interactiveRegistryPath;
     private readonly ImportedCodexStore? _imports;
     private readonly Func<IReadOnlyList<string>, DateTimeOffset, IReadOnlySet<string>> _interactiveActiveHomes;
@@ -27,11 +27,11 @@ public sealed class CodexQuotaService
     }
 
     internal CodexQuotaService(HttpClient httpClient, ImportedCodexStore imports)
-        : this(httpClient, DefaultCockpitHome(), InteractiveCodexHomes.RegistryPath, imports: imports) { }
+        : this(httpClient, null, InteractiveCodexHomes.RegistryPath, imports: imports) { }
 
     internal CodexQuotaService(
         HttpClient httpClient,
-        string cockpitHome,
+        string? cockpitHome,
         string? interactiveRegistryPath = null,
         Func<IReadOnlyList<string>, DateTimeOffset, IReadOnlySet<string>>? interactiveActiveHomes = null,
         ImportedCodexStore? imports = null)
@@ -49,7 +49,7 @@ public sealed class CodexQuotaService
         if (imports.Exists && imports.TryRead(out var imported) && imported.Count > 0) return true;
         if (ReadCredentials().Count > 0) return true;
         if (ReadInteractiveCredentials(InteractiveCodexHomes.RegistryPath, DateTimeOffset.UtcNow, (homes, now) => InteractiveCodexHomes.ActiveHomes(homes, now)).Count > 0) return true;
-        return CockpitCodexQuotaReader.Read(DefaultCockpitHome(), DateTimeOffset.UtcNow)
+        return CockpitCodexQuotaReader.Read(CockpitCodexQuotaReader.DefaultHome(), DateTimeOffset.UtcNow)
             .Any(account => account.Active && !string.IsNullOrWhiteSpace(account.AccessToken));
     }
 
@@ -59,9 +59,10 @@ public sealed class CodexQuotaService
     public async Task<ProviderResult> FetchAsync(CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
+        var cockpitHome = _cockpitHome ?? CockpitCodexQuotaReader.DefaultHome();
         var nativeCredentials = ReadCredentials();
         var interactiveCredentials = ReadInteractiveCredentials(_interactiveRegistryPath, now, _interactiveActiveHomes);
-        var activeCockpitAccountIds = CockpitCodexInstanceActivity.ReadActiveAccountIds(_cockpitHome);
+        var activeCockpitAccountIds = CockpitCodexInstanceActivity.ReadActiveAccountIds(cockpitHome);
         if (interactiveCredentials.Count > 0)
         {
             // Keep both identity and refresh path bound to the registered home's current account.
@@ -75,7 +76,10 @@ public sealed class CodexQuotaService
                     && activeCockpitAccountIds.Contains(accountId))
                 .ToArray();
         }
-        var cockpitAccounts = CockpitCodexQuotaReader.Read(_cockpitHome, now);
+        var saved = new Dictionary<string, ImportedCodexLogin>(StringComparer.Ordinal);
+        var importsUnavailable = _imports is { Exists: true } && !_imports.TryRead(out saved);
+        var linkedIds = saved.Values.Where(login => login.CockpitLinked).Select(login => login.AccountId).ToHashSet(StringComparer.Ordinal);
+        var cockpitAccounts = CockpitCodexQuotaReader.Read(cockpitHome, now, linkedIds);
         var apiServices = cockpitAccounts
             .Where(account => account.IsApiService && account.Active)
             .ToArray();
@@ -95,18 +99,25 @@ public sealed class CodexQuotaService
                 CredentialSupport.JwtExpiry(account.AccessToken)))
             .ToArray();
         var credentials = MergeLiveCredentials(nativeCredentials, cockpitCredentials, interactiveAuthoritative: interactiveCredentials.Count > 0).ToList();
-        var importsUnavailable = false;
-        if (_imports is { Exists: true })
+        foreach (var login in saved.Values)
         {
-            importsUnavailable = !_imports.TryRead(out var saved);
-            foreach (var login in saved.Values)
+            var imported = ImportedCredential(login);
+            var index = credentials.FindIndex(account => SameIdentity(account, imported));
+            if (index < 0)
             {
-                var imported = ImportedCredential(login);
-                var index = credentials.FindIndex(account => SameIdentity(account, imported));
-                if (index < 0) credentials.Add(imported);
-                else if (!credentials[index].Active || string.IsNullOrEmpty(credentials[index].Path))
-                    credentials[index] = imported with { Active = credentials[index].Active };
+                credentials.Add(imported);
             }
+            else if (login.CockpitLinked)
+            {
+                var current = credentials[index];
+                credentials[index] = current with
+                {
+                    CockpitLinked = true,
+                    Key = current.Path.Length == 0 ? imported.Key : current.Key,
+                };
+            }
+            else if (!credentials[index].Active || string.IsNullOrEmpty(credentials[index].Path))
+                credentials[index] = imported with { Active = credentials[index].Active };
         }
         if (credentials.Count == 0 && cockpitAccounts.Count == 0)
         {
@@ -141,8 +152,10 @@ public sealed class CodexQuotaService
             liveAccounts = await Task.WhenAll(tasks);
         }
 
+        var rejectedLinks = liveAccounts.Where(account => account.CockpitSignInRequired)
+            .Select(account => account.Credential.AccountId).ToHashSet(StringComparer.Ordinal);
         var cachedAccounts = cockpitAccounts
-            .Where(account => account.Usage is not null)
+            .Where(account => account.Usage is not null && !rejectedLinks.Contains(account.AccountId))
             .Select((account, index) => new AccountResult(
                 new CodexCredential(
                     "",
@@ -155,7 +168,8 @@ public sealed class CodexQuotaService
                     account.AccountId,
                     account.Email,
                     DefaultClientId,
-                    null),
+                    null,
+                    CockpitLinked: account.AccountId is { } id && linkedIds.Contains(id)),
                 credentials.Count + index,
                 account.Usage!,
                 null,
@@ -175,7 +189,7 @@ public sealed class CodexQuotaService
                     : account with { Credential = account.Credential with { Active = interactiveActive } };
             })
             .ToArray();
-        var visibleCandidates = accounts.Where(account => account.Credential.Imported || liveAccounts.Any(live =>
+        var visibleCandidates = accounts.Where(account => account.Credential.Tracked || liveAccounts.Any(live =>
                 !string.IsNullOrWhiteSpace(live.Credential.AccessToken) && live.HttpStatus is not (401 or 403)
                 && SameIdentity(live.Credential, account.Credential))
             || account.Credential.Active && (interactiveCredentials.Count == 0
@@ -241,6 +255,11 @@ public sealed class CodexQuotaService
         Uri usageUrl,
         CancellationToken cancellationToken)
     {
+        if (credential.CockpitLinked && credential.Path.Length == 0
+            && (credential.AccessToken.Length == 0 || credential.ExpiresAt <= DateTimeOffset.UtcNow))
+        {
+            return new(credential, displayIndex, null, "Cockpit sign-in needs renewal.", ProviderHealthCode.OAuthExpired, 401);
+        }
         try
         {
             if (!RefreshDisabled()
@@ -835,11 +854,6 @@ public sealed class CodexQuotaService
             : Path.GetFullPath(configured);
     }
 
-    private static string DefaultCockpitHome() =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".antigravity_cockpit");
-
     private static bool RefreshDisabled() =>
         string.Equals(Environment.GetEnvironmentVariable("ZTB_DISABLE_REFRESH"), "1", StringComparison.Ordinal);
 
@@ -932,7 +946,7 @@ public sealed class CodexQuotaService
                     .OrderByDescending(candidate => candidate.Usage is not null)
                     .ThenByDescending(candidate => candidate.Live)
                     .FirstOrDefault();
-                var usage = result?.Usage ?? account.Usage;
+                var usage = result?.CockpitSignInRequired == true ? null : result?.Usage ?? account.Usage;
                 var creditCount = usage?.ResetCreditsAvailable ?? account.ResetCreditsAvailable;
                 var applicableCredits = result is { Live: true, Usage: not null }
                     ? result.Usage.ApplicableResetCredits : account.ApplicableResetCredits;
@@ -1025,8 +1039,9 @@ public sealed class CodexQuotaService
         {
             return PlaceholderCard(account.Credential, visibleAccountCount, visibleIndex) with
             {
-                CodexImport = !account.Credential.Imported ? null : account.HttpStatus is 401 or 403
-                    ? CodexImportState.SignInRequired : CodexImportState.Saved,
+                CodexImport = account.CockpitSignInRequired ? CodexImportState.CockpitSignInRequired
+                    : account.Credential.Imported && account.HttpStatus is 401 or 403 ? CodexImportState.SignInRequired
+                    : account.Credential.Tracked ? CodexImportState.Saved : null,
             };
         }
 
@@ -1035,7 +1050,7 @@ public sealed class CodexQuotaService
             StableCardKey(account.Credential.Key),
             ProviderKind.Codex,
             CodexDisplayFormatting.AccountLabel(visibleAccountCount, visibleIndex),
-            (account.Credential.Imported ? usage.Plan : null) ?? account.Credential.Plan ?? usage.Plan ?? (account.Credential.Active ? "Active" : null),
+            (account.Credential.Tracked ? usage.Plan : null) ?? account.Credential.Plan ?? usage.Plan ?? (account.Credential.Active ? "Active" : null),
             "#10a37f",
             account.Credential.Active,
             usage.Windows)
@@ -1043,7 +1058,7 @@ public sealed class CodexQuotaService
             AccountHint = CodexAccountFormatting.MaskEmail(account.Credential.Email),
             CodexAccountSelector = account.Credential.AccountId is { Length: > 0 } id ? AccountSelector(id) : null,
             HasAccountIdentity = !string.IsNullOrWhiteSpace(account.Credential.AccountId),
-            CodexImport = account.Credential.Imported ? CodexImportState.Saved : null,
+            CodexImport = account.Credential.Tracked ? CodexImportState.Saved : null,
             Credits = usage.Credits,
         };
         return account.CapturedAt is { } capturedAt
@@ -1103,8 +1118,9 @@ public sealed class CodexQuotaService
         { ReplaceCachedCards = code == ProviderHealthCode.MissingCredentials };
 
     private static CodexCredential ImportedCredential(ImportedCodexLogin login) =>
-        new("", "interactive:" + login.AccountId, "Codex", login.Plan, false, login.AccessToken, login.RefreshToken,
-            login.AccountId, login.Email, login.ClientId, CredentialSupport.JwtExpiry(login.AccessToken), Imported: true);
+        new("", "interactive:" + login.AccountId, "Codex", login.Plan, false, login.AccessToken,
+            login.CockpitLinked ? null : login.RefreshToken, login.AccountId, login.Email, login.ClientId,
+            CredentialSupport.JwtExpiry(login.AccessToken), Imported: !login.CockpitLinked, CockpitLinked: login.CockpitLinked);
 
     private sealed record CodexCredential(
         string Path,
@@ -1118,7 +1134,11 @@ public sealed class CodexQuotaService
         string? Email,
         string ClientId,
         DateTimeOffset? ExpiresAt,
-        bool Imported = false);
+        bool Imported = false,
+        bool CockpitLinked = false)
+    {
+        public bool Tracked => Imported || CockpitLinked;
+    }
 
     private sealed record ProfileTokenStats(
         long LifetimeTokens,
@@ -1134,5 +1154,9 @@ public sealed class CodexQuotaService
         bool Live = true,
         DateTimeOffset? CapturedAt = null,
         long? ProfileLifetimeTokens = null,
-        long? ProfileRecentWeeklyAverageTokens = null);
+        long? ProfileRecentWeeklyAverageTokens = null)
+    {
+        public bool CockpitSignInRequired => Credential.CockpitLinked && Live
+            && (HttpStatus is 401 or 403 || Credential.AccessToken.Length == 0);
+    }
 }

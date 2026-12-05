@@ -197,7 +197,7 @@ public sealed record CodexAccountWindow(string Label, double? UsedPercent, DateT
     public double? RemainingPercent => UsedPercent is { } used ? Math.Clamp(100 - used, 0, 100) : null;
 }
 public sealed record CodexAccountRow(string Id, string Label, bool Imported, bool? Active = null, string? Plan = null,
-    string? Status = null, DateTimeOffset? CapturedAt = null, CodexAccountWindow[]? Windows = null);
+    string? Status = null, DateTimeOffset? CapturedAt = null, CodexAccountWindow[]? Windows = null, string? Source = null);
 public sealed record CodexAccountsResult(CodexAccountRow[] Accounts, int Total, int? NextOffset = null,
     int Skipped = 0, int Changed = 0, bool RefreshRequested = false);
 public sealed record DockAccountDisplayRequest(string[]? VisibleTiers = null, bool? OpenOverflow = null);

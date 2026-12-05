@@ -31,14 +31,14 @@ internal sealed partial class SettingsForm
         providers.Add(new ToggleSettingRow(_codex, "Codex", _text.CodexProviderHint, _theme, _scale));
         var importAccounts = new RoundedButton(_theme, _scale, primary: false)
         {
-            Text = _text.IsChinese ? "从 Cockpit 导入…" : "Import from Cockpit…",
+            Text = _text.IsChinese ? "同步 Cockpit 账号…" : "Sync Cockpit accounts…",
             Tag = "settings.codex.import",
             Size = new Size(Scale(166), Scale(34)),
         };
         importAccounts.Click += (_, _) => ManageCodexImports?.Invoke();
         providers.Add(new ActionSettingRow(_text.IsChinese ? "Codex 账号" : "Codex accounts",
-            _text.IsChinese ? "从 Cockpit 导出的 JSON 中选择订阅账号" : "Choose subscription accounts from a Cockpit JSON export",
-            _text.IsChinese ? "导入后可关闭 Cockpit，闲置账号收在 +N" : "After import, idle accounts appear in +N with Cockpit closed",
+            _text.IsChinese ? "直接选择本机 Cockpit 的 Codex 订阅账号" : "Choose Codex subscription accounts from the local Cockpit library",
+            _text.IsChinese ? "选中的账号自动刷新额度，闲置账号收在 +N" : "Selected quotas refresh automatically. Idle accounts appear in +N",
             importAccounts, _theme, _scale));
         providers.Add(new ToggleSettingRow(_grok, "Grok",
             _text.IsChinese ? "读取本机 Grok 登录的套餐额度和预付余额" : "Reads the local Grok sign-in for plan quota and prepaid balance", _theme, _scale));

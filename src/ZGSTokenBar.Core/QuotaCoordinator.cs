@@ -42,6 +42,7 @@ public sealed class QuotaCoordinator : IDisposable
                 // provider once: a restart always reads live quota instead of trusting the cache's
                 // sample time (which kept a restarted bar on 30-minute-old Codex data).
                 deferred = !forceProviderRefresh
+                    && (provider != ProviderKind.Codex || !_imports.Exists)
                     && _lastProviderAttemptAt.TryGetValue(provider, out var lastAttempt)
                     && ShouldDeferProviderRefresh(
                         previous,
@@ -251,7 +252,8 @@ public sealed class QuotaCoordinator : IDisposable
                     .ToArray() ?? []
                 : previous?.Cards
                     .Where(card => card.Provider == result.Provider && HasUsage(card))
-                    .Where(card => !providerCards.Any(current => current.Key == card.Key && current.CodexImport == CodexImportState.SignInRequired)
+                    .Where(card => !providerCards.Any(current => current.Key == card.Key
+                            && current.CodexImport is CodexImportState.SignInRequired or CodexImportState.CockpitSignInRequired)
                         && (card.CodexImport is null || providerCards.Any(current => current.Key == card.Key)))
                     .Select(card => card.CapturedAt is null
                         ? card with { CapturedAt = previous.CapturedAt }
@@ -261,7 +263,7 @@ public sealed class QuotaCoordinator : IDisposable
                     .Where(HasUsage)
                     .ToArray() ?? [];
             cards.AddRange(cachedCards.Length > 0
-                ? cachedCards.Concat(providerCards.Where(card => card.CodexImport == CodexImportState.SignInRequired
+                ? cachedCards.Concat(providerCards.Where(card => card.CodexImport is not null
                     && !cachedCards.Any(cached => cached.Key == card.Key)))
                 : result.Cards.Select(card => card with { CapturedAt = now }));
             if (cachedCards.Length > 0)

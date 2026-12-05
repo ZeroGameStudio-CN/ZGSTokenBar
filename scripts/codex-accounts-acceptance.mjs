@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const [cli, fixture] = process.argv.slice(2);
 fs.mkdirSync(fixture);
 const data = path.join(fixture, 'isolated data');
+const cockpit = path.join(fixture, 'isolated cockpit');
+const cockpitAccounts = path.join(cockpit, 'codex_accounts');
 const source = path.join(fixture, 'accounts to import.json');
 const other = path.join(fixture, 'second.json');
-const env = { ...process.env, ZGSTOKENBAR_DATA_DIRECTORY: data };
+const env = { ...process.env, ZGSTOKENBAR_DATA_DIRECTORY: data, COCKPIT_TOOLS_DATA_DIR: cockpit };
 const help = spawnSync(cli, ['help', '--json'], { encoding: 'utf8', env, windowsHide: true });
 assert.ifError(help.error);
 assert.equal(help.status, 0);
@@ -81,4 +83,37 @@ assert.equal(call(['remove', '--all'], 2).error.code, 'invalid_arguments');
 assert.equal(call(['remove', '--id', selector(b)]).result.total, 0);
 assert.equal(call(['quota']).result.total, 0);
 assert.equal(fs.existsSync(vault), false);
-console.log('PASS shipped Codex account commands, explicit selection, offline quota, idempotency and masked output');
+
+fs.mkdirSync(cockpitAccounts, { recursive: true });
+const cockpitKey = randomBytes(32);
+const inactiveIndex = ['idle', 'other'].map(id => ({ id, plan_type: 'pro', subscription_active_until: '2025-01-01' }));
+fs.writeFileSync(path.join(cockpit, 'codex_accounts.json'), JSON.stringify({ accounts: inactiveIndex }));
+fs.writeFileSync(path.join(cockpit, 'secure-account-storage.key'), cockpitKey.toString('base64'));
+for (const item of inactiveIndex) {
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', cockpitKey, nonce);
+  const login = account(item.id + '-private-identity', 'synthetic-cockpit-secret');
+  const body = { ...item, account_id: login.account_id, email: login.email,
+    tokens: { access_token: login.access_token, id_token: 'fixture-identity', refresh_token: login.refresh_token } };
+  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(body)), cipher.final(), cipher.getAuthTag()]);
+  fs.writeFileSync(path.join(cockpitAccounts, item.id + '.json'), JSON.stringify({
+    version: 1, kind: 'codex', algorithm: 'AES-256-GCM', nonce: nonce.toString('base64'), ciphertext: ciphertext.toString('base64'),
+  }));
+}
+const cockpitPreview = call(['preview']).result;
+assert.equal(cockpitPreview.total, 2);
+assert.ok(cockpitPreview.accounts.every(row => row.source === 'cockpit' && !row.imported));
+assert.equal(fs.existsSync(vault), false);
+assert.equal(call(['sync'], 2).error.code, 'invalid_arguments');
+assert.equal(call(['sync', '--id', selector('missing')], 2).error.code, 'account_not_found');
+assert.equal(fs.existsSync(vault), false);
+const chosen = selector('idle-private-identity');
+const sync = call(['sync', '--id', chosen]).result;
+assert.equal(sync.changed, 1);
+assert.deepEqual(sync.accounts.map(row => [row.id, row.source]), [[chosen, 'cockpit']]);
+assert.equal(call(['sync', '--id', chosen]).result.changed, 0);
+assert.equal(call(['quota']).result.accounts.find(row => row.id === chosen).status, 'not_observed');
+assert.equal(call(['sync', '--all']).result.changed, 1);
+assert.equal(call(['list']).result.total, 2);
+assert.equal(call(['remove', '--id', chosen]).result.total, 1);
+console.log('PASS shipped Codex account commands, local Cockpit sync, JSON import, quota and masked output');

@@ -184,7 +184,7 @@ public sealed record QuotaWindow(
 /// <summary>Codex credits from the usage response's "credits" object (has_credits / unlimited / balance), as CodexBar reads them.</summary>
 public sealed record CodexCreditBalance(bool HasCredits, bool Unlimited, double? Balance);
 
-public enum CodexImportState { Saved, SignInRequired }
+public enum CodexImportState { Saved, SignInRequired, CockpitSignInRequired }
 
 public sealed record QuotaCard(
     string Key,

@@ -21,7 +21,8 @@ public static class CodexAccountsCommands
         var valid = request.Action switch
         {
             "list" or "quota" => files.Length == 0 && ids.Length == 0 && !request.All,
-            "preview" => files.Length > 0 && ids.Length == 0 && !request.All,
+            "preview" => ids.Length == 0 && !request.All,
+            "sync" => files.Length == 0 && request.All != (ids.Length > 0) && request.Offset == 0,
             "import" => files.Length > 0 && request.All != (ids.Length > 0) && request.Offset == 0,
             "remove" => files.Length == 0 && ids.Length > 0 && !request.All && request.Offset == 0,
             _ => false,
@@ -41,21 +42,25 @@ public static class CodexAccountsCommands
         {
             var draft = new CockpitAccountImport(dataDirectory);
             var skipped = request.Files is { Length: > 0 } files ? draft.ReadExports(files) : 0;
+            var fromCockpit = request.Action == "sync" || request.Action == "preview" && request.Files is not { Length: > 0 };
+            if (fromCockpit) draft.ReadCockpit();
             var changed = 0;
-            if (request.Action is "import" or "remove")
+            if (request.Action is "sync" or "import" or "remove")
             {
-                var importing = request.Action == "import";
-                var choices = (importing ? draft.Candidates : draft.Choices).ToArray();
+                var adding = request.Action != "remove";
+                var choices = adding ? draft.Candidates : draft.Choices;
                 var wanted = (request.Ids ?? []).ToHashSet(StringComparer.Ordinal);
                 var selected = choices.Where(row => request.All || wanted.Contains(row.Selector)).ToArray();
                 if (selected.GroupBy(row => row.Selector).Any(group => group.Count() > 1))
                     throw new CodexAccountsException("ambiguous_account", "The account selector is ambiguous.");
-                if (importing && !request.All && selected.Length != wanted.Count)
-                    throw new CodexAccountsException("account_not_found", "A selected account is missing from these exports. Run preview again.");
-                if (importing && selected.Length == 0)
-                    throw new CodexAccountsException("no_importable_accounts", "The export contains no supported subscription sign-ins.");
+                if (adding && !request.All && selected.Length != wanted.Count)
+                    throw new CodexAccountsException("account_not_found", "A selected account is missing from the source. Run preview again.");
+                if (adding && selected.Length == 0)
+                    throw new CodexAccountsException("no_importable_accounts", fromCockpit
+                        ? "No supported subscription sign-ins were found in the local Cockpit account store."
+                        : "The export contains no supported subscription sign-ins.");
                 cancellationToken.ThrowIfCancellationRequested();
-                if (selected.Length > 0) changed = importing ? draft.AddSelected(selected) : draft.RemoveSelected(selected);
+                if (selected.Length > 0) changed = adding ? draft.AddSelected(selected) : draft.RemoveSelected(selected);
                 draft = new CockpitAccountImport(dataDirectory);
             }
 
@@ -87,7 +92,10 @@ public static class CodexAccountsCommands
     }
 
     private static CodexAccountRow Row(CodexImportChoice choice) =>
-        new(choice.Selector, choice.Label, choice.AlreadyImported);
+        new(choice.Selector, choice.Label, choice.AlreadyImported, Source: Source(choice));
+
+    private static string? Source(CodexImportChoice? choice) =>
+        choice is null ? null : choice.CockpitLinked ? "cockpit" : "file";
 
     private static IEnumerable<CodexAccountRow> Quotas(IEnumerable<CodexImportChoice> choices, QuotaSnapshot? snapshot)
     {
@@ -99,10 +107,14 @@ public static class CodexAccountsCommands
             var imported = saved.Remove(id, out var choice);
             if (!imported && card.CodexImport is not null && !card.Active) continue;
             var windows = card.Windows.Select(window => new CodexAccountWindow(window.Label, window.UsedPercent, window.ResetsAt)).ToArray();
-            var status = card.CodexImport == CodexImportState.SignInRequired ? "sign_in_required"
-                : windows.Any(window => window.UsedPercent is not null) ? "observed" : "unavailable";
+            var status = card.CodexImport switch
+            {
+                CodexImportState.CockpitSignInRequired => "cockpit_sign_in_required",
+                CodexImportState.SignInRequired => "sign_in_required",
+                _ => windows.Any(window => window.UsedPercent is not null) ? "observed" : "unavailable",
+            };
             yield return new(id, choice?.Label ?? card.AccountHint ?? card.DisplayLabel, imported, card.Active, card.Badge,
-                status, card.CapturedAt ?? snapshot!.CapturedAt, windows);
+                status, card.CapturedAt ?? snapshot!.CapturedAt, windows, Source(choice));
         }
         foreach (var choice in saved.Values) yield return Row(choice) with { Status = "not_observed" };
     }
