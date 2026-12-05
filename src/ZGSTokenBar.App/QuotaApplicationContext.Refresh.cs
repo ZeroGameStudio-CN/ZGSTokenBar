@@ -14,10 +14,11 @@ namespace ZGSTokenBar.App;
 /// <summary>Refresh scheduling: the quota refresh loop, its interval, provider activity and pace estimates.</summary>
 internal sealed partial class QuotaApplicationContext
 {
-    private async Task RefreshAsync(bool userInitiated = false, bool forceProviderRefresh = false, bool codexOnly = false)
+    private async Task RefreshAsync(bool userInitiated = false, bool forceProviderRefresh = false, bool codexOnly = false,
+        bool importsChanged = false)
     {
         if (userInitiated) _otherToolsModule.RequestRefresh();
-        if (!await _refreshGate.WaitAsync(0)) return;
+        if (!await _refreshGate.WaitAsync(importsChanged ? Timeout.Infinite : 0)) return;
         try
         {
             if (_store.SettingsReadPending)
@@ -34,9 +35,8 @@ internal sealed partial class QuotaApplicationContext
             // busy UI thread also stalls Explorer's input for the shared queue.
             var settings = _settings;
             var previousSnapshot = _snapshot;
-            var activeProviders = codexOnly
-                ? _activeProviders.Where(provider => provider == ProviderKind.Codex).ToHashSet()
-                : _activeProviders;
+            var activeProviders = QuotaProvidersForRefresh(_activeProviders, codexOnly, settings.IsEnabled(ProviderKind.Codex)
+                && (importsChanged || _coordinator.HasImportedCodexAccounts));
             if (codexOnly && activeProviders.Count == 0) return;
             var activeCandidate = await Task.Run(
                 () => _coordinator.RefreshAsync(
@@ -304,6 +304,14 @@ internal sealed partial class QuotaApplicationContext
         if (!requestRefresh) return false;
         requestRefreshAction();
         return true;
+    }
+
+    internal static HashSet<ProviderKind> QuotaProvidersForRefresh(IReadOnlySet<ProviderKind> active, bool codexOnly,
+        bool readImportedAccounts)
+    {
+        var providers = active.Where(provider => !codexOnly || provider == ProviderKind.Codex).ToHashSet();
+        if (readImportedAccounts) providers.Add(ProviderKind.Codex);
+        return providers;
     }
 
     private static HashSet<ProviderKind> ActiveProviders(AppSettings settings, IReadOnlyDictionary<string, bool?>? activity = null)

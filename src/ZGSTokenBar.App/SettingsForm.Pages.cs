@@ -29,6 +29,17 @@ internal sealed partial class SettingsForm
             _scale));
         providers.Add(new ToggleSettingRow(_claude, "Claude", _text.ClaudeProviderHint, _theme, _scale));
         providers.Add(new ToggleSettingRow(_codex, "Codex", _text.CodexProviderHint, _theme, _scale));
+        var importAccounts = new RoundedButton(_theme, _scale, primary: false)
+        {
+            Text = _text.IsChinese ? "从 Cockpit 导入…" : "Import from Cockpit…",
+            Tag = "settings.codex.import",
+            Size = new Size(Scale(166), Scale(34)),
+        };
+        importAccounts.Click += (_, _) => ManageCodexImports?.Invoke();
+        providers.Add(new ActionSettingRow(_text.IsChinese ? "Codex 账号" : "Codex accounts",
+            _text.IsChinese ? "从 Cockpit 导出的 JSON 中选择订阅账号" : "Choose subscription accounts from a Cockpit JSON export",
+            _text.IsChinese ? "导入后可关闭 Cockpit，闲置账号收在 +N" : "After import, idle accounts appear in +N with Cockpit closed",
+            importAccounts, _theme, _scale));
         providers.Add(new ToggleSettingRow(_grok, "Grok",
             _text.IsChinese ? "读取本机 Grok 登录的套餐额度和预付余额" : "Reads the local Grok sign-in for plan quota and prepaid balance", _theme, _scale));
         providers.Add(new ToggleSettingRow(_antigravity, "Antigravity",

@@ -30,6 +30,7 @@ internal sealed partial class QuotaApplicationContext
             plugins: pluginStatuses,
             dockItems: _bar.DockVisibilityEntries(),
             antigravityGroups: _otherToolsModule.AntigravityGroupNames());
+        dialog.ManageCodexImports += () => ManageCodexImports(dialog);
         _settingsDialog = dialog;
         dialog.FormClosed += SettingsDialogClosed;
         var area = Screen.FromControl(_bar).WorkingArea;
@@ -45,6 +46,22 @@ internal sealed partial class QuotaApplicationContext
             _settingsDialog = null;
             dialog.Dispose();
             throw;
+        }
+    }
+
+    private async void ManageCodexImports(SettingsForm owner)
+    {
+        try
+        {
+            using var picker = new CodexImportDialog(new CockpitAccountImport(_store.DataDirectory), _text.IsChinese);
+            if (picker.ShowDialog(owner) == DialogResult.OK)
+                await RefreshAsync(forceProviderRefresh: true, codexOnly: true, importsChanged: true);
+        }
+        catch (Exception e) when (CodexImportDialog.IsImportError(e))
+        {
+            MessageBox.Show(owner, _text.IsChinese ? "无法读取已保存的导入账号。请使用原 Windows 用户重试。"
+                : "Could not read saved accounts. Retry using the original Windows user.", "Codex",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
 

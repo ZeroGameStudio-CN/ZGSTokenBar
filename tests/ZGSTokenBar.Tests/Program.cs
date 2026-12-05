@@ -266,6 +266,13 @@ if (args.Length == 1 && args[0] == "--cross-hover")
     return 0;
 }
 
+if (args.Length == 1 && args[0] == "--cockpit-import")
+{
+    CockpitImportTests.Run();
+    Console.WriteLine("PASS selected Cockpit imports, independent renewal, restart and dock overflow");
+    return 0;
+}
+
 if (args.Length is 1 or 2 && args[0] == "--interactive-quota")
 {
     InteractiveQuotaTests.Run(args.Length == 2 ? args[1] : null);
@@ -650,6 +657,7 @@ var tests = new (string Name, Action Run)[]
     ("Current Codex and Cockpit account merge", TestCockpitProCodexAccountMerge),
     ("Failed active Codex account remains visible", TestFailedActiveCodexAccountRemainsVisible),
     ("Inactive Codex accounts do not restore cached cards", TestInactiveCodexAccountsDoNotRestoreCachedCards),
+    ("One-time Cockpit account import and idle quota", CockpitImportTests.Run),
     ("Quota jump stabilization", TestQuotaJumpStabilization),
     ("Claude failed-refresh cache accuracy", TestQuotaCacheFreshness),
     ("Provider exhausted refresh cadence", TestProviderExhaustedRefreshCadence),
