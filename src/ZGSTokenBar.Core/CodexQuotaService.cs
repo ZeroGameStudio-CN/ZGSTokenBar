@@ -848,6 +848,8 @@ public sealed class CodexQuotaService
         .Replace('+', '-')
         .Replace('/', '_');
 
+    internal static string AccountSelector(string accountId) => StableCardKey("interactive:" + accountId);
+
     internal static string StableCardKey(string key)
     {
         var digest = SHA256.HashData(Encoding.UTF8.GetBytes(key));
@@ -1039,6 +1041,7 @@ public sealed class CodexQuotaService
             usage.Windows)
         {
             AccountHint = CodexAccountFormatting.MaskEmail(account.Credential.Email),
+            CodexAccountSelector = account.Credential.AccountId is { Length: > 0 } id ? AccountSelector(id) : null,
             HasAccountIdentity = !string.IsNullOrWhiteSpace(account.Credential.AccountId),
             CodexImport = account.Credential.Imported ? CodexImportState.Saved : null,
             Credits = usage.Credits,
@@ -1089,6 +1092,7 @@ public sealed class CodexQuotaService
         ])
         {
             AccountHint = CodexAccountFormatting.MaskEmail(credential.Email),
+            CodexAccountSelector = credential.AccountId is { Length: > 0 } id ? AccountSelector(id) : null,
             HasAccountIdentity = !string.IsNullOrWhiteSpace(credential.AccountId),
         };
 

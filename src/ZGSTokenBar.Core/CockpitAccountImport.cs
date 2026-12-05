@@ -1,10 +1,13 @@
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace ZGSTokenBar.Core;
 
 public sealed record CodexImportChoice(string AccountId, string Label, bool AlreadyImported)
 {
+    public string Selector => CodexQuotaService.AccountSelector(AccountId);
     public override string ToString() => Label;
 }
 
@@ -15,6 +18,13 @@ public sealed class CockpitAccountImport
     private readonly Dictionary<string, CodexImportChoice> _choices;
     private readonly Dictionary<string, ImportedCodexLogin> _candidates = new(StringComparer.Ordinal);
     public IReadOnlyCollection<CodexImportChoice> Choices => _choices.Values;
+    internal IEnumerable<CodexImportChoice> Candidates => _candidates.Keys.Select(id => _choices[id]);
+
+    internal int AddSelected(IEnumerable<CodexImportChoice> choices) =>
+        _store.SaveSelection([], choices.Select(choice => _candidates[choice.AccountId]));
+
+    internal int RemoveSelected(IEnumerable<CodexImportChoice> choices) =>
+        _store.SaveSelection(choices.Select(choice => choice.AccountId), []);
 
     public CockpitAccountImport(string dataDirectory)
     {
@@ -111,9 +121,13 @@ public sealed class CockpitAccountImport
         var updated = DateTimeOffset.TryParse(row.StringProperty("last_refresh"), CultureInfo.InvariantCulture,
             DateTimeStyles.AssumeUniversal, out var stamp) && stamp <= DateTimeOffset.UtcNow.AddMinutes(5)
             ? stamp : (DateTimeOffset?)null;
+        var material = Encoding.UTF8.GetBytes(access + "\0" + refresh);
+        string fingerprint;
+        try { fingerprint = Convert.ToHexString(SHA256.HashData(material)); }
+        finally { CryptographicOperations.ZeroMemory(material); }
         return new(id!, ValidValue(email, 320) ? email : null, plan, access!, refresh!,
             ValidValue(client, 128) && client!.StartsWith("app_", StringComparison.Ordinal) ? client : CodexQuotaService.DefaultClientId,
-            updated);
+            updated) { ExportFingerprint = fingerprint };
     }
 
     private static bool ValidValue(string? value, int length) =>

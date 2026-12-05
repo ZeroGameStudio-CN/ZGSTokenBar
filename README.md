@@ -39,6 +39,8 @@ npm run dist
 
 ## CLI
 
+Use `codex-accounts help` for one-time Cockpit imports. Preview a local export with `codex-accounts preview --file <export.json> --json`, import a selected row with `codex-accounts import --file <export.json> --id <id> --json`, and read its observed windows with `codex-accounts quota --json`.
+
 ```powershell
 ZGSTokenBar.Cli.exe settings
 ZGSTokenBar.Cli.exe status --json

@@ -64,6 +64,7 @@ internal static partial class CliApplication
             "router" => await RouterCommandAsync(commandArgs, commandLine),
             "intake" => await IntakeCommandAsync(commandArgs, commandLine),
             "codex-usage" => await CodexHistoryCommandAsync(commandArgs, commandLine),
+            "codex-accounts" => await CodexAccountsCommandAsync(commandArgs, commandLine),
             "watch" => await WatchCommandAsync(commandArgs, commandLine),
             "acceptance" => await AcceptanceCommandAsync(commandArgs, commandLine),
             _ => await PluginNamespaceCommandAsync(commandLine),
@@ -311,6 +312,16 @@ internal static partial class CliApplication
             return 4;
         }
         var subcommand = Subcommand(commandArgs, "status");
+        if (subcommand == "overflow")
+        {
+            const string command = "mini overflow";
+            var mode = commandArgs.Length == 1 ? "status" : commandArgs[1];
+            if (commandArgs.Length > 2 || mode is not ("status" or "expand" or "collapse"))
+                return CliOutput.Invalid(options.Json, command, "Use mini overflow status, expand or collapse.");
+            var request = new DockAccountDisplayRequest(OpenOverflow: mode == "status" ? null : mode == "expand");
+            return await UnaryAsync(command + " " + mode, "ui.dock.accountDisplay",
+                JsonSerializer.SerializeToElement(request, ApiJsonContext.Default.DockAccountDisplayRequest), options);
+        }
         if (subcommand == "status")
         {
             return await UnaryAsync("mini status", "ui.mini.get", null, options);
@@ -615,6 +626,7 @@ internal static partial class CliApplication
         return error.Code switch
         {
             "invalid_request" or "unknown_method" or "api_version_unsupported" => 2,
+            _ when AccountArgumentError(error.Code) => 2,
             "app_not_running" or "timeout" => 3,
             "state_conflict" or "data_changed" => 5,
             "credential_required" or "credential_forbidden" or "trust_failed" => 6,

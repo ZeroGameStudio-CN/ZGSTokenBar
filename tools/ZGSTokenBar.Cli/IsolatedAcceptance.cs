@@ -42,7 +42,7 @@ internal static class IsolatedAcceptance
                     0,
                     new Dictionary<string, JsonElement>(StringComparer.Ordinal)),
             ]);
-        var desktop = new AcceptanceDesktop();
+        var desktop = new AcceptanceDesktop(dataRoot);
         try
         {
             await using var host = new ZgsTokenBarHost(
@@ -70,6 +70,20 @@ internal static class IsolatedAcceptance
                 "host-describe.json",
                 describe,
                 ApiJsonContext.Default.ApiResponseEnvelope));
+
+            var picker = await client.InvokeAsync(Request("ui.codex.import.open"), TimeSpan.FromSeconds(3), cancellationToken);
+            var window = await client.InvokeAsync(Request("window.inspect"), TimeSpan.FromSeconds(3), cancellationToken);
+            var accounts = await client.InvokeAsync(Request("codex.accounts.manage", Object(("action", "list"))),
+                TimeSpan.FromSeconds(3), cancellationToken);
+            var displayResult = await client.InvokeAsync(Request("ui.dock.accountDisplay",
+                JsonSerializer.SerializeToElement(new DockAccountDisplayRequest(["plus", "pro"], true), ApiJsonContext.Default.DockAccountDisplayRequest)),
+                TimeSpan.FromSeconds(3), cancellationToken);
+            var display = displayResult.Result?.Deserialize(ApiJsonContext.Default.DockAccountDisplay);
+            checks.Add(new("codex.accounts",
+                picker.Ok && window.Result?.Deserialize(ApiJsonContext.Default.WindowInspection)?.CodexImportVisible == true
+                && accounts.Ok && accounts.Result?.Deserialize(ApiJsonContext.Default.CodexAccountsResult)?.Total == 0
+                && display is { OverflowMode: "expanded" } && display.VisibleTiers.SequenceEqual(["plus", "pro"]),
+                "private pipe opens the picker, reads the isolated store and returns the requested dock display"));
 
             var refreshed = await client.InvokeAsync(
                 Request(
@@ -691,8 +705,9 @@ internal static class IsolatedAcceptance
         }
     }
 
-    private sealed class AcceptanceDesktop : IDesktopControl
+    private sealed class AcceptanceDesktop(string dataRoot) : IDesktopControl
     {
+        private bool _importVisible;
         private bool _claudeCollapsed;
         private bool _codexCollapsed;
         private bool _systemCollapsed;
@@ -869,7 +884,20 @@ internal static class IsolatedAcceptance
                 true,
                 Bounds,
                 true,
-                96));
+                96) { CodexImportVisible = _importVisible });
+
+        public ValueTask OpenCodexImportsAsync(CancellationToken cancellationToken)
+        {
+            _importVisible = true;
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask<CodexAccountsResult> ManageCodexAccountsAsync(CodexAccountsRequest request, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(CodexAccountsCommands.Execute(dataRoot, request, cancellationToken: cancellationToken));
+
+        public ValueTask<DockAccountDisplay> ConfigureAccountDisplayAsync(DockAccountDisplayRequest request, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(new DockAccountDisplay(CodexDockTierFilter.Normalize(request.VisibleTiers),
+                request.OpenOverflow == true ? "expanded" : "collapsed", 1));
 
         public ValueTask RequestRefreshAsync(
             bool reloadSettings,
