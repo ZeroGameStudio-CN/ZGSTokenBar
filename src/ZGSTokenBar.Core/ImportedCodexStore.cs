@@ -9,6 +9,7 @@ internal sealed record ImportedCodexLogin(string AccountId, string? Email, strin
     string AccessToken, string RefreshToken, string ClientId, DateTimeOffset? UpdatedAt)
 {
     public string? ExportFingerprint { get; init; }
+    public bool CockpitLinked { get; init; }
     public override string ToString() => nameof(ImportedCodexLogin);
 }
 
@@ -68,6 +69,7 @@ internal sealed class ImportedCodexStore(string dataDirectory)
         {
             if (rows.TryGetValue(login.AccountId, out var previous))
             {
+                if (login.CockpitLinked) continue;
                 // A repeated file import must not roll a rotated token back, even for an undated export.
                 if (previous == login || (previous.ExportFingerprint is { } fingerprint && fingerprint == login.ExportFingerprint)
                     || (previous.UpdatedAt is { } updated && login.UpdatedAt is { } sourceTime && updated > sourceTime)) continue;

@@ -10,7 +10,8 @@ internal static partial class CliApplication
     private static readonly string[] CodexAccountHelp =
     [
         "codex-accounts list [--offset N]",
-        "codex-accounts preview --file <export.json> [--file <export.json> ...] [--offset N]",
+        "codex-accounts preview [--file <export.json> ...] [--offset N]",
+        "codex-accounts sync (--id <id> [--id <id> ...] | --all)",
         "codex-accounts import --file <export.json> [--file <export.json> ...] (--id <id> [--id <id> ...] | --all)",
         "codex-accounts remove --id <id> [--id <id> ...]",
         "codex-accounts quota [--offset N]",
@@ -27,10 +28,11 @@ internal static partial class CliApplication
             if (args.Length != 1) return CliOutput.Invalid(options.Json, command, "Unexpected help arguments.");
             return CliOutput.Result(options.Json, command, JsonSerializer.SerializeToElement(CodexAccountHelp, CliJsonContext.Default.StringArray),
                 string.Join(Environment.NewLine, CodexAccountHelp) + Environment.NewLine +
+                "Preview reads the local Cockpit accounts unless given export files. Sync follows the selected Cockpit accounts. " +
                 "Use --json for structured results. Use --profile headless before the command to work with the local store offline. Open and tiers require the desktop.");
         }
         if (action == "tiers") return await CodexTiersAsync(args, options);
-        if (action is not ("list" or "preview" or "import" or "remove" or "quota" or "open"))
+        if (action is not ("list" or "preview" or "sync" or "import" or "remove" or "quota" or "open"))
             return CliOutput.Invalid(options.Json, command, "Unknown account action. See codex-accounts help.");
         command += " " + action;
         if (action == "open") return args.Length == 1
@@ -59,7 +61,7 @@ internal static partial class CliApplication
             else if (offset is null && int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)) offset = parsed;
             else return CliOutput.Invalid(options.Json, command, "Offset must be a nonnegative integer specified once.");
         }
-        if (offset.HasValue && action is "import" or "remove")
+        if (offset.HasValue && action is "sync" or "import" or "remove")
             return CliOutput.Invalid(options.Json, command, "Offset applies to list, preview and quota.");
         var request = new CodexAccountsRequest(action, files.ToArray(), ids.ToArray(), all, offset ?? 0);
         try

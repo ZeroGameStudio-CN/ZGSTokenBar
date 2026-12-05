@@ -19,7 +19,7 @@ internal sealed class CodexImportDialog : Form
     {
         _draft = draft;
         _chinese = chinese;
-        Text = T("从 Cockpit 导入 Codex 账号", "Import Codex accounts from Cockpit");
+        Text = T("同步 Cockpit 的 Codex 账号", "Sync Codex accounts from Cockpit");
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
         MinimizeBox = MaximizeBox = false;
@@ -33,10 +33,10 @@ internal sealed class CodexImportDialog : Form
         var help = new Label
         {
             Dock = DockStyle.Fill, AutoSize = true,
-            Text = T("在 Cockpit 的 Codex 账号页导出 JSON，然后选择文件并勾选账号。取消勾选已导入的账号会移除它在 TokenBar 保存的登录信息。",
-                "Export JSON from Cockpit’s Codex accounts page, choose files, then check the accounts to keep. Unchecking a saved account removes its sign-in from TokenBar."),
+            Text = T("勾选要同步的账号，再保存。TokenBar 会持续读取所选账号的额度，闲置账号在 +N 里查看。",
+                "Select the accounts to sync and save. TokenBar keeps their quotas up to date. Open +N for idle accounts."),
         };
-        _files.Text = T("选择导出文件…", "Choose export files…");
+        _files.Text = T("导入 JSON 备份…", "Import JSON backup…");
         _files.Click += ChooseFiles;
         _accounts.AccessibleName = T("要保留的 Codex 账号", "Codex accounts to keep");
         _accounts.DisplayMember = nameof(CodexImportChoice.Label);
@@ -64,8 +64,26 @@ internal sealed class CodexImportDialog : Form
         AcceptButton = _save;
         CancelButton = _cancel;
         ReloadChoices(draft.Choices.Where(choice => choice.AlreadyImported).Select(choice => choice.AccountId).ToHashSet());
-        _status.Text = T("保存后立即生效。闲置账号可从 +N 查看，沿用你的显示档位。",
-            "Changes apply on save. Idle accounts appear in +N according to your display filters.");
+        Shown += LoadCockpit;
+    }
+
+    private async void LoadCockpit(object? sender, EventArgs args)
+    {
+        var selected = Selected();
+        SetBusy(true);
+        _status.Text = T("正在读取本机 Cockpit 账号…", "Reading local Cockpit accounts…");
+        try
+        {
+            var count = await Task.Run(_draft.ReadCockpit);
+            ReloadChoices(selected);
+            _status.Text = count == 0 ? T("本机 Cockpit 中没有可同步的 Codex 订阅账号。", "No Codex subscription accounts were found in the local Cockpit library.")
+                : T($"找到 {count} 个本机 Cockpit 账号。", $"Found {count} local Cockpit accounts.");
+        }
+        catch (Exception e) when (IsImportError(e))
+        {
+            _status.Text = T("无法读取本机 Cockpit 账号。", "Could not read local Cockpit accounts.");
+        }
+        finally { SetBusy(false); }
     }
 
     private string T(string chinese, string english) => _chinese ? chinese : english;

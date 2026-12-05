@@ -133,7 +133,7 @@ internal static partial class CliApplication
             "window inspect",
             "router show|hide",
             "intake show|hide",
-            "codex-accounts list|preview|import|remove|quota|tiers|open (see codex-accounts help)",
+            "codex-accounts list|preview|sync|import|remove|quota|tiers|open (see codex-accounts help)",
             "codex-usage export --output <new.csv> [--range retained|today|7d|30d] [--model <name>] [--project <name>] [--search <text>] [--sort <column>] [--ascending]",
             "watch [--include-values]",
             "acceptance run --isolated --artifacts <dir>",

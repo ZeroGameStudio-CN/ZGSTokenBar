@@ -1203,6 +1203,102 @@ internal partial class Program
         }
     }
 
+    static void TestCockpitAccountSync()
+    {
+        var directory = Directory.CreateTempSubdirectory("zgstokenbar-cockpit-sync-fixture-").FullName;
+        var cockpit = Path.Combine(directory, "cockpit");
+        var details = Path.Combine(cockpit, "codex_accounts");
+        var data = Path.Combine(directory, "tokenbar");
+        var native = Path.Combine(directory, "codex");
+        var previousCockpit = Environment.GetEnvironmentVariable("COCKPIT_TOOLS_DATA_DIR");
+        var previousCodex = Environment.GetEnvironmentVariable("CODEX_HOME");
+        var key = RandomNumberGenerator.GetBytes(32);
+        try
+        {
+            Directory.CreateDirectory(details);
+            Directory.CreateDirectory(native);
+            Environment.SetEnvironmentVariable("COCKPIT_TOOLS_DATA_DIR", cockpit);
+            Environment.SetEnvironmentVariable("CODEX_HOME", native);
+            var now = DateTimeOffset.UtcNow;
+            var pastSubscription = now.AddDays(-2);
+            File.WriteAllText(Path.Combine(cockpit, "secure-account-storage.key"), Convert.ToBase64String(key));
+            File.WriteAllText(Path.Combine(cockpit, "codex_accounts.json"), JsonSerializer.Serialize(new
+            {
+                accounts = new[]
+                {
+                    new { id = "idle", plan_type = "plus", subscription_active_until = pastSubscription, disabled = false },
+                    new { id = "other", plan_type = "plus", subscription_active_until = pastSubscription, disabled = false },
+                    new { id = "disabled", plan_type = "plus", subscription_active_until = pastSubscription, disabled = true },
+                },
+            }));
+            File.WriteAllText(Path.Combine(native, "auth.json"),
+                """{"tokens":{"account_id":"acct-current","access_token":"fixture-current"}}""");
+            var idle = Path.Combine(details, "idle.json");
+            WriteCockpitCodexAccount(idle, key, "idle", "idle@example.test",
+                "plus", 10, now, accessToken: "fixture-first", subscriptionActiveUntil: pastSubscription);
+            WriteCockpitCodexAccount(Path.Combine(details, "other.json"), key, "other", "other@example.test",
+                "plus", 10, now, accessToken: "fixture-other", subscriptionActiveUntil: pastSubscription);
+            WriteCockpitCodexAccount(Path.Combine(details, "disabled.json"), key, "disabled", "disabled@example.test",
+                "plus", 10, now, accessToken: "fixture-disabled", subscriptionActiveUntil: pastSubscription);
+
+            var identifier = CodexQuotaService.AccountSelector("acct-idle");
+            Equal(0, CockpitCodexQuotaReader.Read(cockpit, now).Count, "legacy subscription filter is unchanged");
+            var preview = CodexAccountsCommands.Execute(data, new("preview"));
+            Equal(2, preview.Total, "local preview includes recoverable metadata and skips disabled rows");
+            Equal(true, preview.Accounts.All(row => row.Source == "cockpit" && !row.Imported), "preview describes local choices");
+            Equal(false, Directory.Exists(data), "preview has no storage side effects");
+            Equal(1, CodexAccountsCommands.Execute(data, new("sync", Ids: [identifier])).Changed, "one account linked from the local store");
+            Equal(0, CodexAccountsCommands.Execute(data, new("sync", Ids: [identifier])).Changed, "linking the same account again is idempotent");
+            var store = new ImportedCodexStore(data);
+            var link = store.Read().Values.Single();
+            Equal(true, link.CockpitLinked && link.AccessToken.Length == 0 && link.RefreshToken.Length == 0,
+                "only the account association is kept in TokenBar's vault");
+
+            var usage = new Dictionary<string, double> { ["fixture-first"] = 32, ["fixture-current"] = 12 };
+            using var handler = new CodexUsageMapHandler(usage);
+            using var client = new HttpClient(handler);
+            var service = new CodexQuotaService(client, cockpit, imports: store);
+            ProviderResult Read() => service.FetchAsync(default).GetAwaiter().GetResult();
+            var sourceBytes = File.ReadAllBytes(idle);
+            var first = Read();
+            var idleCard = first.Cards.Single(card => card.CodexAccountSelector == identifier);
+            Equal(false, idleCard.Active, "a linked unused account belongs in overflow");
+            Equal("pro", idleCard.Badge, "the live provider plan takes precedence over stale Cockpit metadata");
+            Equal<double?>(32, idleCard.Windows.Single().UsedPercent, "quota comes from the current Cockpit login");
+            Equal(false, handler.RequestedTokens.ContainsKey("fixture-other"), "the other expired-index account was not selected");
+            Equal(true, sourceBytes.SequenceEqual(File.ReadAllBytes(idle)), "quota reads preserve the Cockpit data");
+            var snapshot = QuotaCoordinator.MergeResults([first], null, now);
+            using var bar = new BarForm(new AppSettings { EnableAnimations = false }, snapshot, renderOnly: true,
+                renderDpi: 96, activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex });
+            Equal(1, bar.ConfigureGlassOverflow(null).Hidden, "only the idle linked account is folded");
+            Equal("expanded", bar.ConfigureGlassOverflow(true).Mode, "+N opens the idle account");
+
+            usage.Remove("fixture-first");
+            var rejected = Read().Cards.Single(card => card.CodexAccountSelector == identifier);
+            Equal<CodexImportState?>(CodexImportState.CockpitSignInRequired, rejected.CodexImport, "expired source reports a Cockpit sign-in requirement");
+            Equal(true, rejected.Windows.All(window => window.UsedPercent is null), "rejected login does not show an older quota");
+            WriteCockpitCodexAccount(idle, key, "idle", "idle@example.test",
+                "plus", 90, now, accessToken: "fixture-renewed", subscriptionActiveUntil: pastSubscription);
+            usage["fixture-renewed"] = 9;
+            var renewed = Read().Cards.Single(card => card.CodexAccountSelector == identifier);
+            Equal(idleCard.Key, renewed.Key, "Cockpit renewal preserves the quota ring identity");
+            Equal<double?>(9, renewed.Windows.Single().UsedPercent, "the next refresh uses the renewed login without another selection");
+
+            File.Delete(idle);
+            var missing = Read().Cards.Single(card => card.CodexAccountSelector == identifier);
+            Equal<CodexImportState?>(CodexImportState.CockpitSignInRequired, missing.CodexImport, "a missing source retains the choice and needs renewal");
+            Equal(1, CodexAccountsCommands.Execute(data, new("remove", Ids: [identifier])).Changed, "CLI can stop following a selected account");
+            Equal(0, Read().Cards.Count(card => card.CodexAccountSelector == identifier), "removing the link drops its placeholder");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("COCKPIT_TOOLS_DATA_DIR", previousCockpit);
+            Environment.SetEnvironmentVariable("CODEX_HOME", previousCodex);
+            CryptographicOperations.ZeroMemory(key);
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     static void WriteCockpitApiService(
         string path,
         byte[] key,

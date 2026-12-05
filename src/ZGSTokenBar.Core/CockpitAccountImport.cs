@@ -8,10 +8,11 @@ namespace ZGSTokenBar.Core;
 public sealed record CodexImportChoice(string AccountId, string Label, bool AlreadyImported)
 {
     public string Selector => CodexQuotaService.AccountSelector(AccountId);
+    public bool CockpitLinked { get; init; }
     public override string ToString() => Label;
 }
 
-/// <summary>A local draft of the user's selection. Only Save writes imported logins.</summary>
+/// <summary>A local draft of the user's account selection.</summary>
 public sealed class CockpitAccountImport
 {
     private readonly ImportedCodexStore _store;
@@ -31,6 +32,24 @@ public sealed class CockpitAccountImport
         _store = new(dataDirectory);
         _choices = _store.Read().Values.Select(row => Choice(row, true))
             .ToDictionary(row => row.AccountId, StringComparer.Ordinal);
+    }
+
+    public int ReadCockpit()
+    {
+        var home = CockpitCodexQuotaReader.DefaultHome();
+        var accounts = CockpitCodexQuotaReader.Discover(home, DateTimeOffset.UtcNow).DistinctBy(account => account.AccountId);
+        var count = 0;
+        foreach (var account in accounts)
+        {
+            count++;
+            var id = account.AccountId!;
+            if (_candidates.ContainsKey(id)) continue;
+            var link = new ImportedCodexLogin(id, account.Email, account.Plan, "", "", "", null) { CockpitLinked = true };
+            var existing = _choices.GetValueOrDefault(id);
+            _candidates.Add(id, link);
+            if (existing?.AlreadyImported != true || existing.CockpitLinked) _choices[id] = Choice(link, existing?.AlreadyImported == true);
+        }
+        return count;
     }
 
     public int ReadExports(IReadOnlyList<string> files)
@@ -71,7 +90,8 @@ public sealed class CockpitAccountImport
 
     public bool HasChanges(IReadOnlySet<string> selected) =>
         _choices.Values.Any(row => row.AlreadyImported && !selected.Contains(row.AccountId))
-        || _candidates.Keys.Any(selected.Contains);
+        || _candidates.Values.Any(account => selected.Contains(account.AccountId)
+            && (!account.CockpitLinked || !_choices[account.AccountId].AlreadyImported));
 
     public void Save(IEnumerable<string> selectedIds)
     {
@@ -91,7 +111,8 @@ public sealed class CockpitAccountImport
         var suffix = CodexQuotaService.StableCardKey(account.AccountId)[6..];
         var display = string.IsNullOrWhiteSpace(account.Email) ? $"Codex {suffix}"
             : $"{CodexAccountFormatting.MaskEmail(account.Email)} · {suffix}";
-        return new(account.AccountId, account.Plan is { } plan ? $"{display} · {plan}" : display, existing);
+        return new(account.AccountId, account.Plan is { } plan ? $"{display} · {plan}" : display, existing)
+        { CockpitLinked = account.CockpitLinked };
     }
 
     private static ImportedCodexLogin? ReadLogin(JsonElement row)
@@ -133,6 +154,6 @@ public sealed class CockpitAccountImport
     private static bool ValidValue(string? value, int length) =>
         !string.IsNullOrWhiteSpace(value) && value.Length <= length && !value.Any(char.IsControl);
 
-    private static bool ValidToken(string? value, int length) =>
+    internal static bool ValidToken(string? value, int length) =>
         value is { Length: > 0 } && value.Length <= length && value.All(c => c is >= '!' and <= '~');
 }

@@ -77,11 +77,13 @@ internal sealed partial class QuotaPopoverForm
             : content.Window.ResetsAt is { } reset ? _text.FormatResetCountdown(reset, now) : "—";
         UiPaint.Text(graphics, countdown, _cardRowStrongFont, blocked || content.Window.ResetsAt is null ? dimBrush : valueBrush,
             new RectangleF(right - 120, y + 54, 120, 15), StringAlignment.Far);
-        var resetText = content.Card.CodexImport == CodexImportState.SignInRequired
-            ? (_text.IsChinese ? "登录已失效，请重新导入" : "Sign in and reimport")
-            : blocked
-            ? _text.WeeklyQuotaBlocked
-            : content.Window.ResetsAt is { } resetAt ? _text.ResetAt(resetAt, now) : _text.ResetUnavailable;
+        var resetText = content.Card.CodexImport switch
+        {
+            CodexImportState.CockpitSignInRequired => _text.IsChinese ? "请在 Cockpit 更新登录" : "Sign in again in Cockpit",
+            CodexImportState.SignInRequired => _text.IsChinese ? "登录已失效，请重新导入" : "Sign in and reimport",
+            _ when blocked => _text.WeeklyQuotaBlocked,
+            _ => content.Window.ResetsAt is { } resetAt ? _text.ResetAt(resetAt, now) : _text.ResetUnavailable,
+        };
         UiPaint.Text(graphics, resetText, _cardSmallFont, mutedBrush,
             new RectangleF(right - 140, y + 70, 140, 12), StringAlignment.Far);
 

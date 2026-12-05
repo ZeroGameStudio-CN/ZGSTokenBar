@@ -6,13 +6,13 @@
   "records": [
     {
       "id": "cockpit-codex-account-import",
-      "title": "One-time import of selected Cockpit Codex accounts",
+      "title": "Automatic sync for selected Cockpit Codex accounts",
       "stage": "Previewable",
       "availability": "InternalOnly",
       "targetReleaseId": "",
-      "entrance": "Settings → Modules → Import from Cockpit or ZGSTokenBar.Cli codex-accounts help. Select accounts from an export and read idle quotas through +N or codex-accounts quota.",
+      "entrance": "Settings → Modules → Sync Cockpit accounts or ZGSTokenBar.Cli codex-accounts preview. Select accounts from the local library and read idle quotas through +N or codex-accounts quota.",
       "resourcePath": "src/ZGSTokenBar.App/CodexImportDialog.cs",
-      "nextAction": "Select the desired accounts from the user's Cockpit export using the local app or CLI."
+      "nextAction": "Select the desired local Cockpit accounts using the picker or CLI."
     },
     {
       "id": "local-other-tools-status",

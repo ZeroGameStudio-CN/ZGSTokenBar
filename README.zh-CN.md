@@ -11,8 +11,8 @@ ZGSTokenBar 是一个开源、本地优先的 Windows 任务栏用量工具。�
 - 本机 Codex Token 汇总，以及今日、昨日和 30 天 API 等值美元估算。估算使用带日期的模型价格快照，不等同于订阅账单。
 - 最近对话的输出 Token、耗时与整轮平均 tok/s；包含思考、工具和等待时间，不等同于纯生成速度。
 - 多个 Codex 账号先按 Pro、Plus 分组，同一套餐内再按剩余额度从高到低排序。
-- 在 Cockpit 的 Codex 账号页导出 JSON，再到 TokenBar「设置 → 模块 → 从 Cockpit 导入」选择文件、勾选账号并保存。关闭 Cockpit 后仍会刷新额度，闲置账号可点 `+N` 查看。任务栏沿用「显示」中的套餐档位筛选。
-- 命令行可直接预览、导入、移除和查询额度。先运行 `ZGSTokenBar.Cli codex-accounts preview --file <导出.json> --json`，再用 `codex-accounts import --file <导出.json> --id <预览返回的ID> --json` 保存所选账号。用 `codex-accounts quota --json` 查看额度，`codex-accounts help` 查看全部参数。
+- 在「设置 → 模块 → 同步 Cockpit 账号」勾选本机账号并保存。账号授权有效时，关闭 Cockpit 仍能刷新额度，闲置账号可点 `+N` 查看。授权失效后，在 Cockpit 更新登录，TokenBar 会自动使用更新后的登录状态。
+- `ZGSTokenBar.Cli codex-accounts preview --json` 直接列出本机 Cockpit 账号。用 `codex-accounts sync --id <ID> --json` 选中指定账号，或用 `codex-accounts sync --all --json` 同步当前列表。用 `codex-accounts quota --json` 查看额度，`codex-accounts help` 查看全部参数和 JSON 备份导入用法。
 - `codex-accounts tiers` 查询显示档位，`codex-accounts tiers --set all` 显示所有档位。`mini overflow expand` 打开任务栏的 `+N`，`mini overflow status` 返回实际展开方式。
 - 悬停圆环查看全部窗口、重置时间、速度预测与订阅日期；实时速率悬浮卡汇总会话 tok/s、近 24 小时曲线，以及总 Token / 今日 Token / 缓存命中率。
 - 可选“登录时启动”。

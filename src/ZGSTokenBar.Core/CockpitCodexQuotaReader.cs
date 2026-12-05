@@ -31,12 +31,30 @@ internal static class CockpitCodexQuotaReader
     private const int MaximumAccountFiles = 100;
     private const long MaximumJsonBytes = 1024 * 1024;
 
-    public static IReadOnlyList<CockpitCodexQuotaAccount> Read(string home, DateTimeOffset now)
+    internal static string DefaultHome()
+    {
+        var configured = Environment.GetEnvironmentVariable("COCKPIT_TOOLS_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(configured) && Path.IsPathFullyQualified(configured)) return configured;
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var legacy = Path.Combine(profile, ".antigravity_cockpit");
+        return Directory.Exists(legacy) ? legacy : Path.Combine(profile, ".cockpit_tools");
+    }
+
+    internal static IReadOnlyList<CockpitCodexQuotaAccount> Discover(string home, DateTimeOffset now) =>
+        Read(home, now, linkedAccountIds: null, discover: true);
+
+    public static IReadOnlyList<CockpitCodexQuotaAccount> Read(string home, DateTimeOffset now,
+        IReadOnlySet<string>? linkedAccountIds = null) =>
+        Read(home, now, linkedAccountIds, discover: false);
+
+    private static IReadOnlyList<CockpitCodexQuotaAccount> Read(string home, DateTimeOffset now,
+        IReadOnlySet<string>? linkedAccountIds, bool discover)
     {
         byte[]? key = null;
         try
         {
-            var (selectedAccounts, currentId, activeAccountIds) = ReadSelectedAccountIds(home, now);
+            var (selectedAccounts, currentId, activeAccountIds) = ReadSelectedAccountIds(home, now,
+                includeUnconfirmedPlans: discover || linkedAccountIds is { Count: > 0 }, observeActivity: !discover);
             if (selectedAccounts.Count == 0) return [];
 
             key = ReadKey(Path.Combine(home, "secure-account-storage.key"));
@@ -50,7 +68,8 @@ internal static class CockpitCodexQuotaReader
                          .OrderBy(path => path, StringComparer.Ordinal)
                          .Take(MaximumAccountFiles))
             {
-                var account = ReadAccount(path, key, selectedAccounts, currentId, activeAccountIds, now);
+                var account = ReadAccount(path, key, selectedAccounts, currentId, activeAccountIds, now,
+                    linkedAccountIds, discover);
                 if (account is not null) accounts.Add(account);
             }
 
@@ -75,12 +94,12 @@ internal static class CockpitCodexQuotaReader
         IReadOnlyDictionary<string, SelectedAccount> SelectedAccounts,
         string? CurrentId,
         IReadOnlySet<string>? ActiveAccountIds)
-        ReadSelectedAccountIds(string home, DateTimeOffset now)
+        ReadSelectedAccountIds(string home, DateTimeOffset now, bool includeUnconfirmedPlans, bool observeActivity)
     {
         var selectedAccounts = new Dictionary<string, SelectedAccount>(StringComparer.Ordinal);
         var invalidIds = new HashSet<string>(StringComparer.Ordinal);
         string? currentId = null;
-        var activeAccountIds = CockpitCodexInstanceActivity.ReadActiveAccountIds(home);
+        var activeAccountIds = observeActivity ? CockpitCodexInstanceActivity.ReadActiveAccountIds(home) : null;
         using (var index = ReadDocument(Path.Combine(home, "codex_accounts.json")))
         {
             currentId = index?.RootElement.StringProperty("current_account_id");
@@ -93,8 +112,7 @@ internal static class CockpitCodexQuotaReader
                     var plan = CodexPlanNormalization.Normalize(item.StringProperty("plan_type"));
                     var subscription = SubscriptionActiveUntil(item);
                     if (string.IsNullOrWhiteSpace(accountId)
-                        || plan is null
-                        || !SubscriptionIsUsable(plan, subscription, now)
+                        || !includeUnconfirmedPlans && (plan is null || !SubscriptionIsUsable(plan, subscription, now))
                         || IsInactive(item))
                     {
                         continue;
@@ -125,7 +143,9 @@ internal static class CockpitCodexQuotaReader
         IReadOnlyDictionary<string, SelectedAccount> selectedAccounts,
         string? currentId,
         IReadOnlySet<string>? activeAccountIds,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        IReadOnlySet<string>? linkedAccountIds,
+        bool discover)
     {
         byte[]? encrypted = null;
         byte[]? ciphertext = null;
@@ -165,9 +185,13 @@ internal static class CockpitCodexQuotaReader
             if (string.IsNullOrWhiteSpace(id) || !selectedAccounts.TryGetValue(id, out var selected)) return null;
 
             var plan = CodexPlanNormalization.Normalize(account.StringProperty("plan_type"));
-            if (plan is null || !string.Equals(plan, selected.Plan, StringComparison.Ordinal)) return null;
             var subscription = SubscriptionActiveUntil(account);
-            if (!SubscriptionIsUsable(plan, subscription, now)) return null;
+            var accountId = account.StringProperty("account_id");
+            var apiService = plan == "api_key" || selected.Plan == "api_key";
+            var linked = !apiService && accountId is not null && (discover || linkedAccountIds?.Contains(accountId) == true);
+            if ((discover && !linked) || (!linked && (plan is null || plan != selected.Plan
+                || !SubscriptionIsUsable(plan, selected.SubscriptionActiveUntil, now)
+                || !SubscriptionIsUsable(plan, subscription, now)))) return null;
             if (IsInactive(account)) return null;
 
             var active = activeAccountIds is null
@@ -177,7 +201,7 @@ internal static class CockpitCodexQuotaReader
             {
                 return new CockpitCodexQuotaAccount(
                     $"cockpit:{id}",
-                    account.StringProperty("account_id") ?? id,
+                    accountId ?? id,
                     account.StringProperty("email"),
                     plan,
                     active,
@@ -189,18 +213,20 @@ internal static class CockpitCodexQuotaReader
                 };
             }
 
-            var accountId = account.StringProperty("account_id");
             if (string.IsNullOrWhiteSpace(accountId)) return null;
             var tokens = account.ObjectProperty("tokens");
             var accessToken = tokens?.StringProperty("access_token");
             var idToken = tokens?.StringProperty("id_token");
             var refreshToken = tokens?.StringProperty("refresh_token");
-            if (string.IsNullOrWhiteSpace(accessToken)
-                || string.IsNullOrWhiteSpace(idToken)
-                || string.IsNullOrWhiteSpace(refreshToken))
+            if (string.IsNullOrWhiteSpace(accessToken) || (!linked &&
+                (string.IsNullOrWhiteSpace(idToken) || string.IsNullOrWhiteSpace(refreshToken))))
             {
                 return null;
             }
+            if (linked && (!CockpitAccountImport.ValidToken(accountId, 256)
+                || !CockpitAccountImport.ValidToken(accessToken, 32768)
+                || account.StringProperty("auth_mode") is "agentIdentity" or "apikey"
+                || !MatchesAccountIdentity(accountId, accessToken) || !MatchesAccountIdentity(accountId, idToken))) return null;
 
             var capturedAt = UnixTime(account.NumberProperty("usage_updated_at"));
             var quota = account.ObjectProperty("quota");
@@ -226,8 +252,6 @@ internal static class CockpitCodexQuotaReader
                     }
                 }
             }
-            if (usage is null && string.IsNullOrWhiteSpace(accessToken)) return null;
-
             var rawCreditCount = quota?.NumberProperty("reset_credits_available");
             int? creditCount = usage?.ResetCreditsAvailable ?? (rawCreditCount is >= 0 and <= int.MaxValue
                 && rawCreditCount == Math.Truncate(rawCreditCount.Value) ? (int)rawCreditCount : null);
@@ -242,7 +266,7 @@ internal static class CockpitCodexQuotaReader
                 account.StringProperty("email") ?? rawData?.StringProperty("email"),
                 plan,
                 active,
-                accessToken,
+                discover ? null : accessToken,
                 usage,
                 usage is null ? null : capturedAt)
             {
@@ -352,7 +376,10 @@ internal static class CockpitCodexQuotaReader
         }
     }
 
-    private sealed record SelectedAccount(string Plan, DateTimeOffset? SubscriptionActiveUntil);
+    private static bool MatchesAccountIdentity(string accountId, string? token) =>
+        CodexQuotaService.OpenAiAccountId(token) is not { } claimed || accountId == claimed;
+
+    private sealed record SelectedAccount(string? Plan, DateTimeOffset? SubscriptionActiveUntil);
 
     private static bool SubscriptionIsUsable(
         string plan,

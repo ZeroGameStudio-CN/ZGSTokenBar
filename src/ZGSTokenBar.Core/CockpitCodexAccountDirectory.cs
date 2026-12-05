@@ -125,10 +125,7 @@ public static class CockpitCodexAccountDirectory
         }
     }
 
-    private static string DefaultHome() =>
-        Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".antigravity_cockpit");
+    private static string DefaultHome() => CockpitCodexQuotaReader.DefaultHome();
 
     private static bool IsApiService(CodexAccountInfo account) =>
         string.Equals(

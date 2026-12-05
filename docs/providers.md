@@ -29,7 +29,7 @@ Mainstream quota readers share one model in `ZGSTokenBar.Core/Providers`: a prov
 | --- | --- | --- |
 | Grok | `~/.grok/auth.json` entries, `GROK_OAUTH_TOKEN`, or `~/.zgstokenbar/providers/zgstokenbar.provider.grok-local/accounts.json` | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits`. If that login is missing, `grok usage --json`. Local tokens come from `~/.grok/logs/unified.jsonl` and session `usage.json`. |
 | Claude | Existing OAuth refresh for the primary login. Additional `~/.claude/accounts/*.json` files are read-only and are not refreshed. | `GET https://api.anthropic.com/api/oauth/usage` |
-| Codex | Local Codex sign-ins and selected Cockpit account imports | `GET chatgpt.com/backend-api/wham/usage` |
+| Codex | Local Codex sign-ins, selected Cockpit accounts, and JSON backups | `GET chatgpt.com/backend-api/wham/usage` |
 | Cursor | Cursor `state.vscdb` `cursorAuth/accessToken`, or an account file | `GET https://cursor.com/api/usage-summary` |
 | Antigravity / Gemini | Current local AGY session (CLI 1.5.3+) or a valid legacy token file | The installed client runs the headless `/usage` quota command with closed input, no console and a fixed timeout. Only successful quota JSON with zero model turns supplies a reading. A failed read stays unavailable until the next poll. Without a supported CLI, the existing Cloud Code quota request still accepts a valid local token. |
 | GitHub Copilot | GitHub CLI `hosts.yml` | `GET https://api.github.com/copilot_internal/user` |
