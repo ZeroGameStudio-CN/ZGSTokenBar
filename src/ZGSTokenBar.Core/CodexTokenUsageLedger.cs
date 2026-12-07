@@ -4,11 +4,15 @@ public sealed class CodexTokenUsageLedger
 {
     private readonly AppSettingsStore _store;
     private readonly Func<IReadOnlyList<string>> _homes;
+    private readonly TimeSpan _conversationPersistInterval;
     private readonly object _sync = new();
     private CodexTokenUsageIndex? _pending;
     private CodexTokenUsageSummary? _summary;
     private readonly CodexConversationUsageReader _conversations;
     private readonly CodexConversationTitleReader _titles = new();
+    private readonly Dictionary<string, CodexConversationTurn> _deferredConversationTurns = new(StringComparer.Ordinal);
+    private DateTimeOffset _lastConversationPersistAt;
+    private bool _conversationHistoryDirty;
     private IReadOnlyList<string> _recentSessionPaths = [];
     private readonly Dictionary<string, SessionDirectory> _sessionDirectories = new(StringComparer.OrdinalIgnoreCase);
     private long _fullDiscoveryAt;
@@ -17,8 +21,8 @@ public sealed class CodexTokenUsageLedger
     private const long FullDiscoveryIntervalMs = 30_000;
     private static readonly TimeSpan HotDirectoryAge = TimeSpan.FromDays(2);
 
-    public CodexTokenUsageLedger(AppSettingsStore store)
-        : this(store, CachedHomes())
+    public CodexTokenUsageLedger(AppSettingsStore store, TimeSpan conversationPersistInterval = default)
+        : this(store, CachedHomes(), conversationPersistInterval)
     {
     }
 
@@ -62,10 +66,16 @@ public sealed class CodexTokenUsageLedger
             .Concat(CockpitCodexInstanceActivity.ReadTokenUsageHomes()).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    internal CodexTokenUsageLedger(AppSettingsStore store, Func<IReadOnlyList<string>> homes)
+    internal CodexTokenUsageLedger(
+        AppSettingsStore store,
+        Func<IReadOnlyList<string>> homes,
+        TimeSpan conversationPersistInterval = default)
     {
         _store = store;
         _homes = homes;
+        _conversationPersistInterval = conversationPersistInterval > TimeSpan.Zero
+            ? conversationPersistInterval
+            : TimeSpan.Zero;
         _conversations = new(store.CodexConversationCheckpointDirectory);
     }
 
@@ -122,7 +132,8 @@ public sealed class CodexTokenUsageLedger
                     ConversationCheckpointFailures = _conversations.CheckpointFailures,
                     LiveRateFeed = _conversations.LiveRateFeed,
                 };
-                _summary = PersistConversationHistory(_summary, now);
+                _summary = PersistConversationHistory(_summary, now, forcePersist: true);
+                if (_lastConversationPersistAt == default) _lastConversationPersistAt = now;
             }
             return _summary is null ? null : _titles.Apply(_summary, _homes(), cancellationToken, _recentSessionPaths);
         }
@@ -144,8 +155,17 @@ public sealed class CodexTokenUsageLedger
                 ConversationCheckpointFailures = _conversations.CheckpointFailures,
                 LiveRateFeed = _conversations.LiveRateFeed,
             };
-            _summary = PersistConversationHistory(_summary, now);
+            _summary = PersistConversationHistory(_summary, now, forcePersist: false);
             return _titles.Apply(_summary, _homes(), cancellationToken, _recentSessionPaths);
+        }
+    }
+
+    public void FlushConversationHistory(DateTimeOffset now)
+    {
+        lock (_sync)
+        {
+            if (_summary is null || !_conversationHistoryDirty) return;
+            _summary = PersistConversationHistory(_summary, now, forcePersist: true);
         }
     }
 
@@ -248,24 +268,38 @@ public sealed class CodexTokenUsageLedger
 
     private CodexTokenUsageSummary PersistConversationHistory(
         CodexTokenUsageSummary summary,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        bool forcePersist)
     {
         var completed = summary.RecentTurns.Where(turn => turn.IsTerminal && turn.HasRecordedUsage).ToArray();
-        if (completed.Length == 0) return summary;
+        if (completed.Length == 0 && !_conversationHistoryDirty) return summary;
 
         // Unchanged local history needs no full-ledger transaction. New turns,
         // pending saves and due retention still merge the latest index under lock.
         // This runs every second; the cheap check avoids rebuilding the 500-turn history.
-        if (HistoryAlreadyHolds(summary.ConversationHistory, completed, now)) return summary;
-        if (HistoryEquals(summary.ConversationHistory,
-                MergeConversationHistory(summary.ConversationHistory, completed, now)))
+        if (!_conversationHistoryDirty && HistoryAlreadyHolds(summary.ConversationHistory, completed, now)) return summary;
+        var mergedLocal = MergeConversationHistory(summary.ConversationHistory, completed, now);
+        if (!_conversationHistoryDirty && HistoryEquals(summary.ConversationHistory, mergedLocal))
             return summary;
 
+        foreach (var turn in completed)
+            _deferredConversationTurns[TurnKey(turn)] = turn;
+
+        if (!forcePersist
+            && _conversationPersistInterval > TimeSpan.Zero
+            && _lastConversationPersistAt != default
+            && now - _lastConversationPersistAt < _conversationPersistInterval)
+        {
+            _conversationHistoryDirty = true;
+            return summary with { ConversationHistory = mergedLocal };
+        }
+
+        var pendingTurns = _deferredConversationTurns.Values.ToArray();
         try
         {
             var persisted = _store.UpdateCodexTokenUsageIndex(current =>
             {
-                var history = MergeConversationHistory(current.ConversationHistory, completed, now);
+                var history = MergeConversationHistory(current.ConversationHistory, pendingTurns, now);
                 if (HistoryEquals(current.ConversationHistory, history))
                     return new CodexTokenUsageReadResult(summary, current, false);
 
@@ -275,10 +309,14 @@ public sealed class CodexTokenUsageLedger
                     current,
                     true);
             });
+            _lastConversationPersistAt = now;
+            _conversationHistoryDirty = false;
+            _deferredConversationTurns.Clear();
             return summary with { ConversationHistory = persisted.Index.ConversationHistory };
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            _conversationHistoryDirty = true;
             return summary;
         }
     }

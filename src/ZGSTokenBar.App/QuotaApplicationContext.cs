@@ -118,7 +118,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         _codexQuotaTokenTracker = new CodexQuotaTokenTracker(_store.LoadCodexQuotaTokenHistory());
         _planChanges = CodexPlanChangeHistory.Load(_store.LoadCodexPlanChangeHistory());
         _planHistorySavedAt = Environment.TickCount64;
-        _codexTokenUsageLedger = new CodexTokenUsageLedger(_store);
+        _codexTokenUsageLedger = new CodexTokenUsageLedger(_store, TimeSpan.FromSeconds(60));
         _externalProviderTokenLedger = new ExternalProviderTokenLedger(_store.DataDirectory);
         _ = Task.Run(() => _store.CleanupOrphanedTempFiles());
         _cachedCodexTokenUsage = _codexTokenUsageLedger.Snapshot(now);
@@ -439,6 +439,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
                 _refreshGate.Release();
                 await _codexTokenUsageGate.WaitAsync();
                 _codexTokenUsageGate.Release();
+                _codexTokenUsageLedger.FlushConversationHistory(DateTimeOffset.UtcNow);
                 await _externalTokenUsageGate.WaitAsync();
                 _externalTokenUsageGate.Release();
                 await _externalConversationsGate.WaitAsync();

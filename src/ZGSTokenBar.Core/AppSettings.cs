@@ -611,6 +611,13 @@ public sealed class AppSettingsStore
     };
     private static readonly AppSettingsJsonContext SettingsJsonContext = new(
         new JsonSerializerOptions(JsonOptions));
+    private static readonly AppSettingsJsonContext CompactLedgerJsonContext = new(
+        new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            PropertyNameCaseInsensitive = true,
+            WriteIndented = false,
+        });
 
     public AppSettingsStore(
         string? dataDirectory = null,
@@ -1156,7 +1163,7 @@ public sealed class AppSettingsStore
         index.SchemaVersion = CodexTokenUsageIndex.CurrentSchemaVersion;
         if (!CredentialSupport.AtomicWrite(
                 CodexTokenUsageIndexPath,
-                JsonSerializer.Serialize(index, SettingsJsonContext.CodexTokenUsageIndex)))
+                JsonSerializer.Serialize(index, CompactLedgerJsonContext.CodexTokenUsageIndex)))
         {
             throw new IOException("Codex token usage index is busy. Please retry.");
         }
@@ -1213,7 +1220,7 @@ public sealed class AppSettingsStore
         {
             CredentialSupport.AtomicWriteLockedStream(
                 path,
-                stream => JsonSerializer.Serialize(stream, result.Index, SettingsJsonContext.CodexTokenUsageIndex));
+                stream => JsonSerializer.Serialize(stream, result.Index, CompactLedgerJsonContext.CodexTokenUsageIndex));
             file.Refresh();
             if (file.Exists) _codexTokenUsageIndexCache = (file.Length, file.LastWriteTimeUtc.Ticks, result.Index);
         }

@@ -307,7 +307,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     internal Task WarmInBackgroundAsync()
     {
         if (Visible || _refreshing || _controlling || IsDisposed) return Task.CompletedTask;
-        if (_snapshot is not null && (DateTimeOffset.UtcNow - _snapshot.ReceivedAt).TotalSeconds < 6)
+        if (_snapshot is not null && (DateTimeOffset.UtcNow - _snapshot.ReceivedAt).TotalSeconds < 30)
             return Task.CompletedTask;
         return RefreshViewAsync(backgroundWarm: true);
     }

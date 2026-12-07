@@ -231,6 +231,7 @@ internal static class TaskbarFreshSeatTests
             snapshot, renderOnly: true, renderDpi: dpi, activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex })
             { Location = new(-29500, -30000), Opacity = 0 };
         bar.Show();
+        Application.DoEvents();
         Check(TaskbarEmbedding.TryGetScreenBounds(parent.Handle, out var row), "Overflow fixture has a real row.");
         var tray = new Rectangle(row.Right - 100 * scale, row.Top, 100 * scale, row.Height);
         var screen = new Rectangle(row.Left, row.Bottom - 1080 * scale, row.Width, 1080 * scale);

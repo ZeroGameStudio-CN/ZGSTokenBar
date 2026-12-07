@@ -32,6 +32,7 @@ internal static class TaskbarFullscreenTests
             { Location = new(-29000, -29000), Opacity = 0 };
         bar.ApplyTaskbarDpi(dpi);
         bar.Show();
+        Application.DoEvents();
         var original = TaskbarEmbedding.Attach(bar.Handle, parent.Handle, out var reason);
         Check(original is not null, "Synthetic parent accepts the isolated bar: " + reason);
         Check(TaskbarEmbedding.TryGetScreenBounds(parent.Handle, out var row), "Fixture has real native geometry.");

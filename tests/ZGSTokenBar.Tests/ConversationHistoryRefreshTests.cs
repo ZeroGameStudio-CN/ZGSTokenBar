@@ -67,6 +67,46 @@ internal static class ConversationHistoryRefreshTests
         aging.RefreshConversations(retention.Now.AddSeconds(3));
         if (retention.Store.LoadCodexTokenUsageIndex().ConversationHistory.Any(t => t.TurnId == "expires"))
             throw new InvalidOperationException("An unchanged recent turn must not suppress due history retention.");
+
+        // Compact ledger JSON avoids indentation bloat while staying schema-compatible.
+        var compactText = File.ReadAllText(fixture.Store.CodexTokenUsageIndexPath);
+        if (compactText.Contains('\n'))
+            throw new InvalidOperationException("Codex token usage index should be serialized as compact JSON.");
+
+        // Coalesced desktop conversation persistence keeps in-memory history immediate
+        // while deferring full-ledger disk rewrites until the interval elapses or flush is called.
+        using var throttled = new Fixture();
+        throttled.AppendTurn("t1", 100);
+        var coalesced = throttled.Ledger(TimeSpan.FromSeconds(60));
+        if (coalesced.Refresh(throttled.Now)!.ConversationHistory.Count != 1)
+            throw new InvalidOperationException("Initial refresh must persist first turn.");
+        var digestAfterInit = SHA256.HashData(File.ReadAllBytes(throttled.Store.CodexTokenUsageIndexPath));
+
+        throttled.AppendTurn("t2", 200);
+        var inWindow = coalesced.RefreshConversations(throttled.Now.AddSeconds(10))!;
+        if (!inWindow.ConversationHistory.Any(t => t.TurnId == "t2"))
+            throw new InvalidOperationException("Deferred conversation turn must be immediately visible in memory.");
+        if (!digestAfterInit.SequenceEqual(SHA256.HashData(File.ReadAllBytes(throttled.Store.CodexTokenUsageIndexPath))))
+            throw new InvalidOperationException("Throttled conversation refresh must not rewrite the ledger inside its window.");
+
+        var externalDuringThrottle = throttled.Store.LoadCodexTokenUsageIndex().WithHistoricalBaseline(2_000, throttled.Now);
+        externalDuringThrottle.ConversationHistory.Add(new("other-session", "ext-t", null, null,
+            throttled.Now.AddMinutes(-1), throttled.Now, 10, 10, true, true));
+        throttled.Store.SaveCodexTokenUsageIndex(externalDuringThrottle);
+
+        coalesced.RefreshConversations(throttled.Now.AddSeconds(61));
+        var committed = throttled.Store.LoadCodexTokenUsageIndex();
+        if (committed.HistoricalBaselineTokens != 2_000
+            || !new[] { "t1", "t2", "ext-t" }.All(id => committed.ConversationHistory.Any(t => t.TurnId == id)))
+            throw new InvalidOperationException("Deferred conversation turns must merge external updates once the interval elapses.");
+
+        throttled.AppendTurn("t3", 300);
+        coalesced.RefreshConversations(throttled.Now.AddSeconds(70));
+        if (throttled.Store.LoadCodexTokenUsageIndex().ConversationHistory.Any(t => t.TurnId == "t3"))
+            throw new InvalidOperationException("Second window should defer disk commit until flush or interval.");
+        coalesced.FlushConversationHistory(throttled.Now.AddSeconds(75));
+        if (!throttled.Store.LoadCodexTokenUsageIndex().ConversationHistory.Any(t => t.TurnId == "t3"))
+            throw new InvalidOperationException("FlushConversationHistory must commit pending turns immediately.");
     }
 
     internal static void Probe(string sourceCopy, string output)
@@ -118,7 +158,8 @@ internal static class ConversationHistoryRefreshTests
             else File.Copy(sourceCopy, Store.CodexTokenUsageIndexPath);
         }
 
-        internal CodexTokenUsageLedger Ledger() => new(Store, () => [Home]);
+        internal CodexTokenUsageLedger Ledger(TimeSpan conversationPersistInterval = default) =>
+            new(Store, () => [Home], conversationPersistInterval);
 
         internal void AppendTurn(string id, long total)
         {
