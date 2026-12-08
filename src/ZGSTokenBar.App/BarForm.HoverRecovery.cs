@@ -23,7 +23,7 @@ internal sealed partial class BarForm
     // A data/layout refresh can clear a pending hover without any new mouse-move message.
     internal void RecoverStationaryHover(Point cursor)
     {
-        if (!IsHandleCreated || IsDisposed || _hiddenToTray || _taskbarDragging) return;
+        if (!IsHandleCreated || IsDisposed || _hiddenToTray || _taskbarDragging || _dockBlockDrag is not null) return;
         if (_pluginPopover is { Visible: false } && _pluginPopoverId is not null) HidePluginPopover();
         if (_popoverPinned || DateTime.UtcNow < _suppressClickUntil) return;
         var client = PointToClient(cursor);

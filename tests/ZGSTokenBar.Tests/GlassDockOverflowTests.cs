@@ -1,4 +1,6 @@
 using System.Drawing;
+using System.Reflection;
+using System.Windows.Forms;
 using ZGSTokenBar.App;
 using ZGSTokenBar.Core;
 
@@ -79,18 +81,64 @@ internal static class GlassDockOverflowTests
                 menu.Items[1].PerformClick();
                 Check(move is ("accounts", null), "Right move from the drawn account block moves it after the last visible block");
             }
-            bar.ActivateMiniTarget(new PointF(accountBlock.X + accountBlock.Width - GlassDockLayout.ChipWidth / 2f,
-                GlassDockLayout.Height / 2f));
+            var chipPoint = new PointF(accountBlock.X + accountBlock.Width - GlassDockLayout.ChipWidth / 2f, GlassDockLayout.Height / 2f);
+            Mouse("OnMouseDown", chipPoint);
+            Mouse("OnMouseClick", chipPoint);
+            Mouse("OnMouseUp", chipPoint);
             Paint("moved-blocks-expanded");
             Check(bar.VisibleCodexAccountCount == 5 && bar.GetDockBlockStates()[0].Bounds == blocks[0].Bounds,
                 "The moved overflow chip expands the accounts while the rate block before it stays anchored");
             bar.SetGlassExpandedForAcceptance(false);
+            Paint("moved-blocks-reclosed");
+
+            var moves = new List<(string Id, string? Before)>();
+            bar.DockBlockMoveRequested += (id, before) => moves.Add((id, before));
+            var rate = blocks[0].Bounds;
+            var rateGrip = new PointF(rate.X + rate.Width / 4f, chipPoint.Y);
+
+            Mouse("OnMouseDown", chipPoint);
+            Mouse("OnMouseMove", rateGrip);
+            Check(moves.Count == 0, "A held block drag does not save its order before release");
+            Mouse("OnMouseClick", rateGrip);
+            Mouse("OnMouseUp", rateGrip);
+            Check(moves.SequenceEqual([("accounts", "rate")]) && bar.Width == width,
+                "Dragging the account overflow chip moves its entire block before the rate");
+
+            Mouse("OnMouseDown", rateGrip);
+            Mouse("OnMouseMove", chipPoint);
+            Mouse("OnMouseClick", chipPoint);
+            Mouse("OnMouseUp", chipPoint);
+            Check(moves.SequenceEqual([("accounts", "rate"), ("rate", "system")])
+                && bar.Width == width && bar.VisibleCodexAccountCount == 3,
+                "Dropping over +N reorders the rate without activating overflow");
+
+            Mouse("OnMouseDown", chipPoint);
+            Mouse("OnMouseMove", rateGrip);
+            var outside = new PointF(rateGrip.X, -5);
+            Mouse("OnMouseMove", outside);
+            Mouse("OnMouseUp", outside);
+            Check(moves.Count == 2 && bar.Width == width, "Releasing outside the dock cancels the move");
+
+            Mouse("OnMouseDown", chipPoint);
+            Mouse("OnMouseMove", rateGrip);
+            bar.Capture = false;
+            Mouse("OnMouseUp", rateGrip);
+            Check(moves.Count == 2, "Capture loss cancels a held block move");
+
             bar.SetDockBlockOrder(null);
 
             bar.SetHiddenDockItems(["card:zero"]);
             bar.SetGlassExpandedForAcceptance(true); Paint("manual-hidden");
             Check(bar.VisibleCodexAccountCount == 4 && !bar.DockVisibilityEntries().Single(item => item.Id == "card:zero").Visible,
                 "Manual hiding remains authoritative even inside the expanded account set");
+
+            void Mouse(string method, PointF point)
+            {
+                var scale = dpi / 96f;
+                var args = new MouseEventArgs(MouseButtons.Left, 1,
+                    (int)Math.Round(point.X * scale), (int)Math.Round(point.Y * scale), 0);
+                typeof(BarForm).GetMethod(method, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(bar, [args]);
+            }
 
             void Paint(string state)
             {

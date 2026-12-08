@@ -68,6 +68,7 @@ internal sealed record GlassDockScene(
     /// </summary>
     public Func<string, Exception?, bool>? ItemPainted { get; init; }
     public double? Network { get; init; }
+    public float? BlockDropGuideX { get; init; }
     public bool IntakeHovered { get; init; }
     public int? IntakeProcessingCount { get; init; }
     public bool IntakeServiceConfigured { get; init; }
@@ -240,6 +241,11 @@ internal static class GlassDockPainter
 
         if (rateHover > 0.01f) DrawHover(graphics, RectangleF.Inflate(rateBounds, 3, 3), scene.Light, rateHover);
         DrawRate(graphics, rateBounds, scene);
+        if (scene.BlockDropGuideX is { } guideX)
+        {
+            using var guide = new Pen(UiPalette.Emerald400, 1.5f);
+            graphics.DrawLine(guide, guideX, 9, guideX, GlassDockLayout.Height - 9);
+        }
     }
 
     private static void DrawMonitorHover(Graphics graphics, RectangleF bounds, float hoverAmount, bool light)

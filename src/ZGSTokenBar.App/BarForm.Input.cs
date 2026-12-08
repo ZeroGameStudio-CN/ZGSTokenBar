@@ -11,6 +11,11 @@ internal sealed partial class BarForm
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (_dockBlockDrag is { } blockDrag)
+        {
+            ContinueDockBlockDrag(blockDrag, e);
+            return;
+        }
         if (_taskbarDragging)
         {
             ContinueTaskbarDrag(e);
@@ -82,7 +87,7 @@ internal sealed partial class BarForm
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (_taskbarDragging) return;
+        if (_taskbarDragging || _dockBlockDrag is not null) return;
         _dismissedHoverPlugin = null;
         UpdateSystemUsageHover(false);
         UpdateCodexAccountsHover(null);
@@ -100,15 +105,19 @@ internal sealed partial class BarForm
         base.OnMouseDown(e);
         if (e.Button != MouseButtons.Left)
         {
+            FinishDockBlockDrag();
             HidePopovers();
             if (e.Button == MouseButtons.Right) ShowGlassMenu(e.Location);
             return;
         }
         var logical = ToLogical(e.Location);
         _popoverHoverTimer.Stop();
-        // These buttons keep their click path separate from dragging and opening Settings.
+        // The two buttons keep their single-click action and can start a block drag.
         if (_glassChipBounds.Contains(logical) || TaskbarPluginTargetAt(logical)?.Card.PluginId == MiniAreaIds.Intake)
+        {
+            BeginDockBlockDrag(e.Location);
             return;
+        }
 
         var now = DateTime.UtcNow;
         var doubleClick = now - _lastDragClickAt <= TimeSpan.FromMilliseconds(SystemInformation.DoubleClickTime)
@@ -123,6 +132,8 @@ internal sealed partial class BarForm
             SettingsRequested?.Invoke(this, EventArgs.Empty);
             return;
         }
+
+        if (BeginDockBlockDrag(e.Location)) return;
 
         _taskbarDragging = true;
         _taskbarDragMoved = false;
@@ -141,12 +152,18 @@ internal sealed partial class BarForm
     {
         base.OnMouseUp(e);
         if (e.Button != MouseButtons.Left) return;
+        if (_dockBlockDrag is not null)
+        {
+            FinishDockBlockDrag(e.Location);
+            return;
+        }
         FinishTaskbarDrag();
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
         base.OnMouseCaptureChanged(e);
+        if (_dockBlockDrag is not null && !Capture) FinishDockBlockDrag();
         if (_taskbarDragging && !Capture)
         {
             if ((Control.MouseButtons & MouseButtons.Left) != 0)
@@ -165,7 +182,8 @@ internal sealed partial class BarForm
     {
         base.OnMouseClick(e);
         if (e.Button != MouseButtons.Left) return;
-        if (_taskbarDragMoved || DateTime.UtcNow <= _suppressClickUntil) return;
+        if (_taskbarDragMoved || DateTime.UtcNow <= _suppressClickUntil
+            || _dockBlockDrag is { } drag && (drag.Moved || DockBlockDragThresholdReached(drag, e.Location))) return;
         ActivateMiniTarget(ToLogical(e.Location));
     }
 
