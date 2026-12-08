@@ -13,6 +13,10 @@ internal sealed partial class BarForm
     private HashSet<string> _codexDockVisibleTiers = CodexDockTierFilter.All.ToHashSet(StringComparer.Ordinal);
     private readonly GlassDockAccountOrder _glassAccountOrder = new();
     private readonly GlassDockMotion _glassMotion = new();
+    private string[] _dockBlockOrder;
+    private GlassDockPlan? _paintedDockPlan;
+    private float _paintedDockWidthDelta;
+    internal event Action<string, string?>? DockBlockMoveRequested;
     private readonly Dictionary<string, GlassItem> _glassMotionItems = new(StringComparer.Ordinal);
     private bool _pendingCollapseLayout;
     private HashSet<ProviderKind> _enabledQuotaProviders = Enum.GetValues<ProviderKind>().ToHashSet();
@@ -343,8 +347,8 @@ internal sealed partial class BarForm
         if (_glassExpanded)
         {
             plan = plan.OverflowCount > 0
-                ? GlassDockLayout.PlanExpanded(rings, _glassMaxRings, HasIntakeCard, showRouter)
-                : GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter);
+                ? GlassDockLayout.PlanExpanded(rings, _glassMaxRings, HasIntakeCard, showRouter, _dockBlockOrder)
+                : GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter, _dockBlockOrder);
         }
         var byRing = new Dictionary<GlassDockRing, GlassItem>(ReferenceEqualityComparer.Instance);
         foreach (var item in items) byRing[item.Ring] = item;
@@ -354,10 +358,10 @@ internal sealed partial class BarForm
 
     private GlassDockPlan CollapsedGlassPlan(GlassDockRing[] rings, bool showRouter)
     {
-        if (_taskbarDocked && _taskbarUltraCompact) return GlassDockLayout.PlanUltraCompact(rings);
+        if (_taskbarDocked && _taskbarUltraCompact) return GlassDockLayout.PlanUltraCompact(rings, _dockBlockOrder);
         if (_taskbarDocked && _taskbarFitRingCap is { } cap)
-            return GlassDockLayout.PlanWithRingCap(rings, Math.Min(_glassMaxRings, cap), HasIntakeCard, showRouter);
-        return GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter);
+            return GlassDockLayout.PlanWithRingCap(rings, Math.Min(_glassMaxRings, cap), HasIntakeCard, showRouter, _dockBlockOrder);
+        return GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter, _dockBlockOrder);
     }
 
     internal bool TryAdaptTaskbarRingCap(int? maxLogicalWidth, int expandHysteresisLogical = 16)
@@ -451,9 +455,6 @@ internal sealed partial class BarForm
             : targetWidth;
     }
 
-    private static RectangleF ShiftX(Rectangle bounds, float deltaX) =>
-        new(bounds.X + deltaX, bounds.Y, bounds.Width, bounds.Height);
-
     private void DrawGlassDock(Graphics graphics)
     {
         // The dock is a solid dark card in every theme so rings and labels keep full contrast.
@@ -512,6 +513,8 @@ internal sealed partial class BarForm
         _glassChipBounds = RectangleF.Empty;
         var width = plan.Width;
         var deltaX = motion.Width - width;
+        _paintedDockPlan = plan;
+        _paintedDockWidthDelta = deltaX;
 
         var motionKeys = new HashSet<string>(motion.Rings.Count, StringComparer.Ordinal);
         var visuals = new List<GlassDockItemVisual>(items.Count);
@@ -577,11 +580,11 @@ internal sealed partial class BarForm
             _glassChipBounds = RectangleF.Inflate(chipBounds, 2, 6);
         }
 
-        if (router is not null && !plan.RouterBounds.IsEmpty) _taskbarPluginBounds.Add((ShiftX(plan.RouterBounds, deltaX), router));
-        if (intake is not null && !plan.IntakeBounds.IsEmpty) _taskbarPluginBounds.Add((ShiftX(plan.IntakeBounds, deltaX), intake));
-        var bars = ShiftX(GlassDockLayout.BarsBoundsFor(width), deltaX);
+        if (router is not null && !plan.RouterBounds.IsEmpty) _taskbarPluginBounds.Add((plan.BlockBounds(GlassDockBlockIds.Router, deltaX), router));
+        if (intake is not null && !plan.IntakeBounds.IsEmpty) _taskbarPluginBounds.Add((plan.BlockBounds(GlassDockBlockIds.Intake, deltaX), intake));
+        var bars = plan.BlockBounds(GlassDockBlockIds.System, deltaX);
         _systemUsageBounds = _showSystemMetrics && !plan.UltraCompact ? RectangleF.Inflate(bars, 4, 3) : RectangleF.Empty;
-        var rate = ShiftX(GlassDockLayout.RateBoundsFor(width), deltaX);
+        var rate = plan.BlockBounds(GlassDockBlockIds.Rate, deltaX);
         _liveMetricsBounds = RectangleF.Inflate(rate, 3, 3);
         var scene = new GlassDockScene(
             light,
@@ -750,6 +753,7 @@ internal sealed partial class BarForm
     {
         _glassMenu ??= new ContextMenuStrip();
         _glassMenu.Items.Clear();
+        AddDockBlockMoveItems(_glassMenu, ToLogical(location));
         _glassMenu.Items.Add(_text.IsChinese ? "刷新" : "Refresh", null, (_, _) => RefreshRequested?.Invoke(this, EventArgs.Empty));
         var strategyItem = new ToolStripMenuItem(
             CodexStrategyPopoverForm.TitleFor(_text),

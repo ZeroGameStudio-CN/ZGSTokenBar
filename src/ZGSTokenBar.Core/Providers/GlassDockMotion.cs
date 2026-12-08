@@ -190,8 +190,8 @@ public sealed class GlassDockMotion
                 var curWidth = Lerp(_fromWidth, _toWidth, eased);
                 var curChip = InterpolateChip(eased);
                 var curChipAlpha = Lerp(_fromChipAlpha, _toChipAlpha, eased);
-                var enterAnchorX = curChip?.X ?? targetChipBounds?.X ?? FallbackAnchorX(curWidth);
-                var exitAnchorX = targetChipBounds?.X ?? curChip?.X ?? FallbackAnchorX(plan.Width);
+                var enterAnchorX = curChip?.X ?? targetChipBounds?.X ?? FallbackAnchorX(plan, curWidth);
+                var exitAnchorX = targetChipBounds?.X ?? curChip?.X ?? FallbackAnchorX(plan, plan.Width);
 
                 var currentByKey = new Dictionary<string, (RingTrack Track, float X, float Alpha)>(_tracks.Count, StringComparer.Ordinal);
                 foreach (var track in _tracks)
@@ -664,9 +664,11 @@ public sealed class GlassDockMotion
             ? ring.StableId
             : ring.ProviderId + ":" + ring.AccountNumber + ":" + ring.AccountLabel;
 
-    private static float FallbackAnchorX(float pillWidth) => Math.Max(
-        GlassDockLayout.PadLeft,
-        pillWidth - GlassDockLayout.PadRight - GlassDockLayout.SystemWidth - GlassDockLayout.DividerGap - GlassDockLayout.ItemWidth);
+    private static float FallbackAnchorX(GlassDockPlan plan, float pillWidth)
+    {
+        var accounts = plan.BlockBounds(GlassDockBlockIds.Accounts, pillWidth - plan.Width);
+        return Math.Max(accounts.Left, accounts.Right - GlassDockLayout.ItemWidth);
+    }
 
     private static float EaseOutCubic(float progress) => 1f - MathF.Pow(1f - Math.Clamp(progress, 0f, 1f), 3f);
 

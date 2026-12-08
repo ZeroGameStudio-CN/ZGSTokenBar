@@ -165,6 +165,12 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _ = RefreshExternalConversationsAsync();
         };
         _bar.GlassExpandedChanged += (_, expanded) => SaveGlassExpanded(expanded);
+        _bar.DockBlockMoveRequested += (blockId, beforeBlockId) =>
+        {
+            if (_quitting) return;
+            try { MoveDockBlock(blockId, beforeBlockId, showSaveError: true); }
+            catch (Exception error) when (error is HostCommandException or IOException) { }
+        };
         _bar.DockRingWindowModeChanged += (_, change) => SaveDockRingWindowMode(change.ProviderId, change.WindowMode);
         _bar.UsageProviderOrderChanged += (_, order) => SaveUsageProviderOrder(order);
         _bar.FormClosing += BarFormClosing;

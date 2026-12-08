@@ -60,6 +60,33 @@ internal static class GlassDockOverflowTests
             bar.SetGlassExpandedForAcceptance(false); Paint("reclosed");
             Check(bar.Width == width && bar.VisibleCodexAccountCount == 3,
                 "Collapsing restores the compact account selection and width");
+
+            bar.SetDockBlockOrder([GlassDockBlockIds.Rate, GlassDockBlockIds.Accounts]);
+            Paint("moved-blocks");
+            var blocks = bar.GetDockBlockStates();
+            Check(blocks.Select(block => block.BlockId).SequenceEqual(["rate", "accounts", "system"])
+                && bar.Width == width && bar.VisibleCodexAccountCount == 3,
+                "The native dock paints the saved block order while keeping the same account selection and width");
+            var accountBlock = blocks[1].Bounds;
+            using (var menu = new System.Windows.Forms.ContextMenuStrip())
+            {
+                (string Id, string? Before)? move = null;
+                bar.DockBlockMoveRequested += (id, before) => move = (id, before);
+                bar.AddDockBlockMoveItems(menu, new PointF(accountBlock.X + 4, accountBlock.Y + 12));
+                Check(menu.Items.Count == 3, "A middle dock block exposes both move directions");
+                menu.Items[0].PerformClick();
+                Check(move is ("accounts", "rate"), "Left move from the drawn account block targets the preceding rate block");
+                menu.Items[1].PerformClick();
+                Check(move is ("accounts", null), "Right move from the drawn account block moves it after the last visible block");
+            }
+            bar.ActivateMiniTarget(new PointF(accountBlock.X + accountBlock.Width - GlassDockLayout.ChipWidth / 2f,
+                GlassDockLayout.Height / 2f));
+            Paint("moved-blocks-expanded");
+            Check(bar.VisibleCodexAccountCount == 5 && bar.GetDockBlockStates()[0].Bounds == blocks[0].Bounds,
+                "The moved overflow chip expands the accounts while the rate block before it stays anchored");
+            bar.SetGlassExpandedForAcceptance(false);
+            bar.SetDockBlockOrder(null);
+
             bar.SetHiddenDockItems(["card:zero"]);
             bar.SetGlassExpandedForAcceptance(true); Paint("manual-hidden");
             Check(bar.VisibleCodexAccountCount == 4 && !bar.DockVisibilityEntries().Single(item => item.Id == "card:zero").Visible,

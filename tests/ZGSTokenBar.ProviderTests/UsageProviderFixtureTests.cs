@@ -553,6 +553,21 @@ public static class UsageProviderFixtureTests
         Check(ultraEmpty.UltraCompact && ultraEmpty.Slots.Count == 0 && ultraEmpty.OverflowCount == 0
             && ultraEmpty.Width < ultra.Width,
             "ultra-compact without accounts drops the chip cleanly");
+        var customOrder = GlassDockBlockIds.Normalize(["rate", "intake", "accounts", "system", "router", "rate", "unknown"]);
+        var reordered = GlassDockLayout.Plan(many, showIntake: true, blockOrder: customOrder);
+        var defaults = GlassDockLayout.Plan(many, showIntake: true);
+        var accountBounds = reordered.BlockBounds(GlassDockBlockIds.Accounts);
+        Check(reordered.Blocks.Select(block => block.Id).SequenceEqual(["rate", "intake", "accounts", "system", "router"])
+            && reordered.Width == defaults.Width && reordered.Visible.SequenceEqual(defaults.Visible)
+            && reordered.Slots.All(slot => accountBounds.Contains(slot.Bounds)) && reordered.Slots[^1].Chip,
+            "reordering all five blocks moves the rings and chip together within the original width");
+        Check(reordered.BlockBounds(GlassDockBlockIds.Rate, 20) == reordered.BlockBounds(GlassDockBlockIds.Rate)
+            && reordered.BlockBounds(GlassDockBlockIds.System, 20).X == reordered.BlockBounds(GlassDockBlockIds.System).X + 20,
+            "account width animation moves blocks to its right only");
+        var reorderedUltra = GlassDockLayout.PlanUltraCompact(many, customOrder);
+        Check(reorderedUltra.Width == ultra.Width && reorderedUltra.Blocks.Select(block => block.Id).SequenceEqual(["rate", "accounts"])
+            && reorderedUltra.BlockBounds(GlassDockBlockIds.Accounts).Contains(reorderedUltra.Slots.Single().Bounds),
+            "the compact tier filters hidden blocks while keeping the saved rate and chip order");
         Check(GlassDockLayout.RingSweep(4) >= 22f && GlassDockLayout.RingSweep(0) == 0f && GlassDockLayout.RingSweep(null) == 0f && GlassDockLayout.PercentText(4.4) == "4%", "small remaining stays legible");
         Check(GlassDockLayout.RingStart(100) == -90f && Math.Abs(GlassDockLayout.RingStart(50) - 90f) < .01f && Math.Abs(GlassDockLayout.RingStart(75)) < .01f, "remaining starts after clockwise use from 12 o'clock");
         Check(GlassDockLayout.Band(19) == "red" && GlassDockLayout.Band(20) == "amber" && GlassDockLayout.Band(50) == "amber" && GlassDockLayout.Band(51) == "green", "quota bands");

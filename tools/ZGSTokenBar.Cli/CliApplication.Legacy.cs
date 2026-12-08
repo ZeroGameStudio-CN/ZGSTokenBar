@@ -130,6 +130,7 @@ internal static partial class CliApplication
             "mini overflow status|expand|collapse",
             "mini width <area-id> <logical-px>",
             "mini move <area-id> [before-area-id]",
+            "mini move <dock-block-id> [before-dock-block-id] (see dockBlocks in mini status --json)",
             "window inspect",
             "router show|hide",
             "intake show|hide",
