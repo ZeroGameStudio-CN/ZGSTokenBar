@@ -226,7 +226,7 @@ internal static class TaskbarFreshSeatTests
             { HasAccountIdentity = true }).ToArray();
         var snapshot = new QuotaSnapshot(cards, [new(ProviderKind.Codex, true, "fixture", ProviderHealthCode.Current)], now);
         using var parent = new Form { FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false,
-            StartPosition = FormStartPosition.Manual, Bounds = new(-30000, -30000, 1920 * scale, 48 * scale), Opacity = 0 };
+            StartPosition = FormStartPosition.Manual, Bounds = new(-30000, -30000, 1040, 48 * scale), Opacity = 0 };
         parent.Show();
         using var bar = new BarForm(new AppSettings { TaskbarDocked = true, EnableAnimations = false, GlassDockMaxRings = 2 },
             snapshot, renderOnly: true, renderDpi: dpi, activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex })
@@ -239,7 +239,8 @@ internal static class TaskbarFreshSeatTests
         var track = new TaskbarPlacement.PlacementTrack("fixture", screen, true, true, row.Left + 6,
             tray.Left - bar.Width - 6, row.Top + (row.Height - bar.Height) / 2)
             { TaskbarWindow = parent.Handle, TaskbarBounds = row, TrayBounds = tray };
-        var anchor = new Point(row.Left + 20 * scale, track.Fixed);
+        // Keep enough room to grow right from the same seat on a small virtual display.
+        var anchor = track.LocationAt(0);
         Set("_embedRequested", true);
         Set("_watchedTaskbar", parent.Handle);
         Set("_taskbarRowKey", (parent.Handle, row, tray));
@@ -260,11 +261,14 @@ internal static class TaskbarFreshSeatTests
         bar.VisibleChanged += (_, _) => visibilityChanges++;
         ClickChip();
         Place();
-        Check(changes.SequenceEqual([true]) && bar.Width > seat.Width && row.Contains(bar.ScreenBounds),
-            "Clicking +N in a wide gap expands in the same row.");
+        var expandedSeat = bar.ScreenBounds;
+        Check(changes.SequenceEqual([true]) && expandedSeat.Width > seat.Width
+            && expandedSeat.Location == seat.Location && row.Contains(expandedSeat),
+            $"Clicking +N expands at the same seat on the taskbar at {dpi} DPI with overlay={overlay}. Row {row}, seat {seat}, expanded {expandedSeat}.");
         ClickChip();
         Place();
-        Check(changes.SequenceEqual([true, false]) && bar.ScreenBounds == seat, "Collapsing restores the seat.");
+        Check(changes.SequenceEqual([true, false]) && bar.ScreenBounds == seat,
+            $"Collapsing restores the seat at {dpi} DPI with overlay={overlay}. Expected {seat}, got {bar.ScreenBounds}.");
         var stability = (TaskbarRowStability)Get("_taskbarRowStability")!;
         stability.OnLayoutChanged(Environment.TickCount64);
         ClickChip();
