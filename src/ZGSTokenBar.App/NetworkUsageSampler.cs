@@ -4,9 +4,9 @@ using System.Net.NetworkInformation;
 
 namespace ZGSTokenBar.App;
 
-internal readonly record struct NetworkCounter(string Id, long Received, long Sent);
+internal readonly record struct NetworkCounter(string Id, long Received, long Sent, long LinkSpeedBitsPerSecond = 0);
 internal readonly record struct NetworkUsage(double? Received, double? Sent, int Interfaces,
-    long? ReceivedDelta = null, long? SentDelta = null);
+    long? ReceivedDelta = null, long? SentDelta = null, double? UtilizationPercent = null);
 internal sealed class NetworkUsageSampler
 {
     private Dictionary<string, NetworkCounter> _previous = [];
@@ -19,16 +19,30 @@ internal sealed class NetworkUsageSampler
         var elapsed = _at is { } at ? seconds - at : 0;
         var valid = elapsed is > 0 and <= 10 && counters.Count > 0;
         long receive = 0, send = 0;
+        double? utilizationPercent = null;
         foreach (var row in counters)
         {
             if (!_previous.TryGetValue(row.Id, out var old) || row.Received < old.Received || row.Sent < old.Sent)
+            {
                 valid = false;
-            else { receive += row.Received - old.Received; send += row.Sent - old.Sent; }
+                continue;
+            }
+
+            var received = row.Received - old.Received;
+            var sent = row.Sent - old.Sent;
+            receive += received;
+            send += sent;
+            if (valid && row.LinkSpeedBitsPerSecond > 0)
+            {
+                var busiestBitsPerSecond = Math.Max(received, sent) * 8d / elapsed;
+                var percent = Math.Min(100d, busiestBitsPerSecond / row.LinkSpeedBitsPerSecond * 100d);
+                utilizationPercent = Math.Max(utilizationPercent ?? 0d, percent);
+            }
         }
         _previous = counters.ToDictionary(row => row.Id);
         _at = seconds;
         return new(valid ? receive / elapsed : null, valid ? send / elapsed : null, counters.Count,
-            valid ? receive : null, valid ? send : null);
+            valid ? receive : null, valid ? send : null, valid ? utilizationPercent : null);
     }
     internal NetworkUsage Sample()
     {
@@ -48,7 +62,7 @@ internal sealed class NetworkUsageSampler
             foreach (var adapter in _adapters)
             {
                 var bytes = adapter.GetIPStatistics();
-                counters.Add(new(adapter.Id, bytes.BytesReceived, bytes.BytesSent));
+                counters.Add(new(adapter.Id, bytes.BytesReceived, bytes.BytesSent, adapter.Speed));
             }
             return Observe(counters, Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
         }

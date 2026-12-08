@@ -7,7 +7,7 @@ public static class GlassDockSvg
 {
     public static string Pill(GlassDockPlan plan, bool light, double? tokensPerSecond, bool routerWarning, IReadOnlyList<double>? bars = null)
     {
-        bars ??= [18, 46, 7, 13];
+        bars ??= [18, 46, 7, 13, 68];
         var svg = new StringBuilder();
         svg.Append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\" height=\"120\" viewBox=\"0 0 640 120\">");
         svg.Append(light
@@ -159,12 +159,12 @@ public static class GlassDockSvg
 
     private static void Bars(StringBuilder svg, int x, int y, IReadOnlyList<double> bars)
     {
-        string[] labels = ["C", "M", "D", "G"];
-        var colWidth = GlassDockLayout.MetricsWidth / (double)GlassDockLayout.MetricsRows;
+        string[] labels = ["C", "M", "D", "G", "N"];
+        var colWidth = GlassDockLayout.MetricsWidth / (double)GlassDockLayout.MetricCount;
         const double barWidth = 4.2;
         const double barHeight = 20;
         var barTop = y + 1d;
-        for (var index = 0; index < GlassDockLayout.MetricsRows; index++)
+        for (var index = 0; index < GlassDockLayout.MetricCount; index++)
         {
             var value = index < bars.Count ? Math.Clamp(bars[index], 0, 100) : 0;
             var cx = x + (index + 0.5) * colWidth;

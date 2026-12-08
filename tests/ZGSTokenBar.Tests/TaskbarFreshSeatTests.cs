@@ -9,6 +9,7 @@ using ZGSTokenBar.Plugin.Router;
 internal static class TaskbarFreshSeatTests
 {
     private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic;
+    private const int ThreeRingDockWidth = 248;
     internal static void Run()
     {
         var context = SynchronizationContext.Current;
@@ -83,27 +84,27 @@ internal static class TaskbarFreshSeatTests
         bar.SetPluginMiniCards([
             new(RouterPlugin.Id, "Router", RouterModuleTests.Card("idle"), new Dictionary<string, string>()),
             new(IntakeObserverPlugin.Id, "自动分拣", IntakeObserverPlugin.Launcher, new Dictionary<string, string>())]);
-        Check(bar.Width == 241 && bar.TaskbarFitRingCap is null, "Compact 3-ring dock starts unconstrained at 241px.");
-        Check(bar.TryAdaptTaskbarRingCap(230) && bar.TaskbarFitRingCap == 2 && bar.Width == 230, "Tight gap shrinks dock to 2 rings.");
-        Check(bar.TryAdaptTaskbarRingCap(194) && bar.TaskbarFitRingCap == 1 && bar.Width == 194, "Tighter gap shrinks dock to 1 ring.");
-        Check(bar.TryAdaptTaskbarRingCap(162) && bar.TaskbarFitRingCap == 0 && !bar.TaskbarUltraCompact && bar.Width == 162, "Minimal gap folds all rings into +N.");
+        Check(bar.Width == ThreeRingDockWidth && bar.TaskbarFitRingCap is null, "Compact 3-ring dock starts unconstrained.");
+        Check(bar.TryAdaptTaskbarRingCap(237) && bar.TaskbarFitRingCap == 2 && bar.Width == 237, "Tight gap shrinks dock to 2 rings.");
+        Check(bar.TryAdaptTaskbarRingCap(201) && bar.TaskbarFitRingCap == 1 && bar.Width == 201, "Tighter gap shrinks dock to 1 ring.");
+        Check(bar.TryAdaptTaskbarRingCap(169) && bar.TaskbarFitRingCap == 0 && !bar.TaskbarUltraCompact && bar.Width == 169, "Minimal gap folds all rings into +N.");
         Check(bar.TryAdaptTaskbarRingCap(95) && bar.TaskbarUltraCompact && bar.Width == GlassDockLayout.UltraCompactWidth,
-            "Narrow gap below 162px drops into ultra-compact (+N + tok/s) mode.");
+            "Narrow gap below the monitor width drops into ultra-compact (+N + tok/s) mode.");
         Check(!bar.TryAdaptTaskbarRingCap(40) && bar.TaskbarUltraCompact && bar.Width == GlassDockLayout.UltraCompactWidth,
             "Falling below ultra-compact width keeps ultra-compact instead of bloating back to overlay.");
-        Check(!bar.TryAdaptTaskbarRingCap(170) && bar.TaskbarUltraCompact,
+        Check(!bar.TryAdaptTaskbarRingCap(177) && bar.TaskbarUltraCompact,
             "Expanding out of ultra-compact obeys 16px hysteresis.");
-        Check(bar.TryAdaptTaskbarRingCap(178) && !bar.TaskbarUltraCompact && bar.TaskbarFitRingCap == 0 && bar.Width == 162,
+        Check(bar.TryAdaptTaskbarRingCap(185) && !bar.TaskbarUltraCompact && bar.TaskbarFitRingCap == 0 && bar.Width == 169,
             "Sufficient clearance expands out of ultra-compact back to 0 rings + monitors.");
-        Check(!bar.TryAdaptTaskbarRingCap(200) && bar.TaskbarFitRingCap == 0, "Expansion obeys 16px hysteresis.");
-        Check(bar.TryAdaptTaskbarRingCap(210) && bar.TaskbarFitRingCap == 1 && bar.Width == 194, "Sufficient clearance expands back one ring.");
-        Check(bar.TryAdaptTaskbarRingCap(257) && bar.TaskbarFitRingCap is null && !bar.TaskbarUltraCompact && bar.Width == 241, "Full clearance removes cap cleanly.");
-        Check(bar.TryAdaptTaskbarRingCap(194) && bar.TaskbarFitRingCap == 1, "Re-shrinks cleanly.");
+        Check(!bar.TryAdaptTaskbarRingCap(207) && bar.TaskbarFitRingCap == 0, "Expansion obeys 16px hysteresis.");
+        Check(bar.TryAdaptTaskbarRingCap(217) && bar.TaskbarFitRingCap == 1 && bar.Width == 201, "Sufficient clearance expands back one ring.");
+        Check(bar.TryAdaptTaskbarRingCap(264) && bar.TaskbarFitRingCap is null && !bar.TaskbarUltraCompact && bar.Width == ThreeRingDockWidth, "Full clearance removes cap cleanly.");
+        Check(bar.TryAdaptTaskbarRingCap(201) && bar.TaskbarFitRingCap == 1, "Re-shrinks cleanly.");
         bar.SetGlassExpandedForAcceptance(true);
         var expandedWidth = bar.Width;
-        Check(!bar.TryAdaptTaskbarRingCap(162) && bar.Width == expandedWidth, "Explicit +N expansion is never suppressed by gap cap.");
+        Check(!bar.TryAdaptTaskbarRingCap(169) && bar.Width == expandedWidth, "Explicit +N expansion is never suppressed by gap cap.");
         bar.SetGlassExpandedForAcceptance(false);
-        Check(bar.TryAdaptTaskbarRingCap(null) && bar.TaskbarFitRingCap is null && !bar.TaskbarUltraCompact && bar.Width == 241,
+        Check(bar.TryAdaptTaskbarRingCap(null) && bar.TaskbarFitRingCap is null && !bar.TaskbarUltraCompact && bar.Width == ThreeRingDockWidth,
             "Clearing the gap cap restores full rings.");
     }
 
@@ -158,13 +159,13 @@ internal static class TaskbarFreshSeatTests
         Set("_taskbarRowSample", (new Rectangle[] { new(row.Left, row.Top, 500, row.Height), tray }, Environment.TickCount64));
         Place();
         Check(bar.Visible && bar.EmbeddedInTaskbar && bar.TaskbarEmbedStatus == "embedded"
-            && bar.Width == 241 && !bar.TaskbarUltraCompact,
+            && bar.Width == ThreeRingDockWidth && !bar.TaskbarUltraCompact,
             "Open row embeds at full ring width.");
 
         bar.SetPluginMiniCards([]);
         Place();
         var smallerSeat = bar.ScreenBounds;
-        Check(smallerSeat.Width < 241, "Removing monitors creates a smaller confirmed bar.");
+        Check(smallerSeat.Width < ThreeRingDockWidth, "Removing monitors creates a smaller confirmed bar.");
         Set("_taskbarRowSample", ((Rectangle[]?)null, Environment.TickCount64));
         bar.SetPluginMiniCards(monitorCards);
         Place();
@@ -172,7 +173,7 @@ internal static class TaskbarFreshSeatTests
             "A content-driven expansion waits at the displayed size while the layout is unavailable.");
         Set("_taskbarRowSample", (new Rectangle[] { new(row.Left, row.Top, 500, row.Height), tray }, Environment.TickCount64));
         Place();
-        Check(bar.Visible && bar.NativeTaskbarParentVerified && bar.Width == 241,
+        Check(bar.Visible && bar.NativeTaskbarParentVerified && bar.Width == ThreeRingDockWidth,
             "The deferred expansion fits into the next confirmed layout.");
 
         // Crowded taskbar: leave zero clear gap anywhere in the row.
@@ -195,7 +196,7 @@ internal static class TaskbarFreshSeatTests
         Set("_taskbarRowSample", (new Rectangle[] { new(row.Left, row.Top, 500, row.Height), tray }, Environment.TickCount64));
         Place();
         Check(bar.Visible && bar.EmbeddedInTaskbar && bar.TaskbarEmbedStatus == "embedded"
-            && !bar.TaskbarUltraCompact && bar.TaskbarFitRingCap is null && bar.Width == 241,
+            && !bar.TaskbarUltraCompact && bar.TaskbarFitRingCap is null && bar.Width == ThreeRingDockWidth,
             "Reopened taskbar space restores rings seamlessly.");
 
         // Detach + refuse native SetParent on crowded row: stays in reserved row as overlay:crowded, never covers unreserved row.

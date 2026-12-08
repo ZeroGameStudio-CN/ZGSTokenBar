@@ -25,6 +25,7 @@ internal sealed record SystemUsageSnapshot(
     public double? MemoryPercent => SystemUsageMath.Percent(MemoryUsedBytes, MemoryTotalBytes);
     public double? NetworkReceiveBytesPerSecond { get; init; }
     public double? NetworkSendBytesPerSecond { get; init; }
+    public double? NetworkUtilizationPercent { get; init; }
     public int NetworkInterfaces { get; init; }
     public long? NetworkReceiveDeltaBytes { get; init; }
     public long? NetworkSendDeltaBytes { get; init; }
@@ -37,8 +38,11 @@ internal sealed record SystemUsageSnapshot(
     public ZGSTokenBar.Core.LiveOutputRate? CurrentLiveRate => LiveRate is { } live && DateTimeOffset.UtcNow >= live.CapturedAt
         && DateTimeOffset.UtcNow - live.CapturedAt <= TimeSpan.FromSeconds(15) ? live : null;
     public double? CurrentOutputRate => OutputRateCapturedAt is { } at && DateTimeOffset.UtcNow >= at && DateTimeOffset.UtcNow - at <= TimeSpan.FromSeconds(15) ? ObservedOutputTokensPerSecond : null;
-    public double? CurrentNetworkReceive => DateTimeOffset.UtcNow >= CapturedAt && DateTimeOffset.UtcNow - CapturedAt <= TimeSpan.FromSeconds(5) ? NetworkReceiveBytesPerSecond : null;
-    public double? CurrentNetworkSend => DateTimeOffset.UtcNow >= CapturedAt && DateTimeOffset.UtcNow - CapturedAt <= TimeSpan.FromSeconds(5) ? NetworkSendBytesPerSecond : null;
+    private bool NetworkSampleIsCurrent => DateTimeOffset.UtcNow >= CapturedAt
+        && DateTimeOffset.UtcNow - CapturedAt <= TimeSpan.FromSeconds(5);
+    public double? CurrentNetworkReceive => NetworkSampleIsCurrent ? NetworkReceiveBytesPerSecond : null;
+    public double? CurrentNetworkSend => NetworkSampleIsCurrent ? NetworkSendBytesPerSecond : null;
+    public double? CurrentNetworkUtilizationPercent => NetworkSampleIsCurrent ? NetworkUtilizationPercent : null;
     public double? DiskActivePercent { get; init; }
     public double? DiskReadBytesPerSecond { get; init; }
     public double? DiskWriteBytesPerSecond { get; init; }
@@ -455,6 +459,7 @@ internal sealed class SystemUsageSampler : IDisposable
         {
             NetworkReceiveBytesPerSecond = network.Received,
             NetworkSendBytesPerSecond = network.Sent,
+            NetworkUtilizationPercent = network.UtilizationPercent,
             NetworkInterfaces = network.Interfaces,
             NetworkReceiveDeltaBytes = network.ReceivedDelta,
             NetworkSendDeltaBytes = network.SentDelta,

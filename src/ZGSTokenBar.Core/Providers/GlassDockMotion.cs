@@ -12,7 +12,10 @@ public sealed record GlassDockInteraction(
     double? Cpu,
     double? Memory,
     double? Disk,
-    double? Gpu);
+    double? Gpu)
+{
+    public double? Network { get; init; }
+}
 
 /// <summary>
 /// Pure-geometry 60 FPS motion controller for GlassDock pill width, chip glides, ring
@@ -55,7 +58,10 @@ public sealed class GlassDockMotion
         double? Cpu = null,
         double? Memory = null,
         double? Disk = null,
-        double? Gpu = null);
+        double? Gpu = null)
+    {
+        public double? Network { get; init; }
+    }
 
     private sealed class RingTrack
     {
@@ -114,6 +120,7 @@ public sealed class GlassDockMotion
     private ScalarTween? _memoryTween;
     private ScalarTween? _diskTween;
     private ScalarTween? _gpuTween;
+    private ScalarTween? _networkTween;
     private bool _initialized;
     private bool _layoutAnimating;
     private long _startTick;
@@ -144,6 +151,7 @@ public sealed class GlassDockMotion
         _memoryTween = null;
         _diskTween = null;
         _gpuTween = null;
+        _networkTween = null;
         _initialized = false;
         _layoutAnimating = false;
         IsAnimating = false;
@@ -289,6 +297,7 @@ public sealed class GlassDockMotion
         var memory = AdvanceScalarTween(ref _memoryTween, interaction?.Memory, nowTick, animate, threshold: 3.0, ref anyMetricAnimating);
         var disk = AdvanceScalarTween(ref _diskTween, interaction?.Disk, nowTick, animate, threshold: 3.0, ref anyMetricAnimating);
         var gpu = AdvanceScalarTween(ref _gpuTween, interaction?.Gpu, nowTick, animate, threshold: 3.0, ref anyMetricAnimating);
+        var network = AdvanceScalarTween(ref _networkTween, interaction?.Network, nowTick, animate, threshold: 3.0, ref anyMetricAnimating);
 
         var anyHoverAnimating = false;
         var chipHover = AdvanceHover(ChipHoverKey, interaction?.ChipHovered == true, nowTick, animate, ref anyHoverAnimating);
@@ -312,7 +321,8 @@ public sealed class GlassDockMotion
             cpu,
             memory,
             disk,
-            gpu);
+            gpu,
+            network);
     }
 
     private Frame BuildFrame(
@@ -329,7 +339,8 @@ public sealed class GlassDockMotion
         double? cpu,
         double? memory,
         double? disk,
-        double? gpu)
+        double? gpu,
+        double? network)
     {
         _currentWidth = _layoutAnimating ? Lerp(_fromWidth, _toWidth, layoutEased) : _toWidth;
         var chipBounds = _layoutAnimating ? InterpolateChip(layoutEased) : _toChip;
@@ -390,7 +401,10 @@ public sealed class GlassDockMotion
             cpu,
             memory,
             disk,
-            gpu);
+            gpu)
+        {
+            Network = network,
+        };
     }
 
     private bool UpdateRingValueTweens(long nowTick, bool animate)

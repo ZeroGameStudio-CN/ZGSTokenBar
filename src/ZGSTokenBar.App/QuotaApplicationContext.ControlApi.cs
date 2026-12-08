@@ -273,6 +273,7 @@ internal sealed partial class QuotaApplicationContext
                 ToolsSessionCount = _bar.LiveMetrics.LiveRate?.Tools ?? 0,
                 NetworkReceiveBytesPerSecond = _bar.LiveMetrics.CurrentNetworkReceive,
                 NetworkSendBytesPerSecond = _bar.LiveMetrics.CurrentNetworkSend,
+                NetworkUtilizationPercent = _bar.LiveMetrics.CurrentNetworkUtilizationPercent,
                 NetworkCapturedAt = _bar.LiveMetrics.CapturedAt,
                 NetworkInterfaceCount = _bar.LiveMetrics.NetworkInterfaces,
                 NetworkReceivedTotalBytes = _bar.LiveMetrics.NetworkHistory?.ReceivedBytes,

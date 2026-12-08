@@ -93,8 +93,8 @@ public static class GlassDockLayout
     public const int DividerGap = 9;
     public const int MonitorSize = 22;
     public const int ModuleGap = 4;
-    public const int MetricsWidth = 28;
-    public const int MetricsRows = 4;
+    public const int MetricCount = 5;
+    public const int MetricsWidth = MetricCount * 7;
     /// <summary>Narrow column: the widest rate ("88.8K") with "tok/s" under it.</summary>
     public const int RateWidth = 32;
     private const int MetricsClusterWidth = MetricsWidth + ModuleGap + RateWidth;
@@ -118,7 +118,7 @@ public static class GlassDockLayout
     private static Rectangle MonitorBounds(int left) => new(left, (Height - MonitorSize) / 2, MonitorSize, MonitorSize);
     private static int MonitorSpace(bool visible) => visible ? MonitorSize + ModuleGap : 0;
 
-    /// <summary>CPU / RAM / I/O / GPU rows, matching the four metrics of the classic system card.</summary>
+    /// <summary>CPU, RAM, disk, GPU and network columns.</summary>
     public static Rectangle BarsBoundsFor(int width) => new(
         width - PadRight - MetricsClusterWidth,
         (Height - 32) / 2,
@@ -127,7 +127,7 @@ public static class GlassDockLayout
 
     public static Rectangle BarsBounds => BarsBoundsFor(Width);
 
-    /// <summary>The tok/s line occupies the same vertical span as the four system rows, to their right.</summary>
+    /// <summary>The tok/s readout occupies the same vertical span as the system columns, to their right.</summary>
     public static Rectangle RateBoundsFor(int width)
     {
         var bars = BarsBoundsFor(width);

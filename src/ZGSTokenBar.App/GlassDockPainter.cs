@@ -67,6 +67,7 @@ internal sealed record GlassDockScene(
     /// it throws; returning true marks the fault handled so one bad ring never blanks the dock.
     /// </summary>
     public Func<string, Exception?, bool>? ItemPainted { get; init; }
+    public double? Network { get; init; }
     public bool IntakeHovered { get; init; }
     public int? IntakeProcessingCount { get; init; }
     public bool IntakeServiceConfigured { get; init; }
@@ -887,10 +888,11 @@ internal static class GlassDockPainter
         DrawCentered(graphics, label, font, text, rect);
     }
 
-    /// <summary>Four compact vertical micro-bars: CPU (C), RAM (M), Disk I/O (D), GPU (G).</summary>
+    /// <summary>Compact vertical bars for CPU (C), RAM (M), disk (D), GPU (G) and network (N).</summary>
     private static void DrawMetrics(Graphics graphics, Rectangle bounds, GlassDockScene scene)
     {
-        (string Label, double? Value)[] columns = [("C", scene.Cpu), ("M", scene.Memory), ("D", scene.Disk), ("G", scene.Gpu)];
+        (string Label, double? Value)[] columns =
+            [("C", scene.Cpu), ("M", scene.Memory), ("D", scene.Disk), ("G", scene.Gpu), ("N", scene.Network)];
         var colWidth = bounds.Width / (float)columns.Length;
         const float barWidth = 4.2f;
         var barTop = bounds.Y + 1f;
@@ -899,6 +901,7 @@ internal static class GlassDockPainter
         var labelHeight = Math.Max(7f, bounds.Bottom - labelTop);
         var labelFont = CachedFont(7f, FontStyle.Bold);
         using var labelBrush = new SolidBrush(Muted(scene.Light));
+        using var unavailableNetworkLabel = scene.Network is null ? new SolidBrush(labelBrush.Color.WithAlpha(110)) : null;
         using var trackBrush = new SolidBrush(scene.Light ? UiPalette.Slate900.WithAlpha(36) : Color.FromArgb(44, 255, 255, 255));
         var format = MetricColumnLabelFormat();
         for (var index = 0; index < columns.Length; index++)
@@ -914,13 +917,14 @@ internal static class GlassDockPainter
                 using var ink = new SolidBrush(LoadColor(value, scene.Light));
                 graphics.FillRoundedRectangle(ink, fill, barWidth / 2f);
             }
-            graphics.DrawString(columns[index].Label, labelFont, labelBrush,
+            var label = columns[index].Label;
+            graphics.DrawString(label, labelFont, label == "N" ? unavailableNetworkLabel ?? labelBrush : labelBrush,
                 new RectangleF(colX - 1f, labelTop, colWidth + 2f, labelHeight), format);
         }
     }
 
     /// <summary>
-    /// tok/s in the narrow column beside the system rows. The number is centred on the four rows,
+    /// tok/s in the narrow column beside the system bars. The number is centred on the bars,
     /// and the unit sits under it, so the column stays the width of the number.
     /// The displayed total sums recorded response rates for the active sessions.
     /// </summary>

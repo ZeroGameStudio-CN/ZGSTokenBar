@@ -121,6 +121,7 @@ public sealed record WindowInspection(
     public int ToolsSessionCount { get; init; }
     public double? NetworkReceiveBytesPerSecond { get; init; }
     public double? NetworkSendBytesPerSecond { get; init; }
+    public double? NetworkUtilizationPercent { get; init; }
     public DateTimeOffset? NetworkCapturedAt { get; init; }
     public int NetworkInterfaceCount { get; init; }
     public long? NetworkReceivedTotalBytes { get; init; }

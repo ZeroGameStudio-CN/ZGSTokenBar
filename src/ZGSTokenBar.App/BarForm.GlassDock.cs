@@ -500,7 +500,10 @@ internal sealed partial class BarForm
             _systemUsage.CpuPercent,
             _systemUsage.MemoryPercent,
             _systemUsage.DiskActivePercent,
-            _systemUsage.GpuPercent);
+            _systemUsage.GpuPercent)
+        {
+            Network = _systemUsage.CurrentNetworkUtilizationPercent,
+        };
         var motion = _glassMotion.Update(plan, nowTick, animateDock, interaction);
         _cardBounds.Clear();
         _taskbarWindowBounds.Clear();
@@ -600,6 +603,7 @@ internal sealed partial class BarForm
             rateHovered)
         {
             ItemPainted = GlassItemPainted,
+            Network = motion.Network,
             IntakeHovered = intakeHovered,
             IntakeProcessingCount = DisplayedIntakeProcessingCount,
             IntakeServiceConfigured = _intakeServiceConfigured,

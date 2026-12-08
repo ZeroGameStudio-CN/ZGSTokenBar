@@ -122,19 +122,37 @@ internal static class LiveMetricTests
         CodexSessionInstanceMapping(at);
         NetworkHistory(at);
         var network = new NetworkUsageSampler();
-        Check(network.Observe([new("a", 1000, 2000)], 1).Received is null, "Network needs a baseline.");
-        var rate = network.Observe([new("a", 3000, 3000)], 3);
-        Check(rate.Received == 1000 && rate.Sent == 500 && rate.ReceivedDelta == 2000 && rate.SentDelta == 1000, "Network uses monotonic elapsed time and byte counter deltas.");
-        Check(network.Observe([new("b", 900000, 900000)], 4).Received is null, "A new interface does not produce a phantom spike.");
-        Check(network.Observe([new("b", 1, 1)], 5).Sent is null, "Network reset is unavailable.");
-        Check(network.Observe(null, 6).Received is null, "Failed network reads clear the baseline.");
+        Check(network.Observe([new("a", 1000, 2000, 16_000)], 1) is { Received: null, UtilizationPercent: null },
+            "Network rates and utilization need a baseline.");
+        var rate = network.Observe([new("a", 3000, 3000, 16_000)], 3);
+        Check(rate.Received == 1000 && rate.Sent == 500 && rate.ReceivedDelta == 2000 && rate.SentDelta == 1000,
+            "Network uses monotonic elapsed time and byte counter deltas.");
+        Check(rate.UtilizationPercent == 50, "Network converts bytes to bits and uses the higher direction.");
+        Check(network.Observe([new("b", 900000, 900000, 8_000)], 4) is { Received: null, UtilizationPercent: null },
+            "A new interface does not produce a phantom spike.");
+        Check(network.Observe([new("b", 1, 1, 8_000)], 5) is { Sent: null, UtilizationPercent: null },
+            "Network reset is unavailable.");
+        Check(network.Observe([new("b", 2, 2)], 6) is { Sent: 1, UtilizationPercent: null },
+            "Unknown link speed leaves utilization unavailable while throughput is measured.");
+        Check(network.Observe(null, 7).Received is null, "Failed network reads clear the baseline.");
+        network.Observe([new("fast", 0, 0, 80_000), new("slow", 0, 0, 8_000), new("unknown", 0, 0)], 8);
+        NetworkCounter[] links = [new("fast", 6000, 3000, 80_000), new("slow", 200, 800, 8_000), new("unknown", 38_000, 0)];
+        Check(network.Observe(links, 9) is { Received: 44_200, Sent: 3_800, UtilizationPercent: 80 },
+            "Network uses the busiest link share, including upload, and retains all throughput totals.");
+        Check(network.Observe(links, 10).UtilizationPercent == 0, "A valid idle link measures zero utilization.");
+        links[1] = links[1] with { Sent = 2800 };
+        Check(network.Observe(links, 11).UtilizationPercent == 100, "Link utilization is capped at 100 percent.");
         Check(NetworkUsageSampler.Compact(1024) == "1K" && NetworkUsageSampler.Compact(null) == "—", "Compact units retain unavailable state.");
         Check(TaskbarMiniLayoutMath.AreaWidth(104, true, MiniAreaIds.LiveMetrics)
                 < TaskbarMiniLayoutMath.AreaWidth(104, false, MiniAreaIds.LiveMetrics) * .6,
             "Collapsing rates saves meaningful width even when the expanded module is already compact.");
         var snapshot = new SystemUsageSnapshot(1, 2, 3, 5, 1, null, 0, 4, at.AddMinutes(-1))
-        { NetworkReceiveBytesPerSecond = 100, ObservedOutputTokensPerSecond = 30, OutputRateCapturedAt = at.AddMinutes(-1) };
-        Check(snapshot.CurrentOutputRate is null && snapshot.CurrentNetworkReceive is null, "Stale display values expire.");
+        {
+            NetworkReceiveBytesPerSecond = 100, NetworkUtilizationPercent = 68,
+            ObservedOutputTokensPerSecond = 30, OutputRateCapturedAt = at.AddMinutes(-1),
+        };
+        Check(snapshot.CurrentOutputRate is null && snapshot.CurrentNetworkReceive is null
+            && snapshot.CurrentNetworkUtilizationPercent is null, "Stale display values expire.");
         // Earlier reader/process fixtures may take longer than the display's 15-second TTL on CI.
         // A fresh-display assertion needs its own timestamp, not the suite's initial clock sample.
         var displayAt = DateTimeOffset.UtcNow;
@@ -614,7 +632,11 @@ internal static class LiveMetricTests
             var original = form.GetMiniAreaStates().Single(area => area.AreaId == MiniAreaIds.SystemMetrics);
             form.SetCodexTokenUsage(new CodexTokenUsageSummary(1000, 642203161989, 12, at));
             form.SetSystemUsage(new SystemUsageSnapshot(34, 32UL << 30, 32UL << 30, 64UL << 30, 12, "3D", 2, 16, at)
-            { DiskActivePercent = 22, NetworkReceiveBytesPerSecond = 12.5 * 1024 * 1024, NetworkSendBytesPerSecond = 128 * 1024, NetworkInterfaces = 1, NetworkHistory = new(at.AddDays(-2), 32_000_000_000, 12_000_000_000, at, false) });
+            {
+                DiskActivePercent = 22, NetworkUtilizationPercent = 68,
+                NetworkReceiveBytesPerSecond = 12.5 * 1024 * 1024, NetworkSendBytesPerSecond = 128 * 1024, NetworkInterfaces = 1,
+                NetworkHistory = new(at.AddDays(-2), 32_000_000_000, 12_000_000_000, at, false),
+            });
             form.SetLiveOutputRate(new(at, 53.2, 33.2, 20, 2, 1, 4, 0) { RecordedAt = at });
             Check(form.GetMiniAreaStates().Single(area => area.AreaId == MiniAreaIds.SystemMetrics) == original,
                 "Live readouts cannot change the CPU area's saved layout.");

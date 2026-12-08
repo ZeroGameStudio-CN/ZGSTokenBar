@@ -513,7 +513,9 @@ public static class UsageProviderFixtureTests
         Check(bounded.Slots.Count == 5 && bounded.Slots[^1].Chip, "overflow chip is laid out");
         Check(bounded.Slots.All(slot => slot.Bounds.Right <= GlassDockLayout.SystemLeft - GlassDockLayout.DividerGap), "rings stay left of the system cluster");
         Check(bounded.Slots.Where(slot => !slot.Chip).All(slot => slot.Bounds.Width <= GlassDockLayout.RingSize + 4) && GlassDockLayout.WidthFor(4, false) - GlassDockLayout.WidthFor(3, false) == GlassDockLayout.ItemWidth + GlassDockLayout.RingGap, "percent sits inside the ring so N rings take about N ring widths");
-        Check(GlassDockLayout.BarsBounds.Height >= GlassDockLayout.MetricsRows * 7 && GlassDockLayout.RateBounds.Left >= GlassDockLayout.BarsBounds.Right, "four labelled system rows sit before the tok/s readout");
+        Check(GlassDockLayout.BarsBounds is { Width: 35, Height: 32 }
+            && GlassDockLayout.RateBounds.Left - GlassDockLayout.BarsBounds.Right == GlassDockLayout.ModuleGap,
+            "five vertical system bars keep the original column spacing before the tok/s readout");
         var limited = GlassDockLayout.Plan(many, 2);
         Check(limited.Visible.Count == 2 && limited.OverflowCount == 10 && limited.Width == GlassDockLayout.WidthFor(2, true), "ring limit is configurable");
         var expanded = GlassDockLayout.PlanExpanded(many);
@@ -525,22 +527,22 @@ public static class UsageProviderFixtureTests
             && expanded.Slots[^1].Bounds.Left > expanded.Slots[^2].Bounds.Right,
             "expanding keeps the collapsed rings in place and moves the collapse chip to the far right");
         var zeroCapped = GlassDockLayout.PlanWithRingCap(many, 0, showIntake: true, showRouter: true);
-        Check(zeroCapped.Visible.Count == 0 && zeroCapped.OverflowCount == 12 && !zeroCapped.OverflowUrgent && zeroCapped.Width == 162,
+        Check(zeroCapped.Visible.Count == 0 && zeroCapped.OverflowCount == 12 && !zeroCapped.OverflowUrgent && zeroCapped.Width == 169,
             "zero ring cap folds every ring into the overflow chip while keeping monitors");
         var urgentZero = GlassDockLayout.PlanWithRingCap(many.Select((ring, i) => i == 11 ? ring with { RemainingPercent = 5 } : ring).ToArray(), 0, showIntake: true, showRouter: true);
         Check(urgentZero.OverflowUrgent && GlassDockLayout.PlanWithRingCap([], 0, showIntake: true, showRouter: true) is { Visible.Count: 0, OverflowCount: 0, Slots.Count: 0 },
             "zero ring cap keeps urgency for hidden low-quota rings and leaves empty input chipless");
         var four = many.Take(4).ToArray();
-        Check(GlassDockLayout.FitRingCap(four, 4, 277, showIntake: true, showRouter: true) is null, "fitting returns null when unconstrained width fits");
-        Check(GlassDockLayout.FitRingCap(four, 4, 276, showIntake: true, showRouter: true) == 3, "tight gap reduces 4 unchipped rings (277) to 3 chipped (266)");
-        Check(GlassDockLayout.FitRingCap(four, 4, 230, showIntake: true, showRouter: true) == 2
-            && GlassDockLayout.FitRingCap(four, 4, 200, showIntake: true, showRouter: true) == 1
-            && GlassDockLayout.FitRingCap(four, 4, 162, showIntake: true, showRouter: true) == 0
-            && GlassDockLayout.FitRingCap(four, 4, 161, showIntake: true, showRouter: true) == -1,
+        Check(GlassDockLayout.FitRingCap(four, 4, 284, showIntake: true, showRouter: true) is null, "fitting returns null when unconstrained width fits");
+        Check(GlassDockLayout.FitRingCap(four, 4, 283, showIntake: true, showRouter: true) == 3, "tight gap reduces 4 unchipped rings (284) to 3 chipped (273)");
+        Check(GlassDockLayout.FitRingCap(four, 4, 237, showIntake: true, showRouter: true) == 2
+            && GlassDockLayout.FitRingCap(four, 4, 207, showIntake: true, showRouter: true) == 1
+            && GlassDockLayout.FitRingCap(four, 4, 169, showIntake: true, showRouter: true) == 0
+            && GlassDockLayout.FitRingCap(four, 4, 168, showIntake: true, showRouter: true) == -1,
             "ring cap steps cleanly down through 2, 1, 0 and reports -1 below minimum width");
         var three = many.Take(3).ToArray();
-        Check(GlassDockLayout.FitRingCap(three, 4, 240, showIntake: true, showRouter: true) == 2,
-            "fitting considers overflow chip width when stepping 3 unchipped rings (241) down to 2 chipped (230)");
+        Check(GlassDockLayout.FitRingCap(three, 4, 247, showIntake: true, showRouter: true) == 2,
+            "fitting considers overflow chip width when stepping 3 unchipped rings (248) down to 2 chipped (237)");
         var ultra = GlassDockLayout.PlanUltraCompact(many);
         Check(ultra.UltraCompact && ultra.Width == GlassDockLayout.UltraCompactWidth && ultra.Visible.Count == 0
             && ultra.OverflowCount == many.Length && ultra.Slots.Count == 1 && ultra.Slots[0].Chip
