@@ -719,8 +719,10 @@ utilization. Each adapter's higher receive or send rate is compared with its
 reported link speed. `window inspect --json` exposes `networkUtilizationPercent`
 as 0–100 or null when unavailable.
 
-Right-click a Dock block to move it left or right and save its position. The
-account rings and their overflow chip move together. `mini status --json`
+Left-drag a Dock block across its neighbor and release over the bar to save its
+position. Drag the background to move the whole bar. The right-click menu also
+moves blocks left or right. The account rings and their overflow chip move
+together. `mini status --json`
 returns the visible `dockBlocks` with logical bounds. Use `mini move rate accounts --json`
 to put the rate before the account block.
 

@@ -328,7 +328,7 @@ internal sealed partial class BarForm
         var items = BuildGlassItems().Where(item => !_hiddenDockItems.Contains(item.Id) && !_hiddenDockItems.Contains(item.Ring.ProviderId)
             && (item.Card is not { Provider: ProviderKind.Codex, IsService: false } account
                 || _codexDockVisibleTiers.Contains(CodexDockTierFilter.Category(account.Badge)))).ToArray();
-        var interacting = !_renderOnly && (_popoverPinned || _taskbarDragging
+        var interacting = !_renderOnly && (_popoverPinned || _taskbarDragging || _dockBlockDrag is not null
             || _quotaPopover is { Visible: true } || _pluginPopover is { Visible: true }
             || _systemUsagePopover is { Visible: true } || _codexAccountsPopover is { Visible: true }
             || _overflowMenu is { Visible: true } || _glassMenu is { Visible: true }
@@ -619,6 +619,7 @@ internal sealed partial class BarForm
             IntakeHover = animateDock ? motion.IntakeHover : null,
             SystemHover = animateDock ? motion.SystemHover : null,
             RateHover = animateDock ? motion.RateHover : null,
+            BlockDropGuideX = _dockBlockDrag?.Drop?.GuideX,
         };
         _glassFailedThisPaint.Clear();
         GlassDockPainter.Draw(graphics, scene, _badgeFont);
