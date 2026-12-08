@@ -48,6 +48,32 @@ public sealed record GlassDockRing(
 /// <summary>A dock slot: a ring or the +N/collapse chip.</summary>
 public readonly record struct GlassDockSlot(Rectangle Bounds, bool Chip);
 
+public static class GlassDockBlockIds
+{
+    public const string Accounts = "accounts";
+    public const string Router = "router";
+    public const string Intake = "intake";
+    public const string System = "system";
+    public const string Rate = "rate";
+
+    public static IReadOnlyList<string> DefaultOrder { get; } =
+        Array.AsReadOnly(new[] { Accounts, Router, Intake, System, Rate });
+
+    public static string[] Normalize(IEnumerable<string>? order) => (order ?? [])
+        .Where(DefaultOrder.Contains)
+        .Concat(DefaultOrder)
+        .Distinct(StringComparer.Ordinal)
+        .ToArray();
+}
+
+public readonly record struct GlassDockBlock(string Id, Rectangle Bounds, bool FollowsAccounts)
+{
+    public RectangleF AtWidth(float widthDelta) =>
+        new(Bounds.X + (FollowsAccounts ? widthDelta : 0), Bounds.Y,
+            Id == GlassDockBlockIds.Accounts ? Math.Max(0, Bounds.Width + widthDelta) : Bounds.Width,
+            Bounds.Height);
+}
+
 public sealed record GlassDockPlan(
     IReadOnlyList<GlassDockRing> Visible,
     int OverflowCount,
@@ -59,6 +85,18 @@ public sealed record GlassDockPlan(
     public Rectangle RouterBounds { get; init; }
     public Rectangle IntakeBounds { get; init; }
     public bool UltraCompact { get; init; }
+    public IReadOnlyList<GlassDockBlock> Blocks { get; init; } = [];
+    public float? DividerX { get; init; }
+    public bool DividerFollowsAccounts { get; init; }
+
+    public RectangleF BlockBounds(string id, float widthDelta = 0)
+    {
+        foreach (var block in Blocks)
+        {
+            if (block.Id == id) return block.AtWidth(widthDelta);
+        }
+        return RectangleF.Empty;
+    }
 }
 
 public sealed record GlassDockAccountLine(
@@ -191,18 +229,18 @@ public static class GlassDockLayout
     }
 
     public static GlassDockPlan Plan(IReadOnlyList<GlassDockRing> rings, int maxVisible = MaxVisibleRings,
-        bool showIntake = false, bool showRouter = true)
+        bool showIntake = false, bool showRouter = true, IReadOnlyList<string>? blockOrder = null)
     {
         var limit = VisibleCapacity(maxVisible);
         var (visible, hidden) = SelectPrimaryAndOverflow(Order(rings), limit);
         var urgent = hidden.Any(ring => ring.Warn || ring.RemainingPercent is < 20);
-        return WithMonitors(new GlassDockPlan(
+        return PlaceBlocks(new GlassDockPlan(
             visible,
             hidden.Length,
             urgent,
             WidthFor(visible.Length, hidden.Length > 0),
             Height,
-            Slots(visible.Length, hidden.Length > 0)), showIntake, showRouter);
+            Slots(visible.Length, hidden.Length > 0)), showIntake, showRouter, blockOrder);
     }
 
     /// <summary>
@@ -210,19 +248,19 @@ public static class GlassDockLayout
     /// folds into the overflow chip while keeping attention indicators and right-side monitors.
     /// </summary>
     public static GlassDockPlan PlanWithRingCap(IReadOnlyList<GlassDockRing> rings, int ringCap,
-        bool showIntake = false, bool showRouter = true)
+        bool showIntake = false, bool showRouter = true, IReadOnlyList<string>? blockOrder = null)
     {
-        if (ringCap > 0) return Plan(rings, ringCap, showIntake, showRouter);
+        if (ringCap > 0) return Plan(rings, ringCap, showIntake, showRouter, blockOrder);
         var ordered = Order(rings);
         var urgent = ordered.Any(ring => ring.Warn || ring.RemainingPercent is < 20);
         var overflow = ordered.Length > 0;
-        return WithMonitors(new GlassDockPlan(
+        return PlaceBlocks(new GlassDockPlan(
             [],
             ordered.Length,
             urgent,
             WidthFor(0, overflow),
             Height,
-            Slots(0, overflow)), showIntake, showRouter);
+            Slots(0, overflow)), showIntake, showRouter, blockOrder);
     }
 
     /// <summary>
@@ -250,13 +288,13 @@ public static class GlassDockLayout
     /// <summary>
     /// Minimal dock tier showing only the +N overflow chip (when accounts exist) and live tok/s rate.
     /// </summary>
-    public static GlassDockPlan PlanUltraCompact(IReadOnlyList<GlassDockRing> rings)
+    public static GlassDockPlan PlanUltraCompact(IReadOnlyList<GlassDockRing> rings, IReadOnlyList<string>? blockOrder = null)
     {
         var ordered = Order(rings);
         var overflow = ordered.Length > 0;
         var urgent = ordered.Any(ring => ring.Warn || ring.RemainingPercent is < 20);
         var width = overflow ? UltraCompactWidth : PadLeft + RateWidth + PadRight;
-        return new GlassDockPlan(
+        return PlaceBlocks(new GlassDockPlan(
             [],
             ordered.Length,
             urgent,
@@ -265,7 +303,7 @@ public static class GlassDockLayout
             Slots(0, overflow))
         {
             UltraCompact = true,
-        };
+        }, showIntake: false, showRouter: false, blockOrder);
     }
 
     /// <summary>
@@ -273,13 +311,13 @@ public static class GlassDockLayout
     /// positions, the overflow rings follow, and the collapse chip sits at the far right end.
     /// </summary>
     public static GlassDockPlan PlanExpanded(IReadOnlyList<GlassDockRing> rings, int maxVisible = MaxVisibleRings,
-        bool showIntake = false, bool showRouter = true)
+        bool showIntake = false, bool showRouter = true, IReadOnlyList<string>? blockOrder = null)
     {
         var limit = VisibleCapacity(maxVisible);
         var (visible, hidden) = SelectPrimaryAndOverflow(Order(rings), limit);
         var ordered = visible.Concat(hidden).ToArray();
         var slots = ExpandedSlots(ordered.Length, out var width);
-        return WithMonitors(new GlassDockPlan(ordered, 0, false, width, Height, slots), showIntake, showRouter);
+        return PlaceBlocks(new GlassDockPlan(ordered, 0, false, width, Height, slots), showIntake, showRouter, blockOrder);
     }
 
     private static (GlassDockRing[] Visible, GlassDockRing[] Hidden) SelectPrimaryAndOverflow(GlassDockRing[] ordered, int limit)
@@ -323,15 +361,74 @@ public static class GlassDockLayout
         return (visible.ToArray(), overflowActive.ToArray());
     }
 
-    private static GlassDockPlan WithMonitors(GlassDockPlan plan, bool showIntake, bool showRouter)
+    private static GlassDockPlan PlaceBlocks(
+        GlassDockPlan plan, bool showIntake, bool showRouter, IReadOnlyList<string>? blockOrder)
     {
-        var width = plan.Width - MonitorSpace(true) + MonitorSpace(showRouter) + MonitorSpace(showIntake);
-        var left = SystemLeftFor(width, showIntake, showRouter);
+        const int readoutHeight = 32;
+        var order = blockOrder is { Count: > 0 } ? GlassDockBlockIds.Normalize(blockOrder) : GlassDockBlockIds.DefaultOrder;
+        var blocks = new List<GlassDockBlock>(order.Count);
+        var accountsWidth = plan.Slots.Count > 0 ? plan.Slots[^1].Bounds.Right - PadLeft : 0;
+        var x = PadLeft;
+        var accountsLeft = PadLeft;
+        var accountsPlaced = false;
+        var router = Rectangle.Empty;
+        var intake = Rectangle.Empty;
+        float? divider = null;
+        var dividerFollowsAccounts = false;
+        foreach (var id in order)
+        {
+            var size = id switch
+            {
+                GlassDockBlockIds.Accounts => new Size(accountsWidth, Height),
+                GlassDockBlockIds.Router when showRouter => new Size(MonitorSize, MonitorSize),
+                GlassDockBlockIds.Intake when showIntake => new Size(MonitorSize, MonitorSize),
+                GlassDockBlockIds.System when !plan.UltraCompact => new Size(MetricsWidth, readoutHeight),
+                GlassDockBlockIds.Rate => new Size(RateWidth, readoutHeight),
+                _ => Size.Empty,
+            };
+            if (size.Height == 0) continue;
+
+            var isAccounts = id == GlassDockBlockIds.Accounts;
+            if (blocks.Count > 0)
+            {
+                if (isAccounts || blocks.Count == 1 && accountsPlaced)
+                {
+                    if (!plan.UltraCompact || accountsWidth > 0)
+                    {
+                        divider = x + DividerGap / 2f;
+                        dividerFollowsAccounts = accountsPlaced;
+                        x += DividerGap;
+                    }
+                }
+                else
+                {
+                    x += ModuleGap;
+                }
+            }
+
+            var bounds = new Rectangle(x, (Height - size.Height) / 2, size.Width, size.Height);
+            blocks.Add(new GlassDockBlock(id, bounds, accountsPlaced));
+            if (isAccounts)
+            {
+                accountsLeft = x;
+                accountsPlaced = true;
+            }
+            else if (id == GlassDockBlockIds.Router) router = bounds;
+            else if (id == GlassDockBlockIds.Intake) intake = bounds;
+            x += size.Width;
+        }
+
+        var slotOffset = accountsLeft - PadLeft;
         return plan with
         {
-            Width = width,
-            RouterBounds = showRouter ? MonitorBounds(left) : Rectangle.Empty,
-            IntakeBounds = showIntake ? MonitorBounds(left + MonitorSpace(showRouter)) : Rectangle.Empty,
+            Width = x + PadRight,
+            Slots = slotOffset == 0 ? plan.Slots : plan.Slots.Select(slot =>
+                slot with { Bounds = new Rectangle(slot.Bounds.X + slotOffset, slot.Bounds.Y, slot.Bounds.Width, slot.Bounds.Height) }).ToArray(),
+            RouterBounds = router,
+            IntakeBounds = intake,
+            Blocks = blocks,
+            DividerX = divider,
+            DividerFollowsAccounts = dividerFollowsAccounts,
         };
     }
 

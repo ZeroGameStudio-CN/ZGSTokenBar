@@ -37,6 +37,7 @@ public sealed class AppSettings
     public bool MiniProviderAreaCollapsed { get; set; }
     public Dictionary<string, MiniAreaLayout> MiniAreaLayouts { get; set; } = new(StringComparer.Ordinal);
     public string[] MiniAreaOrder { get; set; } = [];
+    public string[] DockBlockOrder { get; set; } = [];
     /// <summary>Custom display order of provider tabs in the conversation/usage popover ("All" is always first).</summary>
     public string[] UsageProviderOrder { get; set; } = [];
     /// <summary>Bar rings the user hid from the dock (provider id or Codex/Claude card key).</summary>
@@ -272,6 +273,7 @@ public sealed class AppSettings
             .Where(IsPluginId)
             .Distinct(StringComparer.Ordinal)
             .ToArray();
+        DockBlockOrder = GlassDockBlockIds.Normalize(DockBlockOrder);
         UsageProviderOrder = CopyUsageProviderOrder(UsageProviderOrder);
         MiniProviderAreaCollapsed = false;
         AiGatewayMiniCollapsed = false;
@@ -362,6 +364,7 @@ public sealed class AppSettings
     {
         MiniAreaLayouts = CopyMiniAreaLayouts(source.MiniAreaLayouts);
         MiniAreaOrder = CopyMiniAreaOrder(source.MiniAreaOrder);
+        DockBlockOrder = GlassDockBlockIds.Normalize(source.DockBlockOrder);
     }
 
     public static Dictionary<string, MiniAreaLayout> CopyMiniAreaLayouts(

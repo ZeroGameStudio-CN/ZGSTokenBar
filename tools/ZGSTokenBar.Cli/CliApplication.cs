@@ -363,7 +363,8 @@ internal static partial class CliApplication
         var area = areaId is null
             ? null
             : current.Areas.FirstOrDefault(item => string.Equals(item.AreaId, areaId, StringComparison.Ordinal));
-        if (areaId is not null && area is null)
+        var movingDockBlock = subcommand == "move" && current.DockBlocks.Any(block => block.BlockId == areaId);
+        if (areaId is not null && area is null && !movingDockBlock)
         {
             CliOutput.Write(
                 options.Json,
@@ -372,8 +373,9 @@ internal static partial class CliApplication
                 new("area_not_found", "Mini area was not found."));
             return 4;
         }
-        if (beforeAreaId is not null
-            && !current.Areas.Any(item => string.Equals(item.AreaId, beforeAreaId, StringComparison.Ordinal)))
+        if (beforeAreaId is not null && !(movingDockBlock
+            ? current.DockBlocks.Any(block => block.BlockId == beforeAreaId)
+            : current.Areas.Any(item => string.Equals(item.AreaId, beforeAreaId, StringComparison.Ordinal))))
         {
             CliOutput.Write(
                 options.Json,

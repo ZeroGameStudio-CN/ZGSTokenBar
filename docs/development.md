@@ -714,10 +714,15 @@ user settings remain intact. `window inspect --json` includes the sixty-second r
 separate three-second estimate window, recorded response timestamp, recorded/estimated rates, generating/tools counts and existing module and
 data identity checks.
 
-The taskbar's `N` bar before `tok/s` estimates the busiest adapter's link
+The taskbar's `N` bar estimates the busiest adapter's link
 utilization. Each adapter's higher receive or send rate is compared with its
 reported link speed. `window inspect --json` exposes `networkUtilizationPercent`
 as 0–100 or null when unavailable.
+
+Right-click a Dock block to move it left or right and save its position. The
+account rings and their overflow chip move together. `mini status --json`
+returns the visible `dockBlocks` with logical bounds. Use `mini move rate accounts --json`
+to put the rate before the account block.
 
 The rate hover's Totals block shows cumulative receive/send/combined bytes beside
 the existing Token total. Network totals start with the first valid observed

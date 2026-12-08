@@ -22,7 +22,10 @@ internal sealed partial class QuotaApplicationContext
                 ToUiBounds(_bar.Bounds),
                 $"{_bar.Left},{_bar.Top}",
                 _uiRevision,
-                _bar.GetMiniAreaStates()),
+                _bar.GetMiniAreaStates())
+            {
+                DockBlocks = _bar.GetDockBlockStates(),
+            },
             cancellationToken));
 
     public ValueTask<MiniMutationResult> SetMiniCollapsedAsync(
@@ -156,6 +159,11 @@ internal sealed partial class QuotaApplicationContext
                 {
                     throw HostCommandException.Conflict("ui", _uiRevision);
                 }
+                if (GlassDockBlockIds.DefaultOrder.Contains(areaId))
+                {
+                    return MoveDockBlock(areaId, beforeAreaId);
+                }
+
                 var reorderable = _bar.GetReorderableMiniAreaIds();
                 if (!reorderable.Contains(areaId, StringComparer.Ordinal)
                     || (beforeAreaId is not null
@@ -209,6 +217,43 @@ internal sealed partial class QuotaApplicationContext
                     _bar.GetMiniAreaStates());
             },
             cancellationToken));
+
+    private MiniMutationResult MoveDockBlock(string blockId, string? beforeBlockId, bool showSaveError = false)
+    {
+        var blocks = _bar.GetDockBlockStates();
+        var index = Array.FindIndex(blocks, block => block.BlockId == blockId);
+        if (index < 0 || beforeBlockId is not null && !blocks.Any(block => block.BlockId == beforeBlockId))
+        {
+            throw new HostCommandException("area_not_found", "Dock block was not found.");
+        }
+
+        var nextBlockId = index + 1 < blocks.Length ? blocks[index + 1].BlockId : null;
+        var changed = beforeBlockId != blockId && beforeBlockId != nextBlockId;
+        var before = _bar.Bounds;
+        if (changed)
+        {
+            var previous = _settings.DockBlockOrder;
+            var order = GlassDockBlockIds.Normalize(previous).ToList();
+            order.Remove(blockId);
+            order.Insert(beforeBlockId is null ? order.Count : order.IndexOf(beforeBlockId), blockId);
+            _settings.DockBlockOrder = [.. order];
+            if (!TrySaveSettings(_settings, showSaveError))
+            {
+                _settings.DockBlockOrder = previous;
+                throw new IOException("Dock block order could not be saved.");
+            }
+            _bar.SetDockBlockOrder(_settings.DockBlockOrder);
+            _uiRevision++;
+        }
+
+        var after = _bar.Bounds;
+        return new MiniMutationResult(_pluginHost.Describe().Revisions.Revision + (changed ? 1 : 0),
+            _uiRevision, _bar.AreAllMiniAreasCollapsed, ToUiBounds(before), ToUiBounds(after),
+            before.Location == after.Location, true, blockId, blocks[index].Bounds.Width, _bar.GetMiniAreaStates())
+        {
+            DockBlocks = changed ? _bar.GetDockBlockStates() : blocks,
+        };
+    }
 
     public async ValueTask<CodexHistoryExportChunk> ReadCodexHistoryAsync(CodexHistoryExportRequest request, CancellationToken cancellationToken)
     {

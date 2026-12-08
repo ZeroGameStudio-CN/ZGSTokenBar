@@ -107,17 +107,16 @@ internal static class GlassDockPainter
             || scene.AnimatedChipBounds is not null
             || scene.ExitingItems is { Count: > 0 }
             || scene.ChipAlpha < 0.995f;
-        var rateBounds = GlassDockLayout.RateBoundsFor(scene.Width);
-        var systemLeft = scene.Plan.UltraCompact
-            ? rateBounds.Left
-            : GlassDockLayout.SystemLeftFor(scene.Width, !scene.Plan.IntakeBounds.IsEmpty, !scene.Plan.RouterBounds.IsEmpty);
-        var dividerX = systemLeft - GlassDockLayout.DividerGap / 2f;
+        var rateBounds = scene.Plan.BlockBounds(GlassDockBlockIds.Rate, deltaX);
 
         var ringClipState = animated ? graphics.Save() : null;
         if (ringClipState is not null)
         {
-            var clipRight = Math.Max(0f, dividerX + deltaX - 1f);
-            graphics.SetClip(new RectangleF(0f, 0f, clipRight, GlassDockLayout.Height + ShadowDepth), CombineMode.Intersect);
+            var accounts = scene.Plan.BlockBounds(GlassDockBlockIds.Accounts, deltaX);
+            var clipLeft = Math.Max(0f, accounts.Left - GlassDockLayout.PadLeft);
+            var trailingRoom = scene.Plan.DividerFollowsAccounts ? GlassDockLayout.DividerGap / 2f - 1f : 1f;
+            graphics.SetClip(new RectangleF(clipLeft, 0f, accounts.Right + trailingRoom - clipLeft,
+                GlassDockLayout.Height + ShadowDepth), CombineMode.Intersect);
         }
 
         try
@@ -189,69 +188,58 @@ internal static class GlassDockPainter
             if (ringClipState is not null) graphics.Restore(ringClipState);
         }
 
-        var rightState = MathF.Abs(deltaX) > 0.01f ? graphics.Save() : null;
-        if (rightState is not null) graphics.TranslateTransform(deltaX, 0f);
-        try
+        if (scene.Plan.DividerX is { } dividerX)
         {
-            if (!scene.Plan.UltraCompact || scene.Plan.Slots.Count > 0)
+            if (scene.Plan.DividerFollowsAccounts) dividerX += deltaX;
+            using var divider = new LinearGradientBrush(
+                new RectangleF(dividerX, 8, 1, GlassDockLayout.Height - 16),
+                Color.FromArgb(0, Ink(scene.Light)),
+                Color.FromArgb(scene.Light ? 60 : 70, Ink(scene.Light)),
+                LinearGradientMode.Vertical);
+            divider.SetBlendTriangularShape(.5f);
+            graphics.FillRectangle(divider, dividerX - .5f, 8, 1f, GlassDockLayout.Height - 16);
+        }
+
+        var routerHover = Math.Clamp(scene.RouterHover ?? (scene.RouterHovered ? 1f : 0f), 0f, 1f);
+        var intakeHover = Math.Clamp(scene.IntakeHover ?? (scene.IntakeHovered ? 1f : 0f), 0f, 1f);
+        var systemHover = Math.Clamp(scene.SystemHover ?? (scene.SystemHovered ? 1f : 0f), 0f, 1f);
+        var rateHover = Math.Clamp(scene.RateHover ?? (scene.RateHovered ? 1f : 0f), 0f, 1f);
+
+        if (!scene.Plan.UltraCompact)
+        {
+            if (scene.Router is { } router && !scene.Plan.RouterBounds.IsEmpty)
             {
-                using (var divider = new LinearGradientBrush(
-                           new RectangleF(dividerX, 8, 1, GlassDockLayout.Height - 16),
-                           Color.FromArgb(0, Ink(scene.Light)),
-                           Color.FromArgb(scene.Light ? 60 : 70, Ink(scene.Light)),
-                           LinearGradientMode.Vertical))
-                {
-                    divider.SetBlendTriangularShape(.5f);
-                    graphics.FillRectangle(divider, dividerX - .5f, 8, 1f, GlassDockLayout.Height - 16);
-                }
+                var routerBounds = scene.Plan.BlockBounds(GlassDockBlockIds.Router, deltaX);
+                DrawMonitorHover(graphics, routerBounds, routerHover, scene.Light);
+                // Share the quota ring badge size and baseline with the Router queue count.
+                var corner = scene.RingStyle == GlassRingStyle.IconPercentBelow && scene.PercentPosition == GlassPercentPosition.BottomLeft;
+                var chip = new RouterQueueChip(scene.LabelSize, corner ? (GlassDockLayout.Height + scene.IconRingSize) / 2f + 2.5f : null, scene.Light);
+                RouterCardRenderer.Draw(graphics, routerBounds, router, badgeFont, collapsed: true, queueChip: chip);
             }
 
-            var routerHover = Math.Clamp(scene.RouterHover ?? (scene.RouterHovered ? 1f : 0f), 0f, 1f);
-            var intakeHover = Math.Clamp(scene.IntakeHover ?? (scene.IntakeHovered ? 1f : 0f), 0f, 1f);
-            var systemHover = Math.Clamp(scene.SystemHover ?? (scene.SystemHovered ? 1f : 0f), 0f, 1f);
-            var rateHover = Math.Clamp(scene.RateHover ?? (scene.RateHovered ? 1f : 0f), 0f, 1f);
-
-            if (!scene.Plan.UltraCompact)
+            if (!scene.Plan.IntakeBounds.IsEmpty)
             {
-                if (scene.Router is { } router && !scene.Plan.RouterBounds.IsEmpty)
+                var bounds = scene.Plan.BlockBounds(GlassDockBlockIds.Intake, deltaX);
+                DrawMonitorHover(graphics, bounds, intakeHover, scene.Light);
+                var icon = MonitorGlyph.Centered(bounds);
+                var state = scene.IntakeProcessingCount switch
                 {
-                    var routerBounds = scene.Plan.RouterBounds;
-                    DrawMonitorHover(graphics, routerBounds, routerHover, scene.Light);
-                    // The queue count is the same chip as the ring %: same size, and in the corner layout the
-                    // same baseline as the ring chips, on the Router icon's lower-left.
-                    var corner = scene.RingStyle == GlassRingStyle.IconPercentBelow && scene.PercentPosition == GlassPercentPosition.BottomLeft;
-                    var chip = new RouterQueueChip(scene.LabelSize, corner ? (GlassDockLayout.Height + scene.IconRingSize) / 2f + 2.5f : null, scene.Light);
-                    RouterCardRenderer.Draw(graphics, routerBounds, router, badgeFont, collapsed: true, queueChip: chip);
-                }
-
-                if (!scene.Plan.IntakeBounds.IsEmpty)
-                {
-                    var bounds = scene.Plan.IntakeBounds;
-                    DrawMonitorHover(graphics, bounds, intakeHover, scene.Light);
-                    var icon = MonitorGlyph.Centered(bounds);
-                    var state = scene.IntakeProcessingCount switch
-                    {
-                        > 0 => IntakeGlyphState.Processing,
-                        null when scene.IntakeServiceConfigured => IntakeGlyphState.Unconfirmed,
-                        _ => IntakeGlyphState.Idle,
-                    };
-                    MonitorGlyph.DrawIntake(graphics, icon, scene.Light, state);
-                    if (scene.IntakeProcessingCount is > 0 and var processing)
-                        DrawMonitorCount(graphics, icon, processing, scene.LabelSize, (GlassDockLayout.Height + scene.IconRingSize) / 2f + 2.5f, scene.Light);
-                }
-
-                var barsBounds = GlassDockLayout.BarsBoundsFor(scene.Width);
-                if (systemHover > 0.01f) DrawHover(graphics, RectangleF.Inflate(barsBounds, 4, 3), scene.Light, systemHover);
-                DrawMetrics(graphics, barsBounds, scene);
+                    > 0 => IntakeGlyphState.Processing,
+                    null when scene.IntakeServiceConfigured => IntakeGlyphState.Unconfirmed,
+                    _ => IntakeGlyphState.Idle,
+                };
+                MonitorGlyph.DrawIntake(graphics, icon, scene.Light, state);
+                if (scene.IntakeProcessingCount is > 0 and var processing)
+                    DrawMonitorCount(graphics, icon, processing, scene.LabelSize, (GlassDockLayout.Height + scene.IconRingSize) / 2f + 2.5f, scene.Light);
             }
 
-            if (rateHover > 0.01f) DrawHover(graphics, RectangleF.Inflate(rateBounds, 3, 3), scene.Light, rateHover);
-            DrawRate(graphics, rateBounds, scene);
+            var barsBounds = scene.Plan.BlockBounds(GlassDockBlockIds.System, deltaX);
+            if (systemHover > 0.01f) DrawHover(graphics, RectangleF.Inflate(barsBounds, 4, 3), scene.Light, systemHover);
+            DrawMetrics(graphics, barsBounds, scene);
         }
-        finally
-        {
-            if (rightState is not null) graphics.Restore(rightState);
-        }
+
+        if (rateHover > 0.01f) DrawHover(graphics, RectangleF.Inflate(rateBounds, 3, 3), scene.Light, rateHover);
+        DrawRate(graphics, rateBounds, scene);
     }
 
     private static void DrawMonitorHover(Graphics graphics, RectangleF bounds, float hoverAmount, bool light)
@@ -889,7 +877,7 @@ internal static class GlassDockPainter
     }
 
     /// <summary>Compact vertical bars for CPU (C), RAM (M), disk (D), GPU (G) and network (N).</summary>
-    private static void DrawMetrics(Graphics graphics, Rectangle bounds, GlassDockScene scene)
+    private static void DrawMetrics(Graphics graphics, RectangleF bounds, GlassDockScene scene)
     {
         (string Label, double? Value)[] columns =
             [("C", scene.Cpu), ("M", scene.Memory), ("D", scene.Disk), ("G", scene.Gpu), ("N", scene.Network)];
@@ -928,7 +916,7 @@ internal static class GlassDockPainter
     /// and the unit sits under it, so the column stays the width of the number.
     /// The displayed total sums recorded response rates for the active sessions.
     /// </summary>
-    private static void DrawRate(Graphics graphics, Rectangle bounds, GlassDockScene scene)
+    private static void DrawRate(Graphics graphics, RectangleF bounds, GlassDockScene scene)
     {
         var rate = FixedRateText(scene.TokensPerSecond);
         var font = CachedFont(RateFontSize, FontStyle.Bold);
@@ -974,7 +962,7 @@ internal static class GlassDockPainter
     internal readonly record struct RateReadout(RectangleF Number, RectangleF Unit);
 
     /// <summary>Number and unit boxes. The number fits "888.8" and "88.8K"; the unit is directly under it.</summary>
-    internal static RateReadout RateReadoutBoxes(Graphics graphics, Rectangle bounds, Font numberFont, Font unitFont)
+    internal static RateReadout RateReadoutBoxes(Graphics graphics, RectangleF bounds, Font numberFont, Font unitFont)
     {
         var format = MeasureFormat();
         var numberWidth = Math.Min(bounds.Width, Math.Max(graphics.MeasureString("888.8", numberFont, PointF.Empty, format).Width,

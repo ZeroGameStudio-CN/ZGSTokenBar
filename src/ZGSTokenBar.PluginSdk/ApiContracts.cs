@@ -54,6 +54,8 @@ public sealed record EffectiveProfile(
 
 public sealed record UiBounds(int X, int Y, int Width, int Height);
 
+public sealed record MiniDockBlockState(string BlockId, UiBounds Bounds);
+
 public sealed record MiniAreaState(
     string AreaId,
     string Title,
@@ -68,7 +70,10 @@ public sealed record MiniState(
     UiBounds Bounds,
     string Anchor,
     long UiRevision,
-    IReadOnlyList<MiniAreaState> Areas);
+    IReadOnlyList<MiniAreaState> Areas)
+{
+    public IReadOnlyList<MiniDockBlockState> DockBlocks { get; init; } = [];
+}
 
 public sealed record MiniMutationResult(
     long Revision,
@@ -80,7 +85,10 @@ public sealed record MiniMutationResult(
     bool Persisted,
     string? AreaId,
     int? Width,
-    IReadOnlyList<MiniAreaState> Areas);
+    IReadOnlyList<MiniAreaState> Areas)
+{
+    public IReadOnlyList<MiniDockBlockState> DockBlocks { get; init; } = [];
+}
 
 public sealed record WindowInspection(
     bool Running,

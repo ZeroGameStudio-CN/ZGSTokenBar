@@ -1,3 +1,4 @@
+using System.Drawing;
 using System.Globalization;
 using System.Text;
 
@@ -16,7 +17,8 @@ public static class GlassDockSvg
         svg.Append("<rect y=\"76\" width=\"640\" height=\"44\" fill=\"").Append(light ? "rgba(255,255,255,.72)" : "rgba(18,28,36,.55)").Append("\"/>");
         var x = 24;
         var y = 76;
-        Glass(svg, x, y, GlassDockLayout.Width, GlassDockLayout.Height, GlassDockLayout.Corner, light);
+        Glass(svg, x, y, plan.Width, GlassDockLayout.Height, GlassDockLayout.Corner, light);
+        var ringIndex = 0;
         foreach (var slot in plan.Slots)
         {
             if (slot.Chip)
@@ -25,20 +27,24 @@ public static class GlassDockSvg
                 continue;
             }
 
-            var index = plan.Slots.TakeWhile(item => !item.Bounds.Equals(slot.Bounds)).Count();
-            if (index >= plan.Visible.Count) continue;
-            var ring = plan.Visible[index];
+            if (ringIndex >= plan.Visible.Count) continue;
+            var ring = plan.Visible[ringIndex++];
             var ringY = y + (GlassDockLayout.Height - GlassDockLayout.RingSize) / 2;
             Ring(svg, x + slot.Bounds.X + (slot.Bounds.Width - GlassDockLayout.RingSize) / 2, ringY, GlassDockLayout.RingSize, ring, light);
         }
 
-        var dividerX = x + GlassDockLayout.SystemLeft - GlassDockLayout.DividerGap / 2;
-        svg.Append("<line x1=\"").Append(dividerX).Append("\" y1=\"").Append(y + 12).Append("\" x2=\"").Append(dividerX).Append("\" y2=\"").Append(y + 32).Append("\" stroke=\"").Append(light ? "rgba(20,24,32,.18)" : "rgba(255,255,255,.22)").Append("\" stroke-width=\"1\"/>");
-        Router(svg, x + GlassDockLayout.RouterBounds.X, y + GlassDockLayout.RouterBounds.Y, routerWarning);
-        Bars(svg, x + GlassDockLayout.BarsBounds.X, y + GlassDockLayout.BarsBounds.Y, bars);
+        if (plan.DividerX is { } divider)
+        {
+            var dividerX = (x + divider).ToString("0.#", CultureInfo.InvariantCulture);
+            svg.Append("<line x1=\"").Append(dividerX).Append("\" y1=\"").Append(y + 12).Append("\" x2=\"").Append(dividerX).Append("\" y2=\"").Append(y + 32).Append("\" stroke=\"").Append(light ? "rgba(20,24,32,.18)" : "rgba(255,255,255,.22)").Append("\" stroke-width=\"1\"/>");
+        }
+        if (!plan.RouterBounds.IsEmpty) Router(svg, x + plan.RouterBounds.X, y + plan.RouterBounds.Y, routerWarning);
+        var systemBounds = Rectangle.Round(plan.BlockBounds(GlassDockBlockIds.System));
+        if (!systemBounds.IsEmpty) Bars(svg, x + systemBounds.X, y + systemBounds.Y, bars);
+        var rateBounds = Rectangle.Round(plan.BlockBounds(GlassDockBlockIds.Rate));
         var rate = tokensPerSecond is { } value ? value.ToString("0", CultureInfo.InvariantCulture) : "—";
-        var rateX = x + GlassDockLayout.RateBounds.X + GlassDockLayout.RateBounds.Width / 2;
-        var rateY = y + GlassDockLayout.RateBounds.Y + GlassDockLayout.RateBounds.Height / 2 + 2;
+        var rateX = x + rateBounds.X + rateBounds.Width / 2;
+        var rateY = y + rateBounds.Y + rateBounds.Height / 2 + 2;
         svg.Append("<text x=\"").Append(rateX).Append("\" y=\"").Append(rateY).Append("\" text-anchor=\"middle\" fill=\"").Append(light ? "#1c2430" : "rgba(255,255,255,.92)").Append("\" font-family=\"Segoe UI, sans-serif\" font-size=\"13\" font-weight=\"650\">").Append(rate).Append("</text>");
         svg.Append("<text x=\"").Append(rateX).Append("\" y=\"").Append(rateY + 9).Append("\" text-anchor=\"middle\" fill=\"").Append(light ? "rgba(28,36,48,.55)" : "rgba(255,255,255,.55)").Append("\" font-family=\"Segoe UI, sans-serif\" font-size=\"8\">tok/s</text>");
         svg.Append("</svg>");
