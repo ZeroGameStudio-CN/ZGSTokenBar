@@ -272,21 +272,32 @@ internal static class TaskbarFreshSeatTests
         var stability = (TaskbarRowStability)Get("_taskbarRowStability")!;
         stability.OnLayoutChanged(Environment.TickCount64);
         ClickChip();
-        CheckMenu();
+        Check(Get("_overflowMenu") is ContextMenuStrip { Items.Count: 6 } && changes.Count == 2 && bar.ScreenBounds == seat
+            && visibilityChanges == 0 && bar.NativeTaskbarParentVerified == !overlay,
+            "An unconfirmed layout still offers the six accounts while preserving the original seat.");
         stability.ConfirmLayout(stability.LayoutRevision);
         obstacles = [new Rectangle(seat.Right + 7 * scale, row.Top, tray.Left - seat.Right - 7 * scale, row.Height), tray];
         Sample(Environment.TickCount64);
         ClickChip();
-        CheckMenu();
         Place();
-        Check(bar.Visible && visibilityChanges == 0 && bar.NativeTaskbarParentVerified == !overlay
-            && bar.TaskbarLastDetachReason is null, "Expansion keeps the original visible child or reserved overlay.");
+        var beside = bar.ScreenBounds;
+        Check(bar.Visible && !bar.EmbeddedInTaskbar && beside.Width == expandedSeat.Width && beside.Left == seat.Left
+            && beside.Bottom < row.Top && changes.SequenceEqual([true, false, true]),
+            "A confirmed tight row opens every ring beside the taskbar without covering Shell controls.");
 
-        void CheckMenu()
-        {
-            Check(Get("_overflowMenu") is ContextMenuStrip { Items.Count: 6 } && changes.Count == 2 && bar.ScreenBounds == seat,
-                "A stale or narrow gap lists only the six overflow accounts without changing the seat or preference.");
-        }
+        stability.OnLayoutChanged(Environment.TickCount64);
+        Place();
+        Check(bar.Visible && bar.ScreenBounds == beside, "A Shell layout notice keeps the open rings visible beside the taskbar.");
+        ClickChip();
+        Place();
+        Check(bar.Visible && bar.ScreenBounds.Width == seat.Width && bar.ScreenBounds.Bottom < row.Top,
+            "Collapse waits beside the taskbar when the return seat cannot yet be verified.");
+        stability.ConfirmLayout(stability.LayoutRevision);
+        Sample(Environment.TickCount64);
+        Place();
+        Check(bar.Visible && bar.NativeTaskbarParentVerified == !overlay && bar.ScreenBounds == seat
+            && changes.SequenceEqual([true, false, true, false]),
+            "Collapse returns to the original confirmed seat without waiting for a new placement preference.");
         void ClickChip()
         {
             using var bitmap = new Bitmap(bar.Width, bar.Height);

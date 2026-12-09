@@ -30,6 +30,7 @@ internal sealed partial class BarForm
         }
         if (!_taskbarDocked)
         {
+            _overflowReturnSeat = null;
             _adjacentTaskbarTrack = null;
             _taskbarRowOverlayFor = 0;
             if (_taskbarFitRingCap is not null || _taskbarUltraCompact)
@@ -94,6 +95,7 @@ internal sealed partial class BarForm
             return;
         }
         _taskbarPlacementEstablished = false;
+        _overflowReturnSeat = null;
         _adjacentTaskbarTrack = null;
         if (_taskbarRowOverlayFor != 0) TaskbarEmbedStatus = "fallback:taskbar-missing";
         _taskbarRowOverlayFor = 0;
@@ -116,6 +118,10 @@ internal sealed partial class BarForm
             if (remote && wasEmbedded) DetachFromTaskbar("remote-session");
             var previousRowKey = _taskbarRowKey;
             var rowKey = (track.TaskbarWindow, track.TaskbarBounds, track.TrayBounds);
+            if (_overflowReturnSeat is { } seat && (!_embedRequested || seat.Window != rowKey.TaskbarWindow || seat.Row != rowKey.TaskbarBounds))
+                _overflowReturnSeat = null;
+            var returnSeat = _glassExpanded ? null : _overflowReturnSeat?.Location;
+            if (returnSeat is { } original) anchor = original;
             if (_taskbarResizeDeferred && previousRowKey == rowKey && HasConfirmedTaskbarRowLayout)
             {
                 ApplySnapshotLayout(updatePlacement: false);
@@ -123,7 +129,8 @@ internal sealed partial class BarForm
             }
             var alreadyEmbedded = !remote && HasNativeTaskbarParent(track.TaskbarWindow);
             TryAdaptTaskbarWidthForRow(track, ref placementSize);
-            var rowCandidate = TryGetSafeRowLocation(track, placementSize, anchor, oldBounds, remote, out var location, out var reason);
+            var rowCandidate = TryGetSafeRowLocation(track, placementSize, anchor, oldBounds, remote,
+                out var location, out var reason, intentionalEntry: returnSeat.HasValue);
             if (rowCandidate && _taskbarRowStability.AwaitingLayout)
             {
                 rowCandidate = false;
@@ -148,12 +155,12 @@ internal sealed partial class BarForm
                     // After native attachment fails, a top-level window can use the same row
                     // only with a confirmed clear gap and a row reserved by the Shell.
                     rowCandidate = TryGetSafeRowLocation(track, placementSize, anchor, oldBounds, rowOverlay: true,
-                        out location, out reason);
+                        out location, out reason, intentionalEntry: returnSeat.HasValue);
                     rowOverlay = rowCandidate;
                 }
             }
             var crowdedInRow = false;
-            if (_embedRequested && !rowCandidate && reason == "no-clear-space"
+            if (_embedRequested && !_glassExpanded && !rowCandidate && reason == "no-clear-space"
                 && track.Primary && track.Horizontal && !track.TrayBounds.IsEmpty
                 && track.ScreenBounds.Contains(track.TaskbarBounds))
             {
@@ -174,7 +181,8 @@ internal sealed partial class BarForm
                     }
                 }
             }
-            if (!rowCandidate && !crowdedInRow && _embedRequested && (reason is "layout-unavailable" or "waiting-for-space"))
+            if (!rowCandidate && !crowdedInRow && _embedRequested && !_glassExpanded && returnSeat is null
+                && (reason is "layout-unavailable" or "waiting-for-space"))
             {
                 // A transient recheck is not a request to switch to a desktop overlay.
                 // Keep any existing native parent; a fresh verified fit restores in the row.
@@ -219,6 +227,7 @@ internal sealed partial class BarForm
             if (sameNativeSeat)
             {
                 _lastPlacedRow = track;
+                if (!_glassExpanded) _overflowReturnSeat = null;
                 return;
             }
 
@@ -252,6 +261,7 @@ internal sealed partial class BarForm
                     : remote ? "overlay:remote-session" : "overlay:embed-unavailable";
             }
             _lastPlacedRow = inRow ? track : null;
+            if (inRow && !_glassExpanded) _overflowReturnSeat = null;
             _adjacentTaskbarTrack = inRow ? null : track;
             _adjacentTaskbarAnchor = anchor;
             if (EmbeddedInTaskbar && !wasEmbedded && wasVisible) RepushLayeredFrame();
@@ -676,6 +686,7 @@ internal sealed partial class BarForm
             ClearHoverStateForTaskbarDrag();
             TaskbarPlacement.InvalidateCache();
             _taskbarDragMoved = true;
+            _overflowReturnSeat = null;
             _lastDragClickAt = DateTime.MinValue;
         }
 

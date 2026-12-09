@@ -4,6 +4,8 @@ namespace ZGSTokenBar.App;
 
 internal sealed partial class BarForm
 {
+    private (nint Window, Rectangle Row, Point Location)? _overflowReturnSeat;
+
     internal (string Mode, int Hidden) ConfigureGlassOverflow(bool? open)
     {
         CurrentGlassItemsOrdered(out var rings);
@@ -28,7 +30,7 @@ internal sealed partial class BarForm
             var collapsed = CollapsedGlassPlan(rings, showRouter);
             if (collapsed.OverflowCount == 0) return;
             var expanded = GlassDockLayout.PlanExpanded(rings, _glassMaxRings, HasIntakeCard, showRouter);
-            if (!TryGrowInCurrentRow(new Size(Scale(expanded.Width), Scale(expanded.Height))))
+            if (!TryPrepareOverflowExpansion(new Size(Scale(expanded.Width), Scale(expanded.Height))))
             {
                 ShowOverflowAccounts(items, collapsed, expanded);
                 return;
@@ -37,7 +39,7 @@ internal sealed partial class BarForm
         SetGlassExpanded(!_glassExpanded, notify: true);
     }
 
-    private bool TryGrowInCurrentRow(Size size)
+    private bool TryPrepareOverflowExpansion(Size size)
     {
         if (_lastPlacedRow is not { } track || !HasConfirmedTaskbarRowLayout
             || _taskbarRowKey != (track.TaskbarWindow, track.TaskbarBounds, track.TrayBounds)
@@ -46,9 +48,16 @@ internal sealed partial class BarForm
         var overlay = !HasNativeTaskbarParent(track.TaskbarWindow);
         var bounds = ScreenBounds;
         if ((overlay && _taskbarRowOverlayFor != track.TaskbarWindow) || !row.Contains(bounds)) return false;
-        if (!TryGetSafeRowLocation(track, size, bounds.Location, bounds, overlay, out var next, out _)) return false;
-        // Move and size the same visible HWND together. The subsequent layout already has its verified size.
-        return TaskbarPlacement.MoveAt(Handle, next, size);
+        if (TryGetSafeRowLocation(track, size, bounds.Location, bounds, overlay, out var next, out var reason))
+        {
+            // Move and size the same visible HWND together before updating the ring layout.
+            return TaskbarPlacement.MoveAt(Handle, next, size);
+        }
+
+        if (reason != "no-clear-space" || !TaskbarPlacement.TryGetAdjacentLocation(track, size, bounds.Location, out _))
+            return false;
+        _overflowReturnSeat = (track.TaskbarWindow, row, bounds.Location);
+        return true;
     }
 
     private void ShowOverflowAccounts(GlassItem[] items, GlassDockPlan collapsed, GlassDockPlan expanded)
