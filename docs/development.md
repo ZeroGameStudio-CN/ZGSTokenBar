@@ -311,9 +311,11 @@ selection, and paging beyond the prepared rows loads the normal history window.
 The collapsed ring row keeps reporting accounts with usage, exhausted quotas,
 and accounts needing attention visible. Known zero-usage or inactive healthy
 accounts remain counted in +N and appear on explicit expansion, even below the
-normal ring limit. When already seated in the taskbar, +N expands in place only
-if the current row has a confirmed gap. Otherwise the chip opens an account
-list at the same seat, with access to each account's details. Signed-out modules still belong in Settings. This uses the
+normal ring limit. In a confirmed gap, +N expands in the row. In a confirmed
+tight row, the same dock expands beside the taskbar and restores its prior seat
+when collapsed and the seat is verified. If the layout is unconfirmed or the
+expanded dock cannot fit beside the row, +N shows an account list with access
+to details. Signed-out modules still belong in Settings. This uses the
 reported quota window, never the momentary generation rate; manual hiding wins.
 
 For the optional **Open in ZOS** link, set
@@ -347,7 +349,7 @@ The same sync follows supported Codex subscriptions using the existing `codex-ac
 
 For JSON backups, repeat `--file` with `codex-accounts preview` or `codex-accounts import`. The import accepts repeated `--id` or an explicit `--all`. Use `codex-accounts list` to read saved choices, `codex-accounts quota` to read quota windows and sample times, and `codex-accounts remove --id <id>` to remove a saved choice. List results include `nextOffset` for pagination. The desktop profile uses the live app's data directory and schedules a refresh after changing a selection. Put `--profile headless` before the command to use the local store offline. `codex-accounts open` opens the account picker, and `window inspect --json` reports `codexImportVisible`.
 
-Use `codex-accounts tiers` to read the desktop display filter and `codex-accounts tiers --set free,plus,pro,other` to set it. `mini overflow status|expand|collapse` controls the same +N display as the taskbar, including the account menu when the row has insufficient space.
+Use `codex-accounts tiers` to read the desktop display filter and `codex-accounts tiers --set free,plus,pro,other` to set it. `mini overflow status|expand|collapse` controls the same +N display as the taskbar, including expansion beside a tight row.
 
 Delegation skills and their policy, prices and installation belong entirely to
 their external source repositories. TokenBar has no skill discovery, status UI,

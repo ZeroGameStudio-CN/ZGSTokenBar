@@ -654,7 +654,7 @@ internal sealed partial class BarForm
         using var total = PerfTrace.Measure(expanded ? "glass.expand" : "glass.collapse");
         using (PerfTrace.Measure("glass.expand.hide-popovers")) HidePopovers();
         var targetWidth = CurrentGlassPlan().Width;
-        if (!_renderOnly && _animationsEnabled && _glassMotion.HasSnapshot
+        if (_overflowReturnSeat is null && !_renderOnly && _animationsEnabled && _glassMotion.HasSnapshot
             && targetWidth < _glassMotion.CurrentWidth - 0.5f)
         {
             _pendingCollapseLayout = true;
