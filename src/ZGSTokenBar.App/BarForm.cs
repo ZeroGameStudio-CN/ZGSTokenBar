@@ -660,7 +660,8 @@ internal sealed partial class BarForm : Form
     {
         var provider = _usageBoard.Providers.FirstOrDefault(item => string.Equals(item.ProviderId, providerId, StringComparison.Ordinal));
         if (provider is null || provider.Accounts.Count == 0) return null;
-        var account = provider.Accounts.FirstOrDefault(KnownUsageAccount) ?? provider.Accounts[0];
+        var account = provider.Accounts.FirstOrDefault(item => item.SourceKind != CockpitAccountSync.SourceKind && KnownUsageAccount(item))
+            ?? provider.Accounts.FirstOrDefault(KnownUsageAccount) ?? provider.Accounts[0];
         var (ringMode, _) = ResolveDockRingMode(providerId);
         var selection = DockRingWindowPolicy.SelectUsage(
             account.Windows,

@@ -33,12 +33,12 @@ internal sealed partial class SettingsForm
         var syncAccounts = new RoundedButton(_theme, _scale, primary: false)
         {
             Text = _text.IsChinese ? "同步本机账号" : "Sync local accounts",
-            Tag = "settings.codex.sync",
+            Tag = "settings.cockpit.sync",
             Size = new Size(Scale(166), Scale(34)),
         };
-        var cockpitSync = new ActionSettingRow(_text.IsChinese ? "Codex 账号" : "Codex accounts",
-            _text.IsChinese ? "同步本机 Cockpit 的订阅账号" : "Sync subscriptions from the local Cockpit library",
-            _text.IsChinese ? "额度会自动刷新，闲置账号在 +N" : "Quotas refresh automatically. Open +N for idle accounts.",
+        var cockpitSync = new ActionSettingRow(_text.IsChinese ? "Cockpit 账号" : "Cockpit accounts",
+            _text.IsChinese ? "同步本机 Cockpit 各平台的账号和已保存额度" : "Sync accounts and saved quotas from local Cockpit",
+            _text.IsChinese ? "闲置账号可从 +N 查看" : "Open +N for idle accounts.",
             syncAccounts, _theme, _scale);
         syncAccounts.Click += async (_, _) => await SyncLocalCockpitAccountsAsync(cockpitSync, syncAccounts);
         providers.Add(cockpitSync);
@@ -148,14 +148,14 @@ internal sealed partial class SettingsForm
         try
         {
             var result = await sync();
-            status = result.Changed > 0
-                ? (_text.IsChinese ? $"新增 {result.Changed} 个账号" : $"Added {result.Changed} accounts")
-                : (_text.IsChinese ? "本机账号已同步" : "Local accounts are synced");
+            status = result.CodexSyncStatus is null or "synced" or "no_importable_accounts"
+                ? (_text.IsChinese ? $"已同步 {result.Total} 个账号" : $"Synced {result.Total} accounts")
+                : (_text.IsChinese ? $"已读取 {result.Total} 个账号，Codex 订阅同步失败" : $"Read {result.Total} accounts. Codex subscription sync failed.");
         }
         catch (HostCommandException e)
         {
-            status = e.Code == "no_importable_accounts"
-                ? (_text.IsChinese ? "本机 Cockpit 中没有可同步的订阅账号" : "No subscriptions found in the local Cockpit library")
+            status = e.Code is "cockpit_cli_unavailable" or "cockpit_list_failed"
+                ? (_text.IsChinese ? "无法读取 Cockpit，请确认 Cockpit Tools 已打开" : "Could not read Cockpit. Check that Cockpit Tools is open.")
                 : (_text.IsChinese ? "同步失败，请重试" : "Sync failed. Try again.");
         }
         catch (OperationCanceledException)

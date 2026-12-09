@@ -18,6 +18,12 @@ internal sealed partial class BarForm
     private static string DockUsageId(string providerId, string accountId) => providerId + ":account:"
         + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(accountId)))[..16].ToLowerInvariant();
 
+    internal Dictionary<string, int> DockAccountCounts() => BuildGlassItems()
+        .Where(item => ProviderCatalog.IsUsageProvider(item.Ring.ProviderId))
+        .Where(item => !_hiddenDockItems.Contains(item.Id) && !_hiddenDockItems.Contains(item.Ring.ProviderId))
+        .GroupBy(item => item.Ring.ProviderId, StringComparer.Ordinal)
+        .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
+
     private void AddUsageDockAccounts(List<GlassItem> items)
     {
         foreach (var provider in _usageBoard.Providers)
@@ -29,6 +35,7 @@ internal sealed partial class BarForm
                 new Dictionary<string, string>());
             var accounts = provider.Accounts.Where(KnownUsageAccount)
                 .Where(account => provider.ProviderId != UsageProviderIds.Antigravity
+                    || account.SourceKind == CockpitAccountSync.SourceKind
                     || account.Windows.Any(window => window.UsedPercent is not null))
                 .Where(account => account.SourceKind is not ("quota-card" or "codex-account"))
                 .OrderBy(account => account.AccountId, StringComparer.Ordinal).ToArray();
@@ -47,7 +54,7 @@ internal sealed partial class BarForm
                 var balance = remaining is null && account.Credits?.PrepaidBalance is { } money
                     ? UsageFormatting.Money(account.Credits.Currency, money) : null;
                 var id = accounts.Length == 1 ? provider.ProviderId : DockUsageId(provider.ProviderId, account.AccountId);
-                var inUse = DockAccountInUse(provider.ProviderId);
+                var inUse = account.SourceKind != CockpitAccountSync.SourceKind && DockAccountInUse(provider.ProviderId);
                 var label = account.Label.Contains('@') ? CodexAccountFormatting.MaskEmail(account.Label) : account.Label;
                 var ring = new GlassDockRing(provider.ProviderId, view.Title, label,
                     accounts.Length > 1 ? index + 1 : 0, remaining, window.ResetsAt, balance, provider.Accent)

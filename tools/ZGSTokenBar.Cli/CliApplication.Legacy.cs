@@ -135,6 +135,7 @@ internal static partial class CliApplication
             "router show|hide",
             "intake show|hide",
             "codex-accounts list|preview|sync|import|remove|quota|tiers|open (see codex-accounts help)",
+            "cockpit-accounts sync|list (see cockpit-accounts help)",
             "codex-usage export --output <new.csv> [--range retained|today|7d|30d] [--model <name>] [--project <name>] [--search <text>] [--sort <column>] [--ascending]",
             "watch [--include-values]",
             "acceptance run --isolated --artifacts <dir>",

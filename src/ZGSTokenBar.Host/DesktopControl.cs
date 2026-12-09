@@ -35,6 +35,8 @@ public interface IDesktopControl
         ValueTask.FromException<DockAccountDisplay>(new HostCommandException("command_requires_desktop", "Account display requires the native desktop."));
     ValueTask<CodexAccountsResult> ManageCodexAccountsAsync(CodexAccountsRequest request, CancellationToken cancellationToken) =>
         ValueTask.FromException<CodexAccountsResult>(new HostCommandException("command_requires_desktop", "Account control requires the native desktop."));
+    ValueTask<CockpitAccountsResult> ManageCockpitAccountsAsync(CockpitAccountsRequest request, CancellationToken cancellationToken) =>
+        ValueTask.FromException<CockpitAccountsResult>(new HostCommandException("command_requires_desktop", "Cockpit sync requires the native desktop."));
     ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken) =>
         ValueTask.FromException(new HostCommandException("command_requires_desktop", "Router view requires the native desktop."));
     ValueTask SetIntakeVisibleAsync(bool visible, CancellationToken cancellationToken) =>

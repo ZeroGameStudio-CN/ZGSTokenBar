@@ -714,6 +714,7 @@ public sealed class ZgsTokenBarHost : IAsyncDisposable
                 "window.inspect" => await WindowInspectAsync(cancellationToken),
                 "ui.codex.history.export" => await CodexHistoryExportAsync(request.Params, cancellationToken),
                 "codex.accounts.manage" => await CodexAccountsAsync(request.Params, cancellationToken),
+                "cockpit.accounts.manage" => await CockpitAccountsAsync(request.Params, cancellationToken),
                 "ui.codex.import.open" => await OpenCodexImportsAsync(request.Params, cancellationToken),
                 "ui.dock.accountDisplay" => await DockAccountDisplayAsync(request.Params, cancellationToken),
                 "app.requestRefresh" => await RequestRefreshAsync(request.Params, cancellationToken),
@@ -995,6 +996,16 @@ public sealed class ZgsTokenBarHost : IAsyncDisposable
         catch (JsonException) { throw new HostCommandException("invalid_arguments", "Invalid Codex account parameters."); }
         if (command is null) throw new HostCommandException("invalid_arguments", "Account action is required.");
         return ToElement(await RequireDesktop().ManageCodexAccountsAsync(command, cancellationToken), ApiJsonContext.Default.CodexAccountsResult);
+    }
+
+    private async ValueTask<JsonElement> CockpitAccountsAsync(JsonElement? parameters, CancellationToken cancellationToken)
+    {
+        EnsureFields(parameters, ["action", "platform", "offset"]);
+        CockpitAccountsRequest? command;
+        try { command = parameters?.Deserialize(ApiJsonContext.Default.CockpitAccountsRequest); }
+        catch (JsonException) { throw new HostCommandException("invalid_arguments", "Invalid Cockpit account options."); }
+        if (command is null) throw new HostCommandException("invalid_arguments", "Account action is required.");
+        return ToElement(await RequireDesktop().ManageCockpitAccountsAsync(command, cancellationToken), ApiJsonContext.Default.CockpitAccountsResult);
     }
 
     private async ValueTask<JsonElement> DockAccountDisplayAsync(JsonElement? parameters, CancellationToken cancellationToken)

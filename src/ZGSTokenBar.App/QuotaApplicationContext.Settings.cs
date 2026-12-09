@@ -32,7 +32,7 @@ internal sealed partial class QuotaApplicationContext
             plugins: pluginStatuses,
             dockItems: _bar.DockVisibilityEntries(),
             antigravityGroups: _otherToolsModule.AntigravityGroupNames(),
-            syncCockpitAccounts: () => ManageCodexAccountsAsync(new("sync", All: true), _shutdown.Token));
+            syncCockpitAccounts: () => ManageCockpitAccountsAsync(new("sync"), _shutdown.Token));
         dialog.ManageCodexImports += () => ManageCodexImports(dialog);
         _settingsDialog = dialog;
         dialog.FormClosed += SettingsDialogClosed;
