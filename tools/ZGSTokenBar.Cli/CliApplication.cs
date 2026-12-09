@@ -65,6 +65,7 @@ internal static partial class CliApplication
             "intake" => await IntakeCommandAsync(commandArgs, commandLine),
             "codex-usage" => await CodexHistoryCommandAsync(commandArgs, commandLine),
             "codex-accounts" => await CodexAccountsCommandAsync(commandArgs, commandLine),
+            "cockpit-accounts" => await CockpitAccountsCommandAsync(commandArgs, commandLine),
             "watch" => await WatchCommandAsync(commandArgs, commandLine),
             "acceptance" => await AcceptanceCommandAsync(commandArgs, commandLine),
             _ => await PluginNamespaceCommandAsync(commandLine),

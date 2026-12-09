@@ -270,6 +270,7 @@ if (args.Length == 1 && args[0] == "--cockpit-import")
 {
     CockpitImportTests.Run();
     TestCockpitAccountSync();
+    CockpitRosterTests.Run();
     Console.WriteLine("PASS Cockpit sync, JSON imports, sign-in renewal and dock overflow");
     return 0;
 }
@@ -659,6 +660,7 @@ var tests = new (string Name, Action Run)[]
     ("Failed active Codex account remains visible", TestFailedActiveCodexAccountRemainsVisible),
     ("Inactive Codex accounts do not restore cached cards", TestInactiveCodexAccountsDoNotRestoreCachedCards),
     ("One-time Cockpit account import and idle quota", CockpitImportTests.Run),
+    ("Cockpit account directory and cached provider quotas", CockpitRosterTests.Run),
     ("Automatic sync for selected Cockpit accounts", TestCockpitAccountSync),
     ("Quota jump stabilization", TestQuotaJumpStabilization),
     ("Claude failed-refresh cache accuracy", TestQuotaCacheFreshness),

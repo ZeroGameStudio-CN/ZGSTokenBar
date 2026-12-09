@@ -147,6 +147,7 @@ public sealed record WindowInspection(
     public bool IntakePinned { get; init; }
     public UiBounds? IntakePanelBounds { get; init; }
     public int VisibleCodexAccountCount { get; init; }
+    public Dictionary<string, int>? DockAccountCounts { get; init; }
     public UiBounds? IntakeMiniBounds { get; init; }
     public int IntakeProjectCount { get; init; }
     public int IntakeWorkItemCount { get; init; }
@@ -209,6 +210,14 @@ public sealed record CodexAccountRow(string Id, string Label, bool Imported, boo
     string? Status = null, DateTimeOffset? CapturedAt = null, CodexAccountWindow[]? Windows = null, string? Source = null);
 public sealed record CodexAccountsResult(CodexAccountRow[] Accounts, int Total, int? NextOffset = null,
     int Skipped = 0, int Changed = 0, bool RefreshRequested = false);
+public sealed record CockpitAccountsRequest(string Action, string? Platform = null, int Offset = 0);
+public sealed record CockpitPlatformAccounts(string Platform, int Total, int QuotaAvailable);
+public sealed record CockpitQuotaWindow(string Label, double? RemainingPercent, DateTimeOffset? ResetsAt, bool Unlimited);
+public sealed record CockpitAccountRow(string Platform, string Id, string Label, string? Plan, string QuotaStatus,
+    DateTimeOffset? SampledAt, CockpitQuotaWindow[] Windows);
+public sealed record CockpitAccountsResult(CockpitPlatformAccounts[] Platforms, CockpitAccountRow[] Accounts, int Total,
+    DateTimeOffset? SyncedAt, int? NextOffset = null, int Added = 0, int Removed = 0, string? CodexSyncStatus = null);
+
 public sealed record DockAccountDisplayRequest(string[]? VisibleTiers = null, bool? OpenOverflow = null);
 public sealed record DockAccountDisplay(string[] VisibleTiers, string OverflowMode, int HiddenWhenCollapsed);
 
@@ -237,6 +246,8 @@ public sealed record HostEvent(
 [JsonSerializable(typeof(WindowInspection))]
 [JsonSerializable(typeof(CodexAccountsRequest))]
 [JsonSerializable(typeof(CodexAccountsResult))]
+[JsonSerializable(typeof(CockpitAccountsRequest))]
+[JsonSerializable(typeof(CockpitAccountsResult))]
 [JsonSerializable(typeof(DockAccountDisplayRequest))]
 [JsonSerializable(typeof(DockAccountDisplay))]
 [JsonSerializable(typeof(CodexHistoryExportRequest))]

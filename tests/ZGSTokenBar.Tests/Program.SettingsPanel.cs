@@ -193,17 +193,17 @@ internal partial class Program
             syncCockpitAccounts: () =>
             {
                 syncCalls++;
-                return ValueTask.FromResult(new CodexAccountsResult([], 5, Changed: 5));
+                return ValueTask.FromResult(new CockpitAccountsResult([new("antigravity", 5, 5)], [], 5, DateTimeOffset.UtcNow));
             });
         draft.Show();
         System.Windows.Forms.Application.DoEvents();
         LayoutControlTree(draft);
         var controls = DescendantControls(draft).ToArray();
         draft.SelectPageForRendering("providers");
-        var syncAccounts = controls.Single(control => Equals(control.Tag, "settings.codex.sync"));
+        var syncAccounts = controls.Single(control => Equals(control.Tag, "settings.cockpit.sync"));
         PerformClick(syncAccounts);
         Equal(1, syncCalls, "the Modules button invokes the account sync directly");
-        Equal(true, DescendantControls(syncAccounts.Parent!).Any(control => control.Text == "Added 5 accounts"),
+        Equal(true, DescendantControls(syncAccounts.Parent!).Any(control => control.Text == "Synced 5 accounts"),
             "the sync result is shown in the same settings row");
         var pageKeys = new[] { "general", "providers", "notifications", "display", "advanced", "about" };
         for (var pass = 0; pass < 4; pass++)

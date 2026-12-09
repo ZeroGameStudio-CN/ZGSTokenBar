@@ -11,6 +11,7 @@ internal sealed class OtherToolsModule : IDisposable
     private readonly Action _changed;
     private readonly RefreshScheduler _scheduler;
     private readonly AppSettingsStore _store;
+    private readonly CockpitAccountSync _cockpitAccounts;
     internal const string RefreshSource = "usage-providers";
     private readonly HttpClient _http = new(new HttpClientHandler { AllowAutoRedirect = false })
     {
@@ -34,12 +35,14 @@ internal sealed class OtherToolsModule : IDisposable
         Action changed,
         RefreshScheduler scheduler,
         AppSettingsStore store,
+        CockpitAccountSync cockpitAccounts,
         Func<string, bool> enabled)
     {
         _bar = bar;
         _changed = changed;
         _scheduler = scheduler;
         _store = store;
+        _cockpitAccounts = cockpitAccounts;
         _enabled = enabled;
         _paths = UsagePaths.Current() with { CacheDirectory = store.DataDirectory };
         _bar.PluginPopoverRequested += OnPopoverRequested;
@@ -57,7 +60,6 @@ internal sealed class OtherToolsModule : IDisposable
                 _fetched = new UsageBoard(eligible);
                 if (eligible.Any(provider => provider.ProviderId == AntigravityId))
                     _antigravityAccountHash = agyHash;
-                _board = AntigravityGroups.Pin(UsageProviderEngine.Merge(_fetched, _external), _antigravityPrimaryGroup);
             }
         }
 
@@ -70,14 +72,7 @@ internal sealed class OtherToolsModule : IDisposable
             firstDelay: TimeSpan.Zero);
     }
 
-    public void PublishInitial()
-    {
-        lock (_gate)
-        {
-            if (_fetched.Providers.Count == 0 && _external.Count == 0) return;
-        }
-        Publish();
-    }
+    public void PublishInitial() => Publish();
 
     public IReadOnlyList<PluginMiniCardView> Cards(bool chinese, Func<string, bool> enabled)
     {
@@ -154,7 +149,8 @@ internal sealed class OtherToolsModule : IDisposable
                 var detect = new UsageDetectContext(_paths, ProcessUsageEnvironment.Instance, enabled(UsageProviderIds.Claude));
                 var registry = UsageProviderRegistry.All;
                 var results = new UsageProviderSnapshot?[registry.Count];
-                var tasks = new Task[registry.Count];
+                var tasks = new Task[registry.Count + 1];
+                tasks[^1] = RefreshCockpitAsync(enabled, request.Now);
                 for (var index = 0; index < registry.Count; index++)
                 {
                     var slot = index;
@@ -264,6 +260,21 @@ internal sealed class OtherToolsModule : IDisposable
         }
     }
 
+    private async Task RefreshCockpitAsync(Func<string, bool> enabled, DateTimeOffset now)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        try
+        {
+            if (await _cockpitAccounts.RefreshCachedQuotasAsync(enabled, now, timeout.Token).ConfigureAwait(false) && !_disposed)
+                Publish();
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
+        catch (CockpitAccountsException error)
+        {
+            AppDiagnostics.RecordMonitorFailure("usage-board", "cockpit", "", error.Code);
+        }
+    }
+
     private void CommitProviderResult(
         string providerId,
         UsageProviderSnapshot? snapshot,
@@ -322,12 +333,13 @@ internal sealed class OtherToolsModule : IDisposable
         lock (_gate) return AntigravityGroups.Groups(_board);
     }
 
-    private void Publish()
+    internal void Publish()
     {
         UsageBoard merged;
         lock (_gate)
         {
-            merged = AntigravityGroups.Pin(UsageProviderEngine.Merge(_fetched, _external), _antigravityPrimaryGroup);
+            var local = UsageProviderEngine.Merge(_fetched, _external);
+            merged = AntigravityGroups.Pin(_cockpitAccounts.MergeUsage(local, _enabled, DateTimeOffset.UtcNow), _antigravityPrimaryGroup);
             _board = merged;
         }
         if (_disposed || _bar.IsDisposed) return;

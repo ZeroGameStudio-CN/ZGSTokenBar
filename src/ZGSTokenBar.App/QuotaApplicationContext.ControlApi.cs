@@ -337,6 +337,7 @@ internal sealed partial class QuotaApplicationContext
                 IntakePanelBounds = ActiveIntakePanel is { } panel
                     ? new UiBounds(panel.Left, panel.Top, panel.Width, panel.Height) : null,
                 VisibleCodexAccountCount = _bar.Visible ? _bar.VisibleCodexAccountCount : 0,
+                DockAccountCounts = _bar.DockAccountCounts(),
                 IntakeMiniBounds = _bar.Visible && _bar.HasIntakeCard && _bar.MiniPluginBounds(MiniAreaIds.Intake) is { } intakeBounds
                     ? new((int)intakeBounds.X, (int)intakeBounds.Y, (int)intakeBounds.Width, (int)intakeBounds.Height) : null,
                 IntakeProjectCount = ActiveIntakePanel is IntakeObserverForm intake ? intake.Observation.Projects : 0,
@@ -455,6 +456,37 @@ internal sealed partial class QuotaApplicationContext
             return result with { RefreshRequested = scheduled };
         }
         catch (CodexAccountsException error) { throw new HostCommandException(error.Code, error.Message); }
+    }
+
+    private readonly CockpitAccountSync _cockpitAccounts;
+
+    public async ValueTask<CockpitAccountsResult> ManageCockpitAccountsAsync(CockpitAccountsRequest request, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (request.Action == "list") return _cockpitAccounts.List(request.Platform, request.Offset);
+            if (request.Action != "sync" || request.Platform is not null || request.Offset != 0)
+                throw new CockpitAccountsException("invalid_arguments", "Sync reads every Cockpit account library.");
+
+            var result = await Task.Run(() => _cockpitAccounts.SyncAsync(cancellationToken), cancellationToken);
+            await InvokeOnUiAsync(() =>
+            {
+                _otherToolsModule.Publish();
+                return true;
+            }, CancellationToken.None);
+
+            if (result.Platforms.All(platform => platform.Platform != "codex" || platform.Total == 0)) return result;
+            try
+            {
+                await ManageCodexAccountsAsync(new("sync", All: true), CancellationToken.None);
+                return result with { CodexSyncStatus = "synced" };
+            }
+            catch (HostCommandException error)
+            {
+                return result with { CodexSyncStatus = error.Code };
+            }
+        }
+        catch (CockpitAccountsException error) { throw new HostCommandException(error.Code, error.Message); }
     }
 
     public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken) =>

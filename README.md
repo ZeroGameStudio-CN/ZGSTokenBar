@@ -39,7 +39,9 @@ npm run dist
 
 ## CLI
 
-Use `codex-accounts preview --json` to discover accounts in the local Cockpit library. Run `codex-accounts sync --id <id> --json` for selected accounts or `codex-accounts sync --all --json` for the current list. Read quota windows with `codex-accounts quota --json`. `codex-accounts help` also lists the JSON backup import commands.
+With Cockpit Tools 1.5.8 or later running, use **Sync local accounts** in Settings → Modules or run `cockpit-accounts sync --json` to sync the local Cockpit account libraries and saved quotas. Run `cockpit-accounts list --platform antigravity --json` to review AGY accounts.
+
+Use `codex-accounts preview --json` to discover Codex subscriptions in the local Cockpit library. Run `codex-accounts sync --id <id> --json` for selected accounts or `codex-accounts sync --all --json` for the current list. Read quota windows with `codex-accounts quota --json`. `codex-accounts help` also lists the JSON backup import commands.
 
 ```powershell
 ZGSTokenBar.Cli.exe settings

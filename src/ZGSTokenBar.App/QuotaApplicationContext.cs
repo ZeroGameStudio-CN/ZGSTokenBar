@@ -136,11 +136,13 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             activeProviders: _activeProviders,
             enabledQuotaProviders: Enum.GetValues<ProviderKind>().Where(_settings.IsEnabled).ToHashSet());
         _bar.UsageBoardChanged += (_, board) => ObserveUsagePace(board);
+        _cockpitAccounts = new CockpitAccountSync(_store.DataDirectory);
         _otherToolsModule = new OtherToolsModule(
             _bar,
             ApplyGenericPluginCards,
             _refreshScheduler,
             _store,
+            _cockpitAccounts,
             id => _settings.IsPluginEnabled(id, true));
         _bar.SetQuotaPaceEstimates(QuotaPaceEstimates(_snapshot, now));
         _bar.SetCodexQuotaTokenSummaries(CodexQuotaTokenSummaries(now));
