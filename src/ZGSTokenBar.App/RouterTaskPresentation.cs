@@ -137,6 +137,8 @@ internal static class RouterTaskPresentation
         var labelEnd = value.IndexOf(" · ", StringComparison.Ordinal);
         var label = labelEnd is > 0 and < 32 ? value[..(labelEnd + 3)] : "";
         var caption = value[label.Length..].Trim();
+        if (label.Length == 0 && caption.Equals("direct", StringComparison.OrdinalIgnoreCase))
+            return "来源未绑定";
         while (caption.StartsWith("[$", StringComparison.Ordinal))
         {
             var link = Regex.Match(caption, @"^\[\$[^\]\r\n]+\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)\s*");
@@ -152,7 +154,7 @@ internal static class RouterTaskPresentation
         caption = Regex.Replace(caption.TrimStart(), @"^#{1,6}\s+", "");
         if (caption.Length == 0 && value.AsSpan(label.Length).TrimStart().StartsWith("[$", StringComparison.Ordinal))
             caption = "技能引用";
-        if (Guid.TryParse(caption, out _)) caption = "原对话";
+        if (Guid.TryParse(caption, out var guid)) caption = "会话 " + guid.ToString("D")[..8];
         var text = Regex.Replace(label + caption, @"\s+", " ").Trim();
         return text.Length > 72 ? text[..71] + "…" : text;
     }

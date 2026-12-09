@@ -937,6 +937,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
                         RouterJson.Text(row, "wait"));
                     displayed.Cells["priority"]!.Tag = priority.Tone;
                     displayed.Cells["priority"]!.ToolTipText = priority.ToolTip;
+                    displayed.Cells["source"]!.ToolTipText = RouterJson.Text(row, "source");
                     displayed.Tag = row;
                     displayed.Selected = RouterJson.Text(row, "id") == selected;
                 }
@@ -1217,22 +1218,25 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
                 var id = RouterJson.Text(rowData, "id");
                 if (i >= _history.RowCount)
                 {
+                    var rawSource = RouterJson.Text(rowData, "source", RouterJson.Text(rowData, "threadId"));
                     var n = _history.Rows.Add(
                         SubmittedTime(RouterJson.HistoryCreatedLocal(rowData)),
                         RouterJson.HistoryTask(rowData),
-                        RouterTaskPresentation.Source(RouterJson.Text(rowData, "source", RouterJson.Text(rowData, "threadId"))),
+                        RouterTaskPresentation.Source(rawSource),
                         ResultName(rowData),
                         RouterTaskPresentation.FormatCellDuration(RouterJson.Number(rowData, "occupiedSeconds") ?? RouterJson.Number(rowData, "executionSeconds")),
                         RouterJson.Boolean(rowData, "cleanupVerified") ? "✓" : "待确认");
                     var added = _history.Rows[n];
                     added.Tag = rowData;
                     added.Cells[0].ToolTipText = RouterJson.HistoryCreatedLocal(rowData);
+                    added.Cells[2].ToolTipText = rawSource;
                     added.Cells[4].ToolTipText = TimingDetails(rowData, includeSectionHeaders: false);
                     added.Selected = selectedHistory.Length > 0 && id == selectedHistory;
                     continue;
                 }
 
                 var existing = _history.Rows[i];
+                var nextSource = RouterJson.Text(rowData, "source", RouterJson.Text(rowData, "threadId"));
                 var unchanged = existing.Tag is JsonElement prev
                     && RouterJson.Text(prev, "id") == id
                     && RouterJson.Text(prev, "outcome") == RouterJson.Text(rowData, "outcome")
@@ -1241,18 +1245,20 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
                     && RouterJson.Number(prev, "occupiedSeconds") == RouterJson.Number(rowData, "occupiedSeconds")
                     && RouterJson.Number(prev, "executionSeconds") == RouterJson.Number(rowData, "executionSeconds")
                     && RouterJson.HistoryCreatedLocal(prev) == RouterJson.HistoryCreatedLocal(rowData)
-                    && RouterJson.HistoryTask(prev) == RouterJson.HistoryTask(rowData);
+                    && RouterJson.HistoryTask(prev) == RouterJson.HistoryTask(rowData)
+                    && RouterJson.Text(prev, "source", RouterJson.Text(prev, "threadId")) == nextSource;
                 existing.Tag = rowData;
                 if (!unchanged)
                 {
                     existing.SetValues(
                         SubmittedTime(RouterJson.HistoryCreatedLocal(rowData)),
                         RouterJson.HistoryTask(rowData),
-                        RouterTaskPresentation.Source(RouterJson.Text(rowData, "source", RouterJson.Text(rowData, "threadId"))),
+                        RouterTaskPresentation.Source(nextSource),
                         ResultName(rowData),
                         RouterTaskPresentation.FormatCellDuration(RouterJson.Number(rowData, "occupiedSeconds") ?? RouterJson.Number(rowData, "executionSeconds")),
                         RouterJson.Boolean(rowData, "cleanupVerified") ? "✓" : "待确认");
                     existing.Cells[0].ToolTipText = RouterJson.HistoryCreatedLocal(rowData);
+                    existing.Cells[2].ToolTipText = nextSource;
                     existing.Cells[4].ToolTipText = TimingDetails(rowData, includeSectionHeaders: false);
                 }
                 existing.Selected = selectedHistory.Length > 0 && id == selectedHistory;
@@ -1369,15 +1375,34 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         var task = RouterJson.HistoryTask(row);
         var submitted = SubmittedTime(RouterJson.HistoryCreatedLocal(row));
         var released = RouterJson.Boolean(row, "cleanupVerified") ? "已确认" : "待确认";
-        var source = RouterTaskPresentation.Source(RouterJson.Text(row, "source"));
+        var rawSource = RouterJson.Text(row, "source", RouterJson.Text(row, "threadId"));
+        var source = rawSource.Length > 0 ? RouterTaskPresentation.Source(rawSource) : "";
+        var provenance = FormatSourceProvenance(row);
         var basic = JoinDetails(
             "── 基本信息",
             $"结果  {ResultName(row)}",
             $"提交  {submitted}",
             $"资源释放  {released}",
-            source.Length > 0 ? "来源  " + source : "");
+            source.Length > 0 ? "来源  " + source : "",
+            provenance.Length > 0 ? "来源标识  " + provenance : "");
         var summary = basic + Environment.NewLine + Environment.NewLine + TimingDetails(row, includeSectionHeaders: true);
         return new("任务记录", task.Length > 0 ? task : "任务记录", summary, row.GetRawText());
+    }
+
+    private static string FormatSourceProvenance(JsonElement row)
+    {
+        var identity = RouterJson.Field(row, "sourceIdentity");
+        var owner = RouterJson.Field(row, "owner");
+        var agent = RouterJson.Text(identity, "agent", RouterJson.Text(owner, "agent"));
+        var instance = RouterJson.Text(owner, "instanceLabel", RouterJson.Text(identity, "instanceId"));
+        var session = RouterJson.Text(identity, "sessionId", RouterJson.Text(owner, "sessionId"));
+        var thread = RouterJson.Text(row, "threadId", RouterJson.Text(owner, "threadId"));
+        var parts = new List<string>(3);
+        if (agent.Length > 0) parts.Add(instance.Length > 0 && !instance.Equals(agent, StringComparison.OrdinalIgnoreCase) ? $"{agent} ({instance})" : agent);
+        else if (instance.Length > 0) parts.Add(instance);
+        if (session.Length > 0) parts.Add(session);
+        if (thread.Length > 0 && !thread.Equals(session, StringComparison.OrdinalIgnoreCase)) parts.Add("thread " + thread);
+        return string.Join(" · ", parts);
     }
     private static string ResultName(JsonElement row) => RouterJson.Text(row, "failureClass") switch
     {

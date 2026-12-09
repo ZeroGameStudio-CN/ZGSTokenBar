@@ -93,8 +93,11 @@ internal static class RouterModuleTests
             "Dots in ordinary titles do not truncate the task");
         Check(RouterTaskPresentation.Source("pro1 · [$sample](C:/tools/SKILL.md) 校对读档表现") == "pro1 · 校对读档表现"
             && RouterTaskPresentation.Source("pro2 · ## Referenced chats with Codex: [partial") == "pro2 · 引用对话"
-            && RouterTaskPresentation.Source("pro2 · [$sample](C:/truncated") == "pro2 · 技能引用",
-            "Source captions conceal harness metadata and retain the conversation label");
+            && RouterTaskPresentation.Source("pro2 · [$sample](C:/truncated") == "pro2 · 技能引用"
+            && RouterTaskPresentation.Source("direct") == "来源未绑定"
+            && RouterTaskPresentation.Source("01a22701-c213-7e80-85f4-39131fd4a784") == "会话 01a22701"
+            && RouterTaskPresentation.Source("pro2 · 01a22701-c213-7e80-85f4-39131fd4a784") == "pro2 · 会话 01a22701",
+            "Source captions conceal harness metadata, normalize legacy direct fallback, and preserve short session prefixes");
     }
 
     private static void RefusalTiming()
@@ -601,6 +604,25 @@ internal static class RouterModuleTests
         Check(body.Contains("资源释放  已确认") && body.Contains("结果  测试失败")
             && !body.Contains("\"outcome\"") && AllControls(dialog).OfType<RouterButton>().Any(button => button.Text == "复制 JSON"),
             "The task detail shows a readable summary with an explicit JSON copy action");
+        var previousSource = history.Rows[0].Cells[2].Value?.ToString();
+        handler.FirstSource = "ultra2 · 来源刷新后标题";
+        Pump(form.RefreshViewAsync(forceHistory: true));
+        Check(history.Rows[0].Cells[2].Value?.ToString() == "ultra2 · 来源刷新后标题"
+            && history.Rows[0].Cells[2].ToolTipText == "ultra2 · 来源刷新后标题"
+            && previousSource != "ultra2 · 来源刷新后标题",
+            "Refreshing history updates a row in place when only its resolved source changes");
+        var provenanceRow = JsonSerializer.SerializeToElement(new
+        {
+            id = new string('c', 32), task = "来源标识详情测试", createdLocal = "2026-12-09T16:40:00+08:00",
+            outcome = "completed", cleanupVerified = true, source = "ultra2 · 对话标题",
+            sourceIdentity = new { agent = "agy", sessionId = "7cd9a965-8f02-459a-9a63-61c8fbf1d345" },
+            owner = new { agent = "agy", instanceLabel = "ultra2", sessionId = "7cd9a965-8f02-459a-9a63-61c8fbf1d345" },
+        });
+        using var provenanceDialog = RouterMonitorForm.CreateRecordDialog(provenanceRow);
+        var provenanceBody = AllControls(provenanceDialog).OfType<System.Windows.Forms.RichTextBox>().Single().Text;
+        Check(provenanceBody.Contains("来源  ultra2 · 对话标题")
+            && provenanceBody.Contains("来源标识  agy (ultra2) · 7cd9a965-8f02-459a-9a63-61c8fbf1d345"),
+            "Record details surface structured source provenance alongside the readable source label");
         var priorHistoryHeight = history.Height;
         handler.EmptyQueue = true;
         Pump(form.RefreshViewAsync());
