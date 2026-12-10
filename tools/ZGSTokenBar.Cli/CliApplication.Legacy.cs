@@ -133,7 +133,7 @@ internal static partial class CliApplication
             "mini move <area-id> [before-area-id]",
             "mini move <dock-block-id> [before-dock-block-id] (see dockBlocks in mini status --json)",
             "window inspect",
-            "router show|hide",
+            "router show|hide|verify",
             "intake show|hide",
             "codex-accounts list|preview|sync|import|remove|quota|tiers|open (see codex-accounts help)",
             "cockpit-accounts sync|list (see cockpit-accounts help)",

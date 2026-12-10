@@ -42,6 +42,7 @@ internal static class RouterModuleTests
         DailyThroughputSummary();
         CrossProjectSlotOverlap();
         DailyDurationBreakdown();
+        VerifyPoolOverview();
         using var handler = new Fixture();
         using var client = new RouterMonitorClient(handler);
         var snapshot = client.SnapshotAsync().GetAwaiter().GetResult();
@@ -1111,6 +1112,7 @@ internal static class RouterModuleTests
             Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
                 "Compact duration strip retains scroll-free tables at 192 DPI");
         Save(compactDurations, Path.Combine(directory, "router-compact-durations-192.png"));
+        CaptureVerifyPool(directory);
         var compactFilterBtn = AllControls(compactDurations).OfType<RouterButton>().Single(b => b.AccessibleName == "筛选记录");
         compactFilterBtn.PerformClick();
         Pump(compactDurations.HistoryAsync());
@@ -1426,6 +1428,8 @@ internal static class RouterModuleTests
         internal string? UnavailableProject, FirstSource;
         internal string Elapsed = "1:25";
         internal bool FailQueue, FailHistory, EmptyQueue, QueuePriorities;
+        internal bool AdvertiseVerifyOverview;
+        internal JsonElement? VerifyOverviewPayload;
         internal bool LoseControlReply, OldApi, WrongProject, Stale, Oversized, Empty, NativeError, PreflightRefusal, LocalQueueUnavailable, SimulateProjectsTimeout, SimulateConnectionRefused;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -1449,7 +1453,14 @@ internal static class RouterModuleTests
             if (route == "/health")
             {
                 if (Oversized) return new(HttpStatusCode.OK) { Content = new StringContent(new string('x', 1024 * 1024 + 1)) };
+                if (AdvertiseVerifyOverview)
+                    return Json(new { apiVersion = OldApi ? 0 : 1, instanceId = new string('d', 32), capabilities = new[] { "verify-overview" } });
                 return Json(new { apiVersion = OldApi ? 0 : 1, instanceId = new string('d', 32) });
+            }
+            if (route == "/api/verify/overview")
+            {
+                if (VerifyOverviewPayload is { } verifyPayload) return Json(verifyPayload);
+                return Json(SampleVerifyOverview());
             }
             if (LocalQueueUnavailable && route is "/api/projects" or "/api/view")
                 return new(HttpStatusCode.ServiceUnavailable)
@@ -2254,6 +2265,169 @@ internal static class RouterModuleTests
             && labels.Any(l => l.Visible && l.Text == "用时 1:45")
             && !currentMenu.Enabled,
             "Single-project view displays external window reason and elapsed clock without enabling job controls");
+        form.Close();
+    }
+
+    private static JsonElement SampleVerifyOverview(int blocked = 0, int queued = 2, int active = 1, int completed = 5) => JsonSerializer.SerializeToElement(new
+    {
+        available = true,
+        daemonPid = 105116,
+        counts = new { queued, active, blocked, completed, failed = 0 },
+        branchLocks = active > 0 ? new object[] { new { branch = "POB:/main", submissionId = "sub00001" } } : Array.Empty<object>(),
+        slots = new object[]
+        {
+            new
+            {
+                slotId = "POB_Verify_01", editorMode = "warm_batchmode", state = "clean",
+                loadedChangeset = 20154, pendingCount = 0, editorPid = 9101,
+                editorModeActive = "batchmode", editorRamMb = 1433.6, editorRunsSinceRestart = 3,
+                leaseSubmissionId = "", lastError = "",
+            },
+            new
+            {
+                slotId = "POB_Verify_02", editorMode = "warm_batchmode", state = "leased",
+                loadedChangeset = 20154, pendingCount = 2, editorPid = 9102,
+                editorModeActive = "batchmode", editorRamMb = 1638.4, editorRunsSinceRestart = 4,
+                leaseSubmissionId = "a1b2c3d4e5f67890",
+                leaseOwner = new { agent = "pro1", title = "HUD 修复" },
+                lastError = "",
+            },
+            new
+            {
+                slotId = "POB_Verify_03", editorMode = "warm_batchmode", state = "dirty_blocked",
+                loadedChangeset = 20153, pendingCount = 1, editorPid = 9103,
+                editorModeActive = "batchmode", editorRamMb = 1536.0, editorRunsSinceRestart = 1,
+                leaseSubmissionId = "", lastError = "检测到未归属修改",
+                dirtySummary = new { pending = new[] { "Assets/Scripts/TestAsset.asset" } },
+            },
+            new
+            {
+                slotId = "POB_Verify_04", editorMode = "on_demand_gui", state = "clean",
+                loadedChangeset = 20154, pendingCount = 0, editorPid = (int?)null,
+                editorModeActive = "", editorRamMb = (double?)null, editorRunsSinceRestart = 0,
+                leaseSubmissionId = "", lastError = "",
+            },
+        },
+        active = new object[]
+        {
+            new { id = "a1b2c3d4e5f67890", displayName = "HUD 修复", phase = "verifying", slotId = "POB_Verify_02", fileCount = 2 },
+        },
+        queued = new object[]
+        {
+            new { id = "b2c3d4e5f6789012", displayName = "背包排序校验", phase = "queued", slotId = "", fileCount = 3 },
+        },
+    });
+
+    private static void VerifyPoolOverview()
+    {
+        using var legacy = new Fixture();
+        using var legacyClient = new RouterMonitorClient(legacy);
+        var legacySnap = legacyClient.SnapshotAsync().GetAwaiter().GetResult();
+        Check(!legacySnap.SupportsVerifyOverview && legacySnap.VerifyOverview is null
+            && legacy.Routes.All(uri => uri.AbsolutePath != "/api/verify/overview"),
+            "Monitors without verify-overview capability do not receive verify requests");
+
+        using var handler = new Fixture { AdvertiseVerifyOverview = true };
+        using var client = new RouterMonitorClient(handler);
+        var single = client.SnapshotAsync(Fixture.Project).GetAwaiter().GetResult();
+        Check(single.SupportsVerifyOverview && single.VerifyOverview is { ValueKind: JsonValueKind.Object }
+            && RouterJson.Boolean(single.VerifyOverview.Value, "available"),
+            "Single-project snapshot reads /api/verify/overview when advertised");
+
+        var all = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        Check(all.SupportsVerifyOverview && all.VerifyOverview is { ValueKind: JsonValueKind.Object }
+            && RouterJson.Integer(RouterJson.Field(all.VerifyOverview.Value, "counts"), "queued") == 2,
+            "All-project snapshot reads /api/verify/overview when advertised");
+
+        var direct = client.ReadVerifyOverviewAsync().GetAwaiter().GetResult();
+        Check(RouterJson.Boolean(direct, "available") && RouterJson.Rows(direct, "slots").Count() == 4,
+            "Direct ReadVerifyOverviewAsync returns raw verify pool overview");
+
+        var model = RouterVerifyOverviewModel.Parse(direct);
+        Check(model.Available && model.DaemonPid == 105116 && model.Slots.Count == 4
+            && RouterVerifyOverviewModel.PillLabel(model.Slots[0]) == "01 净·B"
+            && RouterVerifyOverviewModel.PillLabel(model.Slots[1]) == "02 占"
+            && RouterVerifyOverviewModel.PillLabel(model.Slots[2]) == "03 脏"
+            && RouterVerifyOverviewModel.PillLabel(model.Slots[3]) == "04 待机"
+            && RouterVerifyOverviewModel.SlotTooltip(model.Slots[1]).Contains("pro1 · HUD 修复")
+            && RouterVerifyOverviewModel.SlotTooltip(model.Slots[2]).Contains("TestAsset.asset")
+            && model.SummaryTooltip().Contains("105116") && model.SummaryTooltip().Contains("背包排序校验"),
+            "RouterVerifyOverviewModel parses slots, pill labels and tooltips faithfully");
+
+        // Plugin mini-card publishes verify summary fields and promotes idle blocked state to attention.
+        var plugin = new RouterPlugin(new RouterMonitorClient(handler));
+        try
+        {
+            var runningCard = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
+            var runningSummary = runningCard.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
+            Check(runningSummary["router.verify.slots"].Value.Text == "2/4 净 · 1 占 · 1 脏"
+                && runningSummary["router.verify.queued"].Value.Integer == 2
+                && runningSummary["router.verify.active"].Value.Integer == 1
+                && runningSummary["router.verify.blocked"].Value.Integer == 0,
+                "RouterPlugin attaches verify pool summary metrics when available");
+
+            handler.Empty = true;
+            handler.VerifyOverviewPayload = SampleVerifyOverview(blocked: 1, queued: 0, active: 0);
+            var blockedCard = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
+            var blockedSummary = blockedCard.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
+            Check(blockedSummary["router.state"].Status == "attention"
+                && blockedSummary["router.phase"].Value.Text == "验证阻塞 1"
+                && blockedSummary["router.verify.blocked"].Value.Integer == 1,
+                "Idle Router card surfaces verify pool blocked items as attention");
+        }
+        finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+
+        handler.Empty = false;
+        handler.VerifyOverviewPayload = SampleVerifyOverview(blocked: 0, queued: 2, active: 1, completed: 5);
+        foreach (var scale in new[] { 1f, 1.5f })
+        {
+            using var form = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
+            { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+            var area = new Rectangle(0, 0, (int)(1440 * scale), (int)(1000 * scale));
+            form.ConfigureFor(new Rectangle(400, area.Bottom, 48, 44), false, scale,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+            var rootTable = form.Controls.OfType<System.Windows.Forms.TableLayoutPanel>().Single();
+            Check(Math.Abs(rootTable.RowStyles[1].Height - 110f * scale) < 1f,
+                $"Initial Row 1 height matches standard layout before verify overview arrives (scale={scale})");
+            form.Show();
+            Pump(form.RefreshViewAsync());
+            var strip = AllControls(form).OfType<RouterVerifyStrip>().Single();
+            Check(strip.Visible && strip.DesiredLogicalHeight == 32 && strip.Width > 200 && strip.Height > 20
+                && Math.Abs(rootTable.RowStyles[1].Height - 146f * scale) < 1f
+                && strip.AccessibleDescription!.Contains("验证池 2/4 净 · 1 占 · 1 脏"),
+                $"RouterMonitorForm shows verify strip and expands Row 1 cleanly (scale={scale})");
+            using (var bmp = new Bitmap(strip.Width, strip.Height))
+                strip.DrawToBitmap(bmp, strip.ClientRectangle);
+            typeof(RouterVerifyStrip).GetMethod("OnMouseMove", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(strip, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.None, 0, (int)(72 * scale), strip.Height / 2, 0)]);
+            Check(strip.PointerTooltip.Contains("POB_Verify_01") && strip.PointerTooltip.Contains("cs:20154"),
+                $"Hovering slot pill surfaces exact slot metadata tooltip (scale={scale})");
+
+            form.ApplyUnavailable("当前状态读取超时");
+            Check(!strip.Visible && strip.DesiredLogicalHeight == 0
+                && Math.Abs(rootTable.RowStyles[1].Height - 110f * scale) < 1f,
+                $"Unavailable state clears verify strip and restores standard Row 1 height (scale={scale})");
+            form.Close();
+        }
+    }
+
+    private static void CaptureVerifyPool(string directory)
+    {
+        using var handler = new Fixture { AdvertiseVerifyOverview = true, QueuePriorities = true };
+        using var form = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
+        {
+            ShowInTaskbar = false,
+            StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+            Location = new(-30000, -30000),
+        };
+        const float scale = 1.5f;
+        var area = new Rectangle(0, 0, (int)(1440 * scale), (int)(1000 * scale));
+        form.ConfigureFor(new Rectangle(400, area.Bottom, 48, 44), true, scale,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+        form.Show();
+        Pump(form.RefreshViewAsync());
+        System.Windows.Forms.Application.DoEvents();
+        Save(form, Path.Combine(directory, "router-verify-pool-144.png"));
         form.Close();
     }
 }

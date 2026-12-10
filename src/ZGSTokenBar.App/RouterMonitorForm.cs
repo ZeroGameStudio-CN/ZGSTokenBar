@@ -42,7 +42,9 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     private readonly RouterButton _historyToday, _historyAll;
     private readonly ContextMenuStrip _currentMenu = new() { ShowImageMargin = false };
     private readonly TableLayoutPanel _root;
+    private readonly TableLayoutPanel _summary;
     private readonly TableLayoutPanel _singleTask;
+    private readonly RouterVerifyStrip _verifyStrip = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 4, 0, 0), Visible = false };
     private readonly FlowLayoutPanel _filters;
     private readonly Label _currentHeading = Label("当前", 52), _queueHeading = Label("排队", 120), _historyHeading = Label("历史", 40), _historySummary = Label("", 260);
     private readonly RouterHistoryMetricsStrip _historyMetrics = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 4), Visible = false };
@@ -119,9 +121,11 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _metrics.TextAlign = ContentAlignment.MiddleRight;
         _task.Dock = _detail.Dock = _source.Dock = _notice.Dock = _metrics.Dock = DockStyle.Fill;
         _task.Margin = _detail.Margin = _source.Margin = _metrics.Margin = Padding.Empty;
-        var summary = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
-        summary.ColumnStyles.Add(new(SizeType.Percent, 100));
-        summary.RowStyles.Add(new(SizeType.Absolute, 27)); summary.RowStyles.Add(new(SizeType.Percent, 100));
+        _summary = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 3 };
+        _summary.ColumnStyles.Add(new(SizeType.Percent, 100));
+        _summary.RowStyles.Add(new(SizeType.Absolute, 27));
+        _summary.RowStyles.Add(new(SizeType.Percent, 100));
+        _summary.RowStyles.Add(new(SizeType.Absolute, 0));
         _currentMenuButton = IconButton(RouterButtonIcon.More, "当前任务操作", () => { _currentMenu.Show(_currentMenuButton!, new Point(0, _currentMenuButton!.Height)); return Task.CompletedTask; });
         _currentMenuButton.Visible = _project != RouterMonitorClient.AllProjects;
         _nativeStop = MenuItem("停止并收尾", () => CurrentControlAsync("stop"));
@@ -140,7 +144,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         var activePager = new MonitorTablePager(_active, hideSinglePage: true);
         var currentActions = Flow([_currentMenuButton, .. activePager.Buttons.Reverse()]);
         currentActions.FlowDirection = FlowDirection.RightToLeft;
-        summary.Controls.Add(Header(Flow(_currentHeading, _headline), currentActions, 150), 0, 0);
+        _summary.Controls.Add(Header(Flow(_currentHeading, _headline), currentActions, 150), 0, 0);
         _singleTask = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 3 };
         _singleTask.ColumnStyles.Add(new(SizeType.Percent, 100));
         _singleTask.RowStyles.Add(new(SizeType.Absolute, 23));
@@ -151,9 +155,18 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _singleTask.Controls.Add(_source, 0, 2);
         var currentBody = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         currentBody.Controls.AddRange([_singleTask, _active]);
-        summary.Controls.Add(currentBody, 0, 1);
+        _summary.Controls.Add(currentBody, 0, 1);
+        _summary.Controls.Add(_verifyStrip, 0, 2);
+        _verifyStrip.PointerTooltipChanged += (_, regionChanged) =>
+        {
+            if (IsDisposed || Disposing) return;
+            var next = _verifyStrip.PointerTooltip;
+            if (regionChanged) _tips.Hide(_verifyStrip);
+            if (regionChanged || !string.Equals(_tips.GetToolTip(_verifyStrip), next, StringComparison.Ordinal))
+                _tips.SetToolTip(_verifyStrip, next);
+        };
         var currentSection = RouterSurface.Section("当前", featured: true);
-        currentSection.Controls.Add(summary); _root.Controls.Add(currentSection, 0, 1);
+        currentSection.Controls.Add(_summary); _root.Controls.Add(currentSection, 0, 1);
 
         _queue.EmptyTitle = "正在读取队列…"; _queue.EmptyDetail = "";
         _queue.Columns.AddRange(
@@ -366,7 +379,9 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _palette = new(UiTokens.CardSurface);
         ApplyMonitorPalette(_palette, _task);
         _metrics.ForeColor = UiTokens.Info;
+        _verifyStrip.ApplyPalette(_palette);
         _historyMetrics.ApplyPalette(_palette);
+        SyncVerifyStripLayout(performLayout: false);
         if (_historyMetrics.DesiredLogicalHeight > 0)
         {
             var compact = IsCompactMetricsViewport();
@@ -464,7 +479,8 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         var hasWindow = RouterMonitorClient.HasActiveEditorWindow(snapshot.View);
         var active = RouterJson.IsHex(RouterJson.Text(snapshot.View, "requestId"), 32) || hasWindow;
         // Keep the top "Current" card height stable across active/idle and project switches so queue/history never jump.
-        _root.RowStyles[1].Height = 110 * _popoverScale;
+        _verifyStrip.Update(fresh ? snapshot.VerifyOverview : null);
+        SyncVerifyStripLayout();
         _active.Visible = projects.Count > 0;
         _singleTask.Visible = projects.Count == 0;
         _currentMenuButton.Visible = !all;
@@ -766,6 +782,26 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         finally { _modal = false; }
     }
 
+    private void SyncVerifyStripLayout(bool performLayout = true)
+    {
+        var logical = _verifyStrip.DesiredLogicalHeight;
+        var stripHeight = logical > 0 ? (logical + 4) * _popoverScale : 0f;
+        var currentHeight = (110 + (logical > 0 ? logical + 4 : 0)) * _popoverScale;
+        _verifyStrip.Visible = logical > 0;
+        var changed = false;
+        if (Math.Abs(_summary.RowStyles[2].Height - stripHeight) >= 0.5f)
+        {
+            _summary.RowStyles[2].Height = stripHeight;
+            changed = true;
+        }
+        if (Math.Abs(_root.RowStyles[1].Height - currentHeight) >= 0.5f)
+        {
+            _root.RowStyles[1].Height = currentHeight;
+            changed = true;
+        }
+        if (changed && performLayout) _root.PerformLayout();
+    }
+
     private void ClearHistoryMetrics()
     {
         _metricsLogicalHeight = 0;
@@ -787,6 +823,11 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _freshness.ForeColor = localQueueUnavailable || timedOut ? Color.Goldenrod : Color.Salmon;
         _headline.Text = "状态未确认"; _headline.Accent = RouterVisualPalette.State("warning"); _headline.Invalidate();
         if (_snapshot is { } snapshot) ApplyCurrentTasks(snapshot, fresh: false);
+        else
+        {
+            _verifyStrip.Update(null);
+            SyncVerifyStripLayout();
+        }
         if (!_queueReady)
         {
             _queue.EmptyTitle = "等待连接";

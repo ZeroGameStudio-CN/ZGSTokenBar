@@ -19,6 +19,7 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
         string project = "", phaseLabel = "状态未确认", elapsed = "";
         var waiting = 0;
         var connected = false;
+        ContributionSummaryItem[] verifyItems = [];
         try
         {
             var snapshot = await _client.SnapshotAsync(cancellationToken: cancellationToken, aggregateQueuedCount: true);
@@ -57,6 +58,33 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
                 };
             if (connected && (RouterJson.Field(snapshot.View, "currentExecution").ValueKind == System.Text.Json.JsonValueKind.Object || hasWindow))
                 elapsed = RouterJson.Text(snapshot.View, "elapsed");
+            if (connected && snapshot.VerifyOverview is { ValueKind: System.Text.Json.JsonValueKind.Object } verify
+                && RouterJson.Boolean(verify, "available"))
+            {
+                var slots = RouterJson.Rows(verify, "slots").ToArray();
+                var cleanCount = slots.Count(slot => RouterJson.Text(slot, "state") == "clean");
+                var leasedCount = slots.Count(slot => RouterJson.Text(slot, "state") is "leased" or "reclaiming");
+                var dirtyCount = slots.Count(slot => RouterJson.Text(slot, "state") == "dirty_blocked");
+                var counts = RouterJson.Field(verify, "counts");
+                var vQueued = RouterJson.Integer(counts, "queued");
+                var vActive = RouterJson.Integer(counts, "active");
+                var vBlocked = RouterJson.Integer(counts, "blocked");
+                var parts = new List<string>(3) { $"{cleanCount}/{slots.Length} 净" };
+                if (leasedCount > 0) parts.Add($"{leasedCount} 占");
+                if (dirtyCount > 0) parts.Add($"{dirtyCount} 脏");
+                verifyItems =
+                [
+                    new("router.verify.slots", new("text", Text: string.Join(" · ", parts)), vBlocked > 0 ? "attention" : leasedCount > 0 ? "running" : cleanCount > 0 ? "idle" : "cleanup"),
+                    new("router.verify.queued", new("integer", Integer: vQueued)),
+                    new("router.verify.active", new("integer", Integer: vActive)),
+                    new("router.verify.blocked", new("integer", Integer: vBlocked)),
+                ];
+                if (vBlocked > 0 && iconState == "idle")
+                {
+                    iconState = "attention";
+                    phaseLabel = $"验证阻塞 {vBlocked}";
+                }
+            }
             if (waiting > 0) state += $" · 等待 {waiting}";
         }
         catch (RouterMonitorHttpException error) when (error.IsLocalDataUnavailable)
@@ -72,15 +100,16 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
         { _seen = true; state = "响应超时"; detail = "监视响应超时，原任务继续运行。"; iconState = "unknown"; phaseLabel = "状态未确认"; }
         catch (Exception error) when (error is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidDataException)
         { state = "连接中断"; detail = "状态未确认，原任务继续运行。"; }
-        var summary = new ContributionSummaryItem[]
-        {
+        ContributionSummaryItem[] summary =
+        [
             new("router.state", new("text", Text: state), iconState),
             new("router.task", new("text", Text: detail)),
             new("router.queued", new("integer", Integer: waiting)),
             new("router.project", new("text", Text: project)),
             new("router.phase", new("text", Text: phaseLabel)),
             new("router.elapsed", new("text", Text: elapsed)),
-        };
+            .. verifyItems,
+        ];
         return new(Id, context.Now, new(connected ? PluginHealthCode.Current : PluginHealthCode.Unavailable,
             connected, true, context.Now, connected ? "router.current" : "router.unavailable"),
             _seen ? [new("card.router", Id, "router", ContributionKind.Metric, 0, "Router", "router.icon", "accent.router", summary)] : [],

@@ -28,13 +28,17 @@ public sealed partial class RouterMonitorClient
         RouterJson.Number(row, "recorded") is null or > 0
         || RouterJson.Number(row, "pending") is null or > 0;
 
-    private async Task<RouterSnapshot> AllSnapshotAsync(string instance, JsonElement projects, CancellationToken token)
+    private async Task<RouterSnapshot> AllSnapshotAsync(string instance, JsonElement projects, bool supportsVerify, CancellationToken token)
     {
         // This poll's project catalog already covers idle direct queues. Keep
         // individual reads for work, handoff, active external windows, and incomplete catalog metadata.
         var projectsToRead = projects.EnumerateArray().Where(ProjectNeedsViewRead).ToArray();
-        var views = await MapProjectsAsync(projectsToRead, async row =>
-            (Project: row, View: await ProjectViewAsync(RouterJson.Text(row, "key"), token).ConfigureAwait(false)), token).ConfigureAwait(false);
+        var viewsTask = MapProjectsAsync(projectsToRead, async row =>
+            (Project: row, View: await ProjectViewAsync(RouterJson.Text(row, "key"), token).ConfigureAwait(false)), token);
+        var verifyTask = supportsVerify ? TryReadVerifyOverviewAsync(token) : Task.FromResult<JsonElement?>(null);
+        await Task.WhenAll(viewsTask, verifyTask).ConfigureAwait(false);
+        var views = await viewsTask.ConfigureAwait(false);
+        var verify = await verifyTask.ConfigureAwait(false);
         var active = views.Where(row => RouterJson.IsHex(RouterJson.Text(row.View, "requestId"), 32)
                 || HasActiveEditorWindow(row.View))
             .OrderBy(row => RouterJson.Text(row.Project, "name"), StringComparer.OrdinalIgnoreCase)
@@ -61,6 +65,7 @@ public sealed partial class RouterMonitorClient
         return new(instance, AllProjects, projects, view, DateTimeOffset.UtcNow)
         {
             QueuedCount = queued, QueueObservedAt = observed, ActiveProjects = active,
+            SupportsVerifyOverview = supportsVerify, VerifyOverview = verify,
         };
     }
 

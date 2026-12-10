@@ -6,6 +6,7 @@ using System.Text.Json;
 using ZGSTokenBar.Builtins;
 using ZGSTokenBar.Core;
 using ZGSTokenBar.Host;
+using ZGSTokenBar.Plugin.Router;
 using ZGSTokenBar.PluginSdk;
 using ZGSTokenBar.Transport.NamedPipe;
 
@@ -75,9 +76,59 @@ internal static partial class CliApplication
     private static async Task<int> RouterCommandAsync(string[] commandArgs, CliArguments options)
     {
         var action = Subcommand(commandArgs, "show");
+        if (action is "help" or "h" or "?")
+        {
+            const string usage = "router show|hide|verify";
+            return CliOutput.Result(
+                options.Json,
+                "router help",
+                JsonSerializer.SerializeToElement(new CliHelp("ZGSTokenBar Router", [usage]), CliJsonContext.Default.CliHelp),
+                usage);
+        }
+        if (action == "verify")
+            return await RouterVerifyCommandAsync(options);
         if (action is not ("show" or "hide")) return CliOutput.Unknown("router " + action, options.Json);
         using var parameters = JsonDocument.Parse(action == "show" ? "{\"visible\":true}" : "{\"visible\":false}");
         return await UnaryAsync("router " + action, "ui.router.setVisible", parameters.RootElement.Clone(), options);
+    }
+
+    private static async Task<int> RouterVerifyCommandAsync(CliArguments options)
+    {
+        using var client = new RouterMonitorClient();
+        using var timeout = new CancellationTokenSource(options.Timeout);
+        try
+        {
+            var payload = await client.ReadVerifyOverviewAsync(timeout.Token);
+            var available = RouterJson.Boolean(payload, "available");
+            var counts = RouterJson.Field(payload, "counts");
+            var daemonPid = RouterJson.Number(payload, "daemonPid") is { } pid ? ((int)pid).ToString(CultureInfo.InvariantCulture) : "—";
+            var lines = new List<string>
+            {
+                $"Verify/Submit Router: {(available ? "available" : "unavailable")} (daemonPid={daemonPid})",
+                $"Queue: queued={RouterJson.Integer(counts, "queued")} active={RouterJson.Integer(counts, "active")} blocked={RouterJson.Integer(counts, "blocked")} completed={RouterJson.Integer(counts, "completed")} failed={RouterJson.Integer(counts, "failed")}",
+            };
+            foreach (var slot in RouterJson.Rows(payload, "slots"))
+            {
+                var id = RouterJson.Text(slot, "slotId");
+                var mode = RouterJson.Text(slot, "editorMode");
+                var state = RouterJson.Text(slot, "state");
+                var cs = RouterJson.Number(slot, "loadedChangeset") is { } c ? $"cs:{(int)c}" : "—";
+                var pending = RouterJson.Integer(slot, "pendingCount");
+                var edPid = RouterJson.Number(slot, "editorPid") is { } ep ? $"pid={(int)ep}" : "stopped";
+                lines.Add($"  {id} [{mode}] {state} {cs} pending={pending} ({edPid})");
+            }
+            return CliOutput.Result(options.Json, "router verify", payload, string.Join(Environment.NewLine, lines));
+        }
+        catch (RouterMonitorHttpException error)
+        {
+            CliOutput.Write(options.Json, "router verify", null, new("router_verify_unavailable", error.UserMessage, true));
+            return 3;
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidDataException or IOException)
+        {
+            CliOutput.Write(options.Json, "router verify", null, new("router_monitor_unavailable", "Router monitor at 127.0.0.1:18761 is unavailable.", true));
+            return 3;
+        }
     }
 
     private static async Task<int> IntakeCommandAsync(string[] commandArgs, CliArguments options)
