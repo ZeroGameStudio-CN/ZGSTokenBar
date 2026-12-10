@@ -63,7 +63,6 @@ internal static partial class CliApplication
             "mini" => await MiniCommandAsync(commandArgs, commandLine),
             "window" => await WindowCommandAsync(commandArgs, commandLine),
             "router" => await RouterCommandAsync(commandArgs, commandLine),
-            "intake" => await IntakeCommandAsync(commandArgs, commandLine),
             "codex-usage" => await CodexHistoryCommandAsync(commandArgs, commandLine),
             "codex-accounts" => await CodexAccountsCommandAsync(commandArgs, commandLine),
             "cockpit-accounts" => await CockpitAccountsCommandAsync(commandArgs, commandLine),
@@ -129,15 +128,6 @@ internal static partial class CliApplication
             CliOutput.Write(options.Json, "router verify", null, new("router_monitor_unavailable", "Router monitor at 127.0.0.1:18761 is unavailable.", true));
             return 3;
         }
-    }
-
-    private static async Task<int> IntakeCommandAsync(string[] commandArgs, CliArguments options)
-    {
-        var action = Subcommand(commandArgs, "show");
-        if (action is not ("show" or "hide") || commandArgs.Length > 1)
-            return CliOutput.Unknown("intake " + action, options.Json);
-        using var parameters = JsonDocument.Parse(action == "show" ? "{\"visible\":true}" : "{\"visible\":false}");
-        return await UnaryAsync("intake " + action, "ui.intake.setVisible", parameters.RootElement.Clone(), options);
     }
 
     private static async Task<int> AppCommandAsync(string[] commandArgs, CliArguments options)

@@ -116,7 +116,6 @@ public sealed record WindowInspection(
     public string? TaskbarLastDetachDetail { get; init; }
     public DateTimeOffset? LastHealthCheckAt { get; init; }
     public IReadOnlyList<string> HealthIssues { get; init; } = [];
-    public int? IntakeProcessingCount { get; init; }
     public bool RemoteSession { get; init; }
     public double? ObservedOutputTokensPerSecond { get; init; }
     public DateTimeOffset? OutputRateCapturedAt { get; init; }
@@ -143,23 +142,8 @@ public sealed record WindowInspection(
     public bool CodexImportVisible { get; init; }
     public bool? SettingsFontsMatchLayout { get; init; }
     public bool RouterVisible { get; init; }
-    public bool IntakeVisible { get; init; }
-    public bool IntakePinned { get; init; }
-    public UiBounds? IntakePanelBounds { get; init; }
     public int VisibleCodexAccountCount { get; init; }
     public Dictionary<string, int>? DockAccountCounts { get; init; }
-    public UiBounds? IntakeMiniBounds { get; init; }
-    public int IntakeProjectCount { get; init; }
-    public int IntakeWorkItemCount { get; init; }
-    public string? IntakeMode { get; init; }
-    public int IntakeHistoryCount { get; init; }
-    public int IntakeInFlightCount { get; init; }
-    public string? IntakeServiceStatus { get; init; }
-    public int? IntakePendingReviewCount { get; init; }
-    public int? IntakeProtectedArchiveCount { get; init; }
-    public int? IntakeUnconfirmedCount { get; init; }
-    public int? IntakeClosedHistoryCount { get; init; }
-    public DateTimeOffset? IntakeObservedAt { get; init; }
     public long? DisplayedRouterQueuedCount { get; init; }
     public string? DisplayedRouterState { get; init; }
     public string? RouterProjectKey { get; init; }

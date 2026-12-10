@@ -4,18 +4,6 @@ using System.Globalization;
 
 namespace ZGSTokenBar.App;
 
-internal readonly record struct IntakeOverviewMetrics(
-    bool CountsKnown,
-    int InFlight,
-    int PendingReview,
-    int ProtectedArchive,
-    int Unconfirmed,
-    int TodayHistory,
-    bool HasTimedHistory,
-    int ClosedHistory,
-    string FallbackMessage,
-    bool Chinese);
-
 internal readonly record struct MonitorKpiItem(
     string Label,
     string Value,
@@ -447,85 +435,5 @@ internal sealed class RouterHistoryMetricsStrip : Control
                 new Rectangle((int)Math.Round(right - hintW), 0, hintW, Height), UiTokens.Muted,
                 MonitorStripPaint.MeasureFlags | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
         }
-    }
-}
-
-/// <summary>Compact owner-drawn KPI summary strip for the Intake service status card.</summary>
-internal sealed class IntakeOverviewStrip : Control
-{
-    private IntakeOverviewMetrics _metrics = new(false, 0, 0, 0, 0, 0, false, 0, "", true);
-    private RouterVisualPalette _palette = new(UiTokens.CardSurface);
-
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal IntakeOverviewMetrics Metrics => _metrics;
-
-    internal IntakeOverviewStrip()
-    {
-        AccessibleName = "分拣概览";
-        Margin = Padding.Empty;
-        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-    }
-
-    internal void Update(IntakeOverviewMetrics metrics, string summaryText, string? accessibleDescription = null)
-    {
-        _metrics = metrics;
-        Text = summaryText;
-        AccessibleDescription = accessibleDescription ?? summaryText;
-        Invalidate();
-    }
-
-    internal void ApplyPalette(RouterVisualPalette palette)
-    {
-        _palette = palette;
-        BackColor = Parent?.BackColor ?? palette.Surface;
-        Invalidate();
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        var s = RouterVisualGeometry.Scale(this);
-        MonitorStripPaint.DrawInsetCard(g, this, _palette, s);
-        if (Width <= 24 || Height <= 10) return;
-
-        var padX = 10f * s;
-        using var labelFont = new Font(Font.FontFamily, 10f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var valueFont = new Font(Font.FontFamily, 10.5f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-
-        if (!_metrics.CountsKnown)
-        {
-            TextRenderer.DrawText(g, _metrics.FallbackMessage, labelFont,
-                new Rectangle((int)Math.Round(padX), 0, Math.Max(1, Width - (int)Math.Round(padX * 2)), Height),
-                UiTokens.Muted,
-                MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
-            return;
-        }
-
-        string T(string zh, string en) => _metrics.Chinese ? zh : en;
-        var items = new List<MonitorKpiItem>(6)
-        {
-            new(T("在途", "In flight"), string.Create(CultureInfo.InvariantCulture, $"{_metrics.InFlight:N0}"),
-                _metrics.InFlight > 0 ? UiTokens.Info : UiTokens.Muted),
-            new(_metrics.Unconfirmed > 0 ? T("已知待核", "Known review") : T("待核对", "Needs review"),
-                string.Create(CultureInfo.InvariantCulture, $"{_metrics.PendingReview:N0}"),
-                _metrics.PendingReview > 0 ? UiTokens.Warning : UiTokens.Muted),
-        };
-        if (_metrics.Unconfirmed > 0)
-        {
-            items.Add(new(T("待确认", "Unconfirmed"), string.Create(CultureInfo.InvariantCulture, $"{_metrics.Unconfirmed:N0}"), UiTokens.Warning));
-        }
-        items.Add(new(T("归档保护", "Archive protected"), string.Create(CultureInfo.InvariantCulture, $"{_metrics.ProtectedArchive:N0}"),
-            _metrics.ProtectedArchive > 0 ? UiTokens.Accent : UiTokens.Muted));
-        if (_metrics.HasTimedHistory)
-        {
-            items.Add(new(T("今日记录", "Today"), string.Create(CultureInfo.InvariantCulture, $"{_metrics.TodayHistory:N0}"),
-                _metrics.TodayHistory > 0 ? UiTokens.TextStrong : UiTokens.Muted));
-        }
-        if (_metrics.ClosedHistory > 0)
-        {
-            items.Add(new(T("已结案", "Closed"), string.Create(CultureInfo.InvariantCulture, $"{_metrics.ClosedHistory:N0}"), UiTokens.Positive));
-        }
-
-        MonitorStripPaint.DrawKpiItems(g, padX, Width - padX, 0f, Height, items, labelFont, valueFont, labelFont, s);
     }
 }

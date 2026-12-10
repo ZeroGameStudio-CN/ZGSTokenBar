@@ -39,7 +39,5 @@ public interface IDesktopControl
         ValueTask.FromException<CockpitAccountsResult>(new HostCommandException("command_requires_desktop", "Cockpit sync requires the native desktop."));
     ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken) =>
         ValueTask.FromException(new HostCommandException("command_requires_desktop", "Router view requires the native desktop."));
-    ValueTask SetIntakeVisibleAsync(bool visible, CancellationToken cancellationToken) =>
-        ValueTask.FromException(new HostCommandException("command_requires_desktop", "Work intake view requires the native desktop."));
     ValueTask RequestExitAsync(CancellationToken cancellationToken);
 }

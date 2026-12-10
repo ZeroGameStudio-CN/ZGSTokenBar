@@ -69,16 +69,12 @@ internal sealed record GlassDockScene(
     public Func<string, Exception?, bool>? ItemPainted { get; init; }
     public double? Network { get; init; }
     public float? BlockDropGuideX { get; init; }
-    public bool IntakeHovered { get; init; }
-    public int? IntakeProcessingCount { get; init; }
-    public bool IntakeServiceConfigured { get; init; }
     public float? AnimatedWidth { get; init; }
     public RectangleF? AnimatedChipBounds { get; init; }
     public float ChipAlpha { get; init; } = 1f;
     public IReadOnlyList<GlassDockItemVisual>? ExitingItems { get; init; }
     public float? ChipHover { get; init; }
     public float? RouterHover { get; init; }
-    public float? IntakeHover { get; init; }
     public float? SystemHover { get; init; }
     public float? RateHover { get; init; }
 }
@@ -202,7 +198,6 @@ internal static class GlassDockPainter
         }
 
         var routerHover = Math.Clamp(scene.RouterHover ?? (scene.RouterHovered ? 1f : 0f), 0f, 1f);
-        var intakeHover = Math.Clamp(scene.IntakeHover ?? (scene.IntakeHovered ? 1f : 0f), 0f, 1f);
         var systemHover = Math.Clamp(scene.SystemHover ?? (scene.SystemHovered ? 1f : 0f), 0f, 1f);
         var rateHover = Math.Clamp(scene.RateHover ?? (scene.RateHovered ? 1f : 0f), 0f, 1f);
 
@@ -216,22 +211,6 @@ internal static class GlassDockPainter
                 var corner = scene.RingStyle == GlassRingStyle.IconPercentBelow && scene.PercentPosition == GlassPercentPosition.BottomLeft;
                 var chip = new RouterQueueChip(scene.LabelSize, corner ? (GlassDockLayout.Height + scene.IconRingSize) / 2f + 2.5f : null, scene.Light);
                 RouterCardRenderer.Draw(graphics, routerBounds, router, badgeFont, collapsed: true, queueChip: chip);
-            }
-
-            if (!scene.Plan.IntakeBounds.IsEmpty)
-            {
-                var bounds = scene.Plan.BlockBounds(GlassDockBlockIds.Intake, deltaX);
-                DrawMonitorHover(graphics, bounds, intakeHover, scene.Light);
-                var icon = MonitorGlyph.Centered(bounds);
-                var state = scene.IntakeProcessingCount switch
-                {
-                    > 0 => IntakeGlyphState.Processing,
-                    null when scene.IntakeServiceConfigured => IntakeGlyphState.Unconfirmed,
-                    _ => IntakeGlyphState.Idle,
-                };
-                MonitorGlyph.DrawIntake(graphics, icon, scene.Light, state);
-                if (scene.IntakeProcessingCount is > 0 and var processing)
-                    DrawMonitorCount(graphics, icon, processing, scene.LabelSize, (GlassDockLayout.Height + scene.IconRingSize) / 2f + 2.5f, scene.Light);
             }
 
             var barsBounds = scene.Plan.BlockBounds(GlassDockBlockIds.System, deltaX);

@@ -75,14 +75,6 @@ if (args.Length == 1 && args[0] == "--taskbar-seat-read-race")
     return 0;
 }
 
-if (args.Length is 1 or 2 && args[0] == "--intake-service")
-{
-    System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
-    IntakeServiceMonitorTests.Run(args.Length == 2 ? args[1] : null);
-    Console.WriteLine("PASS read-only intake service progress, direct history, refresh and unavailable states");
-    return 0;
-}
-
 if (args.Length is 1 or 2 && args[0] == "--codex-strategy")
 {
     System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
@@ -104,14 +96,6 @@ if (args.Length is 1 or 2 && args[0] == "--dock-policy")
     System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
     DockPolicyTests.Run(args.Length == 2 ? args[1] : null);
     Console.WriteLine("PASS unified signed-in activity, stable selection and overflow policy");
-    return 0;
-}
-
-if (args.Length is 1 or 2 && args[0] == "--bar-observer-polish")
-{
-    System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
-    IntakePolishTests.Run(args.Length == 2 ? args[1] : null);
-    Console.WriteLine("PASS bounded queue views, loading and empty states, single-click timeline selection");
     return 0;
 }
 
@@ -241,14 +225,6 @@ if (args.Length > 0 && args[0] == "--router-module")
     RouterModuleTests.Run();
     if (args.Length == 2) RouterModuleTests.Capture(args[1]);
     Console.WriteLine("PASS native Router transport, controls, freshness and presentation");
-    return 0;
-}
-
-if (args.Length is 1 or 2 && args[0] == "--intake-observer")
-{
-    System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
-    IntakeObserverTests.Run(args.Length == 2 ? args[1] : null);
-    Console.WriteLine("PASS read-only work intake, multi-project access, history and diagnostic isolation");
     return 0;
 }
 
@@ -710,8 +686,6 @@ var tests = new (string Name, Action Run)[]
     ("Release update discovery", TestReleaseUpdateDiscovery),
     ("Settings v2 plugin migration", TestSettingsV2PluginMigration),
     ("Native Router module", RouterModuleTests.Run),
-    ("Read-only work intake", () => IntakeObserverTests.Run()),
-    ("Work item queues and context-specific monitor states", () => IntakePolishTests.Run()),
     ("Provider local credential auto-discovery", TestProviderLocalCredentialAutoDiscovery),
     ("Bundled plugin extraction closes package file", TestBundledPluginExtraction),
     ("Plugin profile state redaction", TestPluginProfileStateRedaction),
@@ -758,7 +732,6 @@ var tests = new (string Name, Action Run)[]
     ("Unified account activity and stable dock selection", () => DockPolicyTests.Run()),
     ("Codex dock tier filtering leaves usage data unchanged", () => CodexTierFilterTests.Run()),
     ("Codex usage strategy recommendations", () => CodexUsageStrategyTests.Run()),
-    ("Intake service observations preserve read-only history and availability", () => IntakeServiceMonitorTests.Run()),
     ("Full monitor hover transitions preserve native lifecycle", () => MonitorPanelMotionTests.Run()),
     ("Read-only health checks coalesce persistent failures and recover silently", RuntimeHealthCheckTests.Run),
     ("Cross-type hover handoffs preserve one active owner", CrossPopoverHandoffTests.Run),

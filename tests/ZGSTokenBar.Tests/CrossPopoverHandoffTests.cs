@@ -4,7 +4,6 @@ using System.Reflection;
 using System.Windows.Forms;
 using ZGSTokenBar.App;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Plugin.Intake;
 using ZGSTokenBar.Plugin.Router;
 
 internal static class CrossPopoverHandoffTests
@@ -13,7 +12,7 @@ internal static class CrossPopoverHandoffTests
     {
         foreach (var dpi in new[] { 96, 192 })
         foreach (var animate in new[] { false, true })
-        foreach (var destination in new[] { RouterPlugin.Id, IntakeObserverPlugin.Id })
+        foreach (var destination in new[] { RouterPlugin.Id })
         {
             var now = DateTimeOffset.UtcNow;
             var card = new QuotaCard("fixture", ProviderKind.Codex, "Codex", "pro", "#10a37f", true,
@@ -23,16 +22,13 @@ internal static class CrossPopoverHandoffTests
                 activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex })
                 { Location = new(-30000, -30000), StartPosition = FormStartPosition.Manual, Opacity = 0 };
             using var router = new RouterMonitorForm(observe: false) { Opacity = 0 };
-            using var intake = new IntakeObserverForm(true, observeOnShow: false) { Opacity = 0 };
             bar.PluginPopoverRequested += (_, request) =>
             {
-                MonitorPanelForm popup = request.PluginId == RouterPlugin.Id ? router : intake;
-                popup.ShowFor(bar, request.Anchor, request.Pinned, request.Scale, request.Theme);
-                request.Popup = popup;
+                router.ShowFor(bar, request.Anchor, request.Pinned, request.Scale, request.Theme);
+                request.Popup = router;
             };
             bar.SetPluginMiniCards([
-                new(RouterPlugin.Id, "Router", RouterModuleTests.Card("idle", 0), new Dictionary<string, string>()),
-                new(IntakeObserverPlugin.Id, "Intake", IntakeObserverPlugin.Launcher, new Dictionary<string, string>())]);
+                new(RouterPlugin.Id, "Router", RouterModuleTests.Card("idle", 0), new Dictionary<string, string>())]);
             bar.Show();
             using var image = new Bitmap(bar.Width, bar.Height);
             bar.DrawToBitmap(image, new Rectangle(Point.Empty, image.Size));
@@ -65,7 +61,7 @@ internal static class CrossPopoverHandoffTests
             { Application.DoEvents(); bar.TrackMiniHover(nextPoint); Thread.Sleep(5); }
             Check(!quota.Visible, "The outgoing Codex panel finishes closing while the pointer keeps moving");
             bar.ShowHoveredPopover(nextScreen);
-            Check(bar.VisiblePluginPopoverId == destination && (destination == RouterPlugin.Id ? router.Visible : intake.Visible),
+            Check(bar.VisiblePluginPopoverId == destination && router.Visible,
                 "Codex quota hands off to the complete monitor without leaving and re-entering its icon");
             bar.HidePluginPopover(destination);
             bar.RecoverStationaryHover(new(20000, 20000));

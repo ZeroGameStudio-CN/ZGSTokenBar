@@ -113,14 +113,6 @@ internal sealed partial class QuotaApplicationContext
         cards.AddRange(_otherToolsModule.Cards(
             _settings.Locale == "zh-CN",
             id => _settings.IsPluginEnabled(id, true)));
-        if (IntakeEnabled)
-            cards.Add(new PluginMiniCardView(MiniAreaIds.Intake, _text.IntakeObserver,
-                ZGSTokenBar.Plugin.Intake.IntakeObserverPlugin.Launcher, new Dictionary<string, string>()));
-        else
-        {
-            _bar.HidePluginPopover(MiniAreaIds.Intake);
-            CloseIntakeObservers();
-        }
         _bar.SetPluginMiniCards(cards);
     }
 

@@ -22,17 +22,12 @@ internal sealed partial class QuotaApplicationContext
         var now = Environment.TickCount64;
         var router = _routerModule.MonitorHealth;
         var quota = _activeProviders.Contains(ProviderKind.Codex) ? _codexQuotaHealth : default;
-        bool? intake = IntakeEnabled && _intakeSummaryHealthy is { } healthy
-            ? healthy && now - _intakeSummaryObservedAt < BarForm.IntakeCountLifetimeMs : null;
-        // Once a count is stale, its absence is a local observation on each check.
-        var intakeVersion = now - _intakeSummaryObservedAt < BarForm.IntakeCountLifetimeMs ? _intakeSummaryObservedAt : 0;
         var warnings = _runtimeHealth.Observe(now,
         [
             new("taskbar", _bar.ObserveDockHealth()),
             new("codex-log", ObserveCodexLogHealth()),
             new("codex-quota", quota.Healthy, quota.Version),
             new("router", router.Healthy, router.Version),
-            new("intake", intake, intakeVersion),
         ], notify: _bar.TaskbarEmbedStatus != "hidden:fullscreen");
         _lastRuntimeHealthCheck = DateTimeOffset.UtcNow;
         if (warnings.Count == 0) return;
@@ -90,12 +85,10 @@ internal sealed partial class QuotaApplicationContext
         (true, "codex-log") => "Codex 日志续读持续未推进或保存失败",
         (true, "codex-quota") => "Codex 额度连续读取失败",
         (true, "router") => "Router 状态持续无法读取",
-        (true, "intake") => "自动分拣状态持续无法确认",
         (false, "taskbar") => "Taskbar placement has not recovered",
         (false, "codex-log") => "Codex log catch-up is stalled or cannot save",
         (false, "codex-quota") => "Codex quota reads have repeatedly failed",
         (false, "router") => "Router status is still unavailable",
-        (false, "intake") => "Intake service status is still unavailable",
         _ => issue,
     };
 }

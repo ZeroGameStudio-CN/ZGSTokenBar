@@ -95,7 +95,7 @@ internal sealed partial class BarForm
         foreach (var view in _pluginMiniCards)
         {
             if (ProviderCatalog.IsUsageProvider(view.PluginId)
-                || view.PluginId is MiniAreaIds.Router or MiniAreaIds.Intake or MiniAreaIds.SystemMetrics or MiniAreaIds.LiveMetrics
+                || view.PluginId is MiniAreaIds.Router or MiniAreaIds.SystemMetrics or MiniAreaIds.LiveMetrics
                 || items.Any(item => item.Id == view.PluginId || item.Ring.ProviderId == view.PluginId)) continue;
             var summary = view.Card.Summary.FirstOrDefault();
             if (summary is null || summary.Status is "unavailable" or "error" or "loading" or "unknown") continue;

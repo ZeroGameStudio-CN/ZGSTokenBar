@@ -120,7 +120,7 @@ internal static class DockQuotaOrderTests
         // Quota arc % and system metric bars tween smoothly between readings.
         var tweenMotion = new GlassDockMotion();
         var basePlan = GlassDockLayout.Plan([Ring("t1", "codex", 10, 80)], maxVisible: 4);
-        var startInteraction = new GlassDockInteraction(null, false, false, false, false, false, 20, 20, 20, 20);
+        var startInteraction = new GlassDockInteraction(null, false, false, false, false, 20, 20, 20, 20);
         var tweenInit = tweenMotion.Update(basePlan, 3000, animate: true, startInteraction);
         Check(tweenInit.Rings.Single().DisplayedRemaining is { } initRem && Math.Abs(initRem - 80) < 0.01
             && tweenInit.Cpu is { } initCpu && Math.Abs(initCpu - 20) < 0.01,
@@ -128,7 +128,7 @@ internal static class DockQuotaOrderTests
 
         var updatedPlan = GlassDockLayout.Plan([Ring("t1", "codex", 10, 40)], maxVisible: 4);
         var hoveredKey = GlassDockMotion.KeyOf(updatedPlan.Visible[0]);
-        var targetInteraction = new GlassDockInteraction(hoveredKey, false, false, false, true, false, 80, 80, 80, 80);
+        var targetInteraction = new GlassDockInteraction(hoveredKey, false, false, true, false, 80, 80, 80, 80);
         var tweenStart = tweenMotion.Update(updatedPlan, 3000, animate: true, targetInteraction);
         var tweenMid = tweenMotion.Update(updatedPlan, 3000 + GlassDockMotion.DurationMilliseconds / 2, animate: true, targetInteraction);
         var midRing = tweenMid.Rings.Single();
@@ -149,7 +149,7 @@ internal static class DockQuotaOrderTests
             && MathF.Abs(hoverInEnd.SystemHover - 1f) < 0.01f,
             "Hover glow fades in smoothly to full opacity over HoverInMilliseconds.");
 
-        var leaveInteraction = new GlassDockInteraction(null, false, false, false, false, false, 80, 80, 80, 80);
+        var leaveInteraction = new GlassDockInteraction(null, false, false, false, false, 80, 80, 80, 80);
         _ = tweenMotion.Update(updatedPlan, 4000, animate: true, leaveInteraction);
         var hoverOutMid = tweenMotion.Update(updatedPlan, 4000 + GlassDockMotion.HoverOutMilliseconds / 2, animate: true, leaveInteraction);
         var hoverOutEnd = tweenMotion.Update(updatedPlan, 4000 + GlassDockMotion.HoverOutMilliseconds, animate: true, leaveInteraction);

@@ -1,7 +1,6 @@
 using System.Drawing;
 using ZGSTokenBar.App;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Plugin.Intake;
 using ZGSTokenBar.Plugin.Router;
 
 internal static class TaskbarDpiReconnectTests
@@ -39,8 +38,7 @@ internal static class TaskbarDpiReconnectTests
         using var bar = new BarForm(new AppSettings { TaskbarDocked = true, EnableAnimations = false },
             snapshot, renderOnly: true, activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex });
         bar.SetPluginMiniCards([
-            new(RouterPlugin.Id, "Router", RouterModuleTests.Card("idle"), new Dictionary<string, string>()),
-            new(IntakeObserverPlugin.Id, "自动分拣", IntakeObserverPlugin.Launcher, new Dictionary<string, string>())]);
+            new(RouterPlugin.Id, "Router", RouterModuleTests.Card("idle"), new Dictionary<string, string>())]);
         var activations = new List<string>();
         bar.PluginActivated += (_, id) => activations.Add(id);
 
@@ -48,7 +46,7 @@ internal static class TaskbarDpiReconnectTests
         Paint("200");
         var handle = bar.Handle;
         var large = bar.ClientSize;
-        var logical = bar.MiniPluginBounds(IntakeObserverPlugin.Id)!.Value;
+        var logical = bar.MiniPluginBounds(RouterPlugin.Id)!.Value;
         var largeHit = bar.QuotaTargetScreenBounds(logical).Size;
         Check(large.Height == 88 && bar.UiScale == 2, "The 200% dock is 88 physical pixels high");
 
@@ -59,12 +57,12 @@ internal static class TaskbarDpiReconnectTests
             "One existing window adopts the taskbar DPI without a restart");
         Check(bar.ClientSize.Height == 44 && bar.ClientSize.Width * 2 == large.Width,
             "The whole dock scales proportionally, including its width");
-        Check(bar.MiniPluginBounds(IntakeObserverPlugin.Id) == logical
+        Check(bar.MiniPluginBounds(RouterPlugin.Id) == logical
             && bar.QuotaTargetScreenBounds(logical).Width * 2 == largeHit.Width,
             "Logical targets stay aligned while physical click regions scale with the pixels");
         Check(bar.VisibleCodexAccountCount == 2, "Both account rings survive reconnect scaling");
         bar.ActivateMiniTarget(new PointF(logical.Left + logical.Width / 2, logical.Top + logical.Height / 2));
-        Check(activations.SequenceEqual([IntakeObserverPlugin.Id]), "The scaled icon retains its own click target");
+        Check(activations.SequenceEqual([RouterPlugin.Id]), "The scaled icon retains its own click target");
         Check(!bar.ApplyTaskbarDpi(96), "An unchanged taskbar does not reset geometry or popovers");
         Check(!bar.ApplyTaskbarDpi(0) && bar.RenderDpi == 96, "An unavailable taskbar reading cannot replace a verified scale");
 

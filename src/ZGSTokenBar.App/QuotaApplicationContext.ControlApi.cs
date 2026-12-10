@@ -305,7 +305,6 @@ internal sealed partial class QuotaApplicationContext
                 TaskbarLastDetachDetail = _bar.TaskbarLastDetachDetail,
                 LastHealthCheckAt = _lastRuntimeHealthCheck,
                 HealthIssues = _runtimeHealth.Issues,
-                IntakeProcessingCount = _bar.DisplayedIntakeProcessingCount,
                 RemoteSession = SystemInformation.TerminalServerSession,
                 ObservedOutputTokensPerSecond = _bar.LiveMetrics.CurrentOutputRate,
                 OutputRateCapturedAt = _bar.LiveMetrics.OutputRateCapturedAt,
@@ -332,25 +331,8 @@ internal sealed partial class QuotaApplicationContext
                 CodexImportVisible = _codexImportDialog is { Visible: true },
                 SettingsFontsMatchLayout = _settingsDialog?.FontsMatchLayout,
                 RouterVisible = _routerModule.Visible,
-                IntakeVisible = ActiveIntakePanel is not null,
-                IntakePinned = ActiveIntakePanel is { Pinned: true },
-                IntakePanelBounds = ActiveIntakePanel is { } panel
-                    ? new UiBounds(panel.Left, panel.Top, panel.Width, panel.Height) : null,
                 VisibleCodexAccountCount = _bar.Visible ? _bar.VisibleCodexAccountCount : 0,
                 DockAccountCounts = _bar.DockAccountCounts(),
-                IntakeMiniBounds = _bar.Visible && _bar.HasIntakeCard && _bar.MiniPluginBounds(MiniAreaIds.Intake) is { } intakeBounds
-                    ? new((int)intakeBounds.X, (int)intakeBounds.Y, (int)intakeBounds.Width, (int)intakeBounds.Height) : null,
-                IntakeProjectCount = ActiveIntakePanel is IntakeObserverForm intake ? intake.Observation.Projects : 0,
-                IntakeWorkItemCount = ActiveIntakePanel is IntakeObserverForm items ? items.Observation.Recent : 0,
-                IntakeMode = ActiveIntakePanel is not null ? "work-items" : null,
-                IntakeHistoryCount = ActiveIntakePanel is IntakeObserverForm history ? history.TriageRecordCount : 0,
-                IntakeInFlightCount = _intakeLastSummary?.ProcessingCount ?? 0,
-                IntakeServiceStatus = _intakeSummaryHealthy switch { true => "gateway_ok", false => "unavailable", null => null },
-                IntakePendingReviewCount = _intakeLastSummary?.PendingAcceptance,
-                IntakeProtectedArchiveCount = null,
-                IntakeUnconfirmedCount = _intakeLastSummary?.Blocked,
-                IntakeClosedHistoryCount = 0,
-                IntakeObservedAt = _intakeLastSummary?.ObservedAt,
                 DisplayedRouterQueuedCount = _bar.DisplayedRouterQueuedCount,
                 DisplayedRouterState = _bar.DisplayedRouterState,
                 RouterProjectKey = _routerModule.Snapshot?.ProjectKey,
@@ -505,14 +487,6 @@ internal sealed partial class QuotaApplicationContext
 
     public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken) =>
         new(InvokeOnUiAsync(() => { _routerModule.SetVisible(visible); return true; }, cancellationToken));
-
-    public ValueTask SetIntakeVisibleAsync(bool visible, CancellationToken cancellationToken) =>
-        new(InvokeOnUiAsync(() =>
-        {
-            if (visible) ShowIntakeObserver();
-            else _bar.HidePluginPopover(MiniAreaIds.Intake);
-            return true;
-        }, cancellationToken));
 
     public ValueTask RequestExitAsync(CancellationToken cancellationToken) =>
         new(InvokeOnUiAsync(

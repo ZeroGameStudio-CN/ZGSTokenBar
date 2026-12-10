@@ -34,7 +34,7 @@ internal sealed partial class BarForm
             var showRouter = RouterCard is not null;
             var collapsed = CollapsedGlassPlan(rings, showRouter);
             if (collapsed.OverflowCount == 0) return;
-            var expanded = GlassDockLayout.PlanExpanded(rings, _glassMaxRings, HasIntakeCard, showRouter, _dockBlockOrder);
+            var expanded = GlassDockLayout.PlanExpanded(rings, _glassMaxRings, showRouter, _dockBlockOrder);
             if (!TryPrepareOverflowExpansion(new Size(Scale(expanded.Width), Scale(expanded.Height))))
             {
                 ShowOverflowAccounts(items, collapsed, expanded, toggle: true);
@@ -135,7 +135,7 @@ internal sealed partial class BarForm
             HideOverflowPopover(immediate: true);
             return;
         }
-        var expanded = GlassDockLayout.PlanExpanded(rings, _glassMaxRings, HasIntakeCard, showRouter, _dockBlockOrder);
+        var expanded = GlassDockLayout.PlanExpanded(rings, _glassMaxRings, showRouter, _dockBlockOrder);
         ShowOverflowAccounts(items, collapsed, expanded, toggle: false);
     }
 
