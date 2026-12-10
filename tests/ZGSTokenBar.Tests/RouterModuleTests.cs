@@ -2354,25 +2354,48 @@ internal static class RouterModuleTests
             && model.SummaryTooltip().Contains("105116") && model.SummaryTooltip().Contains("背包排序校验"),
             "RouterVerifyOverviewModel parses slots, pill labels and tooltips faithfully");
 
-        // Plugin mini-card publishes verify summary fields and promotes idle blocked state to attention.
+        // Plugin mini-card publishes verify summary fields within the 8-item Host contract and promotes idle blocked state to attention.
         var plugin = new RouterPlugin(new RouterMonitorClient(handler));
         try
         {
             var runningCard = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
+            Check(PluginValidation.ValidateSnapshot(plugin.Manifest, runningCard).Count == 0
+                && runningCard.MiniCards.Single().Summary.Count == 8,
+                "RouterPlugin verify pool card satisfies PluginValidation summary-item limit (<= 8)");
             var runningSummary = runningCard.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
             Check(runningSummary["router.verify.slots"].Value.Text == "2/4 净 · 1 占 · 1 脏"
                 && runningSummary["router.verify.queued"].Value.Integer == 2
-                && runningSummary["router.verify.active"].Value.Integer == 1
-                && runningSummary["router.verify.blocked"].Value.Integer == 0,
+                && runningSummary["router.verify.queued"].Status == "running",
                 "RouterPlugin attaches verify pool summary metrics when available");
+
+            var hostRoot = Path.Combine(Path.GetTempPath(), "router-verify-host-" + Guid.NewGuid().ToString("N"));
+            var hostPlugin = new RouterPlugin(new RouterMonitorClient(handler));
+            var verifyHost = new ZgsTokenBarHost([hostPlugin], new EffectiveProfile(1, "test", [],
+                [new ProfilePlugin(RouterPlugin.Id, "1.0.0", true, 0, new Dictionary<string, JsonElement>())]),
+                "test", hostRoot, persistProfileState: false);
+            try
+            {
+                verifyHost.StartAsync(default).AsTask().GetAwaiter().GetResult();
+                verifyHost.Publish(runningCard);
+                var published = verifyHost.Snapshot(true).Plugins.Single();
+                Check(published.Health.Code == PluginHealthCode.Current && published.Cards is { Count: 1 },
+                    "ZgsTokenBarHost accepts RouterPlugin verify pool snapshot without InvalidContribution");
+            }
+            finally
+            {
+                verifyHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                if (Directory.Exists(hostRoot)) Directory.Delete(hostRoot, recursive: true);
+            }
 
             handler.Empty = true;
             handler.VerifyOverviewPayload = SampleVerifyOverview(blocked: 1, queued: 0, active: 0);
             var blockedCard = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
+            Check(PluginValidation.ValidateSnapshot(plugin.Manifest, blockedCard).Count == 0,
+                "Blocked verify pool card passes PluginValidation cleanly");
             var blockedSummary = blockedCard.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
             Check(blockedSummary["router.state"].Status == "attention"
                 && blockedSummary["router.phase"].Value.Text == "验证阻塞 1"
-                && blockedSummary["router.verify.blocked"].Value.Integer == 1,
+                && blockedSummary["router.verify.queued"].Status == "attention",
                 "Idle Router card surfaces verify pool blocked items as attention");
         }
         finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }

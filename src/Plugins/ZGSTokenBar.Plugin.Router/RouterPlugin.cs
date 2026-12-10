@@ -75,9 +75,7 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
                 verifyItems =
                 [
                     new("router.verify.slots", new("text", Text: string.Join(" · ", parts)), vBlocked > 0 ? "attention" : leasedCount > 0 ? "running" : cleanCount > 0 ? "idle" : "cleanup"),
-                    new("router.verify.queued", new("integer", Integer: vQueued)),
-                    new("router.verify.active", new("integer", Integer: vActive)),
-                    new("router.verify.blocked", new("integer", Integer: vBlocked)),
+                    new("router.verify.queued", new("integer", Integer: vQueued), vBlocked > 0 ? "attention" : vActive > 0 ? "running" : null),
                 ];
                 if (vBlocked > 0 && iconState == "idle")
                 {
