@@ -17,6 +17,9 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
     private readonly object _diagnosticSync = new();
     private Process? _process;
     private WindowsJobObject? _job;
+    private FileStream? _standardInput;
+    private FileStream? _standardOutput;
+    private StreamReader? _standardError;
     private CancellationTokenSource? _processLifetime;
     private Task? _stderrTask;
     private string _diagnostic = string.Empty;
@@ -73,71 +76,48 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
     {
         if (_started) return;
         AcquireVerifiedFileLocks();
-        ProcessStartInfo startInfo;
+        string entrypoint;
         try
         {
-            startInfo = new ProcessStartInfo(ResolveEntrypoint())
-            {
-                WorkingDirectory = _installDirectory,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
+            entrypoint = ResolveEntrypoint();
         }
         catch
         {
             ReleaseVerifiedFileLocks();
             throw;
         }
-        var inherited = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in new[] { "SystemRoot", "WINDIR", "TEMP", "TMP", "PATH", "DSH_HOME" })
         {
-            inherited[name] = Environment.GetEnvironmentVariable(name);
+            var value = Environment.GetEnvironmentVariable(name);
+            if (!string.IsNullOrEmpty(value)) environment[name] = value;
         }
-        startInfo.Environment.Clear();
-        foreach (var pair in inherited)
-        {
-            if (!string.IsNullOrEmpty(pair.Value)) startInfo.Environment[pair.Key] = pair.Value;
-        }
-        startInfo.Environment["ZGSTOKENBAR_PLUGIN_ID"] = Manifest.Id;
-        startInfo.Environment["ZGSTOKENBAR_PLUGIN_DATA"] = context.DataRoot;
+        environment["ZGSTOKENBAR_PLUGIN_ID"] = Manifest.Id;
+        environment["ZGSTOKENBAR_PLUGIN_DATA"] = context.DataRoot;
 
-        var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+        ContainedPluginProcess launched;
+        var createdProcess = false;
         try
         {
-            if (!process.Start())
-            {
-                throw new HostCommandException("trust_failed", "Plugin process could not start.");
-            }
+            launched = WindowsJobObject.LaunchContained(entrypoint, _installDirectory, environment, out createdProcess);
         }
-        catch
+        catch (Exception error) when (createdProcess || error is not HostCommandException)
         {
-            process.Dispose();
-            ReleaseVerifiedFileLocks();
-            throw;
-        }
-        WindowsJobObject job;
-        try
-        {
-            job = WindowsJobObject.Attach(process);
-        }
-        catch
-        {
-            try { process.Kill(entireProcessTree: true); }
-            catch { }
-            process.Dispose();
             ReleaseVerifiedFileLocks();
             throw new HostCommandException(
                 "trust_failed",
-                "Plugin process isolation could not be established.");
+                createdProcess
+                    ? "Plugin process isolation could not be established."
+                    : "Plugin process could not start.");
         }
-        _process = process;
-        _job = job;
+        _process = launched.Process;
+        _job = launched.Job;
+        _standardInput = launched.StandardInput;
+        _standardOutput = launched.StandardOutput;
+        _standardError = launched.StandardError;
         var processLifetime = new CancellationTokenSource();
         _processLifetime = processLifetime;
-        _stderrTask = DrainStderrAsync(process.StandardError, processLifetime.Token);
+        _stderrTask = DrainStderrAsync(launched.StandardError, processLifetime.Token);
 
         try
         {
@@ -257,8 +237,11 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
-        var process = _process
-            ?? throw new HostCommandException("plugin_disabled", "Plugin process is not running.");
+        var process = _process;
+        var standardInput = _standardInput;
+        var standardOutput = _standardOutput;
+        if (process is null || standardInput is null || standardOutput is null)
+            throw new HostCommandException("plugin_disabled", "Plugin process is not running.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
         await _callGate.WaitAsync(deadline.Token);
@@ -276,7 +259,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
                 parameters);
             requestMayHaveBeenWritten = true;
             await Frames.WriteAsync(
-                process.StandardInput.BaseStream,
+                standardInput,
                 request,
                 ApiJsonContext.Default.ApiRequestEnvelope,
                 deadline.Token);
@@ -284,7 +267,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
             for (var brokerRequests = 0; response is null && brokerRequests <= 8; brokerRequests++)
             {
                 var frame = await Frames.ReadElementAsync(
-                    process.StandardOutput.BaseStream,
+                    standardOutput,
                     deadline.Token);
                 if (frame.ValueKind is JsonValueKind.Object
                     && frame.TryGetProperty("method", out _))
@@ -292,7 +275,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
                     var pluginRequest = frame.Deserialize(ApiJsonContext.Default.ApiRequestEnvelope)
                         ?? throw new JsonException();
                     await HandlePluginRequestAsync(
-                        process.StandardInput.BaseStream,
+                        standardInput,
                         pluginRequest,
                         deadline.Token);
                     continue;
@@ -418,6 +401,14 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
 
     private async Task StopProcessAsync()
     {
+        var standardInput = _standardInput;
+        _standardInput = null;
+        var standardOutput = _standardOutput;
+        _standardOutput = null;
+        var standardError = _standardError;
+        _standardError = null;
+        try { standardInput?.Dispose(); }
+        catch { }
         var process = _process;
         _process = null;
         if (process is not null)
@@ -454,6 +445,10 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         finally
         {
             processLifetime?.Dispose();
+            try { standardOutput?.Dispose(); }
+            catch { }
+            try { standardError?.Dispose(); }
+            catch { }
         }
         ReleaseVerifiedFileLocks();
     }

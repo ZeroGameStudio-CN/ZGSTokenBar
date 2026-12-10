@@ -792,54 +792,57 @@ internal static class GlassDockPainter
     {
         var pair = Glyphs.GetValue(icon, _ => new Bitmap[2]);
         var slot = light ? 1 : 0;
-        if (pair[slot] is { } cached) return cached;
-        using var source = new Bitmap(icon);
-        var width = source.Width;
-        var height = source.Height;
-        var counts = new Dictionary<int, int>();
-        for (var step = 0; step < 72; step++)
+        lock (pair)
         {
-            var angle = step * Math.PI * 2 / 72;
-            var x = (int)Math.Clamp(width / 2d + Math.Cos(angle) * width * .42, 0, width - 1);
-            var y = (int)Math.Clamp(height / 2d + Math.Sin(angle) * height * .42, 0, height - 1);
-            var pixel = source.GetPixel(x, y);
-            if (pixel.A < 128) continue;
-            var key = (pixel.R / 16 << 8) | (pixel.G / 16 << 4) | pixel.B / 16;
-            counts[key] = counts.GetValueOrDefault(key) + 1;
-        }
-
-        Color? plate = null;
-        if (counts.Count > 0)
-        {
-            var key = counts.MaxBy(entry => entry.Value).Key;
-            plate = Color.FromArgb(((key >> 8) & 15) * 16 + 8, ((key >> 4) & 15) * 16 + 8, (key & 15) * 16 + 8);
-        }
-
-        var ink = light ? UiPalette.Slate900 : Color.White;
-        var glyph = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        for (var y = 0; y < height; y++)
-        {
-            for (var x = 0; x < width; x++)
+            if (pair[slot] is { } cached) return cached;
+            using var source = new Bitmap(icon);
+            var width = source.Width;
+            var height = source.Height;
+            var counts = new Dictionary<int, int>();
+            for (var step = 0; step < 72; step++)
             {
+                var angle = step * Math.PI * 2 / 72;
+                var x = (int)Math.Clamp(width / 2d + Math.Cos(angle) * width * .42, 0, width - 1);
+                var y = (int)Math.Clamp(height / 2d + Math.Sin(angle) * height * .42, 0, height - 1);
                 var pixel = source.GetPixel(x, y);
-                double strength;
-                if (plate is { } background)
-                {
-                    var distance = Math.Sqrt(
-                        Math.Pow(pixel.R - background.R, 2) + Math.Pow(pixel.G - background.G, 2) + Math.Pow(pixel.B - background.B, 2));
-                    strength = Math.Clamp((distance - 24) / 110d, 0, 1) * pixel.A / 255d;
-                }
-                else
-                {
-                    strength = pixel.A / 255d;
-                }
-
-                glyph.SetPixel(x, y, Color.FromArgb((int)(strength * 255), ink));
+                if (pixel.A < 128) continue;
+                var key = (pixel.R / 16 << 8) | (pixel.G / 16 << 4) | pixel.B / 16;
+                counts[key] = counts.GetValueOrDefault(key) + 1;
             }
-        }
 
-        pair[slot] = glyph;
-        return glyph;
+            Color? plate = null;
+            if (counts.Count > 0)
+            {
+                var key = counts.MaxBy(entry => entry.Value).Key;
+                plate = Color.FromArgb(((key >> 8) & 15) * 16 + 8, ((key >> 4) & 15) * 16 + 8, (key & 15) * 16 + 8);
+            }
+
+            var ink = light ? UiPalette.Slate900 : Color.White;
+            var glyph = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            for (var y = 0; y < height; y++)
+            {
+                for (var x = 0; x < width; x++)
+                {
+                    var pixel = source.GetPixel(x, y);
+                    double strength;
+                    if (plate is { } background)
+                    {
+                        var distance = Math.Sqrt(
+                            Math.Pow(pixel.R - background.R, 2) + Math.Pow(pixel.G - background.G, 2) + Math.Pow(pixel.B - background.B, 2));
+                        strength = Math.Clamp((distance - 24) / 110d, 0, 1) * pixel.A / 255d;
+                    }
+                    else
+                    {
+                        strength = pixel.A / 255d;
+                    }
+
+                    glyph.SetPixel(x, y, Color.FromArgb((int)(strength * 255), ink));
+                }
+            }
+
+            pair[slot] = glyph;
+            return glyph;
+        }
     }
 
     private static void DrawChip(Graphics graphics, RectangleF bounds, GlassDockScene scene)
@@ -1043,11 +1046,11 @@ internal static class GlassDockPainter
     private static Font CachedFont(float size, FontStyle style)
     {
         var cache = _fontCache ??= new Dictionary<(int SizeCentipx, FontStyle Style), Font>(16);
-        var centipx = (int)MathF.Round(size * 100f);
+        var centipx = Math.Max(100, (int)MathF.Round(size * 4f) * 25);
         var key = (centipx, style);
         if (cache.TryGetValue(key, out var cached)) return cached;
         var font = new Font("Segoe UI", centipx / 100f, style, GraphicsUnit.Pixel);
-        if (cache.Count < 64) cache[key] = font;
+        if (cache.Count < 128) cache[key] = font;
         return font;
     }
 

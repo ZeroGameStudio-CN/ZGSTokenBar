@@ -1,8 +1,12 @@
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Windows.Forms;
+using ZGSTokenBar.App;
 using ZGSTokenBar.Core;
 
 namespace ZGSTokenBar.Tests;
@@ -14,6 +18,9 @@ internal static class HardeningRegressionTests
         TestCodexExternalRefreshSerializesAndMerges();
         TestCodexExternalRefreshPreservesPeerRotation();
         TestClaudeExternalRefreshHonorsDisableFlagAndMerges();
+        TestCodexReaderPartialTrailingLineNoDoubleCountOrLostSpend();
+        TestLayeredTaskbarEmbedReattachAfterUpdateLayeredWindow();
+        TestGlassDockPainterConcurrentWatermarkAndQuantizedFonts();
     }
 
     private static void TestCodexExternalRefreshSerializesAndMerges()
@@ -211,6 +218,147 @@ internal static class HardeningRegressionTests
     private static void Check(bool condition, string message)
     {
         if (!condition) throw new InvalidOperationException(message);
+    }
+
+    private static void TestCodexReaderPartialTrailingLineNoDoubleCountOrLostSpend()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"zgstokenbar-partial-line-{Guid.NewGuid():N}");
+        var sessions = Path.Combine(dir, "sessions", "2026", "12", "10");
+        Directory.CreateDirectory(sessions);
+        try
+        {
+            var now = new DateTimeOffset(2026, 12, 10, 10, 0, 0, TimeSpan.Zero);
+            var ts1 = now.AddMinutes(-5).ToString("O");
+            var ts2 = now.AddMinutes(-1).ToString("O");
+            static string Line(string ts, long total, long input, long output, long lastTotal, long lastInput, long lastOutput) =>
+                JsonSerializer.Serialize(new
+                {
+                    timestamp = ts,
+                    type = "event_msg",
+                    payload = new
+                    {
+                        type = "token_count",
+                        info = new
+                        {
+                            total_token_usage = new { total_tokens = total, input_tokens = input, cached_input_tokens = 0, output_tokens = output },
+                            last_token_usage = new { total_tokens = lastTotal, input_tokens = lastInput, cached_input_tokens = 0, output_tokens = lastOutput },
+                        },
+                    },
+                });
+
+            // Case A: 2 lines where line 2 initially lacks trailing '\n'; completing line 2 must not double-count.
+            var twoLinePath = Path.Combine(sessions, "rollout-2026-12-10T09-55-00-00000000-0000-0000-0000-000000000001.jsonl");
+            var line1 = Line(ts1, 600, 400, 200, 600, 400, 200);
+            var line2 = Line(ts2, 1000, 700, 300, 400, 300, 100);
+            File.WriteAllText(twoLinePath, line1 + "\n" + line2);
+
+            var readerA = new CodexTokenUsageReader();
+            var pass1A = readerA.Refresh(dir, now);
+            Check(pass1A.Summary is { LocalTokens: 1000, TodayTokens: 1000 },
+                $"Case A pass 1 expected 1000/1000, got {pass1A.Summary?.LocalTokens}/{pass1A.Summary?.TodayTokens}.");
+
+            File.AppendAllText(twoLinePath, "\n");
+            var pass2A = new CodexTokenUsageReader(pass1A.Index).Refresh(dir, now.AddSeconds(10));
+            Check(pass2A.Summary is { LocalTokens: 1000, TodayTokens: 1000 },
+                $"Case A pass 2 must not double-count trailing line (got {pass2A.Summary?.LocalTokens}/{pass2A.Summary?.TodayTokens}).");
+            var spendA = pass2A.Index.Files.Single(f => f.Key == CodexTokenUsageReader.SessionFileKey(Path.GetFileName(twoLinePath)))
+                .DailyModelUsage?.Sum(u => u.InputTokens + u.OutputTokens + u.UnattributedTokens) ?? 0;
+            Check(spendA == 1000, $"Case A spend total should be 1000, got {spendA}.");
+
+            // Case B: single line initially lacking '\n' (SpendScannedLength == 0); appending '\n' must record spend without double-counting total.
+            var oneLinePath = Path.Combine(sessions, "rollout-2026-12-10T09-56-00-00000000-0000-0000-0000-000000000002.jsonl");
+            var onlyLine = Line(ts2, 500, 300, 200, 500, 300, 200);
+            File.WriteAllText(oneLinePath, onlyLine);
+
+            var pass1B = new CodexTokenUsageReader().Refresh(dir, now);
+            Check(pass1B.Summary is { LocalTokens: 1500, TodayTokens: 1500 },
+                $"Case B pass 1 expected 1500/1500, got {pass1B.Summary?.LocalTokens}/{pass1B.Summary?.TodayTokens}.");
+            File.AppendAllText(oneLinePath, "\n");
+            var pass2B = new CodexTokenUsageReader(pass1B.Index).Refresh(dir, now.AddSeconds(10));
+            Check(pass2B.Summary is { LocalTokens: 1500, TodayTokens: 1500 },
+                $"Case B pass 2 must not double-count single line (got {pass2B.Summary?.LocalTokens}/{pass2B.Summary?.TodayTokens}).");
+            var spendB = pass2B.Index.Files.Single(f => f.Key == CodexTokenUsageReader.SessionFileKey(Path.GetFileName(oneLinePath)))
+                .DailyModelUsage?.Sum(u => u.InputTokens + u.OutputTokens + u.UnattributedTokens) ?? 0;
+            Check(spendB == 500, $"Case B spend total must not drop line 1 (got {spendB}).");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    private static void TestLayeredTaskbarEmbedReattachAfterUpdateLayeredWindow()
+    {
+        using var parent = new Form
+        {
+            FormBorderStyle = FormBorderStyle.None,
+            ShowInTaskbar = false,
+            StartPosition = FormStartPosition.Manual,
+            Bounds = new Rectangle(-30000, -30000, 600, 48),
+            Opacity = 0,
+        };
+        using var child = new LayeredFixtureForm();
+        parent.Show();
+        child.Show();
+        Application.DoEvents();
+        using var frame = new Bitmap(120, 44, PixelFormat.Format32bppPArgb);
+        Check(LayeredWindow.Update(child.Handle, frame, resetStyle: false),
+            "Top-level layered fixture accepts UpdateLayeredWindow.");
+        child.Hide();
+        var original = TaskbarEmbedding.Attach(child.Handle, parent.Handle, out var failure);
+        Check(original is not null && TaskbarEmbedding.ParentOf(child.Handle) == parent.Handle
+            && TaskbarEmbedding.IsChild(child.Handle),
+            $"Attach succeeds on previously updated WS_EX_LAYERED window (failure='{failure}').");
+        TaskbarEmbedding.Detach(child.Handle, original!.Value);
+        Check(!TaskbarEmbedding.IsChild(child.Handle) && TaskbarEmbedding.ParentOf(child.Handle) != parent.Handle,
+            "Detach restores top-level window cleanly.");
+        Check(LayeredWindow.Update(child.Handle, frame, resetStyle: true),
+            "Detached window renders layered frame again.");
+        child.Hide();
+        var reattached = TaskbarEmbedding.Attach(child.Handle, parent.Handle, out var reattachFailure);
+        Check(reattached is not null && TaskbarEmbedding.ParentOf(child.Handle) == parent.Handle,
+            $"Re-attach after top-level layered frame succeeds without error 87 (failure='{reattachFailure}').");
+        TaskbarEmbedding.Detach(child.Handle, reattached!.Value);
+    }
+
+    private static void TestGlassDockPainterConcurrentWatermarkAndQuantizedFonts()
+    {
+        using var icon = new Bitmap(32, 32, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(icon))
+        {
+            g.Clear(Color.FromArgb(255, 20, 30, 40));
+            using var b = new SolidBrush(Color.White);
+            g.FillEllipse(b, 8, 8, 16, 16);
+        }
+        var results = new Bitmap[8];
+        Parallel.For(0, results.Length, i =>
+        {
+            results[i] = GlassDockPainter.BakedIcon(icon, 24, 1f, 1f);
+        });
+        Check(results[0].Width == 24 && results[0].Height == 24
+            && results.All(bitmap => ReferenceEquals(bitmap, results[0])),
+            "BakedIcon returns the same cached 24x24 bitmap safely under concurrency.");
+    }
+
+    private sealed class LayeredFixtureForm : Form
+    {
+        public LayeredFixtureForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            Bounds = new Rectangle(-29800, -30000, 120, 44);
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var p = base.CreateParams;
+                p.ExStyle |= LayeredWindow.ExStyle | 0x00000080 | 0x08000000;
+                return p;
+            }
+        }
     }
 
     private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler

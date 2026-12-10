@@ -18,6 +18,7 @@ internal static class TaskbarEmbedding
     private const long WsVisible = 0x10000000L;
     private const long WsExTopmost = 0x00000008L;
     private const long WsExNoParentNotify = 0x00000004L;
+    private const long WsExLayered = 0x00080000L;
     private const uint WmNull = 0x0000;
     private const uint SmtoAbortIfHung = 0x0002;
     private const uint SmtoErrorOnExit = 0x0020;
@@ -107,8 +108,13 @@ internal static class TaskbarEmbedding
         if (!SameDpiAwareness(child, parent, out var dpiDetail)) { failure = "dpi-awareness-mismatch:" + dpiDetail; return null; }
         var style = GetWindowLongPtr(child, GwlStyle).ToInt64();
         var exStyle = GetWindowLongPtr(child, GwlExStyle).ToInt64();
+        var childExStyle = (exStyle & ~WsExTopmost) | WsExNoParentNotify;
+        // Strip WS_EX_LAYERED before reparenting so a top-level UpdateLayeredWindow surface
+        // does not cause SetParent to fail with ERROR_INVALID_PARAMETER (87) on Windows 11.
+        var hadLayered = (exStyle & WsExLayered) != 0;
+        if (hadLayered) SetWindowLongPtr(child, GwlExStyle, (nint)(exStyle & ~WsExLayered));
         SetWindowLongPtr(child, GwlStyle, (nint)((style | WsChild) & ~WsPopup));
-        SetWindowLongPtr(child, GwlExStyle, (nint)((exStyle & ~WsExTopmost) | WsExNoParentNotify));
+        SetWindowLongPtr(child, GwlExStyle, (nint)(childExStyle & ~WsExLayered));
         _ = SetParent(child, parent);
         var error = Marshal.GetLastWin32Error();
         if (ParentOf(child) != parent)
@@ -119,6 +125,7 @@ internal static class TaskbarEmbedding
             SetWindowLongPtr(child, GwlExStyle, (nint)exStyle);
             return null;
         }
+        if (hadLayered) SetWindowLongPtr(child, GwlExStyle, (nint)childExStyle);
         return (style, exStyle);
     }
 

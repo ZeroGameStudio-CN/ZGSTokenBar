@@ -19,6 +19,15 @@ using ZGSTokenBar.Plugin.AiGatewayObserver;
 
 if (HostJobLifetimeFixture.TryRun(args, out var hostJobExitCode)) return hostJobExitCode;
 
+if (args is ["--hardening-contracts"])
+{
+    System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
+    HardeningRegressionTests.Run();
+    ContractBehaviorTests.Run();
+    Console.WriteLine("PASS hardening and contract behavior suites");
+    return 0;
+}
+
 if (args is ["--runtime-health"])
 {
     RuntimeHealthCheckTests.Run();
@@ -738,6 +747,7 @@ var tests = new (string Name, Action Run)[]
     ("Taskbar keeps a clear seat and waits for a stable gap", TestTaskbarRowStability),
     ("Fresh taskbar reads retain an existing safe seat during layout races", TaskbarFreshSeatTests.Run),
     ("External OAuth refreshes serialize and merge rotated tokens safely", HardeningRegressionTests.Run),
+    ("Core layout, palette, localization, popover and placement contracts", ContractBehaviorTests.Run),
     ("Fullscreen video suspends and restores the embedded taskbar child", TaskbarFullscreenTests.Run),
     ("Dock quota order settles changes within fixed provider groups", DockQuotaOrderTests.Run),
     ("Taskbar Mini collapse anchor", TestTaskbarMiniCollapseAnchor),

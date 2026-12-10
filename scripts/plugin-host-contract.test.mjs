@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 
+import { readPartialType } from './source-files.mjs';
+
 const read = path => fs.readFileSync(path, 'utf8');
-const host = read('src/ZGSTokenBar.Host/ZgsTokenBarHost.cs');
+const host = readPartialType('src/ZGSTokenBar.Host/ZgsTokenBarHost.cs');
 const transport = [
   read('src/ZGSTokenBar.Transport.NamedPipe/ZgsNamedPipeServer.cs'),
   read('src/ZGSTokenBar.Transport.NamedPipe/ZgsNamedPipeClient.cs'),
@@ -53,7 +55,10 @@ test('process plugins are package-verified and job-contained', () => {
   assert.match(processHost, /MaximumFiles = 256/);
   assert.match(processHost, /FixedTimeEquals/);
   assert.match(processHost, /JobObjectLimitKillOnJobClose/);
+  assert.match(processHost, /CreateSuspended/);
+  assert.match(processHost, /ProcThreadAttributeHandleList/);
   assert.match(processHost, /AssignProcessToJobObject/);
+  assert.match(processHost, /ResumeThread/);
   assert.match(processHost, /host\.credential\.resolve/);
   assert.doesNotMatch(processHost, /UseShellExecute = true/);
   assert.match(processHost, /requestMayHaveBeenWritten/);
