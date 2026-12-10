@@ -111,6 +111,11 @@ internal static class ProcessPluginFixture
             {
                 await Task.Delay(TimeSpan.FromSeconds(3));
             }
+            if (reason == "stderr-burst")
+            {
+                await Console.Error.WriteAsync(new string('x', 128 * 1024));
+                await Console.Error.FlushAsync();
+            }
             if (reason == "error")
             {
                 return new(

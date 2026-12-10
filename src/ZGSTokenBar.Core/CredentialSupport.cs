@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -6,6 +8,115 @@ namespace ZGSTokenBar.Core;
 
 internal static class CredentialSupport
 {
+    internal static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
+    private static readonly ConcurrentDictionary<string, SemaphoreSlim> RefreshGates =
+        new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+    private static readonly string RefreshLockDirectory =
+        Path.Combine(Path.GetTempPath(), "zgstokenbar-refresh-locks");
+
+    internal static bool RefreshDisabled() =>
+        string.Equals(Environment.GetEnvironmentVariable("ZTB_DISABLE_REFRESH"), "1", StringComparison.Ordinal);
+
+    internal static bool ShouldWriteRotatedTokens(
+        string? diskAccess,
+        string? diskRefresh,
+        string expectedAccess,
+        string expectedRefresh,
+        string? newRefresh)
+    {
+        if (!string.Equals(diskRefresh, expectedRefresh, StringComparison.Ordinal)) return false;
+        if (!string.Equals(diskAccess, expectedAccess, StringComparison.Ordinal) && newRefresh is null) return false;
+        return true;
+    }
+
+    internal static async Task<string> ReadResponseWithGraceAsync(HttpContent content)
+    {
+        using var grace = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        return await content.ReadAsStringAsync(grace.Token).ConfigureAwait(false);
+    }
+
+    internal static async Task<IDisposable?> TryAcquireRefreshGateAsync(
+        string path,
+        CancellationToken cancellationToken,
+        TimeSpan? timeout = null)
+    {
+        var normalized = Path.GetFullPath(path);
+        var key = OperatingSystem.IsWindows() ? normalized.ToUpperInvariant() : normalized;
+        var semaphore = RefreshGates.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
+        var budget = timeout ?? TimeSpan.FromSeconds(10);
+        var started = Environment.TickCount64;
+        if (!await semaphore.WaitAsync(budget, cancellationToken).ConfigureAwait(false)) return null;
+
+        FileStream? fileLock = null;
+        try
+        {
+            Directory.CreateDirectory(RefreshLockDirectory);
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..24];
+            var lockPath = Path.Combine(RefreshLockDirectory, hash + ".lock");
+            while (true)
+            {
+                try
+                {
+                    fileLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        File.SetUnixFileMode(lockPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    }
+                    return new RefreshGateLease(semaphore, fileLock);
+                }
+                catch (IOException)
+                {
+                    if (Environment.TickCount64 - started >= budget.TotalMilliseconds)
+                    {
+                        semaphore.Release();
+                        return null;
+                    }
+                    await Task.Delay(25, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        catch
+        {
+            fileLock?.Dispose();
+            semaphore.Release();
+            throw;
+        }
+    }
+
+    internal static bool TryAtomicUpdateWithRetry<T>(
+        string path,
+        Func<string?, (string? Contents, T Result)> update,
+        out T result,
+        int attempts = 5)
+    {
+        var totalAttempts = Math.Max(1, attempts);
+        for (var attempt = 0; attempt < totalAttempts; attempt++)
+        {
+            try
+            {
+                result = AtomicUpdate(path, update);
+                return true;
+            }
+            catch (IOException) when (attempt < totalAttempts - 1)
+            {
+                Thread.Sleep(50 * (attempt + 1));
+            }
+        }
+        result = default!;
+        return false;
+    }
+
+    private sealed class RefreshGateLease(SemaphoreSlim semaphore, FileStream fileLock) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { fileLock.Dispose(); }
+            finally { semaphore.Release(); }
+        }
+    }
     public static JsonDocument? JwtPayload(string? token)
     {
         if (string.IsNullOrWhiteSpace(token)) return null;
@@ -107,7 +218,6 @@ internal static class CredentialSupport
         return AcquireWriteLock(Path.Combine(directory, $".{Path.GetFileName(path)}.wmt.lock"));
     }
 
-    /// <summary>Atomic replace with UTF-8 bytes; the caller must hold <see cref="AcquireWriteLockFor"/>.</summary>
     /// <summary>
     /// Atomic replace for large documents: the caller streams into the temporary file through a
     /// large buffer, so multi-MB JSON never materializes as one LOH array (which forces blocking

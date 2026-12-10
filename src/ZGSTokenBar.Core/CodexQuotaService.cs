@@ -549,11 +549,28 @@ public sealed class CodexQuotaService
         try
         {
             using var lease = credential.Imported ? _imports!.AcquireRefreshLease(credential.AccountId!) : null;
+            using var externalGate = credential.Imported
+                ? null
+                : string.IsNullOrWhiteSpace(credential.Path)
+                    ? null
+                    : await CredentialSupport.TryAcquireRefreshGateAsync(credential.Path, cancellationToken);
             if (credential.Imported)
             {
                 if (!_imports!.Read().TryGetValue(credential.AccountId!, out var current)) return null;
                 if (credential.AccessToken != current.AccessToken || credential.RefreshToken != current.RefreshToken)
                     return ImportedCredential(current) with { Active = credential.Active };
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(credential.Path)) return null;
+                if (externalGate is null) return ReloadExternalCredential(credential);
+                var current = ReloadExternalCredential(credential);
+                if (current is null) return null;
+                if (!string.Equals(current.AccessToken, credential.AccessToken, StringComparison.Ordinal)
+                    || !string.Equals(current.RefreshToken, credential.RefreshToken, StringComparison.Ordinal))
+                {
+                    return current;
+                }
             }
             using var request = new HttpRequestMessage(HttpMethod.Post, TokenUrl)
             {
@@ -567,7 +584,7 @@ public sealed class CodexQuotaService
             request.Headers.UserAgent.ParseAdd("codex-cli");
             using var response = await _httpClient.SendAsync(request, cancellationToken);
             if (!response.IsSuccessStatusCode) return null;
-            var json = await response.Content.ReadAsStringAsync(cancellationToken);
+            var json = await CredentialSupport.ReadResponseWithGraceAsync(response.Content);
             var refreshed = JsonNode.Parse(json)?.AsObject();
             var accessToken = refreshed?["access_token"]?.GetValue<string>();
             if (string.IsNullOrWhiteSpace(accessToken)) return null;
@@ -580,41 +597,44 @@ public sealed class CodexQuotaService
                 return updated is null ? null : ImportedCredential(updated) with { Active = credential.Active };
             }
 
-            var currentContents = File.ReadAllText(credential.Path);
-            var root = JsonNode.Parse(currentContents)?.AsObject();
-            var tokens = root?["tokens"]?.AsObject();
-            if (root is null || tokens is null) return null;
-            var currentAccessToken = tokens["access_token"]?.GetValue<string>();
-            if (!string.Equals(currentAccessToken, credential.AccessToken, StringComparison.Ordinal))
-            {
-                return ReadCredential(
-                    credential.Path,
-                    credential.Key,
-                    credential.Label,
-                    credential.Plan,
-                    credential.AccountId,
-                    credential.Email,
-                    credential.Active);
-            }
-            tokens["access_token"] = accessToken;
-            if (!string.IsNullOrWhiteSpace(rotatingRefreshToken)) tokens["refresh_token"] = rotatingRefreshToken;
             var idToken = refreshed?["id_token"]?.GetValue<string>();
-            if (!string.IsNullOrWhiteSpace(idToken)) tokens["id_token"] = idToken;
-            root["last_refresh"] = DateTimeOffset.UtcNow.ToString("O");
-            if (!CredentialSupport.AtomicWrite(
+            var saved = CredentialSupport.TryAtomicUpdateWithRetry(
                 credential.Path,
-                root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
-                currentContents))
-            {
-                return ReadCredential(
-                    credential.Path,
-                    credential.Key,
-                    credential.Label,
-                    credential.Plan,
-                    credential.AccountId,
-                    credential.Email,
-                    credential.Active);
-            }
+                currentContents =>
+                {
+                    if (string.IsNullOrWhiteSpace(currentContents)) return (null, 2);
+                    JsonObject? root;
+                    JsonObject? tokens;
+                    try
+                    {
+                        root = JsonNode.Parse(currentContents)?.AsObject();
+                        tokens = root?["tokens"]?.AsObject();
+                    }
+                    catch (Exception error) when (error is JsonException or InvalidOperationException)
+                    {
+                        return (null, 2);
+                    }
+                    if (root is null || tokens is null) return (null, 2);
+                    var currentAccessToken = tokens["access_token"]?.GetValue<string>();
+                    var currentRefreshToken = tokens["refresh_token"]?.GetValue<string>();
+                    if (!CredentialSupport.ShouldWriteRotatedTokens(
+                        currentAccessToken,
+                        currentRefreshToken,
+                        credential.AccessToken,
+                        credential.RefreshToken!,
+                        rotatingRefreshToken))
+                    {
+                        return (null, 1);
+                    }
+                    tokens["access_token"] = accessToken;
+                    if (!string.IsNullOrWhiteSpace(rotatingRefreshToken)) tokens["refresh_token"] = rotatingRefreshToken;
+                    if (!string.IsNullOrWhiteSpace(idToken)) tokens["id_token"] = idToken;
+                    root["last_refresh"] = DateTimeOffset.UtcNow.ToString("O");
+                    return (root.ToJsonString(CredentialSupport.IndentedJsonOptions), 0);
+                },
+                out var outcome);
+            if (saved && outcome == 1) return ReloadExternalCredential(credential);
+            if (saved && outcome == 2) return null;
 
             return credential with
             {
@@ -854,8 +874,17 @@ public sealed class CodexQuotaService
             : Path.GetFullPath(configured);
     }
 
-    private static bool RefreshDisabled() =>
-        string.Equals(Environment.GetEnvironmentVariable("ZTB_DISABLE_REFRESH"), "1", StringComparison.Ordinal);
+    private static CodexCredential? ReloadExternalCredential(CodexCredential credential) =>
+        ReadCredential(
+            credential.Path,
+            credential.Key,
+            credential.Label,
+            credential.Plan,
+            credential.AccountId,
+            credential.Email,
+            credential.Active);
+
+    private static bool RefreshDisabled() => CredentialSupport.RefreshDisabled();
 
     private static string Base64Url(string value) => Convert.ToBase64String(Encoding.UTF8.GetBytes(value))
         .TrimEnd('=')

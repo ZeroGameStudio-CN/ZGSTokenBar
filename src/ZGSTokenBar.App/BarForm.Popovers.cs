@@ -542,6 +542,12 @@ internal sealed partial class BarForm
                 HideCodexAccountsPopover, cursor, mouseDown, escapeDown, now);
             return;
         }
+        if (_overflowPopover is { Visible: true, IsClosing: false })
+        {
+            MonitorSimplePopover(_overflowPopover, QuotaTargetScreenBounds(_glassChipBounds),
+                HideOverflowPopover, cursor, mouseDown, escapeDown, now);
+            return;
+        }
         if (_quotaPopover is { Visible: true, IsClosing: false } && _popoverTargetId is { } id)
         {
             var anchor = ResolveQuotaTarget(id) is { } quota ? QuotaTargetScreenBounds(quota.Bounds) : Rectangle.Empty;
@@ -600,6 +606,7 @@ internal sealed partial class BarForm
         if (_systemUsagePopover is { Visible: true, IsClosing: false }) ShowSystemUsagePopover(_popoverPinned);
         if (_quotaPopover?.Visible == true) RefreshQuotaPopover();
         if (_codexAccountsPopover?.Visible == true) RefreshCodexAccountsPopover();
+        if (_overflowPopover is { Visible: true, IsClosing: false }) RefreshOverflowPopover();
         if (_codexStrategyPopover?.IsOpen == true) ShowCodexStrategyPopover(_popoverPinned);
     }
 
@@ -666,7 +673,7 @@ internal sealed partial class BarForm
 
     private void HidePopovers()
     {
-        _overflowMenu?.Close();
+        HideOverflowPopover(immediate: true);
         HidePluginPopover();
         HideSystemUsagePopover();
         HideQuotaPopover();

@@ -36,7 +36,8 @@ public sealed class ClaudeQuotaService
                 ProviderHealthCode.MissingCredentials);
         }
 
-        var refreshAllowed = settings.AutoRefreshClaudeOAuth || allowOAuthRefresh;
+        var refreshAllowed = !CredentialSupport.RefreshDisabled()
+            && (settings.AutoRefreshClaudeOAuth || allowOAuthRefresh);
         var refreshAttempted = false;
         if (refreshAllowed
             && credential.ExpiresAt is { } expiresAt
@@ -261,6 +262,16 @@ public sealed class ClaudeQuotaService
     {
         try
         {
+            if (string.IsNullOrWhiteSpace(credential.Path)) return null;
+            using var refreshGate = await CredentialSupport.TryAcquireRefreshGateAsync(credential.Path, cancellationToken);
+            if (refreshGate is null) return ReadCredential();
+            var latest = ReadCredential();
+            if (latest is null) return null;
+            if (!string.Equals(latest.AccessToken, credential.AccessToken, StringComparison.Ordinal)
+                || !string.Equals(latest.RefreshToken, credential.RefreshToken, StringComparison.Ordinal))
+            {
+                return latest;
+            }
             using var request = new HttpRequestMessage(HttpMethod.Post, TokenUrl)
             {
                 Content = new FormUrlEncodedContent(new Dictionary<string, string>
@@ -273,7 +284,7 @@ public sealed class ClaudeQuotaService
             request.Headers.UserAgent.ParseAdd("claude-code/1.0");
             using var response = await _httpClient.SendAsync(request, cancellationToken);
             if (!response.IsSuccessStatusCode) return null;
-            var json = await response.Content.ReadAsStringAsync(cancellationToken);
+            var json = await CredentialSupport.ReadResponseWithGraceAsync(response.Content);
             var refreshed = JsonNode.Parse(json)?.AsObject();
             var accessToken = refreshed?["access_token"]?.GetValue<string>();
             double? expiresIn = null;
@@ -284,27 +295,45 @@ public sealed class ClaudeQuotaService
             }
             if (string.IsNullOrWhiteSpace(accessToken) || expiresIn is not > 0) return null;
 
-            var currentContents = File.ReadAllText(credential.Path);
-            var root = JsonNode.Parse(currentContents)?.AsObject();
-            var oauth = root?["claudeAiOauth"]?.AsObject();
-            if (root is null || oauth is null) return null;
-            var currentAccessToken = oauth["accessToken"]?.GetValue<string>();
-            if (!string.Equals(currentAccessToken, credential.AccessToken, StringComparison.Ordinal))
-            {
-                return ReadCredential();
-            }
             var expiresAt = DateTimeOffset.UtcNow.AddSeconds(expiresIn.Value);
-            oauth["accessToken"] = accessToken;
-            oauth["expiresAt"] = expiresAt.ToUnixTimeMilliseconds();
             var rotatingRefreshToken = refreshed?["refresh_token"]?.GetValue<string>();
-            if (!string.IsNullOrWhiteSpace(rotatingRefreshToken)) oauth["refreshToken"] = rotatingRefreshToken;
-            if (!CredentialSupport.AtomicWrite(
+            if (string.IsNullOrWhiteSpace(rotatingRefreshToken)) rotatingRefreshToken = null;
+            var saved = CredentialSupport.TryAtomicUpdateWithRetry(
                 credential.Path,
-                root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
-                currentContents))
-            {
-                return ReadCredential();
-            }
+                currentContents =>
+                {
+                    if (string.IsNullOrWhiteSpace(currentContents)) return (null, 2);
+                    JsonObject? root;
+                    JsonObject? oauth;
+                    try
+                    {
+                        root = JsonNode.Parse(currentContents)?.AsObject();
+                        oauth = root?["claudeAiOauth"]?.AsObject();
+                    }
+                    catch (Exception error) when (error is JsonException or InvalidOperationException)
+                    {
+                        return (null, 2);
+                    }
+                    if (root is null || oauth is null) return (null, 2);
+                    var currentAccessToken = oauth["accessToken"]?.GetValue<string>();
+                    var currentRefreshToken = oauth["refreshToken"]?.GetValue<string>();
+                    if (!CredentialSupport.ShouldWriteRotatedTokens(
+                        currentAccessToken,
+                        currentRefreshToken,
+                        credential.AccessToken,
+                        credential.RefreshToken!,
+                        rotatingRefreshToken))
+                    {
+                        return (null, 1);
+                    }
+                    oauth["accessToken"] = accessToken;
+                    oauth["expiresAt"] = expiresAt.ToUnixTimeMilliseconds();
+                    if (!string.IsNullOrWhiteSpace(rotatingRefreshToken)) oauth["refreshToken"] = rotatingRefreshToken;
+                    return (root.ToJsonString(CredentialSupport.IndentedJsonOptions), 0);
+                },
+                out var outcome);
+            if (saved && outcome == 1) return ReadCredential();
+            if (saved && outcome == 2) return null;
             return credential with
             {
                 AccessToken = accessToken,

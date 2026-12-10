@@ -846,7 +846,7 @@ internal sealed partial class BarForm : Form
             _codexStrategyPopover?.Dispose();
             _hintPopover?.Dispose();
             _systemUsagePopover?.Dispose();
-            _overflowMenu?.Dispose();
+            _overflowPopover?.Dispose();
             _glassMenu?.Dispose();
             _glassBitmap?.Dispose();
             _glassBitmap = null;

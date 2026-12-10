@@ -122,7 +122,20 @@ internal partial class Program
             Equal(true, manager.Status().V1BackupExists, "migration status sees v1 backup");
             manager.RestoreV1();
             Equal(original, File.ReadAllText(settingsPath), "restore returns exact v1 settings");
-            Equal(true, File.Exists(settingsPath + ".v2.rollback"), "v2 rollback is preserved");
+            var rollbackPath = settingsPath + ".v2.rollback";
+            Equal(true, File.Exists(rollbackPath), "v2 rollback is preserved");
+            var firstRollback = File.ReadAllText(rollbackPath);
+            Equal(false, string.Equals(firstRollback, original, StringComparison.Ordinal), "initial rollback holds migrated v2 settings");
+            manager.RestoreV1();
+            Equal(firstRollback, File.ReadAllText(rollbackPath), "repeating RestoreV1 does not overwrite the saved v2 rollback with v1 settings");
+            var lockPath = Path.Combine(directory, ".settings.json.wmt.lock");
+            using (new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                var threwBusy = false;
+                try { manager.RestoreV1(); }
+                catch (IOException) { threwBusy = true; }
+                Equal(true, threwBusy, "RestoreV1 respects the shared settings write lock");
+            }
         }
         finally
         {

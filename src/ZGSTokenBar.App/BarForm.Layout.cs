@@ -206,6 +206,7 @@ internal sealed partial class BarForm
         var newSize = new Size(Scale(miniLogicalWidth), Scale(TaskbarMiniLayoutMath.Height));
         var inTaskbarRow = EmbeddedInTaskbar || _taskbarRowOverlayFor != 0;
         if (_embedRequested && _taskbarDocked && !_placingTaskbar && !_taskbarDragging
+            && !_glassExpanded && _overflowReturnSeat is null
             && inTaskbarRow && Visible && newSize != previousClientSize && !HasConfirmedTaskbarRowLayout)
         {
             _taskbarResizeDeferred = true;

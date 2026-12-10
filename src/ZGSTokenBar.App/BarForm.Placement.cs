@@ -122,7 +122,8 @@ internal sealed partial class BarForm
                 _overflowReturnSeat = null;
             var returnSeat = _glassExpanded ? null : _overflowReturnSeat?.Location;
             if (returnSeat is { } original) anchor = original;
-            if (_taskbarResizeDeferred && previousRowKey == rowKey && HasConfirmedTaskbarRowLayout)
+            if (_taskbarResizeDeferred && previousRowKey == rowKey
+                && (HasConfirmedTaskbarRowLayout || _glassExpanded || returnSeat.HasValue))
             {
                 ApplySnapshotLayout(updatePlacement: false);
                 placementSize = Size;
@@ -130,14 +131,14 @@ internal sealed partial class BarForm
             var alreadyEmbedded = !remote && HasNativeTaskbarParent(track.TaskbarWindow);
             TryAdaptTaskbarWidthForRow(track, ref placementSize);
             var rowCandidate = TryGetSafeRowLocation(track, placementSize, anchor, oldBounds, remote,
-                out var location, out var reason, intentionalEntry: returnSeat.HasValue);
+                out var location, out var reason, followAnchor: returnSeat.HasValue, intentionalEntry: returnSeat.HasValue);
             if (rowCandidate && _taskbarRowStability.AwaitingLayout)
             {
                 rowCandidate = false;
                 reason = "layout-unavailable";
             }
             // Keep the currently visible seat during a failed read of the same Shell row.
-            if (reason == "layout-unavailable" && previousRowKey == rowKey && _taskbarRowKey == rowKey
+            if (reason == "layout-unavailable" && returnSeat is null && previousRowKey == rowKey && _taskbarRowKey == rowKey
                 && Visible && !_taskbarFullscreenSuspended && TaskbarEmbedding.IsVisible(Handle)
                 && oldBounds.Size == placementSize && track.TaskbarBounds.Contains(oldBounds)
                 && !track.TrayBounds.IntersectsWith(oldBounds)
@@ -155,18 +156,21 @@ internal sealed partial class BarForm
                     // After native attachment fails, a top-level window can use the same row
                     // only with a confirmed clear gap and a row reserved by the Shell.
                     rowCandidate = TryGetSafeRowLocation(track, placementSize, anchor, oldBounds, rowOverlay: true,
-                        out location, out reason, intentionalEntry: returnSeat.HasValue);
+                        out location, out reason, followAnchor: returnSeat.HasValue, intentionalEntry: returnSeat.HasValue);
                     rowOverlay = rowCandidate;
                 }
             }
+            var allowCrowdedRow = (_glassExpanded || returnSeat.HasValue)
+                ? reason is "no-clear-space" or "layout-unavailable" or "waiting-for-space"
+                : reason == "no-clear-space";
             var crowdedInRow = false;
-            if (_embedRequested && !_glassExpanded && !rowCandidate && reason == "no-clear-space"
+            if (_embedRequested && !rowCandidate && allowCrowdedRow
                 && track.Primary && track.Horizontal && !track.TrayBounds.IsEmpty
                 && track.ScreenBounds.Contains(track.TaskbarBounds))
             {
-                if (TryAdaptTaskbarRingCap(0)) placementSize = Size;
-                if (TaskbarPlacement.TryGetCrowdedRowLocation(
-                        track, placementSize, wasInRow ? oldBounds.Location : anchor, out location))
+                if (!_glassExpanded && reason == "no-clear-space" && TryAdaptTaskbarRingCap(0)) placementSize = Size;
+                var crowdedAnchor = returnSeat ?? (wasInRow ? oldBounds.Location : anchor);
+                if (TaskbarPlacement.TryGetCrowdedRowLocation(track, placementSize, crowdedAnchor, out location))
                 {
                     if (!remote && !HasNativeTaskbarParent(track.TaskbarWindow))
                         using (PerfTrace.Measure("placement.embed")) EnsureTaskbarEmbedding(track);
@@ -221,8 +225,9 @@ internal sealed partial class BarForm
             var restoreWindow = WindowState != FormWindowState.Normal;
             if (restoreWindow) WindowState = FormWindowState.Normal;
             var wasVisible = Visible;
-            var sameNativeSeat = rowCandidate && alreadyEmbedded && !restoreWindow && wasVisible
-                && TaskbarEmbedStatus == "embedded" && oldBounds == new Rectangle(location, placementSize)
+            var expectedNativeStatus = crowdedInRow ? "embedded:crowded" : "embedded";
+            var sameNativeSeat = (rowCandidate || crowdedInRow) && alreadyEmbedded && !restoreWindow && wasVisible
+                && TaskbarEmbedStatus == expectedNativeStatus && oldBounds == new Rectangle(location, placementSize)
                 && TaskbarEmbedding.IsVisible(Handle) && TaskbarEmbedding.IsTopSibling(Handle);
             if (sameNativeSeat)
             {

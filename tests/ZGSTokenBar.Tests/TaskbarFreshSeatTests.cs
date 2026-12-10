@@ -272,32 +272,94 @@ internal static class TaskbarFreshSeatTests
         var stability = (TaskbarRowStability)Get("_taskbarRowStability")!;
         stability.OnLayoutChanged(Environment.TickCount64);
         ClickChip();
-        Check(Get("_overflowMenu") is ContextMenuStrip { Items.Count: 6 } && changes.Count == 2 && bar.ScreenBounds == seat
-            && visibilityChanges == 0 && bar.NativeTaskbarParentVerified == !overlay,
-            "An unconfirmed layout still offers the six accounts while preserving the original seat.");
+        Place();
+        Check(bar.Visible && bar.NativeTaskbarParentVerified == !overlay && bar.ScreenBounds.Width == expandedSeat.Width
+            && row.Contains(bar.ScreenBounds) && visibilityChanges == 0 && changes.SequenceEqual([true, false, true]),
+            "An unconfirmed taskbar layout still expands in-row without detaching or flickering.");
+        ClickChip();
+        Place();
+        Check(bar.Visible && bar.NativeTaskbarParentVerified == !overlay && bar.ScreenBounds == seat
+            && visibilityChanges == 0 && changes.SequenceEqual([true, false, true, false]),
+            $"Collapsing while layout is still unconfirmed restores the original in-row seat (dpi={dpi}, overlay={overlay}, visible={bar.Visible}, native={bar.NativeTaskbarParentVerified}, bounds={bar.ScreenBounds}, seat={seat}, visChanges={visibilityChanges}, status={bar.TaskbarEmbedStatus}, changes=[{string.Join(',', changes)}]).");
+
         stability.ConfirmLayout(stability.LayoutRevision);
         obstacles = [new Rectangle(seat.Right + 7 * scale, row.Top, tray.Left - seat.Right - 7 * scale, row.Height), tray];
         Sample(Environment.TickCount64);
         ClickChip();
         Place();
-        var beside = bar.ScreenBounds;
-        Check(bar.Visible && !bar.EmbeddedInTaskbar && beside.Width == expandedSeat.Width && beside.Left == seat.Left
-            && beside.Bottom < row.Top && changes.SequenceEqual([true, false, true]),
-            "A confirmed tight row opens every ring beside the taskbar without covering Shell controls.");
-
+        var overlapped = bar.ScreenBounds;
+        Check(bar.Visible && bar.NativeTaskbarParentVerified == !overlay && overlapped.Width == expandedSeat.Width
+            && overlapped.Location == seat.Location && row.Contains(overlapped)
+            && bar.TaskbarEmbedStatus == (overlay ? "overlay:crowded" : "embedded:crowded")
+            && visibilityChanges == 0 && changes.SequenceEqual([true, false, true, false, true]),
+            "A crowded row expands in place over sibling taskbar controls instead of popping out.");
         stability.OnLayoutChanged(Environment.TickCount64);
         Place();
-        Check(bar.Visible && bar.ScreenBounds == beside, "A Shell layout notice keeps the open rings visible beside the taskbar.");
-        ClickChip();
-        Place();
-        Check(bar.Visible && bar.ScreenBounds.Width == seat.Width && bar.ScreenBounds.Bottom < row.Top,
-            "Collapse waits beside the taskbar when the return seat cannot yet be verified.");
+        Check(bar.Visible && bar.NativeTaskbarParentVerified == !overlay && bar.ScreenBounds == overlapped,
+            "A Shell layout notice keeps the expanded dock in the taskbar row.");
         stability.ConfirmLayout(stability.LayoutRevision);
         Sample(Environment.TickCount64);
+        ClickChip();
         Place();
         Check(bar.Visible && bar.NativeTaskbarParentVerified == !overlay && bar.ScreenBounds == seat
-            && changes.SequenceEqual([true, false, true, false]),
-            "Collapse returns to the original confirmed seat without waiting for a new placement preference.");
+            && changes.SequenceEqual([true, false, true, false, true, false]),
+            "Collapsing from crowded expansion restores the original in-row seat.");
+
+        // Seating flush left of the tray shifts expansion left inside the row instead of clipping or detaching,
+        // and collapse restores the pre-expansion location next to the tray.
+        const int gap = 6;
+        obstacles = [tray];
+        Sample(Environment.TickCount64);
+        anchor = new Point(tray.Left - gap - seat.Width, seat.Y);
+        typeof(BarForm).GetField("_overflowReturnSeat", Instance)!.SetValue(bar, null);
+        Check(TaskbarPlacement.ShowAt(bar.Handle, anchor, seat.Size), "Bar moves beside the tray for leftward shift test.");
+        Place();
+        var trayAdjacentSeat = bar.ScreenBounds;
+        obstacles = [new Rectangle(row.Left + 6, row.Top, Math.Max(1, trayAdjacentSeat.Left - row.Left - 13 * scale), row.Height), tray];
+        Sample(Environment.TickCount64);
+        ClickChip();
+        Place();
+        var shiftedExpanded = bar.ScreenBounds;
+        var expectedLeft = Math.Max(row.Left + gap, tray.Left - gap - expandedSeat.Width);
+        Check(bar.Visible && bar.NativeTaskbarParentVerified == !overlay && shiftedExpanded.Width == expandedSeat.Width
+            && shiftedExpanded.Left == expectedLeft && shiftedExpanded.Right <= tray.Left - gap
+            && row.Contains(shiftedExpanded),
+            $"Near-tray crowded expansion shifts leftward inside the row at {dpi} DPI. Expected left {expectedLeft}, got {shiftedExpanded}.");
+        ClickChip();
+        Place();
+        Check(bar.Visible && bar.NativeTaskbarParentVerified == !overlay && bar.ScreenBounds == trayAdjacentSeat,
+            $"Collapsing after leftward shift restores {trayAdjacentSeat}, got {bar.ScreenBounds}.");
+
+        // Only when the entire taskbar row is narrower than the expanded dock does +N open the multi-row ring popover.
+        var narrowWidth = Math.Min(expandedSeat.Width - 20 * scale, seat.Width + tray.Width + 24 * scale);
+        if (narrowWidth > seat.Width + tray.Width + 12 * scale)
+        {
+            parent.Width = narrowWidth;
+            Application.DoEvents();
+            Check(TaskbarEmbedding.TryGetScreenBounds(parent.Handle, out row), "Narrow row fixture has bounds.");
+            tray = new Rectangle(row.Right - tray.Width, row.Top, tray.Width, row.Height);
+            screen = new Rectangle(row.Left, row.Bottom - 1080 * scale, row.Width, 1080 * scale);
+            track = new TaskbarPlacement.PlacementTrack("fixture", screen, true, true, row.Left + 6,
+                tray.Left - seat.Width - 6, row.Top + (row.Height - seat.Height) / 2)
+                { TaskbarWindow = parent.Handle, TaskbarBounds = row, TrayBounds = tray };
+            anchor = track.LocationAt(0);
+            obstacles = [tray];
+            Set("_taskbarRowKey", (parent.Handle, row, tray));
+            Sample(Environment.TickCount64);
+            Check(TaskbarPlacement.ShowAt(bar.Handle, anchor, seat.Size), "Bar seats inside narrow row fixture.");
+            Place();
+            var narrowSeat = bar.ScreenBounds;
+            var beforeCount = changes.Count;
+            ClickChip();
+            Check(Get("_overflowPopover") is GlassOverflowPopoverForm { ItemCount: 6, ColumnCount: > 0, RowCount: > 0 }
+                && changes.Count == beforeCount && bar.ScreenBounds == narrowSeat
+                && bar.NativeTaskbarParentVerified == !overlay,
+                "Rows narrower than the full expanded dock fall back to the multi-row ring popover without moving the bar.");
+        }
+
+        var grid = GlassOverflowPopoverForm.ComputeGrid(24, 480, 320);
+        Check(grid.Columns == 10 && grid.Rows == 3 && grid.Width <= 480,
+            $"Multi-row overflow grid wraps 24 rings cleanly (got {grid.Columns}x{grid.Rows}, width {grid.Width}).");
         void ClickChip()
         {
             using var bitmap = new Bitmap(bar.Width, bar.Height);

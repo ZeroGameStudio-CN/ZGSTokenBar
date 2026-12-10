@@ -737,6 +737,7 @@ var tests = new (string Name, Action Run)[]
     ("Taskbar horizontal drag keeps the native parent", TaskbarInlineDragTests.Run),
     ("Taskbar keeps a clear seat and waits for a stable gap", TestTaskbarRowStability),
     ("Fresh taskbar reads retain an existing safe seat during layout races", TaskbarFreshSeatTests.Run),
+    ("External OAuth refreshes serialize and merge rotated tokens safely", HardeningRegressionTests.Run),
     ("Fullscreen video suspends and restores the embedded taskbar child", TaskbarFullscreenTests.Run),
     ("Dock quota order settles changes within fixed provider groups", DockQuotaOrderTests.Run),
     ("Taskbar Mini collapse anchor", TestTaskbarMiniCollapseAnchor),

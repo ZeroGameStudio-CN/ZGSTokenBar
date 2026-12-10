@@ -420,7 +420,7 @@ internal static class GlassDockPainter
             attributes);
     }
 
-    private static void DrawItem(Graphics graphics, RectangleF slot, GlassDockItemVisual item, bool light, GlassRingStyle style,
+    internal static void DrawItem(Graphics graphics, RectangleF slot, GlassDockItemVisual item, bool light, GlassRingStyle style,
         float iconRingSize, float labelSize, GlassPercentPosition position = GlassPercentPosition.BottomLeft)
     {
         var ring = item.Ring;

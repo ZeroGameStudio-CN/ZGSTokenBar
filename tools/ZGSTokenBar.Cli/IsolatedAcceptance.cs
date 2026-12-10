@@ -476,15 +476,27 @@ internal static class IsolatedAcceptance
                 "headless",
                 pluginDataRoot,
                 new DateTimeOffset(2026, 8, 15, 0, 0, 0, TimeSpan.Zero));
-            await proxy.StartAsync(startContext, cancellationToken);
+            using (var startCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                await proxy.StartAsync(startContext, startCancellation.Token);
+                startCancellation.Cancel();
+            }
             handshake = proxy.ProcessId is not null;
+            var stderrBurst = await proxy.RefreshAsync(
+                new(
+                    new DateTimeOffset(2026, 8, 15, 0, 0, 0, TimeSpan.Zero),
+                    "stderr-burst",
+                    0),
+                cancellationToken);
             var snapshot = await proxy.RefreshAsync(
                 new(
                     new DateTimeOffset(2026, 8, 15, 0, 0, 0, TimeSpan.Zero),
                     "acceptance",
                     0),
                 cancellationToken);
-            refresh = snapshot.PluginId == manifest.Id && snapshot.MiniCards.Count == 1;
+            refresh = stderrBurst.PluginId == manifest.Id
+                && snapshot.PluginId == manifest.Id
+                && snapshot.MiniCards.Count == 1;
             var credentialSnapshot = await proxy.RefreshAsync(
                 new(
                     new DateTimeOffset(2026, 8, 15, 0, 0, 0, TimeSpan.Zero),

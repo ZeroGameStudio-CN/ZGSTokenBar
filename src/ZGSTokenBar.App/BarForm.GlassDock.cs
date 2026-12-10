@@ -26,7 +26,7 @@ internal sealed partial class BarForm
     private int? _taskbarFitRingCap;
     private bool _taskbarUltraCompact;
     private ContextMenuStrip? _glassMenu;
-    private ContextMenuStrip? _overflowMenu;
+    private GlassOverflowPopoverForm? _overflowPopover;
     private string? _overflowQuotaItem;
     private bool _glassExpanded;
     internal int? TaskbarFitRingCap => _taskbarFitRingCap;
@@ -330,7 +330,7 @@ internal sealed partial class BarForm
         var interacting = !_renderOnly && (_popoverPinned || _taskbarDragging || _dockBlockDrag is not null
             || _quotaPopover is { Visible: true } || _pluginPopover is { Visible: true }
             || _systemUsagePopover is { Visible: true } || _codexAccountsPopover is { Visible: true }
-            || _overflowMenu is { Visible: true } || _glassMenu is { Visible: true }
+            || _overflowPopover is { Visible: true, IsClosing: false } || _glassMenu is { Visible: true }
             || IsHandleCreated && ClientRectangle.Contains(PointToClient(Cursor.Position)));
         var order = _glassAccountOrder.Update(items.Select(item => item.Ring).ToArray(), Environment.TickCount64, interacting);
         items = items.Select(item => item with { Ring = item.Ring with { AccountOrder = order[item.Ring.StableId] } }).ToArray();
@@ -653,7 +653,9 @@ internal sealed partial class BarForm
         using var total = PerfTrace.Measure(expanded ? "glass.expand" : "glass.collapse");
         using (PerfTrace.Measure("glass.expand.hide-popovers")) HidePopovers();
         var targetWidth = CurrentGlassPlan().Width;
-        if (_overflowReturnSeat is null && !_renderOnly && _animationsEnabled && _glassMotion.HasSnapshot
+        var keepsOriginInRow = _overflowReturnSeat is null
+            || (_overflowReturnSeat.Value.Location == ScreenBounds.Location && _lastPlacedRow is not null);
+        if (keepsOriginInRow && !_renderOnly && _animationsEnabled && _glassMotion.HasSnapshot
             && targetWidth < _glassMotion.CurrentWidth - 0.5f)
         {
             _pendingCollapseLayout = true;

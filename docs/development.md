@@ -311,11 +311,13 @@ selection, and paging beyond the prepared rows loads the normal history window.
 The collapsed ring row keeps reporting accounts with usage, exhausted quotas,
 and accounts needing attention visible. Known zero-usage or inactive healthy
 accounts remain counted in +N and appear on explicit expansion, even below the
-normal ring limit. In a confirmed gap, +N expands in the row. In a confirmed
-tight row, the same dock expands beside the taskbar and restores its prior seat
-when collapsed and the seat is verified. If the layout is unconfirmed or the
-expanded dock cannot fit beside the row, +N shows an account list with access
-to details. Signed-out modules still belong in Settings. This uses the
+normal ring limit. Clicking +N expands directly inside the taskbar row—preferring
+a clear gap, or overlapping sibling Shell controls (clamped left of the system
+tray when space permits, and over the tray only if needed) instead of popping
+out beside the taskbar—and restores the saved seat on collapse. If the full
+taskbar row cannot fit the expanded single-row dock (or on a non-primary /
+vertical row), +N opens a multi-row ring popover anchored to the chip with
+access to each account's details. Signed-out modules still belong in Settings. This uses the
 reported quota window, never the momentary generation rate; manual hiding wins.
 
 For the optional **Open in ZOS** link, set
@@ -349,7 +351,7 @@ The same sync follows supported Codex subscriptions using the existing `codex-ac
 
 For JSON backups, repeat `--file` with `codex-accounts preview` or `codex-accounts import`. The import accepts repeated `--id` or an explicit `--all`. Use `codex-accounts list` to read saved choices, `codex-accounts quota` to read quota windows and sample times, and `codex-accounts remove --id <id>` to remove a saved choice. List results include `nextOffset` for pagination. The desktop profile uses the live app's data directory and schedules a refresh after changing a selection. Put `--profile headless` before the command to use the local store offline. `codex-accounts open` opens the account picker, and `window inspect --json` reports `codexImportVisible`.
 
-Use `mini tiers antigravity --json` to read the AGY display filter and `mini tiers antigravity --set ultra --json` to show only Ultra in the taskbar and +N. AGY supports `free,pro,ultra,other`. Use `mini tiers codex` or `codex-accounts tiers` for Codex (`free,plus,pro,other`). Both accept `--set all` and `--set none`. `mini overflow status|expand|collapse` controls the +N display, including expansion beside a tight row.
+Use `mini tiers antigravity --json` to read the AGY display filter and `mini tiers antigravity --set ultra --json` to show only Ultra in the taskbar and +N. AGY supports `free,pro,ultra,other`. Use `mini tiers codex` or `codex-accounts tiers` for Codex (`free,plus,pro,other`). Both accept `--set all` and `--set none`. `mini overflow status|expand|collapse` controls the +N display, including in-row overlap expansion and the multi-row ring popover fallback.
 
 Delegation skills and their policy, prices and installation belong entirely to
 their external source repositories. TokenBar has no skill discovery, status UI,

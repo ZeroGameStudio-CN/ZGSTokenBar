@@ -17,6 +17,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
     private readonly object _diagnosticSync = new();
     private Process? _process;
     private WindowsJobObject? _job;
+    private CancellationTokenSource? _processLifetime;
     private Task? _stderrTask;
     private string _diagnostic = string.Empty;
     private bool _started;
@@ -134,7 +135,9 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         }
         _process = process;
         _job = job;
-        _stderrTask = DrainStderrAsync(process.StandardError, cancellationToken);
+        var processLifetime = new CancellationTokenSource();
+        _processLifetime = processLifetime;
+        _stderrTask = DrainStderrAsync(process.StandardError, processLifetime.Token);
 
         try
         {
@@ -436,11 +439,21 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         }
         _job?.Dispose();
         _job = null;
-        if (_stderrTask is not null)
+        var processLifetime = _processLifetime;
+        _processLifetime = null;
+        try
         {
-            try { await _stderrTask.WaitAsync(TimeSpan.FromSeconds(1)); }
-            catch { }
-            _stderrTask = null;
+            processLifetime?.Cancel();
+            if (_stderrTask is not null)
+            {
+                try { await _stderrTask.WaitAsync(TimeSpan.FromSeconds(1)); }
+                catch { }
+                _stderrTask = null;
+            }
+        }
+        finally
+        {
+            processLifetime?.Dispose();
         }
         ReleaseVerifiedFileLocks();
     }

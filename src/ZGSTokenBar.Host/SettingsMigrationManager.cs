@@ -32,11 +32,14 @@ public sealed class SettingsMigrationManager
 
     public MigrationStatus RestoreV1()
     {
+        Directory.CreateDirectory(_dataRoot);
+        using var writeLock = AcquireWriteLock(_settingsPath)
+            ?? throw new IOException("Settings file is busy. Please retry.");
         var backup = _settingsPath + ".v1.bak";
         if (!IsValidV1(backup)) throw new InvalidDataException("Invalid v1 backup.");
-        Directory.CreateDirectory(_dataRoot);
         var rollback = _settingsPath + ".v2.rollback";
-        if (File.Exists(_settingsPath))
+        if (File.Exists(_settingsPath)
+            && (!File.Exists(rollback) || DetectSchema(_settingsPath) is > 1))
         {
             AtomicCopy(_settingsPath, rollback);
         }
@@ -75,20 +78,46 @@ public sealed class SettingsMigrationManager
         }
     }
 
+    private static FileStream? AcquireWriteLock(string path)
+    {
+        var lockPath = Path.Combine(Path.GetDirectoryName(path)!, $".{Path.GetFileName(path)}.wmt.lock");
+        for (var attempt = 0; attempt < 40; attempt++)
+        {
+            try
+            {
+                var stream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                if (!OperatingSystem.IsWindows())
+                {
+                    File.SetUnixFileMode(lockPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+                return stream;
+            }
+            catch (IOException) when (attempt < 39)
+            {
+                Thread.Sleep(25);
+            }
+        }
+        return null;
+    }
+
     private static void AtomicCopy(string source, string destination)
     {
         var temporary = destination + $".tmp-{Guid.NewGuid():N}";
         try
         {
-            File.Copy(source, temporary, overwrite: false);
-            if (File.Exists(destination))
+            using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var output = new FileStream(
+                temporary,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                4096,
+                FileOptions.WriteThrough))
             {
-                File.Move(temporary, destination, overwrite: true);
+                input.CopyTo(output);
+                output.Flush(true);
             }
-            else
-            {
-                File.Move(temporary, destination);
-            }
+            File.Move(temporary, destination, overwrite: true);
         }
         finally
         {
