@@ -227,78 +227,23 @@ read-only local performance probe runs with the same command and
 `--router-history-benchmark <temporary-output-directory>`; it measures live reads
 and cached native page rendering without execution controls or production settings.
 
-The **Work intake** (工单与分拣) inbox icon sits beside Router in the Mini. Left-click it
-to pin the same anchored panel host used by Router, with shared screen/DPI
-geometry, header and project row. The tables share available space, with a
-compact progress section when the confirmed queue is empty.
-Pin, close, outside click and Escape use the same popover lifecycle.
-Its switch in Settings → Modules is
-independent of Router. The two monitors share the same icon slot, highlight
-and full-panel hover. There is no intermediate summary card. Disabled monitors
-leave no empty slot. The visible panel makes bounded reads; leaving the icon
-and panel dismisses the unpinned view. Clicking pins it. Escape and the close
-button dismiss either view; text lookup and item actions require a pinned panel.
-
-The intake badge reads the Gateway's `processing_count` every thirty seconds through the installed Zero OS CLI (`api GET /work-items/intake-overview`). The default panel uses the same authorized overview for active items and ready/visible dispatch nodes. A project selection requests that project's overview. Selecting an item opens its original details and timeline. A Gateway that reports the route missing uses the previous counts and recent-item queries. `window inspect --json` exposes the summary counts, status and observation time.
-
-The intake taskbar icon follows that same Gateway observation. A positive count shows a highlighted arrow, a verified idle queue shows an empty tray, and an unavailable observation shows a dim tray with a slash. Like Router, the slot contains an icon with an optional number; its width does not change with status.
-
-The local health check samples existing dock, Codex quota/log, Router and configured intake observations once a minute. It emits a tray warning only after three consecutive failures spanning at least two minutes. An old remote failure is counted only once. Recovery clears the issue silently. A continuing incident is reported once; separate warnings are grouped and spaced at least ten minutes apart. Fullscreen defers notification, and normal fullscreen hiding, a deliberate floating/hidden bar, a verified fallback seat and a progressing log backfill do not count as failures. Resume discards incomplete sequences. Inspect `lastHealthCheckAt`, `healthIssues` and `intakeProcessingCount` in `window inspect --json`; a null intake count means that there is no usable observation. The health check does not start a new provider or service read.
-The window uses the current user's managed Zero OS CLI and its existing session. The project list
-comes from work item read access; access to a project does not imply that
-automatic dispatch is enabled there. The Recent, Triage, Pending and Running chips query the existing bounded list
-endpoint with exact project and status/execution filters. All Projects remains
-the default; the blocked-only switch composes with the selected view. These are
-read-only work-item projections, not a dispatcher service queue. Single-click an
-item or enter its number to view its original status and transition history. Diagnostics are requested
-only for the selected item and keep the server's authorization and evidence
-limits. The diagnosis dialog can copy the bounded, selected-item diagnostics as
-JSON. The Zero OS diagnostic-bundle command remains the source of the original
-evidence. The timeline presents work-item transitions and current state.
-
-The History view reads up to 24 work items per Gateway page and shows recorded
-triage decisions, original notes and archived prechecks. It uses the item's
-update order and the current project and blocked filters. Newer and Older
-change the Gateway page. History reads occur on opening, paging and explicit
-refresh. The visible History view rechecks authorization between page reads and
-clears its rows and timeline when access changes or expires. Selecting a row
-opens the original item and its transition times. Prechecks display an archived
-event only for a transition into the historical archive state.
-The previous service journal's runtime and archive receipts require their own Gateway projection.
+The local health check samples existing dock, Codex quota/log and Router observations once a minute. It emits a tray warning only after three consecutive failures spanning at least two minutes. An old remote failure is counted only once. Recovery clears the issue silently. A continuing incident is reported once; separate warnings are grouped and spaced at least ten minutes apart. Fullscreen defers notification, and normal fullscreen hiding, a deliberate floating/hidden bar, a verified fallback seat and a progressing log backfill do not count as failures. Resume discards incomplete sequences. Inspect `lastHealthCheckAt` and `healthIssues` in `window inspect --json`. The health check does not start a new provider or service read.
 
 Handled monitor read failures append timestamp, component, operation, target
 identifier, failure code and any HTTP status or collector exit code to
 `%LOCALAPPDATA%/ZGSTokenBar/diagnostics/monitor-reads.jsonl`. Repeated identical
 failures are limited to one entry per minute. The log rotates to
 `monitor-reads.jsonl.previous`. Isolated instances use their explicit data root.
-The two tables distinguish connecting/loading, no matching work items, no selected
-item and unavailable responses. The timeline never labels an unselected item as
-an empty queue. Missing list/history arrays are invalid responses, not empty
-results. Loading one item retains the recent list's read state, so the next item
-can be selected immediately; in-flight detail reads still cancel on a new
-selection. View controls, table paging and all-project navigation use the same
-monitor host, sizing and theme as Router. No hidden business reads or new watcher
-are added by prewarming.
-Visible refresh updates both the recent-item list and selected-item details,
-keeping the current item and page. A selected item's keyboard focus follows its
-identity when rows reorder; a removed or off-page selection clears the focus.
-Rows are updated in place; changed access
-clears both surfaces before another read. Closing the window stops reads.
-The client stores no work item data on disk.
-The default scope is all projects available to the current CLI session. Recent
-items in the Recent view merge bounded project reads by update time; a project chip narrows the
-scope. Router also starts in its all-project read-only overview: queue rows keep
+Router starts in its all-project read-only overview: queue rows keep
 their project's original order, history merges by submission time, and execution
 controls/CSV require a concrete project. Per-project P95 values are not combined.
 
-Mini hovers share a 200 ms dwell delay. Both full monitor panels prepare their
-native controls shortly after startup, while hidden; intake prewarming performs
-no business reads. Opening and pinning reuse that same prepared window.
-Router and intake hovers fade in and out on their shared host without resizing or
+Mini hovers share a 200 ms dwell delay. The Router panel prepares its
+native controls shortly after startup, while hidden. Opening and pinning reuse that same prepared window.
+Router hovers fade in and out on its monitor host without resizing or
 moving the content. The narrow icon-to-panel gap and the existing 150 ms leave grace keep
 pointer travel stable; returning during fade-out reverses it on the same window.
-Switching between these two icons keeps the old panel until the new native frame
-is ready after a short 75 ms dwell. Geometry refresh does not restart that lifecycle.
+Geometry refresh does not restart that lifecycle.
 Pinning, Escape, module disable and dragging still dismiss or settle immediately;
 the existing animation setting disables the fades.
 
@@ -324,10 +269,6 @@ For the optional **Open in ZOS** link, set
 `ZGSTOKENBAR_WORKFLOW_WEB_ORIGIN` in the app's environment to the intended HTTPS
 web origin (no path, query, or fragment). The original conversation link is
 available only when the card supplies a structured conversation ID.
-`ZGSTokenBar.Cli intake show|hide --json` controls presentation only;
-`window inspect --json` reports the icon bounds in Mini logical coordinates,
-panel visibility, pin state, native bounds and aggregate row counts. Run the
-isolated fixture with `--intake-observer [capture-directory]` on the test executable.
 
 Codex quota uses the registered interactive homes from
 `%LOCALAPPDATA%/ZGS/codex-home-bridge/instances.json` when available, reads each

@@ -3,7 +3,7 @@ using System.ComponentModel;
 
 namespace ZGSTokenBar.App;
 
-// Presentation primitives shared by the Router and work intake panels.
+// Presentation primitives for the Router monitor panel.
 internal sealed record RouterVisualPalette(Color Background)
 {
     internal Color Surface => UiTokens.Surface(Background);
@@ -129,12 +129,10 @@ internal sealed class RouterStatusBadge : Control
 /// <summary>Monitor panel header: the same icon tile and title as the hover preview.</summary>
 internal sealed class MonitorBrandMark : Control
 {
-    private readonly bool _intake;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal string State { get; set; } = "idle";
-    internal MonitorBrandMark(string title = "Router", bool intake = false)
+    internal MonitorBrandMark(string title = "Router")
     {
-        _intake = intake;
         SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.SupportsTransparentBackColor, true);
         Text = AccessibleName = title;
     }
@@ -148,8 +146,7 @@ internal sealed class MonitorBrandMark : Control
         using (var fill = new SolidBrush(Color.White.WithAlpha(10))) UiPaint.FillRounded(g, fill, tile, UiTokens.RadiusControl * s);
         var tone = State is "cleanup" ? "warning" : State is "attention" ? "failed" : State is "idle" or "offline" or "unknown" ? "idle" : State;
         var icon = RectangleF.Inflate(tile, -3 * s, -3 * s);
-        if (_intake) MonitorGlyph.DrawIntake(g, icon);
-        else RouterCardRenderer.DrawRouterGlyph(g, icon, State, UiTokens.State(tone));
+        RouterCardRenderer.DrawRouterGlyph(g, icon, State, UiTokens.State(tone));
         using var title = new Font("Segoe UI", UiTokens.FontTitle * s, FontStyle.Bold, GraphicsUnit.Pixel);
         using var brush = new SolidBrush(UiTokens.TextStrong);
         UiPaint.Text(g, Text, title, brush, new RectangleF(tile.Right + 8 * s, 0, Width - tile.Right - 8 * s, Height), StringAlignment.Near);

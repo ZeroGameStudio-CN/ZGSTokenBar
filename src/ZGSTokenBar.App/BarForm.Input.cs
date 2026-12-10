@@ -112,8 +112,8 @@ internal sealed partial class BarForm
         }
         var logical = ToLogical(e.Location);
         _popoverHoverTimer.Stop();
-        // The two buttons keep their single-click action and can start a block drag.
-        if (_glassChipBounds.Contains(logical) || TaskbarPluginTargetAt(logical)?.Card.PluginId == MiniAreaIds.Intake)
+        // The chip keeps its single-click action and can start a block drag.
+        if (_glassChipBounds.Contains(logical))
         {
             BeginDockBlockDrag(e.Location);
             return;

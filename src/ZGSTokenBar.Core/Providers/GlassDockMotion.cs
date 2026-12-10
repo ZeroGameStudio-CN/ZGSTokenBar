@@ -6,7 +6,6 @@ public sealed record GlassDockInteraction(
     string? HoveredRingKey,
     bool ChipHovered,
     bool RouterHovered,
-    bool IntakeHovered,
     bool SystemHovered,
     bool RateHovered,
     double? Cpu,
@@ -29,7 +28,6 @@ public sealed class GlassDockMotion
 
     private const string ChipHoverKey = "\0chip";
     private const string RouterHoverKey = "\0router";
-    private const string IntakeHoverKey = "\0intake";
     private const string SystemHoverKey = "\0system";
     private const string RateHoverKey = "\0rate";
 
@@ -52,7 +50,6 @@ public sealed class GlassDockMotion
         bool Animating,
         float ChipHover = 0f,
         float RouterHover = 0f,
-        float IntakeHover = 0f,
         float SystemHover = 0f,
         float RateHover = 0f,
         double? Cpu = null,
@@ -302,7 +299,6 @@ public sealed class GlassDockMotion
         var anyHoverAnimating = false;
         var chipHover = AdvanceHover(ChipHoverKey, interaction?.ChipHovered == true, nowTick, animate, ref anyHoverAnimating);
         var routerHover = AdvanceHover(RouterHoverKey, interaction?.RouterHovered == true, nowTick, animate, ref anyHoverAnimating);
-        var intakeHover = AdvanceHover(IntakeHoverKey, interaction?.IntakeHovered == true, nowTick, animate, ref anyHoverAnimating);
         var systemHover = AdvanceHover(SystemHoverKey, interaction?.SystemHovered == true, nowTick, animate, ref anyHoverAnimating);
         var rateHover = AdvanceHover(RateHoverKey, interaction?.RateHovered == true, nowTick, animate, ref anyHoverAnimating);
 
@@ -315,7 +311,6 @@ public sealed class GlassDockMotion
             ref anyHoverAnimating,
             chipHover,
             routerHover,
-            intakeHover,
             systemHover,
             rateHover,
             cpu,
@@ -333,7 +328,6 @@ public sealed class GlassDockMotion
         ref bool anyHoverAnimating,
         float chipHover,
         float routerHover,
-        float intakeHover,
         float systemHover,
         float rateHover,
         double? cpu,
@@ -347,11 +341,10 @@ public sealed class GlassDockMotion
         var chipAlpha = _layoutAnimating ? Lerp(_fromChipAlpha, _toChipAlpha, layoutEased) : _toChipAlpha;
         if (chipAlpha <= 0.01f) chipBounds = null;
 
-        var activeRingKeys = new HashSet<string>(_tracks.Count + 5, StringComparer.Ordinal)
+        var activeRingKeys = new HashSet<string>(_tracks.Count + 4, StringComparer.Ordinal)
         {
             ChipHoverKey,
             RouterHoverKey,
-            IntakeHoverKey,
             SystemHoverKey,
             RateHoverKey,
         };
@@ -395,7 +388,6 @@ public sealed class GlassDockMotion
             IsAnimating,
             chipHover,
             routerHover,
-            intakeHover,
             systemHover,
             rateHover,
             cpu,

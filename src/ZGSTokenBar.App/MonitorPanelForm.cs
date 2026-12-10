@@ -4,7 +4,7 @@ using ZGSTokenBar.Core;
 
 namespace ZGSTokenBar.App;
 
-/// <summary>One native panel host for Router and work intake: DPI, anchor, tail, pinning and fonts.</summary>
+/// <summary>Native panel host for Router: DPI, anchor, tail, pinning and fonts.</summary>
 internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
 {
     protected static readonly Size PreferredBodySize = new(760, 796);

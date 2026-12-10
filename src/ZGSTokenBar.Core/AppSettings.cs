@@ -90,7 +90,7 @@ public sealed class AppSettings
         {
             PluginEnablementDecisions = PluginEnablementDecisions
                 .Append(pluginId)
-                .Where(IsPluginId)
+                .Where(id => IsPluginId(id) && !RetiredPluginIds.Contains(id))
                 .Distinct(StringComparer.Ordinal)
                 .Order(StringComparer.Ordinal)
                 .ToArray();
@@ -123,7 +123,7 @@ public sealed class AppSettings
         SetPluginEnabled(pluginId, true, explicitChoice: false);
         AutoEnabledPlugins = AutoEnabledPlugins
             .Append(pluginId)
-            .Where(IsPluginId)
+            .Where(id => IsPluginId(id) && !RetiredPluginIds.Contains(id))
             .Distinct(StringComparer.Ordinal)
             .Order(StringComparer.Ordinal)
             .ToArray();
@@ -152,7 +152,7 @@ public sealed class AppSettings
             known.Remove(harnessProviderId);
         }
         PluginEnablementDecisions = known
-            .Where(IsPluginId)
+            .Where(id => IsPluginId(id) && !RetiredPluginIds.Contains(id))
             .Order(StringComparer.Ordinal)
             .ToArray();
         AutoEnabledPlugins = [];
@@ -184,8 +184,8 @@ public sealed class AppSettings
         return !previousSeparator;
     }
 
-    /// <summary>Plugin ids of retired features (the Radar station); old settings may still list them.</summary>
-    internal static readonly string[] RetiredPluginIds = ["zgstokenbar.intelligence.radar", "zgs.intelligence.radar"];
+    /// <summary>Plugin ids of retired features (Radar station, Work intake); old settings may still list them.</summary>
+    internal static readonly string[] RetiredPluginIds = ["zgstokenbar.intelligence.radar", "zgs.intelligence.radar", "zgstokenbar.monitor.intake"];
 
     private void DropRetiredPlugins()
     {
@@ -211,13 +211,13 @@ public sealed class AppSettings
             .Where(entry => IsPluginId(entry.Key))
             .ToDictionary(entry => entry.Key, entry => entry.Value, StringComparer.Ordinal);
         PluginEnablementDecisions = (PluginEnablementDecisions ?? [])
-            .Where(IsPluginId)
+            .Where(id => IsPluginId(id) && !RetiredPluginIds.Contains(id))
             .Distinct(StringComparer.Ordinal)
             .Order(StringComparer.Ordinal)
             .ToArray();
         var explicitDecisions = PluginEnablementDecisions.ToHashSet(StringComparer.Ordinal);
         AutoEnabledPlugins = (AutoEnabledPlugins ?? [])
-            .Where(IsPluginId)
+            .Where(id => IsPluginId(id) && !RetiredPluginIds.Contains(id))
             .Where(value => !explicitDecisions.Contains(value))
             .Distinct(StringComparer.Ordinal)
             .Order(StringComparer.Ordinal)
@@ -243,7 +243,7 @@ public sealed class AppSettings
         var miniAreaLayouts = new Dictionary<string, MiniAreaLayout>(StringComparer.Ordinal);
         foreach (var entry in MiniAreaLayouts ?? new Dictionary<string, MiniAreaLayout>())
         {
-            if (!IsPluginId(entry.Key) || entry.Value is null) continue;
+            if (!IsPluginId(entry.Key) || entry.Value is null || RetiredPluginIds.Contains(entry.Key)) continue;
             var normalized = entry.Value.Normalized(entry.Key);
             miniAreaLayouts[entry.Key] = normalized;
         }
@@ -272,7 +272,7 @@ public sealed class AppSettings
         MiniAreaOrder = (MiniAreaOrder ?? [])
             .Where(value => !string.IsNullOrWhiteSpace(value))
             .Select(value => value.Trim())
-            .Where(IsPluginId)
+            .Where(id => IsPluginId(id) && !RetiredPluginIds.Contains(id))
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         DockBlockOrder = GlassDockBlockIds.Normalize(DockBlockOrder);
@@ -387,7 +387,7 @@ public sealed class AppSettings
         (source ?? [])
             .Where(value => !string.IsNullOrWhiteSpace(value))
             .Select(value => value.Trim())
-            .Where(IsPluginId)
+            .Where(id => IsPluginId(id) && !RetiredPluginIds.Contains(id))
             .Distinct(StringComparer.Ordinal)
             .ToArray();
 

@@ -374,8 +374,8 @@ internal sealed partial class BarForm
         if (_glassExpanded)
         {
             plan = plan.OverflowCount > 0
-                ? GlassDockLayout.PlanExpanded(rings, _glassMaxRings, HasIntakeCard, showRouter, _dockBlockOrder)
-                : GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter, _dockBlockOrder);
+                ? GlassDockLayout.PlanExpanded(rings, _glassMaxRings, showRouter, _dockBlockOrder)
+                : GlassDockLayout.Plan(rings, _glassMaxRings, showRouter, _dockBlockOrder);
         }
         var byRing = new Dictionary<GlassDockRing, GlassItem>(ReferenceEqualityComparer.Instance);
         foreach (var item in items) byRing[item.Ring] = item;
@@ -387,8 +387,8 @@ internal sealed partial class BarForm
     {
         if (_taskbarDocked && _taskbarUltraCompact) return GlassDockLayout.PlanUltraCompact(rings, _dockBlockOrder);
         if (_taskbarDocked && _taskbarFitRingCap is { } cap)
-            return GlassDockLayout.PlanWithRingCap(rings, Math.Min(_glassMaxRings, cap), HasIntakeCard, showRouter, _dockBlockOrder);
-        return GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter, _dockBlockOrder);
+            return GlassDockLayout.PlanWithRingCap(rings, Math.Min(_glassMaxRings, cap), showRouter, _dockBlockOrder);
+        return GlassDockLayout.Plan(rings, _glassMaxRings, showRouter, _dockBlockOrder);
     }
 
     internal bool TryAdaptTaskbarRingCap(int? maxLogicalWidth, int expandHysteresisLogical = 16)
@@ -406,15 +406,15 @@ internal sealed partial class BarForm
         {
             _ = CurrentGlassItemsOrdered(out var rings);
             var showRouter = RouterCard is not null;
-            var desiredPlan = GlassDockLayout.Plan(rings, _glassMaxRings, HasIntakeCard, showRouter);
+            var desiredPlan = GlassDockLayout.Plan(rings, _glassMaxRings, showRouter);
             var currentPlan = _taskbarUltraCompact
                 ? GlassDockLayout.PlanUltraCompact(rings)
                 : _taskbarFitRingCap is { } activeCap
-                    ? GlassDockLayout.PlanWithRingCap(rings, Math.Min(_glassMaxRings, activeCap), HasIntakeCard, showRouter)
+                    ? GlassDockLayout.PlanWithRingCap(rings, Math.Min(_glassMaxRings, activeCap), showRouter)
                     : desiredPlan;
             if (currentPlan.Width > maxLogicalWidth.Value)
             {
-                var fitted = GlassDockLayout.FitRingCap(rings, _glassMaxRings, maxLogicalWidth.Value, HasIntakeCard, showRouter);
+                var fitted = GlassDockLayout.FitRingCap(rings, _glassMaxRings, maxLogicalWidth.Value, showRouter);
                 if (fitted is >= 0)
                 {
                     nextCap = fitted.Value;
@@ -440,7 +440,7 @@ internal sealed partial class BarForm
                     var ceiling = Math.Min(_glassMaxRings, desiredPlan.Visible.Count) - 1;
                     for (var cap = ceiling; cap > currentCap; cap--)
                     {
-                        if (GlassDockLayout.PlanWithRingCap(rings, cap, HasIntakeCard, showRouter).Width <= expandBudget)
+                        if (GlassDockLayout.PlanWithRingCap(rings, cap, showRouter).Width <= expandBudget)
                         {
                             nextCap = cap;
                             nextUltraCompact = false;
@@ -489,9 +489,7 @@ internal sealed partial class BarForm
         var (plan, items) = CurrentGlassLayout();
         var animateDock = !_renderOnly && _animationsEnabled;
         var router = _pluginMiniCards.FirstOrDefault(card => card.PluginId == MiniAreaIds.Router);
-        var intake = _pluginMiniCards.FirstOrDefault(card => card.PluginId == MiniAreaIds.Intake);
         var routerHovered = router is not null && _hoverPluginTarget?.Card.PluginId == MiniAreaIds.Router;
-        var intakeHovered = intake is not null && _hoverPluginTarget?.Card.PluginId == MiniAreaIds.Intake;
         var systemHovered = _hoverSystemUsage && !_systemAnchorIsLive;
         var rateHovered = _hoverSystemUsage && _systemAnchorIsLive;
 
@@ -522,7 +520,6 @@ internal sealed partial class BarForm
             hoveredRingKey,
             _glassChipHovered,
             routerHovered,
-            intakeHovered,
             systemHovered,
             rateHovered,
             _systemUsage.CpuPercent,
@@ -608,7 +605,6 @@ internal sealed partial class BarForm
         }
 
         if (router is not null && !plan.RouterBounds.IsEmpty) _taskbarPluginBounds.Add((plan.BlockBounds(GlassDockBlockIds.Router, deltaX), router));
-        if (intake is not null && !plan.IntakeBounds.IsEmpty) _taskbarPluginBounds.Add((plan.BlockBounds(GlassDockBlockIds.Intake, deltaX), intake));
         var bars = plan.BlockBounds(GlassDockBlockIds.System, deltaX);
         _systemUsageBounds = _showSystemMetrics && !plan.UltraCompact ? RectangleF.Inflate(bars, 4, 3) : RectangleF.Empty;
         var rate = plan.BlockBounds(GlassDockBlockIds.Rate, deltaX);
@@ -634,16 +630,12 @@ internal sealed partial class BarForm
         {
             ItemPainted = GlassItemPainted,
             Network = motion.Network,
-            IntakeHovered = intakeHovered,
-            IntakeProcessingCount = DisplayedIntakeProcessingCount,
-            IntakeServiceConfigured = _intakeServiceConfigured,
             AnimatedWidth = animateDock ? motion.Width : null,
             AnimatedChipBounds = animateDock ? motion.ChipBounds : null,
             ChipAlpha = animateDock ? motion.ChipAlpha : 1f,
             ExitingItems = exitingVisuals,
             ChipHover = animateDock ? motion.ChipHover : null,
             RouterHover = animateDock ? motion.RouterHover : null,
-            IntakeHover = animateDock ? motion.IntakeHover : null,
             SystemHover = animateDock ? motion.SystemHover : null,
             RateHover = animateDock ? motion.RateHover : null,
             BlockDropGuideX = _dockBlockDrag?.Drop?.GuideX,

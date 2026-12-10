@@ -527,27 +527,27 @@ public static class UsageProviderFixtureTests
         Check(expanded.Slots.Take(lead).Select(slot => slot.Bounds).SequenceEqual(collapsedFour.Slots.Take(lead).Select(slot => slot.Bounds))
             && expanded.Slots[^1].Bounds.Left > expanded.Slots[^2].Bounds.Right,
             "expanding keeps the collapsed rings in place and moves the collapse chip to the far right");
-        var zeroCapped = GlassDockLayout.PlanWithRingCap(many, 0, showIntake: true, showRouter: true);
-        Check(zeroCapped.Visible.Count == 0 && zeroCapped.OverflowCount == 12 && !zeroCapped.OverflowUrgent && zeroCapped.Width == 169,
+        var zeroCapped = GlassDockLayout.PlanWithRingCap(many, 0, showRouter: true);
+        Check(zeroCapped.Visible.Count == 0 && zeroCapped.OverflowCount == 12 && !zeroCapped.OverflowUrgent && zeroCapped.Width == 143,
             "zero ring cap folds every ring into the overflow chip while keeping monitors");
-        var urgentZero = GlassDockLayout.PlanWithRingCap(many.Select((ring, i) => i == 11 ? ring with { RemainingPercent = 5 } : ring).ToArray(), 0, showIntake: true, showRouter: true);
-        Check(urgentZero.OverflowUrgent && GlassDockLayout.PlanWithRingCap([], 0, showIntake: true, showRouter: true) is { Visible.Count: 0, OverflowCount: 0, Slots.Count: 0 },
+        var urgentZero = GlassDockLayout.PlanWithRingCap(many.Select((ring, i) => i == 11 ? ring with { RemainingPercent = 5 } : ring).ToArray(), 0, showRouter: true);
+        Check(urgentZero.OverflowUrgent && GlassDockLayout.PlanWithRingCap([], 0, showRouter: true) is { Visible.Count: 0, OverflowCount: 0, Slots.Count: 0 },
             "zero ring cap keeps urgency for hidden low-quota rings and leaves empty input chipless");
         var four = many.Take(4).ToArray();
-        Check(GlassDockLayout.FitRingCap(four, 4, 284, showIntake: true, showRouter: true) is null, "fitting returns null when unconstrained width fits");
-        Check(GlassDockLayout.FitRingCap(four, 4, 283, showIntake: true, showRouter: true) == 3, "tight gap reduces 4 unchipped rings (284) to 3 chipped (273)");
-        Check(GlassDockLayout.FitRingCap(four, 4, 237, showIntake: true, showRouter: true) == 2
-            && GlassDockLayout.FitRingCap(four, 4, 207, showIntake: true, showRouter: true) == 1
-            && GlassDockLayout.FitRingCap(four, 4, 169, showIntake: true, showRouter: true) == 0
-            && GlassDockLayout.FitRingCap(four, 4, 168, showIntake: true, showRouter: true) == -1,
+        Check(GlassDockLayout.FitRingCap(four, 4, 258, showRouter: true) is null, "fitting returns null when unconstrained width fits");
+        Check(GlassDockLayout.FitRingCap(four, 4, 257, showRouter: true) == 3, "tight gap reduces 4 unchipped rings (258) to 3 chipped (247)");
+        Check(GlassDockLayout.FitRingCap(four, 4, 211, showRouter: true) == 2
+            && GlassDockLayout.FitRingCap(four, 4, 181, showRouter: true) == 1
+            && GlassDockLayout.FitRingCap(four, 4, 143, showRouter: true) == 0
+            && GlassDockLayout.FitRingCap(four, 4, 142, showRouter: true) == -1,
             "ring cap steps cleanly down through 2, 1, 0 and reports -1 below minimum width");
         var three = many.Take(3).ToArray();
-        Check(GlassDockLayout.FitRingCap(three, 4, 247, showIntake: true, showRouter: true) == 2,
-            "fitting considers overflow chip width when stepping 3 unchipped rings (248) down to 2 chipped (237)");
+        Check(GlassDockLayout.FitRingCap(three, 4, 221, showRouter: true) == 2,
+            "fitting considers overflow chip width when stepping 3 unchipped rings (222) down to 2 chipped (211)");
         var ultra = GlassDockLayout.PlanUltraCompact(many);
         Check(ultra.UltraCompact && ultra.Width == GlassDockLayout.UltraCompactWidth && ultra.Visible.Count == 0
             && ultra.OverflowCount == many.Length && ultra.Slots.Count == 1 && ultra.Slots[0].Chip
-            && ultra.RouterBounds.IsEmpty && ultra.IntakeBounds.IsEmpty
+            && ultra.RouterBounds.IsEmpty
             && GlassDockLayout.RateBoundsFor(ultra.Width).Left - ultra.Slots[0].Bounds.Right == GlassDockLayout.DividerGap,
             "ultra-compact plan folds to +N and tok/s cleanly");
         var ultraEmpty = GlassDockLayout.PlanUltraCompact([]);
@@ -555,13 +555,30 @@ public static class UsageProviderFixtureTests
             && ultraEmpty.Width < ultra.Width,
             "ultra-compact without accounts drops the chip cleanly");
         var customOrder = GlassDockBlockIds.Normalize(["rate", "intake", "accounts", "system", "router", "rate", "unknown"]);
-        var reordered = GlassDockLayout.Plan(many, showIntake: true, blockOrder: customOrder);
-        var defaults = GlassDockLayout.Plan(many, showIntake: true);
+        var reordered = GlassDockLayout.Plan(many, blockOrder: customOrder);
+        var defaults = GlassDockLayout.Plan(many);
         var accountBounds = reordered.BlockBounds(GlassDockBlockIds.Accounts);
-        Check(reordered.Blocks.Select(block => block.Id).SequenceEqual(["rate", "intake", "accounts", "system", "router"])
+        Check(reordered.Blocks.Select(block => block.Id).SequenceEqual(["rate", "accounts", "system", "router"])
             && reordered.Width == defaults.Width && reordered.Visible.SequenceEqual(defaults.Visible)
             && reordered.Slots.All(slot => accountBounds.Contains(slot.Bounds)) && reordered.Slots[^1].Chip,
-            "reordering all five blocks moves the rings and chip together within the original width");
+            "reordering drops retired intake block and moves rings and chip together within the original width");
+        var legacySettings = new AppSettings
+        {
+            PluginEnabled = new Dictionary<string, bool>(StringComparer.Ordinal) { ["zgstokenbar.monitor.intake"] = true },
+            PluginEnablementDecisions = ["zgstokenbar.monitor.intake"],
+            AutoEnabledPlugins = ["zgstokenbar.monitor.intake"],
+            MiniAreaLayouts = new Dictionary<string, MiniAreaLayout>(StringComparer.Ordinal) { ["zgstokenbar.monitor.intake"] = new(true, 104) },
+            MiniAreaOrder = ["zgstokenbar.monitor.intake", MiniAreaIds.Router],
+            DockBlockOrder = ["accounts", "router", "intake", "system", "rate"],
+        };
+        legacySettings.Normalize();
+        Check(!legacySettings.PluginEnabled.ContainsKey("zgstokenbar.monitor.intake")
+            && !legacySettings.PluginEnablementDecisions.Contains("zgstokenbar.monitor.intake")
+            && !legacySettings.AutoEnabledPlugins.Contains("zgstokenbar.monitor.intake")
+            && !legacySettings.MiniAreaLayouts.ContainsKey("zgstokenbar.monitor.intake")
+            && !legacySettings.MiniAreaOrder.Contains("zgstokenbar.monitor.intake")
+            && legacySettings.DockBlockOrder.SequenceEqual(["accounts", "router", "system", "rate"]),
+            "legacy settings referencing retired intake plugin normalize cleanly without leftover slots");
         Check(reordered.BlockBounds(GlassDockBlockIds.Rate, 20) == reordered.BlockBounds(GlassDockBlockIds.Rate)
             && reordered.BlockBounds(GlassDockBlockIds.System, 20).X == reordered.BlockBounds(GlassDockBlockIds.System).X + 20,
             "account width animation moves blocks to its right only");

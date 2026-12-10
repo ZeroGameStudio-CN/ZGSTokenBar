@@ -21,11 +21,13 @@ function invoke(args, status) {
 }
 
 const help = invoke(['help'], 0);
-assert.doesNotMatch(JSON.stringify(help.result), /economy|sol-luna-delegation/);
+assert.doesNotMatch(JSON.stringify(help.result), /economy|sol-luna-delegation|intake/);
 for (const args of [
   ['economy', 'status'],
   ['economy', 'install'],
   ['economy', 'set', 'on'],
+  ['intake', 'show'],
+  ['intake', 'hide'],
 ]) {
   const payload = invoke([...args, '--codex-home', profile], 2);
   assert.equal(payload.error.code, 'unknown_command');

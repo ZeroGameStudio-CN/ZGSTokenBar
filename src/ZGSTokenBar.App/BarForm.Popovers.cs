@@ -48,7 +48,6 @@ internal sealed partial class BarForm
 
     private string PluginHint(PluginMiniCardView plugin)
     {
-        if (plugin.PluginId == MiniAreaIds.Intake) return _text.IntakeObserverHint;
         var lines = plugin.Card.Summary.Take(6).Select(item =>
         {
             var label = plugin.Text.TryGetValue(item.LabelKey, out var localized) ? localized : item.LabelKey;

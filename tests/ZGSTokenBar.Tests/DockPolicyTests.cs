@@ -225,7 +225,7 @@ internal static class DockPolicyTests
     private static Bitmap RenderSingleRing(GlassDockRing ring, int dpi)
     {
         var scale = dpi / 96f;
-        var plan = GlassDockLayout.Plan([ring], 4, false, false);
+        var plan = GlassDockLayout.Plan([ring], 4, showRouter: false);
         var bmp = new Bitmap((int)Math.Ceiling(plan.Width * scale), (int)Math.Ceiling((GlassDockLayout.Height + 6) * scale));
         using var g = Graphics.FromImage(bmp);
         g.ScaleTransform(scale, scale);

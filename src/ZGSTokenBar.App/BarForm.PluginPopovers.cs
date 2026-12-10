@@ -146,7 +146,7 @@ internal sealed partial class BarForm
         }
     }
 
-    private static bool IsMonitorPlugin(string? id) => id is MiniAreaIds.Router or MiniAreaIds.Intake;
+    private static bool IsMonitorPlugin(string? id) => id is MiniAreaIds.Router;
 
     internal static bool ShouldDismissPopover(bool pinned, bool inside, bool newClick, bool newEscape, TimeSpan? outsideFor) =>
         newEscape || (pinned ? newClick && !inside : !inside && outsideFor >= TimeSpan.FromMilliseconds(150));
