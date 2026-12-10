@@ -101,6 +101,90 @@ internal static class CockpitRosterTests
                 Check(error.Code == "cockpit_list_failed" && app.List(null, 0).SyncedAt == prior,
                     "A partial directory read leaves the previous snapshot intact.");
             }
+
+            // Verify mixed per-model + canonical summary AGY payloads keep canonical pool summaries
+            // (and never let 100% individual model entries truncate weekly/5h limits), and that
+            // background refresh picks up newly added accounts, tier upgrades, and removals while
+            // gracefully preserving cached state when Cockpit CLI is temporarily unavailable.
+            var refreshDir = Directory.CreateTempSubdirectory("zgstokenbar-cockpit-refresh-");
+            try
+            {
+                var unsyncedCalls = 0;
+                var unsynced = new CockpitAccountSync(refreshDir.FullName, (_, _) =>
+                {
+                    unsyncedCalls++;
+                    return Task.FromResult<string?>("[]");
+                });
+                Check(!await unsynced.RefreshCachedQuotasAsync(_ => true, now.AddMinutes(10), default) && unsyncedCalls == 0,
+                    "Unsynced profiles never poll Cockpit automatically.");
+
+                var rosterStage = 0;
+                var cockpitOffline = false;
+                var liveSync = new CockpitAccountSync(refreshDir.FullName, (arguments, _) =>
+                {
+                    if (cockpitOffline) return Task.FromResult<string?>(null);
+                    var command = string.Join(" ", arguments);
+                    return Task.FromResult(command switch
+                    {
+                        "account platforms --json" => """["antigravity"]""",
+                        "account list antigravity --json" when rosterStage == 0 => """
+                            [
+                              {"id":"a1","email":"first@example.test","plan":"g1-pro-tier"},
+                              {"id":"a2","email":"second@example.test","plan":"g1-ultra-tier"}
+                            ]
+                            """,
+                        "account list antigravity --json" => """
+                            [
+                              {"id":"a1","email":"first@example.test","plan":"g1-ultra-tier"},
+                              {"id":"a3","email":"third@example.test","plan":"g1-ultra-tier"}
+                            ]
+                            """,
+                        "account quota antigravity a1 --json" => Agy("a1", "available", 60, now.AddDays(2)),
+                        "account quota antigravity a2 --json" => Agy("a2", "available", 40, now.AddDays(2)),
+                        "account quota antigravity a3 --json" => $$"""
+                            {"platform":"antigravity","accountId":"a3","quota":{"updatedAt":{{day}},"status":"available",
+                              "data":{"models":[
+                                {"name":"claude-opus-high","display_name":"Claude Opus (High)","percentage":100,"reset_time":"{{now.AddHours(4):O}}"},
+                                {"name":"claude-opus-med","display_name":"Claude Opus (Medium)","percentage":100,"reset_time":"{{now.AddHours(4):O}}"},
+                                {"name":"claude-opus-low","display_name":"Claude Opus (Low)","percentage":100,"reset_time":"{{now.AddHours(4):O}}"},
+                                {"name":"claude-sonnet-high","display_name":"Claude Sonnet (High)","percentage":100,"reset_time":"{{now.AddHours(4):O}}"},
+                                {"name":"claude-sonnet-med","display_name":"Claude Sonnet (Medium)","percentage":100,"reset_time":"{{now.AddHours(4):O}}"},
+                                {"name":"claude-sonnet-low","display_name":"Claude Sonnet (Low)","percentage":100,"reset_time":"{{now.AddHours(4):O}}"},
+                                {"name":"gemini-neon-high","display_name":"Gemini 4 Neon (High)","percentage":82,"reset_time":"{{now.AddHours(3):O}}"},
+                                {"name":"gemini-neon-med","display_name":"Gemini 4 Neon (Medium)","percentage":82,"reset_time":"{{now.AddHours(3):O}}"},
+                                {"name":"gemini-neon-low","display_name":"Gemini 4 Neon (Low)","percentage":82,"reset_time":"{{now.AddHours(3):O}}"},
+                                {"name":"gemini-weekly","display_name":"Weekly Limit Remaining","percentage":78,"reset_time":"{{now.AddDays(5):O}}"},
+                                {"name":"gemini-5h","display_name":"Five Hour Limit Remaining","percentage":82,"reset_time":"{{now.AddHours(3):O}}"},
+                                {"name":"3p-weekly","display_name":"Weekly Limit Remaining","percentage":72,"reset_time":"{{now.AddDays(5):O}}"},
+                                {"name":"3p-5h","display_name":"Five Hour Limit Remaining","percentage":100,"reset_time":""}
+                              ]} } }
+                            """,
+                        _ => null,
+                    });
+                });
+
+                Check((await liveSync.SyncAsync(default)).Total == 2, "Initial sync records two AGY accounts.");
+                rosterStage = 1;
+                Check(await liveSync.RefreshCachedQuotasAsync(id => id == UsageProviderIds.Antigravity, now.AddMinutes(10), default),
+                    "Background refresh detects roster additions, removals, and tier upgrades.");
+                var afterRefresh = liveSync.List("antigravity", 0).Accounts;
+                Check(afterRefresh.Length == 2
+                    && afterRefresh.Any(account => account is { Id: "a1", Plan: "g1-ultra-tier" })
+                    && afterRefresh.All(account => account.Id != "a2"),
+                    "Background refresh upgrades plan tier and drops removed accounts.");
+                var added = afterRefresh.Single(account => account.Id == "a3");
+                Check(added.Plan == "g1-ultra-tier" && added.Windows.Length == 4
+                    && added.Windows[0].Label == "Gemini · 7d" && added.Windows[0].RemainingPercent == 78
+                    && added.Windows.Any(window => window.Label == "Claude/GPT · 7d" && window.RemainingPercent == 72),
+                    "Mixed AGY per-model + summary payload preserves canonical summary buckets without truncation.");
+
+                cockpitOffline = true;
+                Check(!await liveSync.RefreshCachedQuotasAsync(id => id == UsageProviderIds.Antigravity, now.AddMinutes(20), default),
+                    "Offline Cockpit refresh makes no destructive change.");
+                Check(liveSync.List("antigravity", 0).Total == 2,
+                    "Offline Cockpit refresh preserves previously cached accounts and quotas.");
+            }
+            finally { refreshDir.Delete(recursive: true); }
         }
         finally { directory.Delete(recursive: true); }
     }

@@ -77,7 +77,8 @@ public sealed class CockpitAccountSync
         finally { _gate.Release(); }
     }
 
-    // Roster changes are explicit. With a synced roster, follow the saved quota readings in Cockpit.
+    // With an opted-in synced roster, follow enabled platforms' account additions, removals,
+    // plan changes, and saved quota readings in Cockpit without requiring a manual resync.
     public async Task<bool> RefreshCachedQuotasAsync(Func<string, bool> enabled, DateTimeOffset now, CancellationToken token)
     {
         if (Volatile.Read(ref _saved) is null || !await _gate.WaitAsync(0, token).ConfigureAwait(false)) return false;
@@ -91,19 +92,31 @@ public sealed class CockpitAccountSync
             {
                 var group = groups[index];
                 if (UsageParsers.CockpitUsageProvider(group.Id) is not { } provider || !enabled(provider)) continue;
-                var accounts = group.Accounts.ToArray();
-                for (var accountIndex = 0; accountIndex < accounts.Length; accountIndex++)
+                var existing = group.Accounts.ToDictionary(account => account.Id, StringComparer.Ordinal);
+                var roster = await TryReadAccountRosterAsync(group.Id, token).ConfigureAwait(false);
+                var sourceAccounts = roster ?? group.Accounts;
+                var updatedAccounts = new CockpitSavedAccount[sourceAccounts.Length];
+                for (var accountIndex = 0; accountIndex < sourceAccounts.Length; accountIndex++)
                 {
-                    var account = accounts[accountIndex];
-                    var updated = await ReadQuotaAsync(group.Id, account, token).ConfigureAwait(false);
+                    var candidate = sourceAccounts[accountIndex];
+                    var seed = existing.TryGetValue(candidate.Id, out var prior)
+                        ? prior with
+                        {
+                            Label = candidate.Label,
+                            IdentityHash = candidate.IdentityHash,
+                            NameHash = candidate.NameHash,
+                            Plan = candidate.Plan,
+                        }
+                        : candidate;
+                    var updated = await ReadQuotaAsync(group.Id, seed, token).ConfigureAwait(false);
                     // A missing reply leaves this account's last observation in place until it expires.
-                    if (updated is null) continue;
-                    if (updated.QuotaStatus == account.QuotaStatus && updated.SampledAt == account.SampledAt
-                        && updated.Credits == account.Credits && updated.Windows.SequenceEqual(account.Windows)) continue;
-                    accounts[accountIndex] = updated;
+                    updatedAccounts[accountIndex] = updated ?? seed;
+                }
+                if (!AccountsEqual(group.Accounts, updatedAccounts))
+                {
+                    groups[index] = group with { Accounts = updatedAccounts };
                     changed = true;
                 }
-                groups[index] = group with { Accounts = accounts };
             }
             if (!changed) return false;
             token.ThrowIfCancellationRequested();
@@ -171,21 +184,58 @@ public sealed class CockpitAccountSync
         using var document = await RunAsync(["account", "list", platform, "--json"], token).ConfigureAwait(false);
         if (document?.RootElement.ValueKind != JsonValueKind.Array)
             throw new CockpitAccountsException("cockpit_list_failed", $"Could not read the {platform} account library from Cockpit.");
+        var roster = ParseAccountRoster(platform, document.RootElement, strict: true)
+            ?? throw new CockpitAccountsException("cockpit_invalid_response", $"Cockpit returned an invalid {platform} account ID.");
+        for (var index = 0; index < roster.Length; index++)
+        {
+            roster[index] = await ReadQuotaAsync(platform, roster[index], token).ConfigureAwait(false) ?? roster[index];
+        }
+        return roster;
+    }
+
+    private async Task<CockpitSavedAccount[]?> TryReadAccountRosterAsync(string platform, CancellationToken token)
+    {
+        using var document = await RunAsync(["account", "list", platform, "--json"], token).ConfigureAwait(false);
+        return document?.RootElement.ValueKind == JsonValueKind.Array
+            ? ParseAccountRoster(platform, document.RootElement, strict: false)
+            : null;
+    }
+
+    private static CockpitSavedAccount[]? ParseAccountRoster(string platform, JsonElement array, bool strict)
+    {
         var accounts = new Dictionary<string, CockpitSavedAccount>(StringComparer.Ordinal);
-        foreach (var item in document.RootElement.EnumerateArray())
+        foreach (var item in array.EnumerateArray())
         {
             var id = item.StringProperty("id");
             if (id is null || id.Length > 256 || id.StartsWith('-') || id.Any(char.IsControl))
-                throw new CockpitAccountsException("cockpit_invalid_response", $"Cockpit returned an invalid {platform} account ID.");
+            {
+                if (strict)
+                    throw new CockpitAccountsException("cockpit_invalid_response", $"Cockpit returned an invalid {platform} account ID.");
+                return null;
+            }
             if (accounts.ContainsKey(id)) continue;
             var email = DisplayText(item.StringProperty("email"));
             var name = DisplayText(item.StringProperty("name"));
             var label = email is not null && email.Contains('@') ? CodexAccountFormatting.MaskEmail(email) : name ?? email ?? platform;
-            var account = new CockpitSavedAccount(id, label, AppSettingsStore.HashUsageIdentity(email),
-                AppSettingsStore.HashUsageIdentity(name), DisplayText(item.StringProperty("plan")), "unavailable", null, [], null);
-            accounts.Add(id, await ReadQuotaAsync(platform, account, token).ConfigureAwait(false) ?? account);
+            accounts.Add(id, new CockpitSavedAccount(id, label, AppSettingsStore.HashUsageIdentity(email),
+                AppSettingsStore.HashUsageIdentity(name), DisplayText(item.StringProperty("plan")), "unavailable", null, [], null));
         }
         return accounts.Values.OrderBy(account => account.Id, StringComparer.Ordinal).ToArray();
+    }
+
+    private static bool AccountsEqual(CockpitSavedAccount[] left, CockpitSavedAccount[] right)
+    {
+        if (left.Length != right.Length) return false;
+        for (var i = 0; i < left.Length; i++)
+        {
+            var a = left[i];
+            var b = right[i];
+            if (a.Id != b.Id || a.Label != b.Label || a.IdentityHash != b.IdentityHash
+                || a.NameHash != b.NameHash || a.Plan != b.Plan || a.QuotaStatus != b.QuotaStatus
+                || a.SampledAt != b.SampledAt || a.Credits != b.Credits || !a.Windows.SequenceEqual(b.Windows))
+                return false;
+        }
+        return true;
     }
 
     private async Task<CockpitSavedAccount?> ReadQuotaAsync(string platform, CockpitSavedAccount account, CancellationToken token)

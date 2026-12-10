@@ -262,7 +262,7 @@ internal sealed class OtherToolsModule : IDisposable
 
     private async Task RefreshCockpitAsync(Func<string, bool> enabled, DateTimeOffset now)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         try
         {
             if (await _cockpitAccounts.RefreshCachedQuotasAsync(enabled, now, timeout.Token).ConfigureAwait(false) && !_disposed)
