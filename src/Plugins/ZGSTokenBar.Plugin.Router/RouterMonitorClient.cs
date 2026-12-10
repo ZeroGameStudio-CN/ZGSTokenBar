@@ -20,7 +20,7 @@ public sealed partial class RouterMonitorClient : IDisposable
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var history = route == "api/history" || route.StartsWith("api/history?", StringComparison.Ordinal);
-        deadline.CancelAfter(TimeSpan.FromSeconds(history ? 12 : 6));
+        deadline.CancelAfter(TimeSpan.FromSeconds(history ? 12 : 8));
         cancellationToken = deadline.Token;
         if (!route.StartsWith("api/", StringComparison.Ordinal) && route != "health")
             throw new ArgumentException("Use a fixed monitor route.", nameof(route));
