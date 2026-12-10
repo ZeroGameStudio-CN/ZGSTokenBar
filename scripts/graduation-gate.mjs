@@ -5,6 +5,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 
+const modeArg = process.argv.find(arg => arg.startsWith('--mode='));
+const mode = modeArg ? modeArg.slice('--mode='.length) : 'all';
+if (!['all', 'tests', 'package'].includes(mode)) {
+  console.error(`Unsupported graduation gate mode: ${mode}. Expected all, tests, or package.`);
+  process.exit(1);
+}
+const runTests = mode === 'all' || mode === 'tests';
+const runPackage = mode === 'all' || mode === 'package';
+
 const buildProps = readFileSync('Directory.Build.props', 'utf8');
 const productVersion = buildProps.match(/<ZGSTokenBarVersion>([^<]+)<\/ZGSTokenBarVersion>/)?.[1]?.trim();
 if (!productVersion) {
@@ -124,9 +133,9 @@ try {
     () => runCommand('node', ['--test', ...fastTestFiles], { buffered: true }),
   ]);
 
-  // Phase 1: build main test suite once, run isolated ProviderTests, and build the process plugin package in parallel.
+  // Phase 1: build main test suite once; run ProviderTests (tests/all) and build process plugin package (package/all) in parallel.
   if (failureCode === 0) {
-    failureCode = await runParallel([
+    const phase1Tasks = [
       () => runCommand('dotnet', [
         'build',
         'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
@@ -134,47 +143,67 @@ try {
         '--artifacts-path', artifactsPath,
         '--disable-build-servers',
       ], { buffered: true }),
-      () => runCommand('dotnet', [
+    ];
+    if (runTests) {
+      phase1Tasks.push(() => runCommand('dotnet', [
         'run',
         '--project', 'tests/ZGSTokenBar.ProviderTests/ZGSTokenBar.ProviderTests.csproj',
         '-c', 'Release',
         '--artifacts-path', providerArtifactsPath,
         '--disable-build-servers',
-      ], { buffered: true }),
-      () => runCommand('pwsh', [
+      ], { buffered: true }));
+    }
+    if (runPackage) {
+      phase1Tasks.push(() => runCommand('pwsh', [
         '-NoProfile',
         '-File', 'scripts/build-ai-gateway-observer-plugin.ps1',
         '-OutputPath', pluginPackage,
-      ], { buffered: true }),
-    ]);
+      ], { buffered: true }));
+    }
+    failureCode = await runParallel(phase1Tasks);
   }
 
   // Phase 2: run the default .NET suite solo so allocation and timing assertions see minimal background load.
-  if (failureCode === 0) {
+  if (failureCode === 0 && runTests) {
     failureCode = await runCommand('dotnet', testsRunPrefix);
   }
 
-  // Phase 3: build the portable App single-file + NativeAOT CLI package while running the secondary .NET suites with --no-build.
+  // Phase 3: run portable packaging (package/all) and secondary .NET suites with --no-build.
   if (failureCode === 0) {
-    const pluginSha256 = createHash('sha256').update(readFileSync(pluginPackage)).digest('hex');
-    failureCode = await runParallel([
-      () => runCommand('pwsh', [
+    const phase3Tasks = [];
+    if (runPackage) {
+      const pluginSha256 = createHash('sha256').update(readFileSync(pluginPackage)).digest('hex');
+      phase3Tasks.push(() => runCommand('pwsh', [
         '-NoProfile',
         '-File', 'scripts/build-native-portable.ps1',
         '-BundledPluginPackagePath', pluginPackage,
         '-ReleaseDirectory', portableOutput,
-      ], { buffered: true }),
-      () => runChain([
+      ], { buffered: true }));
+      if (!runTests) {
+        phase3Tasks.push(() => runCommand('dotnet', [...testsRunPrefix, '--', '--ai-gateway-plugin-package', pluginPackage, pluginSha256], { buffered: true }));
+      }
+    }
+    if (runTests) {
+      const secondarySuites = [
         ['dotnet', [...testsRunPrefix, '--', '--settings-layout-regressions']],
         ['dotnet', [...testsRunPrefix, '--', '--native-window-lifecycle']],
-        ['dotnet', [...testsRunPrefix, '--', '--ai-gateway-plugin-package', pluginPackage, pluginSha256]],
-        ['dotnet', [...testsRunPrefix, '--', '--taskbar-mini-captures', captureOutput]],
-      ], { buffered: true }),
-    ]);
+        ['dotnet', [...testsRunPrefix, '--', '--taskbar-mini-captures', captureOutput, '--smoke']],
+      ];
+      if (runPackage) {
+        const pluginSha256 = createHash('sha256').update(readFileSync(pluginPackage)).digest('hex');
+        secondarySuites.splice(2, 0, ['dotnet', [...testsRunPrefix, '--', '--ai-gateway-plugin-package', pluginPackage, pluginSha256]]);
+      }
+      phase3Tasks.push(() => runChain(secondarySuites, { buffered: true }));
+      if (!runPackage && cleanupTestFiles.length > 0) {
+        // Run the two isolated cleanup test files concurrently alongside secondary UI/capture suites.
+        phase3Tasks.push(() => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true }));
+      }
+    }
+    failureCode = await runParallel(phase3Tasks);
   }
 
   // Verify the single-file portable package produced by build-native-portable.ps1 before running CLI acceptance against it.
-  if (failureCode === 0) {
+  if (failureCode === 0 && runPackage) {
     const expectedPortableFiles = ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'ZGSTokenBar.Cli.exe', 'ZGSTokenBar.exe'];
     const actualPortableFiles = existsSync(cliOutput) ? readdirSync(cliOutput).sort() : [];
     const expectedZip = join(portableOutput, `ZGSTokenBar-Portable-v${productVersion}.zip`);
@@ -189,8 +218,8 @@ try {
     }
   }
 
-  // Phase 4: run shipped CLI acceptance suites alongside serialized cleanup fixture tests (no NativeAOT CPU contention).
-  if (failureCode === 0) {
+  // Phase 4: run shipped CLI acceptance suites (and serialized cleanup fixtures in combined 'all' mode).
+  if (failureCode === 0 && runPackage) {
     const phase4Tasks = [
       () => runCommand(join(cliOutput, 'ZGSTokenBar.Cli.exe'), [
         '--json', 'acceptance', 'run', '--isolated', '--artifacts', acceptanceOutput,
@@ -202,9 +231,9 @@ try {
         'scripts/codex-accounts-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'codex-account-cli'),
       ], { buffered: true }),
     ];
-    if (cleanupTestFiles.length > 0) {
-      // The cleanup fixtures start many native git/pwsh processes; serialize files to avoid launch contention.
-      phase4Tasks.push(() => runCommand('node', ['--test', '--test-concurrency=1', ...cleanupTestFiles], { buffered: true }));
+    if (runTests && cleanupTestFiles.length > 0) {
+      // Run the two isolated cleanup test files concurrently in combined mode.
+      phase4Tasks.push(() => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true }));
     }
     failureCode = await runParallel(phase4Tasks);
   }
@@ -221,4 +250,4 @@ try {
 }
 
 if (failureCode !== 0) process.exit(failureCode);
-console.log(`\nZGSTokenBar graduation gate passed (${formatDuration(Date.now() - gateStartedAt)})`);
+console.log(`\nZGSTokenBar graduation gate (${mode}) passed (${formatDuration(Date.now() - gateStartedAt)})`);

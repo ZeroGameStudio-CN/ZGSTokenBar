@@ -569,10 +569,12 @@ var taskbarMiniCaptureIndex = Array.FindIndex(
     value => string.Equals(value, "--taskbar-mini-captures", StringComparison.OrdinalIgnoreCase));
 if (taskbarMiniCaptureIndex >= 0)
 {
-    var outputDirectory = taskbarMiniCaptureIndex + 1 < args.Length
-        ? args[taskbarMiniCaptureIndex + 1]
+    var smoke = args.Contains("--smoke", StringComparer.OrdinalIgnoreCase);
+    var nextArg = taskbarMiniCaptureIndex + 1 < args.Length ? args[taskbarMiniCaptureIndex + 1] : null;
+    var outputDirectory = !string.IsNullOrWhiteSpace(nextArg) && !nextArg.StartsWith("--", StringComparison.Ordinal)
+        ? nextArg
         : Path.Combine("artifacts", "taskbar-mini");
-    RenderTaskbarMiniCaptures(outputDirectory);
+    RenderTaskbarMiniCaptures(outputDirectory, smoke);
     return 0;
 }
 
@@ -606,7 +608,8 @@ if (args.Contains("--live", StringComparer.OrdinalIgnoreCase))
     return snapshot.Cards.Any(card => card.Windows.Any(window => window.UsedPercent is not null)) ? 0 : 1;
 }
 
-if (args.Length > 0)
+var fastLogicOnly = args.Length == 1 && string.Equals(args[0], "--fast-logic", StringComparison.OrdinalIgnoreCase);
+if (!fastLogicOnly && args.Length > 0)
 {
     Console.Error.WriteLine("invalid_arguments; use --help");
     return 1;
@@ -756,8 +759,44 @@ var tests = new (string Name, Action Run)[]
     ("AI Gateway read-only usage", TestAiGatewayUsage),
 };
 
+var slowWinFormsTests = new HashSet<string>(StringComparer.Ordinal)
+{
+    "Quota pace popover presentation",
+    "Codex account popover presentation",
+    "Taskbar hint popover presentation",
+    "Native Router module",
+    "Adaptive bar sizing",
+    "System usage popover presentation",
+    "Taskbar visible quota windows",
+    "Taskbar Codex area isolation",
+    "Taskbar Mini render fault isolation",
+    "Taskbar compact AI Gateway balance",
+    "Taskbar DPI rescale without a restart",
+    "Taskbar horizontal drag keeps the native parent",
+    "Fresh taskbar reads retain an existing safe seat during layout races",
+    "External OAuth refreshes serialize and merge rotated tokens safely",
+    "Core layout, palette, localization, popover and placement contracts",
+    "Fullscreen video suspends and restores the embedded taskbar child",
+    "Taskbar Mini collapse anchor",
+    "Taskbar Mini popover placement",
+    "Taskbar embed attach, detach and parent loss",
+    "Glass dock rate and router slots are layout-stable",
+    "Glass dock preserves unused accounts in overflow",
+    "Unified account activity and stable dock selection",
+    "Codex dock tier filtering leaves usage data unchanged",
+    "Codex usage strategy recommendations",
+    "Full monitor hover transitions preserve native lifecycle",
+    "Cross-type hover handoffs preserve one active owner",
+    "Popovers never get a cyclic or self owner",
+    "Native settings panel contract",
+};
+
+var selectedTests = fastLogicOnly
+    ? tests.Where(test => !slowWinFormsTests.Contains(test.Name)).ToArray()
+    : tests;
+
 var failures = 0;
-foreach (var test in tests)
+foreach (var test in selectedTests)
 {
     try
     {
@@ -771,5 +810,5 @@ foreach (var test in tests)
     }
 }
 
-Console.WriteLine($"{tests.Length - failures}/{tests.Length} tests passed");
+Console.WriteLine($"{selectedTests.Length - failures}/{selectedTests.Length} tests passed");
 return failures == 0 ? 0 : 1;

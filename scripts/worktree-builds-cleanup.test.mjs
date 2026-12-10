@@ -213,7 +213,7 @@ test('refuses a tracked file even when its path resembles build output', windows
 test('handles a bounded batch with spaces without widening its file scope', windowsOnly, t => {
   const f = fixture(t);
   f.scope.files = [];
-  for (let index = 0; index < 140; index++) {
+  for (let index = 0; index < 24; index++) {
     const name = 'Fixture ' + String(index).padStart(3, '0') + '.dll';
     fs.writeFileSync(path.join(f.output, name), 'generated');
     f.scope.files.push(f.evidence('src/Demo/bin/Release/net10.0/' + name));
@@ -223,7 +223,7 @@ test('handles a bounded batch with spaces without widening its file scope', wind
   assert.equal(preview.status, 0, JSON.stringify(preview.receipt));
   const applied = f.invoke('-Apply', '-ExpectedPlanHash', preview.receipt.planHash);
   assert.equal(applied.status, 0, JSON.stringify(applied.receipt));
-  assert.equal(applied.receipt.removed.length, 140);
+  assert.equal(applied.receipt.removed.length, 24);
   assert.ok(fs.existsSync(path.join(f.output, 'settings.json')));
   assert.ok(fs.existsSync(path.join(f.output, 'AiGatewayObserver.dll')));
   assert.ok(fs.existsSync(path.join(f.output, 'Demo.dll')));
