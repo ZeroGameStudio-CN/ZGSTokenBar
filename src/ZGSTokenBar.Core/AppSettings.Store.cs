@@ -609,6 +609,10 @@ public sealed partial class AppSettingsStore
                 {
                     loaded.CaptureLegacyPluginEnablementDecisions();
                 }
+                if (loaded.GlassDockMaxRings == GlassDockLayout.LegacyDefaultMaxVisibleRings)
+                {
+                    loaded.GlassDockMaxRings = GlassDockLayout.MaxVisibleRings;
+                }
                 loaded.Normalize();
                 ClearWriteProtection(path);
                 if (needsMigration

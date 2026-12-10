@@ -224,7 +224,7 @@ internal sealed partial class QuotaApplicationContext
         var readAt = _codexAccountsReadAt;
         var tick = Environment.TickCount64;
         (ValueTuple<long, long, long, long> Stamp, IReadOnlyList<CodexAccountInfo>? Accounts, HashSet<ProviderKind> Providers,
-            IReadOnlyDictionary<string, bool?> Activity) probe;
+            UsageActivitySnapshot Activity) probe;
         try
         {
             probe = await Task.Run(() =>
@@ -233,8 +233,8 @@ internal sealed partial class QuotaApplicationContext
                 var accounts = !requestRefresh || stamp != previousStamp || tick - readAt >= CodexAccountPollMs
                     ? CockpitCodexAccountDirectory.Read()
                     : null;
-                var activity = ProviderProcessActivity.DetectUsageProviderActivity();
-                return (stamp, accounts, ActiveProviders(settings, activity), activity);
+                var activity = ProviderProcessActivity.DetectUsageActivitySnapshot();
+                return (stamp, accounts, ActiveProviders(settings, activity.ProviderActivity), activity);
             }, _shutdown.Token);
         }
         catch (OperationCanceledException)
@@ -243,7 +243,7 @@ internal sealed partial class QuotaApplicationContext
         }
 
         if (_quitting || _bar.IsDisposed || _shutdown.IsCancellationRequested) return;
-        _bar.SetUsageProviderActivities(probe.Activity);
+        _bar.SetUsageProviderActivities(probe.Activity.ProviderActivity, probe.Activity.ActiveAntigravityIdentities);
         if (probe.Accounts is { } nextAccounts)
         {
             _codexAccountStamp = probe.Stamp;

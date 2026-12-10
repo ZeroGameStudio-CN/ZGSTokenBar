@@ -252,10 +252,102 @@ internal static class DockPolicyTests
         Check(cliOnly[UsageProviderIds.Copilot] is false, "An ordinary GitHub CLI command does not count as Copilot activity.");
         var bot = ProviderProcessActivity.FromProcessSnapshot([new(300, 1, "Grok Bot")], 100);
         Check(bot[UsageProviderIds.Grok] is true, "The running Grok Bot desktop client promotes its signed-in Grok account.");
+        var trayOnlyBot = ProviderProcessActivity.FromProcessSnapshot(
+            [new(300, 1, "Grok Bot"), new(301, 300, "Grok Bot")], 100, new HashSet<int>());
+        Check(trayOnlyBot[UsageProviderIds.Grok] is false, "A tray-hidden Grok Bot without any visible top-level window is treated as idle.");
+        var visibleBot = ProviderProcessActivity.FromProcessSnapshot(
+            [new(300, 1, "Grok Bot"), new(301, 300, "Grok Bot")], 100, new HashSet<int> { 300 });
+        Check(visibleBot[UsageProviderIds.Grok] is true, "A Grok Bot process with a visible top-level window counts as active.");
+        var cliGrok = ProviderProcessActivity.FromProcessSnapshot(
+            [new(302, 1, "grok")], 100, new HashSet<int>());
+        Check(cliGrok[UsageProviderIds.Grok] is true, "Headless Grok CLI counts as active without a desktop window.");
+        var trayOnlyAgy = ProviderProcessActivity.FromProcessSnapshot(
+            [new(305, 1, "Antigravity")], 100, new HashSet<int>());
+        Check(trayOnlyAgy[UsageProviderIds.Antigravity] is false, "A background Antigravity process with no visible window is treated as idle.");
+        var cliAgy = ProviderProcessActivity.FromProcessSnapshot(
+            [new(306, 1, "agy")], 100, new HashSet<int>());
+        Check(cliAgy[UsageProviderIds.Antigravity] is true, "Headless agy CLI counts as active without a desktop window.");
         var ownBot = ProviderProcessActivity.FromProcessSnapshot([new(100, 1, "ZGSTokenBar"), new(301, 100, "Grok Bot")], 100);
         Check(ownBot[UsageProviderIds.Grok] is false, "A matching helper owned by the observer still cannot fabricate activity.");
         Check(ProviderProcessActivity.FromProcessSnapshot(null, 100).Values.All(value => value is null),
             "A failed process snapshot is unknown for every provider.");
+
+        // Per-account live Antigravity instance matching (default + Cockpit --user-data-dir + hidden process filtering)
+        var agyRoot = Directory.CreateTempSubdirectory("zgstokenbar-agy-active-");
+        try
+        {
+            var defaultDir = Path.Combine(agyRoot.FullName, "default");
+            var cockpitActiveDir = Path.Combine(agyRoot.FullName, "cockpit ultra2");
+            var cockpitHiddenDir = Path.Combine(agyRoot.FullName, "cockpit hidden");
+            Directory.CreateDirectory(defaultDir);
+            Directory.CreateDirectory(cockpitActiveDir);
+            Directory.CreateDirectory(cockpitHiddenDir);
+            File.WriteAllText(Path.Combine(defaultDir, "app_storage.json"), """{"agy.onboarding.lastLoginUsername":"alpha@example.test"}""");
+            File.WriteAllText(Path.Combine(cockpitActiveDir, "app_storage.json"), """{"agy.onboarding.lastLoginUsername":"beta@example.test"}""");
+            File.WriteAllText(Path.Combine(cockpitHiddenDir, "app_storage.json"), """{"agy.onboarding.lastLoginUsername":"gamma@example.test"}""");
+
+            CockpitCodexInstanceActivity.ProcessEntry[] agyProcs =
+            [
+                new(100, 1, "ZGSTokenBar"),
+                new(400, 1, "Antigravity"),
+                new(401, 400, "Antigravity"),
+                new(500, 1, "Antigravity"),
+                new(600, 1, "Antigravity"),
+            ];
+            var cmdLines = new Dictionary<int, string>
+            {
+                [400] = "\"Antigravity.exe\"",
+                [401] = "\"Antigravity.exe\" --type=renderer",
+                [500] = $"\"Antigravity.exe\" --user-data-dir=\"{cockpitActiveDir}\"",
+                [600] = $"\"Antigravity.exe\" --user-data-dir=\"{cockpitHiddenDir}\"",
+            };
+            var activeAgy = AntigravityInstanceActivity.FromProcessSnapshot(
+                agyProcs,
+                observerId: 100,
+                visibleWindowProcessIds: new HashSet<int> { 400, 500 },
+                readCommandLine: pid => cmdLines.GetValueOrDefault(pid),
+                defaultUserDataDirectory: defaultDir,
+                readCliAccount: () => "cli@example.test");
+            var alphaHash = AppSettingsStore.HashUsageIdentity("alpha@example.test")!;
+            var betaHash = AppSettingsStore.HashUsageIdentity("beta@example.test")!;
+            var gammaHash = AppSettingsStore.HashUsageIdentity("gamma@example.test")!;
+            Check(activeAgy is not null && activeAgy.Count == 2
+                && activeAgy.Contains(alphaHash) && activeAgy.Contains(betaHash) && !activeAgy.Contains(gammaHash),
+                "Active Antigravity instance matching resolves visible default and Cockpit --user-data-dir accounts while excluding hidden instances.");
+
+            var agyDef = ProviderCatalog.Find(UsageProviderIds.Antigravity)!;
+            var now = DateTimeOffset.UtcNow;
+            using var bar = Bar(96);
+            var agyAccounts = new[]
+            {
+                new UsageAccountSnapshot("antigravity", "alpha@example.test", "g1-ultra-tier", "agy-cli",
+                    [Window(20)], null, null, [], UsageFreshness.Current, now, null) { IdentityHash = alphaHash },
+                new UsageAccountSnapshot("cockpit:b", "b***a@example.test", "g1-ultra-tier", CockpitAccountSync.SourceKind,
+                    [Window(35)], null, null, [], UsageFreshness.Cached, now, null) { IdentityHash = betaHash },
+                new UsageAccountSnapshot("cockpit:g", "g***a@example.test", "g1-ultra-tier", CockpitAccountSync.SourceKind,
+                    [Window(10)], null, null, [], UsageFreshness.Cached, now, null) { IdentityHash = gammaHash },
+            };
+            bar.SetUsageProviderActivities(new Dictionary<string, bool?> { [agyDef.Id] = true }, activeAgy);
+            Publish(bar, agyDef, agyAccounts);
+            var agyPlan = Plan(bar);
+            Check(agyPlan.Visible.Count == 2 && agyPlan.OverflowCount == 1
+                && agyPlan.Visible.All(ring => ring.InUse),
+                "Running Cockpit Antigravity account appears before collapse alongside the local account while idle account folds into +N.");
+        }
+        finally { agyRoot.Delete(recursive: true); }
+
+        // Legacy persisted glassDockMaxRings=4 upgrades to the 8-ring active cap while preserving explicit custom caps.
+        var settingsDir = Directory.CreateTempSubdirectory("zgstokenbar-maxrings-mig-");
+        try
+        {
+            var store = new AppSettingsStore(settingsDir.FullName);
+            File.WriteAllText(store.SettingsPath, """{"schemaVersion":2,"glassDockMaxRings":4,"pluginEnablementDecisions":[],"autoEnabledPlugins":[]}""");
+            Check(store.Load().GlassDockMaxRings == GlassDockLayout.MaxVisibleRings,
+                "Legacy persisted glassDockMaxRings=4 upgrades to MaxVisibleRings (8) so active accounts stay visible before collapse.");
+            File.WriteAllText(store.SettingsPath, """{"schemaVersion":2,"glassDockMaxRings":3,"pluginEnablementDecisions":[],"autoEnabledPlugins":[]}""");
+            Check(store.Load().GlassDockMaxRings == 3, "Explicit non-legacy glassDockMaxRings values are preserved.");
+        }
+        finally { settingsDir.Delete(recursive: true); }
     }
 
     private static void AccountStates(ProviderDefinition definition, int dpi, string? captures)
@@ -304,23 +396,29 @@ internal static class DockPolicyTests
     {
         var definition = ProviderCatalog.Find(UsageProviderIds.Grok)!;
         using var bar = Bar(dpi);
-        var accounts = Enumerable.Range(0, 6).Select(index => Account(index.ToString(), index * 15)).ToArray();
-        bar.SetUsageProviderActivity(definition.Id, true); Publish(bar, definition, accounts);
+        var sixActive = Enumerable.Range(0, 6).Select(index => Account(index.ToString(), index * 15)).ToArray();
+        bar.SetUsageProviderActivity(definition.Id, true); Publish(bar, definition, sixActive);
+        Check(Plan(bar).Visible.Count == 6 && Plan(bar).OverflowCount == 0,
+            "Six active accounts all stay visible before collapse under the 8-ring active cap.");
+
+        var accounts = Enumerable.Range(0, 10).Select(index => Account(index.ToString(), index * 10)).ToArray();
+        Publish(bar, definition, accounts);
         var before = Plan(bar).Visible.Select(ring => ring.StableId).ToArray();
-        Check(before.Length == 4 && Plan(bar).OverflowCount == 2, "More than four active accounts keep a bounded primary row.");
+        Check(before.Length == GlassDockLayout.MaxVisibleRings && Plan(bar).OverflowCount == 2,
+            "More than eight active accounts keep a bounded primary row.");
         foreach (double? used in new double?[] { 100, 0, null, 51 })
         {
             Publish(bar, definition, accounts.Reverse().Select(account => account with { Windows = [Window(used)] }).ToArray());
             Check(Plan(bar).Visible.Select(ring => ring.StableId).SequenceEqual(before),
-                "Quota changes and response ordering cannot rotate the selected four accounts.");
+                "Quota changes and response ordering cannot rotate the selected primary accounts.");
         }
         var width = bar.Width;
         bar.SetGlassExpandedForAcceptance(true); Paint(bar);
-        Check(Plan(bar).Visible.Count == 6 && Plan(bar).Visible.Take(4).Select(ring => ring.StableId).SequenceEqual(before),
+        Check(Plan(bar).Visible.Count == 10 && Plan(bar).Visible.Take(GlassDockLayout.MaxVisibleRings).Select(ring => ring.StableId).SequenceEqual(before),
             "Expansion preserves the primary positions before revealing the remaining accounts.");
         var hiddenAccount = bar.DockVisibilityEntries().First().Id;
         bar.SetHiddenDockItems([hiddenAccount]); Paint(bar);
-        Check(Plan(bar).Visible.Count == 5, "A manually hidden account stays hidden during expansion.");
+        Check(Plan(bar).Visible.Count == 9, "A manually hidden account stays hidden during expansion.");
         bar.SetHiddenDockItems([definition.Id]); Paint(bar);
         Check(Plan(bar).Visible.Count == 0 && bar.DockVisibilityEntries().All(item => !item.Visible),
             "A legacy provider-level hide covers every account without rewriting settings.");

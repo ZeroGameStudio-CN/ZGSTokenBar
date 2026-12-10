@@ -46,7 +46,8 @@ internal sealed class AntigravityLocalQuota(
         // Keep AccountId ("antigravity") constant so pace history and transient retention match across updates.
         return new UsageAccountSnapshot("antigravity", label, null, "agy-cli", reading?.Windows ?? [],
             null, null, [], reading is null ? UsageFreshness.Unavailable : UsageFreshness.Current,
-            reading is null ? null : now, reading is null ? "unavailable" : null);
+            reading is null ? null : now, reading is null ? "unavailable" : null)
+            { IdentityHash = AppSettingsStore.HashUsageIdentity(accountAfter) };
     }
 
     private static Task<string?> RunDetachedAsync(string path, IReadOnlyList<string> arguments, CancellationToken token) =>

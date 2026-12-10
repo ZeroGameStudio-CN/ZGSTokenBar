@@ -77,6 +77,12 @@ public sealed record UsageAccountSnapshot(
     /// (e.g. another Antigravity group is nearly exhausted), so the ring's chip warns.
     /// </summary>
     public bool Warning { get; init; }
+
+    /// <summary>
+    /// Opaque SHA-256 hash of the normalized account identity (never a raw email), used to match
+    /// live client instances to cached roster accounts without exposing unmasked emails.
+    /// </summary>
+    public string? IdentityHash { get; init; }
 }
 
 public sealed record UsageProviderSnapshot(
@@ -103,6 +109,12 @@ public sealed record ProviderDefinition(
 {
     /// <summary>Known local clients/CLIs. Empty means local activity cannot be determined.</summary>
     public IReadOnlyList<string> ActivityProcessNames { get; init; } = [];
+
+    /// <summary>
+    /// Subset of <see cref="ActivityProcessNames"/> representing GUI desktop apps that must own a
+    /// visible top-level window to count as actively in use (excluding hidden tray-resident daemons).
+    /// </summary>
+    public IReadOnlyList<string> DesktopWindowProcessNames { get; init; } = [];
 }
 
 public static class UsageProviderIds

@@ -10,6 +10,7 @@ internal sealed partial class BarForm
 {
     private UsageBoard _usageBoard = UsageBoard.Empty;
     private readonly Dictionary<string, bool?> _usageProviderActivity = new(StringComparer.Ordinal);
+    private HashSet<string>? _activeAntigravityIdentities;
     private HashSet<string> _codexDockVisibleTiers = CodexDockTierFilter.All.ToHashSet(StringComparer.Ordinal);
     private HashSet<string> _antigravityDockVisibleTiers;
     private readonly GlassDockAccountOrder _glassAccountOrder = new();
@@ -110,13 +111,40 @@ internal sealed partial class BarForm
     internal void SetUsageProviderActivity(string providerId, bool? active) =>
         SetUsageProviderActivities(new Dictionary<string, bool?> { [providerId] = active });
 
-    internal void SetUsageProviderActivities(IReadOnlyDictionary<string, bool?> activities)
+    internal void SetActiveAntigravityIdentities(IReadOnlySet<string>? identities)
+    {
+        if (identities is null)
+        {
+            if (_activeAntigravityIdentities is null) return;
+            _activeAntigravityIdentities = null;
+        }
+        else if (_activeAntigravityIdentities is not null && _activeAntigravityIdentities.SetEquals(identities))
+        {
+            return;
+        }
+        else
+        {
+            _activeAntigravityIdentities = new HashSet<string>(identities, StringComparer.Ordinal);
+        }
+        ApplySnapshotLayout();
+        Invalidate();
+    }
+
+    internal void SetUsageProviderActivities(
+        IReadOnlyDictionary<string, bool?> activities,
+        IReadOnlySet<string>? activeAntigravityIdentities = null)
     {
         var changed = false;
         foreach (var (providerId, active) in activities)
         {
             if (_usageProviderActivity.TryGetValue(providerId, out var previous) && (active is null || previous == active)) continue;
             _usageProviderActivity[providerId] = active;
+            changed = true;
+        }
+        if (activeAntigravityIdentities is not null
+            && (_activeAntigravityIdentities is null || !_activeAntigravityIdentities.SetEquals(activeAntigravityIdentities)))
+        {
+            _activeAntigravityIdentities = new HashSet<string>(activeAntigravityIdentities, StringComparer.Ordinal);
             changed = true;
         }
         if (!changed) return;

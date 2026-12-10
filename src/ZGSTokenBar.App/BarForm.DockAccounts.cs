@@ -10,6 +10,23 @@ internal sealed partial class BarForm
     private bool DockAccountInUse(string providerId, bool bound = true, bool fallback = false) => bound
         && (_usageProviderActivity.TryGetValue(providerId, out var observed) ? observed is true : fallback);
 
+    private bool ResolveUsageAccountInUse(string providerId, UsageAccountSnapshot account)
+    {
+        if (providerId == UsageProviderIds.Antigravity && _activeAntigravityIdentities is { } activeIdentities)
+        {
+            if (activeIdentities.Count > 0 || !DockAccountInUse(providerId))
+            {
+                var identityHash = account.IdentityHash
+                    ?? (account.Label.Contains('@') && !account.Label.Contains("***", StringComparison.Ordinal)
+                        ? AppSettingsStore.HashUsageIdentity(account.Label)
+                        : null);
+                return identityHash is not null && activeIdentities.Contains(identityHash);
+            }
+        }
+
+        return account.SourceKind != CockpitAccountSync.SourceKind && DockAccountInUse(providerId);
+    }
+
     private QuotaWindow UnknownDockWindow() => new(_text.IsChinese ? "额度" : "Quota", null, null, TimeSpan.Zero);
 
     private static bool KnownUsageAccount(UsageAccountSnapshot account) => account.SourceKind != "probe"
@@ -54,7 +71,7 @@ internal sealed partial class BarForm
                 var balance = remaining is null && account.Credits?.PrepaidBalance is { } money
                     ? UsageFormatting.Money(account.Credits.Currency, money) : null;
                 var id = accounts.Length == 1 ? provider.ProviderId : DockUsageId(provider.ProviderId, account.AccountId);
-                var inUse = account.SourceKind != CockpitAccountSync.SourceKind && DockAccountInUse(provider.ProviderId);
+                var inUse = ResolveUsageAccountInUse(provider.ProviderId, account);
                 var label = account.Label.Contains('@') ? CodexAccountFormatting.MaskEmail(account.Label) : account.Label;
                 var ring = new GlassDockRing(provider.ProviderId, view.Title, label,
                     accounts.Length > 1 ? index + 1 : 0, remaining, window.ResetsAt, balance, provider.Accent)

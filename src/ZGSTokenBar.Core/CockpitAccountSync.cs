@@ -337,7 +337,8 @@ public sealed class CockpitAccountSync
         var freshness = windows.Length > 0 || credits is not null ? UsageFreshness.Cached
             : status == "stale" ? UsageFreshness.Stale : UsageFreshness.Unavailable;
         return new("cockpit:" + account.Id, account.Label, account.Plan, SourceKind, windows, credits, null, [],
-            freshness, account.SampledAt, freshness == UsageFreshness.Cached ? null : "unavailable");
+            freshness, account.SampledAt, freshness == UsageFreshness.Cached ? null : "unavailable")
+            { IdentityHash = account.IdentityHash };
     }
 
     private static UsageWindow[] CurrentWindows(CockpitSavedAccount account, DateTimeOffset now) =>

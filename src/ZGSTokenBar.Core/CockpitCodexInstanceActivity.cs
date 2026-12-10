@@ -463,7 +463,7 @@ internal static class CockpitCodexInstanceActivity
         return commandLines;
     }
 
-    private static string? TryReadProcessCommandLine(int processId)
+    internal static string? TryReadProcessCommandLine(int processId)
     {
         var handle = OpenProcess(ProcessQueryLimitedInformation, false, (uint)processId);
         if (handle == 0) return null;

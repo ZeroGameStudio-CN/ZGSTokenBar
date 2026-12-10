@@ -508,9 +508,10 @@ public static class UsageProviderFixtureTests
         var bounded = GlassDockLayout.Plan(many);
         var single = GlassDockLayout.Plan(many.Take(1).ToArray());
         Check(bounded.Width == GlassDockLayout.Width && single.Width < bounded.Width, "width is capped however many providers report");
-        Check(bounded.Visible.Count == 4 && bounded.OverflowCount == 8, "four rings then +N");
+        Check(bounded.Visible.Count == GlassDockLayout.MaxVisibleRings && bounded.OverflowCount == many.Length - GlassDockLayout.MaxVisibleRings,
+            "up to MaxVisibleRings rings then +N");
         Check(bounded.Visible[0].ProviderId == "p0", "stable provider order leads independently of quota");
-        Check(bounded.Slots.Count == 5 && bounded.Slots[^1].Chip, "overflow chip is laid out");
+        Check(bounded.Slots.Count == GlassDockLayout.MaxVisibleRings + 1 && bounded.Slots[^1].Chip, "overflow chip is laid out");
         Check(bounded.Slots.All(slot => slot.Bounds.Right <= GlassDockLayout.SystemLeft - GlassDockLayout.DividerGap), "rings stay left of the system cluster");
         Check(bounded.Slots.Where(slot => !slot.Chip).All(slot => slot.Bounds.Width <= GlassDockLayout.RingSize + 4) && GlassDockLayout.WidthFor(4, false) - GlassDockLayout.WidthFor(3, false) == GlassDockLayout.ItemWidth + GlassDockLayout.RingGap, "percent sits inside the ring so N rings take about N ring widths");
         Check(GlassDockLayout.BarsBounds is { Width: 35, Height: 32 }

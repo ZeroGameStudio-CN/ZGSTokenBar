@@ -119,7 +119,8 @@ public static class GlassDockLayout
 {
     public const int Height = 44;
     public const int Corner = 18;
-    public const int MaxVisibleRings = 4;
+    public const int MaxVisibleRings = 8;
+    internal const int LegacyDefaultMaxVisibleRings = 4;
     public const int RingSize = 32;
     public const int ItemWidth = 32;
     // Room for the corner % chip of a neighbour showing 100% plus its index badge.
