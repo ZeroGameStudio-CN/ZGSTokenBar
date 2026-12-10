@@ -11,6 +11,7 @@ internal sealed partial class BarForm
     private UsageBoard _usageBoard = UsageBoard.Empty;
     private readonly Dictionary<string, bool?> _usageProviderActivity = new(StringComparer.Ordinal);
     private HashSet<string> _codexDockVisibleTiers = CodexDockTierFilter.All.ToHashSet(StringComparer.Ordinal);
+    private HashSet<string> _antigravityDockVisibleTiers;
     private readonly GlassDockAccountOrder _glassAccountOrder = new();
     private readonly GlassDockMotion _glassMotion = new();
     private string[] _dockBlockOrder;
@@ -325,9 +326,7 @@ internal sealed partial class BarForm
 
     private GlassItem[] CurrentGlassItemsOrdered(out GlassDockRing[] rings)
     {
-        var items = BuildGlassItems().Where(item => !_hiddenDockItems.Contains(item.Id) && !_hiddenDockItems.Contains(item.Ring.ProviderId)
-            && (item.Card is not { Provider: ProviderKind.Codex, IsService: false } account
-                || _codexDockVisibleTiers.Contains(CodexDockTierFilter.Category(account.Badge)))).ToArray();
+        var items = BuildGlassItems().Where(IsDockItemVisible).ToArray();
         var interacting = !_renderOnly && (_popoverPinned || _taskbarDragging || _dockBlockDrag is not null
             || _quotaPopover is { Visible: true } || _pluginPopover is { Visible: true }
             || _systemUsagePopover is { Visible: true } || _codexAccountsPopover is { Visible: true }

@@ -31,7 +31,7 @@ internal static partial class CliApplication
                 "Preview reads the local Cockpit accounts unless given export files. Sync follows the selected Cockpit accounts. " +
                 "Use --json for structured results. Use --profile headless before the command to work with the local store offline. Open and tiers require the desktop.");
         }
-        if (action == "tiers") return await CodexTiersAsync(args, options);
+        if (action == "tiers") return await DockTiersAsync("codex-accounts tiers", args[1..], options);
         if (action is not ("list" or "preview" or "sync" or "import" or "remove" or "quota" or "open"))
             return CliOutput.Invalid(options.Json, command, "Unknown account action. See codex-accounts help.");
         command += " " + action;
@@ -88,23 +88,4 @@ internal static partial class CliApplication
     }
 
     private static bool AccountArgumentError(string code) => code is "invalid_arguments" or "account_not_found" or "no_importable_accounts" or "ambiguous_account";
-
-    private static Task<int> CodexTiersAsync(string[] args, CliArguments options)
-    {
-        const string command = "codex-accounts tiers";
-        string[]? tiers = null;
-        if (args.Length != 1)
-        {
-            if (args.Length != 3 || args[1] != "--set") return Task.FromResult(CliOutput.Invalid(options.Json, command, "Use tiers --set <comma-separated tiers|all|none>."));
-            tiers = args[2].ToLowerInvariant() switch
-            {
-                "all" => CodexDockTierFilter.All.ToArray(), "none" => [],
-                var text => text.Split(',', StringSplitOptions.TrimEntries),
-            };
-            if (CodexDockTierFilter.Normalize(tiers).Length != tiers.Length)
-                return Task.FromResult(CliOutput.Invalid(options.Json, command, "Unknown or repeated Codex tier."));
-        }
-        var payload = JsonSerializer.SerializeToElement(new DockAccountDisplayRequest(tiers), ApiJsonContext.Default.DockAccountDisplayRequest);
-        return UnaryAsync(command, "ui.dock.accountDisplay", payload, options);
-    }
 }

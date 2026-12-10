@@ -44,6 +44,7 @@ public sealed class AppSettings
     public string[] HiddenDockItems { get; set; } = [];
     /// <summary>Codex tiers allowed in the dock and overflow. Usage and logs remain unfiltered.</summary>
     public string[] CodexDockVisibleTiers { get; set; } = CodexDockTierFilter.All.ToArray();
+    public string[] AntigravityDockVisibleTiers { get; set; } = AntigravityDockTierFilter.All.ToArray();
     /// <summary>Whether the overflow (+N) part of the dock is expanded; persisted across restarts.</summary>
     public bool GlassDockExpanded { get; set; }
     // Legacy read-only migration fields from the per-card collapse prototypes.
@@ -197,6 +198,7 @@ public sealed class AppSettings
     public void Normalize()
     {
         CodexDockVisibleTiers = CodexDockTierFilter.Normalize(CodexDockVisibleTiers);
+        AntigravityDockVisibleTiers = AntigravityDockTierFilter.Normalize(AntigravityDockVisibleTiers);
         SchemaVersion = CurrentSchemaVersion;
         DropRetiredPlugins();
         EnabledProviders = (EnabledProviders ?? [])

@@ -20,7 +20,7 @@ internal sealed partial class BarForm
 
     internal Dictionary<string, int> DockAccountCounts() => BuildGlassItems()
         .Where(item => ProviderCatalog.IsUsageProvider(item.Ring.ProviderId))
-        .Where(item => !_hiddenDockItems.Contains(item.Id) && !_hiddenDockItems.Contains(item.Ring.ProviderId))
+        .Where(IsDockItemVisible)
         .GroupBy(item => item.Ring.ProviderId, StringComparer.Ordinal)
         .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal);
 

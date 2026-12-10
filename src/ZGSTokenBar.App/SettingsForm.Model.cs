@@ -13,6 +13,11 @@ internal sealed partial class SettingsForm
     internal bool CodexTiersEdited => !CodexDockTierFilter.Normalize(_original.CodexDockVisibleTiers)
         .SequenceEqual(CodexDockTierFilter.All.Where(tier => _codexTierToggles[tier].Checked));
 
+    internal bool AntigravityTiersEdited => !_original.AntigravityDockVisibleTiers.SequenceEqual(SelectedAntigravityTiers());
+
+    private IEnumerable<string> SelectedAntigravityTiers() =>
+        AntigravityDockTierFilter.All.Where(tier => _antigravityTierToggles[tier].Checked);
+
     /// <summary>True only when the user explicitly changed the global ring window mode selector in this dialog.</summary>
     internal bool DockRingWindowModeEdited =>
         !string.Equals(
@@ -57,6 +62,7 @@ internal sealed partial class SettingsForm
             UsageProviderOrder = AppSettings.CopyUsageProviderOrder(_original.UsageProviderOrder),
             HiddenDockItems = BuildHiddenDockItems(),
             CodexDockVisibleTiers = CodexDockTierFilter.All.Where(tier => _codexTierToggles[tier].Checked).ToArray(),
+            AntigravityDockVisibleTiers = SelectedAntigravityTiers().ToArray(),
             GlassDockExpanded = _original.GlassDockExpanded,
             BackgroundPalette = _backgroundPalette,
             AntigravityPrimaryGroup = (_antigravityGroup.SelectedItem as AntigravityGroupChoice)?.Value ?? _original.AntigravityPrimaryGroup,
@@ -126,6 +132,8 @@ internal sealed partial class SettingsForm
         && left.UsageProviderOrder.SequenceEqual(right.UsageProviderOrder, StringComparer.Ordinal)
         && left.HiddenDockItems.SequenceEqual(right.HiddenDockItems, StringComparer.Ordinal)
         && CodexDockTierFilter.Normalize(left.CodexDockVisibleTiers).SequenceEqual(CodexDockTierFilter.Normalize(right.CodexDockVisibleTiers))
+        && AntigravityDockTierFilter.Normalize(left.AntigravityDockVisibleTiers)
+            .SequenceEqual(AntigravityDockTierFilter.Normalize(right.AntigravityDockVisibleTiers))
         && DictionaryEqual(left.PluginEnabled, right.PluginEnabled)
         && string.Equals(left.BackgroundPalette, right.BackgroundPalette, StringComparison.Ordinal)
         && string.Equals(left.AntigravityPrimaryGroup, right.AntigravityPrimaryGroup, StringComparison.Ordinal)
@@ -154,6 +162,7 @@ internal sealed partial class SettingsForm
             UsageProviderOrder = AppSettings.CopyUsageProviderOrder(settings.UsageProviderOrder),
             HiddenDockItems = AppSettings.CopyHiddenDockItems(settings.HiddenDockItems),
             CodexDockVisibleTiers = CodexDockTierFilter.Normalize(settings.CodexDockVisibleTiers),
+            AntigravityDockVisibleTiers = AntigravityDockTierFilter.Normalize(settings.AntigravityDockVisibleTiers),
             GlassDockExpanded = settings.GlassDockExpanded,
             BackgroundPalette = AppSettings.NormalizeBackgroundPalette(settings.BackgroundPalette),
             AntigravityPrimaryGroup = settings.AntigravityPrimaryGroup,

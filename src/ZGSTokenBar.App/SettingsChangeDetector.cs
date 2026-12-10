@@ -35,6 +35,8 @@ internal static class SettingsChangeDetector
             && previous.UsageProviderOrder.SequenceEqual(next.UsageProviderOrder, StringComparer.Ordinal)
             && previous.HiddenDockItems.SequenceEqual(next.HiddenDockItems, StringComparer.Ordinal)
             && CodexDockTierFilter.Normalize(previous.CodexDockVisibleTiers).SequenceEqual(CodexDockTierFilter.Normalize(next.CodexDockVisibleTiers))
+            && AntigravityDockTierFilter.Normalize(previous.AntigravityDockVisibleTiers)
+                .SequenceEqual(AntigravityDockTierFilter.Normalize(next.AntigravityDockVisibleTiers))
             && string.Equals(previous.AntigravityPrimaryGroup, next.AntigravityPrimaryGroup, StringComparison.Ordinal)
             && string.Equals(DockRingWindowPolicy.NormalizeMode(previous.DockRingWindowMode), DockRingWindowPolicy.NormalizeMode(next.DockRingWindowMode), StringComparison.Ordinal)
             && StringDictionaryEqual(previous.DockRingProviderWindowModes, next.DockRingProviderWindowModes)

@@ -218,8 +218,17 @@ public sealed record CockpitAccountRow(string Platform, string Id, string Label,
 public sealed record CockpitAccountsResult(CockpitPlatformAccounts[] Platforms, CockpitAccountRow[] Accounts, int Total,
     DateTimeOffset? SyncedAt, int? NextOffset = null, int Added = 0, int Removed = 0, string? CodexSyncStatus = null);
 
-public sealed record DockAccountDisplayRequest(string[]? VisibleTiers = null, bool? OpenOverflow = null);
-public sealed record DockAccountDisplay(string[] VisibleTiers, string OverflowMode, int HiddenWhenCollapsed);
+public sealed record DockAccountDisplayRequest(string[]? VisibleTiers = null, bool? OpenOverflow = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Provider { get; init; }
+}
+
+public sealed record DockAccountDisplay(string[] VisibleTiers, string OverflowMode, int HiddenWhenCollapsed)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Provider { get; init; }
+}
 
 public sealed record HostEvent(
     string EventId,

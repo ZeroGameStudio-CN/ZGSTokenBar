@@ -24,8 +24,8 @@ internal static class CockpitRosterTests
                     "account platforms --json" => """["antigravity_ide","antigravity","codex","codebuddy_cn_cli","codebuddy_cn","grok"]""",
                     "account list antigravity --json" => """
                         [
-                          {"id":"active","email":"alice@example.test","plan":"Pro","token":"must-not-persist"},
-                          {"id":"idle","email":"bob@example.test"},
+                          {"id":"active","email":"alice@example.test","plan":"g1-pro-tier","token":"must-not-persist"},
+                          {"id":"idle","email":"bob@example.test","plan":"g1-ultra-tier"},
                           {"id":"older","email":"old@example.test"}
                         ]
                         """,
@@ -76,10 +76,15 @@ internal static class CockpitRosterTests
                 null, null, [], UsageFreshness.Current, now, null);
             var board = reloaded.MergeUsage(new([UsageProviderEngine.Snapshot(definition, [live])]), _ => true, now);
             var displayed = board.Providers.Single(provider => provider.ProviderId == definition.Id).Accounts;
-            Check(displayed.Count == 3 && displayed.Contains(live)
-                && displayed.Any(account => account.AccountId == "cockpit:idle" && account.Windows.Single().UsedPercent == 65)
+            Check(displayed.Count == 3 && displayed.Contains(live with { Plan = "g1-pro-tier" })
+                && displayed.Any(account => account is { AccountId: "cockpit:idle", Plan: "g1-ultra-tier" }
+                    && account.Windows.Single().UsedPercent == 65)
                 && displayed.Any(account => account.AccountId == "cockpit:older" && account.Freshness == UsageFreshness.Stale),
-                "The active AGY account keeps its native reading and the other synced accounts remain available.");
+                "The active AGY account inherits its own tier while keeping its native reading.");
+            var unmatched = live with { Label = "unmatched@example.test" };
+            var unmatchedBoard = reloaded.MergeUsage(new([UsageProviderEngine.Snapshot(definition, [unmatched])]), _ => true, now);
+            Check(unmatchedBoard.Providers.Single(provider => provider.ProviderId == definition.Id).Accounts.Contains(unmatched),
+                "A live account with no matching roster identity keeps its unknown tier.");
             Check(reloaded.MergeUsage(UsageBoard.Empty, _ => false, now).Providers.Count == 0,
                 "Disabled providers stay disabled after syncing their roster.");
 

@@ -128,6 +128,7 @@ internal static partial class CliApplication
             "snapshot [--plugin <id>] [--include-values]",
             "mini status|collapse|expand|toggle [area-id]",
             "mini overflow status|expand|collapse",
+            MiniTiersUsage + " (see mini tiers help)",
             "mini width <area-id> <logical-px>",
             "mini move <area-id> [before-area-id]",
             "mini move <dock-block-id> [before-dock-block-id] (see dockBlocks in mini status --json)",

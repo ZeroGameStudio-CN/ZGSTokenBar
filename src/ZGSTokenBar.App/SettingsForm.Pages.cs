@@ -110,7 +110,12 @@ internal sealed partial class SettingsForm
             : "Codex tiers: filters the dock and overflow only. Reading, statistics and logs are unchanged; manual account hiding still takes precedence.",
             _theme, _scale));
         foreach (var (tier, toggle) in _codexTierToggles)
-            display.Add(new ToggleSettingRow(toggle, CodexTierTitle(tier), CodexTierHint, _theme, _scale));
+            display.Add(new ToggleSettingRow(toggle, DockTierTitle(tier), DockTierHint, _theme, _scale));
+
+        display.Add(new SectionNote(_text.IsChinese ? "Antigravity 显示档位" : "Antigravity display tiers",
+            _theme, _scale, lines: 1));
+        foreach (var (tier, toggle) in _antigravityTierToggles)
+            display.Add(new ToggleSettingRow(toggle, DockTierTitle(tier), DockTierHint, _theme, _scale));
 
         var advanced = AddPage("advanced", _text.Advanced);
         var manageAccounts = new RoundedButton(_theme, _scale, primary: false)
