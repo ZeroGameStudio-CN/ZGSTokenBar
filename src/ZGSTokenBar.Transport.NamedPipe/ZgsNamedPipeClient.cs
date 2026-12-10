@@ -5,6 +5,7 @@ namespace ZGSTokenBar.Transport.NamedPipe;
 
 public sealed class ZgsNamedPipeClient
 {
+    private static readonly TimeSpan MaxConnectWait = TimeSpan.FromMilliseconds(250);
     private readonly string _pipeName;
 
     public ZgsNamedPipeClient(string? pipeName = null)
@@ -22,7 +23,9 @@ public sealed class ZgsNamedPipeClient
         await using var pipe = CreateClient();
         try
         {
-            await pipe.ConnectAsync(deadline.Token);
+            using var connectDeadline = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+            if (timeout > MaxConnectWait) connectDeadline.CancelAfter(MaxConnectWait);
+            await pipe.ConnectAsync(connectDeadline.Token);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

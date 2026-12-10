@@ -528,7 +528,7 @@ internal partial class Program
         if (overflowForm.ClientSize.Width <= collapsedWidth) throw new InvalidOperationException("+N expansion widens the glass dock");
     }
 
-    static void RenderTaskbarMiniCaptures(string outputDirectory)
+    static void RenderTaskbarMiniCaptures(string outputDirectory, bool smoke = false)
     {
         RenderGlassOverflowCaptures(outputDirectory);
         LiveMetricTests.Render(outputDirectory);
@@ -566,18 +566,25 @@ internal partial class Program
             new CodexAccountInfo("account-key-second", null, "api_key", false),
             new CodexAccountInfo("account-free", "free@example.test", "free", false),
         };
-        foreach (var scenario in new[]
-                 {
-                     (Name: "claude-and-two-codex", IncludeClaude: true, CodexCount: 2),
-                     (Name: "two-codex-only", IncludeClaude: false, CodexCount: 2),
-                     (Name: "three-codex-only", IncludeClaude: false, CodexCount: 3),
-                     (Name: "four-codex-only", IncludeClaude: false, CodexCount: 4),
-                 })
+        var primaryScenarios = smoke
+            ? new[]
+            {
+                (Name: "claude-and-two-codex", IncludeClaude: true, CodexCount: 2),
+                (Name: "four-codex-only", IncludeClaude: false, CodexCount: 4),
+            }
+            : new[]
+            {
+                (Name: "claude-and-two-codex", IncludeClaude: true, CodexCount: 2),
+                (Name: "two-codex-only", IncludeClaude: false, CodexCount: 2),
+                (Name: "three-codex-only", IncludeClaude: false, CodexCount: 3),
+                (Name: "four-codex-only", IncludeClaude: false, CodexCount: 4),
+            };
+        foreach (var scenario in primaryScenarios)
         {
             var snapshot = TaskbarMiniCaptureSnapshot(scenario.IncludeClaude, scenario.CodexCount);
-            foreach (var locale in new[] { "en", "zh-CN" })
+            foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
             {
-                IEnumerable<string> paletteIds = scenario.Name == "two-codex-only" && locale == "en"
+                IEnumerable<string> paletteIds = !smoke && scenario.Name == "two-codex-only" && locale == "en"
                     ? QuotaBackgroundPalette.All.Select(theme => theme.Id)
                     : [AppSettings.DefaultBackgroundPalette];
                 foreach (var paletteId in paletteIds)
@@ -585,7 +592,7 @@ internal partial class Program
                     IEnumerable<int> dpis = scenario.IncludeClaude
                         && locale == "zh-CN"
                         && paletteId == AppSettings.DefaultBackgroundPalette
-                            ? [96, 144, 192]
+                            ? (smoke ? [96, 192] : [96, 144, 192])
                             : [192];
                     foreach (var dpi in dpis)
                     {
@@ -642,7 +649,7 @@ internal partial class Program
             }
         }
 
-        foreach (var dpi in new[] { 96, 192 })
+        foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
         {
             var snapshot = TaskbarMiniCaptureSnapshot(includeClaude: true);
             using var form = new BarForm(
@@ -701,11 +708,11 @@ internal partial class Program
             new AiGatewayUsagePeriod(8, 7_000, 1_500, 8_500, 5_600, 1_400, 0, 80m, 0.0043m),
             new AiGatewayUsagePeriod(91, 120_000, 24_000, 144_000, 98_000, 20_000, 2_000, 83.05m, 0.0723m),
             aiGatewayNow);
-        foreach (var locale in new[] { "en", "zh-CN" })
+        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
         {
-            foreach (var dpi in new[] { 96, 192 })
+            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
             {
-                foreach (var collapsed in new[] { false, true })
+                foreach (var collapsed in smoke ? new[] { false } : new[] { false, true })
                 {
                     var settings = new AppSettings
                     {
@@ -881,11 +888,11 @@ internal partial class Program
                 (Name: "legacy-complete", Card: legacySub2ApiCard),
                 (Name: "generic-api", Card: genericApiCard),
             };
-            foreach (var locale in new[] { "en", "zh-CN" })
+            foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
             {
-                foreach (var dpi in new[] { 96, 144, 192 })
+                foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 144, 192 })
                 {
-                    foreach (var scenario in scenarios)
+                    foreach (var scenario in smoke ? scenarios.Take(1) : scenarios)
                     {
                         using var form = new BarForm(
                             new AppSettings
@@ -916,9 +923,9 @@ internal partial class Program
             }
         }
         RenderSub2ApiMiniScenarios();
-        foreach (var locale in new[] { "en", "zh-CN" })
+        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
         {
-            foreach (var dpi in new[] { 96, 192 })
+            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
             {
                 using var form = new BarForm(
                     new AppSettings
@@ -961,9 +968,9 @@ internal partial class Program
             ],
             [new ProviderHealth(ProviderKind.Codex, true, "current", ProviderHealthCode.Current)],
             aiGatewayNow);
-        foreach (var locale in new[] { "en", "zh-CN" })
+        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
         {
-            foreach (var dpi in new[] { 96, 192 })
+            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
             {
                 using var form = new BarForm(
                     new AppSettings
@@ -1001,11 +1008,11 @@ internal partial class Program
                 (Name: "legacy-complete", Card: legacySub2ApiCard),
                 (Name: "generic-api", Card: genericApiCard),
             };
-            foreach (var locale in new[] { "en", "zh-CN" })
+            foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
             {
-                foreach (var dpi in new[] { 96, 144, 192 })
+                foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 144, 192 })
                 {
-                    foreach (var scenario in popoverScenarios)
+                    foreach (var scenario in smoke ? popoverScenarios.Take(1) : popoverScenarios)
                     {
                         using var popover = new QuotaPopoverForm();
                         using var bitmap = popover.RenderForTest(
@@ -1040,7 +1047,7 @@ internal partial class Program
                 new ProviderHealth(ProviderKind.AiGateway, true, "current", ProviderHealthCode.Current),
             ],
             aiGatewayNow);
-        foreach (var dpi in new[] { 96, 192 })
+        foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
         {
             var settings = new AppSettings
             {
@@ -1081,7 +1088,7 @@ internal partial class Program
             Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height} collapsed=all-provider-areas");
         }
 
-        foreach (var dpi in new[] { 96, 192 })
+        foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
         {
             var settings = new AppSettings
             {
@@ -1116,11 +1123,11 @@ internal partial class Program
         }
 
         var pluginIcon = LoadNativeAssetBytes("ZGSTokenBar.App.Assets.deepseek-whale-icon.png");
-        foreach (var locale in new[] { "en", "zh-CN" })
+        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
         {
-            foreach (var dpi in new[] { 96, 144, 192 })
+            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 144, 192 })
             {
-                foreach (var collapsed in new[] { false, true })
+                foreach (var collapsed in smoke ? new[] { false } : new[] { false, true })
                 {
                     var settings = new AppSettings
                     {
@@ -1177,7 +1184,7 @@ internal partial class Program
         using (var aiGatewayLogo = LoadNativeAsset("ZGSTokenBar.App.Assets.deepseek-whale-icon.png"))
         using (var aiGatewayResetClock = LoadNativeAsset("ZGSTokenBar.App.Assets.fluent-clock-20-regular.png"))
         {
-            foreach (var locale in new[] { "en", "zh-CN" })
+            foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
             {
                 using var popover = new QuotaPopoverForm();
                 using var bitmap = popover.RenderForTest(
@@ -1227,9 +1234,9 @@ internal partial class Program
                 "account-free",
                 [new QuotaWindow("30d", 0, DateTimeOffset.UtcNow.AddDays(20), TimeSpan.FromDays(30))]),
         };
-        foreach (var locale in new[] { "en", "zh-CN" })
+        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
         {
-            foreach (var dpi in new[] { 96, 192 })
+            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
             {
                 using var accountPopover = new CodexAccountsPopoverForm();
                 using var accountBitmap = accountPopover.RenderForTest(
@@ -1247,10 +1254,10 @@ internal partial class Program
             }
         }
 
-        foreach (var locale in new[] { "en", "zh-CN" })
+        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
         {
             var text = NativeText.For(locale);
-            foreach (var dpi in new[] { 96, 192 })
+            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
             {
                 using var hintPopover = new TaskbarHintPopoverForm();
                 var detail = text.RefreshUpdatedDetail(TimeSpan.FromMinutes(1));
@@ -1459,9 +1466,9 @@ internal partial class Program
         }
         foreach (var locale in new[] { "zh-CN", "en" })
         {
-            foreach (var dpi in new[] { 96, 144, 192 })
+            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 144, 192 })
             {
-                foreach (var scenario in scenarios)
+                foreach (var scenario in smoke ? scenarios.Take(1) : scenarios)
                 {
                     using var popover = new QuotaPopoverForm();
                     using var bitmap = popover.RenderForTest(

@@ -2,7 +2,8 @@
 
 param(
   [string] $BundledPluginPackagePath,
-  [string] $ReleaseDirectory
+  [string] $ReleaseDirectory,
+  [switch] $ReuseCachedPlugin
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,7 +39,9 @@ $zipStage = Join-Path $stagingRoot "ZGSTokenBar-Portable-v$version.zip"
 $checksumsStage = Join-Path $stagingRoot "ZGSTokenBar-v$version-SHA256.txt"
 $cliOutputStage = Join-Path $stagingRoot ".zgstokenbar-cli-v$version"
 $artifactsPath = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) "zgstokenbar-dist-$([Guid]::NewGuid().ToString('N'))"))
+$cliArtifactsPath = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) "zgstokenbar-dist-cli-$([Guid]::NewGuid().ToString('N'))"))
 $bundledPluginPackage = Join-Path $artifactsPath "ZGSTokenBar.Plugin.AiGatewayObserver-v$pluginVersion.zgsplugin"
+$reuseCachedPluginEnabled = $ReuseCachedPlugin.IsPresent -or [string]::Equals($env:ZTB_REUSE_PLUGIN_CACHE, '1', [System.StringComparison]::Ordinal)
 $releasePrefix = $release.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
 $requireSignature = [string]::Equals($env:ZTB_REQUIRE_SIGNATURE, '1', [System.StringComparison]::Ordinal)
 
@@ -159,15 +162,76 @@ if (-not $stagingRoot.StartsWith($releasePrefix, [System.StringComparison]::Ordi
   throw "Staging path escaped the release directory: $stagingRoot"
 }
 
+function Get-PluginSourceFingerprint([string] $RepoRoot) {
+  $roots = @(
+    (Join-Path $RepoRoot 'src\ProcessPlugins\ZGSTokenBar.Plugin.AiGatewayObserver'),
+    (Join-Path $RepoRoot 'src\ZGSTokenBar.PluginSdk')
+  )
+  $files = [System.Collections.Generic.List[string]]::new()
+  foreach ($dir in $roots) {
+    foreach ($file in @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/](bin|obj)[\\/]' })) {
+      $files.Add($file.FullName)
+    }
+  }
+  foreach ($extra in @(
+    (Join-Path $RepoRoot 'Directory.Build.props'),
+    (Join-Path $RepoRoot 'global.json'),
+    (Join-Path $RepoRoot 'scripts\build-ai-gateway-observer-plugin.ps1')
+  )) {
+    if (Test-Path -LiteralPath $extra -PathType Leaf) { $files.Add($extra) }
+  }
+  $sorted = $files | Sort-Object -Unique
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    foreach ($filePath in $sorted) {
+      $rel = [System.IO.Path]::GetRelativePath($RepoRoot, $filePath).Replace('\', '/')
+      $header = [System.Text.Encoding]::UTF8.GetBytes("$rel`n")
+      $null = $sha.TransformBlock($header, 0, $header.Length, $null, 0)
+      $bytes = [System.IO.File]::ReadAllBytes($filePath)
+      $null = $sha.TransformBlock($bytes, 0, $bytes.Length, $null, 0)
+    }
+    $null = $sha.TransformFinalBlock([byte[]]::new(0), 0, 0)
+    return ([System.BitConverter]::ToString($sha.Hash)).Replace('-', '').ToLowerInvariant().Substring(0, 16)
+  } finally {
+    $sha.Dispose()
+  }
+}
+
 New-Item -ItemType Directory -Path $release -Force | Out-Null
 Recover-StaleBackups
 New-Item -ItemType Directory -Path $stagingRoot | Out-Null
 New-Item -ItemType Directory -Path $artifactsPath | Out-Null
+New-Item -ItemType Directory -Path $cliArtifactsPath | Out-Null
 try {
 if ([string]::IsNullOrWhiteSpace($BundledPluginPackagePath)) {
-  & (Join-Path $root 'scripts\build-ai-gateway-observer-plugin.ps1') -OutputPath $bundledPluginPackage
-  if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+  $cachedPackagePath = $null
+  $cachedShaPath = $null
+  if ($reuseCachedPluginEnabled -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $fingerprint = Get-PluginSourceFingerprint $root
+    $cacheDir = Join-Path $env:LOCALAPPDATA 'ZGSTokenBar-build-cache'
+    $cachedPackagePath = Join-Path $cacheDir "ZGSTokenBar.Plugin.AiGatewayObserver-v$pluginVersion-$fingerprint.zgsplugin"
+    $cachedShaPath = "$cachedPackagePath.sha256"
+  }
+  if ($cachedPackagePath -and (Test-Path -LiteralPath $cachedPackagePath -PathType Leaf) -and (Test-Path -LiteralPath $cachedShaPath -PathType Leaf)) {
+    $expectedCachedSha = (Get-Content -Raw -LiteralPath $cachedShaPath).Trim()
+    if ([string]::Equals((Get-Sha256 $cachedPackagePath), $expectedCachedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+      Copy-Item -LiteralPath $cachedPackagePath -Destination $bundledPluginPackage
+    } else {
+      $cachedPackagePath = $null
+    }
+  }
+  if (-not (Test-Path -LiteralPath $bundledPluginPackage -PathType Leaf)) {
+    & (Join-Path $root 'scripts\build-ai-gateway-observer-plugin.ps1') -OutputPath $bundledPluginPackage
+    if ($LASTEXITCODE -ne 0) {
+      exit $LASTEXITCODE
+    }
+    if ($cachedPackagePath) {
+      New-Item -ItemType Directory -Path (Split-Path $cachedPackagePath) -Force | Out-Null
+      $tempCacheCopy = "$cachedPackagePath.$([Guid]::NewGuid().ToString('N')).tmp"
+      Copy-Item -LiteralPath $bundledPluginPackage -Destination $tempCacheCopy
+      Move-Item -LiteralPath $tempCacheCopy -Destination $cachedPackagePath -Force
+      [System.IO.File]::WriteAllText($cachedShaPath, (Get-Sha256 $bundledPluginPackage), [System.Text.UTF8Encoding]::new($false))
+    }
   }
 } else {
   $resolvedBundledPluginPackage = [System.IO.Path]::GetFullPath($BundledPluginPackagePath)
@@ -176,31 +240,46 @@ if ([string]::IsNullOrWhiteSpace($BundledPluginPackagePath)) {
   }
   Copy-Item -LiteralPath $resolvedBundledPluginPackage -Destination $bundledPluginPackage
 }
-dotnet publish $projectPath `
-  -c Release `
-  -r win-x64 `
-  --artifacts-path $artifactsPath `
-  "-p:BundledPluginPackage=$bundledPluginPackage" `
-  -o $outputStage
-if ($LASTEXITCODE -ne 0) {
-  exit $LASTEXITCODE
-}
-
-$publishedFiles = @(Get-ChildItem -LiteralPath $outputStage -File)
-if ($publishedFiles.Count -ne 1 -or $publishedFiles[0].Name -ne 'ZGSTokenBar.exe') {
-  throw "Expected a single portable executable, found: $($publishedFiles.Name -join ', ')"
-}
-$executable = $publishedFiles[0]
 
 try {
-  dotnet publish $cliProjectPath `
-    -c Release `
-    -r win-x64 `
-    --artifacts-path $artifactsPath `
-    -o $cliOutputStage
-  if ($LASTEXITCODE -ne 0) {
-    exit $LASTEXITCODE
+  $publishResults = @('app', 'cli') | ForEach-Object -ThrottleLimit 2 -Parallel {
+    if ($_ -eq 'app') {
+      $projectPath = $using:projectPath
+      $output = & dotnet publish $projectPath `
+        -c Release `
+        -r win-x64 `
+        --disable-build-servers `
+        --artifacts-path $using:artifactsPath `
+        "-p:BundledPluginPackage=$using:bundledPluginPackage" `
+        -o $using:outputStage 2>&1
+      [pscustomobject]@{ Target = 'app'; ExitCode = $LASTEXITCODE; Output = ($output -join [Environment]::NewLine) }
+    } else {
+      $cliProjectPath = $using:cliProjectPath
+      $output = & dotnet publish $cliProjectPath `
+        -c Release `
+        -r win-x64 `
+        --disable-build-servers `
+        --artifacts-path $using:cliArtifactsPath `
+        -o $using:cliOutputStage 2>&1
+      [pscustomobject]@{ Target = 'cli'; ExitCode = $LASTEXITCODE; Output = ($output -join [Environment]::NewLine) }
+    }
   }
+  foreach ($result in @($publishResults | Sort-Object Target)) {
+    if (-not [string]::IsNullOrWhiteSpace($result.Output)) {
+      Write-Output $result.Output
+    }
+  }
+  foreach ($result in $publishResults) {
+    if ($result.ExitCode -ne 0) {
+      exit $result.ExitCode
+    }
+  }
+
+  $publishedFiles = @(Get-ChildItem -LiteralPath $outputStage -File)
+  if ($publishedFiles.Count -ne 1 -or $publishedFiles[0].Name -ne 'ZGSTokenBar.exe') {
+    throw "Expected a single portable executable, found: $($publishedFiles.Name -join ', ')"
+  }
+  $executable = $publishedFiles[0]
 
   $cliFiles = @(Get-ChildItem -LiteralPath $cliOutputStage -File)
   if ($cliFiles.Count -ne 1 -or $cliFiles[0].Name -ne 'ZGSTokenBar.Cli.exe') {
@@ -319,6 +398,9 @@ $cliExecutable = Join-Path $output 'ZGSTokenBar.Cli.exe'
 } finally {
   if (Test-Path -LiteralPath $artifactsPath) {
     Remove-Item -LiteralPath $artifactsPath -Recurse -Force
+  }
+  if (Test-Path -LiteralPath $cliArtifactsPath) {
+    Remove-Item -LiteralPath $cliArtifactsPath -Recurse -Force
   }
   if (Test-Path -LiteralPath $stagingRoot) {
     Remove-Item -LiteralPath $stagingRoot -Recurse -Force
