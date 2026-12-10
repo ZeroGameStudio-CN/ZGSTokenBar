@@ -780,8 +780,11 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     {
         _available = false;
         var localQueueUnavailable = message.StartsWith("Router 监视进程在线", StringComparison.Ordinal);
-        _freshness.Text = localQueueUnavailable ? "队列暂不可用 · 状态未确认" : "连接中断 · 状态未确认";
-        _freshness.ForeColor = localQueueUnavailable ? Color.Goldenrod : Color.Salmon;
+        var timedOut = message.Contains("超时", StringComparison.Ordinal);
+        _freshness.Text = localQueueUnavailable ? "队列暂不可用 · 状态未确认"
+            : timedOut ? "响应超时 · 状态未确认"
+            : "连接中断 · 状态未确认";
+        _freshness.ForeColor = localQueueUnavailable || timedOut ? Color.Goldenrod : Color.Salmon;
         _headline.Text = "状态未确认"; _headline.Accent = RouterVisualPalette.State("warning"); _headline.Invalidate();
         if (_snapshot is { } snapshot) ApplyCurrentTasks(snapshot, fresh: false);
         if (!_queueReady)

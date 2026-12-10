@@ -35,6 +35,7 @@ internal static class RouterModuleTests
         WarmAllProjectsHistoryOpensAndPages();
         EditorWindowVisibilityAcrossBarAndPanel();
         LocalQueueUnavailable();
+        TimeoutStaysVisibleAndDistinctFromDisconnect();
         QueueBadgeDigits();
         QueueRefreshRecovery();
         OwnedFontScaling();
@@ -459,6 +460,38 @@ internal static class RouterModuleTests
                 "Local queue outage keeps the monitor-online explanation");
         }
         finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+    }
+
+    private static void TimeoutStaysVisibleAndDistinctFromDisconnect()
+    {
+        using var timeoutHandler = new Fixture { SimulateProjectsTimeout = true };
+        var plugin = new RouterPlugin(new RouterMonitorClient(timeoutHandler));
+        try
+        {
+            var timedOut = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
+            var state = timedOut.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.state");
+            Check(state.Value.Text == "响应超时" && state.Status == "unknown" && timedOut.Health.Code == PluginHealthCode.Unavailable,
+                "First-poll timeout keeps the Router card visible with an explicit timeout status");
+        }
+        finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+
+        using var refusedHandler = new Fixture { SimulateConnectionRefused = true };
+        var unseenPlugin = new RouterPlugin(new RouterMonitorClient(refusedHandler));
+        try
+        {
+            var refused = unseenPlugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
+            Check(refused.MiniCards.Count == 0 && refused.Health.Code == PluginHealthCode.Unavailable,
+                "First-poll connection refused keeps the Router card hidden when no monitor has ever been observed");
+        }
+        finally { unseenPlugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+
+        using var form = new RouterMonitorForm(new RouterMonitorClient(new Fixture()), observe: false, initialProject: Fixture.Project)
+        { ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        form.ApplyUnavailable("当前状态读取超时");
+        Check(form.FreshnessText == "响应超时 · 状态未确认", "Timeout freshness banner is distinct from a transport disconnect");
+        form.ApplyUnavailable("当前状态读取失败");
+        Check(form.FreshnessText == "连接中断 · 状态未确认", "Non-timeout failure retains the disconnect freshness banner");
+        form.Close();
     }
 
     private static void HistoryBuffer()
@@ -1393,10 +1426,11 @@ internal static class RouterModuleTests
         internal string? UnavailableProject, FirstSource;
         internal string Elapsed = "1:25";
         internal bool FailQueue, FailHistory, EmptyQueue, QueuePriorities;
-        internal bool LoseControlReply, OldApi, WrongProject, Stale, Oversized, Empty, NativeError, PreflightRefusal, LocalQueueUnavailable;
+        internal bool LoseControlReply, OldApi, WrongProject, Stale, Oversized, Empty, NativeError, PreflightRefusal, LocalQueueUnavailable, SimulateProjectsTimeout, SimulateConnectionRefused;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Routes.Add(request.RequestUri!);
+            if (SimulateConnectionRefused) throw new HttpRequestException("Synthetic connection refused");
             if (request.Method == HttpMethod.Post)
             {
                 Posts++;
@@ -1420,6 +1454,7 @@ internal static class RouterModuleTests
             if (LocalQueueUnavailable && route is "/api/projects" or "/api/view")
                 return new(HttpStatusCode.ServiceUnavailable)
                 { Content = new StringContent(JsonSerializer.Serialize(new { error = route == "/api/projects" ? "Local projects unavailable" : "Local queue unavailable" }), Encoding.UTF8, "application/json") };
+            if (SimulateProjectsTimeout && route == "/api/projects") throw new TaskCanceledException("Synthetic read timeout");
             if (route == "/api/projects" && ProjectCatalog is { } catalog) return Json(catalog);
             if (route == "/api/projects") return Json(new[] { new { key = Project, name = "POB", pending = 41, recorded = 1000 }, new { key = new string('a', 64), name = "Temporary_Long_Project_Name", pending = 0, recorded = 1 }, new { key = new string('f', 64), name = "POB_Manual", pending = 0, recorded = 10 }, new { key = new string('e', 64), name = "ZGSProject_5", pending = 2, recorded = 100 } });
             var selectedProject = request.RequestUri.Query.Split('&').FirstOrDefault(part => part.TrimStart('?').StartsWith("project="))?.Split('=', 2)[1] ?? Project;
