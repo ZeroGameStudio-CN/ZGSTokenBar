@@ -1,24 +1,32 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
+
+const buildProps = readFileSync('Directory.Build.props', 'utf8');
+const productVersion = buildProps.match(/<ZGSTokenBarVersion>([^<]+)<\/ZGSTokenBarVersion>/)?.[1]?.trim();
+if (!productVersion) {
+  console.error('Directory.Build.props does not define ZGSTokenBarVersion.');
+  process.exit(1);
+}
 
 const testFiles = readdirSync('scripts')
   .filter(file => file.endsWith('.test.mjs'))
   .sort()
   .map(file => `scripts/${file}`);
+const cleanupTestFiles = testFiles.filter(file => file.includes('cleanup'));
+const fastTestFiles = testFiles.filter(file => !file.includes('cleanup'));
 
 const artifactsPath = mkdtempSync(join(tmpdir(), 'zgstokenbar-verify-'));
-const appOutput = join(artifactsPath, 'app-publish');
-const cliOutput = join(artifactsPath, 'cli-publish');
+const providerArtifactsPath = join(artifactsPath, 'provider-tests');
+const portableOutput = join(artifactsPath, 'portable-release');
+const cliOutput = join(portableOutput, `ZGSTokenBar-v${productVersion}`);
 const acceptanceOutput = join(artifactsPath, 'plugin-acceptance');
 const retiredCommandsOutput = join(artifactsPath, 'retired-commands');
 const captureOutput = join(artifactsPath, 'mini-captures');
 const pluginPackage = join(artifactsPath, 'ZGSTokenBar.Plugin.AiGatewayObserver.zgsplugin');
-const portableOutput = join(artifactsPath, 'portable-release');
-const pluginShaPlaceholder = '__ZGSTOKENBAR_PLUGIN_SHA256__';
 let artifactsRemoved = false;
 
 function removeArtifacts() {
@@ -31,133 +39,186 @@ function removeArtifacts() {
   }
 }
 
-const commands = [
-  ['node', ['scripts/graduation-static-checks.mjs']],
-  ['node', ['scripts/generate-builtin-plugin-registry.mjs', '--check']],
-  // The cleanup fixtures start many native git/pwsh processes; serialize files to avoid launch contention.
-  ['node', ['--test', '--test-concurrency=1', ...testFiles]],
-  ['dotnet', [
-    'run',
-    '--project', 'tests/ZGSTokenBar.ProviderTests/ZGSTokenBar.ProviderTests.csproj',
-    '-c', 'Release',
-    '--disable-build-servers',
-  ]],
-  ['pwsh', [
-    '-NoProfile',
-    '-File', 'scripts/build-ai-gateway-observer-plugin.ps1',
-    '-OutputPath', pluginPackage,
-  ]],
-  ['pwsh', [
-    '-NoProfile',
-    '-File', 'scripts/build-native-portable.ps1',
-    '-BundledPluginPackagePath', pluginPackage,
-    '-ReleaseDirectory', portableOutput,
-  ]],
-  ['dotnet', [
-    'run',
-    '--project', 'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
-    '-c', 'Release',
-    '--artifacts-path', artifactsPath,
-    '--disable-build-servers',
-  ]],
-  ['dotnet', [
-    'run',
-    '--project', 'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
-    '-c', 'Release',
-    '--artifacts-path', artifactsPath,
-    '--disable-build-servers',
-    '--', '--settings-layout-regressions',
-  ]],
-  ['dotnet', [
-    'run',
-    '--project', 'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
-    '-c', 'Release',
-    '--artifacts-path', artifactsPath,
-    '--disable-build-servers',
-    '--', '--native-window-lifecycle',
-  ]],
-  ['dotnet', [
-    'run',
-    '--project', 'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
-    '-c', 'Release',
-    '--artifacts-path', artifactsPath,
-    '--disable-build-servers',
-    '--', '--ai-gateway-plugin-package', pluginPackage, pluginShaPlaceholder,
-  ]],
-  ['dotnet', [
-    'publish',
-    'src/ZGSTokenBar.App/ZGSTokenBar.App.csproj',
-    '-c', 'Release',
-    '-r', 'win-x64',
-    '--self-contained', 'true',
-    '-o', appOutput,
-    '--artifacts-path', artifactsPath,
-    '--disable-build-servers',
-    `-p:BundledPluginPackage=${pluginPackage}`,
-  ]],
-  ['dotnet', [
-    'publish',
-    'tools/ZGSTokenBar.Cli/ZGSTokenBar.Cli.csproj',
-    '-c', 'Release',
-    '-r', 'win-x64',
-    '--self-contained', 'true',
-    '-o', cliOutput,
-    '--artifacts-path', artifactsPath,
-    '--disable-build-servers',
-  ]],
-  [join(cliOutput, 'ZGSTokenBar.Cli.exe'), [
-    '--json', 'acceptance', 'run', '--isolated', '--artifacts', acceptanceOutput,
-  ]],
-  ['node', [
-    'scripts/retired-commands-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), retiredCommandsOutput,
-  ]],
-  ['node', [
-    'scripts/codex-accounts-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'codex-account-cli'),
-  ]],
-  ['dotnet', [
-    'run',
-    '--project', 'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
-    '-c', 'Release',
-    '--artifacts-path', artifactsPath,
-    '--disable-build-servers',
-    '--', '--taskbar-mini-captures', captureOutput,
-  ]],
-  ['git', ['diff', '--check']],
-  ['git', ['diff', '--cached', '--check']],
+function formatDuration(ms) {
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds.toFixed(1)}s`;
+  const minutes = Math.floor(seconds / 60);
+  const remainder = (seconds % 60).toFixed(1);
+  return `${minutes}m ${remainder}s`;
+}
+
+function runCommand(command, args, { buffered = false } = {}) {
+  const startedAt = Date.now();
+  const label = `${command} ${args.join(' ')}`;
+  if (!buffered) {
+    console.log(`\n> ${label}`);
+  }
+
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
+    const chunks = [];
+    if (buffered) {
+      child.stdout.on('data', chunk => chunks.push({ stream: 'stdout', chunk }));
+      child.stderr.on('data', chunk => chunks.push({ stream: 'stderr', chunk }));
+    }
+
+    let settled = false;
+    const finish = (code, errorMessage = null) => {
+      if (settled) return;
+      settled = true;
+      const elapsed = formatDuration(Date.now() - startedAt);
+      if (buffered) {
+        console.log(`\n> ${label} (${elapsed})`);
+        for (const entry of chunks) {
+          (entry.stream === 'stderr' ? process.stderr : process.stdout).write(entry.chunk);
+        }
+      } else {
+        console.log(`  [${elapsed}]`);
+      }
+      if (errorMessage) {
+        console.error(errorMessage);
+      }
+      resolve(code);
+    };
+
+    child.on('error', error => finish(1, error.message));
+    child.on('close', (code, signal) => {
+      if (signal) {
+        finish(1, `Command terminated by signal ${signal}: ${label}`);
+      } else {
+        finish(code ?? 1);
+      }
+    });
+  });
+}
+
+async function runChain(steps, options) {
+  for (const [command, args] of steps) {
+    const code = await runCommand(command, args, options);
+    if (code !== 0) return code;
+  }
+  return 0;
+}
+
+async function runParallel(tasks) {
+  const codes = await Promise.all(tasks.map(task => task()));
+  return codes.find(code => code !== 0) ?? 0;
+}
+
+const testsRunPrefix = [
+  'run',
+  '--no-build',
+  '--project', 'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
+  '-c', 'Release',
+  '--artifacts-path', artifactsPath,
+  '--disable-build-servers',
 ];
 
+const gateStartedAt = Date.now();
 let failureCode = 0;
 try {
-  for (const [command, args] of commands) {
-    const resolvedArgs = args.map((argument) => argument === pluginShaPlaceholder
-      ? createHash('sha256').update(readFileSync(pluginPackage)).digest('hex')
-      : argument);
-    console.log(`\n> ${command} ${resolvedArgs.join(' ')}`);
-    const result = spawnSync(command, resolvedArgs, { stdio: 'inherit' });
-    if (result.error) {
-      console.error(result.error.message);
+  // Phase 0: instant fail-fast on static checks, plugin registry, and fast Node contract tests.
+  failureCode = await runParallel([
+    () => runCommand('node', ['scripts/graduation-static-checks.mjs'], { buffered: true }),
+    () => runCommand('node', ['scripts/generate-builtin-plugin-registry.mjs', '--check'], { buffered: true }),
+    () => runCommand('node', ['--test', ...fastTestFiles], { buffered: true }),
+  ]);
+
+  // Phase 1: build main test suite once, run isolated ProviderTests, and build the process plugin package in parallel.
+  if (failureCode === 0) {
+    failureCode = await runParallel([
+      () => runCommand('dotnet', [
+        'build',
+        'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
+        '-c', 'Release',
+        '--artifacts-path', artifactsPath,
+        '--disable-build-servers',
+      ], { buffered: true }),
+      () => runCommand('dotnet', [
+        'run',
+        '--project', 'tests/ZGSTokenBar.ProviderTests/ZGSTokenBar.ProviderTests.csproj',
+        '-c', 'Release',
+        '--artifacts-path', providerArtifactsPath,
+        '--disable-build-servers',
+      ], { buffered: true }),
+      () => runCommand('pwsh', [
+        '-NoProfile',
+        '-File', 'scripts/build-ai-gateway-observer-plugin.ps1',
+        '-OutputPath', pluginPackage,
+      ], { buffered: true }),
+    ]);
+  }
+
+  // Phase 2: run the default .NET suite solo so allocation and timing assertions see minimal background load.
+  if (failureCode === 0) {
+    failureCode = await runCommand('dotnet', testsRunPrefix);
+  }
+
+  // Phase 3: build the portable App single-file + NativeAOT CLI package while running the secondary .NET suites with --no-build.
+  if (failureCode === 0) {
+    const pluginSha256 = createHash('sha256').update(readFileSync(pluginPackage)).digest('hex');
+    failureCode = await runParallel([
+      () => runCommand('pwsh', [
+        '-NoProfile',
+        '-File', 'scripts/build-native-portable.ps1',
+        '-BundledPluginPackagePath', pluginPackage,
+        '-ReleaseDirectory', portableOutput,
+      ], { buffered: true }),
+      () => runChain([
+        ['dotnet', [...testsRunPrefix, '--', '--settings-layout-regressions']],
+        ['dotnet', [...testsRunPrefix, '--', '--native-window-lifecycle']],
+        ['dotnet', [...testsRunPrefix, '--', '--ai-gateway-plugin-package', pluginPackage, pluginSha256]],
+        ['dotnet', [...testsRunPrefix, '--', '--taskbar-mini-captures', captureOutput]],
+      ], { buffered: true }),
+    ]);
+  }
+
+  // Verify the single-file portable package produced by build-native-portable.ps1 before running CLI acceptance against it.
+  if (failureCode === 0) {
+    const expectedPortableFiles = ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'ZGSTokenBar.Cli.exe', 'ZGSTokenBar.exe'];
+    const actualPortableFiles = existsSync(cliOutput) ? readdirSync(cliOutput).sort() : [];
+    const expectedZip = join(portableOutput, `ZGSTokenBar-Portable-v${productVersion}.zip`);
+    const expectedChecksums = join(portableOutput, `ZGSTokenBar-v${productVersion}-SHA256.txt`);
+    if (actualPortableFiles.length !== expectedPortableFiles.length
+        || expectedPortableFiles.some((file, index) => actualPortableFiles[index] !== file)) {
+      console.error(`Portable package layout mismatch: ${actualPortableFiles.join(', ')}`);
       failureCode = 1;
-      break;
-    }
-    if (result.status !== 0) {
-      failureCode = result.status ?? 1;
-      break;
+    } else if (!existsSync(expectedZip) || !existsSync(expectedChecksums)) {
+      console.error(`Missing portable archive or checksum file in ${portableOutput}`);
+      failureCode = 1;
     }
   }
+
+  // Phase 4: run shipped CLI acceptance suites alongside serialized cleanup fixture tests (no NativeAOT CPU contention).
   if (failureCode === 0) {
-    const appFiles = readdirSync(appOutput).sort();
-    const cliFiles = readdirSync(cliOutput).sort();
-    if (appFiles.length !== 1 || appFiles[0] !== 'ZGSTokenBar.exe') {
-      console.error(`App publish is not single-file: ${appFiles.join(', ')}`);
-      failureCode = 1;
-    } else if (cliFiles.length !== 1 || cliFiles[0] !== 'ZGSTokenBar.Cli.exe') {
-      console.error(`CLI publish is not one NativeAOT executable: ${cliFiles.join(', ')}`);
-      failureCode = 1;
+    const phase4Tasks = [
+      () => runCommand(join(cliOutput, 'ZGSTokenBar.Cli.exe'), [
+        '--json', 'acceptance', 'run', '--isolated', '--artifacts', acceptanceOutput,
+      ], { buffered: true }),
+      () => runCommand('node', [
+        'scripts/retired-commands-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), retiredCommandsOutput,
+      ], { buffered: true }),
+      () => runCommand('node', [
+        'scripts/codex-accounts-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'codex-account-cli'),
+      ], { buffered: true }),
+    ];
+    if (cleanupTestFiles.length > 0) {
+      // The cleanup fixtures start many native git/pwsh processes; serialize files to avoid launch contention.
+      phase4Tasks.push(() => runCommand('node', ['--test', '--test-concurrency=1', ...cleanupTestFiles], { buffered: true }));
     }
+    failureCode = await runParallel(phase4Tasks);
+  }
+
+  // Phase 5: verify working tree and index whitespace hygiene after all checks finish.
+  if (failureCode === 0) {
+    failureCode = await runChain([
+      ['git', ['diff', '--check']],
+      ['git', ['diff', '--cached', '--check']],
+    ]);
   }
 } finally {
   removeArtifacts();
 }
 
 if (failureCode !== 0) process.exit(failureCode);
-console.log('\nZGSTokenBar graduation gate passed');
+console.log(`\nZGSTokenBar graduation gate passed (${formatDuration(Date.now() - gateStartedAt)})`);

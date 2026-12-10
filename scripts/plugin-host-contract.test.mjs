@@ -17,6 +17,7 @@ const processHost = [
   read('src/ZGSTokenBar.Host/ProcessPluginRuntime.cs'),
 ].join('\n');
 const builtinsProject = read('src/ZGSTokenBar.Builtins/ZGSTokenBar.Builtins.csproj');
+const packaging = read('scripts/build-native-portable.ps1');
 const graduationGate = read('scripts/graduation-gate.mjs');
 
 test('plugin host has generated built-ins and no reflection loading', () => {
@@ -80,7 +81,9 @@ test('plugin extension contract is schema-backed and registry input is open-ende
   assert.doesNotThrow(() => JSON.parse(read('schemas/plugin-manifest.v1.json')));
   assert.doesNotThrow(() => JSON.parse(read('schemas/local-api.v1.json')));
   assert.match(builtinsProject, /\.\.\\Plugins\\\*\\\*\.csproj/);
-  assert.match(graduationGate, /\['dotnet', \[[\s\S]*?'publish'/);
+  assert.match(graduationGate, /'scripts\/build-native-portable\.ps1'/);
+  assert.match(packaging, /dotnet publish \$projectPath/);
+  assert.match(packaging, /dotnet publish \$cliProjectPath/);
   assert.match(graduationGate, /'acceptance', 'run', '--isolated'/);
   assert.match(graduationGate, /--taskbar-mini-captures/);
 });
