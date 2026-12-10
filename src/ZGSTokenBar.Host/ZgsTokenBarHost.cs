@@ -1010,7 +1010,7 @@ public sealed class ZgsTokenBarHost : IAsyncDisposable
 
     private async ValueTask<JsonElement> DockAccountDisplayAsync(JsonElement? parameters, CancellationToken cancellationToken)
     {
-        EnsureFields(parameters, ["visibleTiers", "openOverflow"]);
+        EnsureFields(parameters, ["visibleTiers", "openOverflow", "provider"]);
         DockAccountDisplayRequest request;
         try { request = parameters?.Deserialize(ApiJsonContext.Default.DockAccountDisplayRequest) ?? new(); }
         catch (JsonException) { throw new HostCommandException("invalid_arguments", "Invalid dock account options."); }

@@ -19,6 +19,15 @@ internal sealed partial class BarForm
         Invalidate();
     }
 
+    private bool IsDockItemVisible(GlassItem item)
+    {
+        if (_hiddenDockItems.Contains(item.Id) || _hiddenDockItems.Contains(item.Ring.ProviderId)) return false;
+        if (item.Card is { Provider: ProviderKind.Codex, IsService: false } codex)
+            return _codexDockVisibleTiers.Contains(CodexDockTierFilter.Category(codex.Badge));
+        return item.Ring.ProviderId != UsageProviderIds.Antigravity
+            || _antigravityDockVisibleTiers.Contains(AntigravityDockTierFilter.Category(item.Card?.Badge));
+    }
+
     /// <summary>Every dock ring (hidden ones included), in dock order, for the show/hide list.</summary>
     internal IReadOnlyList<DockVisibilityEntry> DockVisibilityEntries() => BuildGlassItems()
         .Select(item => new DockVisibilityEntry(

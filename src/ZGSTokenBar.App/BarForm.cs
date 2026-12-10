@@ -204,6 +204,7 @@ internal sealed partial class BarForm : Form
         _showSystemMetrics = settings.IsPluginEnabled("zgstokenbar.metrics.system", true);
         _glassMaxRings = NormalizeGlassMax(settings.GlassDockMaxRings);
         _codexDockVisibleTiers = CodexDockTierFilter.Normalize(settings.CodexDockVisibleTiers).ToHashSet(StringComparer.Ordinal);
+        _antigravityDockVisibleTiers = AntigravityDockTierFilter.Normalize(settings.AntigravityDockVisibleTiers).ToHashSet(StringComparer.Ordinal);
         _hiddenDockItems = new HashSet<string>(AppSettings.CopyHiddenDockItems(settings.HiddenDockItems), StringComparer.Ordinal);
         _dockRingWindowMode = DockRingWindowPolicy.NormalizeMode(settings.DockRingWindowMode);
         _dockRingProviderWindowModes = AppSettings.CopyDockRingProviderWindowModes(settings.DockRingProviderWindowModes);
@@ -725,6 +726,9 @@ internal sealed partial class BarForm : Form
         var previousMiniAreaOrder = _miniAreaOrder;
         var previousShowSystemMetrics = _showSystemMetrics;
         SetDockBlockOrder(settings.DockBlockOrder);
+        var antigravityTiers = AntigravityDockTierFilter.Normalize(settings.AntigravityDockVisibleTiers).ToHashSet(StringComparer.Ordinal);
+        var antigravityTiersChanged = !_antigravityDockVisibleTiers.SetEquals(antigravityTiers);
+        _antigravityDockVisibleTiers = antigravityTiers;
         _codexDockVisibleTiers = CodexDockTierFilter.Normalize(settings.CodexDockVisibleTiers).ToHashSet(StringComparer.Ordinal);
         _miniAreaLayouts = AppSettings.CopyMiniAreaLayouts(settings.MiniAreaLayouts);
         _miniAreaOrder = AppSettings.CopyMiniAreaOrder(settings.MiniAreaOrder);
@@ -748,7 +752,7 @@ internal sealed partial class BarForm : Form
             _taskbarDocked = settings.TaskbarDocked;
         }
         var dockStateChanged = previousDocked != _taskbarDocked;
-        if (dockStateChanged
+        if (dockStateChanged || antigravityTiersChanged
             || !MiniAreaLayoutsEqual(previousMiniAreaLayouts, _miniAreaLayouts)
             || !previousMiniAreaOrder.SequenceEqual(_miniAreaOrder, StringComparer.Ordinal)
             || previousShowSystemMetrics != _showSystemMetrics)

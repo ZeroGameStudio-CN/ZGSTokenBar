@@ -420,24 +420,38 @@ internal sealed partial class QuotaApplicationContext
     public ValueTask<DockAccountDisplay> ConfigureAccountDisplayAsync(DockAccountDisplayRequest request, CancellationToken cancellationToken) =>
         new(InvokeOnUiAsync(() =>
         {
+            var previous = request.Provider switch
+            {
+                null or "codex" => _settings.CodexDockVisibleTiers,
+                "antigravity" => _settings.AntigravityDockVisibleTiers,
+                _ => throw new HostCommandException("invalid_arguments", "Choose Codex or Antigravity."),
+            };
+            var antigravity = request.Provider == "antigravity";
+            var visibleTiers = previous;
             if (request.VisibleTiers is { } tiers)
             {
-                var normalized = CodexDockTierFilter.Normalize(tiers);
-                if (normalized.Length != tiers.Length) throw new HostCommandException("invalid_arguments", "Unknown or repeated Codex tier.");
-                var previous = _settings.CodexDockVisibleTiers;
-                if (!normalized.SequenceEqual(previous))
+                visibleTiers = antigravity ? AntigravityDockTierFilter.Normalize(tiers) : CodexDockTierFilter.Normalize(tiers);
+                if (visibleTiers.Length != tiers.Length)
+                    throw new HostCommandException("invalid_arguments", "Unknown or repeated subscription tier.");
+                if (!visibleTiers.SequenceEqual(previous))
                 {
-                    _settings.CodexDockVisibleTiers = normalized;
+                    SetTiers(visibleTiers);
                     if (!TrySaveSettings(_settings))
                     {
-                        _settings.CodexDockVisibleTiers = previous;
-                        throw new HostCommandException("settings_write_failed", "Could not save Codex display tiers.");
+                        SetTiers(previous);
+                        throw new HostCommandException("settings_write_failed", "Could not save display tiers.");
                     }
                     _bar.ApplySettings(_settings);
                 }
             }
             var overflow = _bar.ConfigureGlassOverflow(request.OpenOverflow);
-            return new DockAccountDisplay(_settings.CodexDockVisibleTiers.ToArray(), overflow.Mode, overflow.Hidden);
+            return new DockAccountDisplay(visibleTiers.ToArray(), overflow.Mode, overflow.Hidden) { Provider = request.Provider };
+
+            void SetTiers(string[] next)
+            {
+                if (antigravity) _settings.AntigravityDockVisibleTiers = next;
+                else _settings.CodexDockVisibleTiers = next;
+            }
         }, cancellationToken));
 
     public async ValueTask<CodexAccountsResult> ManageCodexAccountsAsync(CodexAccountsRequest request, CancellationToken cancellationToken)

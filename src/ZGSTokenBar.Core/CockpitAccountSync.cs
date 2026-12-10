@@ -116,12 +116,19 @@ public sealed class CockpitAccountSync
     public UsageBoard MergeUsage(UsageBoard board, Func<string, bool> enabled, DateTimeOffset now)
     {
         if (Volatile.Read(ref _saved) is not { } saved) return board;
+        var providers = board.Providers.ToArray();
         var incoming = new List<UsageProviderSnapshot>();
         foreach (var group in saved.Platforms)
         {
             if (UsageParsers.CockpitUsageProvider(group.Id) is not { } providerId || !enabled(providerId)
                 || ProviderCatalog.Find(providerId) is not { } definition) continue;
-            var local = board.Providers.FirstOrDefault(provider => provider.ProviderId == providerId)?.Accounts ?? [];
+            var index = Array.FindIndex(providers, provider => provider.ProviderId == providerId);
+            var local = index >= 0 ? providers[index].Accounts : [];
+            if (providerId == UsageProviderIds.Antigravity && index >= 0)
+            {
+                local = local.Select(account => WithAntigravityPlan(account, group.Accounts)).ToArray();
+                providers[index] = providers[index] with { Accounts = local };
+            }
             var known = local.Where(account => account.SourceKind != "probe")
                 .Select(account => AppSettingsStore.HashUsageIdentity(account.Label))
                 .OfType<string>()
@@ -132,7 +139,16 @@ public sealed class CockpitAccountSync
                 .ToArray();
             incoming.Add(UsageProviderEngine.Snapshot(definition, accounts));
         }
-        return UsageProviderEngine.Merge(board, incoming);
+        return UsageProviderEngine.Merge(new(providers), incoming);
+    }
+
+    private static UsageAccountSnapshot WithAntigravityPlan(UsageAccountSnapshot local, CockpitSavedAccount[] accounts)
+    {
+        if (!string.IsNullOrWhiteSpace(local.Plan) || local.SourceKind is "probe" or SourceKind
+            || !local.Label.Contains('@') || AppSettingsStore.HashUsageIdentity(local.Label) is not { } identity) return local;
+        // The live reading owns quota. Borrow the roster's tier only for a unique match on the signed-in email.
+        var matches = accounts.Where(account => account.IdentityHash == identity).Take(2).ToArray();
+        return matches is [{ Plan: { Length: > 0 } plan }] ? local with { Plan = plan } : local;
     }
 
     private async Task<string[]> ReadPlatformsAsync(CancellationToken token)

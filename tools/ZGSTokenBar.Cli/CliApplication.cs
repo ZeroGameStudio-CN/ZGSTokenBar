@@ -306,6 +306,7 @@ internal static partial class CliApplication
 
     private static async Task<int> MiniCommandAsync(string[] commandArgs, CliArguments options)
     {
+        if (Subcommand(commandArgs, "status") == "tiers") return await MiniTiersAsync(commandArgs[1..], options);
         if (options.Profile == "headless")
         {
             CliOutput.Write(options.Json, "mini", null,

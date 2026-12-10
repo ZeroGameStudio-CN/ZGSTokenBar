@@ -159,6 +159,7 @@ internal sealed partial class QuotaApplicationContext
         {
             if (_quitting || dialog.DialogResult != DialogResult.OK || dialog.ResultSettings is null) return;
             if (!dialog.CodexTiersEdited) dialog.ResultSettings.CodexDockVisibleTiers = _settings.CodexDockVisibleTiers.ToArray();
+            if (!dialog.AntigravityTiersEdited) dialog.ResultSettings.AntigravityDockVisibleTiers = _settings.AntigravityDockVisibleTiers.ToArray();
             ApplySavedSettings(dialog.ResultSettings, preserveDockRingWindowMode: !dialog.DockRingWindowModeEdited);
         }
         finally

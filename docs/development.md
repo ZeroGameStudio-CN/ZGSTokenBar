@@ -349,7 +349,7 @@ The same sync follows supported Codex subscriptions using the existing `codex-ac
 
 For JSON backups, repeat `--file` with `codex-accounts preview` or `codex-accounts import`. The import accepts repeated `--id` or an explicit `--all`. Use `codex-accounts list` to read saved choices, `codex-accounts quota` to read quota windows and sample times, and `codex-accounts remove --id <id>` to remove a saved choice. List results include `nextOffset` for pagination. The desktop profile uses the live app's data directory and schedules a refresh after changing a selection. Put `--profile headless` before the command to use the local store offline. `codex-accounts open` opens the account picker, and `window inspect --json` reports `codexImportVisible`.
 
-Use `codex-accounts tiers` to read the desktop display filter and `codex-accounts tiers --set free,plus,pro,other` to set it. `mini overflow status|expand|collapse` controls the same +N display as the taskbar, including expansion beside a tight row.
+Use `mini tiers antigravity --json` to read the AGY display filter and `mini tiers antigravity --set ultra --json` to show only Ultra in the taskbar and +N. AGY supports `free,pro,ultra,other`. Use `mini tiers codex` or `codex-accounts tiers` for Codex (`free,plus,pro,other`). Both accept `--set all` and `--set none`. `mini overflow status|expand|collapse` controls the +N display, including expansion beside a tight row.
 
 Delegation skills and their policy, prices and installation belong entirely to
 their external source repositories. TokenBar has no skill discovery, status UI,

@@ -26,7 +26,21 @@ internal static class CodexTierFilterTests
             Check(legacy.CodexDockVisibleTiers.Length == 0, "Explicit empty selection remains empty.");
             Check(CodexDockTierFilter.Category("ChatGPT-Pro") == "pro" && CodexDockTierFilter.Category("Free") == "free"
                 && CodexDockTierFilter.Category("business") == "other" && CodexDockTierFilter.Category(null) == "other", "Unknown plans are not guessed as paid tiers.");
-            foreach (var dpi in new[] { 96, 144, 192 }) { Rendering(dpi, captures); SettingsUi(dpi, captures); }
+            Check(legacy.AntigravityDockVisibleTiers.SequenceEqual(AntigravityDockTierFilter.All), "Old settings show all AGY tiers.");
+            legacy.AntigravityDockVisibleTiers = [" ULTRA ", "ultra"]; legacy.Normalize();
+            Check(legacy.AntigravityDockVisibleTiers.SequenceEqual(["ultra"])
+                && JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(legacy))!.AntigravityDockVisibleTiers.SequenceEqual(["ultra"]),
+                "AGY tier selections normalize and round-trip.");
+            Check(AntigravityDockTierFilter.Category("Google AI Ultra") == "ultra"
+                && AntigravityDockTierFilter.Category("g1-pro-tier") == "pro"
+                && AntigravityDockTierFilter.Category("Argon Pro") == "other",
+                "AGY classification uses known subscription names and IDs.");
+            foreach (var dpi in new[] { 96, 144, 192 })
+            {
+                Rendering(dpi, captures);
+                AntigravityRendering(dpi);
+                SettingsUi(dpi, captures);
+            }
         }
         finally { SynchronizationContext.SetSynchronizationContext(context); }
     }
@@ -74,6 +88,41 @@ internal static class CodexTierFilterTests
         }
     }
 
+    private static void AntigravityRendering(int dpi)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var definition = ProviderCatalog.Find(UsageProviderIds.Antigravity)!;
+        using var bar = new BarForm(new AppSettings { EnableAnimations = false }, new QuotaSnapshot([], [], now),
+            renderOnly: true, renderDpi: dpi);
+        UsageAccountSnapshot Account(string id, string? plan, string source) => new(id, id, plan, source,
+            [new("7d", "7d", 25, now.AddDays(2), TimeSpan.FromDays(7))], null, null, [],
+            UsageFreshness.Current, now, null);
+        var provider = UsageProviderEngine.Snapshot(definition,
+            [Account("Pro fixture", "g1-pro-tier", "agy-cli"), Account("Ultra fixture", "g1-ultra-tier", CockpitAccountSync.SourceKind),
+                Account("Unknown fixture", null, CockpitAccountSync.SourceKind)]);
+        var board = new UsageBoard([provider]);
+        bar.SetUsageBoard(board);
+        bar.SetPluginMiniCards([new(definition.Id, definition.DisplayName, UsageProjection.MiniCard(provider, true), new Dictionary<string, string>())]);
+        bar.SetUsageProviderActivity(definition.Id, true);
+        Check(bar.DockAccountCounts()[definition.Id] == 3 && bar.ConfigureGlassOverflow(null).Hidden == 2,
+            "AGY shows all tiers by default, including idle accounts in +N.");
+        var settings = new AppSettings { EnableAnimations = false, AntigravityDockVisibleTiers = ["ultra"] };
+        bar.ApplySettings(settings);
+        Check(bar.DockAccountCounts()[definition.Id] == 1 && bar.ConfigureGlassOverflow(null).Hidden == 1,
+            "Only the idle Ultra account remains in +N.");
+        bar.SetGlassExpandedForAcceptance(true);
+        var plan = (GlassDockPlan)typeof(BarForm).GetMethod("CurrentGlassPlan", Instance)!.Invoke(bar, null)!;
+        Check(plan.Visible.Select(ring => ring.AccountLabel).SequenceEqual(["Ultra fixture"])
+            && bar.DockVisibilityEntries().Count == 3 && board.AccountCount == 3,
+            "Expansion respects the tier setting and the account list retains all entries.");
+        bar.SetHiddenDockItems([bar.DockVisibilityEntries().Single(entry => entry.Detail == "Ultra fixture").Id]);
+        Check(!bar.DockAccountCounts().ContainsKey(definition.Id), "The manual hide still applies to Ultra.");
+        settings.AntigravityDockVisibleTiers = [];
+        bar.ApplySettings(settings);
+        Check(!bar.DockAccountCounts().ContainsKey(definition.Id) && bar.ConfigureGlassOverflow(null).Hidden == 0,
+            "An explicit empty AGY selection hides every AGY account.");
+    }
+
     private static void SettingsUi(int dpi, string? captures)
     {
         using var form = new SettingsForm(new AppSettings { Locale = "zh-CN" }, dpi, renderOnly: true,
@@ -82,15 +131,26 @@ internal static class CodexTierFilterTests
         bool Checked(object toggle) => (bool)toggle.GetType().GetProperty("Checked")!.GetValue(toggle)!;
         Check(toggles.Count == 4 && toggles.Values.Cast<object>().All(Checked), "The UI defaults to all four checked tiers.");
         toggles["free"]!.GetType().GetProperty("Checked")!.SetValue(toggles["free"], false);
+        var agy = (IDictionary)typeof(SettingsForm).GetField("_antigravityTierToggles", Instance)!.GetValue(form)!;
+        foreach (var tier in agy.Keys.Cast<string>().Where(tier => tier != "ultra"))
+            agy[tier]!.GetType().GetProperty("Checked")!.SetValue(agy[tier], false);
         var result = (AppSettings)typeof(SettingsForm).GetMethod("BuildSettings", Instance)!.Invoke(form, null)!;
+        Check(form.AntigravityTiersEdited && result.AntigravityDockVisibleTiers.SequenceEqual(["ultra"]),
+            "AGY toggles independently select Ultra.");
         Check(result.CodexDockVisibleTiers.SequenceEqual(new[] { "plus", "pro", "other" }), "Free can be cancelled independently of provider enablement.");
         using var reopened = new SettingsForm(result, dpi, renderOnly: true, renderWorkingArea: new(-30000, -30000, 3840, 2160));
         var saved = (IDictionary)typeof(SettingsForm).GetField("_codexTierToggles", Instance)!.GetValue(reopened)!;
         Check(!Checked(saved["free"]!) && saved.Keys.Cast<string>().Where(key => key != "free").All(key => Checked(saved[key]!)), "Reopening settings preserves the selection.");
+        var savedAgy = (IDictionary)typeof(SettingsForm).GetField("_antigravityTierToggles", Instance)!.GetValue(reopened)!;
+        Check(!reopened.AntigravityTiersEdited
+            && savedAgy.Keys.Cast<string>().Where(tier => Checked(savedAgy[tier]!)).SequenceEqual(["ultra"]),
+            "Reopening settings restores the independent AGY selection.");
         if (captures is null) return;
         form.Location = new(-29000, -29000); form.Show();
         typeof(SettingsForm).GetMethod("SelectPage", Instance)!.Invoke(form, ["display", false]);
         form.PerformLayout(); Application.DoEvents();
+        var page = ((IDictionary)typeof(SettingsForm).GetField("_pages", Instance)!.GetValue(form)!)["display"]!;
+        page.GetType().GetMethod("ScrollTo")!.Invoke(page, [int.MaxValue]);
         using var image = new Bitmap(form.Width, form.Height); form.DrawToBitmap(image, new Rectangle(Point.Empty, image.Size));
         Directory.CreateDirectory(captures); image.Save(Path.Combine(captures, $"tier-settings-{dpi}.png"));
     }
