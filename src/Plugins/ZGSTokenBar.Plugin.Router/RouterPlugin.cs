@@ -62,16 +62,23 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
                 && RouterJson.Boolean(verify, "available"))
             {
                 var slots = RouterJson.Rows(verify, "slots").ToArray();
-                var cleanCount = slots.Count(slot => RouterJson.Text(slot, "state") == "clean");
+                static bool IsStandbySlot(System.Text.Json.JsonElement slot) =>
+                    RouterJson.Text(slot, "state") == "clean"
+                    && RouterJson.Text(slot, "editorMode") == "on_demand_gui"
+                    && RouterJson.Number(slot, "editorPid") is null;
+                var standbyCount = slots.Count(IsStandbySlot);
+                var cleanCount = slots.Count(slot => RouterJson.Text(slot, "state") == "clean" && !IsStandbySlot(slot));
                 var leasedCount = slots.Count(slot => RouterJson.Text(slot, "state") is "leased" or "reclaiming");
                 var dirtyCount = slots.Count(slot => RouterJson.Text(slot, "state") == "dirty_blocked");
                 var counts = RouterJson.Field(verify, "counts");
                 var vQueued = RouterJson.Integer(counts, "queued");
                 var vActive = RouterJson.Integer(counts, "active");
                 var vBlocked = RouterJson.Integer(counts, "blocked");
-                var parts = new List<string>(3) { $"{cleanCount}/{slots.Length} 就绪" };
+                var hotTotal = Math.Max(cleanCount, slots.Length - standbyCount);
+                var parts = new List<string>(4) { $"{cleanCount}/{hotTotal} 就绪" };
                 if (leasedCount > 0) parts.Add($"{leasedCount} 验证");
                 if (dirtyCount > 0) parts.Add($"{dirtyCount} 待清");
+                if (standbyCount > 0 && leasedCount == 0 && dirtyCount == 0) parts.Add($"{standbyCount} 待机");
                 verifyItems =
                 [
                     new("router.verify.slots", new("text", Text: string.Join(" · ", parts)), vBlocked > 0 ? "attention" : leasedCount > 0 ? "running" : cleanCount > 0 ? "idle" : "cleanup"),

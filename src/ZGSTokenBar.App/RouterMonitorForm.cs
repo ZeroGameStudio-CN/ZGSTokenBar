@@ -165,6 +165,10 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             if (regionChanged || !string.Equals(_tips.GetToolTip(_verifyStrip), next, StringComparison.Ordinal))
                 _tips.SetToolTip(_verifyStrip, next);
         };
+        _verifyStrip.SlotClicked += async (_, slot) =>
+        {
+            try { await SelectVerifySlotAsync(slot); } catch { }
+        };
         var currentSection = RouterSurface.Section("当前", featured: true);
         currentSection.Controls.Add(_summary); _root.Controls.Add(currentSection, 0, 1);
 
@@ -479,6 +483,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         var hasWindow = RouterMonitorClient.HasActiveEditorWindow(snapshot.View);
         var active = RouterJson.IsHex(RouterJson.Text(snapshot.View, "requestId"), 32) || hasWindow;
         // Keep the top "Current" card height stable across active/idle and project switches so queue/history never jump.
+        _verifyStrip.SetSelectedProjectPath(ResolveProjectPath(snapshot, snapshot.ProjectKey));
         _verifyStrip.Update(fresh ? snapshot.VerifyOverview : null);
         SyncVerifyStripLayout();
         _active.Visible = projects.Count > 0;
@@ -597,6 +602,58 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             }
             _projectMenuRevision = revision;
         }
+    }
+
+    internal async Task SelectVerifySlotAsync(RouterVerifySlotView slot)
+    {
+        if (IsDisposed || Disposing || _snapshot is null) return;
+        var targetKey = ResolveProjectKey(_snapshot, slot.ProjectPath, slot.SlotId);
+        if (targetKey.Length == 0)
+        {
+            _notice.Text = $"{slot.SlotId} 暂无可切换的 Direct Core 队列记录。";
+            return;
+        }
+        if (string.Equals(targetKey, _project, StringComparison.OrdinalIgnoreCase))
+        {
+            _verifyStrip.SetSelectedProjectPath("");
+            await SelectProjectAsync(RouterMonitorClient.AllProjects);
+            return;
+        }
+        _verifyStrip.SetSelectedProjectPath(slot.ProjectPath.Length > 0 ? slot.ProjectPath : slot.SlotId);
+        await SelectProjectAsync(targetKey);
+    }
+
+    private static string ResolveProjectPath(RouterSnapshot snapshot, string projectKey)
+    {
+        if (projectKey == RouterMonitorClient.AllProjects || snapshot.Projects.ValueKind != JsonValueKind.Array)
+            return "";
+        foreach (var row in snapshot.Projects.EnumerateArray())
+        {
+            if (string.Equals(RouterJson.Text(row, "key"), projectKey, StringComparison.OrdinalIgnoreCase))
+            {
+                var path = RouterJson.Text(row, "projectPath");
+                return path.Length > 0 ? path : RouterJson.Text(row, "name");
+            }
+        }
+        return "";
+    }
+
+    private static string ResolveProjectKey(RouterSnapshot snapshot, string projectPath, string slotId)
+    {
+        if (snapshot.Projects.ValueKind != JsonValueKind.Array) return "";
+        var normTarget = string.IsNullOrWhiteSpace(projectPath) ? "" : projectPath.Trim().Replace('/', '\\').TrimEnd('\\');
+        var fallbackByName = "";
+        foreach (var row in snapshot.Projects.EnumerateArray())
+        {
+            var key = RouterJson.Text(row, "key");
+            if (key.Length == 0) continue;
+            var rowPath = RouterJson.Text(row, "projectPath").Trim().Replace('/', '\\').TrimEnd('\\');
+            if (normTarget.Length > 0 && string.Equals(rowPath, normTarget, StringComparison.OrdinalIgnoreCase))
+                return key;
+            if (fallbackByName.Length == 0 && string.Equals(RouterJson.Text(row, "name"), slotId, StringComparison.OrdinalIgnoreCase))
+                fallbackByName = key;
+        }
+        return fallbackByName;
     }
 
     internal async Task SelectProjectAsync(string key)

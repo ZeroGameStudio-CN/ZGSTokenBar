@@ -2278,14 +2278,16 @@ internal static class RouterModuleTests
         {
             new
             {
-                slotId = "POB_Verify_01", editorMode = "warm_batchmode", state = "clean",
+                slotId = "POB_Verify_01", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_01",
+                editorMode = "batchmode", state = "clean",
                 loadedChangeset = 20154, pendingCount = 0, editorPid = 9101,
                 editorModeActive = "batchmode", editorRamMb = 1433.6, editorRunsSinceRestart = 3,
                 leaseSubmissionId = "", lastError = "",
             },
             new
             {
-                slotId = "POB_Verify_02", editorMode = "warm_batchmode", state = "leased",
+                slotId = "POB_Verify_02", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_02",
+                editorMode = "batchmode", state = "leased",
                 loadedChangeset = 20154, pendingCount = 2, editorPid = 9102,
                 editorModeActive = "batchmode", editorRamMb = 1638.4, editorRunsSinceRestart = 4,
                 leaseSubmissionId = "a1b2c3d4e5f67890",
@@ -2294,7 +2296,8 @@ internal static class RouterModuleTests
             },
             new
             {
-                slotId = "POB_Verify_03", editorMode = "warm_batchmode", state = "dirty_blocked",
+                slotId = "POB_Verify_03", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_03",
+                editorMode = "batchmode", state = "dirty_blocked",
                 loadedChangeset = 20153, pendingCount = 1, editorPid = 9103,
                 editorModeActive = "batchmode", editorRamMb = 1536.0, editorRunsSinceRestart = 1,
                 leaseSubmissionId = "", lastError = "检测到未归属修改",
@@ -2302,7 +2305,8 @@ internal static class RouterModuleTests
             },
             new
             {
-                slotId = "POB_Verify_04", editorMode = "on_demand_gui", state = "clean",
+                slotId = "POB_Verify_04", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_04",
+                editorMode = "on_demand_gui", state = "clean",
                 loadedChangeset = 20154, pendingCount = 0, editorPid = (int?)null,
                 editorModeActive = "", editorRamMb = (double?)null, editorRunsSinceRestart = 0,
                 leaseSubmissionId = "", lastError = "",
@@ -2310,11 +2314,31 @@ internal static class RouterModuleTests
         },
         active = new object[]
         {
-            new { id = "a1b2c3d4e5f67890", displayName = "HUD 修复", phase = "verifying", slotId = "POB_Verify_02", fileCount = 2 },
+            new
+            {
+                id = "a1b2c3d4e5f67890", displayName = "HUD 修复", phase = "verifying",
+                slotId = "POB_Verify_02", fileCount = 2,
+                startedAt = (double)(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 42),
+            },
         },
         queued = new object[]
         {
             new { id = "b2c3d4e5f6789012", displayName = "背包排序校验", phase = "queued", slotId = "", fileCount = 3 },
+        },
+        recent = new object[]
+        {
+            new
+            {
+                id = "c3d4e5f678901234", displayName = "预编+EditMode实测", phase = "completed", outcome = "completed",
+                slotId = "POB_Verify_02", fileCount = 0, landedChangeset = (int?)null,
+                startedAt = 1000.0, finishedAt = 1045.0,
+            },
+            new
+            {
+                id = "d4e5f67890123456", displayName = "ZOS-1320 修复", phase = "completed", outcome = "completed",
+                slotId = "POB_Verify_01", fileCount = 4, landedChangeset = 20178,
+                startedAt = 900.0, finishedAt = 975.0,
+            },
         },
     });
 
@@ -2344,15 +2368,22 @@ internal static class RouterModuleTests
             "Direct ReadVerifyOverviewAsync returns raw verify pool overview");
 
         var model = RouterVerifyOverviewModel.Parse(direct);
+        var slot2Tip = RouterVerifyOverviewModel.SlotTooltip(model.Slots[1]);
+        var summaryTip = model.SummaryTooltip();
         Check(model.Available && model.DaemonPid == 105116 && model.Slots.Count == 4
             && RouterVerifyOverviewModel.PillLabel(model.Slots[0]) == "01 就绪"
             && RouterVerifyOverviewModel.PillLabel(model.Slots[1]) == "02 验证"
             && RouterVerifyOverviewModel.PillLabel(model.Slots[2]) == "03 待清"
             && RouterVerifyOverviewModel.PillLabel(model.Slots[3]) == "04 待机"
-            && RouterVerifyOverviewModel.SlotTooltip(model.Slots[1]).Contains("pro1 · HUD 修复")
+            && RouterVerifyOverviewModel.PillAccent(model.Slots[0]) == UiTokens.Positive
+            && RouterVerifyOverviewModel.PillAccent(model.Slots[1]) == UiTokens.Info
+            && RouterVerifyOverviewModel.PillAccent(model.Slots[2]) == UiTokens.Negative
+            && RouterVerifyOverviewModel.PillAccent(model.Slots[3]) == UiTokens.Muted
+            && slot2Tip.Contains("当前任务：HUD 修复") && slot2Tip.Contains("验测中") && slot2Tip.Contains("pro1 · HUD 修复")
             && RouterVerifyOverviewModel.SlotTooltip(model.Slots[2]).Contains("TestAsset.asset")
-            && model.SummaryTooltip().Contains("105116") && model.SummaryTooltip().Contains("背包排序校验"),
-            "RouterVerifyOverviewModel parses slots, pill labels and tooltips faithfully");
+            && summaryTip.Contains("105116") && summaryTip.Contains("背包排序校验（排队中")
+            && summaryTip.Contains("近期记录：") && summaryTip.Contains("仅验 · 02") && summaryTip.Contains("cs:20178 · 01"),
+            "RouterVerifyOverviewModel parses slots, distinct accents, Chinese phases, active task bindings and recent history");
 
         // Plugin mini-card publishes verify summary fields within the 8-item Host contract and promotes idle blocked state to attention.
         var plugin = new RouterPlugin(new RouterMonitorClient(handler));
@@ -2363,7 +2394,7 @@ internal static class RouterModuleTests
                 && runningCard.MiniCards.Single().Summary.Count == 8,
                 "RouterPlugin verify pool card satisfies PluginValidation summary-item limit (<= 8)");
             var runningSummary = runningCard.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
-            Check(runningSummary["router.verify.slots"].Value.Text == "2/4 就绪 · 1 验证 · 1 待清"
+            Check(runningSummary["router.verify.slots"].Value.Text == "1/3 就绪 · 1 验证 · 1 待清"
                 && runningSummary["router.verify.queued"].Value.Integer == 2
                 && runningSummary["router.verify.queued"].Status == "running",
                 "RouterPlugin attaches verify pool summary metrics when available");
@@ -2417,14 +2448,21 @@ internal static class RouterModuleTests
             var strip = AllControls(form).OfType<RouterVerifyStrip>().Single();
             Check(strip.Visible && strip.DesiredLogicalHeight == 32 && strip.Width > 200 && strip.Height > 20
                 && Math.Abs(rootTable.RowStyles[1].Height - 146f * scale) < 1f
-                && strip.AccessibleDescription!.Contains("验证池 2/4 就绪 · 1 验证 · 1 待清"),
+                && strip.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清"),
                 $"RouterMonitorForm shows verify strip and expands Row 1 cleanly (scale={scale})");
             using (var bmp = new Bitmap(strip.Width, strip.Height))
                 strip.DrawToBitmap(bmp, strip.ClientRectangle);
             typeof(RouterVerifyStrip).GetMethod("OnMouseMove", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .Invoke(strip, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.None, 0, (int)(72 * scale), strip.Height / 2, 0)]);
-            Check(strip.PointerTooltip.Contains("POB_Verify_01") && strip.PointerTooltip.Contains("cs:20154"),
-                $"Hovering slot pill surfaces exact slot metadata tooltip (scale={scale})");
+            Check(strip.PointerTooltip.Contains("POB_Verify_01") && strip.PointerTooltip.Contains("cs:20154")
+                && strip.Cursor == System.Windows.Forms.Cursors.Hand,
+                $"Hovering slot pill surfaces exact slot metadata tooltip and hand cursor (scale={scale})");
+            RouterVerifySlotView? clickedSlot = null;
+            strip.SlotClicked += (_, s) => clickedSlot = s;
+            typeof(RouterVerifyStrip).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(strip, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(72 * scale), strip.Height / 2, 0)]);
+            Check(clickedSlot is { SlotId: "POB_Verify_01" },
+                $"Clicking a verify slot pill emits SlotClicked with the exact slot (scale={scale})");
 
             form.ApplyUnavailable("当前状态读取超时");
             Check(!strip.Visible && strip.DesiredLogicalHeight == 0
