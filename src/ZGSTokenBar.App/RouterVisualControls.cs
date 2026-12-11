@@ -292,7 +292,7 @@ internal sealed class RouterCombo : ComboBox
         using var nativeEdge = new Pen(Palette.Input, 4 * s);
         g.DrawRectangle(nativeEdge, 2 * s, 2 * s, Width - 4 * s, Height - 4 * s);
         using var arrowBackground = new SolidBrush(Palette.Input);
-        g.FillRectangle(arrowBackground, Width - 23 * s, 0, 23 * s, Height);
+        g.FillRectangle(arrowBackground, Width - 26 * s, 0, 26 * s, Height);
         using var shape = RouterVisualGeometry.Rounded(new RectangleF(.5f, .5f, Width - 1, Height - 1), 5 * s);
         using var border = new Pen(Focused && ShowFocusCues ? Palette.Accent : Palette.Border, s); g.DrawPath(border, shape);
         var x = Width - 12 * s; var y = Height / 2f;

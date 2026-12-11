@@ -122,7 +122,7 @@ internal static class MonitorPanelMotionTests
                 popup.Prewarm(scale, owner.UiTheme);
                 popup.ConfigureFor(new(-29500, -28000, 52, 52), false, scale, owner.UiTheme,
                     new(-30000, -30000, 3840, 2160));
-                var grids = Descendants(popup).OfType<DataGridView>().ToArray();
+                var grids = Descendants(popup).Where(c => c is DataGridView or RouterVerifyBoard or RouterRecentFeed).ToArray();
                 var painted = new HashSet<Control>();
                 var visibleOpacity = -1d;
                 byte? visibleAlpha = null;
@@ -146,7 +146,7 @@ internal static class MonitorPanelMotionTests
                     Check(visibleOpacity == 0 && visibleAlpha == 0,
                         "A sibling's native window stays fully transparent while its first frame is unpainted.");
                     Check(visibleGrids.Length > 0 && visibleGrids.All(painted.Contains),
-                        "Every visible native child grid is painted synchronously before a handoff exposes the replacement.");
+                        "Every visible native child grid or board is painted synchronously before a handoff exposes the replacement.");
                     Check(popup.Visible && popup.Opacity == 1 && popup.Handle == handle,
                         "Cold and reused sibling panels become opaque without recreating their native handle.");
                     popup.HideImmediately();

@@ -148,6 +148,8 @@ internal static class RouterModuleTests
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new(-30000, -30000, 3840, 2160));
             form.Show();
             Pump(form.RefreshViewAsync());
+            if (project == RouterMonitorClient.AllProjects)
+                Pump(form.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
             var date = AllControls(form).OfType<System.Windows.Forms.ComboBox>().Single(combo => combo.AccessibleName == "日期");
             var choose = date.Items.Cast<object>().Single(option => option.ToString() == "指定日期…");
             var previous = date.SelectedItem;
@@ -861,7 +863,7 @@ internal static class RouterModuleTests
                 Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
                     $"Visible page rows fit without scrolling at {dpi} DPI");
             }
-            var sections = AllControls(form).OfType<RouterSurface>().Where(surface => !surface.Input).ToArray();
+            var sections = AllControls(form).OfType<RouterSurface>().Where(surface => !surface.Input && surface.Visible).ToArray();
             Check(sections.Select(section => section.AccessibleName).SequenceEqual(new[] { "当前", "排队", "历史" }), "Three named sections share one visible popup");
             Check(sections.Zip(sections.Skip(1)).All(pair => pair.First.Bottom < pair.Second.Top), "Current, queue and history have distinct gaps and do not overlap");
             var visibleTables = AllControls(form).OfType<RouterGrid>().Where(table => table.Visible).ToArray();
@@ -991,14 +993,17 @@ internal static class RouterModuleTests
                 detailedDialog.Show();
                 SaveRecordDialog(detailedDialog, Path.Combine(directory, "router-record-durations.png"));
             }
-            var projectButtons = AllControls(form).OfType<RouterButton>().Where(button => button.AccessibleName?.StartsWith("切换工程 ") == true).ToArray();
-            Check(projectButtons.Length == 3 && projectButtons.Count(button => button.Selected) == 1, "Registered projects use flat selected chips");
-            Check(projectButtons[0].AccessibleName == "切换工程 全部项目", "All projects stays first while concrete project filters remain available");
+            var tabButtons = AllControls(form).OfType<RouterButton>().Where(button => button.AccessibleName?.StartsWith("切换视图 ") == true).ToArray();
+            Check(tabButtons.Length == 2 && tabButtons.Count(button => button.Selected) == 1, "Top bar exposes exactly two clean view tabs");
+            var projectPicker = AllControls(form).OfType<RouterCombo>().Single(combo => combo.AccessibleName == "项目筛选");
+            Check(projectPicker.Items.Count >= 3 && projectPicker.Items[0]!.ToString()!.StartsWith("全部项目", StringComparison.Ordinal),
+                "Queue & History tab offers one unified project dropdown with All Projects first");
 
-            projectButtons.Single(button => button.AccessibleName == "切换工程 ZGSProject_5").PerformClick();
+            Pump(form.SelectProjectAsync(new string('e', 64)));
             System.Windows.Forms.Application.DoEvents();
-            Check(form.Snapshot?.ProjectKey == new string('e', 64), "Project chip selects the exact registered key");
-            projectButtons.Single(button => button.AccessibleName == "切换工程 POB").PerformClick();
+            Check(form.Snapshot?.ProjectKey == new string('e', 64) && form.ActiveTab == RouterMonitorTab.QueueAndHistory,
+                "Project selector switches cleanly to the exact registered key inside Queue & History");
+            Pump(form.SelectProjectAsync(Fixture.Project));
             System.Windows.Forms.Application.DoEvents();
             var first = ((JsonElement)grid.Rows[0].Tag!).GetProperty("id").GetString();
             AllControls(form).OfType<System.Windows.Forms.Button>().Single(button => button.AccessibleName == "历史下一页").PerformClick();
@@ -1006,7 +1011,7 @@ internal static class RouterModuleTests
             Check(((JsonElement)grid.Rows[0].Tag!).GetProperty("id").GetString() != first, "Older history remains accessible through paging");
             AllControls(form).OfType<System.Windows.Forms.Button>().Single(button => button.AccessibleName == "筛选记录").PerformClick();
             System.Windows.Forms.Application.DoEvents();
-            foreach (var table in AllControls(form).OfType<System.Windows.Forms.DataGridView>())
+            foreach (var table in AllControls(form).OfType<System.Windows.Forms.DataGridView>().Where(table => table.Visible))
                 Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
                     $"Filter expansion also remains scroll-free at {dpi} DPI");
             Save(form, Path.Combine(directory, $"router-filters-{dpi}.png"));
@@ -1062,7 +1067,7 @@ internal static class RouterModuleTests
             QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), smallArea);
         Pump(compact.RefreshViewAsync()); System.Windows.Forms.Application.DoEvents();
         Check(smallArea.Contains(compact.Bounds), "Taller popup stays inside a short high-DPI desktop");
-        foreach (var table in AllControls(compact).OfType<RouterGrid>())
+        foreach (var table in AllControls(compact).OfType<RouterGrid>().Where(t => t.Visible))
             Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
                 "Short desktops retain bounded visible pages without scrollbars");
         Save(compact, Path.Combine(directory, "router-short-desktop-192.png")); compact.Close();
@@ -1108,7 +1113,7 @@ internal static class RouterModuleTests
         var compactStrip = AllControls(compactDurations).OfType<RouterHistoryMetricsStrip>().Single();
         Check(compactStrip.DesiredLogicalHeight == 28 && compactStrip.Height <= 57,
             "Compact viewport caps duration strip to single-row logical height");
-        foreach (var table in AllControls(compactDurations).OfType<RouterGrid>())
+        foreach (var table in AllControls(compactDurations).OfType<RouterGrid>().Where(t => t.Visible))
             Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
                 "Compact duration strip retains scroll-free tables at 192 DPI");
         Save(compactDurations, Path.Combine(directory, "router-compact-durations-192.png"));
@@ -1119,7 +1124,7 @@ internal static class RouterModuleTests
         compactDurations.PerformLayout();
         System.Windows.Forms.Application.DoEvents();
         Check(!compactStrip.Visible, "Expanding filters on a compact viewport yields the metrics strip");
-        foreach (var table in AllControls(compactDurations).OfType<RouterGrid>())
+        foreach (var table in AllControls(compactDurations).OfType<RouterGrid>().Where(t => t.Visible))
             Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
                 "Compact duration strip with filters retains scroll-free tables at 192 DPI");
         compactFilterBtn.PerformClick();
@@ -1606,6 +1611,7 @@ internal static class RouterModuleTests
         { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
         form.Show();
         Pump(form.RefreshViewAsync());
+        Pump(form.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
         var controls = AllControls(form).ToArray();
         var todayBtn = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
         var allBtn = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
@@ -1827,6 +1833,7 @@ internal static class RouterModuleTests
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new Rectangle(0, 0, 1920, 1200));
         durationForm.Show();
         Pump(durationForm.RefreshViewAsync());
+        Pump(durationForm.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
         var durationControls = AllControls(durationForm).ToArray();
         var todayBtn = durationControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
         var allBtn = durationControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
@@ -1914,6 +1921,7 @@ internal static class RouterModuleTests
         { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
         rollbackForm.Show();
         Pump(rollbackForm.RefreshViewAsync());
+        Pump(rollbackForm.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
         var rollbackControls = AllControls(rollbackForm).ToArray();
         var rollbackAllBtn = rollbackControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
         var rollbackStrip = rollbackControls.OfType<RouterHistoryMetricsStrip>().Single();
@@ -2113,13 +2121,15 @@ internal static class RouterModuleTests
         var history = AllControls(form).OfType<System.Windows.Forms.DataGridView>().Single(grid => grid.Columns.Count == 6);
         Check(limit >= 2 * history.RowCount && limit < RouterHistoryBuffer.Capacity && history.RowCount > 0,
             "A hidden all-project window warms the viewport and the next page without fetching 100 rows per project");
+        Pump(form.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
         var reads = handler.Routes.Count;
         var firstPaintReads = -1;
         history.Paint += (_, _) =>
         {
             if (firstPaintReads < 0 && history.Visible && history.RowCount > 0) firstPaintReads = handler.Routes.Count;
         };
-        form.Show(); form.Refresh();
+        form.Show();
+        form.Refresh();
         using (var frame = new Bitmap(history.Width, history.Height))
             history.DrawToBitmap(frame, history.ClientRectangle);
         System.Windows.Forms.Application.DoEvents();
@@ -2432,6 +2442,13 @@ internal static class RouterModuleTests
         finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
 
         handler.Empty = false;
+        var slot02Key = new string('e', 64);
+        handler.ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+        {
+            new { key = Fixture.Project, name = "POB", projectPath = @"D:\unity\projects\POB", mode = "direct", pending = 2, running = true, recorded = 76, legacyTasks = 0 },
+            new { key = slot02Key, name = "POB_Verify_02", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_02", mode = "direct", pending = 1, running = true, recorded = 18, legacyTasks = 0 },
+        });
+        handler.ProjectViews[slot02Key] = SecondActiveProject("0:42");
         handler.VerifyOverviewPayload = SampleVerifyOverview(blocked: 0, queued: 2, active: 1, completed: 5);
         foreach (var scale in new[] { 1f, 1.5f })
         {
@@ -2440,41 +2457,202 @@ internal static class RouterModuleTests
             var area = new Rectangle(0, 0, (int)(1440 * scale), (int)(1000 * scale));
             form.ConfigureFor(new Rectangle(400, area.Bottom, 48, 44), false, scale,
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
-            var rootTable = form.Controls.OfType<System.Windows.Forms.TableLayoutPanel>().Single();
-            Check(Math.Abs(rootTable.RowStyles[1].Height - 110f * scale) < 1f,
-                $"Initial Row 1 height matches standard layout before verify overview arrives (scale={scale})");
+            Check(form.ActiveTab == RouterMonitorTab.Overview, $"Default Router panel opens on Overview tab (scale={scale})");
             form.Show();
             Pump(form.RefreshViewAsync());
-            var strip = AllControls(form).OfType<RouterVerifyStrip>().Single();
-            Check(strip.Visible && strip.DesiredLogicalHeight == 32 && strip.Width > 200 && strip.Height > 20
-                && Math.Abs(rootTable.RowStyles[1].Height - 146f * scale) < 1f
-                && strip.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清"),
-                $"RouterMonitorForm shows verify strip and expands Row 1 cleanly (scale={scale})");
-            using (var bmp = new Bitmap(strip.Width, strip.Height))
-                strip.DrawToBitmap(bmp, strip.ClientRectangle);
-            typeof(RouterVerifyStrip).GetMethod("OnMouseMove", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                .Invoke(strip, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.None, 0, (int)(72 * scale), strip.Height / 2, 0)]);
-            Check(strip.PointerTooltip.Contains("POB_Verify_01") && strip.PointerTooltip.Contains("cs:20154")
-                && strip.Cursor == System.Windows.Forms.Cursors.Hand,
-                $"Hovering slot pill surfaces exact slot metadata tooltip and hand cursor (scale={scale})");
-            RouterVerifySlotView? clickedSlot = null;
-            strip.SlotClicked += (_, s) => clickedSlot = s;
-            typeof(RouterVerifyStrip).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                .Invoke(strip, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(72 * scale), strip.Height / 2, 0)]);
-            Check(clickedSlot is { SlotId: "POB_Verify_01" },
-                $"Clicking a verify slot pill emits SlotClicked with the exact slot (scale={scale})");
+            var board = AllControls(form).OfType<RouterVerifyBoard>().Single();
+            var recent = AllControls(form).OfType<RouterRecentFeed>().Single();
+            Check(board.Visible && board.Model.Available && board.Model.Slots.Count == 4
+                && board.ExpandedSlotId is null && board.Width > 200 && board.Height > 120
+                && board.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清")
+                && recent.Visible && recent.Items.Count == 2,
+                $"Overview tab renders 4-row Verify Board collapsed and Recent Feed cleanly (scale={scale})");
 
+            // Paint board so hit regions are populated.
+            using (var bmp = new Bitmap(board.Width, board.Height))
+                board.DrawToBitmap(bmp, board.ClientRectangle);
+            var slot01Bounds = board.GetSlotRowBounds("POB_Verify_01");
+            var slot02Bounds = board.GetSlotRowBounds("POB_Verify_02");
+            Check(!slot01Bounds.IsEmpty && !slot02Bounds.IsEmpty, $"Slot row hit regions are populated (scale={scale})");
+
+            typeof(RouterVerifyBoard).GetMethod("OnMouseMove", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.None, 0, (int)(slot01Bounds.X + 20), (int)(slot01Bounds.Y + slot01Bounds.Height / 2), 0)]);
+            Check(board.PointerTooltip.Contains("POB_Verify_01") && board.PointerTooltip.Contains("cs:20154")
+                && board.Cursor == System.Windows.Forms.Cursors.Hand,
+                $"Hovering a Verify Board slot row surfaces exact slot tooltip and hand cursor (scale={scale})");
+
+            // Clicking a slot row expands in-place WITHOUT jumping tabs or changing selected project.
+            var collapsedLogical = board.DesiredLogicalHeight;
+            typeof(RouterVerifyBoard).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(slot02Bounds.X + 20), (int)(slot02Bounds.Y + slot02Bounds.Height / 2), 0)]);
+            System.Windows.Forms.Application.DoEvents();
+            Check(board.ExpandedSlotId == "POB_Verify_02"
+                && board.DesiredLogicalHeight > collapsedLogical
+                && form.ActiveTab == RouterMonitorTab.Overview
+                && form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects,
+                $"Clicking a slot row toggles in-place accordion drawer without leaving Overview (scale={scale})");
+
+            // Repaint expanded board so drawer action button hit region is populated, then click explicit drilldown link.
+            form.PerformLayout();
+            using (var bmp = new Bitmap(board.Width, Math.Max(1, board.Height)))
+                board.DrawToBitmap(bmp, board.ClientRectangle);
+            var actionBounds = board.GetExpandedActionBounds();
+            Check(!actionBounds.IsEmpty, $"Expanded drawer exposes explicit queue/history drilldown button (scale={scale})");
+
+            RouterVerifySlotView? inspectedSlot = null;
+            board.InspectSlotQueueRequested += (_, s) => inspectedSlot = s;
+            typeof(RouterVerifyBoard).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(actionBounds.X + actionBounds.Width / 2), (int)(actionBounds.Y + actionBounds.Height / 2), 0)]);
+            var waitSwitch = Stopwatch.StartNew();
+            while ((form.ActiveTab != RouterMonitorTab.QueueAndHistory || form.Snapshot?.ProjectKey != slot02Key)
+                && waitSwitch.Elapsed < TimeSpan.FromSeconds(4))
+            {
+                System.Windows.Forms.Application.DoEvents();
+                Thread.Sleep(5);
+            }
+            Check(inspectedSlot is { SlotId: "POB_Verify_02" }
+                && form.ActiveTab == RouterMonitorTab.QueueAndHistory
+                && form.Snapshot?.ProjectKey == slot02Key,
+                $"Clicking drawer drilldown switches cleanly to Queue & History filtered to POB_Verify_02 (scale={scale})");
+
+            // Switching back to Overview restores global AllProjects scope.
+            Pump(form.SelectTabAsync(RouterMonitorTab.Overview));
+            Check(form.ActiveTab == RouterMonitorTab.Overview
+                && form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects,
+                $"Returning to Overview restores global AllProjects view cleanly (scale={scale})");
+
+            // Recent feed explicit "查看全部历史 →" link switches cleanly to Queue & History.
+            using (var rBmp = new Bitmap(recent.Width, Math.Max(1, recent.Height)))
+                recent.DrawToBitmap(rBmp, recent.ClientRectangle);
+            var viewAllBounds = recent.ViewAllLinkBounds;
+            Check(!viewAllBounds.IsEmpty, $"Recent feed exposes View All History link (scale={scale})");
+            typeof(RouterRecentFeed).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .Invoke(recent, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(viewAllBounds.X + viewAllBounds.Width / 2), (int)(viewAllBounds.Y + viewAllBounds.Height / 2), 0)]);
+            waitSwitch.Restart();
+            while (form.ActiveTab != RouterMonitorTab.QueueAndHistory && waitSwitch.Elapsed < TimeSpan.FromSeconds(4))
+            {
+                System.Windows.Forms.Application.DoEvents();
+                Thread.Sleep(5);
+            }
+            Check(form.ActiveTab == RouterMonitorTab.QueueAndHistory,
+                $"Clicking Recent Feed View All History link switches to Queue & History tab (scale={scale})");
+
+            Pump(form.SelectTabAsync(RouterMonitorTab.Overview));
             form.ApplyUnavailable("当前状态读取超时");
-            Check(!strip.Visible && strip.DesiredLogicalHeight == 0
-                && Math.Abs(rootTable.RowStyles[1].Height - 110f * scale) < 1f,
-                $"Unavailable state clears verify strip and restores standard Row 1 height (scale={scale})");
+            Check(!board.Model.Available && board.ExpandedSlotId is null && board.DesiredLogicalHeight < 80,
+                $"Unavailable state resets Verify Board to compact offline indicator cleanly (scale={scale})");
             form.Close();
         }
     }
 
     private static void CaptureVerifyPool(string directory)
     {
-        using var handler = new Fixture { AdvertiseVerifyOverview = true, QueuePriorities = true };
+        var slot01Key = new string('1', 64);
+        var slot02Key = new string('e', 64);
+        using var handler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            QueuePriorities = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = Fixture.Project, name = "POB", projectPath = @"D:\unity\projects\POB", mode = "direct", pending = 3, running = true, recorded = 597, legacyTasks = 0 },
+                new { key = slot01Key, name = "POB_Verify_01", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_01", mode = "direct", pending = 0, running = false, recorded = 42, legacyTasks = 0 },
+                new { key = slot02Key, name = "POB_Verify_02", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_02", mode = "direct", pending = 1, running = true, recorded = 38, legacyTasks = 0 },
+            }),
+            VerifyOverviewPayload = JsonSerializer.SerializeToElement(new
+            {
+                available = true,
+                daemonPid = 105116,
+                counts = new { queued = 2, active = 1, blocked = 0, completed = 14, failed = 1 },
+                branchLocks = new object[] { new { branch = "POB:/main", submissionId = "a1b2c3d4e5f67890" } },
+                slots = new object[]
+                {
+                    new
+                    {
+                        slotId = "POB_Verify_01", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_01",
+                        editorMode = "batchmode", state = "clean",
+                        loadedChangeset = 20180, pendingCount = 0, editorPid = 9101,
+                        editorModeActive = "batchmode", editorRamMb = 768.0, editorRunsSinceRestart = 3,
+                        leaseSubmissionId = "", lastError = "",
+                    },
+                    new
+                    {
+                        slotId = "POB_Verify_02", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_02",
+                        editorMode = "batchmode", state = "leased",
+                        loadedChangeset = 20180, pendingCount = 3, editorPid = 9102,
+                        editorModeActive = "batchmode", editorRamMb = 1433.6, editorRunsSinceRestart = 4,
+                        leaseSubmissionId = "a1b2c3d4e5f67890",
+                        leaseOwner = new { agent = "pro1", title = "战斗 HUD 布局修复" },
+                        lastError = "",
+                    },
+                    new
+                    {
+                        slotId = "POB_Verify_03", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_03",
+                        editorMode = "batchmode", state = "dirty_blocked",
+                        loadedChangeset = 20179, pendingCount = 2, editorPid = 9103,
+                        editorModeActive = "batchmode", editorRamMb = 1126.4, editorRunsSinceRestart = 2,
+                        leaseSubmissionId = "", lastError = "检测到外部未归属修改，已暂停自动派单",
+                        dirtySummary = new { pending = new[] { "Assets/Scripts/MobileViewportBottomTray.cs", "Assets/Scenes/BattleHud.unity" } },
+                    },
+                    new
+                    {
+                        slotId = "POB_Verify_04", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_04",
+                        editorMode = "on_demand_gui", state = "clean",
+                        loadedChangeset = 20180, pendingCount = 0, editorPid = (int?)null,
+                        editorModeActive = "", editorRamMb = (double?)null, editorRunsSinceRestart = 0,
+                        leaseSubmissionId = "", lastError = "",
+                    },
+                },
+                active = new object[]
+                {
+                    new
+                    {
+                        id = "a1b2c3d4e5f67890", displayName = "战斗 HUD 布局修复", phase = "verifying",
+                        slotId = "POB_Verify_02", fileCount = 3,
+                        startedAt = (double)(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 84),
+                    },
+                },
+                queued = new object[]
+                {
+                    new { id = "b2c3d4e5f6789012", displayName = "背包排序规则校验", phase = "queued", slotId = "", fileCount = 4 },
+                    new { id = "b2c3d4e5f6789013", displayName = "商店页签红点修复", phase = "queued", slotId = "", fileCount = 2 },
+                },
+                recent = new object[]
+                {
+                    new
+                    {
+                        id = "r1", displayName = "ZOS-1324 移动端底部栏适配", phase = "completed", outcome = "completed",
+                        slotId = "POB_Verify_01", fileCount = 5, baseChangeset = 20179, landedChangeset = 20180,
+                        startedAt = 1000.0, finishedAt = 1095.0,
+                    },
+                    new
+                    {
+                        id = "r2", displayName = "角色技能预编+EditMode 实测", phase = "completed", outcome = "completed",
+                        slotId = "POB_Verify_02", fileCount = 2, baseChangeset = 20179, landedChangeset = (int?)null,
+                        startedAt = 920.0, finishedAt = 968.0,
+                    },
+                    new
+                    {
+                        id = "r3", displayName = "音频混音器回归测试", phase = "failed_reclaimed", outcome = "failed",
+                        slotId = "POB_Verify_03", fileCount = 3, baseChangeset = 20178, landedChangeset = (int?)null,
+                        startedAt = 820.0, finishedAt = 842.0, error = "AudioMixerTests.FadeOut 断言失败",
+                    },
+                    new
+                    {
+                        id = "r4", displayName = "ZOS-1320 读档状态机收敛", phase = "completed", outcome = "completed",
+                        slotId = "POB_Verify_01", fileCount = 4, baseChangeset = 20177, landedChangeset = 20178,
+                        startedAt = 700.0, finishedAt = 775.0,
+                    },
+                    new
+                    {
+                        id = "r5", displayName = "主界面字体图集清理", phase = "completed", outcome = "completed",
+                        slotId = "POB_Verify_02", fileCount = 6, baseChangeset = 20176, landedChangeset = 20177,
+                        startedAt = 600.0, finishedAt = 664.0,
+                    },
+                },
+            }),
+        };
+        handler.ProjectViews[slot02Key] = SecondActiveProject("1:24");
         using var form = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
         {
             ShowInTaskbar = false,
@@ -2487,8 +2665,20 @@ internal static class RouterModuleTests
             QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
         form.Show();
         Pump(form.RefreshViewAsync());
+        form.PerformLayout();
         System.Windows.Forms.Application.DoEvents();
-        Save(form, Path.Combine(directory, "router-verify-pool-144.png"));
+        Save(form, Path.Combine(directory, "router-overview-144.png"));
+
+        var board = AllControls(form).OfType<RouterVerifyBoard>().Single();
+        board.ToggleSlot("POB_Verify_02");
+        form.PerformLayout();
+        System.Windows.Forms.Application.DoEvents();
+        Save(form, Path.Combine(directory, "router-overview-expanded-144.png"));
+
+        Pump(form.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
+        form.PerformLayout();
+        System.Windows.Forms.Application.DoEvents();
+        Save(form, Path.Combine(directory, "router-queue-history-144.png"));
         form.Close();
     }
 }
