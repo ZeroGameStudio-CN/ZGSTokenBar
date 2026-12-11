@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import {
   acquireCacheLock,
@@ -77,14 +78,17 @@ test('graduation-gate CLI fails closed with exit code 2 on conflicting capture f
   assert.match(packageFull.stderr, /--full-captures requires --mode=all or --mode=tests/i);
 });
 
-test('resolveReuseCacheDir isolates cache directories per worktree path', () => {
+test('resolveReuseCacheDir isolates cache directories per worktree path and respects platform case sensitivity', () => {
   const fakeTmp = path.join(os.tmpdir(), 'ztb-cache-unit');
-  const dirA = resolveReuseCacheDir(path.join(fakeTmp, 'wt-alpha'), fakeTmp);
-  const dirB = resolveReuseCacheDir(path.join(fakeTmp, 'wt-beta'), fakeTmp);
-  const dirAUpper = resolveReuseCacheDir(path.join(fakeTmp, 'WT-ALPHA') + path.sep, fakeTmp);
+  const dirA = resolveReuseCacheDir(path.join(fakeTmp, 'wt-alpha'), fakeTmp, { platform: 'win32' });
+  const dirB = resolveReuseCacheDir(path.join(fakeTmp, 'wt-beta'), fakeTmp, { platform: 'win32' });
+  const dirAUpperWin = resolveReuseCacheDir(path.join(fakeTmp, 'WT-ALPHA') + path.sep, fakeTmp, { platform: 'win32' });
+  const dirLinuxLower = resolveReuseCacheDir(path.join(fakeTmp, 'repo'), fakeTmp, { platform: 'linux' });
+  const dirLinuxUpper = resolveReuseCacheDir(path.join(fakeTmp, 'Repo'), fakeTmp, { platform: 'linux' });
 
   assert.notEqual(dirA, dirB);
-  assert.equal(dirA, dirAUpper);
+  assert.equal(dirA, dirAUpperWin);
+  assert.notEqual(dirLinuxLower, dirLinuxUpper);
   assert.match(path.basename(dirA), /^zgstokenbar-verify-cache-[0-9a-f]{12}$/);
   assert.match(path.basename(dirB), /^zgstokenbar-verify-cache-[0-9a-f]{12}$/);
 });
@@ -130,6 +134,84 @@ test('acquireCacheLock rejects concurrent active locks and recovers stale locks'
       recovered.release();
     }
     assert.equal(fs.existsSync(staleLockPath), false);
+
+    // Corrupt / empty lock fails closed (never auto-unlinked even after arbitrary delay).
+    fs.writeFileSync(staleLockPath, '', 'utf8');
+    assert.throws(
+      () => acquireCacheLock(cacheDir, { repoRoot: tempRoot, now: () => Date.now() + 60_000 }),
+      error => error?.code === 'ECACHELOCKED' && /unreadable or corrupt/i.test(error.message),
+    );
+    assert.equal(fs.existsSync(staleLockPath), true);
+    fs.unlinkSync(staleLockPath);
+
+    // release() never deletes an unparseable or replaced lock file it does not own.
+    const guarded = acquireCacheLock(cacheDir, { repoRoot: tempRoot });
+    fs.writeFileSync(guarded.lockPath, '{corrupt', 'utf8');
+    guarded.release();
+    assert.equal(fs.existsSync(guarded.lockPath), true);
+    fs.unlinkSync(guarded.lockPath);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('two concurrent processes reclaiming the same stale lock allow at most one holder', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztb-lock-race-'));
+  try {
+    const cacheDir = path.join(tempRoot, 'cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const lockPath = path.join(cacheDir, 'cache.lock');
+    const gateModuleUrl = pathToFileURL(path.resolve('scripts/graduation-gate.mjs')).href;
+    const workerScript = `
+      import { acquireCacheLock } from ${JSON.stringify(gateModuleUrl)};
+      const cacheDir = process.argv[1];
+      const repoRoot = process.argv[2];
+      const startAt = Number(process.argv[3]);
+      while (Date.now() < startAt) {}
+      try {
+        const handle = acquireCacheLock(cacheDir, { repoRoot });
+        await new Promise(r => setTimeout(r, 250));
+        handle.release();
+        process.stdout.write('ACQUIRED\\n');
+        process.exit(0);
+      } catch (err) {
+        process.stdout.write('REJECTED:' + (err?.code || err?.message) + '\\n');
+        process.exit(2);
+      }
+    `;
+
+    const runOneRound = async (round) => {
+      fs.writeFileSync(lockPath, JSON.stringify({
+        pid: 99999999,
+        token: `dead-stale-token-${round}`,
+        repoRoot: tempRoot,
+        createdAt: '2026-01-01T00:00:00.000Z',
+      }), 'utf8');
+      const startAt = Date.now() + 120;
+      const runChild = () => new Promise((resolveChild, rejectChild) => {
+        const child = spawn(
+          process.execPath,
+          ['--input-type=module', '-e', workerScript, cacheDir, tempRoot, String(startAt)],
+          { stdio: ['ignore', 'pipe', 'pipe'] },
+        );
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+        child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+        child.on('error', rejectChild);
+        child.on('close', code => resolveChild({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
+      });
+      const results = await Promise.all([runChild(), runChild()]);
+      const winners = results.filter(r => r.code === 0 && r.stdout === 'ACQUIRED');
+      const losers = results.filter(r => r.code === 2 && r.stdout.includes('ECACHELOCKED'));
+      assert.equal(winners.length, 1, `round ${round}: expected exactly 1 winner, got ${JSON.stringify(results)}`);
+      assert.equal(losers.length, 1, `round ${round}: expected exactly 1 rejected contender, got ${JSON.stringify(results)}`);
+      assert.equal(fs.existsSync(lockPath), false, `round ${round}: lock file should be cleanly released`);
+    };
+
+    for (let round = 0; round < 4; round++) {
+      await runOneRound(round);
+    }
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

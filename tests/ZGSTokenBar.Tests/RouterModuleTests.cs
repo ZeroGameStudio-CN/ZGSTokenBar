@@ -1327,6 +1327,43 @@ internal static partial class RouterModuleTests
             && !lagStrip.AccessibleDescription!.Contains("暂无已结束任务"),
             "Missing today bucket in metadata.days never contradicts non-empty Today history with 今日 0 条 / 暂无已结束任务");
         lagForm.Close();
+
+        // Also cover the sole-day case where metadata.days is completely empty (HasAnyHistory=false initially),
+        // yet Today scope returns positive total/failed rows: ReconcileScopedTotal must restore HasAnyHistory=true and counts.
+        var emptyDays = JsonSerializer.SerializeToElement(Array.Empty<object>());
+        var soleMissing = RouterTaskPresentation.SummarizeDailyThroughput(emptyDays.EnumerateArray(), new DateOnly(2026, 12, 11), "2026-12-11");
+        Check(!soleMissing.HasAnyHistory && soleMissing.RangeKind == RouterHistoryRangeKind.Today && soleMissing.RangeDate == "2026-12-11",
+            "Empty metadata.days initially yields HasAnyHistory=false with Today range metadata preserved");
+        var soleReconciled = RouterTaskPresentation.ReconcileScopedTotal(soleMissing, scopedTotal: 36, scopedCompleted: 33, scopedFailed: 3, hasCounts: true);
+        Check(soleReconciled.HasAnyHistory
+            && soleReconciled.ActiveDays == 1
+            && soleReconciled.TotalProcessed == 36
+            && soleReconciled.TodayTotal == 36
+            && soleReconciled.SelectedCompleted == 33
+            && soleReconciled.SelectedFailed == 3
+            && soleReconciled.SummaryText == "今日 36 条"
+            && soleReconciled.TooltipSection.Contains("今日（2026-12-11） · 共 36 条（成功 33 · 失败 3）"),
+            "ReconcileScopedTotal restores HasAnyHistory and counts when the only active day bucket is missing from metadata.days");
+
+        using var soleLagHandler = new Fixture
+        {
+            HistoryTotal = 36,
+            HistoryDays = [],
+        };
+        using var soleLagForm = new RouterMonitorForm(new RouterMonitorClient(soleLagHandler), observe: false, initialProject: Fixture.Project)
+        { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        soleLagForm.Show();
+        Pump(soleLagForm.RefreshViewAsync());
+        var soleLagControls = AllControls(soleLagForm).ToArray();
+        var soleLagStrip = soleLagControls.OfType<RouterHistoryMetricsStrip>().Single();
+        var soleLagSummary = soleLagControls.OfType<System.Windows.Forms.Label>().Single(l => l.AccessibleDescription?.Contains("记录快照") == true);
+        Check(soleLagSummary.Text == "36 条  ·  2 失败"
+            && soleLagStrip.Visible
+            && soleLagStrip.Data.HasAnyHistory
+            && soleLagStrip.Text == "今日 36 条"
+            && soleLagStrip.Data.SelectedFailed == 2,
+            "RouterMonitorForm reconciles Today strip even when metadata.days is completely empty");
+        soleLagForm.Close();
     }
 
     private static void DailyDurationBreakdown(string? captureDirectory = null)

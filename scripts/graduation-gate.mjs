@@ -2,13 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
   rmSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -17,8 +17,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-
-const STALE_UNREADABLE_LOCK_AGE_MS = 2000;
 
 export function parseGateOptions(argv = process.argv.slice(2), env = process.env) {
   const modeArg = argv.find(arg => arg.startsWith('--mode='));
@@ -73,8 +71,13 @@ export function parseGateOptions(argv = process.argv.slice(2), env = process.env
   };
 }
 
-export function resolveReuseCacheDir(repoRoot = process.cwd(), baseTmpDir = tmpdir()) {
-  const normalizedRoot = resolve(repoRoot).toLowerCase();
+export function resolveReuseCacheDir(
+  repoRoot = process.cwd(),
+  baseTmpDir = tmpdir(),
+  { platform = process.platform } = {},
+) {
+  const resolvedRoot = resolve(repoRoot);
+  const normalizedRoot = platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
   const hash12 = createHash('sha256').update(normalizedRoot).digest('hex').slice(0, 12);
   return join(baseTmpDir, `zgstokenbar-verify-cache-${hash12}`);
 }
@@ -93,11 +96,21 @@ function readLockMetadata(lockPath) {
   try {
     const raw = readFileSync(lockPath, 'utf8').trim();
     if (!raw) return { missing: false, parsed: null };
-    return { missing: false, parsed: JSON.parse(raw) };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { missing: false, parsed: null };
+    }
+    return { missing: false, parsed };
   } catch (error) {
     if (error?.code === 'ENOENT') return { missing: true, parsed: null };
     return { missing: false, parsed: null };
   }
+}
+
+function makeCacheLockError(message) {
+  const lockError = new Error(message);
+  lockError.code = 'ECACHELOCKED';
+  return lockError;
 }
 
 export function acquireCacheLock(cacheDir, {
@@ -115,80 +128,120 @@ export function acquireCacheLock(cacheDir, {
     repoRoot: resolve(repoRoot),
     createdAt: new Date(now()).toISOString(),
   });
+  const tmpPath = join(cacheDir, `.cache.lock.${pid}.${token}.tmp`);
 
-  for (let attempt = 0; attempt < 3; attempt++) {
-    let fd = null;
-    try {
-      fd = openSync(lockPath, 'wx');
-      writeFileSync(fd, payload, 'utf8');
-      closeSync(fd);
-      fd = null;
+  // Publish the full JSON payload atomically via linkSync so cache.lock is never observable empty/partial.
+  writeFileSync(tmpPath, payload, { encoding: 'utf8', flag: 'wx' });
 
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        process.off('exit', release);
-        try {
-          const current = readLockMetadata(lockPath);
-          if (!current.missing && (!current.parsed || current.parsed.token === token)) {
-            unlinkSync(lockPath);
-          }
-        } catch (error) {
-          if (error?.code !== 'ENOENT') {
-            console.warn(`Could not remove cache lock ${lockPath}: ${error.message}`);
-          }
+  const buildHandle = () => {
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      process.off('exit', release);
+      try {
+        const current = readLockMetadata(lockPath);
+        if (!current.missing && current.parsed && current.parsed.token === token && current.parsed.pid === pid) {
+          unlinkSync(lockPath);
         }
-      };
-      process.once('exit', release);
-      return { lockPath, token, release };
-    } catch (error) {
-      if (fd !== null) {
-        try { closeSync(fd); } catch {}
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
+          console.warn(`Could not remove cache lock ${lockPath}: ${error.message}`);
+        }
       }
-      if (error?.code !== 'EEXIST') throw error;
+    };
+    process.once('exit', release);
+    return { lockPath, token, release };
+  };
+
+  const tryLinkLock = () => {
+    try {
+      linkSync(tmpPath, lockPath);
+      return true;
+    } catch (error) {
+      if (error?.code === 'EEXIST') return false;
+      throw error;
+    }
+  };
+
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (tryLinkLock()) {
+        return buildHandle();
+      }
 
       const existing = readLockMetadata(lockPath);
       if (existing.missing) continue;
 
       const holderPid = existing.parsed?.pid;
-      if (Number.isInteger(holderPid) && isAlive(holderPid)) {
-        const lockError = new Error(
-          `Reuse cache is already locked by active PID ${holderPid} (${lockPath}). Wait for the other run to finish or omit --reuse-cache.`,
+      const staleToken = existing.parsed?.token;
+      if (!Number.isInteger(holderPid) || typeof staleToken !== 'string' || staleToken.length === 0) {
+        throw makeCacheLockError(
+          `Reuse cache lock is unreadable or corrupt (${lockPath}). Inspect and remove it manually, or omit --reuse-cache.`,
         );
-        lockError.code = 'ECACHELOCKED';
-        throw lockError;
       }
 
-      if (!existing.parsed) {
-        let ageMs = 0;
-        try {
-          ageMs = now() - statSync(lockPath).mtimeMs;
-        } catch (statError) {
-          if (statError?.code === 'ENOENT') continue;
+      if (isAlive(holderPid)) {
+        throw makeCacheLockError(
+          `Reuse cache is already locked by active PID ${holderPid} (${lockPath}). Wait for the other run to finish or omit --reuse-cache.`,
+        );
+      }
+
+      // Mutually exclusive stale-lock reclamation keyed to the observed dead lock's unique token:
+      // only the single winner of reclaimPath may unlink that exact staleToken and atomically link the new lock.
+      const staleHash = createHash('sha256').update(staleToken).digest('hex').slice(0, 16);
+      const reclaimPath = join(cacheDir, `.cache.lock.reclaim.${staleHash}`);
+      let reclaimFd = null;
+      try {
+        reclaimFd = openSync(reclaimPath, 'wx');
+        writeFileSync(reclaimFd, JSON.stringify({ pid, token, staleToken }), 'utf8');
+        closeSync(reclaimFd);
+        reclaimFd = null;
+      } catch (reclaimError) {
+        if (reclaimFd !== null) {
+          try { closeSync(reclaimFd); } catch {}
         }
-        if (ageMs < STALE_UNREADABLE_LOCK_AGE_MS) {
-          const lockError = new Error(
-            `Reuse cache lock is currently being initialized (${lockPath}). Wait for the other run to finish or omit --reuse-cache.`,
+        if (reclaimError?.code === 'EEXIST') {
+          throw makeCacheLockError(
+            `Reuse cache stale lock is currently being reclaimed by another process (${reclaimPath}). Retry shortly or omit --reuse-cache.`,
           );
-          lockError.code = 'ECACHELOCKED';
-          throw lockError;
         }
+        throw reclaimError;
       }
 
       try {
-        unlinkSync(lockPath);
-      } catch (unlinkError) {
-        if (unlinkError?.code !== 'ENOENT') throw unlinkError;
+        const current = readLockMetadata(lockPath);
+        if (current.missing) continue;
+        if (!current.parsed || current.parsed.token !== staleToken || isAlive(current.parsed.pid)) {
+          continue;
+        }
+        try {
+          unlinkSync(lockPath);
+        } catch (unlinkError) {
+          if (unlinkError?.code !== 'ENOENT') throw unlinkError;
+        }
+        if (tryLinkLock()) {
+          return buildHandle();
+        }
+      } finally {
+        try {
+          unlinkSync(reclaimPath);
+        } catch (cleanupError) {
+          if (cleanupError?.code !== 'ENOENT') {
+            console.warn(`Could not remove stale-lock reclaim guard ${reclaimPath}: ${cleanupError.message}`);
+          }
+        }
       }
     }
-  }
 
-  const contentionError = new Error(
-    `Reuse cache lock could not be acquired due to concurrent contention (${lockPath}).`,
-  );
-  contentionError.code = 'ECACHELOCKED';
-  throw contentionError;
+    throw makeCacheLockError(
+      `Reuse cache lock could not be acquired due to concurrent contention (${lockPath}).`,
+    );
+  } finally {
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+  }
 }
 
 async function runGate() {
