@@ -1,11 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync,
   existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -107,30 +105,48 @@ function readLockMetadata(lockPath) {
   }
 }
 
+const MAX_RECLAIM_DEPTH = 4;
+
+function isValidLockMetadata(parsed) {
+  return Boolean(
+    parsed
+    && typeof parsed === 'object'
+    && !Array.isArray(parsed)
+    && Number.isInteger(parsed.pid)
+    && parsed.pid > 0
+    && typeof parsed.token === 'string'
+    && parsed.token.length > 0,
+  );
+}
+
 function makeCacheLockError(message) {
   const lockError = new Error(message);
   lockError.code = 'ECACHELOCKED';
   return lockError;
 }
 
-export function acquireCacheLock(cacheDir, {
+function acquireAtomicLockFile(cacheDir, lockPath, {
   repoRoot = process.cwd(),
   pid = process.pid,
   isAlive = isProcessAlive,
   now = Date.now,
+  depth = 0,
+  onBeforeReclaim = null,
+  onAfterReclaimGuard = null,
+  staleTargetToken = null,
 } = {}) {
   mkdirSync(cacheDir, { recursive: true });
-  const lockPath = join(cacheDir, 'cache.lock');
   const token = randomUUID();
   const payload = JSON.stringify({
     pid,
     token,
     repoRoot: resolve(repoRoot),
+    ...(staleTargetToken ? { staleToken: staleTargetToken } : {}),
     createdAt: new Date(now()).toISOString(),
   });
   const tmpPath = join(cacheDir, `.cache.lock.${pid}.${token}.tmp`);
 
-  // Publish the full JSON payload atomically via linkSync so cache.lock is never observable empty/partial.
+  // Publish the full JSON payload atomically via linkSync so lock files are never observable empty/partial.
   writeFileSync(tmpPath, payload, { encoding: 'utf8', flag: 'wx' });
 
   const buildHandle = () => {
@@ -141,7 +157,8 @@ export function acquireCacheLock(cacheDir, {
       process.off('exit', release);
       try {
         const current = readLockMetadata(lockPath);
-        if (!current.missing && current.parsed && current.parsed.token === token && current.parsed.pid === pid) {
+        if (!current.missing && isValidLockMetadata(current.parsed)
+          && current.parsed.token === token && current.parsed.pid === pid) {
           unlinkSync(lockPath);
         }
       } catch (error) {
@@ -173,46 +190,56 @@ export function acquireCacheLock(cacheDir, {
       const existing = readLockMetadata(lockPath);
       if (existing.missing) continue;
 
-      const holderPid = existing.parsed?.pid;
-      const staleToken = existing.parsed?.token;
-      if (!Number.isInteger(holderPid) || typeof staleToken !== 'string' || staleToken.length === 0) {
+      if (!isValidLockMetadata(existing.parsed)) {
         throw makeCacheLockError(
           `Reuse cache lock is unreadable or corrupt (${lockPath}). Inspect and remove it manually, or omit --reuse-cache.`,
         );
       }
 
+      const holderPid = existing.parsed.pid;
+      const staleToken = existing.parsed.token;
       if (isAlive(holderPid)) {
         throw makeCacheLockError(
           `Reuse cache is already locked by active PID ${holderPid} (${lockPath}). Wait for the other run to finish or omit --reuse-cache.`,
         );
       }
 
-      // Mutually exclusive stale-lock reclamation keyed to the observed dead lock's unique token:
-      // only the single winner of reclaimPath may unlink that exact staleToken and atomically link the new lock.
-      const staleHash = createHash('sha256').update(staleToken).digest('hex').slice(0, 16);
-      const reclaimPath = join(cacheDir, `.cache.lock.reclaim.${staleHash}`);
-      let reclaimFd = null;
-      try {
-        reclaimFd = openSync(reclaimPath, 'wx');
-        writeFileSync(reclaimFd, JSON.stringify({ pid, token, staleToken }), 'utf8');
-        closeSync(reclaimFd);
-        reclaimFd = null;
-      } catch (reclaimError) {
-        if (reclaimFd !== null) {
-          try { closeSync(reclaimFd); } catch {}
-        }
-        if (reclaimError?.code === 'EEXIST') {
-          throw makeCacheLockError(
-            `Reuse cache stale lock is currently being reclaimed by another process (${reclaimPath}). Retry shortly or omit --reuse-cache.`,
-          );
-        }
-        throw reclaimError;
+      if (depth >= MAX_RECLAIM_DEPTH) {
+        throw makeCacheLockError(
+          `Reuse cache stale lock reclaim depth exceeded (${lockPath}). Inspect and remove stale lock files manually, or omit --reuse-cache.`,
+        );
       }
 
+      if (depth === 0 && typeof onBeforeReclaim === 'function') {
+        onBeforeReclaim({ lockPath, staleToken, holderPid });
+      }
+
+      // Mutually exclusive stale-lock reclamation keyed to the observed dead lock's unique token.
+      // Because the reclaim guard uses the exact same atomic linkSync + dead-PID takeover protocol,
+      // a reclaimer killed mid-reclaim (SIGKILL) is safely taken over without concurrent-write races.
+      const staleHash = createHash('sha256').update(staleToken).digest('hex').slice(0, 16);
+      const reclaimPath = join(cacheDir, `.cache.lock.reclaim.${staleHash}`);
+      const guard = acquireAtomicLockFile(cacheDir, reclaimPath, {
+        repoRoot,
+        pid,
+        isAlive,
+        now,
+        depth: depth + 1,
+        staleTargetToken: staleToken,
+      });
+
       try {
+        if (depth === 0 && typeof onAfterReclaimGuard === 'function') {
+          onAfterReclaimGuard({ lockPath, reclaimPath, staleToken });
+        }
         const current = readLockMetadata(lockPath);
         if (current.missing) continue;
-        if (!current.parsed || current.parsed.token !== staleToken || isAlive(current.parsed.pid)) {
+        if (!isValidLockMetadata(current.parsed)) {
+          throw makeCacheLockError(
+            `Reuse cache lock is unreadable or corrupt (${lockPath}). Inspect and remove it manually, or omit --reuse-cache.`,
+          );
+        }
+        if (current.parsed.token !== staleToken || isAlive(current.parsed.pid)) {
           continue;
         }
         try {
@@ -224,13 +251,7 @@ export function acquireCacheLock(cacheDir, {
           return buildHandle();
         }
       } finally {
-        try {
-          unlinkSync(reclaimPath);
-        } catch (cleanupError) {
-          if (cleanupError?.code !== 'ENOENT') {
-            console.warn(`Could not remove stale-lock reclaim guard ${reclaimPath}: ${cleanupError.message}`);
-          }
-        }
+        guard.release();
       }
     }
 
@@ -242,6 +263,26 @@ export function acquireCacheLock(cacheDir, {
       unlinkSync(tmpPath);
     } catch {}
   }
+}
+
+export function acquireCacheLock(cacheDir, {
+  repoRoot = process.cwd(),
+  pid = process.pid,
+  isAlive = isProcessAlive,
+  now = Date.now,
+  onBeforeReclaim = null,
+  onAfterReclaimGuard = null,
+} = {}) {
+  const lockPath = join(cacheDir, 'cache.lock');
+  return acquireAtomicLockFile(cacheDir, lockPath, {
+    repoRoot,
+    pid,
+    isAlive,
+    now,
+    depth: 0,
+    onBeforeReclaim,
+    onAfterReclaimGuard,
+  });
 }
 
 async function runGate() {

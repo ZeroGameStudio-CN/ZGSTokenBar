@@ -135,14 +135,20 @@ test('acquireCacheLock rejects concurrent active locks and recovers stale locks'
     }
     assert.equal(fs.existsSync(staleLockPath), false);
 
-    // Corrupt / empty lock fails closed (never auto-unlinked even after arbitrary delay).
-    fs.writeFileSync(staleLockPath, '', 'utf8');
-    assert.throws(
-      () => acquireCacheLock(cacheDir, { repoRoot: tempRoot, now: () => Date.now() + 60_000 }),
-      error => error?.code === 'ECACHELOCKED' && /unreadable or corrupt/i.test(error.message),
-    );
-    assert.equal(fs.existsSync(staleLockPath), true);
-    fs.unlinkSync(staleLockPath);
+    // Corrupt / empty / invalid-PID (0 or negative) locks fail closed without auto-deletion.
+    for (const badPayload of [
+      '',
+      JSON.stringify({ pid: 0, token: 'zero-pid', repoRoot: tempRoot }),
+      JSON.stringify({ pid: -42, token: 'neg-pid', repoRoot: tempRoot }),
+    ]) {
+      fs.writeFileSync(staleLockPath, badPayload, 'utf8');
+      assert.throws(
+        () => acquireCacheLock(cacheDir, { repoRoot: tempRoot, now: () => Date.now() + 60_000 }),
+        error => error?.code === 'ECACHELOCKED' && /unreadable or corrupt/i.test(error.message),
+      );
+      assert.equal(fs.existsSync(staleLockPath), true);
+      fs.unlinkSync(staleLockPath);
+    }
 
     // release() never deletes an unparseable or replaced lock file it does not own.
     const guarded = acquireCacheLock(cacheDir, { repoRoot: tempRoot });
@@ -155,7 +161,7 @@ test('acquireCacheLock rejects concurrent active locks and recovers stale locks'
   }
 });
 
-test('two concurrent processes reclaiming the same stale lock allow at most one holder', async () => {
+test('two concurrent processes synchronized after reading the same stale token allow at most one holder', async () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztb-lock-race-'));
   try {
     const cacheDir = path.join(tempRoot, 'cache');
@@ -163,13 +169,23 @@ test('two concurrent processes reclaiming the same stale lock allow at most one 
     const lockPath = path.join(cacheDir, 'cache.lock');
     const gateModuleUrl = pathToFileURL(path.resolve('scripts/graduation-gate.mjs')).href;
     const workerScript = `
+      import fs from 'node:fs';
+      import path from 'node:path';
       import { acquireCacheLock } from ${JSON.stringify(gateModuleUrl)};
-      const cacheDir = process.argv[1];
-      const repoRoot = process.argv[2];
-      const startAt = Number(process.argv[3]);
-      while (Date.now() < startAt) {}
+      const [cacheDir, repoRoot, barrierDir, workerId] = process.argv.slice(1);
       try {
-        const handle = acquireCacheLock(cacheDir, { repoRoot });
+        const handle = acquireCacheLock(cacheDir, {
+          repoRoot,
+          onBeforeReclaim: ({ staleToken }) => {
+            fs.writeFileSync(path.join(barrierDir, 'seen-' + workerId), staleToken, 'utf8');
+            const deadline = Date.now() + 5000;
+            while (Date.now() < deadline) {
+              if (fs.existsSync(path.join(barrierDir, 'seen-A')) && fs.existsSync(path.join(barrierDir, 'seen-B'))) {
+                break;
+              }
+            }
+          },
+        });
         await new Promise(r => setTimeout(r, 250));
         handle.release();
         process.stdout.write('ACQUIRED\\n');
@@ -181,17 +197,19 @@ test('two concurrent processes reclaiming the same stale lock allow at most one 
     `;
 
     const runOneRound = async (round) => {
+      const barrierDir = path.join(tempRoot, `barrier-${round}`);
+      fs.mkdirSync(barrierDir, { recursive: true });
+      const staleToken = `dead-stale-token-${round}`;
       fs.writeFileSync(lockPath, JSON.stringify({
         pid: 99999999,
-        token: `dead-stale-token-${round}`,
+        token: staleToken,
         repoRoot: tempRoot,
         createdAt: '2026-01-01T00:00:00.000Z',
       }), 'utf8');
-      const startAt = Date.now() + 120;
-      const runChild = () => new Promise((resolveChild, rejectChild) => {
+      const runChild = (workerId) => new Promise((resolveChild, rejectChild) => {
         const child = spawn(
           process.execPath,
-          ['--input-type=module', '-e', workerScript, cacheDir, tempRoot, String(startAt)],
+          ['--input-type=module', '-e', workerScript, cacheDir, tempRoot, barrierDir, workerId],
           { stdio: ['ignore', 'pipe', 'pipe'] },
         );
         let stdout = '';
@@ -199,9 +217,12 @@ test('two concurrent processes reclaiming the same stale lock allow at most one 
         child.stdout.on('data', chunk => { stdout += chunk.toString(); });
         child.stderr.on('data', chunk => { stderr += chunk.toString(); });
         child.on('error', rejectChild);
-        child.on('close', code => resolveChild({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
+        child.on('close', code => resolveChild({ workerId, code, stdout: stdout.trim(), stderr: stderr.trim() }));
       });
-      const results = await Promise.all([runChild(), runChild()]);
+      const results = await Promise.all([runChild('A'), runChild('B')]);
+      // Confirm BOTH processes genuinely read the same stale token before entering reclaim!
+      assert.equal(fs.readFileSync(path.join(barrierDir, 'seen-A'), 'utf8'), staleToken);
+      assert.equal(fs.readFileSync(path.join(barrierDir, 'seen-B'), 'utf8'), staleToken);
       const winners = results.filter(r => r.code === 0 && r.stdout === 'ACQUIRED');
       const losers = results.filter(r => r.code === 2 && r.stdout.includes('ECACHELOCKED'));
       assert.equal(winners.length, 1, `round ${round}: expected exactly 1 winner, got ${JSON.stringify(results)}`);
@@ -212,6 +233,65 @@ test('two concurrent processes reclaiming the same stale lock allow at most one 
     for (let round = 0; round < 4; round++) {
       await runOneRound(round);
     }
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('next process safely takes over when a previous reclaimer is SIGKILLed while holding the reclaim guard', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztb-lock-kill-'));
+  try {
+    const cacheDir = path.join(tempRoot, 'cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const lockPath = path.join(cacheDir, 'cache.lock');
+    const staleToken = 'stale-token-killed-reclaimer';
+    fs.writeFileSync(lockPath, JSON.stringify({
+      pid: 99999999,
+      token: staleToken,
+      repoRoot: tempRoot,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    }), 'utf8');
+
+    const gateModuleUrl = pathToFileURL(path.resolve('scripts/graduation-gate.mjs')).href;
+    const recordPath = path.join(tempRoot, 'reclaim-path.txt');
+    const crashScript = `
+      import fs from 'node:fs';
+      import { acquireCacheLock } from ${JSON.stringify(gateModuleUrl)};
+      const [cacheDir, repoRoot, recordPath] = process.argv.slice(1);
+      acquireCacheLock(cacheDir, {
+        repoRoot,
+        onAfterReclaimGuard: ({ reclaimPath }) => {
+          fs.writeFileSync(recordPath, reclaimPath, 'utf8');
+          process.kill(process.pid, 'SIGKILL');
+        },
+      });
+    `;
+
+    const crashed = await new Promise((resolveChild, rejectChild) => {
+      const child = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', crashScript, cacheDir, tempRoot, recordPath],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      child.on('error', rejectChild);
+      child.on('close', (code, signal) => resolveChild({ code, signal }));
+    });
+    const recordedReclaimPath = fs.readFileSync(recordPath, 'utf8').trim();
+    assert.ok(recordedReclaimPath.length > 0, 'killed reclaimer should have created the reclaim guard before dying');
+    assert.equal(fs.existsSync(lockPath), true, 'stale cache.lock must remain after reclaimer SIGKILL');
+    assert.equal(fs.existsSync(recordedReclaimPath), true, 'orphaned reclaim guard must remain after reclaimer SIGKILL');
+
+    // The very next process must safely take over the dead reclaim guard and acquire cache.lock cleanly.
+    const nextHandle = acquireCacheLock(cacheDir, { repoRoot: tempRoot });
+    try {
+      const meta = JSON.parse(fs.readFileSync(nextHandle.lockPath, 'utf8'));
+      assert.equal(meta.pid, process.pid);
+      assert.equal(meta.token, nextHandle.token);
+      assert.equal(fs.existsSync(recordedReclaimPath), false, 'reclaim guard should be cleaned after takeover');
+    } finally {
+      nextHandle.release();
+    }
+    assert.equal(fs.existsSync(lockPath), false);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
