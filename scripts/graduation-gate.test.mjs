@@ -179,26 +179,44 @@ test('two concurrent processes synchronized after reading the same stale token a
           onBeforeReclaim: ({ staleToken }) => {
             fs.writeFileSync(path.join(barrierDir, 'seen-' + workerId), staleToken, 'utf8');
             const deadline = Date.now() + 5000;
+            let bothSeen = false;
             while (Date.now() < deadline) {
               if (fs.existsSync(path.join(barrierDir, 'seen-A')) && fs.existsSync(path.join(barrierDir, 'seen-B'))) {
+                bothSeen = true;
                 break;
               }
             }
+            if (!bothSeen) {
+              throw new Error('BARRIER_TIMEOUT');
+            }
           },
         });
-        await new Promise(r => setTimeout(r, 250));
-        handle.release();
+        fs.writeFileSync(path.join(barrierDir, 'acquired-' + workerId), String(process.pid), 'utf8');
         process.stdout.write('ACQUIRED\\n');
+        const releaseFlag = path.join(barrierDir, 'release-go');
+        const releaseDeadline = Date.now() + 10_000;
+        try {
+          while (!fs.existsSync(releaseFlag)) {
+            if (Date.now() >= releaseDeadline) {
+              throw new Error('RELEASE_WAIT_TIMEOUT');
+            }
+            await new Promise(r => setTimeout(r, 15));
+          }
+        } finally {
+          handle.release();
+        }
         process.exit(0);
       } catch (err) {
-        process.stdout.write('REJECTED:' + (err?.code || err?.message) + '\\n');
-        process.exit(2);
+        const label = err?.code || err?.message || 'UNKNOWN';
+        process.stdout.write('REJECTED:' + label + '\\n');
+        process.exit(err?.code === 'ECACHELOCKED' ? 2 : 3);
       }
     `;
 
     const runOneRound = async (round) => {
       const barrierDir = path.join(tempRoot, `barrier-${round}`);
       fs.mkdirSync(barrierDir, { recursive: true });
+      const releaseFlag = path.join(barrierDir, 'release-go');
       const staleToken = `dead-stale-token-${round}`;
       fs.writeFileSync(lockPath, JSON.stringify({
         pid: 99999999,
@@ -214,10 +232,21 @@ test('two concurrent processes synchronized after reading the same stale token a
         );
         let stdout = '';
         let stderr = '';
-        child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+        child.stdout.on('data', chunk => {
+          stdout += chunk.toString();
+          if (fs.existsSync(path.join(barrierDir, 'acquired-A')) && fs.existsSync(path.join(barrierDir, 'acquired-B'))) {
+            fs.writeFileSync(releaseFlag, 'both-acquired-abort', 'utf8');
+          }
+        });
         child.stderr.on('data', chunk => { stderr += chunk.toString(); });
         child.on('error', rejectChild);
-        child.on('close', code => resolveChild({ workerId, code, stdout: stdout.trim(), stderr: stderr.trim() }));
+        child.on('close', code => {
+          // Once the losing contender exits (or either side fails), allow the winner to release its lock.
+          if (code !== 0 && !fs.existsSync(releaseFlag)) {
+            fs.writeFileSync(releaseFlag, `contender-${workerId}-exited-${code}`, 'utf8');
+          }
+          resolveChild({ workerId, code, stdout: stdout.trim(), stderr: stderr.trim() });
+        });
       });
       const results = await Promise.all([runChild('A'), runChild('B')]);
       // Confirm BOTH processes genuinely read the same stale token before entering reclaim!
