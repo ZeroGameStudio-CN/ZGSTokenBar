@@ -2345,9 +2345,9 @@ internal static class RouterModuleTests
 
         var model = RouterVerifyOverviewModel.Parse(direct);
         Check(model.Available && model.DaemonPid == 105116 && model.Slots.Count == 4
-            && RouterVerifyOverviewModel.PillLabel(model.Slots[0]) == "01 净·B"
-            && RouterVerifyOverviewModel.PillLabel(model.Slots[1]) == "02 占"
-            && RouterVerifyOverviewModel.PillLabel(model.Slots[2]) == "03 脏"
+            && RouterVerifyOverviewModel.PillLabel(model.Slots[0]) == "01 就绪"
+            && RouterVerifyOverviewModel.PillLabel(model.Slots[1]) == "02 验证"
+            && RouterVerifyOverviewModel.PillLabel(model.Slots[2]) == "03 待清"
             && RouterVerifyOverviewModel.PillLabel(model.Slots[3]) == "04 待机"
             && RouterVerifyOverviewModel.SlotTooltip(model.Slots[1]).Contains("pro1 · HUD 修复")
             && RouterVerifyOverviewModel.SlotTooltip(model.Slots[2]).Contains("TestAsset.asset")
@@ -2363,7 +2363,7 @@ internal static class RouterModuleTests
                 && runningCard.MiniCards.Single().Summary.Count == 8,
                 "RouterPlugin verify pool card satisfies PluginValidation summary-item limit (<= 8)");
             var runningSummary = runningCard.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
-            Check(runningSummary["router.verify.slots"].Value.Text == "2/4 净 · 1 占 · 1 脏"
+            Check(runningSummary["router.verify.slots"].Value.Text == "2/4 就绪 · 1 验证 · 1 待清"
                 && runningSummary["router.verify.queued"].Value.Integer == 2
                 && runningSummary["router.verify.queued"].Status == "running",
                 "RouterPlugin attaches verify pool summary metrics when available");
@@ -2417,7 +2417,7 @@ internal static class RouterModuleTests
             var strip = AllControls(form).OfType<RouterVerifyStrip>().Single();
             Check(strip.Visible && strip.DesiredLogicalHeight == 32 && strip.Width > 200 && strip.Height > 20
                 && Math.Abs(rootTable.RowStyles[1].Height - 146f * scale) < 1f
-                && strip.AccessibleDescription!.Contains("验证池 2/4 净 · 1 占 · 1 脏"),
+                && strip.AccessibleDescription!.Contains("验证池 2/4 就绪 · 1 验证 · 1 待清"),
                 $"RouterMonitorForm shows verify strip and expands Row 1 cleanly (scale={scale})");
             using (var bmp = new Bitmap(strip.Width, strip.Height))
                 strip.DrawToBitmap(bmp, strip.ClientRectangle);

@@ -117,13 +117,33 @@ internal sealed record RouterVerifyOverviewModel(
     internal static string PillLabel(RouterVerifySlotView slot) => slot.State switch
     {
         "clean" when slot.EditorMode == "on_demand_gui" && slot.EditorPid is null => $"{slot.ShortLabel} 待机",
-        "clean" when slot.EditorModeActive == "batchmode" => $"{slot.ShortLabel} 净·B",
-        "clean" => $"{slot.ShortLabel} 净",
-        "leased" => $"{slot.ShortLabel} 占",
-        "reclaiming" => $"{slot.ShortLabel} 清",
-        "dirty_blocked" => $"{slot.ShortLabel} 脏",
-        "offline" => $"{slot.ShortLabel} 离",
+        "clean" when slot.EditorModeActive == "batchmode" => $"{slot.ShortLabel} 就绪",
+        "clean" => $"{slot.ShortLabel} 空闲",
+        "leased" => $"{slot.ShortLabel} 验证",
+        "reclaiming" => $"{slot.ShortLabel} 回收",
+        "dirty_blocked" => $"{slot.ShortLabel} 待清",
+        "offline" => $"{slot.ShortLabel} 离线",
         _ => $"{slot.ShortLabel} ?",
+    };
+
+    private static string ModeDisplay(string editorMode) => editorMode switch
+    {
+        "batchmode" => "后台常驻",
+        "on_demand_gui" => "按需界面",
+        "gui" => "界面模式",
+        _ => editorMode,
+    };
+
+    private static string StateDisplay(RouterVerifySlotView slot) => slot.State switch
+    {
+        "clean" when slot.EditorMode == "on_demand_gui" && slot.EditorPid is null => "待机（按需启动）",
+        "clean" when slot.EditorModeActive == "batchmode" => "就绪（热待命）",
+        "clean" => "空闲",
+        "leased" => "验证中",
+        "reclaiming" => "回收清理中",
+        "dirty_blocked" => "待清（有未预期改动，已拦截保护）",
+        "offline" => "离线",
+        _ => slot.State,
     };
 
     internal static Color PillAccent(RouterVerifySlotView slot) => slot.State switch
@@ -139,7 +159,7 @@ internal sealed record RouterVerifyOverviewModel(
     {
         var lines = new List<string>
         {
-            $"{slot.SlotId}  ·  {slot.EditorMode}  ·  {slot.State}",
+            $"{slot.SlotId}  ·  {ModeDisplay(slot.EditorMode)}  ·  {StateDisplay(slot)}",
             $"基线 {(slot.LoadedChangeset is { } cs ? "cs:" + cs.ToString(CultureInfo.InvariantCulture) : "—")}  ·  {slot.PendingCount} pending",
         };
         if (slot.EditorPid is { } pid)
@@ -195,7 +215,7 @@ internal sealed record RouterVerifyOverviewModel(
         var clean = Slots.Count(slot => slot.State == "clean");
         var leased = Slots.Count(slot => slot.State is "leased" or "reclaiming");
         var dirty = Slots.Count(slot => slot.State == "dirty_blocked");
-        return $"验证池 {clean}/{Slots.Count} 净 · {leased} 占 · {dirty} 脏 · 排队 {Queued} · 阻塞 {Blocked} · 已落 {Completed}";
+        return $"验证池 {clean}/{Slots.Count} 就绪 · {leased} 验证 · {dirty} 待清 · 排队 {Queued} · 阻塞 {Blocked} · 完成 {Completed}";
     }
 
     private static string FormatSubmissionLine(JsonElement item)
@@ -338,7 +358,7 @@ internal sealed class RouterVerifyStrip : Control
                 ? new("阻塞", _model.Blocked.ToString(CultureInfo.InvariantCulture), UiTokens.Negative)
                 : _model.Active > 0
                     ? new("进行", _model.Active.ToString(CultureInfo.InvariantCulture), UiTokens.Info)
-                    : new("已落", _model.Completed.ToString(CultureInfo.InvariantCulture), _model.Completed > 0 ? UiTokens.Positive : UiTokens.Muted),
+                    : new("完成", _model.Completed.ToString(CultureInfo.InvariantCulture), _model.Completed > 0 ? UiTokens.Positive : UiTokens.Muted),
         };
         var kpiEstimate = 0f;
         for (var i = 0; i < kpis.Count; i++)

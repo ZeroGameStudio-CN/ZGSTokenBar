@@ -69,9 +69,9 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
                 var vQueued = RouterJson.Integer(counts, "queued");
                 var vActive = RouterJson.Integer(counts, "active");
                 var vBlocked = RouterJson.Integer(counts, "blocked");
-                var parts = new List<string>(3) { $"{cleanCount}/{slots.Length} 净" };
-                if (leasedCount > 0) parts.Add($"{leasedCount} 占");
-                if (dirtyCount > 0) parts.Add($"{dirtyCount} 脏");
+                var parts = new List<string>(3) { $"{cleanCount}/{slots.Length} 就绪" };
+                if (leasedCount > 0) parts.Add($"{leasedCount} 验证");
+                if (dirtyCount > 0) parts.Add($"{dirtyCount} 待清");
                 verifyItems =
                 [
                     new("router.verify.slots", new("text", Text: string.Join(" · ", parts)), vBlocked > 0 ? "attention" : leasedCount > 0 ? "running" : cleanCount > 0 ? "idle" : "cleanup"),
