@@ -27,6 +27,10 @@ public sealed class CodexQuotaService
     {
     }
 
+    public static CodexQuotaService ForDataDirectory(HttpClient httpClient, string? dataDirectory) =>
+        new(httpClient, new ImportedCodexStore(
+            string.IsNullOrWhiteSpace(dataDirectory) ? new AppSettingsStore().DataDirectory : dataDirectory));
+
     internal CodexQuotaService(HttpClient httpClient, ImportedCodexStore imports)
         : this(httpClient, null, InteractiveCodexHomes.RegistryPath, imports: imports) { }
 
@@ -1018,7 +1022,9 @@ public sealed class CodexQuotaService
                     .OrderByDescending(candidate => candidate.Usage is not null)
                     .ThenByDescending(candidate => candidate.Live)
                     .FirstOrDefault();
-                var usage = result?.CockpitSignInRequired == true ? null : result?.Usage ?? account.Usage;
+                var rejected = result?.CockpitSignInRequired == true
+                    || (result is { Credential.Imported: true, HttpStatus: 401 or 403 });
+                var usage = rejected ? null : result?.Usage ?? account.Usage;
                 var creditCount = usage?.ResetCreditsAvailable ?? account.ResetCreditsAvailable;
                 var applicableCredits = result is { Live: true, Usage: not null }
                     ? result.Usage.ApplicableResetCredits : account.ApplicableResetCredits;
@@ -1028,7 +1034,9 @@ public sealed class CodexQuotaService
                     usage?.Windows ?? [],
                     usage is null
                         ? account.CapturedAt
-                        : result?.CapturedAt ?? now,
+                        : result?.Usage is not null
+                            ? result.CapturedAt ?? now
+                            : account.CapturedAt ?? now,
                     result?.Error)
                 {
                     CardKey = result is null

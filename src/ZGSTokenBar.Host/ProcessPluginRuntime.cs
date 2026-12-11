@@ -24,6 +24,19 @@ internal sealed class WindowsJobObject : IDisposable
     private const uint ExtendedStartupInfoPresent = 0x00080000;
     private const uint CreateNoWindow = 0x08000000;
     private const nint ProcThreadAttributeHandleList = 0x00020002;
+    private const uint PipeAccessInbound = 0x00000001;
+    private const uint PipeAccessOutbound = 0x00000002;
+    private const uint FileFlagFirstPipeInstance = 0x00080000;
+    private const uint FileFlagOverlapped = 0x40000000;
+    private const uint PipeTypeByte = 0x00000000;
+    private const uint PipeReadModeByte = 0x00000000;
+    private const uint PipeWait = 0x00000000;
+    private const uint PipeRejectRemoteClients = 0x00000008;
+    private const uint GenericRead = 0x80000000;
+    private const uint GenericWrite = 0x40000000;
+    private const uint OpenExisting = 3;
+    private const uint FileAttributeNormal = 0x00000080;
+    private static readonly nint InvalidHandleValue = new(-1);
     private nint _handle;
 
     private WindowsJobObject(nint handle)
@@ -134,9 +147,9 @@ internal sealed class WindowsJobObject : IDisposable
             process = Process.GetProcessById(unchecked((int)processInfo.ProcessId));
             process.EnableRaisingEvents = true;
 
-            stdinStream = new FileStream(TakeSafeHandle(ref parentStdinWrite), FileAccess.Write, 4096, isAsync: false);
-            stdoutStream = new FileStream(TakeSafeHandle(ref parentStdoutRead), FileAccess.Read, 4096, isAsync: false);
-            var stderrStream = new FileStream(TakeSafeHandle(ref parentStderrRead), FileAccess.Read, 4096, isAsync: false);
+            stdinStream = new FileStream(TakeSafeHandle(ref parentStdinWrite), FileAccess.Write, 4096, isAsync: true);
+            stdoutStream = new FileStream(TakeSafeHandle(ref parentStdoutRead), FileAccess.Read, 4096, isAsync: true);
+            var stderrStream = new FileStream(TakeSafeHandle(ref parentStderrRead), FileAccess.Read, 4096, isAsync: true);
             stderrReader = new StreamReader(stderrStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, 1024, leaveOpen: false);
 
             if (ResumeThread(processInfo.ThreadHandle) == uint.MaxValue)
@@ -230,22 +243,68 @@ internal sealed class WindowsJobObject : IDisposable
 
     private static void CreateInheritedPipe(out nint readHandle, out nint writeHandle, bool inheritReadEnd)
     {
-        var security = new SecurityAttributes
+        readHandle = 0;
+        writeHandle = 0;
+        var pipeName = $@"\\.\pipe\ZGSTokenBar.PluginIo.{Environment.ProcessId}.{Guid.NewGuid():N}";
+        var parentSecurity = new SecurityAttributes
         {
             Length = Marshal.SizeOf<SecurityAttributes>(),
             InheritHandle = 0,
         };
-        if (!CreatePipe(out readHandle, out writeHandle, ref security, 0))
+        var parentOpenMode = (inheritReadEnd ? PipeAccessOutbound : PipeAccessInbound)
+            | FileFlagOverlapped
+            | FileFlagFirstPipeInstance;
+        var parentHandle = CreateNamedPipeW(
+            pipeName,
+            parentOpenMode,
+            PipeTypeByte | PipeReadModeByte | PipeWait | PipeRejectRemoteClients,
+            1,
+            64 * 1024,
+            64 * 1024,
+            0,
+            ref parentSecurity);
+        if (parentHandle == InvalidHandleValue || parentHandle == 0)
         {
             throw new Win32Exception(Marshal.GetLastWin32Error());
         }
-        var childEnd = inheritReadEnd ? readHandle : writeHandle;
-        if (!SetHandleInformation(childEnd, HandleFlagInherit, HandleFlagInherit))
+
+        var childSecurity = new SecurityAttributes
+        {
+            Length = Marshal.SizeOf<SecurityAttributes>(),
+            InheritHandle = 1,
+        };
+        var childHandle = CreateFileW(
+            pipeName,
+            inheritReadEnd ? GenericRead : GenericWrite,
+            0,
+            ref childSecurity,
+            OpenExisting,
+            FileAttributeNormal,
+            0);
+        if (childHandle == InvalidHandleValue || childHandle == 0)
         {
             var error = Marshal.GetLastWin32Error();
-            CloseIfOpen(ref readHandle);
-            CloseIfOpen(ref writeHandle);
+            _ = CloseHandle(parentHandle);
             throw new Win32Exception(error);
+        }
+
+        if (!SetHandleInformation(childHandle, HandleFlagInherit, HandleFlagInherit))
+        {
+            var error = Marshal.GetLastWin32Error();
+            _ = CloseHandle(childHandle);
+            _ = CloseHandle(parentHandle);
+            throw new Win32Exception(error);
+        }
+
+        if (inheritReadEnd)
+        {
+            readHandle = childHandle;
+            writeHandle = parentHandle;
+        }
+        else
+        {
+            readHandle = parentHandle;
+            writeHandle = childHandle;
         }
     }
 
@@ -365,12 +424,26 @@ internal sealed class WindowsJobObject : IDisposable
         public nuint PeakJobMemoryUsed;
     }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CreatePipe(
-        out nint readPipe,
-        out nint writePipe,
-        ref SecurityAttributes pipeAttributes,
-        uint size);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint CreateNamedPipeW(
+        string name,
+        uint openMode,
+        uint pipeMode,
+        uint maxInstances,
+        uint outBufferSize,
+        uint inBufferSize,
+        uint defaultTimeOut,
+        ref SecurityAttributes securityAttributes);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint CreateFileW(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        ref SecurityAttributes securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        nint templateFile);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetHandleInformation(nint handle, uint mask, uint flags);

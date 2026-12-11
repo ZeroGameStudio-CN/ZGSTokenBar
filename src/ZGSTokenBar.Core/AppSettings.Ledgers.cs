@@ -41,6 +41,12 @@ public sealed partial class AppSettingsStore
             ProtectWritePath(CodexTokenUsageIndexPath);
             return new CodexTokenUsageIndex();
         }
+        catch (UnsupportedFutureSchemaException)
+        {
+            PreserveCorruptFile(CodexTokenUsageIndexPath);
+            ProtectWritePath(CodexTokenUsageIndexPath);
+            return new CodexTokenUsageIndex();
+        }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException)
         {
             PreserveCorruptFile(CodexTokenUsageIndexPath);
@@ -143,7 +149,9 @@ public sealed partial class AppSettingsStore
     {
         // Validate the deserialized header without building a second full DOM.
         // A missing legacy header still normalizes to the current in-memory schema.
-        if (index.SchemaVersion is < 1 or > CodexTokenUsageIndex.CurrentSchemaVersion)
+        if (index.SchemaVersion > CodexTokenUsageIndex.CurrentSchemaVersion)
+            throw new UnsupportedFutureSchemaException("Unsupported future Codex token usage index schema.");
+        if (index.SchemaVersion < 1)
             throw new JsonException("Unsupported Codex token usage index schema.");
         if (index.HistoricalBaselineTokens is < 0
             || (index.HistoricalBaselineTokens is null) != (index.HistoricalBaselineAt is null))
@@ -164,6 +172,10 @@ public sealed partial class AppSettingsStore
                 && schema.TryGetInt32(out var parsedSchema)
                     ? parsedSchema
                     : 1;
+            if (schemaVersion > CodexQuotaTokenHistory.CurrentSchemaVersion)
+            {
+                throw new UnsupportedFutureSchemaException("Unsupported future Codex quota token history schema.");
+            }
             if (schemaVersion != CodexQuotaTokenHistory.CurrentSchemaVersion)
             {
                 throw new JsonException("Unsupported Codex quota token history schema.");
@@ -190,6 +202,12 @@ public sealed partial class AppSettingsStore
         }
         catch (UnauthorizedAccessException)
         {
+            ProtectWritePath(CodexQuotaTokenHistoryPath);
+            return new CodexQuotaTokenHistory();
+        }
+        catch (UnsupportedFutureSchemaException)
+        {
+            PreserveCorruptFile(CodexQuotaTokenHistoryPath);
             ProtectWritePath(CodexQuotaTokenHistoryPath);
             return new CodexQuotaTokenHistory();
         }
@@ -228,6 +246,8 @@ public sealed partial class AppSettingsStore
                 && schema.TryGetInt32(out var parsedSchema)
                     ? parsedSchema
                     : 0;
+            if (schemaVersion > CodexPlanChangeHistoryDocument.CurrentSchemaVersion)
+                throw new UnsupportedFutureSchemaException("Unsupported future Codex plan change history schema.");
             if (schemaVersion != CodexPlanChangeHistoryDocument.CurrentSchemaVersion)
                 throw new JsonException("Unsupported Codex plan change history schema.");
             var history = JsonSerializer.Deserialize<CodexPlanChangeHistoryDocument>(json, JsonOptions)
@@ -247,6 +267,12 @@ public sealed partial class AppSettingsStore
         }
         catch (UnauthorizedAccessException)
         {
+            ProtectWritePath(CodexPlanChangeHistoryPath);
+            return new CodexPlanChangeHistoryDocument();
+        }
+        catch (UnsupportedFutureSchemaException)
+        {
+            PreserveCorruptFile(CodexPlanChangeHistoryPath);
             ProtectWritePath(CodexPlanChangeHistoryPath);
             return new CodexPlanChangeHistoryDocument();
         }

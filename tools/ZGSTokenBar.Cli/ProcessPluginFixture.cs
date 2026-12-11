@@ -195,15 +195,12 @@ internal static class ProcessPluginFixture
         CancellationToken cancellationToken)
     {
         var header = new byte[4];
-        var headerRead = await ReadExactOrEofAsync(stream, header, cancellationToken);
+        var headerRead = await ReadExactOrEofAsync(stream, header, allowCleanEof: true, cancellationToken);
         if (!headerRead) return default;
         var length = BinaryPrimitives.ReadInt32LittleEndian(header);
         if (length is <= 0 or > ZgsHostApi.MaximumFrameBytes) throw new InvalidDataException();
         var payload = new byte[length];
-        if (!await ReadExactOrEofAsync(stream, payload, cancellationToken))
-        {
-            throw new EndOfStreamException();
-        }
+        await ReadExactOrEofAsync(stream, payload, allowCleanEof: false, cancellationToken);
         return JsonSerializer.Deserialize(payload, typeInfo);
     }
 
@@ -224,13 +221,18 @@ internal static class ProcessPluginFixture
     private static async ValueTask<bool> ReadExactOrEofAsync(
         Stream stream,
         Memory<byte> buffer,
+        bool allowCleanEof,
         CancellationToken cancellationToken)
     {
         var offset = 0;
         while (offset < buffer.Length)
         {
             var read = await stream.ReadAsync(buffer[offset..], cancellationToken);
-            if (read == 0) return offset == 0;
+            if (read == 0)
+            {
+                if (allowCleanEof && offset == 0) return false;
+                throw new EndOfStreamException();
+            }
             offset += read;
         }
         return true;

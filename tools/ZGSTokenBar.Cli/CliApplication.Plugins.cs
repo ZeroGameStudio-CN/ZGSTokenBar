@@ -12,7 +12,15 @@ internal static partial class CliApplication
     {
         var namespaceName = options.Command;
         var subcommand = Subcommand(options.Arguments, "help");
-        var online = await InvokeApiAsync("commands.list", null, options);
+        var probeOptions = options.Profile == "desktop"
+            ? options with
+            {
+                Timeout = options.Timeout < TimeSpan.FromMilliseconds(500)
+                    ? options.Timeout
+                    : TimeSpan.FromMilliseconds(500),
+            }
+            : options;
+        var online = await InvokeApiAsync("commands.list", null, probeOptions);
         if (online.Ok)
         {
             var commands = online.Result?.Deserialize(
@@ -254,8 +262,35 @@ internal static partial class CliApplication
     private static async Task<int> PluginCommandAsync(string[] commandArgs, CliArguments options)
     {
         var subcommand = Subcommand(commandArgs, "list");
-        if (subcommand is "list" or "describe" or "doctor")
+        if (subcommand == "doctor")
         {
+            return await PluginDoctorCommandAsync(options);
+        }
+        if (subcommand is "list" or "describe")
+        {
+            if (options.Profile == "desktop")
+            {
+                if (subcommand == "list")
+                {
+                    var live = await InvokeApiAsync("plugin.list", null, options);
+                    if (live.Ok) return CliOutput.Result(options.Json, "plugin list", live.Result ?? CliOutput.EmptyObject());
+                    if (live.Error?.Code != "app_not_running") return WriteApiFailure("plugin list", options.Json, live);
+                }
+                else
+                {
+                    var pluginId = Positional(commandArgs, 1);
+                    if (pluginId is null)
+                    {
+                        return CliOutput.Invalid(options.Json, "plugin describe", "Plugin ID is required.");
+                    }
+                    var live = await InvokeApiAsync(
+                        "plugin.describe",
+                        CliOutput.ObjectElement(("pluginId", pluginId)),
+                        options);
+                    if (live.Ok) return CliOutput.Result(options.Json, "plugin describe", live.Result ?? CliOutput.EmptyObject());
+                    if (live.Error?.Code != "app_not_running") return WriteApiFailure("plugin describe", options.Json, live);
+                }
+            }
             return await OfflinePluginCommandAsync(subcommand, commandArgs, options);
         }
         if (subcommand == "data")
@@ -317,6 +352,44 @@ internal static partial class CliApplication
         return CliOutput.Unknown($"plugin {subcommand}", options.Json);
     }
 
+    private static async Task<int> PluginDoctorCommandAsync(CliArguments options)
+    {
+        var store = new AppSettingsStore();
+        var plugins = LoadPlugins(store);
+        try
+        {
+            var errors = PluginValidation.ValidateCatalog(plugins.Select(plugin => plugin.Manifest).ToArray());
+            var installed = new PluginPackageManager(store.DataDirectory).InspectInstalled();
+            var result = new PluginDoctorResult(
+                errors.Count == 0 && installed.All(item => item.Valid),
+                errors,
+                installed);
+            var element = JsonSerializer.SerializeToElement(result, CliJsonContext.Default.PluginDoctorResult);
+            if (result.Healthy)
+            {
+                return CliOutput.Result(
+                    options.Json,
+                    "plugin doctor",
+                    element,
+                    "Plugin catalog is healthy.");
+            }
+            CliOutput.Write(
+                options.Json,
+                "plugin doctor",
+                element,
+                new("trust_failed", "Plugin validation failed."));
+            return 6;
+        }
+        finally
+        {
+            foreach (var plugin in plugins)
+            {
+                try { await plugin.DisposeAsync(); }
+                catch { }
+            }
+        }
+    }
+
     private static async Task<int> OfflinePluginCommandAsync(
         string subcommand,
         string[] commandArgs,
@@ -324,39 +397,27 @@ internal static partial class CliApplication
     {
         var store = new AppSettingsStore();
         var settings = store.Load();
-        var plugins = LoadPlugins(store);
-        var profile = ComposeProfile(options.Profile, settings, plugins);
-        await using var host = new ZgsTokenBarHost(
-            plugins,
-            profile,
-            ProductVersion(),
-            store.DataDirectory,
-            persistProfileState: false);
+        var plugins = LoadSelectedPlugins(store);
+        ZgsTokenBarHost? host = null;
         try
         {
+            var profile = ComposeProfile(options.Profile, settings, plugins);
+            host = new ZgsTokenBarHost(
+                plugins,
+                profile,
+                ProductVersion(),
+                store.DataDirectory,
+                persistProfileState: false);
             await host.StartAsync();
-        }
-        catch (Exception exception) when (
-            exception is HostCommandException or InvalidOperationException)
-        {
-            CliOutput.Write(
-                options.Json,
-                $"plugin {subcommand}",
-                null,
-                new("trust_failed", "Plugin catalog could not start."));
-            return 6;
-        }
-        if (subcommand == "list")
-        {
-            return CliOutput.Result(
-                options.Json,
-                "plugin list",
-                JsonSerializer.SerializeToElement(
-                    host.ListPlugins().ToArray(),
-                    ApiJsonContext.Default.PluginStatusArray));
-        }
-        if (subcommand == "describe")
-        {
+            if (subcommand == "list")
+            {
+                return CliOutput.Result(
+                    options.Json,
+                    "plugin list",
+                    JsonSerializer.SerializeToElement(
+                        host.ListPlugins().ToArray(),
+                        ApiJsonContext.Default.PluginStatusArray));
+            }
             var pluginId = Positional(commandArgs, 1);
             if (pluginId is null)
             {
@@ -377,28 +438,28 @@ internal static partial class CliApplication
                 "plugin describe",
                 JsonSerializer.SerializeToElement(plugin, ApiJsonContext.Default.PluginStatus));
         }
-
-        var errors = PluginValidation.ValidateCatalog(plugins.Select(plugin => plugin.Manifest).ToArray());
-        var installed = new PluginPackageManager(new AppSettingsStore().DataDirectory).InspectInstalled();
-        var result = new PluginDoctorResult(
-            errors.Count == 0 && installed.All(item => item.Valid),
-            errors,
-            installed);
-        var element = JsonSerializer.SerializeToElement(result, CliJsonContext.Default.PluginDoctorResult);
-        if (result.Healthy)
+        catch (Exception exception) when (
+            exception is HostCommandException or InvalidOperationException)
         {
-            return CliOutput.Result(
+            CliOutput.Write(
                 options.Json,
-                "plugin doctor",
-                element,
-                "Plugin catalog is healthy.");
+                $"plugin {subcommand}",
+                null,
+                new("trust_failed", "Plugin catalog could not start."));
+            return 6;
         }
-        CliOutput.Write(
-            options.Json,
-            "plugin doctor",
-            element,
-            new("trust_failed", "Plugin validation failed."));
-        return 6;
+        finally
+        {
+            if (host is not null) await host.DisposeAsync();
+            else
+            {
+                foreach (var plugin in plugins)
+                {
+                    try { await plugin.DisposeAsync(); }
+                    catch { }
+                }
+            }
+        }
     }
 
     private static int SetPluginEnabledOffline(

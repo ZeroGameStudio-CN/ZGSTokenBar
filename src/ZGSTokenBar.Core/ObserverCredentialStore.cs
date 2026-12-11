@@ -20,9 +20,10 @@ internal static class ObserverEndpoint
         }
 
         var isHttps = uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+        var isHttp = uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase);
         var isLoopback = uri.IsLoopback
             || uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase);
-        if (!isHttps && !isLoopback) return false;
+        if (!isHttps && !(isHttp && isLoopback)) return false;
 
         var builder = new UriBuilder(uri)
         {

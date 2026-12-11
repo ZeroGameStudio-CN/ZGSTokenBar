@@ -8,9 +8,11 @@ param(
   [string] $SevenZip = 'C:\Program Files\7-Zip\7z.exe'
 )
 $ErrorActionPreference = 'Stop'
-$packageRootPath = [IO.Path]::GetFullPath($PackageRoot)
-$stagingPath = [IO.Path]::GetFullPath($StagingRoot)
-if ($stagingPath.StartsWith($packageRootPath, [StringComparison]::OrdinalIgnoreCase)) {
+$packageRootPath = [IO.Path]::GetFullPath($PackageRoot).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+$stagingPath = [IO.Path]::GetFullPath($StagingRoot).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+$packageRootPrefix = $packageRootPath + [IO.Path]::DirectorySeparatorChar
+if ($stagingPath.Equals($packageRootPath, [StringComparison]::OrdinalIgnoreCase) -or
+    $stagingPath.StartsWith($packageRootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
   throw 'Staging must be separate from the original archive.'
 }
 if (Test-Path -LiteralPath $stagingPath) {
@@ -63,6 +65,13 @@ foreach ($manifestFile in $manifestFiles) {
         $verified = $false
         break
       }
+      if ($path.EndsWith('.jsonl.bak', [StringComparison]::OrdinalIgnoreCase)) {
+        $session = $path.Substring(0, $path.Length - 4)
+        if (-not (Test-Path -LiteralPath $session) -or (Get-FileHash -LiteralPath $session).Hash -ne $file.sha256) {
+          $verified = $false
+          break
+        }
+      }
     }
   }
   if (-not $verified) {
@@ -79,7 +88,7 @@ foreach ($manifestFile in $manifestFiles) {
           (Get-FileHash -LiteralPath $path).Hash -ne $file.sha256) { throw 'Extracted session verification failed.' }
       if ($path.EndsWith('.jsonl.bak', [StringComparison]::OrdinalIgnoreCase)) {
         $session = $path.Substring(0, $path.Length - 4)
-        if (-not (Test-Path -LiteralPath $session)) { Copy-Item -LiteralPath $path -Destination $session }
+        Copy-Item -LiteralPath $path -Destination $session -Force
       }
     }
     [IO.File]::WriteAllText($receipt, ($selected | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))

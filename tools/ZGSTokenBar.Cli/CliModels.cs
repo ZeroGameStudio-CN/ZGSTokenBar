@@ -131,6 +131,26 @@ internal sealed record PluginDoctorResult(
     bool Healthy,
     IReadOnlyList<string> CatalogErrors,
     IReadOnlyList<InstalledPluginStatus> Installed);
+internal sealed record CliPreferencesSnapshot(
+    string UsageBreakdownPeriod,
+    string UsageActivityGrain,
+    string UsageSelectedProvider,
+    string[] UsageProviderOrder,
+    bool UsageBoardLightTheme,
+    string[] UsageBoardCollapsedLedgers,
+    string RouterHistoryScope,
+    int RefreshMinutes,
+    string Locale,
+    string BackgroundPalette,
+    string DockRingWindowMode,
+    Dictionary<string, string> DockRingProviderWindowModes,
+    string AntigravityPrimaryGroup,
+    bool OpenAtLogin,
+    bool EnableAlerts,
+    bool EnableAnimations,
+    bool EmbedInTaskbar,
+    string[] HiddenDockItems);
+
 internal sealed record ProcessAcceptanceArtifact(
     string PluginId,
     bool Discovered,
@@ -161,6 +181,7 @@ internal sealed record ProcessAcceptanceArtifact(
 [JsonSerializable(typeof(MigrationStatus))]
 [JsonSerializable(typeof(InstalledPluginStatus))]
 [JsonSerializable(typeof(AcceptanceResult))]
+[JsonSerializable(typeof(CliPreferencesSnapshot))]
 [JsonSerializable(typeof(ProcessAcceptanceArtifact))]
 [JsonSerializable(typeof(string[]))]
 internal partial class CliJsonContext : JsonSerializerContext;

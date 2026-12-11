@@ -8,22 +8,24 @@ namespace ZGSTokenBar.Cli;
 
 internal static partial class CliApplication
 {
-    private static async Task<int> Sub2ApiCommandAsync(string[] commandLine, bool asJson)
+    private static async Task<int> Sub2ApiCommandAsync(string[] commandLine, CliArguments options)
     {
+        var asJson = options.Json;
         var subcommand = Subcommand(commandLine, "help");
         return subcommand switch
         {
-            "provision" => await ProvisionSub2ApiAsync(commandLine, asJson),
-            "configure" => await ConfigureSub2ApiAsync(commandLine, asJson),
+            "provision" => await ProvisionSub2ApiAsync(commandLine, options),
+            "configure" => await ConfigureSub2ApiAsync(commandLine, options),
             "status" => PrintSub2ApiStatus(asJson),
-            "disconnect" => await DisconnectSub2ApiAsync(asJson),
+            "disconnect" => await DisconnectSub2ApiAsync(options),
             "help" or "h" or "?" => PrintSub2ApiHelp(asJson),
             _ => CliOutput.Unknown($"sub2api {subcommand}", asJson),
         };
     }
 
-    private static async Task<int> ProvisionSub2ApiAsync(string[] commandLine, bool asJson)
+    private static async Task<int> ProvisionSub2ApiAsync(string[] commandLine, CliArguments options)
     {
+        var asJson = options.Json;
         if (!Sub2ApiPoolEndpoint.TryNormalize(Option(commandLine, "--endpoint"), out var endpoint))
         {
             return CliOutput.Invalid(
@@ -40,11 +42,14 @@ internal static partial class CliApplication
         {
             new Sub2ApiPoolConnectionStore().Write(new Sub2ApiPoolConnection(endpoint, token));
             new AppSettingsStore().SetSub2ApiPoolEnabled(true);
-            var syncError = await ReloadRunningAppSettingsAsync();
-            if (syncError is not null)
+            if (options.Profile != "headless")
             {
-                CliOutput.Write(asJson, "sub2api provision", null, syncError);
-                return 3;
+                var syncError = await ReloadRunningAppSettingsAsync();
+                if (syncError is not null)
+                {
+                    CliOutput.Write(asJson, "sub2api provision", null, syncError);
+                    return 3;
+                }
             }
             var payload = new Sub2ApiPoolProvisionResult(
                 Sub2ApiPoolEndpoint.Mask(endpoint),
@@ -72,8 +77,9 @@ internal static partial class CliApplication
         }
     }
 
-    private static async Task<int> ConfigureSub2ApiAsync(string[] commandLine, bool asJson)
+    private static async Task<int> ConfigureSub2ApiAsync(string[] commandLine, CliArguments options)
     {
+        var asJson = options.Json;
         var token = commandLine.Contains("--token-stdin", StringComparer.OrdinalIgnoreCase)
             ? Console.In.ReadToEnd().Trim()
             : string.Empty;
@@ -93,11 +99,14 @@ internal static partial class CliApplication
         {
             new Sub2ApiPoolConnectionStore().Write(new Sub2ApiPoolConnection(endpoint, token));
             new AppSettingsStore().SetSub2ApiPoolEnabled(true);
-            var syncError = await ReloadRunningAppSettingsAsync();
-            if (syncError is not null)
+            if (options.Profile != "headless")
             {
-                CliOutput.Write(asJson, "sub2api configure", null, syncError);
-                return 3;
+                var syncError = await ReloadRunningAppSettingsAsync();
+                if (syncError is not null)
+                {
+                    CliOutput.Write(asJson, "sub2api configure", null, syncError);
+                    return 3;
+                }
             }
             CliOutput.Write(
                 asJson,
@@ -132,37 +141,40 @@ internal static partial class CliApplication
                 new AppSettingsStore().IsSub2ApiPoolEnabled(),
                 connection is not null,
                 connection is null ? null : Sub2ApiPoolEndpoint.Mask(connection.Endpoint));
-            CliOutput.Legacy(
+            return CliOutput.Result(
                 asJson,
-                status,
+                "sub2api status",
+                JsonSerializer.SerializeToElement(status, CliJsonContext.Default.Sub2ApiPoolCliStatus),
                 connection is null
                     ? "Sub2API observer is not configured."
-                    : $"Sub2API observer is {(status.Enabled ? "enabled" : "disabled")} at {status.Endpoint}.",
-                CliJsonContext.Default.Sub2ApiPoolCliStatus);
-            return 0;
+                    : $"Sub2API observer is {(status.Enabled ? "enabled" : "disabled")} at {status.Endpoint}.");
         }
         catch
         {
-            CliOutput.Legacy(
+            CliOutput.Write(
                 asJson,
-                new Sub2ApiPoolCliStatus("Sub2API observer", false, false, null),
-                "Sub2API observer status is unavailable.",
-                CliJsonContext.Default.Sub2ApiPoolCliStatus);
+                "sub2api status",
+                null,
+                new("sub2api_status_unavailable", "Sub2API observer status is unavailable.", true));
             return 3;
         }
     }
 
-    private static async Task<int> DisconnectSub2ApiAsync(bool asJson)
+    private static async Task<int> DisconnectSub2ApiAsync(CliArguments options)
     {
+        var asJson = options.Json;
         try
         {
             new Sub2ApiPoolConnectionStore().Delete();
             new AppSettingsStore().SetSub2ApiPoolEnabled(false);
-            var syncError = await ReloadRunningAppSettingsAsync();
-            if (syncError is not null)
+            if (options.Profile != "headless")
             {
-                CliOutput.Write(asJson, "sub2api disconnect", null, syncError);
-                return 3;
+                var syncError = await ReloadRunningAppSettingsAsync();
+                if (syncError is not null)
+                {
+                    CliOutput.Write(asJson, "sub2api disconnect", null, syncError);
+                    return 3;
+                }
             }
             CliOutput.Write(
                 asJson,
@@ -193,11 +205,10 @@ internal static partial class CliApplication
             "status                                          Report observer configuration",
             "disconnect                                      Remove observer credential",
         };
-        CliOutput.Legacy(
+        return CliOutput.Result(
             asJson,
-            new CliHelp("Sub2API observer CLI", commands),
-            "Sub2API observer CLI\n\n" + string.Join(Environment.NewLine, commands),
-            CliJsonContext.Default.CliHelp);
-        return 0;
+            "sub2api help",
+            JsonSerializer.SerializeToElement(new CliHelp("Sub2API observer CLI", commands), CliJsonContext.Default.CliHelp),
+            "Sub2API observer CLI\n\n" + string.Join(Environment.NewLine, commands));
     }
 }

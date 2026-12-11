@@ -408,6 +408,14 @@ if (args.Length == 3
 }
 
 if (args.Length == 1
+    && string.Equals(args[0], "--audit-regressions", StringComparison.OrdinalIgnoreCase))
+{
+    AuditFixRegressionTests.Run();
+    Console.WriteLine("PASS Audit persistence, ledger, transport and host regressions");
+    return 0;
+}
+
+if (args.Length == 1
     && string.Equals(args[0], "--sub2api-pool", StringComparison.OrdinalIgnoreCase))
 {
     TestSub2ApiPool();
@@ -757,6 +765,7 @@ var tests = new (string Name, Action Run)[]
     ("Observer credential v1 compatibility", TestObserverCredentialFormat),
     ("AI Gateway read-only balance", TestAiGatewayBalance),
     ("AI Gateway read-only usage", TestAiGatewayUsage),
+    ("Audit persistence, ledger, transport and host regressions", AuditFixRegressionTests.Run),
 };
 
 var slowWinFormsTests = new HashSet<string>(StringComparer.Ordinal)

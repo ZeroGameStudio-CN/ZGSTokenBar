@@ -159,6 +159,11 @@ public sealed record WindowInspection(
     public double? ConversationLiveRateTotal { get; init; }
     public int ConversationLiveRateCount { get; init; }
     public int[] ObservedCodexInstanceNumbers { get; init; } = [];
+    public string? UsageBreakdownPeriod { get; init; }
+    public string? UsageActivityGrain { get; init; }
+    public string? UsageSelectedProvider { get; init; }
+    public bool UsageBoardLightTheme { get; init; }
+    public string? RouterHistoryScope { get; init; }
 }
 
 public sealed record SnapshotSummary(

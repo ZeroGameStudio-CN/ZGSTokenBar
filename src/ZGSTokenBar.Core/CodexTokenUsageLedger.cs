@@ -112,6 +112,14 @@ public sealed class CodexTokenUsageLedger
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var retrying = _pending is not null;
+                    var baselineChanged = _pending is not null
+                        && (current.HistoricalBaselineTokens != _pending.HistoricalBaselineTokens
+                            || current.HistoricalBaselineAt != _pending.HistoricalBaselineAt);
+                    if (baselineChanged)
+                    {
+                        _pending = null;
+                        retrying = false;
+                    }
                     var reader = new CodexTokenUsageReader(MergePending(current, _pending));
                     observed = reader.Refresh(_homes(), now, cancellationToken);
                     if (retrying) observed = observed with { Changed = true };

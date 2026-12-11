@@ -187,6 +187,8 @@ internal sealed partial class QuotaApplicationContext
         new(InvokeOnUiAsync(
             () =>
             {
+                if (string.Equals(Volatile.Read(ref _syncingPluginIdFromSettings), pluginId, StringComparison.Ordinal))
+                    return true;
                 var previous = _settings.IsPluginEnabled(pluginId,
                     _pluginHost.DescribePlugin(pluginId)?.Manifest.DefaultEnabled == true);
                 _settings.SetPluginEnabled(pluginId, enabled);

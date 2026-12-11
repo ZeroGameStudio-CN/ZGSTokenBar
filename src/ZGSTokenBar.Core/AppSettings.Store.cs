@@ -117,63 +117,49 @@ public sealed partial class AppSettingsStore
 
     public void SetAiGatewayBalanceEnabled(bool enabled)
     {
-        JsonObject settings;
-        string? expectedContents = null;
-        if (File.Exists(SettingsPath))
+        EnsureWritable(SettingsPath, "Settings file is busy. Please retry.");
+        CredentialSupport.AtomicUpdate(SettingsPath, existing =>
         {
-            try
+            var settings = ParseOrInitializeSettingsObject(existing);
+            settings["schemaVersion"] = AppSettings.CurrentSchemaVersion;
+            settings["enableAiGatewayBalance"] = enabled;
+            var pluginEnabled = settings["pluginEnabled"] as JsonObject ?? new JsonObject();
+            pluginEnabled["zgstokenbar.provider.ai-gateway"] = enabled;
+            settings["pluginEnabled"] = pluginEnabled;
+            var decisions = settings["pluginEnablementDecisions"] as JsonArray ?? [];
+            if (!decisions.Any(value =>
+                    value is JsonValue jsonValue
+                    && jsonValue.TryGetValue<string>(out var item)
+                    && string.Equals(item, "zgstokenbar.provider.ai-gateway", StringComparison.Ordinal)))
             {
-                var contents = File.ReadAllText(SettingsPath);
-                expectedContents = contents;
-                settings = JsonNode.Parse(contents) as JsonObject
-                    ?? throw new JsonException("Settings root must be an object.");
+                decisions.Add(JsonSerializer.SerializeToNode(
+                    "zgstokenbar.provider.ai-gateway",
+                    SettingsJsonContext.String));
             }
-            catch (JsonException exception)
-            {
-                throw new IOException("Settings file is invalid. Please repair it before changing this setting.", exception);
-            }
-        }
-        else
-        {
-            settings = new JsonObject();
-        }
-
-        settings["schemaVersion"] = AppSettings.CurrentSchemaVersion;
-        settings["enableAiGatewayBalance"] = enabled;
-        var pluginEnabled = settings["pluginEnabled"] as JsonObject ?? new JsonObject();
-        pluginEnabled["zgstokenbar.provider.ai-gateway"] = enabled;
-        settings["pluginEnabled"] = pluginEnabled;
-        var decisions = settings["pluginEnablementDecisions"] as JsonArray ?? [];
-        if (!decisions.Any(value => string.Equals(
-                value?.GetValue<string>(),
-                "zgstokenbar.provider.ai-gateway",
-                StringComparison.Ordinal)))
-        {
-            decisions.Add(JsonSerializer.SerializeToNode(
-                "zgstokenbar.provider.ai-gateway",
-                SettingsJsonContext.String));
-        }
-        settings["pluginEnablementDecisions"] = decisions;
-        if (!CredentialSupport.AtomicWrite(
-                SettingsPath,
-                settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
-                expectedContents))
-        {
-            throw new IOException("Settings file is busy. Please retry.");
-        }
+            settings["pluginEnablementDecisions"] = decisions;
+            return (settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), true);
+        });
     }
 
     public void SetSub2ApiPoolEnabled(bool enabled)
     {
-        JsonObject settings;
-        string? expectedContents = null;
-        if (File.Exists(SettingsPath))
+        EnsureWritable(SettingsPath, "Settings file is busy. Please retry.");
+        CredentialSupport.AtomicUpdate(SettingsPath, existing =>
+        {
+            var settings = ParseOrInitializeSettingsObject(existing);
+            settings["schemaVersion"] = AppSettings.CurrentSchemaVersion;
+            settings["enableSub2ApiPool"] = enabled;
+            return (settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), true);
+        });
+    }
+
+    private static JsonObject ParseOrInitializeSettingsObject(string? existing)
+    {
+        if (existing is not null)
         {
             try
             {
-                var contents = File.ReadAllText(SettingsPath);
-                expectedContents = contents;
-                settings = JsonNode.Parse(contents) as JsonObject
+                return JsonNode.Parse(existing) as JsonObject
                     ?? throw new JsonException("Settings root must be an object.");
             }
             catch (JsonException exception)
@@ -181,20 +167,11 @@ public sealed partial class AppSettingsStore
                 throw new IOException("Settings file is invalid. Please repair it before changing this setting.", exception);
             }
         }
-        else
-        {
-            settings = new JsonObject();
-        }
 
-        settings["schemaVersion"] = AppSettings.CurrentSchemaVersion;
-        settings["enableSub2ApiPool"] = enabled;
-        if (!CredentialSupport.AtomicWrite(
-                SettingsPath,
-                settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
-                expectedContents))
-        {
-            throw new IOException("Settings file is busy. Please retry.");
-        }
+        var defaults = new AppSettings();
+        defaults.Normalize();
+        return JsonSerializer.SerializeToNode(defaults, SettingsJsonContext.AppSettings) as JsonObject
+            ?? new JsonObject();
     }
 
     public bool IsAiGatewayBalanceEnabled()
@@ -584,6 +561,10 @@ public sealed partial class AppSettingsStore
                     && schema.TryGetInt32(out var parsedSchema)
                         ? parsedSchema
                         : 1;
+                if (schemaVersion > AppSettings.TransitionalProvenanceSchemaVersion)
+                {
+                    throw new UnsupportedFutureSchemaException("Unsupported future settings schema.");
+                }
                 if (schemaVersion is not (1 or 2 or AppSettings.TransitionalProvenanceSchemaVersion))
                 {
                     throw new JsonException("Unsupported settings schema.");
@@ -646,6 +627,12 @@ public sealed partial class AppSettingsStore
                 ProtectWritePath(path);
                 return null;
             }
+            catch (UnsupportedFutureSchemaException)
+            {
+                ProtectWritePath(path);
+                invalidContents = json;
+                return null;
+            }
             catch (Exception)
             {
                 ClearWriteProtection(path);
@@ -657,12 +644,23 @@ public sealed partial class AppSettingsStore
         return null;
     }
 
+    private sealed class UnsupportedFutureSchemaException(string message) : JsonException(message);
+
     private void PreserveCorruptSettings(string contents)
     {
         try
         {
             var backupPath = SettingsPath + ".corrupt.bak";
-            if (!File.Exists(backupPath)) File.WriteAllText(backupPath, contents);
+            if (!File.Exists(backupPath))
+            {
+                File.WriteAllText(backupPath, contents);
+                return;
+            }
+            if (!string.Equals(File.ReadAllText(backupPath), contents, StringComparison.Ordinal))
+            {
+                var stamped = $"{SettingsPath}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmssfff}.bak";
+                if (!File.Exists(stamped)) File.WriteAllText(stamped, contents);
+            }
         }
         catch
         {
@@ -687,8 +685,13 @@ public sealed partial class AppSettingsStore
         {
             if (!File.Exists(path)) return;
             var backupPath = path + ".corrupt.bak";
-            if (File.Exists(backupPath)) return;
-            File.Copy(path, backupPath, false);
+            if (!File.Exists(backupPath))
+            {
+                File.Copy(path, backupPath, false);
+                return;
+            }
+            var stamped = $"{path}.corrupt.{DateTime.UtcNow:yyyyMMddHHmmssfff}.bak";
+            if (!File.Exists(stamped)) File.Copy(path, stamped, false);
         }
         catch
         {

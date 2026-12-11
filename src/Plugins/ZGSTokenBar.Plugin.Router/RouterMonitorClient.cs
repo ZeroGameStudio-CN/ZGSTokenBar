@@ -106,10 +106,17 @@ public sealed partial class RouterMonitorClient : IDisposable
         };
         if (!aggregateQueuedCount) return snapshot;
         // Pending includes running/blocked work; only each public view's queuedCount is a queue total.
-        var otherViews = await Task.WhenAll(projects.EnumerateArray()
-            .Where(row => RouterJson.Integer(row, "pending") > 0)
-            .Select(row => RouterJson.Text(row, "key")).Where(other => other != key).Distinct(StringComparer.Ordinal)
-            .Select(other => ProjectViewAsync(other, cancellationToken))).ConfigureAwait(false);
+        var seenOtherKeys = new HashSet<string>(StringComparer.Ordinal) { key };
+        var otherRows = projects.EnumerateArray()
+            .Where(ProjectMayHaveQueue)
+            .Where(row =>
+            {
+                var other = RouterJson.Text(row, "key");
+                return RouterJson.IsHex(other, 64) && seenOtherKeys.Add(other);
+            })
+            .ToArray();
+        var otherViews = await MapProjectsAsync(otherRows, row => ProjectViewAsync(RouterJson.Text(row, "key"), cancellationToken), cancellationToken)
+            .ConfigureAwait(false);
         return snapshot with
         {
             QueuedCount = snapshot.QueuedCount + otherViews.Sum(other => RouterJson.Integer(other, "queuedCount")),

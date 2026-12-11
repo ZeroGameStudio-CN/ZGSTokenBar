@@ -40,6 +40,18 @@ public sealed class AppSettings
     public string[] DockBlockOrder { get; set; } = [];
     /// <summary>Custom display order of provider tabs in the conversation/usage popover ("All" is always first).</summary>
     public string[] UsageProviderOrder { get; set; } = [];
+    /// <summary>Persisted Token breakdown period in the usage popover: "today", "week" (default), "30d", or "all".</summary>
+    public string UsageBreakdownPeriod { get; set; } = UsagePopoverPreferences.DefaultBreakdownPeriod;
+    /// <summary>Persisted Token activity heatmap grain in the usage popover: "daily" (default) or "weekly".</summary>
+    public string UsageActivityGrain { get; set; } = UsagePopoverPreferences.DefaultActivityGrain;
+    /// <summary>Persisted selected provider scope tab in the usage popover (empty = All).</summary>
+    public string UsageSelectedProvider { get; set; } = string.Empty;
+    /// <summary>Persisted light/dark theme toggle for the multi-tool usage board popup.</summary>
+    public bool UsageBoardLightTheme { get; set; }
+    /// <summary>Persisted provider IDs whose usage ledger section is collapsed in the usage board popup.</summary>
+    public string[] UsageBoardCollapsedLedgers { get; set; } = [];
+    /// <summary>Persisted Router monitor history scope: "today" (default) or "all".</summary>
+    public string RouterHistoryScope { get; set; } = UsagePopoverPreferences.DefaultRouterHistoryScope;
     /// <summary>Bar rings the user hid from the dock (provider id or Codex/Claude card key).</summary>
     public string[] HiddenDockItems { get; set; } = [];
     /// <summary>Codex tiers allowed in the dock and overflow. Usage and logs remain unfiltered.</summary>
@@ -277,6 +289,11 @@ public sealed class AppSettings
             .ToArray();
         DockBlockOrder = GlassDockBlockIds.Normalize(DockBlockOrder);
         UsageProviderOrder = CopyUsageProviderOrder(UsageProviderOrder);
+        UsageBreakdownPeriod = UsagePopoverPreferences.NormalizeBreakdownPeriod(UsageBreakdownPeriod);
+        UsageActivityGrain = UsagePopoverPreferences.NormalizeActivityGrain(UsageActivityGrain);
+        UsageSelectedProvider = UsagePopoverPreferences.NormalizeSelectedProvider(UsageSelectedProvider);
+        UsageBoardCollapsedLedgers = UsagePopoverPreferences.CopyCollapsedLedgers(UsageBoardCollapsedLedgers);
+        RouterHistoryScope = UsagePopoverPreferences.NormalizeRouterHistoryScope(RouterHistoryScope);
         MiniProviderAreaCollapsed = false;
         AiGatewayMiniCollapsed = false;
         CollapsedMiniGroups = [];
@@ -369,6 +386,17 @@ public sealed class AppSettings
         DockBlockOrder = GlassDockBlockIds.Normalize(source.DockBlockOrder);
     }
 
+    public void CopyUsagePreferencesFrom(AppSettings source)
+    {
+        UsageProviderOrder = CopyUsageProviderOrder(source.UsageProviderOrder);
+        UsageBreakdownPeriod = UsagePopoverPreferences.NormalizeBreakdownPeriod(source.UsageBreakdownPeriod);
+        UsageActivityGrain = UsagePopoverPreferences.NormalizeActivityGrain(source.UsageActivityGrain);
+        UsageSelectedProvider = UsagePopoverPreferences.NormalizeSelectedProvider(source.UsageSelectedProvider);
+        UsageBoardLightTheme = source.UsageBoardLightTheme;
+        UsageBoardCollapsedLedgers = UsagePopoverPreferences.CopyCollapsedLedgers(source.UsageBoardCollapsedLedgers);
+        RouterHistoryScope = UsagePopoverPreferences.NormalizeRouterHistoryScope(source.RouterHistoryScope);
+    }
+
     public static Dictionary<string, MiniAreaLayout> CopyMiniAreaLayouts(
         IReadOnlyDictionary<string, MiniAreaLayout>? source) =>
         (source ?? new Dictionary<string, MiniAreaLayout>())
@@ -447,5 +475,133 @@ public sealed class AppSettings
         return normalized is "midnight" or "graphite" or "navy" or "plum"
             ? normalized
             : DefaultBackgroundPalette;
+    }
+}
+
+public static class UsagePopoverPreferences
+{
+    public const string PeriodToday = "today";
+    public const string PeriodWeek = "week";
+    public const string PeriodThirtyDays = "30d";
+    public const string PeriodAll = "all";
+    public const string DefaultBreakdownPeriod = PeriodWeek;
+
+    public const string GrainDaily = "daily";
+    public const string GrainWeekly = "weekly";
+    public const string DefaultActivityGrain = GrainDaily;
+
+    public const string RouterScopeToday = "today";
+    public const string RouterScopeAll = "all";
+    public const string DefaultRouterHistoryScope = RouterScopeToday;
+
+    public static string NormalizeBreakdownPeriod(string? value) =>
+        TryParseBreakdownPeriod(value, out var period) ? ToName(period) : DefaultBreakdownPeriod;
+
+    public static bool TryParseBreakdownPeriod(string? value, out TokenBreakdownPeriod period)
+    {
+        switch (value?.Trim().ToLowerInvariant())
+        {
+            case "today" or "day":
+                period = TokenBreakdownPeriod.Today;
+                return true;
+            case "week" or "wk" or "7d":
+                period = TokenBreakdownPeriod.Week;
+                return true;
+            case "30d" or "thirtydays" or "month":
+                period = TokenBreakdownPeriod.ThirtyDays;
+                return true;
+            case "all" or "alltime" or "total":
+                period = TokenBreakdownPeriod.AllTime;
+                return true;
+            default:
+                period = TokenBreakdownPeriod.Week;
+                return false;
+        }
+    }
+
+    public static TokenBreakdownPeriod ParseBreakdownPeriodOrDefault(string? value) =>
+        TryParseBreakdownPeriod(value, out var period) ? period : TokenBreakdownPeriod.Week;
+
+    public static string ToName(TokenBreakdownPeriod period) => period switch
+    {
+        TokenBreakdownPeriod.Today => PeriodToday,
+        TokenBreakdownPeriod.Week => PeriodWeek,
+        TokenBreakdownPeriod.ThirtyDays => PeriodThirtyDays,
+        TokenBreakdownPeriod.AllTime => PeriodAll,
+        _ => DefaultBreakdownPeriod,
+    };
+
+    public static string NormalizeActivityGrain(string? value) =>
+        TryParseActivityGrain(value, out var grain) ? ToName(grain) : DefaultActivityGrain;
+
+    public static bool TryParseActivityGrain(string? value, out TokenActivityGrain grain)
+    {
+        switch (value?.Trim().ToLowerInvariant())
+        {
+            case "daily" or "day":
+                grain = TokenActivityGrain.Daily;
+                return true;
+            case "weekly" or "week":
+                grain = TokenActivityGrain.Weekly;
+                return true;
+            default:
+                grain = TokenActivityGrain.Daily;
+                return false;
+        }
+    }
+
+    public static TokenActivityGrain ParseActivityGrainOrDefault(string? value) =>
+        TryParseActivityGrain(value, out var grain) ? grain : TokenActivityGrain.Daily;
+
+    public static string ToName(TokenActivityGrain grain) => grain switch
+    {
+        TokenActivityGrain.Weekly => GrainWeekly,
+        _ => GrainDaily,
+    };
+
+    public static string NormalizeSelectedProvider(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return string.Empty;
+        var trimmed = value.Trim().ToLowerInvariant();
+        if (trimmed == "all") return string.Empty;
+        var normalized = ObservedOutputRate.NormalizeProviderId(trimmed);
+        if (normalized.Length is 0 or > 32) return string.Empty;
+        foreach (var ch in normalized)
+        {
+            if (!(char.IsAsciiLetterLower(ch) || char.IsAsciiDigit(ch) || ch is '.' or '-' or '_'))
+                return string.Empty;
+        }
+        return char.IsAsciiLetterLower(normalized[0]) || char.IsAsciiDigit(normalized[0])
+            ? normalized
+            : string.Empty;
+    }
+
+    public static string[] CopyCollapsedLedgers(IEnumerable<string>? source) =>
+        (source ?? [])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim())
+            .Where(value => value.Length <= 64)
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal)
+            .Take(32)
+            .ToArray();
+
+    public static string NormalizeRouterHistoryScope(string? value) =>
+        TryParseRouterHistoryScope(value, out var scope) ? scope : DefaultRouterHistoryScope;
+
+    public static bool TryParseRouterHistoryScope(string? value, out string normalized)
+    {
+        switch (value?.Trim().ToLowerInvariant())
+        {
+            case "today":
+                normalized = RouterScopeToday;
+                return true;
+            case "all":
+                normalized = RouterScopeAll;
+                return true;
+            default:
+                normalized = DefaultRouterHistoryScope;
+                return false;
+        }
     }
 }

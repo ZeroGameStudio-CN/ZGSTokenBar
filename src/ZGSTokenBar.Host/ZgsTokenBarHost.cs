@@ -15,6 +15,7 @@ public sealed partial class ZgsTokenBarHost : IAsyncDisposable
     private readonly Dictionary<string, PluginDataSnapshot> _data = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> _dataRevisions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SemaphoreSlim> _refreshGates = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _startupTrustFailed = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _configGate = new(1, 1);
     private readonly CancellationTokenSource _lifetimeCancellation = new();
     private readonly Dictionary<string, CursorState> _cursors = new(StringComparer.Ordinal);
@@ -118,7 +119,6 @@ public sealed partial class ZgsTokenBarHost : IAsyncDisposable
         var started = new List<IZgsPlugin>();
         try
         {
-            if (_persistProfileState) ProfileStateStore.SaveLastKnownGood(_dataRoot, GetProfile());
             ValidateRuntimeCatalog();
             foreach (var plugin in DependencyOrder())
             {
@@ -137,14 +137,20 @@ public sealed partial class ZgsTokenBarHost : IAsyncDisposable
                 catch (Exception exception) when (
                     !plugin.Manifest.Required && exception is not OperationCanceledException)
                 {
+                    var isTrustFailure = exception is HostCommandException { Code: "trust_failed" };
+                    if (isTrustFailure)
+                    {
+                        lock (_sync) _startupTrustFailed.Add(plugin.Manifest.Id);
+                    }
                     Publish(StartFailure(
                         plugin.Manifest,
-                        exception is HostCommandException { Code: "trust_failed" }
+                        isTrustFailure
                             ? PluginHealthCode.TrustFailed
                             : PluginHealthCode.Unavailable));
                 }
             }
             ValidateRuntimeCatalog();
+            if (_persistProfileState) ProfileStateStore.SaveLastKnownGood(_dataRoot, GetProfile());
         }
         catch
         {
@@ -271,16 +277,33 @@ public sealed partial class ZgsTokenBarHost : IAsyncDisposable
         }
     }
 
-    public void Publish(PluginDataSnapshot snapshot)
+    public void Publish(PluginDataSnapshot snapshot) =>
+        PublishCore(snapshot, requireEnabled: false);
+
+    private PluginDataSnapshot PublishCore(PluginDataSnapshot snapshot, bool requireEnabled)
     {
+        if (snapshot is null || string.IsNullOrWhiteSpace(snapshot.PluginId))
+        {
+            throw new ArgumentException("Snapshot is missing pluginId.", nameof(snapshot));
+        }
         if (!_pluginsById.TryGetValue(snapshot.PluginId, out var plugin))
         {
             throw new ArgumentException("Unknown plugin.", nameof(snapshot));
         }
         var validation = PluginValidation.ValidateSnapshot(plugin.Manifest, snapshot);
-        if (validation.Count == 0)
+
+        PluginDataSnapshot committed;
+        List<Subscription>? backpressured = null;
+        lock (_sync)
         {
-            lock (_sync)
+            ThrowIfDisposed();
+            if (!_enabled[snapshot.PluginId])
+            {
+                if (requireEnabled)
+                    throw new HostCommandException("plugin_disabled", "Plugin is disabled.");
+                return snapshot;
+            }
+            if (validation.Count == 0)
             {
                 var existingIds = _data
                     .Where(pair => !string.Equals(pair.Key, snapshot.PluginId, StringComparison.Ordinal))
@@ -291,35 +314,28 @@ public sealed partial class ZgsTokenBarHost : IAsyncDisposable
                     validation = ["duplicate_contribution_id"];
                 }
             }
-        }
-        if (validation.Count > 0)
-        {
-            snapshot = snapshot with
-            {
-                MiniCards = [],
-                Details = [],
-                SafeMetadata = null,
-                Health = new(
-                    PluginHealthCode.InvalidContribution,
-                    false,
-                    false,
-                    DateTimeOffset.UtcNow,
-                    "plugin.invalid_contribution"),
-            };
-        }
-
-        HostEvent hostEvent;
-        lock (_sync)
-        {
-            ThrowIfDisposed();
-            if (!_enabled[snapshot.PluginId]) return;
-            _data[snapshot.PluginId] = snapshot;
-            _dataRevisions[snapshot.PluginId]++;
+            committed = validation.Count > 0
+                ? snapshot with
+                {
+                    MiniCards = [],
+                    Details = [],
+                    SafeMetadata = null,
+                    Health = new(
+                        PluginHealthCode.InvalidContribution,
+                        false,
+                        false,
+                        DateTimeOffset.UtcNow,
+                        "plugin.invalid_contribution"),
+                }
+                : snapshot;
+            _data[committed.PluginId] = committed;
+            _dataRevisions[committed.PluginId]++;
             _revision++;
-            InvalidateCursorsLocked(snapshot.PluginId);
-            hostEvent = EventLocked("plugin.data.changed", snapshot.PluginId);
+            InvalidateCursorsLocked(committed.PluginId);
+            backpressured = EnqueueEventLocked(EventLocked("plugin.data.changed", committed.PluginId));
         }
-        PublishEvent(hostEvent);
+        FailBackpressured(backpressured);
+        return committed;
     }
 
     public async ValueTask<PluginDataSnapshot> RefreshPluginAsync(
@@ -355,23 +371,27 @@ public sealed partial class ZgsTokenBarHost : IAsyncDisposable
             try
             {
                 long previousRevision;
+                bool startupTrustFailed;
                 lock (_sync)
                 {
                     ThrowIfDisposed();
                     if (!_enabled[pluginId])
                         throw new HostCommandException("plugin_disabled", "Plugin is disabled.");
+                    startupTrustFailed = _startupTrustFailed.Contains(pluginId);
                     previousRevision = _dataRevisions[pluginId];
+                }
+                if (startupTrustFailed)
+                {
+                    throw new HostCommandException("trust_failed", "Plugin failed startup trust validation.");
+                }
+                if (plugin is ProcessPluginProxy proxy && !proxy.IsRunning)
+                {
+                    await StartPluginAsync(proxy, operationCancellation.Token);
                 }
                 var snapshot = await dataSource.RefreshAsync(
                     new PluginRefreshContext(DateTimeOffset.UtcNow, reason, previousRevision),
                     operationCancellation.Token);
-                lock (_sync)
-                {
-                    if (!_enabled[pluginId])
-                        throw new HostCommandException("plugin_disabled", "Plugin is disabled.");
-                }
-                Publish(snapshot);
-                return snapshot;
+                return PublishCore(snapshot, requireEnabled: true);
             }
             catch (Exception exception) when (exception is not OperationCanceledException and not HostCommandException)
             {
@@ -523,10 +543,6 @@ public sealed partial class ZgsTokenBarHost : IAsyncDisposable
         }
         try
         {
-            if (enabled)
-            {
-                lock (_sync) _enabled[pluginId] = true;
-            }
             try
             {
                 if (_started)
@@ -543,7 +559,11 @@ public sealed partial class ZgsTokenBarHost : IAsyncDisposable
             }
             catch
             {
-                lock (_sync) _enabled[pluginId] = !enabled;
+                lock (_sync)
+                {
+                    _enabled[pluginId] = !enabled;
+                    if (enabled) _data[pluginId] = EmptySnapshot(plugin.Manifest, false);
+                }
                 throw;
             }
 
@@ -553,36 +573,48 @@ public sealed partial class ZgsTokenBarHost : IAsyncDisposable
                 {
                     await _desktop.PersistPluginEnabledAsync(pluginId, enabled, cancellationToken);
                 }
+                catch (OperationCanceledException) when (_lifetimeCancellation.IsCancellationRequested)
+                {
+                    throw;
+                }
                 catch
                 {
-                    lock (_sync) _enabled[pluginId] = !enabled;
+                    var rolledBack = true;
                     if (_started)
                     {
                         try
                         {
                             if (enabled) await plugin.StopAsync(CancellationToken.None);
-                            else
-                            {
-                                await StartPluginAsync(plugin, CancellationToken.None);
-                            }
+                            else await StartPluginAsync(plugin, CancellationToken.None);
                         }
-                        catch { }
+                        catch
+                        {
+                            rolledBack = false;
+                        }
+                    }
+                    lock (_sync)
+                    {
+                        _enabled[pluginId] = rolledBack ? !enabled : enabled;
+                        if (enabled || !rolledBack) _data[pluginId] = EmptySnapshot(plugin.Manifest, _enabled[pluginId]);
                     }
                     throw new HostCommandException("internal", "Plugin setting could not be saved.");
                 }
             }
 
-            HostEvent hostEvent;
+            List<Subscription>? backpressured;
             lock (_sync)
             {
+                _enabled[pluginId] = enabled;
+                _startupTrustFailed.Remove(pluginId);
                 _configRevision++;
                 _revision++;
                 _dataRevisions[pluginId]++;
                 _data[pluginId] = EmptySnapshot(plugin.Manifest, enabled);
                 InvalidateCursorsLocked(pluginId);
-                hostEvent = EventLocked("plugin.config.changed", pluginId);
+                backpressured = EnqueueEventLocked(EventLocked("plugin.config.changed", pluginId));
             }
-            PublishEvent(hostEvent);
+            FailBackpressured(backpressured);
+            if (_persistProfileState) ProfileStateStore.SaveLastKnownGood(_dataRoot, GetProfile());
         }
         finally
         {

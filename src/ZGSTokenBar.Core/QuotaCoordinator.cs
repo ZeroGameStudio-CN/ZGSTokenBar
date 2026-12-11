@@ -213,9 +213,10 @@ public sealed class QuotaCoordinator : IDisposable
                         ? card with { CapturedAt = now }
                         : card));
                 }
-                else if (result.Health.Code != ProviderHealthCode.MissingCredentials
+                else if (result.Health.Code is not (ProviderHealthCode.MissingCredentials or ProviderHealthCode.EndpointBlocked)
                     && previous?.Cards.FirstOrDefault(card =>
-                        card.Provider == ProviderKind.AiGateway && card.Balance is not null) is { } previousCard)
+                        card.Provider == ProviderKind.AiGateway
+                        && card.Balance is { TotalBalance: not null, Status: not AiGatewayBalanceStatus.Unavailable }) is { } previousCard)
                 {
                     var balance = previousCard.Balance!;
                     cards.Add(previousCard with
@@ -377,9 +378,9 @@ public sealed class QuotaCoordinator : IDisposable
     {
         if (previous is null) return null;
         var cards = previous.Cards
-            .Where(card => card.Provider == provider && HasUsage(card))
+            .Where(card => card.Provider == provider && (HasUsage(card) || card.IsService))
             .ToArray();
-        if (cards.Length == 0) return null;
+        if (cards.Length == 0 || !cards.Any(HasUsage)) return null;
         var health = previous.Health.FirstOrDefault(item => item.Provider == provider)
             ?? new ProviderHealth(
                 provider,

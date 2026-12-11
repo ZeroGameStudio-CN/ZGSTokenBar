@@ -48,7 +48,7 @@ internal static partial class CliApplication
         if (command is "settings") return OpenSettingsAlias(commandLine.Json);
         if (command is "status") return PrintStatusAlias(commandLine.Json);
         if (command is "ai-gateway") return await AiGatewayCommandAsync(commandArgs, commandLine.Json);
-        if (command is "sub2api") return await Sub2ApiCommandAsync(commandArgs, commandLine.Json);
+        if (command is "sub2api") return await Sub2ApiCommandAsync(commandArgs, commandLine);
         if (command is "version") return PrintVersion(commandLine.Json);
         if (command is "help" or "h" or "?") return PrintHelp(commandLine.Json);
 
@@ -57,7 +57,7 @@ internal static partial class CliApplication
             "app" => await AppCommandAsync(commandArgs, commandLine),
             "api" => await ApiCommandAsync(commandArgs, commandLine),
             "profile" => ProfileCommand(commandArgs, commandLine),
-            "config" => ConfigCommand(commandArgs, commandLine),
+            "config" => await ConfigCommandAsync(commandArgs, commandLine),
             "plugin" => await PluginCommandAsync(commandArgs, commandLine),
             "snapshot" => await SnapshotCommandAsync(commandArgs, commandLine),
             "mini" => await MiniCommandAsync(commandArgs, commandLine),
@@ -286,31 +286,6 @@ internal static partial class CliApplication
         }
     }
 
-    private static int ConfigCommand(string[] commandArgs, CliArguments options)
-    {
-        var subcommand = Subcommand(commandArgs, "migration");
-        var nested = commandArgs.Length > 1 ? commandArgs[1].ToLowerInvariant() : "status";
-        if (subcommand != "migration") return CliOutput.Unknown($"config {subcommand}", options.Json);
-        var store = new AppSettingsStore();
-        var migration = new SettingsMigrationManager(store.DataDirectory);
-        return nested switch
-        {
-            "status" => CliOutput.Result(
-                options.Json,
-                "config migration status",
-                JsonSerializer.SerializeToElement(
-                    migration.Status(),
-                    CliJsonContext.Default.MigrationStatus)),
-            "restore-v1" when commandArgs.Contains("--yes", StringComparer.OrdinalIgnoreCase) =>
-                RestoreV1(options.Json, migration),
-            "restore-v1" => CliOutput.Invalid(
-                options.Json,
-                "config migration restore-v1",
-                "restore-v1 requires --yes."),
-            _ => CliOutput.Unknown($"config migration {nested}", options.Json),
-        };
-    }
-
     private static int RestoreV1(bool asJson, SettingsMigrationManager migration)
     {
         if (ProcessStatus().Running)
@@ -492,34 +467,44 @@ internal static partial class CliApplication
             CliOutput.ObjectElement(
                 ("includeValues", commandArgs.Contains("--include-values", StringComparer.OrdinalIgnoreCase))));
         using var cancellation = ConsoleCancellation();
-        await foreach (var item in new ZgsNamedPipeClient().WatchAsync(request, cancellation.Token))
+        try
         {
-            switch (item)
+            await foreach (var item in new ZgsNamedPipeClient().WatchAsync(
+                               request,
+                               cancellation.Token,
+                               connectTimeout: options.Timeout))
             {
-                case ApiResponseEnvelope response when !response.Ok:
-                    return WriteApiFailure("watch", options.Json, response);
-                case ApiResponseEnvelope response:
-                    if (options.Json) CliOutput.Write(true, "watch", response.Result, null);
-                    else Console.WriteLine("Watching ZGSTokenBar events. Press Ctrl+C to stop.");
-                    break;
-                case HostEvent hostEvent:
-                    if (options.Json)
-                    {
-                        Console.WriteLine(JsonSerializer.Serialize(
-                            new CliEventEnvelope(
-                                1,
-                                hostEvent.EventId,
-                                hostEvent.Revision,
-                                hostEvent.Type,
-                                hostEvent.Payload),
-                            CliJsonContext.Default.CliEventEnvelope));
-                    }
-                    else
-                    {
-                        Console.WriteLine($"{hostEvent.Revision} {hostEvent.Type}");
-                    }
-                    break;
+                switch (item)
+                {
+                    case ApiResponseEnvelope response when !response.Ok:
+                        return WriteApiFailure("watch", options.Json, response);
+                    case ApiResponseEnvelope response:
+                        if (options.Json) CliOutput.Write(true, "watch", response.Result, null);
+                        else Console.WriteLine("Watching ZGSTokenBar events. Press Ctrl+C to stop.");
+                        break;
+                    case HostEvent hostEvent:
+                        if (options.Json)
+                        {
+                            Console.WriteLine(JsonSerializer.Serialize(
+                                new CliEventEnvelope(
+                                    1,
+                                    hostEvent.EventId,
+                                    hostEvent.Revision,
+                                    hostEvent.Type,
+                                    hostEvent.Payload),
+                                CliJsonContext.Default.CliEventEnvelope));
+                        }
+                        else
+                        {
+                            Console.WriteLine($"{hostEvent.Revision} {hostEvent.Type}");
+                        }
+                        break;
+                }
             }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+        {
+            return 0;
         }
         return 0;
     }
@@ -596,7 +581,7 @@ internal static partial class CliApplication
         using var deadline = new CancellationTokenSource(timeout);
         var store = new AppSettingsStore();
         var settings = store.Load();
-        var plugins = LoadPlugins(store);
+        var plugins = LoadSelectedPlugins(store);
         ZgsTokenBarHost? host = null;
         try
         {
@@ -704,6 +689,24 @@ internal static partial class CliApplication
         }
     }
 
+    private static List<IZgsPlugin> LoadSelectedPlugins(
+        AppSettingsStore store,
+        bool withCredentials = true)
+    {
+        var builtins = GeneratedBuiltinPluginRegistry.Create().ToList();
+        var processPlugins = withCredentials
+            ? new PluginPackageManager(store.DataDirectory).LoadProcessPlugins(new PluginCredentialStore())
+            : new PluginPackageManager(store.DataDirectory).LoadProcessPlugins();
+        var selection = PluginCatalogComposer.SelectOptional(builtins, processPlugins);
+        builtins.AddRange(selection.Accepted);
+        foreach (var rejected in selection.Rejected)
+        {
+            try { rejected.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+            catch { }
+        }
+        return builtins;
+    }
+
     private static List<IZgsPlugin> LoadPlugins(
         AppSettingsStore store,
         bool withCredentials = true)
@@ -728,6 +731,29 @@ internal static partial class CliApplication
 
     private static CliStatus ProcessStatus()
     {
+        var store = new AppSettingsStore();
+        var defaultDataDirectory = Path.GetFullPath(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "ZGSTokenBar"));
+        var targetDataDirectory = Path.GetFullPath(store.DataDirectory);
+        var isolatedDataRoot = !string.Equals(
+            targetDataDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            defaultDataDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+            StringComparison.OrdinalIgnoreCase);
+
+        if (isolatedDataRoot)
+        {
+            var inspected = TryInspectRunningWindowForDataDirectory(targetDataDirectory);
+            return new(
+                "ZGSTokenBar",
+                ProductVersion(),
+                inspected is not null,
+                inspected?.ProcessId,
+                inspected?.Executable,
+                store.DataDirectory,
+                BuildIdForExecutable(inspected?.Executable));
+        }
+
         var processes = Process.GetProcessesByName("ZGSTokenBar");
         try
         {
@@ -740,7 +766,9 @@ internal static partial class CliApplication
                         ProcessExecutable(process.Id),
                         expectedPath,
                         StringComparison.OrdinalIgnoreCase))
-                : null;
+                : processes
+                    .OrderBy(process => process.Id)
+                    .FirstOrDefault();
             var executable = running is null ? null : ProcessExecutable(running.Id);
             return new(
                 "ZGSTokenBar",
@@ -748,12 +776,38 @@ internal static partial class CliApplication
                 running is not null,
                 running?.Id,
                 executable,
-                new AppSettingsStore().DataDirectory,
+                store.DataDirectory,
                 BuildIdForExecutable(executable));
         }
         finally
         {
             foreach (var process in processes) process.Dispose();
+        }
+    }
+
+    private static WindowInspection? TryInspectRunningWindowForDataDirectory(string targetDataDirectory)
+    {
+        try
+        {
+            var response = new ZgsNamedPipeClient()
+                .InvokeAsync(Request("window.inspect", null), TimeSpan.FromMilliseconds(350))
+                .AsTask()
+                .GetAwaiter()
+                .GetResult();
+            if (!response.Ok || response.Result is not JsonElement payload) return null;
+            var inspection = payload.Deserialize(ApiJsonContext.Default.WindowInspection);
+            if (inspection is null || string.IsNullOrWhiteSpace(inspection.DataDirectory)) return null;
+            var liveDir = Path.GetFullPath(inspection.DataDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            var expectedDir = targetDataDirectory
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            return string.Equals(liveDir, expectedDir, StringComparison.OrdinalIgnoreCase)
+                ? inspection
+                : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 

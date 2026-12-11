@@ -131,8 +131,8 @@ internal sealed partial class QuotaApplicationContext
                     summary = summary with { LiveOutputRate = rate };
                     _cachedCodexTokenUsage = summary;
                 }
-                PublishCombinedLiveOutputRate(DateTimeOffset.UtcNow);
                 _bar.SetCodexTokenUsage(summary);
+                PublishCombinedLiveOutputRate(DateTimeOffset.UtcNow);
                 _pluginHost.Publish(CorePluginProjection.CodexUsage(
                     "zgstokenbar.usage.codex-local",
                     summary,
@@ -168,8 +168,8 @@ internal sealed partial class QuotaApplicationContext
             var rate = _observedOutput.Observe(summary.LiveRateFeed, now);
             summary = summary with { LiveOutputRate = rate };
             _cachedCodexTokenUsage = summary;
-            PublishCombinedLiveOutputRate(now);
             _bar.SetCodexTokenUsage(summary);
+            PublishCombinedLiveOutputRate(now);
             _pluginHost.Publish(CorePluginProjection.CodexUsage(
                 "zgstokenbar.usage.codex-local", summary, now));
         }

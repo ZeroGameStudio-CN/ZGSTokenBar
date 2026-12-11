@@ -123,6 +123,7 @@ internal static partial class CliApplication
             "app status|settings|refresh|quit",
             "api describe",
             "profile list|show|dump|validate",
+            "config prefs [options] (see config help)",
             "config migration status|restore-v1",
             "plugin list|describe|data|enable|disable|refresh|doctor|install|remove",
             "snapshot [--plugin <id>] [--include-values]",

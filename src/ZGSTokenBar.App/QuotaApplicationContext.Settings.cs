@@ -92,11 +92,12 @@ internal sealed partial class QuotaApplicationContext
     }
 
     /// <summary>The Settings "Save" path: persist, apply to the bar, sync plugins, refresh.</summary>
-    private void ApplySavedSettings(AppSettings nextSettings, bool preserveDockRingWindowMode = false)
+    private void ApplySavedSettings(
+        AppSettings nextSettings,
+        bool preserveDockRingWindowMode = false,
+        IReadOnlySet<string>? editedPluginIds = null)
     {
-        nextSettings.CopyPlacementStateFrom(_settings);
-        nextSettings.CopyMiniAreaLayoutsFrom(_settings);
-        MergeLiveNonDialogSettings(nextSettings, _settings, preserveDockRingWindowMode);
+        MergeLiveNonDialogSettings(nextSettings, _settings, preserveDockRingWindowMode, editedPluginIds);
         if (!TrySaveSettings(nextSettings, true)) return;
         var localeOnlyChange = IsLocaleOnlyChange(_settings, nextSettings);
         ApplySettingsSnapshot(nextSettings);
@@ -110,15 +111,32 @@ internal sealed partial class QuotaApplicationContext
     internal static void MergeLiveNonDialogSettings(
         AppSettings nextSettings,
         AppSettings liveSettings,
-        bool preserveDockRingWindowMode)
+        bool preserveDockRingWindowMode,
+        IReadOnlySet<string>? editedPluginIds = null)
     {
         nextSettings.CopyPlacementStateFrom(liveSettings);
         nextSettings.CopyMiniAreaLayoutsFrom(liveSettings);
         nextSettings.GlassDockExpanded = liveSettings.GlassDockExpanded;
-        nextSettings.UsageProviderOrder = AppSettings.CopyUsageProviderOrder(liveSettings.UsageProviderOrder);
+        nextSettings.CopyUsagePreferencesFrom(liveSettings);
         nextSettings.DockRingProviderWindowModes = AppSettings.CopyDockRingProviderWindowModes(liveSettings.DockRingProviderWindowModes);
         if (preserveDockRingWindowMode)
             nextSettings.DockRingWindowMode = DockRingWindowPolicy.NormalizeMode(liveSettings.DockRingWindowMode);
+        if (editedPluginIds is not null)
+        {
+            var mergedIds = new HashSet<string>(liveSettings.PluginEnabled.Keys, StringComparer.Ordinal);
+            foreach (var key in nextSettings.PluginEnabled.Keys) mergedIds.Add(key);
+            foreach (var id in mergedIds)
+            {
+                if (editedPluginIds.Contains(id)) continue;
+                if (liveSettings.PluginEnabled.TryGetValue(id, out var liveEnabled))
+                {
+                    nextSettings.SetPluginEnabled(id, liveEnabled, explicitChoice: liveSettings.HasExplicitPluginEnablement(id));
+                    if (liveSettings.WasPluginAutoEnabled(id) && !liveSettings.HasExplicitPluginEnablement(id))
+                        nextSettings.SetPluginAutoEnabled(id);
+                }
+            }
+            nextSettings.Normalize();
+        }
     }
 
     /// <summary>
@@ -160,7 +178,10 @@ internal sealed partial class QuotaApplicationContext
             if (_quitting || dialog.DialogResult != DialogResult.OK || dialog.ResultSettings is null) return;
             if (!dialog.CodexTiersEdited) dialog.ResultSettings.CodexDockVisibleTiers = _settings.CodexDockVisibleTiers.ToArray();
             if (!dialog.AntigravityTiersEdited) dialog.ResultSettings.AntigravityDockVisibleTiers = _settings.AntigravityDockVisibleTiers.ToArray();
-            ApplySavedSettings(dialog.ResultSettings, preserveDockRingWindowMode: !dialog.DockRingWindowModeEdited);
+            ApplySavedSettings(
+                dialog.ResultSettings,
+                preserveDockRingWindowMode: !dialog.DockRingWindowModeEdited,
+                editedPluginIds: dialog.EditedPluginIds());
         }
         finally
         {
@@ -247,8 +268,16 @@ internal sealed partial class QuotaApplicationContext
         bool enabled,
         CancellationToken cancellationToken)
     {
-        var revision = _pluginHost.Describe().Revisions.ConfigRevision;
-        await _pluginHost.SetEnabledAsync(pluginId, enabled, revision, cancellationToken);
+        Volatile.Write(ref _syncingPluginIdFromSettings, pluginId);
+        try
+        {
+            var revision = _pluginHost.Describe().Revisions.ConfigRevision;
+            await _pluginHost.SetEnabledAsync(pluginId, enabled, revision, cancellationToken);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _syncingPluginIdFromSettings, null, pluginId);
+        }
     }
 
     private void ApplySettingsSnapshot(AppSettings settings)
@@ -262,6 +291,8 @@ internal sealed partial class QuotaApplicationContext
         ApplyRefreshInterval();
         _bar.ApplySettings(_settings);
         _otherToolsModule.SetAntigravityPrimaryGroup(_settings.AntigravityPrimaryGroup);
+        _otherToolsModule.ApplyPreferences(_settings.UsageBoardLightTheme, _settings.UsageBoardCollapsedLedgers);
+        _routerModule?.ApplyHistoryScopePreference(_settings.RouterHistoryScope);
         _ = UpdateProviderActivityAsync(requestRefresh: false);
         _bar.SetQuotaPaceEstimates(QuotaPaceEstimates(_snapshot, DateTimeOffset.UtcNow));
         ApplyClockInterval();
@@ -287,6 +318,87 @@ internal sealed partial class QuotaApplicationContext
         {
             _settings.UsageProviderOrder = previous;
             _bar.ApplySettings(_settings);
+        }
+    }
+
+    private void SaveUsageBreakdownPeriod(TokenBreakdownPeriod period)
+    {
+        if (_quitting) return;
+        var next = UsagePopoverPreferences.ToName(period);
+        if (string.Equals(_settings.UsageBreakdownPeriod, next, StringComparison.Ordinal)) return;
+        var previous = _settings.UsageBreakdownPeriod;
+        _settings.UsageBreakdownPeriod = next;
+        if (!TrySaveSettings(_settings))
+        {
+            _settings.UsageBreakdownPeriod = previous;
+            _bar.ApplySettings(_settings);
+        }
+    }
+
+    private void SaveUsageActivityGrain(TokenActivityGrain grain)
+    {
+        if (_quitting) return;
+        var next = UsagePopoverPreferences.ToName(grain);
+        if (string.Equals(_settings.UsageActivityGrain, next, StringComparison.Ordinal)) return;
+        var previous = _settings.UsageActivityGrain;
+        _settings.UsageActivityGrain = next;
+        if (!TrySaveSettings(_settings))
+        {
+            _settings.UsageActivityGrain = previous;
+            _bar.ApplySettings(_settings);
+        }
+    }
+
+    private void SaveUsageSelectedProvider(string? providerId)
+    {
+        if (_quitting) return;
+        var next = UsagePopoverPreferences.NormalizeSelectedProvider(providerId);
+        if (string.Equals(_settings.UsageSelectedProvider, next, StringComparison.Ordinal)) return;
+        var previous = _settings.UsageSelectedProvider;
+        _settings.UsageSelectedProvider = next;
+        if (!TrySaveSettings(_settings))
+        {
+            _settings.UsageSelectedProvider = previous;
+            _bar.ApplySettings(_settings);
+        }
+    }
+
+    private void SaveUsageBoardLightTheme(bool light)
+    {
+        if (_quitting || _settings.UsageBoardLightTheme == light) return;
+        _settings.UsageBoardLightTheme = light;
+        if (!TrySaveSettings(_settings))
+        {
+            _settings.UsageBoardLightTheme = !light;
+            _otherToolsModule.ApplyPreferences(_settings.UsageBoardLightTheme, _settings.UsageBoardCollapsedLedgers);
+        }
+    }
+
+    private void SaveUsageBoardCollapsedLedgers(string[] ledgers)
+    {
+        if (_quitting) return;
+        var normalized = UsagePopoverPreferences.CopyCollapsedLedgers(ledgers);
+        if (_settings.UsageBoardCollapsedLedgers.SequenceEqual(normalized, StringComparer.Ordinal)) return;
+        var previous = UsagePopoverPreferences.CopyCollapsedLedgers(_settings.UsageBoardCollapsedLedgers);
+        _settings.UsageBoardCollapsedLedgers = normalized;
+        if (!TrySaveSettings(_settings))
+        {
+            _settings.UsageBoardCollapsedLedgers = previous;
+            _otherToolsModule.ApplyPreferences(_settings.UsageBoardLightTheme, _settings.UsageBoardCollapsedLedgers);
+        }
+    }
+
+    private void SaveRouterHistoryScope(string scope)
+    {
+        if (_quitting) return;
+        var next = UsagePopoverPreferences.NormalizeRouterHistoryScope(scope);
+        if (string.Equals(_settings.RouterHistoryScope, next, StringComparison.Ordinal)) return;
+        var previous = _settings.RouterHistoryScope;
+        _settings.RouterHistoryScope = next;
+        if (!TrySaveSettings(_settings))
+        {
+            _settings.RouterHistoryScope = previous;
+            _routerModule.ApplyHistoryScopePreference(_settings.RouterHistoryScope);
         }
     }
 

@@ -9,6 +9,7 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
 {
     private static readonly TimeSpan InitialFrameTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan UnaryOperationTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(5);
     private const int MaximumConnections = 64;
     private readonly ZgsTokenBarHost _host;
     private readonly string _pipeName;
@@ -65,6 +66,7 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
                 _ = connection.ContinueWith(
                     completed =>
                     {
+                        _ = completed.Exception;
                         lock (_sync) _connections.Remove(completed);
                     },
                     CancellationToken.None,
@@ -118,7 +120,7 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
                         new("invalid_request", "Request frame is invalid."));
                     try
                     {
-                        await PipeProtocol.WriteAsync(
+                        await WriteFrameWithTimeoutAsync(
                             pipe,
                             failure,
                             ApiJsonContext.Default.ApiResponseEnvelope,
@@ -132,7 +134,7 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
                     && (request.SchemaVersion != ZgsHostApi.SchemaVersion
                         || !PluginValidation.IsRequestId(request.RequestId)))
                 {
-                    await PipeProtocol.WriteAsync(
+                    await WriteFrameWithTimeoutAsync(
                         pipe,
                         new ApiResponseEnvelope(
                             1,
@@ -190,6 +192,10 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
                 }
             }
         }
+        catch (Exception exception) when (
+            exception is IOException or OperationCanceledException or ObjectDisposedException or HostCommandException)
+        {
+        }
         finally
         {
             lock (_sync) _pipes.Remove(pipe);
@@ -229,7 +235,7 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
                 || parameters.TryGetProperty("includeValues", out var value)
                     && value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
             {
-                await PipeProtocol.WriteAsync(
+                await WriteFrameWithTimeoutAsync(
                     pipe,
                     new ApiResponseEnvelope(
                         1,
@@ -245,9 +251,10 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
                 && include.GetBoolean();
         }
 
-        var subscription = _host.Subscribe(includeValues);
+        ZgsTokenBarHost.Subscription? subscription = null;
         try
         {
+            subscription = _host.Subscribe(includeValues);
             var initialResponse = new ApiResponseEnvelope(
                 1,
                 request.RequestId,
@@ -263,25 +270,33 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
                     cancellationToken)) return;
             await foreach (var hostEvent in subscription.Events.ReadAllAsync(cancellationToken))
             {
-                await PipeProtocol.WriteAsync(
+                await WriteFrameWithTimeoutAsync(
                     pipe,
                     hostEvent,
                     ApiJsonContext.Default.HostEvent,
                     cancellationToken);
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception exception) when (
+            exception is OperationCanceledException or InvalidDataException or HostCommandException or IOException or ObjectDisposedException)
         {
-        }
-        catch (InvalidDataException)
-        {
-            // A single oversized event terminates this subscription without
-            // taking down the host or other API connections.
+            // Backpressure, disconnect, timeout, or oversized event terminates this subscription cleanly.
         }
         finally
         {
-            _host.Unsubscribe(subscription);
+            if (subscription is not null) _host.Unsubscribe(subscription);
         }
+    }
+
+    private static async Task WriteFrameWithTimeoutAsync<T>(
+        Stream pipe,
+        T value,
+        System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo,
+        CancellationToken cancellationToken)
+    {
+        using var writeDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        writeDeadline.CancelAfter(WriteTimeout);
+        await PipeProtocol.WriteAsync(pipe, value, typeInfo, writeDeadline.Token);
     }
 
     private static async Task<bool> WriteResponseOrFailureAsync(
@@ -292,7 +307,7 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
     {
         try
         {
-            await PipeProtocol.WriteAsync(
+            await WriteFrameWithTimeoutAsync(
                 pipe,
                 response,
                 ApiJsonContext.Default.ApiResponseEnvelope,
@@ -301,7 +316,7 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
         }
         catch (InvalidDataException)
         {
-            await PipeProtocol.WriteAsync(
+            await WriteFrameWithTimeoutAsync(
                 pipe,
                 new ApiResponseEnvelope(
                     1,
@@ -319,21 +334,24 @@ public sealed class ZgsNamedPipeServer : IAsyncDisposable
     {
         _shutdown.Cancel();
         Task? acceptLoop;
-        Task[] connections;
         lock (_sync)
         {
             acceptLoop = _acceptLoop;
+        }
+        if (acceptLoop is not null)
+        {
+            try { await acceptLoop; }
+            catch (OperationCanceledException) { }
+        }
+        Task[] connections;
+        lock (_sync)
+        {
             connections = _connections.ToArray();
             foreach (var pipe in _pipes.ToArray())
             {
                 try { pipe.Dispose(); }
                 catch { }
             }
-        }
-        if (acceptLoop is not null)
-        {
-            try { await acceptLoop; }
-            catch (OperationCanceledException) { }
         }
         try { await Task.WhenAll(connections).WaitAsync(TimeSpan.FromSeconds(20)); }
         catch { }

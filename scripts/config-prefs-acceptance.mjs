@@ -1,0 +1,101 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const [cli, fixture] = process.argv.slice(2);
+if (!cli || !fixture) throw new Error('Expected published CLI path and fixture root.');
+fs.mkdirSync(fixture, { recursive: true });
+const data = path.join(fixture, 'isolated-data');
+const env = { ...process.env, ZGSTOKENBAR_DATA_DIRECTORY: data };
+
+function invoke(args, expectedStatus = 0) {
+  const result = spawnSync(cli, [...args, '--json'], {
+    encoding: 'utf8',
+    env,
+    windowsHide: true,
+    timeout: 15000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, expectedStatus, `args=${args.join(' ')}\nstdout=${result.stdout}\nstderr=${result.stderr}`);
+  assert.equal(result.stderr, '');
+  const envelope = JSON.parse(result.stdout);
+  assert.equal(envelope.schemaVersion, 1);
+  assert.equal(envelope.ok, expectedStatus === 0);
+  return envelope;
+}
+
+const rootHelp = invoke(['help']);
+assert.ok(rootHelp.result.commands.some(line => line.startsWith('config prefs')));
+
+const configHelp = invoke(['config', 'help']);
+assert.equal(configHelp.command, 'config help');
+assert.ok(configHelp.result.commands.some(line => line.includes('--period')));
+
+const initial = invoke(['--profile', 'headless', 'config', 'prefs']);
+assert.equal(initial.result.usageBreakdownPeriod, 'week');
+assert.equal(initial.result.usageActivityGrain, 'daily');
+assert.equal(initial.result.usageSelectedProvider, '');
+assert.equal(initial.result.usageBoardLightTheme, false);
+assert.deepEqual(initial.result.usageBoardCollapsedLedgers, []);
+assert.equal(initial.result.routerHistoryScope, 'today');
+assert.equal(initial.result.refreshMinutes, 5);
+
+const updated = invoke([
+  '--profile', 'headless', 'config', 'prefs',
+  '--period', 'today',
+  '--grain', 'weekly',
+  '--provider', 'codex',
+  '--provider-order', 'grok,codex,agy',
+  '--usage-board-theme', 'light',
+  '--usage-board-collapsed-ledgers', 'codex,grok',
+  '--router-scope', 'all',
+  '--refresh-minutes', '17',
+]);
+assert.equal(updated.result.usageBreakdownPeriod, 'today');
+assert.equal(updated.result.usageActivityGrain, 'weekly');
+assert.equal(updated.result.usageSelectedProvider, 'codex');
+assert.deepEqual(updated.result.usageProviderOrder, ['grok', 'codex', 'agy']);
+assert.equal(updated.result.usageBoardLightTheme, true);
+assert.deepEqual(updated.result.usageBoardCollapsedLedgers, ['codex', 'grok']);
+assert.equal(updated.result.routerHistoryScope, 'all');
+assert.equal(updated.result.refreshMinutes, 17);
+
+const readBack = invoke(['--profile', 'headless', 'config', 'prefs']);
+assert.deepEqual(readBack.result, updated.result);
+
+const badPeriod = invoke(['--profile', 'headless', 'config', 'prefs', '--period', 'century'], 2);
+assert.equal(badPeriod.error.code, 'invalid_arguments');
+const badRefresh = invoke(['--profile', 'headless', 'config', 'prefs', '--refresh-minutes', '99'], 2);
+assert.equal(badRefresh.error.code, 'invalid_arguments');
+
+const resetProvider = invoke(['--profile', 'headless', 'config', 'prefs', '--provider', 'all', '--usage-board-collapsed-ledgers', 'none']);
+assert.equal(resetProvider.result.usageSelectedProvider, '');
+assert.deepEqual(resetProvider.result.usageBoardCollapsedLedgers, []);
+
+const sub2ApiHelp = invoke(['sub2api', 'help']);
+assert.equal(sub2ApiHelp.command, 'sub2api help');
+assert.ok(Array.isArray(sub2ApiHelp.result.commands));
+const sub2ApiStatus = invoke(['sub2api', 'status']);
+assert.equal(sub2ApiStatus.command, 'sub2api status');
+assert.equal(typeof sub2ApiStatus.result.configured, 'boolean');
+
+const doctor = invoke(['--profile', 'headless', 'plugin', 'doctor']);
+assert.equal(doctor.result.healthy, true);
+
+const futureData = path.join(fixture, 'future-schema-data');
+fs.mkdirSync(futureData, { recursive: true });
+const futurePath = path.join(futureData, 'settings.json');
+const futurePayload = '{"schemaVersion":999,"locale":"zh-CN","usageBreakdownPeriod":"today"}';
+fs.writeFileSync(futurePath, futurePayload);
+const futureRes = spawnSync(cli, ['--profile', 'headless', 'config', 'prefs', '--period', 'all', '--json'], {
+  encoding: 'utf8',
+  env: { ...process.env, ZGSTOKENBAR_DATA_DIRECTORY: futureData },
+  windowsHide: true,
+  timeout: 15000,
+});
+assert.equal(futureRes.status, 4);
+assert.equal(JSON.parse(futureRes.stdout).error.code, 'settings_unavailable');
+assert.equal(fs.readFileSync(futurePath, 'utf8'), futurePayload);
+
+console.log('PASS shipped CLI config prefs, envelope consistency, and future-schema protection');

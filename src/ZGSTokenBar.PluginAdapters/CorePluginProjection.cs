@@ -15,10 +15,11 @@ public static class CorePluginProjection
         string accentToken,
         ProviderResult result)
     {
-        var cards = result.Cards.Select((card, index) =>
+        var cards = result.Cards.Take(64).Select((card, index) =>
         {
+            var windowLimit = card.Balance is null ? 8 : 7;
             var summary = card.Windows
-                .Take(8)
+                .Take(windowLimit)
                 .Select(window => new ContributionSummaryItem(
                     StableKey(window.Label, "quota.window"),
                     new ContributionValue("percent", Number: window.UsedPercent),
@@ -30,7 +31,7 @@ public static class CorePluginProjection
                     "balance.total",
                     new ContributionValue(
                         "currency",
-                        Text: balance.Currency,
+                        Text: TruncateDisplayText(balance.Currency),
                         Decimal: balance.TotalBalance),
                     balance.Status.ToString().ToLowerInvariant()));
             }
@@ -46,7 +47,7 @@ public static class CorePluginProjection
                 summary);
         }).ToArray();
 
-        var details = result.Cards.Select((card, index) =>
+        var details = result.Cards.Take(64).Select((card, index) =>
             new DetailContribution(
                 $"detail.{StableToken(card.Key, index)}",
                 pluginId,
@@ -55,7 +56,7 @@ public static class CorePluginProjection
                         $"section.{StableToken(card.Key, index)}",
                         "provider.details",
                         index,
-                        card.Windows.Select(window => new DetailRowContribution(
+                        card.Windows.Take(32).Select(window => new DetailRowContribution(
                             StableKey(window.Label, "quota.window"),
                             new ContributionValue("percent", Number: window.UsedPercent),
                             window.ResetsAt is null ? null : "resets",
@@ -143,16 +144,16 @@ public static class CorePluginProjection
         [
             new($"section.codex.turn.{index}", "codex.usage.turn", index,
             [
-                new("usage.turn.session", new("text", Text: turn.SessionId), turn.State, turn.ObservedAt),
-                new("usage.turn.id", new("text", Text: turn.TurnId)),
-                new("usage.turn.project", new("text", Text: turn.ProjectName)),
-                new("usage.turn.title", new("text", Text: turn.Title)),
-                new("usage.turn.service-tier", new("text", Text: turn.ServiceTier)),
-                new("usage.turn.model", new("text", Text: turn.Model)),
-                new("usage.turn.response-models", new("text", Text: turn.ResponseModels)),
-                new("usage.turn.routed-model", new("text", Text: turn.RoutedToModel),
+                new("usage.turn.session", new("text", Text: TruncateDisplayText(turn.SessionId)), turn.State, turn.ObservedAt),
+                new("usage.turn.id", new("text", Text: TruncateDisplayText(turn.TurnId))),
+                new("usage.turn.project", new("text", Text: TruncateDisplayText(turn.ProjectName))),
+                new("usage.turn.title", new("text", Text: TruncateDisplayText(turn.Title))),
+                new("usage.turn.service-tier", new("text", Text: TruncateDisplayText(turn.ServiceTier))),
+                new("usage.turn.model", new("text", Text: TruncateDisplayText(turn.Model))),
+                new("usage.turn.response-models", new("text", Text: TruncateDisplayText(turn.ResponseModels))),
+                new("usage.turn.routed-model", new("text", Text: TruncateDisplayText(turn.RoutedToModel)),
                     turn.RoutedToModel is null ? "unavailable" : "observed"),
-                new("usage.turn.effort", new("text", Text: turn.Effort)),
+                new("usage.turn.effort", new("text", Text: TruncateDisplayText(turn.Effort))),
                 new("usage.turn.output", new("integer", Integer: turn.OutputTokens)),
                 new("usage.turn.new-input", new("integer", Integer: turn.NewInputTokens)),
                 new("usage.turn.cached-input", new("integer", Integer: turn.CachedInputTokens)),
@@ -166,6 +167,28 @@ public static class CorePluginProjection
                 new("usage.turn.first-token-seconds", new("number", Number: turn.FirstTokenSeconds)),
             ]),
         ]);
+
+    private static string? TruncateDisplayText(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return value;
+        var count = 0;
+        var cutIndex = 0;
+        var enumerator = value.EnumerateRunes();
+        while (enumerator.MoveNext())
+        {
+            if (count == PluginValidation.MaximumDisplayCodePoints - 1)
+            {
+                if (enumerator.MoveNext())
+                {
+                    return value[..cutIndex] + "…";
+                }
+                return value;
+            }
+            cutIndex += enumerator.Current.Utf16SequenceLength;
+            count++;
+        }
+        return value;
+    }
 
     private static ContributionSummaryItem SpendRow(
         string labelKey,

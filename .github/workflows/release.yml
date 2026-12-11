@@ -48,6 +48,24 @@ jobs:
           "WIN_CSC_KEY_PASSWORD=$env:SIGNING_CERTIFICATE_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           'ZTB_REQUIRE_SIGNATURE=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - run: npm run dist
+      - name: Verify signed portable release
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $packageDir = Join-Path (Get-Location) "release\ZGSTokenBar-v$version"
+          foreach ($binary in @('ZGSTokenBar.exe', 'ZGSTokenBar.Cli.exe')) {
+            $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $packageDir $binary)
+            if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+              throw "Signed release verification failed for ${binary}: $($sig.Status)"
+            }
+          }
+          $acceptDir = Join-Path $env:RUNNER_TEMP "signed-acceptance-$([Guid]::NewGuid().ToString('N'))"
+          try {
+            & (Join-Path $packageDir 'ZGSTokenBar.Cli.exe') --json acceptance run --isolated --artifacts $acceptDir
+            if ($LASTEXITCODE -ne 0) { throw "Signed package isolated acceptance failed: $LASTEXITCODE" }
+          } finally {
+            if (Test-Path -LiteralPath $acceptDir) { Remove-Item -LiteralPath $acceptDir -Recurse -Force }
+          }
       - name: Publish signed release
         shell: pwsh
         env:

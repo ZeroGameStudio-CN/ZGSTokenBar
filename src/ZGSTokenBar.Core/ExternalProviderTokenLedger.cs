@@ -169,6 +169,7 @@ public sealed class ExternalProviderTokenLedger
     private ExternalProviderTokenState? _state;
     private volatile ExternalProviderTokenSummary? _cachedSummary;
     private volatile bool _stateLoaded;
+    private bool _stateWriteProtected;
     private bool _dirty;
 
     public ExternalProviderTokenLedger(string dataDirectory)
@@ -215,7 +216,11 @@ public sealed class ExternalProviderTokenLedger
                     if (!info.Exists || info.Length <= 0)
                     {
                         if (source.FallbackSource is { } fallbackEmpty)
+                        {
                             changed |= RefreshSingleSource(fallbackEmpty, files, cancellationToken);
+                            if (files.ContainsKey(fallbackEmpty.Path) && files.Remove(source.Path))
+                                changed = true;
+                        }
                         continue;
                     }
                 }
@@ -240,7 +245,11 @@ public sealed class ExternalProviderTokenLedger
                 if (!TryParseSourceFile(source, info, previousEntry, out var byDay, out var byDayCache))
                 {
                     if (source.FallbackSource is { } fallbackBroken)
+                    {
                         changed |= RefreshSingleSource(fallbackBroken, files, cancellationToken);
+                        if (files.ContainsKey(fallbackBroken.Path) && files.Remove(source.Path))
+                            changed = true;
+                    }
                     continue;
                 }
 
@@ -339,13 +348,15 @@ public sealed class ExternalProviderTokenLedger
 
     private ExternalProviderTokenState EnsureStateLoaded()
     {
-        if (_state is not null) return _state;
-        _state = LoadState(_path);
+        if (_state is not null && !_stateWriteProtected) return _state;
+        _state = LoadState(_path, out var writeProtected);
+        _stateWriteProtected = writeProtected;
         return _state;
     }
 
-    private static ExternalProviderTokenState LoadState(string path)
+    private static ExternalProviderTokenState LoadState(string path, out bool writeProtected)
     {
+        writeProtected = false;
         try
         {
             if (!File.Exists(path))
@@ -358,8 +369,21 @@ public sealed class ExternalProviderTokenLedger
                 StreamBufferBytes,
                 FileOptions.SequentialScan);
             var parsed = JsonSerializer.Deserialize(stream, ExternalProviderTokenJsonContext.Default.ExternalProviderTokenState);
-            if (parsed is null || parsed.SchemaVersion != CurrentSchemaVersion || parsed.Files is null)
+            if (parsed is null || parsed.Files is null)
+            {
+                PreserveCorruptStateFile(path);
+                writeProtected = true;
                 return EmptyState();
+            }
+            if (parsed.SchemaVersion != CurrentSchemaVersion)
+            {
+                if (parsed.SchemaVersion > CurrentSchemaVersion)
+                {
+                    PreserveCorruptStateFile(path);
+                    writeProtected = true;
+                }
+                return EmptyState();
+            }
             var normalized = new Dictionary<string, ExternalProviderTokenFileEntry>(parsed.Files.Count, StringComparer.OrdinalIgnoreCase);
             foreach (var pair in parsed.Files)
             {
@@ -369,14 +393,35 @@ public sealed class ExternalProviderTokenLedger
             }
             return new ExternalProviderTokenState(CurrentSchemaVersion, parsed.UpdatedAt, normalized);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or ArgumentException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
+            writeProtected = true;
             return EmptyState();
+        }
+        catch (Exception exception) when (exception is JsonException or NotSupportedException or ArgumentException)
+        {
+            PreserveCorruptStateFile(path);
+            writeProtected = true;
+            return EmptyState();
+        }
+    }
+
+    private static void PreserveCorruptStateFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return;
+            var backup = path + ".corrupt.bak";
+            if (!File.Exists(backup)) File.Copy(path, backup, false);
+        }
+        catch
+        {
         }
     }
 
     private bool TryPersistState(ExternalProviderTokenState state)
     {
+        if (_stateWriteProtected) return false;
         try
         {
             using var writeLock = CredentialSupport.AcquireWriteLockFor(_path);
@@ -1163,12 +1208,16 @@ public static class MultiProviderTokenAggregator
             return SumCacheRange(codexCacheByDay, DateOnly.MinValue, DateOnly.MaxValue);
         }
 
+        var codexThirtyDayFresh = codex is not null
+            && (codex.CapturedAt == DateTimeOffset.MinValue
+                || DateOnly.FromDateTime(codex.CapturedAt.ToLocalTime().Date) >= thirtyDaysStart);
+
         long ProviderWindowTokens(string providerId, DateOnly start, DateOnly end)
         {
             if (string.Equals(providerId, ExternalProviderTokenLedger.CodexProviderId, StringComparison.Ordinal))
             {
                 var windowSum = SumRange(codexByDay, start, end);
-                if (start == thirtyDaysStart && end == today)
+                if (start == thirtyDaysStart && end == today && codexThirtyDayFresh)
                     windowSum = Math.Max(windowSum, Math.Max(0, codex?.Last30DaysSpend?.TotalTokens ?? 0));
                 return windowSum;
             }
@@ -1185,6 +1234,7 @@ public static class MultiProviderTokenAggregator
                 if (start == today && end == today) return CodexTodayCache();
                 var summed = SumCacheRange(codexCacheByDay, start, end);
                 if (start == thirtyDaysStart && end == today
+                    && codexThirtyDayFresh
                     && codex?.Last30DaysSpend is { InputTokens: > 0 } spend
                     && spend.CachedInputTokens >= 0
                     && spend.CachedInputTokens <= spend.InputTokens

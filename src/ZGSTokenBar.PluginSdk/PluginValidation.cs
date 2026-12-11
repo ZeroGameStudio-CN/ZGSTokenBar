@@ -7,7 +7,7 @@ namespace ZGSTokenBar.PluginSdk;
 public static partial class PluginValidation
 {
     private const int MaximumIdLength = 128;
-    private const int MaximumDisplayCodePoints = 512;
+    public const int MaximumDisplayCodePoints = 512;
     private static readonly HashSet<string> AllowedValueKinds =
         ["text", "decimal", "number", "integer", "boolean", "timestamp", "currency", "percent", "duration"];
     private static readonly HashSet<string> AllowedSettingsKinds =
@@ -135,24 +135,32 @@ public static partial class PluginValidation
         Func<string, bool>? localizationExists = null)
     {
         var errors = new List<string>();
+        if (snapshot is null) return ["invalid_snapshot"];
         if (!string.Equals(manifest.Id, snapshot.PluginId, StringComparison.Ordinal))
         {
             errors.Add("snapshot_plugin_mismatch");
         }
+        if (snapshot.Health is null) errors.Add("missing_health");
+        if (snapshot.MiniCards is null) errors.Add("missing_mini_cards");
+        if (snapshot.Details is null) errors.Add("missing_details");
+        if (snapshot.MiniCards is null || snapshot.Details is null) return errors.Distinct(StringComparer.Ordinal).ToArray();
         if (snapshot.MiniCards.Count > 64) errors.Add("too_many_mini_cards");
         if (snapshot.Details.Count > 64) errors.Add("too_many_details");
 
         var contributionIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var card in snapshot.MiniCards)
         {
+            if (card is null) { errors.Add("null_mini_card"); continue; }
             ValidateContributionId(card.Id, contributionIds, errors);
             if (!string.Equals(card.PluginId, manifest.Id, StringComparison.Ordinal)) errors.Add("card_plugin_mismatch");
             if (!IsStableId(card.GroupId)) errors.Add($"invalid_group_id:{card.Id}");
+            if (card.Summary is null) { errors.Add($"missing_summary:{card.Id}"); continue; }
             if (card.Summary.Count > 8) errors.Add($"too_many_summary_items:{card.Id}");
             ValidateKey(card.TitleKey, localizationExists, errors);
             ValidateKey(card.IconResourceKey, resourceExists, errors);
             foreach (var item in card.Summary)
             {
+                if (item is null || item.Value is null) { errors.Add($"null_summary_item:{card.Id}"); continue; }
                 ValidateKey(item.LabelKey, localizationExists, errors);
                 ValidateValue(item.Value, errors);
             }
@@ -160,15 +168,19 @@ public static partial class PluginValidation
 
         foreach (var detail in snapshot.Details)
         {
+            if (detail is null) { errors.Add("null_detail"); continue; }
             ValidateContributionId(detail.Id, contributionIds, errors);
             if (!string.Equals(detail.PluginId, manifest.Id, StringComparison.Ordinal)) errors.Add("detail_plugin_mismatch");
+            if (detail.Sections is null) { errors.Add($"missing_detail_sections:{detail.Id}"); continue; }
             if (detail.Sections.Count > 8) errors.Add($"too_many_detail_sections:{detail.Id}");
             foreach (var section in detail.Sections)
             {
+                if (section is null || section.Rows is null) { errors.Add($"null_detail_section:{detail.Id}"); continue; }
                 if (section.Rows.Count > 32) errors.Add($"too_many_detail_rows:{detail.Id}:{section.Id}");
                 ValidateKey(section.TitleKey, localizationExists, errors);
                 foreach (var row in section.Rows)
                 {
+                    if (row is null || row.Value is null) { errors.Add($"null_detail_row:{detail.Id}:{section.Id}"); continue; }
                     ValidateKey(row.LabelKey, localizationExists, errors);
                     ValidateValue(row.Value, errors);
                 }
@@ -188,6 +200,11 @@ public static partial class PluginValidation
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var command in commands)
         {
+            if (command is null)
+            {
+                errors.Add("invalid_command:null");
+                continue;
+            }
             if (!string.Equals(command.PluginId, manifest.Id, StringComparison.Ordinal)
                 || !string.Equals(command.Namespace, manifest.CommandNamespace, StringComparison.Ordinal)
                 || !IsStableId(command.Id)
@@ -196,6 +213,7 @@ public static partial class PluginValidation
                 || !names.Add(command.Name)
                 || CodePointCount(command.Summary ?? string.Empty) > MaximumDisplayCodePoints
                 || command.SecretSlots is null
+                || command.SecretSlots.Any(slot => slot is null)
                 || command.SecretSlots.Distinct(StringComparer.Ordinal).Count() != command.SecretSlots.Count
                 || command.SecretSlots.Any(slot =>
                     !manifest.CredentialSlots.Contains(slot, StringComparer.Ordinal)))
@@ -216,6 +234,11 @@ public static partial class PluginValidation
         var fieldIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var contribution in settings)
         {
+            if (contribution is null)
+            {
+                errors.Add("invalid_settings:null");
+                continue;
+            }
             if (!string.Equals(contribution.PluginId, manifest.Id, StringComparison.Ordinal)
                 || !IsStableId(contribution.Id)
                 || !contributionIds.Add(contribution.Id)
@@ -227,6 +250,11 @@ public static partial class PluginValidation
             }
             foreach (var field in contribution.Fields)
             {
+                if (field is null)
+                {
+                    errors.Add($"invalid_settings_field:null:{contribution.Id}");
+                    continue;
+                }
                 if (!IsStableId(field.Id) || !fieldIds.Add(field.Id))
                 {
                     errors.Add($"invalid_settings_field:{field.Id}");
@@ -235,7 +263,7 @@ public static partial class PluginValidation
                 if (!AllowedSettingsKinds.Contains(field.Kind)
                     || field.Minimum > field.Maximum
                     || field.AllowedValues is { Count: > 64 }
-                    || field.AllowedValues?.Any(value => CodePointCount(value) > 128) == true
+                    || field.AllowedValues?.Any(value => value is null || CodePointCount(value) > 128) == true
                     || field.SecretSlot is not null
                         && (!string.Equals(field.Kind, "secret", StringComparison.Ordinal)
                             || !manifest.CredentialSlots.Contains(field.SecretSlot, StringComparer.Ordinal))

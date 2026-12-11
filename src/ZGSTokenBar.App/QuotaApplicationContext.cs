@@ -93,6 +93,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
     private Task _stateSaveTail = Task.CompletedTask;
     private long _planHistorySavedAt;
     private bool _planHistoryDirty;
+    private string? _syncingPluginIdFromSettings;
     private const long PlanHistoryHeartbeatSaveMs = 10 * 60 * 1000;
     private long _lastClockInvalidateMinute = -1;
 
@@ -142,6 +143,9 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _store,
             _cockpitAccounts,
             id => _settings.IsPluginEnabled(id, true));
+        _otherToolsModule.ApplyPreferences(_settings.UsageBoardLightTheme, _settings.UsageBoardCollapsedLedgers);
+        _otherToolsModule.ThemeChanged += (_, light) => SaveUsageBoardLightTheme(light);
+        _otherToolsModule.CollapsedLedgersChanged += (_, ledgers) => SaveUsageBoardCollapsedLedgers(ledgers);
         _bar.SetQuotaPaceEstimates(QuotaPaceEstimates(_snapshot, now));
         _bar.SetCodexQuotaTokenSummaries(CodexQuotaTokenSummaries(now));
         _bar.SetCodexTokenUsage(_activeProviders.Contains(ProviderKind.Codex)
@@ -168,6 +172,9 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         };
         _bar.DockRingWindowModeChanged += (_, change) => SaveDockRingWindowMode(change.ProviderId, change.WindowMode);
         _bar.UsageProviderOrderChanged += (_, order) => SaveUsageProviderOrder(order);
+        _bar.UsageBreakdownPeriodChanged += (_, period) => SaveUsageBreakdownPeriod(period);
+        _bar.UsageActivityGrainChanged += (_, grain) => SaveUsageActivityGrain(grain);
+        _bar.UsageSelectedProviderChanged += (_, providerId) => SaveUsageSelectedProvider(providerId);
         _bar.FormClosing += BarFormClosing;
         _bar.FormClosed += (_, _) => Quit();
 
@@ -330,6 +337,8 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         _routerModule = new(_bar, _pluginHost,
             () => _settings.IsPluginEnabled(ZGSTokenBar.Plugin.Router.RouterPlugin.Id, false), _shutdown.Token,
             _refreshScheduler);
+        _routerModule.ApplyHistoryScopePreference(_settings.RouterHistoryScope);
+        _routerModule.HistoryScopeChanged += (_, scope) => SaveRouterHistoryScope(scope);
         RegisterRuntimeHealthCheck();
         _apiServer.Start();
         _pluginEventTask = WatchPluginEventsAsync();

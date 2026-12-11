@@ -232,6 +232,9 @@ try {
       () => runCommand('node', [
         'scripts/codex-accounts-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'codex-account-cli'),
       ], { buffered: true }),
+      () => runCommand('node', [
+        'scripts/config-prefs-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'config-prefs-cli'),
+      ], { buffered: true }),
     ];
     if (runTests && cleanupTestFiles.length > 0) {
       // Run the two isolated cleanup test files concurrently in combined mode.

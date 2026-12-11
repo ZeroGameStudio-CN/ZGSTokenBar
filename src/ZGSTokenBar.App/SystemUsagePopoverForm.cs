@@ -118,6 +118,7 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
     private RectangleF _hoverRateBreakdownTargetBounds;
     private Color _hoverRateBreakdownAccent = RecordedAccent;
     private string? _selectedProviderId;
+    private string? _preferredProviderId;
     private readonly List<(RectangleF Bounds, string? ProviderId, string DisplayName)> _scopePillTargets = [];
     private string[] _providerOrder = [];
     private string? _dragCandidateProviderId;
@@ -132,6 +133,9 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
     private RectangleF _lastHoverTooltipBounds;
     private int _allScopeBarSegmentCount;
     internal event EventHandler<string[]>? ProviderOrderChanged;
+    internal event EventHandler<TokenBreakdownPeriod>? BreakdownPeriodChanged;
+    internal event EventHandler<TokenActivityGrain>? ActivityGrainChanged;
+    internal event EventHandler<string?>? SelectedProviderChanged;
     private const int MaximumSessionRows = 10;
     private const int MaximumRecentSessionRows = 30;
     private const int WheelDeltaPerSessionRow = 40;
@@ -187,17 +191,31 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
                 FormatUsage(process.GpuPercent))).ToArray();
         }
         _sessionsVisible = content.LiveRates && content.Conversations is not null;
-        if (_selectedProviderId is not null
-            && !AvailableScopeProviders().Any(p => string.Equals(p.ProviderId, _selectedProviderId, StringComparison.Ordinal)))
+        if (content.LiveRates)
         {
-            _selectedProviderId = null;
-            _hasModelFilter = false;
-            _selectedModelFilter = null;
-            _sessionScrollIndex = 0;
-            _sessionWheelRemainder = 0;
+            var resolvedScope = _preferredProviderId is not null
+                && AvailableScopeProviders().Any(p => string.Equals(p.ProviderId, _preferredProviderId, StringComparison.Ordinal))
+                    ? _preferredProviderId
+                    : null;
+            if (!string.Equals(_selectedProviderId, resolvedScope, StringComparison.Ordinal))
+            {
+                _selectedProviderId = resolvedScope;
+                _hasModelFilter = false;
+                _selectedModelFilter = null;
+                _sessionScrollIndex = 0;
+                _sessionWheelRemainder = 0;
+            }
+            if (snapshot.CurrentOutputRate is not > 0 || snapshot.CurrentLiveRate?.ProviderRates is not { Count: > 0 })
+            {
+                _rateBreakdownHitTargets.Clear();
+                _hoverRateBreakdownLabel = null;
+                _hoverRateBreakdownTargetBounds = RectangleF.Empty;
+            }
         }
-        if (!content.LiveRates)
+        else
         {
+            // Keep _preferredProviderId, _breakdownPeriod, and _grainOverride intact when the
+            // shared popover temporarily displays CPU/RAM/Disk/GPU metrics.
             _selectedProviderId = null;
             _scopePillTargets.Clear();
             _baselineStripBounds = RectangleF.Empty;
@@ -221,12 +239,6 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
             _hoverRateBreakdownLabel = null;
             _hoverRateBreakdownTargetBounds = RectangleF.Empty;
             ResetSessionInteractionState();
-        }
-        else if (snapshot.CurrentOutputRate is not > 0 || snapshot.CurrentLiveRate?.ProviderRates is not { Count: > 0 })
-        {
-            _rateBreakdownHitTargets.Clear();
-            _hoverRateBreakdownLabel = null;
-            _hoverRateBreakdownTargetBounds = RectangleF.Empty;
         }
         _logicalBodyWidth = content.LiveRates ? LiveRateBodyWidth : LogicalBodyWidth;
         _logicalBodyHeight = content.LiveRates
@@ -395,6 +407,54 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
         if (_providerOrder.SequenceEqual(normalized, StringComparer.Ordinal)) return;
         _providerOrder = normalized;
         if (_content?.LiveRates == true) Invalidate();
+    }
+
+    internal void SetBreakdownPeriod(TokenBreakdownPeriod period)
+    {
+        if (_breakdownPeriod == period) return;
+        _breakdownPeriod = period;
+        if (_content?.LiveRates == true)
+        {
+            SyncDynamicPopoverSize();
+            RebuildBreakdownHitTargets();
+            Invalidate();
+        }
+    }
+
+    internal void SetActivityGrain(TokenActivityGrain grain)
+    {
+        if (_grainOverride == grain) return;
+        _grainOverride = grain;
+        if (_content?.LiveRates == true) Invalidate();
+    }
+
+    internal void SetSelectedProvider(string? providerId)
+    {
+        var normalized = UsagePopoverPreferences.NormalizeSelectedProvider(providerId);
+        var nextPreferred = normalized.Length == 0 ? null : normalized;
+        if (string.Equals(_preferredProviderId, nextPreferred, StringComparison.Ordinal)) return;
+        _preferredProviderId = nextPreferred;
+        if (_content?.LiveRates == true)
+        {
+            var resolved = _preferredProviderId is not null
+                && AvailableScopeProviders().Any(p => string.Equals(p.ProviderId, _preferredProviderId, StringComparison.Ordinal))
+                    ? _preferredProviderId
+                    : null;
+            if (!string.Equals(_selectedProviderId, resolved, StringComparison.Ordinal))
+            {
+                _selectedProviderId = resolved;
+                _hasModelFilter = false;
+                _selectedModelFilter = null;
+                _sessionScrollIndex = 0;
+                _sessionWheelRemainder = 0;
+                ClearModelHover();
+                SyncDynamicPopoverSize();
+                RebuildSessions();
+                RebuildBreakdownHitTargets();
+                RebuildRateBreakdownBarHitTargets();
+            }
+            Invalidate();
+        }
     }
 
     internal bool IsDraggingScopePill => _dragActive;

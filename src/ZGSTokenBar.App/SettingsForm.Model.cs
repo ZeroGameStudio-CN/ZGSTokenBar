@@ -25,6 +25,29 @@ internal sealed partial class SettingsForm
             DockRingWindowPolicy.NormalizeMode((_dockRingWindowMode.SelectedItem as RingWindowChoice)?.Value ?? _original.DockRingWindowMode),
             StringComparison.Ordinal);
 
+    /// <summary>Plugin IDs whose enablement toggle was actually changed inside this dialog.</summary>
+    internal HashSet<string> EditedPluginIds()
+    {
+        var edited = new HashSet<string>(StringComparer.Ordinal);
+        void Check(string id, bool current, bool fallback)
+        {
+            if (_original.IsPluginEnabled(id, fallback) != current) edited.Add(id);
+        }
+        Check("zgstokenbar.metrics.system", _systemMetrics.Checked, true);
+        Check("zgstokenbar.provider.claude", _claude.Checked, false);
+        Check("zgstokenbar.provider.codex", _codex.Checked, false);
+        Check(OtherToolsModule.GrokId, _grok.Checked, true);
+        Check(OtherToolsModule.AntigravityId, _antigravity.Checked, true);
+        foreach (var (id, toggle) in _usageProviderToggles) Check(id, toggle.Checked, true);
+        Check("zgstokenbar.usage.codex-local", _codex.Checked && _codexLocalUsage.Checked, _original.IsEnabled(ProviderKind.Codex));
+        foreach (var pair in _externalPluginToggles)
+        {
+            var fallback = _plugins.FirstOrDefault(plugin => plugin.Manifest.Id == pair.Key)?.Manifest.DefaultEnabled == true;
+            Check(pair.Key, pair.Value.Checked, fallback);
+        }
+        return edited;
+    }
+
     /// <summary>Hidden ids: items switched off here, plus hidden ids not listed (e.g. a disabled provider).</summary>
     private string[] BuildHiddenDockItems()
     {
@@ -97,6 +120,7 @@ internal sealed partial class SettingsForm
                 pair.Value.Checked,
                 _plugins.FirstOrDefault(plugin => plugin.Manifest.Id == pair.Key)?.Manifest.DefaultEnabled == true);
         }
+        settings.CopyUsagePreferencesFrom(_original);
         settings.CopyPlacementStateFrom(_original);
         return settings;
     }
@@ -173,6 +197,7 @@ internal sealed partial class SettingsForm
             PluginEnablementDecisions = [.. settings.PluginEnablementDecisions],
             AutoEnabledPlugins = [.. settings.AutoEnabledPlugins],
         };
+        copy.CopyUsagePreferencesFrom(settings);
         copy.CopyPlacementStateFrom(settings);
         return copy;
     }

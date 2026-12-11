@@ -7,6 +7,7 @@ namespace ZGSTokenBar.Plugin.Codex;
 public sealed class CodexPlugin : BuiltinPluginBase, IDataSource, ILocalCredentialProbe
 {
     private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private string? _dataDirectory;
 
     public override PluginManifest Manifest => new(
         1, "zgstokenbar.provider.codex", "1.0.0", 1, 0, PluginRuntime.Builtin,
@@ -16,11 +17,17 @@ public sealed class CodexPlugin : BuiltinPluginBase, IDataSource, ILocalCredenti
         DisplayName = "Codex",
     };
 
+    public override ValueTask StartAsync(PluginStartContext context, CancellationToken cancellationToken)
+    {
+        _dataDirectory = context.HostDataRoot ?? context.DataRoot;
+        return base.StartAsync(context, cancellationToken);
+    }
+
     public async ValueTask<PluginDataSnapshot> RefreshAsync(
         PluginRefreshContext context,
         CancellationToken cancellationToken)
     {
-        var result = await new CodexQuotaService(_httpClient).FetchAsync(cancellationToken);
+        var result = await CodexQuotaService.ForDataDirectory(_httpClient, _dataDirectory).FetchAsync(cancellationToken);
         return CorePluginProjection.Provider(
             Manifest.Id,
             "codex",

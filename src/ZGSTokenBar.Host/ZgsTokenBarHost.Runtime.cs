@@ -99,16 +99,32 @@ public sealed partial class ZgsTokenBarHost
         snapshot.MiniCards.Select(card => card.Id)
             .Concat(snapshot.Details.Select(detail => detail.Id));
 
-    private void PublishEvent(HostEvent hostEvent)
+    private List<Subscription>? EnqueueEventLocked(HostEvent hostEvent)
     {
-        Subscription[] subscribers;
-        lock (_sync) subscribers = _subscriptions.ToArray();
-        foreach (var subscription in subscribers)
+        List<Subscription>? backpressured = null;
+        foreach (var subscription in _subscriptions.ToArray())
         {
             if (subscription.TryWrite(hostEvent)) continue;
-            lock (_sync) _subscriptions.Remove(subscription);
+            _subscriptions.Remove(subscription);
+            (backpressured ??= []).Add(subscription);
+        }
+        return backpressured;
+    }
+
+    private static void FailBackpressured(List<Subscription>? backpressured)
+    {
+        if (backpressured is null) return;
+        foreach (var subscription in backpressured)
+        {
             subscription.FailBackpressure();
         }
+    }
+
+    private void PublishEvent(HostEvent hostEvent)
+    {
+        List<Subscription>? backpressured;
+        lock (_sync) backpressured = EnqueueEventLocked(hostEvent);
+        FailBackpressured(backpressured);
     }
 
     private HostEvent EventLocked(string type, string value) =>
@@ -228,7 +244,11 @@ public sealed partial class ZgsTokenBarHost
         foreach (var gate in _refreshGates.Values) gate.Dispose();
         _configGate.Dispose();
         _lifetimeCancellation.Dispose();
-        foreach (var plugin in _plugins) await plugin.DisposeAsync();
+        foreach (var plugin in _plugins)
+        {
+            try { await plugin.DisposeAsync(); }
+            catch { }
+        }
     }
 
     private void ThrowIfDisposed()

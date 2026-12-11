@@ -69,7 +69,8 @@ public sealed partial class CodexTokenUsageReader
         long alreadyCountedTokens = 0;
         if (canIncrement)
         {
-            var hasSpendProgress = previous!.SpendLastTotalTokens.HasValue || previous.SpendScannedLength > 0;
+            var hasSpendProgress = previous!.SpendLastTotalTokens.HasValue
+                || (previous.SpendScannedLength > 0 && previous.HasTokenData);
             if (!hasSpendProgress && forkBaseline?.InheritedUsage is { } forkInherited)
             {
                 state = new SpendScanState
@@ -90,7 +91,8 @@ public sealed partial class CodexTokenUsageReader
                 {
                     Model = previous.SpendCurrentModel,
                     ServiceTier = previous.SpendCurrentServiceTier,
-                    LastTotalTokens = previous.SpendLastTotalTokens ?? (previous.SpendScannedLength > 0 ? previous.LastTotalTokens : null),
+                    LastTotalTokens = previous.SpendLastTotalTokens
+                        ?? (previous.SpendScannedLength > 0 && previous.HasTokenData ? previous.LastTotalTokens : null),
                     LastInputTokens = previous.SpendLastInputTokens,
                     LastCachedInputTokens = previous.SpendLastCachedInputTokens,
                     LastCacheWriteInputTokens = previous.SpendLastCacheWriteInputTokens,
@@ -145,11 +147,20 @@ public sealed partial class CodexTokenUsageReader
         }
         dailyUsage = TrimAndCombineDailyUsage(dailyUsage, now);
         var incrementalTotalDelta = Math.Max(0, state.TokenDelta - alreadyCountedTokens);
+        var remainingUnconsumedOverlap = Math.Max(0, alreadyCountedTokens - state.TokenDelta);
+        var persistedSpendLastTotal = state.AwaitingForkBaseline ? null : state.LastTotalTokens;
+        var persistedLastTotal = canIncrement
+            ? SaturatingAdd(persistedSpendLastTotal ?? previous!.LastTotalTokens, remainingUnconsumedOverlap)
+            : current.LastTotalTokens;
         return current with
         {
             TotalTokens = canIncrement
                 ? SaturatingAdd(previous!.TotalTokens, incrementalTotalDelta)
                 : current.TotalTokens,
+            LastTotalTokens = persistedLastTotal,
+            HasTokenData = canIncrement
+                ? previous!.HasTokenData || persistedSpendLastTotal.HasValue
+                : current.HasTokenData,
             LatestLocalDate = canIncrement ? state.TokenDay ?? previous!.LatestLocalDate : current.LatestLocalDate,
             LatestDayTokens = canIncrement
                 ? state.TokenDay is null ? previous!.LatestDayTokens
@@ -162,11 +173,11 @@ public sealed partial class CodexTokenUsageReader
             DailyModelUsage = dailyUsage,
             SpendCurrentModel = state.Model,
             SpendCurrentServiceTier = state.ServiceTier,
-            SpendLastTotalTokens = state.LastTotalTokens,
-            SpendLastInputTokens = state.LastInputTokens,
-            SpendLastCachedInputTokens = state.LastCachedInputTokens,
-            SpendLastCacheWriteInputTokens = state.LastCacheWriteInputTokens,
-            SpendLastOutputTokens = state.LastOutputTokens,
+            SpendLastTotalTokens = persistedSpendLastTotal,
+            SpendLastInputTokens = state.AwaitingForkBaseline ? null : state.LastInputTokens,
+            SpendLastCachedInputTokens = state.AwaitingForkBaseline ? null : state.LastCachedInputTokens,
+            SpendLastCacheWriteInputTokens = state.AwaitingForkBaseline ? null : state.LastCacheWriteInputTokens,
+            SpendLastOutputTokens = state.AwaitingForkBaseline ? null : state.LastOutputTokens,
             SpendAccountingVersion = CodexTokenUsageIndex.CurrentSpendAccountingVersion,
             SpendScannedLength = scannedLength,
         };

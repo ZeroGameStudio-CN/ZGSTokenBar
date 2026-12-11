@@ -24,17 +24,14 @@ internal static class PipeProtocol
         CancellationToken cancellationToken)
     {
         var lengthBytes = new byte[4];
-        if (!await ReadExactOrEofAsync(stream, lengthBytes, cancellationToken)) return default;
+        if (!await ReadExactOrEofAsync(stream, lengthBytes, allowCleanEof: true, cancellationToken)) return default;
         var length = BinaryPrimitives.ReadInt32LittleEndian(lengthBytes);
         if (length is <= 0 or > ZgsHostApi.MaximumFrameBytes)
         {
             throw new InvalidDataException("Invalid frame length.");
         }
         var payload = new byte[length];
-        if (!await ReadExactOrEofAsync(stream, payload, cancellationToken))
-        {
-            throw new EndOfStreamException();
-        }
+        await ReadExactOrEofAsync(stream, payload, allowCleanEof: false, cancellationToken);
         return JsonSerializer.Deserialize(payload, typeInfo)
             ?? throw new JsonException("Frame payload is null.");
     }
@@ -60,13 +57,18 @@ internal static class PipeProtocol
     private static async ValueTask<bool> ReadExactOrEofAsync(
         Stream stream,
         Memory<byte> buffer,
+        bool allowCleanEof,
         CancellationToken cancellationToken)
     {
         var read = 0;
         while (read < buffer.Length)
         {
             var current = await stream.ReadAsync(buffer[read..], cancellationToken);
-            if (current == 0) return read == 0;
+            if (current == 0)
+            {
+                if (allowCleanEof && read == 0) return false;
+                throw new EndOfStreamException();
+            }
             read += current;
         }
         return true;

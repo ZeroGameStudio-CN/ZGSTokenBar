@@ -13,6 +13,7 @@ internal sealed partial class SystemUsagePopoverForm
             : TokenActivityGrain.Weekly;
         if (EffectiveActivityGrain == next && _grainOverride == next) return true;
         _grainOverride = next;
+        ActivityGrainChanged?.Invoke(this, next);
         UpdateHoverAtLogicalPoint(logicalPoint);
         Invalidate();
         return true;
@@ -25,6 +26,7 @@ internal sealed partial class SystemUsagePopoverForm
         var next = (TokenBreakdownPeriod)slot;
         if (_breakdownPeriod == next) return true;
         _breakdownPeriod = next;
+        BreakdownPeriodChanged?.Invoke(this, next);
         SyncDynamicPopoverSize();
         RebuildBreakdownHitTargets();
         UpdateHoverAtLogicalPoint(logicalPoint);
@@ -128,8 +130,14 @@ internal sealed partial class SystemUsagePopoverForm
 
     private void ApplyProviderScope(string? nextProviderId, PointF? pointer)
     {
-        if (string.Equals(_selectedProviderId, nextProviderId, StringComparison.Ordinal)) return;
-        _selectedProviderId = nextProviderId;
+        var normalized = UsagePopoverPreferences.NormalizeSelectedProvider(nextProviderId);
+        var target = normalized.Length == 0 ? null : normalized;
+        var preferenceChanged = !string.Equals(_preferredProviderId, target, StringComparison.Ordinal);
+        var activeChanged = !string.Equals(_selectedProviderId, target, StringComparison.Ordinal);
+        if (!preferenceChanged && !activeChanged) return;
+        _preferredProviderId = target;
+        _selectedProviderId = target;
+        if (preferenceChanged) SelectedProviderChanged?.Invoke(this, target);
         _hasModelFilter = false;
         _selectedModelFilter = null;
         _sessionScrollIndex = 0;

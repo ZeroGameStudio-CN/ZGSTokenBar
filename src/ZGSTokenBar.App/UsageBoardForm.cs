@@ -10,6 +10,8 @@ internal sealed class UsageBoardForm : Form, IPluginPopoverContent
     private readonly bool _chinese;
     private readonly Action? _refresh;
     private readonly Action? _settings;
+    private readonly Action<bool>? _onThemeChanged;
+    private readonly Action<string[]>? _onCollapsedLedgersChanged;
     private readonly HashSet<string> _ledgerClosed = new(StringComparer.Ordinal);
     private readonly List<(RectangleF Bounds, Action Action)> _hits = [];
     private UsageTheme _theme;
@@ -21,13 +23,28 @@ internal sealed class UsageBoardForm : Form, IPluginPopoverContent
     private Font? _strongFont;
     private Font? _figureFont;
 
-    public UsageBoardForm(float scale, bool chinese, bool light, Action? refresh, Action? settings)
+    public UsageBoardForm(
+        float scale,
+        bool chinese,
+        bool light,
+        Action? refresh,
+        Action? settings,
+        IEnumerable<string>? collapsedLedgers = null,
+        Action<bool>? onThemeChanged = null,
+        Action<string[]>? onCollapsedLedgersChanged = null)
     {
         _scale = scale <= 0 ? 1 : scale;
         _chinese = chinese;
         _refresh = refresh;
         _settings = settings;
+        _onThemeChanged = onThemeChanged;
+        _onCollapsedLedgersChanged = onCollapsedLedgersChanged;
         _theme = light ? UsageThemes.Light : UsageThemes.Dark;
+        if (collapsedLedgers is not null)
+        {
+            foreach (var id in UsagePopoverPreferences.CopyCollapsedLedgers(collapsedLedgers))
+                _ledgerClosed.Add(id);
+        }
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
@@ -49,6 +66,22 @@ internal sealed class UsageBoardForm : Form, IPluginPopoverContent
     public bool InteractionOpen => false;
 
     public bool Light => _theme.Light;
+
+    public string[] CollapsedLedgers => UsagePopoverPreferences.CopyCollapsedLedgers(_ledgerClosed);
+
+    public void ApplyPreferences(bool light, IEnumerable<string>? collapsedLedgers)
+    {
+        if (IsDisposed) return;
+        var nextLedgers = UsagePopoverPreferences.CopyCollapsedLedgers(collapsedLedgers);
+        var changed = _theme.Light != light || !_ledgerClosed.SetEquals(nextLedgers);
+        if (!changed) return;
+        _theme = light ? UsageThemes.Light : UsageThemes.Dark;
+        _ledgerClosed.Clear();
+        foreach (var id in nextLedgers) _ledgerClosed.Add(id);
+        ApplyBackdrop();
+        ApplySize();
+        Invalidate();
+    }
 
     public void SetPinned(bool pinned)
     {
@@ -211,6 +244,7 @@ internal sealed class UsageBoardForm : Form, IPluginPopoverContent
         _hits.Add((ledgerBounds, () =>
         {
             if (!_ledgerClosed.Add(provider.ProviderId)) _ledgerClosed.Remove(provider.ProviderId);
+            _onCollapsedLedgersChanged?.Invoke(CollapsedLedgers);
             ApplySize();
             Invalidate();
         }));
@@ -337,6 +371,7 @@ internal sealed class UsageBoardForm : Form, IPluginPopoverContent
     private void ToggleTheme()
     {
         _theme = _theme.Light ? UsageThemes.Dark : UsageThemes.Light;
+        _onThemeChanged?.Invoke(_theme.Light);
         ApplyBackdrop();
         ApplySize();
         Invalidate();

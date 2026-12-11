@@ -71,7 +71,16 @@ internal sealed partial class BarForm : Form
     private Dictionary<string, MiniAreaLayout> _miniAreaLayouts;
     private string[] _miniAreaOrder;
     private string[] _usageProviderOrder;
+    private TokenBreakdownPeriod _usageBreakdownPeriod;
+    private TokenActivityGrain _usageActivityGrain;
+    private string? _usageSelectedProvider;
     public event EventHandler<string[]>? UsageProviderOrderChanged;
+    public event EventHandler<TokenBreakdownPeriod>? UsageBreakdownPeriodChanged;
+    public event EventHandler<TokenActivityGrain>? UsageActivityGrainChanged;
+    public event EventHandler<string?>? UsageSelectedProviderChanged;
+    internal TokenBreakdownPeriod UsageBreakdownPeriod => _usageBreakdownPeriod;
+    internal TokenActivityGrain UsageActivityGrain => _usageActivityGrain;
+    internal string? UsageSelectedProvider => _usageSelectedProvider;
     private bool _showSystemMetrics;
     private CodexAccountInfo[] _codexAccounts;
     private TaskbarMiniAreaContent[] _taskbarContentAreas = [];
@@ -200,7 +209,14 @@ internal sealed partial class BarForm : Form
         _miniAreaOrder = AppSettings.CopyMiniAreaOrder(settings.MiniAreaOrder);
         _dockBlockOrder = GlassDockBlockIds.Normalize(settings.DockBlockOrder);
         _usageProviderOrder = AppSettings.CopyUsageProviderOrder(settings.UsageProviderOrder);
+        _usageBreakdownPeriod = UsagePopoverPreferences.ParseBreakdownPeriodOrDefault(settings.UsageBreakdownPeriod);
+        _usageActivityGrain = UsagePopoverPreferences.ParseActivityGrainOrDefault(settings.UsageActivityGrain);
+        var selectedProvider = UsagePopoverPreferences.NormalizeSelectedProvider(settings.UsageSelectedProvider);
+        _usageSelectedProvider = selectedProvider.Length == 0 ? null : selectedProvider;
         _systemUsagePopover?.SetProviderOrder(_usageProviderOrder);
+        _systemUsagePopover?.SetBreakdownPeriod(_usageBreakdownPeriod);
+        _systemUsagePopover?.SetActivityGrain(_usageActivityGrain);
+        _systemUsagePopover?.SetSelectedProvider(_usageSelectedProvider);
         _showSystemMetrics = settings.IsPluginEnabled("zgstokenbar.metrics.system", true);
         _glassMaxRings = NormalizeGlassMax(settings.GlassDockMaxRings);
         _codexDockVisibleTiers = CodexDockTierFilter.Normalize(settings.CodexDockVisibleTiers).ToHashSet(StringComparer.Ordinal);
@@ -367,6 +383,15 @@ internal sealed partial class BarForm : Form
         _codexTokenUsage = summary;
         var nextTotal = CombinedTotalTokens();
         _systemUsage = _systemUsage with { CumulativeTokens = nextTotal };
+        if (_systemUsagePopover?.Visible == true && _systemAnchorIsLive)
+        {
+            var previousHeight = _systemUsagePopover.CurrentLogicalBodyHeight;
+            _systemUsagePopover.UpdateContent(SystemPopoverContent(_systemUsage, _popoverPinned), _text);
+            if (previousHeight != _systemUsagePopover.CurrentLogicalBodyHeight)
+            {
+                RepositionPopovers();
+            }
+        }
         if (previousTotal != nextTotal || previousCumulative != nextTotal || HasOpenHoverOrPopover) Invalidate();
     }
 
@@ -709,7 +734,14 @@ internal sealed partial class BarForm : Form
         _miniAreaLayouts = AppSettings.CopyMiniAreaLayouts(settings.MiniAreaLayouts);
         _miniAreaOrder = AppSettings.CopyMiniAreaOrder(settings.MiniAreaOrder);
         _usageProviderOrder = AppSettings.CopyUsageProviderOrder(settings.UsageProviderOrder);
+        _usageBreakdownPeriod = UsagePopoverPreferences.ParseBreakdownPeriodOrDefault(settings.UsageBreakdownPeriod);
+        _usageActivityGrain = UsagePopoverPreferences.ParseActivityGrainOrDefault(settings.UsageActivityGrain);
+        var selectedProvider = UsagePopoverPreferences.NormalizeSelectedProvider(settings.UsageSelectedProvider);
+        _usageSelectedProvider = selectedProvider.Length == 0 ? null : selectedProvider;
         _systemUsagePopover?.SetProviderOrder(_usageProviderOrder);
+        _systemUsagePopover?.SetBreakdownPeriod(_usageBreakdownPeriod);
+        _systemUsagePopover?.SetActivityGrain(_usageActivityGrain);
+        _systemUsagePopover?.SetSelectedProvider(_usageSelectedProvider);
         _showSystemMetrics = settings.IsPluginEnabled("zgstokenbar.metrics.system", true);
         _glassMaxRings = NormalizeGlassMax(settings.GlassDockMaxRings);
         _hiddenDockItems = new HashSet<string>(AppSettings.CopyHiddenDockItems(settings.HiddenDockItems), StringComparer.Ordinal);
@@ -817,6 +849,12 @@ internal sealed partial class BarForm : Form
             _popoverStateTimer.Dispose();
             _shellSettleTimer.Stop();
             _shellSettleTimer.Dispose();
+            _embedHealthTimer?.Stop();
+            _embedHealthTimer?.Dispose();
+            _embedHealthTimer = null;
+            _hoverCaptureTimer?.Stop();
+            _hoverCaptureTimer?.Dispose();
+            _hoverCaptureTimer = null;
             _quotaPopover?.Dispose();
             _codexAccountsPopover?.Dispose();
             _codexStrategyPopover?.Dispose();

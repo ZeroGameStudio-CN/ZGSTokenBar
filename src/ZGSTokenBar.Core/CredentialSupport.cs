@@ -250,7 +250,7 @@ internal static class CredentialSupport
                 File.SetUnixFileMode(temporaryPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
 
-            File.Move(temporaryPath, path, true);
+            MoveWithRetry(temporaryPath, path);
         }
         finally
         {
@@ -283,7 +283,7 @@ internal static class CredentialSupport
                 File.SetUnixFileMode(temporaryPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
             }
 
-            File.Move(temporaryPath, path, true);
+            MoveWithRetry(temporaryPath, path);
         }
         finally
         {
@@ -334,12 +334,30 @@ internal static class CredentialSupport
                 if (!string.Equals(currentContents, expectedContents, StringComparison.Ordinal)) return false;
             }
 
-            File.Move(temporaryPath, path, true);
+            MoveWithRetry(temporaryPath, path);
             return true;
         }
         finally
         {
             try { File.Delete(temporaryPath); } catch { }
+        }
+    }
+
+    private static void MoveWithRetry(string sourcePath, string destinationPath)
+    {
+        for (var attempt = 0; attempt < 8; attempt++)
+        {
+            try
+            {
+                File.Move(sourcePath, destinationPath, true);
+                return;
+            }
+            catch (Exception exception) when (
+                (exception is IOException or UnauthorizedAccessException)
+                && attempt < 7)
+            {
+                Thread.Sleep(15);
+            }
         }
     }
 
@@ -356,9 +374,9 @@ internal static class CredentialSupport
                 }
                 return stream;
             }
-            catch (IOException) when (attempt < 39)
+            catch (IOException)
             {
-                Thread.Sleep(25);
+                if (attempt < 39) Thread.Sleep(25);
             }
         }
         return null;

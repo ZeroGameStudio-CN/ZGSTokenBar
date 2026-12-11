@@ -14,6 +14,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
     private readonly string _installDirectory;
     private readonly IPluginCredentialBroker? _credentialBroker;
     private readonly SemaphoreSlim _callGate = new(1, 1);
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly object _diagnosticSync = new();
     private Process? _process;
     private WindowsJobObject? _job;
@@ -24,6 +25,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
     private Task? _stderrTask;
     private string _diagnostic = string.Empty;
     private bool _started;
+    private long _instanceGeneration;
     private readonly List<FileStream> _verifiedFileLocks = [];
 
     public ProcessPluginProxy(
@@ -44,6 +46,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         get { lock (_diagnosticSync) return _diagnostic; }
     }
     public int? ProcessId => _process is { HasExited: false } process ? process.Id : null;
+    internal bool IsRunning => _started && _process is { HasExited: false };
 
     public byte[]? ReadIconPng()
     {
@@ -74,97 +77,120 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         PluginStartContext context,
         CancellationToken cancellationToken)
     {
-        if (_started) return;
-        AcquireVerifiedFileLocks();
-        string entrypoint;
+        await _lifecycleGate.WaitAsync(cancellationToken);
         try
         {
-            entrypoint = ResolveEntrypoint();
-        }
-        catch
-        {
-            ReleaseVerifiedFileLocks();
-            throw;
-        }
-        var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var name in new[] { "SystemRoot", "WINDIR", "TEMP", "TMP", "PATH", "DSH_HOME" })
-        {
-            var value = Environment.GetEnvironmentVariable(name);
-            if (!string.IsNullOrEmpty(value)) environment[name] = value;
-        }
-        environment["ZGSTOKENBAR_PLUGIN_ID"] = Manifest.Id;
-        environment["ZGSTOKENBAR_PLUGIN_DATA"] = context.DataRoot;
-
-        ContainedPluginProcess launched;
-        var createdProcess = false;
-        try
-        {
-            launched = WindowsJobObject.LaunchContained(entrypoint, _installDirectory, environment, out createdProcess);
-        }
-        catch (Exception error) when (createdProcess || error is not HostCommandException)
-        {
-            ReleaseVerifiedFileLocks();
-            throw new HostCommandException(
-                "trust_failed",
-                createdProcess
-                    ? "Plugin process isolation could not be established."
-                    : "Plugin process could not start.");
-        }
-        _process = launched.Process;
-        _job = launched.Job;
-        _standardInput = launched.StandardInput;
-        _standardOutput = launched.StandardOutput;
-        _standardError = launched.StandardError;
-        var processLifetime = new CancellationTokenSource();
-        _processLifetime = processLifetime;
-        _stderrTask = DrainStderrAsync(launched.StandardError, processLifetime.Token);
-
-        try
-        {
-            // Re-check the package after the child is created. The initial check
-            // happens before Process.Start and cannot by itself cover a same-user
-            // replacement between verification and launch.
-            VerifyInstalledFiles();
-            var filesDigest = FilesDigest();
-            var handshake = await CallAsync(
-                "plugin.handshake",
-                Object(
-                    ("apiMajor", ZgsHostApi.Major),
-                    ("apiMinor", ZgsHostApi.Minor),
-                    ("pluginId", Manifest.Id),
-                    ("version", Manifest.Version),
-                    ("filesDigest", filesDigest)),
-                HandshakeTimeout(),
-                cancellationToken);
-            var accepted = handshake.Deserialize(PluginSdkJsonContext.Default.ProcessHandshakeResult)
-                ?? throw new JsonException();
-            if (accepted.ApiMajor != ZgsHostApi.Major
-                || accepted.ApiMinor > ZgsHostApi.Minor
-                || !string.Equals(accepted.PluginId, Manifest.Id, StringComparison.Ordinal)
-                || !string.Equals(accepted.Version, Manifest.Version, StringComparison.Ordinal)
-                || !string.Equals(accepted.FilesDigest, filesDigest, StringComparison.OrdinalIgnoreCase))
+            if (_started && _process is { HasExited: false }) return;
+            var previousGeneration = Volatile.Read(ref _instanceGeneration);
+            if (_process is not null)
             {
+                await StopProcessAsync(previousGeneration);
+            }
+            AcquireVerifiedFileLocks();
+            string entrypoint;
+            try
+            {
+                entrypoint = ResolveEntrypoint();
+            }
+            catch
+            {
+                ReleaseVerifiedFileLocks();
+                throw;
+            }
+            var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var name in new[] { "SystemRoot", "WINDIR", "TEMP", "TMP", "PATH", "DSH_HOME" })
+            {
+                var value = Environment.GetEnvironmentVariable(name);
+                if (!string.IsNullOrEmpty(value)) environment[name] = value;
+            }
+            environment["ZGSTOKENBAR_PLUGIN_ID"] = Manifest.Id;
+            environment["ZGSTOKENBAR_PLUGIN_DATA"] = context.DataRoot;
+
+            ContainedPluginProcess launched;
+            var createdProcess = false;
+            try
+            {
+                launched = WindowsJobObject.LaunchContained(entrypoint, _installDirectory, environment, out createdProcess);
+            }
+            catch (Exception error) when (createdProcess || error is not HostCommandException)
+            {
+                ReleaseVerifiedFileLocks();
                 throw new HostCommandException(
                     "trust_failed",
-                    "Plugin handshake identity did not match.");
+                    createdProcess
+                        ? "Plugin process isolation could not be established."
+                        : "Plugin process could not start.");
             }
-            var descriptionValue = await CallAsync(
-                "plugin.describe",
-                null,
-                CallTimeout(),
-                cancellationToken);
-            var description = descriptionValue.Deserialize(
-                    PluginSdkJsonContext.Default.ProcessPluginDescription)
-                ?? throw new JsonException();
-            ValidateDescription(description);
-            Commands = description.Commands;
-            Settings = description.Settings;
-            _started = true;
+            var generation = Interlocked.Increment(ref _instanceGeneration);
+            await _callGate.WaitAsync(CancellationToken.None);
+            try
+            {
+                _process = launched.Process;
+                _job = launched.Job;
+                _standardInput = launched.StandardInput;
+                _standardOutput = launched.StandardOutput;
+                _standardError = launched.StandardError;
+                var processLifetime = new CancellationTokenSource();
+                _processLifetime = processLifetime;
+                _stderrTask = DrainStderrAsync(launched.StandardError, processLifetime.Token);
+            }
+            finally
+            {
+                _callGate.Release();
+            }
+
+            try
+            {
+                // Re-check the package after the child is created. The initial check
+                // happens before Process.Start and cannot by itself cover a same-user
+                // replacement between verification and launch.
+                VerifyInstalledFiles();
+                var filesDigest = FilesDigest();
+                var handshake = await CallAsync(
+                    "plugin.handshake",
+                    Object(
+                        ("apiMajor", ZgsHostApi.Major),
+                        ("apiMinor", ZgsHostApi.Minor),
+                        ("pluginId", Manifest.Id),
+                        ("version", Manifest.Version),
+                        ("filesDigest", filesDigest)),
+                    HandshakeTimeout(),
+                    cancellationToken);
+                var accepted = handshake.Deserialize(PluginSdkJsonContext.Default.ProcessHandshakeResult)
+                    ?? throw new JsonException();
+                if (accepted.ApiMajor != ZgsHostApi.Major
+                    || accepted.ApiMinor > ZgsHostApi.Minor
+                    || !string.Equals(accepted.PluginId, Manifest.Id, StringComparison.Ordinal)
+                    || !string.Equals(accepted.Version, Manifest.Version, StringComparison.Ordinal)
+                    || !string.Equals(accepted.FilesDigest, filesDigest, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new HostCommandException(
+                        "trust_failed",
+                        "Plugin handshake identity did not match.");
+                }
+                var descriptionValue = await CallAsync(
+                    "plugin.describe",
+                    null,
+                    CallTimeout(),
+                    cancellationToken);
+                var description = descriptionValue.Deserialize(
+                        PluginSdkJsonContext.Default.ProcessPluginDescription)
+                    ?? throw new JsonException();
+                ValidateDescription(description);
+                Commands = description.Commands;
+                Settings = description.Settings;
+                _started = true;
+            }
+            catch
+            {
+                _started = false;
+                await StopProcessAsync(generation);
+                throw;
+            }
         }
-        catch
+        finally
         {
-            await StopProcessAsync();
-            throw;
+            _lifecycleGate.Release();
         }
     }
 
@@ -203,8 +229,10 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
 
     public async ValueTask StopAsync(CancellationToken cancellationToken)
     {
+        await _lifecycleGate.WaitAsync(CancellationToken.None);
         try
         {
+            var generation = Volatile.Read(ref _instanceGeneration);
             if (_process is not null)
             {
                 try
@@ -214,7 +242,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
                 catch
                 {
                 }
-                await StopProcessAsync();
+                await StopProcessAsync(generation);
             }
         }
         finally
@@ -222,6 +250,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
             Commands = [];
             Settings = [];
             _started = false;
+            _lifecycleGate.Release();
         }
     }
 
@@ -229,6 +258,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
     {
         await StopAsync(CancellationToken.None);
         _callGate.Dispose();
+        _lifecycleGate.Dispose();
     }
 
     private async ValueTask<JsonElement> CallAsync(
@@ -243,6 +273,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         deadline.CancelAfter(timeout);
         await _callGate.WaitAsync(deadline.Token);
         var requestMayHaveBeenWritten = false;
+        var generation = Volatile.Read(ref _instanceGeneration);
         try
         {
             var process = _process;
@@ -252,7 +283,9 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
                 throw new HostCommandException("plugin_disabled", "Plugin process is not running.");
             if (process.HasExited)
             {
-                throw new HostCommandException("internal", "Plugin process exited.");
+                _started = false;
+                await StopProcessLockedAsync(generation);
+                throw new HostCommandException("internal", "Plugin process exited.", retryable: true);
             }
             var request = new ApiRequestEnvelope(
                 1,
@@ -293,7 +326,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
                 || !response.Ok && (response.Error is null || response.Result is not null))
             {
                 _started = false;
-                await StopProcessAsync();
+                await StopProcessLockedAsync(generation);
                 throw new HostCommandException("trust_failed", "Plugin response envelope is invalid.");
             }
             if (!response.Ok)
@@ -309,7 +342,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             _started = false;
-            await StopProcessAsync();
+            await StopProcessLockedAsync(generation);
             throw new HostCommandException("timeout", "Plugin call timed out.", true);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -317,7 +350,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
             if (requestMayHaveBeenWritten)
             {
                 _started = false;
-                await StopProcessAsync();
+                await StopProcessLockedAsync(generation);
             }
             throw;
         }
@@ -329,8 +362,8 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
             exception is IOException or InvalidDataException or JsonException or EndOfStreamException)
         {
             _started = false;
-            await StopProcessAsync();
-            throw new HostCommandException("internal", "Plugin protocol failed.");
+            await StopProcessLockedAsync(generation);
+            throw new HostCommandException("internal", "Plugin protocol failed.", retryable: true);
         }
         finally
         {
@@ -405,8 +438,23 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
             cancellationToken);
     }
 
-    private async Task StopProcessAsync()
+    private async Task StopProcessAsync(long expectedGeneration)
     {
+        await _callGate.WaitAsync(CancellationToken.None);
+        try
+        {
+            await StopProcessLockedAsync(expectedGeneration);
+        }
+        finally
+        {
+            _callGate.Release();
+        }
+    }
+
+    private async Task StopProcessLockedAsync(long expectedGeneration)
+    {
+        if (Volatile.Read(ref _instanceGeneration) != expectedGeneration) return;
+        Interlocked.Increment(ref _instanceGeneration);
         var standardInput = _standardInput;
         _standardInput = null;
         var standardOutput = _standardOutput;

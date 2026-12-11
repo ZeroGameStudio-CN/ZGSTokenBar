@@ -28,6 +28,54 @@ $temporaryRoot = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::Get
 $publish = Join-Path $temporaryRoot 'publish'
 $staging = Join-Path $temporaryRoot 'package'
 $artifacts = Join-Path $temporaryRoot 'artifacts'
+$requireSignature = [string]::Equals($env:ZTB_REQUIRE_SIGNATURE, '1', [System.StringComparison]::Ordinal)
+
+function Find-SignTool {
+  $fromPath = Get-Command signtool.exe -ErrorAction SilentlyContinue
+  if ($fromPath) { return $fromPath.Source }
+  $kits = [Environment]::GetFolderPath('ProgramFilesX86')
+  if (-not [string]::IsNullOrWhiteSpace($kits)) {
+    $bin = Join-Path $kits 'Windows Kits\10\bin'
+    if (Test-Path -LiteralPath $bin) {
+      $candidate = Get-ChildItem -LiteralPath $bin -Recurse -Filter signtool.exe -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match '[\\/]x64[\\/]signtool\.exe$' } |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1
+      if ($candidate) { return $candidate.FullName }
+    }
+  }
+  return $null
+}
+
+function Sign-PluginExecutable([string] $Path) {
+  $link = @($env:WIN_CSC_LINK, $env:CSC_LINK) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+  $password = @($env:WIN_CSC_KEY_PASSWORD, $env:CSC_KEY_PASSWORD) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+  if ([string]::IsNullOrWhiteSpace($link) -or [string]::IsNullOrWhiteSpace($password)) {
+    if ($requireSignature) {
+      throw 'Signing the bundled process plugin requires WIN_CSC_LINK/CSC_LINK and WIN_CSC_KEY_PASSWORD/CSC_KEY_PASSWORD.'
+    }
+    return
+  }
+  $resolvedLink = $link.Trim()
+  if ($resolvedLink -match '^file://') { $resolvedLink = ([Uri]$resolvedLink).LocalPath }
+  if ($resolvedLink -match '^https?://') {
+    throw 'Signing requires a local certificate file; resolve remote CSC_LINK before packaging.'
+  }
+  $certificate = [System.IO.Path]::GetFullPath($resolvedLink)
+  if (-not (Test-Path -LiteralPath $certificate -PathType Leaf)) {
+    throw "Native signing certificate file was not found: $certificate"
+  }
+  $signTool = Find-SignTool
+  if (-not $signTool) { throw 'signtool.exe is required for native code signing.' }
+  & $signTool sign /fd SHA256 /td SHA256 /tr 'http://timestamp.digicert.com' /f $certificate /p $password $Path
+  if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE." }
+  & $signTool verify /pa /all /tw $Path
+  if ($LASTEXITCODE -ne 0) { throw "signtool timestamp verification failed with exit code $LASTEXITCODE." }
+  $signature = Get-AuthenticodeSignature -LiteralPath $Path
+  if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+    throw "Authenticode verification failed for bundled plugin: $($signature.Status)"
+  }
+}
 
 function Get-Sha256([string] $Path) {
   $stream = [System.IO.File]::OpenRead($Path)
@@ -66,7 +114,9 @@ try {
   if ($publishedFiles.Count -ne 1 -or $publishedFiles[0].Name -ne 'ZGSTokenBar.Plugin.AiGatewayObserver.exe') {
     throw "Expected one native plugin executable, found: $($publishedFiles.Name -join ', ')"
   }
-  Copy-Item -LiteralPath $publishedFiles[0].FullName -Destination (Join-Path $staging $publishedFiles[0].Name)
+  $stagedExecutable = Join-Path $staging $publishedFiles[0].Name
+  Copy-Item -LiteralPath $publishedFiles[0].FullName -Destination $stagedExecutable
+  Sign-PluginExecutable $stagedExecutable
   Copy-Item -LiteralPath $iconSource -Destination (Join-Path $staging 'icon.png')
   Copy-Item -LiteralPath (Join-Path $pluginSource 'locales\en.json') -Destination (Join-Path $staging 'locales\en.json')
   Copy-Item -LiteralPath (Join-Path $pluginSource 'locales\zh-CN.json') -Destination (Join-Path $staging 'locales\zh-CN.json')

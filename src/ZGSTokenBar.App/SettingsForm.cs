@@ -154,13 +154,20 @@ internal sealed partial class SettingsForm : Form
             .First(choice => string.Equals(choice.Locale, settings.Locale, StringComparison.Ordinal));
 
         _refreshMinutes = CreateComboBox(_text.AutomaticRefresh, _text.AutomaticRefreshHint);
-        foreach (var minutes in new[] { 5, 10, 30, 60 })
+        var refreshPresets = new List<int> { 5, 10, 30, 60 };
+        var savedMinutes = Math.Clamp(settings.RefreshMinutes, 1, 60);
+        if (!refreshPresets.Contains(savedMinutes))
+        {
+            refreshPresets.Add(savedMinutes);
+            refreshPresets.Sort();
+        }
+        foreach (var minutes in refreshPresets)
         {
             _refreshMinutes.Items.Add(new RefreshChoice(minutes, _text.RefreshChoice(minutes)));
         }
         _refreshMinutes.SelectedItem = _refreshMinutes.Items
             .Cast<RefreshChoice>()
-            .FirstOrDefault(choice => choice.Minutes == settings.RefreshMinutes)
+            .FirstOrDefault(choice => choice.Minutes == savedMinutes)
             ?? _refreshMinutes.Items[0];
 
         _antigravityGroup = CreateComboBox(AntigravityGroupTitle, AntigravityGroupHint);

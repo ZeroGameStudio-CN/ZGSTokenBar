@@ -46,32 +46,48 @@ public sealed class ZgsNamedPipeClient
 
     public async IAsyncEnumerable<object> WatchAsync(
         ApiRequestEnvelope request,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default,
+        TimeSpan? connectTimeout = null)
     {
         await using var pipe = CreateClient();
         var connected = false;
-        try
+        using (var connectDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
-            await pipe.ConnectAsync(cancellationToken);
-            connected = true;
-        }
-        catch (IOException)
-        {
+            connectDeadline.CancelAfter(connectTimeout ?? TimeSpan.FromSeconds(5));
+            try
+            {
+                await pipe.ConnectAsync(connectDeadline.Token);
+                connected = true;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+            }
+            catch (IOException)
+            {
+            }
         }
         if (!connected)
         {
             yield return Unavailable(request.RequestId);
             yield break;
         }
-        await PipeProtocol.WriteAsync(
-            pipe,
-            request,
-            ApiJsonContext.Default.ApiRequestEnvelope,
-            cancellationToken);
-        var response = await PipeProtocol.ReadAsync(
-            pipe,
-            ApiJsonContext.Default.ApiResponseEnvelope,
-            cancellationToken);
+        ApiResponseEnvelope? response;
+        try
+        {
+            await PipeProtocol.WriteAsync(
+                pipe,
+                request,
+                ApiJsonContext.Default.ApiRequestEnvelope,
+                cancellationToken);
+            response = await PipeProtocol.ReadAsync(
+                pipe,
+                ApiJsonContext.Default.ApiResponseEnvelope,
+                cancellationToken);
+        }
+        catch (Exception exception) when (exception is EndOfStreamException or IOException)
+        {
+            yield break;
+        }
         if (response is null) yield break;
         yield return response;
         if (!response.Ok) yield break;
@@ -85,7 +101,7 @@ public sealed class ZgsNamedPipeClient
                     ApiJsonContext.Default.HostEvent,
                     cancellationToken);
             }
-            catch (EndOfStreamException)
+            catch (Exception exception) when (exception is EndOfStreamException or IOException)
             {
                 yield break;
             }

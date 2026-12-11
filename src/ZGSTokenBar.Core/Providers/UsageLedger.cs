@@ -37,7 +37,7 @@ public static class UsageLedgerReader
             }
             catch (JsonException)
             {
-                return [];
+                // Multi-line JSONL also starts with '{'; fall through to line-by-line parsing.
             }
         }
 

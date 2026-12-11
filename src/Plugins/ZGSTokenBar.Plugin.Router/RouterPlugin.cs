@@ -27,7 +27,7 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
             connected = snapshot.IsFresh(DateTimeOffset.UtcNow);
             state = connected ? RouterJson.Text(snapshot.View, "headline") : "数据过期";
             detail = RouterJson.Text(snapshot.View, "task");
-            waiting = snapshot.QueuedCount;
+            waiting = connected ? snapshot.QueuedCount : 0;
             var phase = RouterJson.Text(RouterJson.Field(snapshot.View, "currentExecution"), "phase");
             var window = RouterJson.Field(snapshot.View, "editorWindow");
             var hasWindow = RouterMonitorClient.HasActiveEditorWindow(snapshot.View);
@@ -104,22 +104,41 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         { _seen = true; state = "响应超时"; detail = "监视响应超时，原任务继续运行。"; iconState = "unknown"; phaseLabel = "状态未确认"; }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested
-            && error is HttpRequestException or System.Text.Json.JsonException or InvalidDataException)
+            && error is HttpRequestException or IOException or System.Text.Json.JsonException or InvalidDataException)
         { state = "连接中断"; detail = "状态未确认，原任务继续运行。"; }
         ContributionSummaryItem[] summary =
         [
-            new("router.state", new("text", Text: state), iconState),
-            new("router.task", new("text", Text: detail)),
+            new("router.state", new("text", Text: TruncateDisplay(state)), iconState),
+            new("router.task", new("text", Text: TruncateDisplay(detail))),
             new("router.queued", new("integer", Integer: waiting)),
-            new("router.project", new("text", Text: project)),
-            new("router.phase", new("text", Text: phaseLabel)),
-            new("router.elapsed", new("text", Text: elapsed)),
+            new("router.project", new("text", Text: TruncateDisplay(project))),
+            new("router.phase", new("text", Text: TruncateDisplay(phaseLabel))),
+            new("router.elapsed", new("text", Text: TruncateDisplay(elapsed))),
             .. verifyItems,
         ];
         return new(Id, context.Now, new(connected ? PluginHealthCode.Current : PluginHealthCode.Unavailable,
             connected, true, context.Now, connected ? "router.current" : "router.unavailable"),
             _seen ? [new("card.router", Id, "router", ContributionKind.Metric, 0, "Router", "router.icon", "accent.router", summary)] : [],
             []);
+    }
+
+    private static string TruncateDisplay(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return value;
+        var count = 0;
+        var cutIndex = 0;
+        var enumerator = value.EnumerateRunes();
+        while (enumerator.MoveNext())
+        {
+            if (count == PluginValidation.MaximumDisplayCodePoints - 1)
+            {
+                if (enumerator.MoveNext()) return value[..cutIndex] + "…";
+                return value;
+            }
+            cutIndex += enumerator.Current.Utf16SequenceLength;
+            count++;
+        }
+        return value;
     }
 
     public override async ValueTask DisposeAsync() { _client.Dispose(); await base.DisposeAsync(); }

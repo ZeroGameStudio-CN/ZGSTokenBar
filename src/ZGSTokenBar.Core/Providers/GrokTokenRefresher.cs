@@ -23,6 +23,8 @@ public static class GrokTokenRefresher
     // file, so remember the file state it was rejected in instead of re-asking every refresh.
     private static readonly Dictionary<string, (DateTime WrittenUtc, long Length)> Rejected = new(StringComparer.OrdinalIgnoreCase);
 
+    private static string RejectedKey(string path, string entry) => $"{path}\0{entry}";
+
     /// <summary>Returns a fresh access token, or null when the sign-in cannot be renewed silently.</summary>
     public static async Task<string?> RefreshAsync(
         string path,
@@ -37,12 +39,13 @@ public static class GrokTokenRefresher
             using var cliLock = await AcquireCliLockAsync(path, cancellationToken).ConfigureAwait(false);
             if (cliLock is null) return null;
             var state = FileState(path);
-            if (state is { } known && Rejected.TryGetValue(path, out var dead) && dead == known) return null;
+            var rejectedKey = RejectedKey(path, entry);
+            if (state is { } known && Rejected.TryGetValue(rejectedKey, out var dead) && dead == known) return null;
 
             // Re-read inside the lock: the CLI may have renewed the session a moment ago.
             if (ReadDocument(path) is not { } document) return null;
             if (Node(document, entry) is not { } node) return null;
-            if (Text(node, "key") is { } current && !Expired(node, now)) return current;
+            if ((Text(node, "key") ?? Text(node, "access_token")) is { } current && !Expired(node, now)) return current;
             if (Text(node, "refresh_token") is not { } refreshToken
                 || Text(node, "oidc_client_id") is not { } clientId
                 || !string.Equals(Text(node, "oidc_issuer")?.TrimEnd('/'), Issuer, StringComparison.Ordinal))
@@ -62,11 +65,11 @@ public static class GrokTokenRefresher
             var result = await transport.SendAsync(request, cancellationToken).ConfigureAwait(false);
             if (result.ErrorKey is null && result.Status is 400 or 401 && state is { } rejectedState)
             {
-                Rejected[path] = rejectedState;
+                Rejected[rejectedKey] = rejectedState;
             }
 
             if (result.ErrorKey is not null || result.Status != 200 || result.Body is null) return null;
-            Rejected.Remove(path);
+            Rejected.Remove(rejectedKey);
 
             string? accessToken;
             string? rotated;
@@ -90,8 +93,11 @@ public static class GrokTokenRefresher
             var expiry = (lifetime is > 0 ? now.AddSeconds(lifetime.Value) : CredentialSupport.JwtExpiry(accessToken))
                 ?? now.AddHours(1);
             node["key"] = accessToken;
+            if (node.ContainsKey("access_token")) node["access_token"] = accessToken;
             if (!string.IsNullOrWhiteSpace(rotated)) node["refresh_token"] = rotated;
-            node["expires_at"] = expiry.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+            var expiryIso = expiry.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture);
+            node["expires_at"] = expiryIso;
+            if (node.ContainsKey("expiresAt")) node["expiresAt"] = expiryIso;
             try
             {
                 var json = document.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
@@ -178,9 +184,31 @@ public static class GrokTokenRefresher
             ? text
             : null;
 
-    private static bool Expired(JsonObject node, DateTimeOffset now) =>
-        Text(node, "expires_at") is not { } raw
-            ? false
-            : !DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at)
-                || at <= now.AddMinutes(1);
+    private static bool Expired(JsonObject node, DateTimeOffset now)
+    {
+        var rawNode = node["expires_at"] ?? node["expiresAt"];
+        if (rawNode is null) return false;
+        if (rawNode is JsonValue value)
+        {
+            if (value.TryGetValue<string>(out var raw))
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return false;
+                if (DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var parsed))
+                    return parsed <= now.AddMinutes(1);
+                if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var numericStr))
+                    return ParseUnixExpiry(numericStr) <= now.AddMinutes(1);
+                return true;
+            }
+            if (value.TryGetValue<long>(out var unixInt))
+                return ParseUnixExpiry(unixInt) <= now.AddMinutes(1);
+            if (value.TryGetValue<double>(out var unixDouble) && double.IsFinite(unixDouble))
+                return ParseUnixExpiry((long)unixDouble) <= now.AddMinutes(1);
+        }
+        return true;
+    }
+
+    private static DateTimeOffset ParseUnixExpiry(long value) =>
+        value > 1_000_000_000_000L
+            ? DateTimeOffset.FromUnixTimeMilliseconds(value)
+            : DateTimeOffset.FromUnixTimeSeconds(value);
 }

@@ -194,10 +194,6 @@ public sealed partial class ZgsTokenBarHost
             .SelectMany(plugin => plugin.Commands)
             .FirstOrDefault(candidate => string.Equals(candidate.Id, commandId, StringComparison.Ordinal))
             ?? throw new HostCommandException("unknown_method", "Command was not found.");
-        if (!_enabled[command.PluginId])
-        {
-            throw new HostCommandException("plugin_disabled", "Plugin is disabled.");
-        }
         if (command.SecretSlots.Count > 0)
         {
             throw new HostCommandException("credential_forbidden", "Secret commands cannot cross the local API.");
@@ -210,18 +206,49 @@ public sealed partial class ZgsTokenBarHost
         var arguments = StringArray(parameters, "arguments");
         var commandParams = Child(parameters, "params");
         var expected = OptionalInt64(parameters, "expectedRevision");
-        var result = await contributor.InvokeAsync(
-            new CommandInvocation(commandId, arguments, commandParams, expected),
-            cancellationToken);
-        if (!result.Ok)
+
+        var gate = _refreshGates[command.PluginId];
+        using var operationCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            _lifetimeCancellation.Token);
+        await gate.WaitAsync(operationCancellation.Token);
+        try
         {
-            throw new HostCommandException(
-                result.Error?.Code ?? "internal",
-                result.Error?.Message ?? "Command failed.",
-                result.Error?.Retryable ?? false,
-                result.Error?.Details);
+            bool startupTrustFailed;
+            lock (_sync)
+            {
+                ThrowIfDisposed();
+                if (!_enabled[command.PluginId])
+                {
+                    throw new HostCommandException("plugin_disabled", "Plugin is disabled.");
+                }
+                startupTrustFailed = _startupTrustFailed.Contains(command.PluginId);
+            }
+            if (startupTrustFailed)
+            {
+                throw new HostCommandException("trust_failed", "Plugin failed startup trust validation.");
+            }
+            if (plugin is ProcessPluginProxy proxy && !proxy.IsRunning)
+            {
+                await StartPluginAsync(proxy, operationCancellation.Token);
+            }
+            var result = await contributor.InvokeAsync(
+                new CommandInvocation(commandId, arguments, commandParams, expected),
+                operationCancellation.Token);
+            if (!result.Ok)
+            {
+                throw new HostCommandException(
+                    result.Error?.Code ?? "internal",
+                    result.Error?.Message ?? "Command failed.",
+                    result.Error?.Retryable ?? false,
+                    result.Error?.Details);
+            }
+            return result.Value ?? ObjectElement(("ok", true));
         }
-        return result.Value ?? ObjectElement(("ok", true));
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private async ValueTask<JsonElement> MiniGetAsync(CancellationToken cancellationToken)
@@ -292,18 +319,18 @@ public sealed partial class ZgsTokenBarHost
 
     private JsonElement RecordMiniMutation(MiniMutationResult result, string eventValue)
     {
-        HostEvent? hostEvent = null;
+        List<Subscription>? backpressured = null;
         lock (_sync)
         {
             var changed = result.UiRevision > _uiRevision;
-            _uiRevision = result.UiRevision;
+            _uiRevision = Math.Max(_uiRevision, result.UiRevision);
             if (changed)
             {
                 _revision = Math.Max(_revision + 1, result.Revision);
-                hostEvent = EventLocked("ui.mini.changed", eventValue);
+                backpressured = EnqueueEventLocked(EventLocked("ui.mini.changed", eventValue));
             }
         }
-        if (hostEvent is not null) PublishEvent(hostEvent);
+        FailBackpressured(backpressured);
         return ToElement(result, ApiJsonContext.Default.MiniMutationResult);
     }
 

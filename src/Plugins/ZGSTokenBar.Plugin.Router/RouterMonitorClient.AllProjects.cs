@@ -86,6 +86,11 @@ public sealed partial class RouterMonitorClient
         if (cached is not null && DateTimeOffset.UtcNow - cached.At < TimeSpan.FromSeconds(10)) return cached.Projects;
         var projects = await ReadAsync("api/projects", token).ConfigureAwait(false);
         if (projects.ValueKind != JsonValueKind.Array || projects.GetArrayLength() > 128) throw new InvalidDataException("Invalid project catalog.");
+        foreach (var row in projects.EnumerateArray())
+        {
+            if (row.ValueKind != JsonValueKind.Object || !RouterJson.IsHex(RouterJson.Text(row, "key"), 64))
+                throw new InvalidDataException("Invalid project catalog entry.");
+        }
         _allCatalog = new(projects, DateTimeOffset.UtcNow);
         return projects;
     }

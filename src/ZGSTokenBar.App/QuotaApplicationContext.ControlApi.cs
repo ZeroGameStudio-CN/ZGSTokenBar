@@ -351,6 +351,11 @@ internal sealed partial class QuotaApplicationContext
                 ObservedCodexInstanceNumbers = CodexConversationDisplay.Select(_cachedCodexTokenUsage?.RecentTurns ?? [],
                     _bar.LiveMetrics.LiveRate, DateTimeOffset.UtcNow, _snapshot).Select(turn => turn.InstanceNumber)
                     .Where(number => number > 0).Distinct().Order().ToArray(),
+                UsageBreakdownPeriod = UsagePopoverPreferences.ToName(_bar.UsageBreakdownPeriod),
+                UsageActivityGrain = UsagePopoverPreferences.ToName(_bar.UsageActivityGrain),
+                UsageSelectedProvider = _bar.UsageSelectedProvider ?? string.Empty,
+                UsageBoardLightTheme = _otherToolsModule.LightTheme,
+                RouterHistoryScope = _routerModule.HistoryScopePreference,
             },
             cancellationToken));
 

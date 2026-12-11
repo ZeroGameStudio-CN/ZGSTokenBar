@@ -165,10 +165,28 @@ internal sealed partial class BarForm
         {
             _systemUsagePopover = new SystemUsagePopoverForm();
             _systemUsagePopover.SetProviderOrder(_usageProviderOrder);
+            _systemUsagePopover.SetBreakdownPeriod(_usageBreakdownPeriod);
+            _systemUsagePopover.SetActivityGrain(_usageActivityGrain);
+            _systemUsagePopover.SetSelectedProvider(_usageSelectedProvider);
             _systemUsagePopover.ProviderOrderChanged += (_, order) =>
             {
                 _usageProviderOrder = AppSettings.CopyUsageProviderOrder(order);
                 UsageProviderOrderChanged?.Invoke(this, AppSettings.CopyUsageProviderOrder(_usageProviderOrder));
+            };
+            _systemUsagePopover.BreakdownPeriodChanged += (_, period) =>
+            {
+                _usageBreakdownPeriod = period;
+                UsageBreakdownPeriodChanged?.Invoke(this, period);
+            };
+            _systemUsagePopover.ActivityGrainChanged += (_, grain) =>
+            {
+                _usageActivityGrain = grain;
+                UsageActivityGrainChanged?.Invoke(this, grain);
+            };
+            _systemUsagePopover.SelectedProviderChanged += (_, providerId) =>
+            {
+                _usageSelectedProvider = providerId;
+                UsageSelectedProviderChanged?.Invoke(this, providerId);
             };
         }
         _systemUsagePopover.ApplyTheme(_backgroundTheme);

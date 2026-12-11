@@ -369,14 +369,17 @@ internal static class IsolatedAcceptance
         var driftFixture = Path.Combine(dataRoot, "fixture-data.txt");
         await File.WriteAllTextAsync(driftFixture, "trusted fixture", cancellationToken);
         var sourceFiles = Directory.EnumerateFiles(baseDirectory, "*", SearchOption.TopDirectoryOnly)
-            .Where(path => !string.Equals(
-                Path.GetFileName(path),
-                "plugin-manifest.v1.json",
-                StringComparison.OrdinalIgnoreCase))
-            .Where(path => !string.Equals(
-                Path.GetExtension(path),
-                ".pdb",
-                StringComparison.OrdinalIgnoreCase))
+            .Where(path =>
+            {
+                var name = Path.GetFileName(path);
+                var ext = Path.GetExtension(path);
+                return !string.Equals(name, "plugin-manifest.v1.json", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(name, "ZGSTokenBar.exe", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(name, "ZGSTokenBar.dll", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(ext, ".pdb", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(ext, ".zip", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(ext, ".zgsplugin", StringComparison.OrdinalIgnoreCase);
+            })
             .Append(driftFixture)
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
             .ToArray();

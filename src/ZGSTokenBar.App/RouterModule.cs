@@ -1,3 +1,4 @@
+using ZGSTokenBar.Core;
 using ZGSTokenBar.Host;
 using ZGSTokenBar.Plugin.Router;
 
@@ -16,7 +17,10 @@ internal sealed class RouterModule : IDisposable
     private readonly RefreshScheduler _scheduler;
     private readonly System.Windows.Forms.Timer _warmup = new() { Interval = 600 };
     private RouterMonitorForm? _window;
+    private string _historyScopePreference = UsagePopoverPreferences.DefaultRouterHistoryScope;
     private bool _disposed;
+    public event EventHandler<string>? HistoryScopeChanged;
+    internal string HistoryScopePreference => _historyScopePreference;
     public bool Visible => _window is { Visible: true, IsDisposed: false };
     public RouterSnapshot? Snapshot => _window is { IsDisposed: false } ? _window.Snapshot : null;
     internal (bool? Healthy, long Version) MonitorHealth => _enabled() ? _monitorHealth : default;
@@ -72,11 +76,26 @@ internal sealed class RouterModule : IDisposable
             window.ShowFor(_bar, request.Anchor, request.Pinned, request.Scale, request.Theme, request.Animate, request.Immediate);
         request.Popup = window;
     }
+    public void ApplyHistoryScopePreference(string? scopeName)
+    {
+        var normalized = UsagePopoverPreferences.NormalizeRouterHistoryScope(scopeName);
+        _historyScopePreference = normalized;
+        if (_window is { IsDisposed: false } window) window.SetHistoryScopePreference(normalized);
+    }
+
     private RouterMonitorForm EnsureWindow()
     {
         if (_window is { IsDisposed: false } existing) return existing;
         using var create = PerfTrace.Measure("router.panel.create");
         _window = new RouterMonitorForm();
+        _window.SetHistoryScopePreference(_historyScopePreference);
+        _window.HistoryScopeChanged += (_, scope) =>
+        {
+            var normalized = UsagePopoverPreferences.NormalizeRouterHistoryScope(scope);
+            if (string.Equals(_historyScopePreference, normalized, StringComparison.Ordinal)) return;
+            _historyScopePreference = normalized;
+            HistoryScopeChanged?.Invoke(this, normalized);
+        };
         _window.PinChanged += (_, pinned) => _bar.PinPluginPopover(pinned);
         _window.CloseRequested += (_, _) => _bar.HidePluginPopover();
         return _window;

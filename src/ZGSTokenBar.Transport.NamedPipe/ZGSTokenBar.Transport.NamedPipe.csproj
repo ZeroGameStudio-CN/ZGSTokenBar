@@ -5,5 +5,6 @@
   <ItemGroup>
     <ProjectReference Include="..\ZGSTokenBar.PluginSdk\ZGSTokenBar.PluginSdk.csproj" />
     <ProjectReference Include="..\ZGSTokenBar.Host\ZGSTokenBar.Host.csproj" />
+    <InternalsVisibleTo Include="ZGSTokenBar.Tests" />
   </ItemGroup>
 </Project>

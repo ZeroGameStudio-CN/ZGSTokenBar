@@ -300,8 +300,9 @@ internal sealed class AiGatewayObserverClient : IDisposable
         var sectionEnd = lines.Length;
         for (var index = sectionStart + 1; index < lines.Length; index++)
         {
-            if (TryMappingLine(lines[index], out var indent, out _, out _)
-                && indent == 0)
+            var line = lines[index];
+            if (string.IsNullOrWhiteSpace(line) || line.TrimStart().StartsWith('#')) continue;
+            if (CountIndent(line) == 0)
             {
                 sectionEnd = index;
                 break;

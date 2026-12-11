@@ -74,6 +74,9 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
     private RouterHistoryRangeKind _historyScope = RouterHistoryRangeKind.Today;
     private string _customHistoryDay = "all";
     private string? _project = RouterMonitorClient.AllProjects;
+    internal event EventHandler<string>? HistoryScopeChanged;
+    internal RouterHistoryRangeKind HistoryScope => _historyScope;
+    internal string CustomHistoryDay => _customHistoryDay;
     internal RouterSnapshot? Snapshot => _snapshot;
     internal string FreshnessText => _freshness.Text;
 
@@ -683,7 +686,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _queueGeneration++; _queueRequest?.Cancel(); _queueLoading = _queueReady = false;
         _queueOffset = _historyOffset = _queueTotal = _historyTotal = 0;
         _queueHeading.Text = "排队"; _historySummary.Text = "";
-        if (_historyScope == RouterHistoryRangeKind.Day)
+        if (clearHistoryCache && _historyScope == RouterHistoryRangeKind.Day)
         {
             _historyScope = RouterHistoryRangeKind.Today;
             _customHistoryDay = "all";
@@ -729,6 +732,20 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _ => "all",
     };
 
+    internal void SetHistoryScopePreference(string? scopeName)
+    {
+        var normalized = UsagePopoverPreferences.NormalizeRouterHistoryScope(scopeName);
+        var next = normalized == UsagePopoverPreferences.RouterScopeAll
+            ? RouterHistoryRangeKind.All
+            : RouterHistoryRangeKind.Today;
+        if (_historyScope == next && _customHistoryDay == "all") return;
+        _historyScope = next;
+        _customHistoryDay = "all";
+        _historyOffset = 0;
+        SyncHistoryScopeButtons();
+        if (Visible && _snapshot is not null && !IsDisposed) _ = HistoryAsync();
+    }
+
     private async Task SelectHistoryScopeAsync(RouterHistoryRangeKind scope)
     {
         if (_controlling || _historyScope == scope) return;
@@ -737,6 +754,12 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         _customHistoryDay = "all";
         _historyOffset = 0;
         SyncHistoryScopeButtons();
+        if (scope is RouterHistoryRangeKind.Today or RouterHistoryRangeKind.All)
+        {
+            HistoryScopeChanged?.Invoke(this, scope == RouterHistoryRangeKind.All
+                ? UsagePopoverPreferences.RouterScopeAll
+                : UsagePopoverPreferences.RouterScopeToday);
+        }
         await HistoryAsync();
     }
 
@@ -785,15 +808,18 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
             pickedDay = HistoryDateKey(date.Value);
         }
         var todayKey = HistoryDateKey(today);
+        string? persistedScope = null;
         if (pickedDay == "all")
         {
             _historyScope = RouterHistoryRangeKind.All;
             _customHistoryDay = "all";
+            persistedScope = UsagePopoverPreferences.RouterScopeAll;
         }
         else if (pickedDay == todayKey)
         {
             _historyScope = RouterHistoryRangeKind.Today;
             _customHistoryDay = "all";
+            persistedScope = UsagePopoverPreferences.RouterScopeToday;
         }
         else
         {
@@ -802,6 +828,7 @@ internal sealed class RouterMonitorForm : MonitorPanelForm
         }
         _historyOffset = 0;
         SyncHistoryScopeButtons();
+        if (persistedScope is not null) HistoryScopeChanged?.Invoke(this, persistedScope);
         await HistoryAsync();
     }
 

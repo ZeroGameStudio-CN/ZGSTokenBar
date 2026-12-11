@@ -56,11 +56,12 @@ public sealed class PluginPackageManager
         }
 
         Directory.CreateDirectory(_pluginsRoot);
-        using var installLock = new FileStream(
-            _lockPath,
-            FileMode.OpenOrCreate,
-            FileAccess.ReadWrite,
-            FileShare.None);
+        using var installLock = AcquireInstallLock();
+        return InstallLocked(package);
+    }
+
+    private InstalledPluginStatus InstallLocked(string package)
+    {
         using var archive = ZipFile.OpenRead(package);
         if (archive.Entries.Count is <= 1 or > MaximumFiles + 1)
         {
@@ -225,8 +226,10 @@ public sealed class PluginPackageManager
             ValidateProcessManifest(manifest);
         }
 
+        Directory.CreateDirectory(_pluginsRoot);
+        using var installLock = AcquireInstallLock();
         var target = SafeTarget(manifest.Id, manifest.Version);
-        if (!Directory.Exists(target)) return Install(package, expectedSha256);
+        if (!Directory.Exists(target)) return InstallLocked(package);
         var existing = Inspect(target);
         if (!existing.Valid)
         {
@@ -247,16 +250,32 @@ public sealed class PluginPackageManager
             throw new PluginTrustException("Plugin ID is invalid.");
         }
         Directory.CreateDirectory(_pluginsRoot);
-        using var installLock = new FileStream(
-            _lockPath,
-            FileMode.OpenOrCreate,
-            FileAccess.ReadWrite,
-            FileShare.None);
+        using var installLock = AcquireInstallLock();
         var target = Path.GetFullPath(Path.Combine(_pluginsRoot, pluginId));
         EnsureBelowRoot(target);
         if (!Directory.Exists(target)) return false;
         Directory.Delete(target, recursive: true);
         return true;
+    }
+
+    private FileStream AcquireInstallLock()
+    {
+        for (var attempt = 0; attempt < 40; attempt++)
+        {
+            try
+            {
+                return new FileStream(
+                    _lockPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None);
+            }
+            catch (IOException) when (attempt < 39)
+            {
+                Thread.Sleep(25);
+            }
+        }
+        throw new IOException("Plugin install directory is busy. Please retry.");
     }
 
     public IReadOnlyList<InstalledPluginStatus> InspectInstalled()
