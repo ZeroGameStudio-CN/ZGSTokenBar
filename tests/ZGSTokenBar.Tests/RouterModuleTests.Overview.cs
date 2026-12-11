@@ -311,9 +311,115 @@ internal static partial class RouterModuleTests
             using (var bBmp4 = new Bitmap(shortBoard.Width, shortBoard.Height))
                 shortBoard.DrawToBitmap(bBmp4, shortBoard.ClientRectangle);
             var shortAction4 = shortBoard.GetExpandedActionBounds();
-            Check(shortRecent.Height >= 40 && !shortAction4.IsEmpty && shortAction4.Bottom <= shortBoard.Height,
-                $"Short-screen 1024x728 @ 1.5x keeps expanded POB_Verify_04 drawer inside board bounds (recentH={shortRecent.Height}, bottom={shortAction4.Bottom:0.##}, boardHeight={shortBoard.Height})");
+            Check(shortRecent.Height >= 48 && !shortAction4.IsEmpty && shortAction4.Bottom <= shortBoard.ClientSize.Height,
+                $"Short-screen 1024x728 @ 1.5x keeps expanded POB_Verify_04 drawer inside board bounds (recentH={shortRecent.Height}, bottom={shortAction4.Bottom:0.##}, boardHeight={shortBoard.ClientSize.Height})");
             shortForm.Close();
         }
+
+        // Dedicated regression: 1024x728 @ 1.5x with 4 primary projects (_primaryLogicalHeight == 162)
+        // must keep ALL 4 verify slots, expanded drawer and action button inside _verifyBoard.ClientSize.Height
+        // AND keep Recent Feed visible (>= 48px and >= 1 rendered row) for BOTH POB_Verify_02 and POB_Verify_04 expanded.
+        using (var fourProjHandler = CreateFourPrimaryProjectsVerifyFixture())
+        using (var fourProjForm = new RouterMonitorForm(new RouterMonitorClient(fourProjHandler), observe: false)
+        { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) })
+        {
+            var shortArea = new Rectangle(0, 0, 1024, 728);
+            fourProjForm.ConfigureFor(new Rectangle(400, shortArea.Bottom, 48, 44), true, 1.5f,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), shortArea);
+            fourProjForm.Show();
+            Pump(fourProjForm.RefreshViewAsync());
+            var activeGrid = AllControls(fourProjForm).OfType<RouterGrid>().Single(g => g.AccessibleName == "当前项目任务");
+            Check(activeGrid.Visible && activeGrid.RowCount == 4,
+                $"4-primary-project short-screen fixture populates 4 primary project rows (actual={activeGrid.RowCount})");
+            var board = AllControls(fourProjForm).OfType<RouterVerifyBoard>().Single();
+            var recent = AllControls(fourProjForm).OfType<RouterRecentFeed>().Single();
+
+            foreach (var expandedSlot in new[] { "POB_Verify_02", "POB_Verify_04" })
+            {
+                board.ToggleSlot(expandedSlot);
+                fourProjForm.PerformLayout();
+                System.Windows.Forms.Application.DoEvents();
+                Check(board.ExpandedSlotId == expandedSlot, $"Slot {expandedSlot} expanded on 4-project short screen");
+                using (var rBmp = new Bitmap(Math.Max(1, recent.Width), Math.Max(1, recent.Height)))
+                    recent.DrawToBitmap(rBmp, recent.ClientRectangle);
+                using (var bBmp = new Bitmap(Math.Max(1, board.Width), Math.Max(1, board.Height)))
+                    board.DrawToBitmap(bBmp, board.ClientRectangle);
+
+                var lastSlot = board.GetSlotRowBounds("POB_Verify_04");
+                var drawer = board.GetExpandedDrawerBounds();
+                var action = board.GetExpandedActionBounds();
+                Check(!lastSlot.IsEmpty && lastSlot.Bottom <= board.ClientSize.Height,
+                    $"4-project 1024x728 @ 1.5x ({expandedSlot} expanded): slot 04 bottom ({lastSlot.Bottom:0.##}) <= board ClientSize.Height ({board.ClientSize.Height})");
+                Check(!drawer.IsEmpty && drawer.Bottom <= board.ClientSize.Height,
+                    $"4-project 1024x728 @ 1.5x ({expandedSlot} expanded): drawer bottom ({drawer.Bottom:0.##}) <= board ClientSize.Height ({board.ClientSize.Height})");
+                Check(!action.IsEmpty && action.Bottom <= board.ClientSize.Height && action.Bottom <= drawer.Bottom,
+                    $"4-project 1024x728 @ 1.5x ({expandedSlot} expanded): action button bottom ({action.Bottom:0.##}) <= drawer ({drawer.Bottom:0.##}) and board ({board.ClientSize.Height})");
+                Check(recent.Visible && recent.Height >= 48 && recent.VisibleRowCount >= 1,
+                    $"4-project 1024x728 @ 1.5x ({expandedSlot} expanded): Recent Feed remains visible with >= 1 row (height={recent.Height}, rows={recent.VisibleRowCount})");
+            }
+            fourProjForm.Close();
+        }
+    }
+
+    private static Fixture CreateFourPrimaryProjectsVerifyFixture()
+    {
+        var p5Key = new string('e', 64);
+        var manualKey = new string('f', 64);
+        var toolsKey = new string('b', 64);
+        var slot01Key = new string('1', 64);
+        var slot02Key = new string('2', 64);
+        var handler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            QueuePriorities = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = Fixture.Project, name = "POB", projectPath = @"D:\unity\projects\POB", mode = "direct", pending = 2, running = true, recorded = 597, legacyTasks = 0 },
+                new { key = p5Key, name = "ZGSProject_5", projectPath = @"D:\unity\projects\ZGSProject_5", mode = "direct", pending = 1, running = true, recorded = 180, legacyTasks = 0 },
+                new { key = manualKey, name = "POB_Manual", projectPath = @"D:\unity\projects\POB_Manual", mode = "direct", pending = 1, running = true, recorded = 64, legacyTasks = 0 },
+                new { key = toolsKey, name = "Tools_Hub", projectPath = @"D:\unity\projects\Tools_Hub", mode = "direct", pending = 2, running = false, recorded = 24, legacyTasks = 0 },
+                new { key = slot01Key, name = "POB_Verify_01", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_01", mode = "direct", pending = 0, running = false, recorded = 42, legacyTasks = 0 },
+                new { key = slot02Key, name = "POB_Verify_02", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_02", mode = "direct", pending = 1, running = true, recorded = 38, legacyTasks = 0 },
+            }),
+            VerifyOverviewPayload = SampleVerifyOverview(blocked: 0, queued: 2, active: 1, completed: 14),
+        };
+        handler.ProjectViews[p5Key] = SecondActiveProject("2:46");
+        handler.ProjectViews[manualKey] = JsonSerializer.SerializeToElement(new
+        {
+            projectKey = manualKey,
+            requestId = new string('f', 32),
+            observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+            headline = "编译中",
+            tone = "running",
+            task = "核心战斗脚本编译复核",
+            queuedCount = 1,
+            elapsed = "0:34",
+            progressClock = "本次观察 0:11",
+        });
+        handler.ProjectViews[toolsKey] = JsonSerializer.SerializeToElement(new
+        {
+            projectKey = toolsKey,
+            requestId = "",
+            observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+            headline = "等待调度",
+            tone = "waiting",
+            task = "—",
+            queuedCount = 2,
+            elapsed = "",
+            progressClock = "",
+        });
+        handler.ProjectViews[slot02Key] = JsonSerializer.SerializeToElement(new
+        {
+            projectKey = slot02Key,
+            requestId = new string('2', 32),
+            observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+            headline = "执行中",
+            tone = "running",
+            task = "战斗 HUD 布局修复",
+            queuedCount = 1,
+            elapsed = "1:24",
+            progressClock = "本次观察 0:14",
+        });
+        return handler;
     }
 }

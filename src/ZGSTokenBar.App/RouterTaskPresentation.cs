@@ -541,6 +541,49 @@ internal static class RouterTaskPresentation
             totalCleanup);
     }
 
+    /// <summary>Reconciles a single-day throughput summary when the server returned matching rows for that day
+    /// while metadata.days lacked or zeroed that day's bucket, avoiding contradictory "今日 0 条" / "暂无已结束任务" text.</summary>
+    internal static RouterDailyThroughput ReconcileScopedTotal(
+        RouterDailyThroughput throughput,
+        int scopedTotal,
+        int scopedCompleted,
+        int scopedFailed,
+        bool hasCounts)
+    {
+        if (!throughput.HasAnyHistory
+            || throughput.RangeKind == RouterHistoryRangeKind.All
+            || throughput.TotalProcessed > 0
+            || scopedTotal <= 0)
+        {
+            return throughput;
+        }
+
+        var isToday = throughput.RangeKind == RouterHistoryRangeKind.Today;
+        var dayLabel = isToday
+            ? "今日"
+            : (throughput.RangeDate.Length == 10 ? throughput.RangeDate[5..] : throughput.RangeDate);
+        var countSuffix = hasCounts && (scopedCompleted > 0 || scopedFailed > 0)
+            ? string.Create(CultureInfo.InvariantCulture, $"（成功 {scopedCompleted:N0} · 失败 {scopedFailed:N0}）")
+            : "";
+        var headerLine = string.Create(CultureInfo.InvariantCulture, $"{dayLabel}（{throughput.RangeDate}）· 共 {scopedTotal:N0} 条{countSuffix}");
+        var refIndex = throughput.TooltipSection.IndexOf("最近活跃日参考：", StringComparison.Ordinal);
+        var tooltip = refIndex >= 0
+            ? headerLine + Environment.NewLine + "注：服务端日汇总暂未包含该日桶，计数来自当前筛选结果。" + Environment.NewLine + Environment.NewLine + throughput.TooltipSection[refIndex..]
+            : headerLine;
+
+        return throughput with
+        {
+            ActiveDays = 1,
+            TotalProcessed = scopedTotal,
+            TodayTotal = isToday ? scopedTotal : 0,
+            AveragePerActiveDay = scopedTotal,
+            SummaryText = string.Create(CultureInfo.InvariantCulture, $"{dayLabel} {scopedTotal:N0} 条"),
+            TooltipSection = tooltip,
+            SelectedCompleted = hasCounts ? Math.Max(0, scopedCompleted) : 0,
+            SelectedFailed = hasCounts ? Math.Max(0, scopedFailed) : 0,
+        };
+    }
+
     private static void AppendDurationBreakdownLines(
         List<string> tipLines,
         double totalOccupied,

@@ -16,6 +16,10 @@ internal sealed class RouterVerifyBoard : Control
     private const int DrawerLogical = 82;
     private const int QueuedBarLogical = 26;
     private const int QueuedGapLogical = 6;
+    private const float MinSlotRowLogical = 20f;
+    private const float MinSlotGapLogical = 2f;
+    private const float MinDrawerLogical = 50f;
+    private const float MinDrawerGapLogical = 2f;
 
     private enum RegionKind { Summary, SlotRow, DrawerAction, QueuedBar }
     private readonly record struct HitRegion(RectangleF Bounds, RegionKind Kind, RouterVerifySlotView? Slot, string Tooltip);
@@ -23,6 +27,7 @@ internal sealed class RouterVerifyBoard : Control
     private RouterVerifyOverviewModel _model = RouterVerifyOverviewModel.Empty;
     private RouterVisualPalette _palette = new(RouterVisualPalette.PanelCanvas);
     private readonly List<HitRegion> _regions = [];
+    private RectangleF _expandedDrawerBounds;
     private string? _expandedSlotId;
     private string _pointerTooltip = "";
     private int _hoveredIndex = -1;
@@ -52,6 +57,22 @@ internal sealed class RouterVerifyBoard : Control
                 height += QueuedGapLogical + QueuedBarLogical;
             return height;
         }
+    }
+
+    internal float ComputeMinimumHeight(float scale)
+    {
+        var s = Math.Max(1f, scale);
+        if (!_model.Available || _model.Slots.Count == 0)
+            return (float)Math.Ceiling((HeaderLogical + HeaderGapLogical + OfflineBarLogical) * s);
+        var slotCount = _model.Slots.Count;
+        var hasExpanded = !string.IsNullOrEmpty(_expandedSlotId)
+            && _model.Slots.Any(slot => string.Equals(slot.SlotId, _expandedSlotId, StringComparison.Ordinal));
+        var logical = HeaderLogical + HeaderGapLogical
+            + slotCount * MinSlotRowLogical
+            + Math.Max(0, slotCount - 1) * MinSlotGapLogical
+            + (hasExpanded ? MinDrawerGapLogical + MinDrawerLogical : 0f)
+            + 2f;
+        return (float)Math.Ceiling(logical * s);
     }
 
     internal RouterVerifyBoard()
@@ -100,6 +121,8 @@ internal sealed class RouterVerifyBoard : Control
 
     internal RectangleF GetSlotRowBounds(string slotId) =>
         _regions.FirstOrDefault(r => r.Kind == RegionKind.SlotRow && string.Equals(r.Slot?.SlotId, slotId, StringComparison.Ordinal)).Bounds;
+
+    internal RectangleF GetExpandedDrawerBounds() => _expandedDrawerBounds;
 
     internal RectangleF GetExpandedActionBounds() =>
         _regions.FirstOrDefault(r => r.Kind == RegionKind.DrawerAction).Bounds;
@@ -181,6 +204,7 @@ internal sealed class RouterVerifyBoard : Control
         var surface = Parent?.BackColor ?? _palette.Surface;
         g.Clear(surface);
         _regions.Clear();
+        _expandedDrawerBounds = RectangleF.Empty;
         if (Width <= 8 || Height <= 8)
         {
             base.OnPaint(e);
@@ -250,9 +274,15 @@ internal sealed class RouterVerifyBoard : Control
         MonitorStripPaint.DrawKpiItems(g, kpiStart, Width, 0, headerH, kpis, kpiLabelFont, kpiValueFont, kpiLabelFont, s);
         _regions.Add(new(new RectangleF(kpiStart, 0, Width - kpiStart, headerH), RegionKind.Summary, null, _model.SummaryTooltip(now)));
 
-        // P0 Responsive vertical budget: gracefully tighten rows & drawer when viewport is short (e.g. 1024x768 @ 1.5x).
-        var bodyTop = headerH + HeaderGapLogical * s;
-        var availBodyH = Math.Max(60f * s, Height - bodyTop - 1f);
+        // P0 Responsive vertical budget: gracefully tighten rows & drawer when viewport is short (e.g. 1024x728 @ 1.5x).
+        var headerGap = Height < ComputeMinimumHeight(s) ? 3f * s : HeaderGapLogical * s;
+        var bodyTop = headerH + headerGap;
+        var availBodyH = Math.Max(0f, Height - bodyTop - 1f);
+        if (availBodyH < 12f)
+        {
+            base.OnPaint(e);
+            return;
+        }
         var slotCount = _model.Slots.Count;
         var hasExpanded = !string.IsNullOrEmpty(_expandedSlotId)
             && _model.Slots.Any(slot => string.Equals(slot.SlotId, _expandedSlotId, StringComparison.Ordinal));
@@ -265,43 +295,63 @@ internal sealed class RouterVerifyBoard : Control
         var queuedReserve = showQueuedBar ? (QueuedGapLogical + QueuedBarLogical) * s : 0f;
 
         var idealTotal = slotCount * rowH + Math.Max(0, slotCount - 1) * gap + drawerH + drawerGap + queuedReserve;
-        if (idealTotal > availBodyH + 2f)
+        if (idealTotal > availBodyH)
         {
             // First yield optional queued bar if space is tight (it stays visible in header KPI + tooltip).
-            if (showQueuedBar && idealTotal - queuedReserve <= availBodyH + 2f)
+            showQueuedBar = false;
+            queuedReserve = 0f;
+            var withoutQueued = slotCount * rowH + Math.Max(0, slotCount - 1) * gap + drawerH + drawerGap;
+            if (withoutQueued > availBodyH)
             {
-                showQueuedBar = false;
-                queuedReserve = 0f;
-            }
-            else
-            {
-                showQueuedBar = false;
-                queuedReserve = 0f;
-                var needed = slotCount * rowH + Math.Max(0, slotCount - 1) * gap + drawerH + drawerGap;
-                var ratio = Math.Clamp(availBodyH / Math.Max(1f, needed), 0.50f, 1f);
-                rowH = Math.Max(20f * s, rowH * ratio);
-                gap = Math.Max(2f * s, gap * ratio);
-                if (hasExpanded)
+                var minGap = MinSlotGapLogical * s;
+                var minDrawerGap = hasExpanded ? MinDrawerGapLogical * s : 0f;
+                var minRowsAndDrawer = slotCount * MinSlotRowLogical * s + (hasExpanded ? MinDrawerLogical * s : 0f);
+                var minGapsTotal = Math.Max(0, slotCount - 1) * minGap + minDrawerGap;
+
+                if (availBodyH >= minRowsAndDrawer + minGapsTotal)
                 {
-                    drawerGap = 2f * s;
-                    var usedByRows = slotCount * rowH + Math.Max(0, slotCount - 1) * gap + drawerGap;
-                    var remaining = availBodyH - usedByRows;
-                    if (remaining < 52f * s)
+                    var idealGapsTotal = Math.Max(0, slotCount - 1) * gap + drawerGap;
+                    var idealRowsAndDrawer = slotCount * rowH + drawerH;
+                    var t = Math.Clamp(
+                        (availBodyH - (minRowsAndDrawer + minGapsTotal))
+                        / Math.Max(1f, (idealRowsAndDrawer + idealGapsTotal) - (minRowsAndDrawer + minGapsTotal)),
+                        0f, 1f);
+                    gap = minGap + (gap - minGap) * t;
+                    drawerGap = hasExpanded ? minDrawerGap + (drawerGap - minDrawerGap) * t : 0f;
+                    var contentBudget = Math.Max(1f, availBodyH - Math.Max(0, slotCount - 1) * gap - drawerGap);
+                    if (hasExpanded)
                     {
-                        var targetDrawer = Math.Min(52f * s, availBodyH * 0.44f);
-                        var budgetForRows = Math.Max(slotCount * 18f * s, availBodyH - targetDrawer - drawerGap - Math.Max(0, slotCount - 1) * gap);
-                        rowH = Math.Max(18f * s, budgetForRows / Math.Max(1, slotCount));
-                        usedByRows = slotCount * rowH + Math.Max(0, slotCount - 1) * gap + drawerGap;
-                        remaining = availBodyH - usedByRows;
+                        rowH = (MinSlotRowLogical + (SlotRowLogical - MinSlotRowLogical) * t) * s;
+                        drawerH = Math.Max(MinDrawerLogical * s, contentBudget - slotCount * rowH);
                     }
-                    drawerH = Math.Clamp(remaining, 46f * s, DrawerLogical * s);
+                    else
+                    {
+                        rowH = Math.Min(SlotRowLogical * s, contentBudget / Math.Max(1, slotCount));
+                    }
+                }
+                else
+                {
+                    // Ultra-compact fallback: allocate proportionally inside availBodyH so nothing can clip past Height.
+                    gap = Math.Min(minGap, Math.Max(1f, availBodyH * 0.01f));
+                    drawerGap = hasExpanded ? Math.Min(minDrawerGap, Math.Max(1f, gap)) : 0f;
+                    var contentBudget = Math.Max(1f, availBodyH - Math.Max(0, slotCount - 1) * gap - drawerGap);
+                    if (hasExpanded)
+                    {
+                        var totalWeight = slotCount * MinSlotRowLogical + MinDrawerLogical;
+                        rowH = contentBudget * MinSlotRowLogical / totalWeight;
+                        drawerH = Math.Max(1f, contentBudget - slotCount * rowH);
+                    }
+                    else
+                    {
+                        rowH = contentBudget / Math.Max(1, slotCount);
+                    }
                 }
             }
         }
 
         var y = bodyTop;
         var pillW = 74f * s;
-        var pillH = Math.Max(14f * s, Math.Min(rowH - 6f * s, 22f * s));
+        var pillH = Math.Max(1f, Math.Min(rowH - 2f, Math.Max(12f * s, Math.Min(rowH - 4f * s, 22f * s))));
         var rightMetricW = 76f * s;
         var chevronAreaW = 20f * s;
         var pointer = IsHandleCreated ? PointToClient(Cursor.Position) : new Point(-10000, -10000);
@@ -381,18 +431,20 @@ internal sealed class RouterVerifyBoard : Control
             {
                 y += drawerGap;
                 var drawerRect = new RectangleF(8f * s, y, Math.Max(1f, Width - 16f * s), drawerH);
+                _expandedDrawerBounds = drawerRect;
                 var drawerFill = _palette.InsetWell;
                 UiPaint.CardShell(g, drawerRect, drawerFill, accent.WithAlpha(90), UiTokens.RadiusControl * s);
 
-                var wellStripe = new RectangleF(drawerRect.X + 1.5f * s, drawerRect.Y + 8f * s, 2.5f * s, Math.Max(8f, drawerRect.Height - 16f * s));
+                var wellPadY = Math.Min(8f * s, drawerRect.Height * 0.16f);
+                var wellStripe = new RectangleF(drawerRect.X + 1.5f * s, drawerRect.Y + wellPadY, 2.5f * s, Math.Max(4f, drawerRect.Height - wellPadY * 2f));
                 using (var wb = new SolidBrush(accent.WithAlpha(165)))
                     UiPaint.FillRounded(g, wb, wellStripe, 1.5f * s);
 
                 var kv = RouterVerifyOverviewModel.SlotDrawerFields(slot, now);
                 var innerX = drawerRect.X + 11f * s;
                 var innerW = Math.Max(40f, drawerRect.Width - 21f * s);
-                var padTop = Math.Max(3f * s, Math.Min(6f * s, drawerH * 0.07f));
-                var lineH = Math.Max(12f * s, (drawerH - padTop * 2f) / 3f);
+                var padTop = Math.Min(6f * s, Math.Max(2f * s, drawerH * 0.06f));
+                var lineH = Math.Max(1f, (drawerH - padTop * 2f) / 3f);
                 var keyW = 34f * s;
 
                 // Row 1: 2-column Key-Value grid (Baseline | Runtime)
@@ -503,6 +555,7 @@ internal sealed class RouterRecentFeed : Control
 {
     private const int HeaderLogical = 24;
     private const int HeaderGapLogical = 6;
+    internal const int MinimumFeedLogicalHeight = 52;
 
     private RouterVisualPalette _palette = new(RouterVisualPalette.PanelCanvas);
     private IReadOnlyList<RouterRecentItem> _items = [];
@@ -517,6 +570,7 @@ internal sealed class RouterRecentFeed : Control
     internal event EventHandler<bool>? PointerTooltipChanged;
 
     internal IReadOnlyList<RouterRecentItem> Items => _items;
+    internal int VisibleRowCount => _rowRegions.Count;
     internal RectangleF ViewAllLinkBounds => _viewAllBounds;
     internal string PointerTooltip => _pointerTooltip;
 
@@ -646,11 +700,14 @@ internal sealed class RouterRecentFeed : Control
             _viewAllHovered ? UiTokens.TextStrong : UiTokens.Accent,
             TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
-        var bodyTop = headerH + HeaderGapLogical * s;
+        var headerGap = Height < (HeaderLogical + HeaderGapLogical + 20f) * s
+            ? Math.Max(2f * s, Math.Min(HeaderGapLogical * s, Height - headerH - 18f * s))
+            : HeaderGapLogical * s;
+        var bodyTop = headerH + Math.Max(0f, headerGap);
         var bodyH = Math.Max(0f, Height - bodyTop);
-        if (_items.Count == 0 || bodyH < 20f * s)
+        if (_items.Count == 0 || bodyH < 16f * s)
         {
-            if (bodyH >= 20f * s)
+            if (bodyH >= 16f * s)
             {
                 TextRenderer.DrawText(g, "暂无近期完成记录", rowTitleFont,
                     new Rectangle(0, (int)Math.Round(bodyTop), Width, (int)Math.Round(bodyH)),
@@ -661,7 +718,7 @@ internal sealed class RouterRecentFeed : Control
         }
 
         var maxTarget = Math.Min(5, _items.Count);
-        var desiredRowH = Math.Clamp(bodyH / Math.Max(1, maxTarget), 24f * s, 34f * s);
+        var desiredRowH = Math.Clamp(bodyH / Math.Max(1, maxTarget), 20f * s, 34f * s);
         var visibleCount = Math.Min(maxTarget, Math.Max(1, (int)Math.Floor(bodyH / desiredRowH)));
         var rowH = Math.Min(34f * s, bodyH / visibleCount);
 
@@ -705,7 +762,7 @@ internal sealed class RouterRecentFeed : Control
             if (item.TagText.Length > 0)
             {
                 var tagW = Math.Max(52f * s, MonitorStripPaint.MeasureWidth(g, item.TagText, tagFont) + 14f * s);
-                var tagH = Math.Min(rowH - 8f * s, 20f * s);
+                var tagH = Math.Max(1f, Math.Min(rowH - 6f * s, 20f * s));
                 rightCursor -= tagW;
                 var tagRect = new RectangleF(rightCursor, y + (rowH - tagH) / 2f, tagW, tagH);
                 UiPaint.Pill(g, tagRect, item.TagText, tagFont, item.TagColor, surface, s, dot: false);

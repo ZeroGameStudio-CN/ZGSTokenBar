@@ -9,6 +9,7 @@ internal sealed partial class RouterMonitorForm
     private TableLayoutPanel _overviewPage = null!;
     private RouterSurface _primarySection = null!;
     private RouterSurface _verifySection = null!;
+    private RouterSurface _recentSection = null!;
     private readonly Label _primaryHeading = Label("主工作区", 64);
     private readonly Label _primaryProjectTag = Label("", 120);
     private readonly RouterStatusBadge _primaryHeadline = new() { Text = "读取中", Margin = Padding.Empty };
@@ -146,10 +147,10 @@ internal sealed partial class RouterMonitorForm
         {
             try { await SelectTabAsync(RouterMonitorTab.QueueAndHistory); } catch { }
         };
-        var recentSection = RouterSurface.Section("近期动态");
-        recentSection.Margin = Padding.Empty;
-        recentSection.Controls.Add(_recentFeed);
-        _overviewPage.Controls.Add(recentSection, 0, 2);
+        _recentSection = RouterSurface.Section("近期动态");
+        _recentSection.Margin = Padding.Empty;
+        _recentSection.Controls.Add(_recentFeed);
+        _overviewPage.Controls.Add(_recentSection, 0, 2);
     }
 
     private void SyncOverviewLayout(bool performLayout = true)
@@ -161,13 +162,36 @@ internal sealed partial class RouterMonitorForm
         var boardH = desiredBoardH;
         if (availableH > 0)
         {
-            // P0 short-screen guard: always reserve vertical budget for Row 2 (近期动态) so it never collapses to 0.
-            var minRecentH = Math.Min(availableH * 0.25f, 70f * _popoverScale);
-            var maxBoardH = Math.Max(120f * _popoverScale, availableH - primaryH - minRecentH);
-            boardH = Math.Min(desiredBoardH, maxBoardH);
-            if (primaryH + boardH + minRecentH > availableH)
+            // Short-screen guard: preserve >= 1 visible row in Row 2 (近期动态) and fit all Verify slots + expanded drawer cleanly.
+            var recentOverhead = _recentSection.Margin.Vertical + _recentSection.Padding.Vertical + 2f;
+            var minRecentH = Math.Min(
+                availableH * 0.28f,
+                recentOverhead + Math.Max(48f, RouterRecentFeed.MinimumFeedLogicalHeight * _popoverScale));
+            var minBoardH = Math.Min(
+                desiredBoardH,
+                _verifyBoard.ComputeMinimumHeight(_popoverScale) + verifyOverhead);
+            var maxBoardWithDesiredPrimary = Math.Max(0f, availableH - primaryH - minRecentH);
+
+            if (desiredBoardH <= maxBoardWithDesiredPrimary)
             {
-                primaryH = Math.Max(78f * _popoverScale, availableH - boardH - minRecentH);
+                boardH = desiredBoardH;
+            }
+            else if (minBoardH <= maxBoardWithDesiredPrimary)
+            {
+                boardH = maxBoardWithDesiredPrimary;
+            }
+            else
+            {
+                // Multi-project primary card would starve the verify board (e.g. 4 primary projects on 1024x728 @ 1.5x):
+                // compact _primarySection so MonitorTablePager pages cleanly while _verifySection keeps its full minimum height.
+                var minPrimaryH = (_active.Visible ? 82f : 76f) * _popoverScale;
+                var maxBoardAfterPrimaryCompact = Math.Max(0f, availableH - minPrimaryH - minRecentH);
+                boardH = Math.Min(desiredBoardH, Math.Max(Math.Min(minBoardH, maxBoardAfterPrimaryCompact), maxBoardWithDesiredPrimary));
+                primaryH = Math.Max(minPrimaryH, Math.Min(primaryH, availableH - boardH - minRecentH));
+                if (primaryH + boardH + minRecentH > availableH)
+                {
+                    boardH = Math.Max(60f * _popoverScale, availableH - primaryH - minRecentH);
+                }
             }
         }
         var changed = false;

@@ -505,10 +505,15 @@ internal sealed partial class RouterMonitorForm
                 : "Router 未提供结果分项统计";
             if (groupLines.Length > 0) statistics += Environment.NewLine + groupLines;
             _historySummary.Text = outcome != "failed" && failed > 0 ? $"{total:N0} 条  ·  {failed:N0} 失败" : $"{total:N0} 条";
-            var throughput = RouterTaskPresentation.SummarizeDailyThroughput(
-                RouterJson.Rows(metadata, "days"),
-                today,
-                day);
+            var throughput = RouterTaskPresentation.ReconcileScopedTotal(
+                RouterTaskPresentation.SummarizeDailyThroughput(
+                    RouterJson.Rows(metadata, "days"),
+                    today,
+                    day),
+                total,
+                RouterJson.Integer(counts, "completed"),
+                failed,
+                counts.ValueKind == JsonValueKind.Object);
             if (throughput.HasDurations)
             {
                 var details = RouterTaskPresentation.HistoryDetails(metadata, project == RouterMonitorClient.AllProjects, throughput.ZeroEditorScriptCount);

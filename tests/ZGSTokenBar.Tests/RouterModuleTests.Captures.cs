@@ -318,10 +318,74 @@ internal static partial class RouterModuleTests
     {
         var slot01Key = new string('1', 64);
         var slot02Key = new string('e', 64);
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var todayKey = today.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        var yesterdayKey = today.AddDays(-1).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        var todayPrefix = today.ToString("MM-dd", System.Globalization.CultureInfo.InvariantCulture);
         using var handler = new Fixture
         {
             AdvertiseVerifyOverview = true,
             QueuePriorities = true,
+            RespectDayFilter = true,
+            HistoryTaskSamples =
+            [
+                "ZOS-1324 移动端底部栏适配 · EditMode",
+                "战斗 HUD 布局回归校验",
+                "角色技能预编 + PlayMode 实测",
+                "音频混音器 FadeOut 断言验证",
+                "主界面字体图集资源清理检查",
+                "背包排序规则边界测试",
+            ],
+            HistorySourceSamples =
+            [
+                "pro1 · 战斗 HUD 修复",
+                "agy · 移动端适配复验",
+                "pro2 · 音频回归排查",
+                "codex · 背包系统迭代",
+            ],
+            HistoryDays =
+            [
+                new
+                {
+                    date = todayKey,
+                    total = 12,
+                    counts = new { completed = 11, failed = 1, cancelled = 0, pending = 0 },
+                    durations = new
+                    {
+                        dispatchedCount = 12,
+                        measuredCount = 11,
+                        occupiedSeconds = 2160.0,
+                        executionSeconds = 1800.0,
+                        cleanupSeconds = 360.0,
+                        readyToDispatchSeconds = 0.082,
+                        readyToDispatchSamples = 4,
+                        editorActiveSeconds = 1140.0,
+                        routerOverheadSeconds = 540.0,
+                        nonEditorScriptSeconds = 420.0,
+                        unmeasuredSeconds = 60.0,
+                        zeroEditorScriptCount = 1,
+                    },
+                },
+                new
+                {
+                    date = yesterdayKey,
+                    total = 18,
+                    counts = new { completed = 17, failed = 1, cancelled = 0, pending = 0 },
+                    durations = new
+                    {
+                        dispatchedCount = 18,
+                        measuredCount = 18,
+                        occupiedSeconds = 3240.0,
+                        executionSeconds = 2700.0,
+                        cleanupSeconds = 540.0,
+                        editorActiveSeconds = 1860.0,
+                        routerOverheadSeconds = 780.0,
+                        nonEditorScriptSeconds = 600.0,
+                        unmeasuredSeconds = 0.0,
+                        zeroEditorScriptCount = 0,
+                    },
+                },
+            ],
             ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
             {
                 new { key = Fixture.Project, name = "POB", projectPath = @"D:\unity\projects\POB", mode = "direct", pending = 3, running = true, recorded = 597, legacyTasks = 0 },
@@ -422,6 +486,9 @@ internal static partial class RouterModuleTests
             }),
         };
         handler.ProjectViews[slot02Key] = SecondActiveProject("1:24");
+        AddSlotDetails(handler, Fixture.Project, 1_000, [0, 1_800_000], "snapshot-capture.py");
+        AddSlotDetails(handler, slot01Key, 900_000, [0, 900_000]);
+        AddSlotDetails(handler, slot02Key, 1_200_000, [0, 1_500_000], "verify-cleanup.py");
 
         const float scale = 1.5f;
         using (var form = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
@@ -449,6 +516,18 @@ internal static partial class RouterModuleTests
             Pump(form.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
             form.PerformLayout();
             System.Windows.Forms.Application.DoEvents();
+            var detailsControls = AllControls(form).ToArray();
+            var todayBtn = detailsControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
+            var metricsStrip = detailsControls.OfType<RouterHistoryMetricsStrip>().Single();
+            var historySummary = detailsControls.OfType<System.Windows.Forms.Label>().Single(l => l.AccessibleDescription?.Contains("记录快照") == true);
+            var historyGrid = detailsControls.OfType<RouterGrid>().Single(g => g.Columns.Count == 6);
+            Check(todayBtn.Selected
+                && historySummary.Text == "36 条  ·  3 失败"
+                && metricsStrip.Text.StartsWith("今日 36 条", StringComparison.Ordinal)
+                && historyGrid.RowCount > 0
+                && historyGrid.Rows.Cast<System.Windows.Forms.DataGridViewRow>()
+                    .All(row => (row.Cells[0].Value?.ToString() ?? "").StartsWith(todayPrefix, StringComparison.Ordinal)),
+                $"Queue & History capture aligns Today scope counts ({historySummary.Text} / {metricsStrip.Text}) and today-dated rows ({todayPrefix})");
             Save(form, Path.Combine(directory, "router-queue-history-144.png"));
             form.Close();
         }
@@ -471,10 +550,54 @@ internal static partial class RouterModuleTests
             shortBoard.ToggleSlot("POB_Verify_02");
             shortForm.PerformLayout();
             System.Windows.Forms.Application.DoEvents();
-            Check(shortRecent.Visible && shortRecent.Height >= 40,
+            Check(shortRecent.Visible && shortRecent.Height >= 48,
                 $"Short-screen overview capture keeps Recent Feed visible (height={shortRecent.Height})");
             Save(shortForm, Path.Combine(directory, "router-short-overview-144.png"));
             shortForm.Close();
+        }
+
+        // Short-screen 144 DPI capture with 4 primary projects (1024x728 @ 1.5x) proving zero clipping on Verify Board + Recent Feed.
+        using (var fourProjHandler = CreateFourPrimaryProjectsVerifyFixture())
+        using (var fourProjForm = new RouterMonitorForm(new RouterMonitorClient(fourProjHandler), observe: false)
+        {
+            ShowInTaskbar = false,
+            StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+            Location = new(-30000, -30000),
+        })
+        {
+            var shortArea = new Rectangle(0, 0, 1024, 728);
+            fourProjForm.ConfigureFor(new Rectangle(400, shortArea.Bottom, 48, 44), true, scale,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), shortArea);
+            fourProjForm.Show();
+            Pump(fourProjForm.RefreshViewAsync());
+            var shortBoard = AllControls(fourProjForm).OfType<RouterVerifyBoard>().Single();
+            var shortRecent = AllControls(fourProjForm).OfType<RouterRecentFeed>().Single();
+
+            // Verify POB_Verify_04 expanded fits cleanly first, then capture with POB_Verify_02 expanded so both drawer and trailing slots 03/04 are visible.
+            shortBoard.ToggleSlot("POB_Verify_04");
+            fourProjForm.PerformLayout();
+            System.Windows.Forms.Application.DoEvents();
+            using (var probe4 = new Bitmap(shortBoard.Width, shortBoard.Height))
+                shortBoard.DrawToBitmap(probe4, shortBoard.ClientRectangle);
+            Check(!shortBoard.GetExpandedActionBounds().IsEmpty
+                && shortBoard.GetExpandedActionBounds().Bottom <= shortBoard.ClientSize.Height
+                && shortBoard.GetExpandedDrawerBounds().Bottom <= shortBoard.ClientSize.Height,
+                "Short-screen 4-project capture confirms POB_Verify_04 drawer & button stay unclipped");
+
+            shortBoard.ToggleSlot("POB_Verify_02");
+            fourProjForm.PerformLayout();
+            System.Windows.Forms.Application.DoEvents();
+            using (var rProbe = new Bitmap(shortRecent.Width, shortRecent.Height))
+                shortRecent.DrawToBitmap(rProbe, shortRecent.ClientRectangle);
+            using (var bProbe = new Bitmap(shortBoard.Width, shortBoard.Height))
+                shortBoard.DrawToBitmap(bProbe, shortBoard.ClientRectangle);
+            Check(shortRecent.Visible && shortRecent.Height >= 48 && shortRecent.VisibleRowCount >= 1
+                && shortBoard.GetSlotRowBounds("POB_Verify_04").Bottom <= shortBoard.ClientSize.Height
+                && shortBoard.GetExpandedDrawerBounds().Bottom <= shortBoard.ClientSize.Height
+                && shortBoard.GetExpandedActionBounds().Bottom <= shortBoard.ClientSize.Height,
+                $"Short-screen 4-project capture confirms zero clipping (recentH={shortRecent.Height}, recentRows={shortRecent.VisibleRowCount}, slot04Bottom={shortBoard.GetSlotRowBounds("POB_Verify_04").Bottom:0.##}, boardH={shortBoard.ClientSize.Height})");
+            Save(fourProjForm, Path.Combine(directory, "router-short-4proj-144.png"));
+            fourProjForm.Close();
         }
     }
 

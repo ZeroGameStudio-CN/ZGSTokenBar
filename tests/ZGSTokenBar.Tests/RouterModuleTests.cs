@@ -1013,8 +1013,10 @@ internal static partial class RouterModuleTests
         internal readonly Dictionary<string, JsonElement> ProjectViews = new(StringComparer.Ordinal);
         internal string? UnavailableProject, FirstSource;
         internal string Elapsed = "1:25";
-        internal bool FailQueue, FailHistory, EmptyQueue, QueuePriorities;
+        internal bool FailQueue, FailHistory, EmptyQueue, QueuePriorities, RespectDayFilter;
         internal bool AdvertiseVerifyOverview;
+        internal string[]? HistoryTaskSamples;
+        internal string[]? HistorySourceSamples;
         internal JsonElement? VerifyOverviewPayload;
         internal bool LoseControlReply, OldApi, WrongProject, Stale, Oversized, Empty, NativeError, PreflightRefusal, LocalQueueUnavailable, SimulateProjectsTimeout, SimulateConnectionRefused;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -1111,18 +1113,104 @@ internal static partial class RouterModuleTests
                     groups = Array.Empty<object>(),
                 });
             }
-            if (route == "/api/history") return Json(new
+            if (route == "/api/history")
             {
-                total = HistoryTotal, offset,
-                items = Enumerable.Range(offset, Math.Min(limit, Math.Max(0, HistoryTotal - offset))).Select(i => new { id = i.ToString("x32"), createdLocal = "2026-10-27T21:00:00+08:00", task = "独立测试与回执 " + i,
-                    source = i == 0 && FirstSource is { } first ? first : "原对话 " + i, outcome = i % 3 == 0 ? "failed" : "completed", failureClass = PreflightRefusal && i == 0 ? "dispatch_preflight_failed" : i % 3 == 0 ? "validation_failed" : "", queueSeconds = 12.5,
-                    preflightSeconds = PreflightRefusal && i == 0 ? (double?)1 : null, dispatchRecoveryWaitSeconds = PreflightRefusal && i == 0 ? (double?)2999 : null,
-                    executionSeconds = 41.2, cleanupSeconds = 3.1, cleanupVerified = true }),
-                counts = new { completed = 74, failed = 2, cancelled = 0, pending = 0 },
-                days = HistoryDays ?? [new { date = "2026-10-27", total = 76 }],
-                slotDetails = HistorySlotDetails.TryGetValue(selectedProject, out var details) ? details : (JsonElement?)null,
-                groups = new[] { new { count = 76, category = "PlayMode", queueSecondsP95 = 12.5, executionSecondsP95 = 41.2, cleanupSecondsP95 = 3.1 } },
-            });
+                var effectiveDays = HistoryDays ?? [new { date = "2026-10-27", total = HistoryTotal }];
+                var totalCount = HistoryTotal;
+                var completedCount = Math.Max(0, HistoryTotal - 2);
+                var failedCount = Math.Min(HistoryTotal, 2);
+                var cancelledCount = 0;
+                var itemDate = "2026-10-27";
+                if (RespectDayFilter)
+                {
+                    var daysJson = JsonSerializer.SerializeToElement(effectiveDays);
+                    var dayParam = parameters.GetValueOrDefault("day", "all");
+                    if (dayParam != "all")
+                    {
+                        var matched = daysJson.EnumerateArray().FirstOrDefault(d => RouterJson.Text(d, "date") == dayParam);
+                        if (matched.ValueKind != JsonValueKind.Object || RouterJson.Integer(matched, "total") <= 0)
+                        {
+                            return Json(new
+                            {
+                                total = 0,
+                                offset = 0,
+                                items = Array.Empty<object>(),
+                                counts = new { completed = 0, failed = 0, cancelled = 0, pending = 0 },
+                                days = effectiveDays,
+                                slotDetails = HistorySlotDetails.TryGetValue(selectedProject, out var emptyDetails) ? emptyDetails : (JsonElement?)null,
+                                groups = Array.Empty<object>(),
+                            });
+                        }
+                        totalCount = RouterJson.Integer(matched, "total");
+                        itemDate = dayParam;
+                        var matchedCounts = RouterJson.Field(matched, "counts");
+                        if (matchedCounts.ValueKind == JsonValueKind.Object)
+                        {
+                            completedCount = RouterJson.Integer(matchedCounts, "completed");
+                            failedCount = RouterJson.Integer(matchedCounts, "failed");
+                            cancelledCount = RouterJson.Integer(matchedCounts, "cancelled");
+                        }
+                        else
+                        {
+                            failedCount = Math.Min(totalCount, 2);
+                            completedCount = Math.Max(0, totalCount - failedCount);
+                        }
+                    }
+                    else if (daysJson.GetArrayLength() > 0)
+                    {
+                        totalCount = daysJson.EnumerateArray().Sum(d => RouterJson.Integer(d, "total"));
+                        itemDate = RouterJson.Text(daysJson[0], "date", "2026-10-27");
+                        if (daysJson.EnumerateArray().All(d => RouterJson.Field(d, "counts").ValueKind == JsonValueKind.Object))
+                        {
+                            completedCount = daysJson.EnumerateArray().Sum(d => RouterJson.Integer(RouterJson.Field(d, "counts"), "completed"));
+                            failedCount = daysJson.EnumerateArray().Sum(d => RouterJson.Integer(RouterJson.Field(d, "counts"), "failed"));
+                            cancelledCount = daysJson.EnumerateArray().Sum(d => RouterJson.Integer(RouterJson.Field(d, "counts"), "cancelled"));
+                        }
+                    }
+                }
+                if (offset >= totalCount) offset = totalCount == 0 ? 0 : (totalCount - 1) / limit * limit;
+                var baseMinute = 18 * 60;
+                return Json(new
+                {
+                    total = totalCount,
+                    offset,
+                    items = Enumerable.Range(offset, Math.Min(limit, Math.Max(0, totalCount - offset))).Select(i =>
+                    {
+                        var minuteOfDay = Math.Max(0, baseMinute - i * 7);
+                        var created = RespectDayFilter
+                            ? $"{itemDate}T{minuteOfDay / 60:00}:{minuteOfDay % 60:00}:00+08:00"
+                            : "2026-10-27T21:00:00+08:00";
+                        var isFailed = RespectDayFilter ? i < failedCount : i % 3 == 0;
+                        var taskText = HistoryTaskSamples is { Length: > 0 } samples
+                            ? samples[i % samples.Length]
+                            : "独立测试与回执 " + i;
+                        var sourceText = i == 0 && FirstSource is { } first
+                            ? first
+                            : HistorySourceSamples is { Length: > 0 } sources
+                                ? sources[i % sources.Length]
+                                : "原对话 " + i;
+                        return new
+                        {
+                            id = i.ToString("x32"),
+                            createdLocal = created,
+                            task = taskText,
+                            source = sourceText,
+                            outcome = isFailed ? "failed" : "completed",
+                            failureClass = PreflightRefusal && i == 0 ? "dispatch_preflight_failed" : isFailed ? "validation_failed" : "",
+                            queueSeconds = 12.5,
+                            preflightSeconds = PreflightRefusal && i == 0 ? (double?)1 : null,
+                            dispatchRecoveryWaitSeconds = PreflightRefusal && i == 0 ? (double?)2999 : null,
+                            executionSeconds = 41.2,
+                            cleanupSeconds = 3.1,
+                            cleanupVerified = true,
+                        };
+                    }),
+                    counts = new { completed = completedCount, failed = failedCount, cancelled = cancelledCount, pending = 0 },
+                    days = effectiveDays,
+                    slotDetails = HistorySlotDetails.TryGetValue(selectedProject, out var details) ? details : (JsonElement?)null,
+                    groups = new[] { new { count = totalCount, category = "PlayMode", queueSecondsP95 = 12.5, executionSecondsP95 = 41.2, cleanupSecondsP95 = 3.1 } },
+                });
+            }
             if (route == "/api/export") return new(HttpStatusCode.OK) { Content = new StringContent("id,task\noriginal-request,synthetic\n", Encoding.UTF8, "text/csv") };
             return new(HttpStatusCode.NotFound);
         }
@@ -1188,6 +1276,7 @@ internal static partial class RouterModuleTests
             && RouterJson.Integer(RouterJson.Field(mergedDayWithCounts, "counts"), "failed") == 4,
             "All-project history merges daily totals and outcome counts by date");
 
+        handler.RespectDayFilter = true;
         using var form = new RouterMonitorForm(client, observe: false)
         { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
         form.Show();
@@ -1197,16 +1286,19 @@ internal static partial class RouterModuleTests
         var todayBtn = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
         var allBtn = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
         var throughputStrip = controls.OfType<RouterHistoryMetricsStrip>().Single();
+        var historySummaryLabel = controls.OfType<System.Windows.Forms.Label>().Single(l => l.AccessibleDescription?.Contains("记录快照") == true);
         var todayKey = DateOnly.FromDateTime(DateTime.Now).ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
         Check(todayBtn.Selected && !allBtn.Selected
             && handler.Routes.Last(u => u.AbsolutePath == "/api/history").Query.Contains($"day={todayKey}")
+            && historySummaryLabel.Text == "0 条"
             && throughputStrip.Text == "今日 0 条" && throughputStrip.Visible && throughputStrip.Height > 0,
-            "RouterMonitorForm defaults to Today scope with 今日 0 条 when today has no finished jobs");
+            "RouterMonitorForm defaults to Today scope with aligned 0 条 header and 今日 0 条 strip when today has no finished jobs");
 
         allBtn.PerformClick();
         Pump(form.HistoryAsync());
         Check(!todayBtn.Selected && allBtn.Selected
             && handler.Routes.Last(u => u.AbsolutePath == "/api/history").Query.Contains("day=all")
+            && historySummaryLabel.Text == "152 条  ·  4 失败"
             && throughputStrip.Text == "日均 152 条/天 · 活跃 1 天 · 共 152 条"
             && throughputStrip.AccessibleDescription!.Contains("2026-10-27  152 条"),
             "Clicking 全部 switches RouterMonitorForm to all-window averages and totals");
@@ -1214,6 +1306,27 @@ internal static partial class RouterModuleTests
         Check(dayCombo.Items.Cast<object>().Any(item => item.ToString() == "2026-10-27 (152)"),
             "RouterMonitorForm day selector shows merged daily task totals");
         form.Close();
+
+        // Guard against real-world server/day-bucket mismatch: when Today scope returns total > 0 rows
+        // while metadata.days lacks today's bucket, the strip must reconcile to 今日 N 条 instead of 今日 0 条.
+        using var lagHandler = new Fixture
+        {
+            HistoryTotal = 12,
+            HistoryDays = [new { date = "2026-10-27", total = 30, counts = new { completed = 28, failed = 2, cancelled = 0, pending = 0 } }],
+        };
+        using var lagForm = new RouterMonitorForm(new RouterMonitorClient(lagHandler), observe: false, initialProject: Fixture.Project)
+        { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        lagForm.Show();
+        Pump(lagForm.RefreshViewAsync());
+        var lagControls = AllControls(lagForm).ToArray();
+        var lagStrip = lagControls.OfType<RouterHistoryMetricsStrip>().Single();
+        var lagSummary = lagControls.OfType<System.Windows.Forms.Label>().Single(l => l.AccessibleDescription?.Contains("记录快照") == true);
+        Check(lagSummary.Text == "12 条  ·  2 失败"
+            && lagStrip.Text == "今日 12 条"
+            && lagStrip.Data.SelectedCompleted == 10 && lagStrip.Data.SelectedFailed == 2
+            && !lagStrip.AccessibleDescription!.Contains("暂无已结束任务"),
+            "Missing today bucket in metadata.days never contradicts non-empty Today history with 今日 0 条 / 暂无已结束任务");
+        lagForm.Close();
     }
 
     private static void DailyDurationBreakdown(string? captureDirectory = null)
