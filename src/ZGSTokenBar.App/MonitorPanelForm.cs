@@ -131,16 +131,6 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
         }
     }
 
-    internal static TableLayoutPanel CreatePanelLayout(int currentHeight = 110, int footerHeight = 24)
-    {
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new(12), ColumnCount = 1, RowCount = 5 };
-        root.ColumnStyles.Add(new(SizeType.Percent, 100));
-        foreach (var row in new[] { new RowStyle(SizeType.Absolute, 64), new RowStyle(SizeType.Absolute, currentHeight),
-            new RowStyle(SizeType.Percent, 50), new RowStyle(SizeType.Percent, 50), new RowStyle(SizeType.Absolute, footerHeight) })
-            root.RowStyles.Add(row);
-        return root;
-    }
-
     protected void SetEmptyTopTable(TableLayoutPanel root, RouterGrid grid, bool empty)
     {
         grid.ColumnHeadersVisible = !empty;
@@ -159,24 +149,6 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
         header.RowStyles.Add(new(SizeType.Percent, 100));
         header.Controls.Add(left, 0, 0); header.Controls.Add(right, 1, 0);
         return header;
-    }
-
-    internal static TableLayoutPanel CreateNavigation(Control header, Control projects, string title)
-    {
-        var navigation = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
-        navigation.ColumnStyles.Add(new(SizeType.Percent, 100));
-        navigation.RowStyles.Add(new(SizeType.Absolute, 30));
-        navigation.RowStyles.Add(new(SizeType.Percent, 100));
-        navigation.Controls.Add(header, 0, 0);
-        var surface = new RouterSurface { Dock = DockStyle.Fill, Input = true, Padding = new(8, 2, 8, 2),
-            Margin = new(0, 0, 0, 4), AccessibleName = title };
-        var row = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
-        row.ColumnStyles.Add(new(SizeType.Absolute, 56)); row.ColumnStyles.Add(new(SizeType.Percent, 100));
-        row.RowStyles.Add(new(SizeType.Percent, 100));
-        row.Controls.Add(new Label { Text = title, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
-            AutoEllipsis = true, UseCompatibleTextRendering = true }, 0, 0);
-        row.Controls.Add(projects, 1, 0); surface.Controls.Add(row); navigation.Controls.Add(surface, 0, 1);
-        return navigation;
     }
     internal void Prewarm(float scale, QuotaBackgroundTheme theme)
     {

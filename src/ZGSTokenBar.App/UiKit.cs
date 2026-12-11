@@ -33,7 +33,7 @@ internal static class UiTokens
     internal static readonly Color Positive = UiPalette.Emerald400;
     internal static readonly Color Warning = UiPalette.Amber400;
     internal static readonly Color Negative = UiPalette.Rose400;
-    internal static readonly Color Info = UiPalette.Teal300;
+    internal static readonly Color Info = UiPalette.Sky400;
 
     /// <summary>Fill of filled accent controls (toggles, primary buttons) with white text on top.</summary>
     internal static readonly Color AccentFill = UiPalette.Indigo500;
@@ -88,16 +88,17 @@ internal static class UiPalette
     internal static readonly Color Slate700 = Color.FromArgb(51, 65, 85);
     internal static readonly Color Slate800 = Color.FromArgb(30, 41, 59);
     internal static readonly Color Slate900 = Color.FromArgb(15, 23, 42);
-    internal static readonly Color Indigo300 = Color.FromArgb(165, 180, 252);
-    internal static readonly Color Indigo400 = Color.FromArgb(129, 140, 248);
+    internal static readonly Color Indigo300 = Color.FromArgb(129, 140, 248);
+    internal static readonly Color Indigo400 = Color.FromArgb(110, 122, 245);
     internal static readonly Color Indigo500 = Color.FromArgb(99, 102, 241);
     internal static readonly Color Violet400 = Color.FromArgb(167, 139, 250);
-    internal static readonly Color Emerald400 = Color.FromArgb(52, 211, 153);
+    internal static readonly Color Emerald400 = Color.FromArgb(74, 222, 128);
     internal static readonly Color Emerald600 = Color.FromArgb(5, 150, 105);
     internal static readonly Color Amber200 = Color.FromArgb(253, 230, 138);
-    internal static readonly Color Amber400 = Color.FromArgb(251, 191, 36);
-    internal static readonly Color Rose400 = Color.FromArgb(251, 113, 133);
+    internal static readonly Color Amber400 = Color.FromArgb(245, 158, 11);
+    internal static readonly Color Rose400 = Color.FromArgb(248, 113, 113);
     internal static readonly Color Red600 = Color.FromArgb(220, 38, 38);
+    internal static readonly Color Sky400 = Color.FromArgb(56, 189, 248);
     internal static readonly Color Teal200 = Color.FromArgb(153, 246, 228);
     internal static readonly Color Teal300 = Color.FromArgb(94, 234, 212);
 
@@ -167,9 +168,11 @@ internal static class UiPaint
         var smoothing = g.SmoothingMode;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         using (var path = RoundedPath(bounds, UiTokens.RadiusPill * scale))
-        using (var fill = new SolidBrush(UiTokens.Mix(background, accent, .10f)))
+        using (var fill = new SolidBrush(UiTokens.Mix(background, accent, .13f)))
+        using (var pen = new Pen(accent.WithAlpha(42), Math.Max(1f, 0.85f * scale)))
         {
             g.FillPath(fill, path);
+            g.DrawPath(pen, path);
         }
 
         var textBounds = Rectangle.Round(bounds);

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,7 +14,8 @@ if (!['all', 'tests', 'package'].includes(mode)) {
 const runTests = mode === 'all' || mode === 'tests';
 const runPackage = mode === 'all' || mode === 'package';
 const smokeCaptures = process.argv.includes('--smoke')
-  || (mode === 'tests' && !process.argv.includes('--full-captures'));
+  || (!process.argv.includes('--full-captures') && process.env.ZTB_REQUIRE_SIGNATURE !== '1');
+const reuseCache = process.argv.includes('--reuse-cache');
 
 const buildProps = readFileSync('Directory.Build.props', 'utf8');
 const productVersion = buildProps.match(/<ZGSTokenBarVersion>([^<]+)<\/ZGSTokenBarVersion>/)?.[1]?.trim();
@@ -31,7 +32,11 @@ const cleanupTestFiles = testFiles.filter(file => file.includes('cleanup'));
 const fastTestFiles = testFiles.filter(file => !file.includes('cleanup'));
 
 const artifactsPath = mkdtempSync(join(tmpdir(), 'zgstokenbar-verify-'));
-const providerArtifactsPath = join(artifactsPath, 'provider-tests');
+const buildArtifactsPath = reuseCache
+  ? join(tmpdir(), 'zgstokenbar-verify-cache')
+  : artifactsPath;
+if (reuseCache) mkdirSync(buildArtifactsPath, { recursive: true });
+const providerArtifactsPath = join(buildArtifactsPath, 'provider-tests');
 const portableOutput = join(artifactsPath, 'portable-release');
 const cliOutput = join(portableOutput, `ZGSTokenBar-v${productVersion}`);
 const acceptanceOutput = join(artifactsPath, 'plugin-acceptance');
@@ -121,7 +126,7 @@ const testsRunPrefix = [
   '--no-build',
   '--project', 'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
   '-c', 'Release',
-  '--artifacts-path', artifactsPath,
+  '--artifacts-path', buildArtifactsPath,
   '--disable-build-servers',
 ];
 
@@ -142,7 +147,7 @@ try {
         'build',
         'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
         '-c', 'Release',
-        '--artifacts-path', artifactsPath,
+        '--artifacts-path', buildArtifactsPath,
         '--disable-build-servers',
       ], { buffered: true }),
     ];
