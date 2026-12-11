@@ -21,8 +21,8 @@ public sealed class CockpitAccountImport
     public IReadOnlyCollection<CodexImportChoice> Choices => _choices.Values;
     internal IEnumerable<CodexImportChoice> Candidates => _candidates.Keys.Select(id => _choices[id]);
 
-    internal int AddSelected(IEnumerable<CodexImportChoice> choices) =>
-        _store.SaveSelection([], choices.Select(choice => _candidates[choice.AccountId]));
+    internal int AddSelected(IEnumerable<CodexImportChoice> choices, bool upgradeToCockpitLink = false) =>
+        _store.SaveSelection([], choices.Select(choice => _candidates[choice.AccountId]), upgradeToCockpitLink);
 
     internal int RemoveSelected(IEnumerable<CodexImportChoice> choices) =>
         _store.SaveSelection(choices.Select(choice => choice.AccountId), []);
@@ -73,9 +73,11 @@ public sealed class CockpitAccountImport
         }
         foreach (var login in found.Values)
         {
+            var existing = _choices.GetValueOrDefault(login.AccountId);
             if (_candidates.TryGetValue(login.AccountId, out var earlier) && MoreRecent(earlier, login)) continue;
             _candidates[login.AccountId] = login;
-            _choices[login.AccountId] = Choice(login, _choices.GetValueOrDefault(login.AccountId)?.AlreadyImported == true);
+            if (existing is not { AlreadyImported: true, CockpitLinked: true })
+                _choices[login.AccountId] = Choice(login, existing?.AlreadyImported == true);
         }
         return skipped;
 
@@ -91,7 +93,8 @@ public sealed class CockpitAccountImport
     public bool HasChanges(IReadOnlySet<string> selected) =>
         _choices.Values.Any(row => row.AlreadyImported && !selected.Contains(row.AccountId))
         || _candidates.Values.Any(account => selected.Contains(account.AccountId)
-            && (!account.CockpitLinked || !_choices[account.AccountId].AlreadyImported));
+            && _choices[account.AccountId] is var existing
+            && (!existing.AlreadyImported || (!existing.CockpitLinked && !account.CockpitLinked)));
 
     public void Save(IEnumerable<string> selectedIds)
     {

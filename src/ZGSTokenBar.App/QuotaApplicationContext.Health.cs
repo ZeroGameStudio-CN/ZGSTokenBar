@@ -21,7 +21,9 @@ internal sealed partial class QuotaApplicationContext
     {
         var now = Environment.TickCount64;
         var router = _routerModule.MonitorHealth;
-        var quota = _activeProviders.Contains(ProviderKind.Codex) ? _codexQuotaHealth : default;
+        var monitoringCodex = _activeProviders.Contains(ProviderKind.Codex)
+            || (_settings.IsEnabled(ProviderKind.Codex) && _coordinator.HasImportedCodexAccounts);
+        var quota = monitoringCodex ? _codexQuotaHealth : default;
         var warnings = _runtimeHealth.Observe(now,
         [
             new("taskbar", _bar.ObserveDockHealth()),

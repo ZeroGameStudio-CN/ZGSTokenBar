@@ -116,4 +116,12 @@ assert.equal(call(['quota']).result.accounts.find(row => row.id === chosen).stat
 assert.equal(call(['sync', '--all']).result.changed, 1);
 assert.equal(call(['list']).result.total, 2);
 assert.equal(call(['remove', '--id', chosen]).result.total, 1);
+const rawCli = (args, code) => {
+  const result = spawnSync(cli, [...args, '--json'], { encoding: 'utf8', env, windowsHide: true, timeout: 10000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, code, result.stdout + result.stderr);
+};
+rawCli(['cockpit-accounts', '--bogus'], 2);
+rawCli(['router', '--help'], 0);
+rawCli(['router', 'verify', 'unexpected'], 2);
 console.log('PASS shipped Codex account commands, local Cockpit sync, JSON import, quota and masked output');

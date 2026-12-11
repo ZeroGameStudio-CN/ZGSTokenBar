@@ -20,7 +20,7 @@ internal sealed partial class BarForm
             if (_glassExpanded) SetGlassExpanded(false, notify: true);
         }
         var mode = _overflowPopover is { Visible: true, IsClosing: false } ? "popover"
-            : _glassExpanded ? "expanded"
+            : _glassExpanded && hidden > 0 ? "expanded"
             : "collapsed";
         return (mode, hidden);
     }

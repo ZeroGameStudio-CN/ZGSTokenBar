@@ -19,6 +19,7 @@ internal static class HardeningRegressionTests
         TestCodexExternalRefreshPreservesPeerRotation();
         TestClaudeExternalRefreshHonorsDisableFlagAndMerges();
         TestCodexReaderPartialTrailingLineNoDoubleCountOrLostSpend();
+        TestCredentialSupportRotationAndRetryContention();
         TestLayeredTaskbarEmbedReattachAfterUpdateLayeredWindow();
         TestGlassDockPainterConcurrentWatermarkAndQuantizedFonts();
     }
@@ -338,6 +339,33 @@ internal static class HardeningRegressionTests
         Check(results[0].Width == 24 && results[0].Height == 24
             && results.All(bitmap => ReferenceEquals(bitmap, results[0])),
             "BakedIcon returns the same cached 24x24 bitmap safely under concurrency.");
+    }
+
+    private static void TestCredentialSupportRotationAndRetryContention()
+    {
+        Check(!CredentialSupport.ShouldWriteRotatedTokens("peer-access", "same-refresh", "old-access", "same-refresh", "same-refresh"),
+            "Echoing the unchanged refresh token does not overwrite a peer-refreshed access token.");
+        Check(CredentialSupport.ShouldWriteRotatedTokens("peer-access", "same-refresh", "old-access", "same-refresh", "rotated-refresh"),
+            "A genuinely rotated refresh token may update disk when the on-disk refresh token still matches.");
+
+        var root = Directory.CreateTempSubdirectory("zgstokenbar-lock-retry-");
+        try
+        {
+            var target = Path.Combine(root.FullName, "auth.json");
+            var lockPath = Path.Combine(root.FullName, ".auth.json.wmt.lock");
+            using var held = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            var updated = CredentialSupport.TryAtomicUpdateWithRetry(
+                target,
+                _ => ("{}", true),
+                out var result,
+                attempts: 1);
+            Check(!updated && !result && !File.Exists(target),
+                "TryAtomicUpdateWithRetry returns false without throwing when the final attempt hits IOException.");
+        }
+        finally
+        {
+            try { root.Delete(true); } catch { }
+        }
     }
 
     private sealed class LayeredFixtureForm : Form

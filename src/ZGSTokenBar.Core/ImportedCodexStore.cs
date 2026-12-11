@@ -59,7 +59,7 @@ internal sealed class ImportedCodexStore(string dataDirectory)
         finally { CryptographicOperations.ZeroMemory(plaintext); }
     }
 
-    internal int SaveSelection(IEnumerable<string> removed, IEnumerable<ImportedCodexLogin> added)
+    internal int SaveSelection(IEnumerable<string> removed, IEnumerable<ImportedCodexLogin> added, bool upgradeToCockpitLink = false)
     {
         using var lease = CredentialSupport.AcquireWriteLockFor(_path) ?? throw new IOException("Account store is busy.");
         var rows = Read();
@@ -69,9 +69,26 @@ internal sealed class ImportedCodexStore(string dataDirectory)
         {
             if (rows.TryGetValue(login.AccountId, out var previous))
             {
-                if (login.CockpitLinked) continue;
+                if (login.CockpitLinked)
+                {
+                    if (previous.CockpitLinked)
+                    {
+                        if (string.Equals(previous.Email, login.Email, StringComparison.Ordinal)
+                            && string.Equals(previous.Plan, login.Plan, StringComparison.Ordinal))
+                            continue;
+                    }
+                    else if (!upgradeToCockpitLink)
+                    {
+                        continue;
+                    }
+                }
+                else if (previous.CockpitLinked)
+                {
+                    // Never silently downgrade an automatically followed Cockpit link to a static refresh token.
+                    continue;
+                }
                 // A repeated file import must not roll a rotated token back, even for an undated export.
-                if (previous == login || (previous.ExportFingerprint is { } fingerprint && fingerprint == login.ExportFingerprint)
+                else if (previous == login || (previous.ExportFingerprint is { } fingerprint && fingerprint == login.ExportFingerprint)
                     || (previous.UpdatedAt is { } updated && login.UpdatedAt is { } sourceTime && updated > sourceTime)) continue;
             }
             rows[login.AccountId] = login;

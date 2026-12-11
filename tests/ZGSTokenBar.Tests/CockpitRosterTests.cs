@@ -183,6 +183,55 @@ internal static class CockpitRosterTests
                     "Offline Cockpit refresh makes no destructive change.");
                 Check(liveSync.List("antigravity", 0).Total == 2,
                     "Offline Cockpit refresh preserves previously cached accounts and quotas.");
+
+                // summaryStale: true with status=available must report stale rather than empty available,
+                // and mid-refresh cancellation persists already-fetched progress and advances on the 30s retry.
+                var partialCalls = new List<string>();
+                using var cancelAfterFirst = new CancellationTokenSource();
+                var partialDir = Directory.CreateTempSubdirectory("zgstokenbar-cockpit-partial-");
+                try
+                {
+                    var secondPhase = false;
+                    var partialSync = new CockpitAccountSync(partialDir.FullName, (arguments, ct) =>
+                    {
+                        var command = string.Join(" ", arguments);
+                        partialCalls.Add(command);
+                        ct.ThrowIfCancellationRequested();
+                        if (command == "account platforms --json") return Task.FromResult<string?>("""["antigravity"]""");
+                        if (command == "account list antigravity --json")
+                            return Task.FromResult<string?>("""[{"id":"p1","email":"p1@example.test"},{"id":"p2","email":"p2@example.test"}]""");
+                        if (command == "account quota antigravity p1 --json")
+                        {
+                            if (secondPhase) cancelAfterFirst.Cancel();
+                            return Task.FromResult<string?>($$"""
+                                {"platform":"antigravity","accountId":"p1","quota":{"updatedAt":{{day}},"status":"available",
+                                  "data":{"summaryStale":{{(secondPhase ? "false" : "true")}},"models":[{"name":"gemini-weekly","percentage":55,"reset_time":"{{now.AddDays(2):O}}"}]} } }
+                                """);
+                        }
+                        if (command == "account quota antigravity p2 --json")
+                            return Task.FromResult<string?>(Agy("p2", "available", secondPhase ? 44 : 80, now.AddDays(2)));
+                        return Task.FromResult<string?>(null);
+                    });
+                    await partialSync.SyncAsync(default);
+                    var p1Initial = partialSync.List("antigravity", 0).Accounts.Single(a => a.Id == "p1");
+                    Check(p1Initial.QuotaStatus == "stale" && p1Initial.Windows.Length == 0,
+                        "AGY summaryStale=true normalizes quota status to stale instead of empty available.");
+                    secondPhase = true;
+                    partialCalls.Clear();
+                    var canceled = false;
+                    try { await partialSync.RefreshCachedQuotasAsync(_ => true, now.AddMinutes(6), cancelAfterFirst.Token); }
+                    catch (OperationCanceledException) { canceled = true; }
+                    Check(canceled && partialSync.List("antigravity", 0).Accounts.Single(a => a.Id == "p1").QuotaStatus == "available",
+                        "Mid-refresh cancellation saves already-updated accounts.");
+                    partialCalls.Clear();
+                    Check(await partialSync.RefreshCachedQuotasAsync(_ => true, now.AddMinutes(6).AddSeconds(31), default),
+                        "Timed-out background refresh retries after the short partial-retry interval.");
+                    Check(!partialCalls.Contains("account quota antigravity p1 --json")
+                        && partialCalls.Contains("account quota antigravity p2 --json")
+                        && partialSync.List("antigravity", 0).Accounts.Single(a => a.Id == "p2").Windows.Single().RemainingPercent == 44,
+                        "Retry advances to unchecked accounts instead of re-reading recently refreshed accounts.");
+                }
+                finally { partialDir.Delete(recursive: true); }
             }
             finally { refreshDir.Delete(recursive: true); }
         }

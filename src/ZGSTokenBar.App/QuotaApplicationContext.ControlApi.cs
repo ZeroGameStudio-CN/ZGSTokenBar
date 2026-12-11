@@ -446,7 +446,7 @@ internal sealed partial class QuotaApplicationContext
             var scheduled = await InvokeOnUiAsync(() =>
             {
                 if (_quitting || !_settings.IsEnabled(ProviderKind.Codex)) return false;
-                _ = RefreshAsync(forceProviderRefresh: true, codexOnly: true, importsChanged: result.Changed > 0);
+                _ = RefreshAsync(forceProviderRefresh: true, codexOnly: true, importsChanged: result.Changed > 0, waitForGate: true);
                 return true;
             }, CancellationToken.None);
             return result with { RefreshRequested = scheduled };

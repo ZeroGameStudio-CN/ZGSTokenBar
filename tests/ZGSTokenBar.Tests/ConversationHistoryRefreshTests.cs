@@ -104,6 +104,8 @@ internal static class ConversationHistoryRefreshTests
         coalesced.RefreshConversations(throttled.Now.AddSeconds(70));
         if (throttled.Store.LoadCodexTokenUsageIndex().ConversationHistory.Any(t => t.TurnId == "t3"))
             throw new InvalidOperationException("Second window should defer disk commit until flush or interval.");
+        if (!coalesced.Snapshot(throttled.Now.AddSeconds(71))!.ConversationHistory.Any(t => t.TurnId == "t3"))
+            throw new InvalidOperationException("Snapshot must include deferred terminal conversation turns.");
         coalesced.FlushConversationHistory(throttled.Now.AddSeconds(75));
         if (!throttled.Store.LoadCodexTokenUsageIndex().ConversationHistory.Any(t => t.TurnId == "t3"))
             throw new InvalidOperationException("FlushConversationHistory must commit pending turns immediately.");

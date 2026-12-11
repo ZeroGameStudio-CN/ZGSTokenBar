@@ -264,6 +264,10 @@ internal static class DockPolicyTests
         var trayOnlyAgy = ProviderProcessActivity.FromProcessSnapshot(
             [new(305, 1, "Antigravity")], 100, new HashSet<int>());
         Check(trayOnlyAgy[UsageProviderIds.Antigravity] is false, "A background Antigravity process with no visible window is treated as idle.");
+        var unrelatedChildWindow = ProviderProcessActivity.FromProcessSnapshot(
+            [new(305, 1, "Antigravity"), new(309, 305, "chrome")], 100, new HashSet<int> { 309 });
+        Check(unrelatedChildWindow[UsageProviderIds.Antigravity] is false,
+            "A tray-hidden desktop app must not stay active solely because an unrelated child process owns a visible window.");
         var cliAgy = ProviderProcessActivity.FromProcessSnapshot(
             [new(306, 1, "agy")], 100, new HashSet<int>());
         Check(cliAgy[UsageProviderIds.Antigravity] is true, "Headless agy CLI counts as active without a desktop window.");
@@ -282,7 +286,7 @@ internal static class DockPolicyTests
             Directory.CreateDirectory(defaultDir);
             Directory.CreateDirectory(cockpitActiveDir);
             Directory.CreateDirectory(cockpitHiddenDir);
-            File.WriteAllText(Path.Combine(defaultDir, "app_storage.json"), """{"agy.onboarding.lastLoginUsername":"alpha@example.test"}""");
+            File.WriteAllText(Path.Combine(defaultDir, "app_storage.json"), """{"agy.onboarding.lastLoginUsername":"\"alpha@example.test\""}""");
             File.WriteAllText(Path.Combine(cockpitActiveDir, "app_storage.json"), """{"agy.onboarding.lastLoginUsername":"beta@example.test"}""");
             File.WriteAllText(Path.Combine(cockpitHiddenDir, "app_storage.json"), """{"agy.onboarding.lastLoginUsername":"gamma@example.test"}""");
 
@@ -315,6 +319,14 @@ internal static class DockPolicyTests
                 && activeAgy.Contains(alphaHash) && activeAgy.Contains(betaHash) && !activeAgy.Contains(gammaHash),
                 "Active Antigravity instance matching resolves visible default and Cockpit --user-data-dir accounts while excluding hidden instances.");
 
+            var unreadableOnly = AntigravityInstanceActivity.FromProcessSnapshot(
+                [new(100, 1, "ZGSTokenBar"), new(700, 1, "Antigravity")],
+                observerId: 100,
+                visibleWindowProcessIds: new HashSet<int> { 700 },
+                readCommandLine: _ => null,
+                defaultUserDataDirectory: defaultDir);
+            Check(unreadableOnly is { Count: 0 },
+                "A visible Antigravity process with an unreadable command line is not misattributed to the default profile directory.");
             var agyDef = ProviderCatalog.Find(UsageProviderIds.Antigravity)!;
             var now = DateTimeOffset.UtcNow;
             using var bar = Bar(96);

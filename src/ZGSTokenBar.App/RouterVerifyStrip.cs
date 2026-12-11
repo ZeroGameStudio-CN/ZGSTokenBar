@@ -219,7 +219,7 @@ internal sealed class RouterVerifyStrip : Control
 {
     private RouterVerifyOverviewModel _model = RouterVerifyOverviewModel.Empty;
     private RouterVisualPalette _palette = new(UiTokens.CardSurface);
-    private readonly List<(RectangleF Bounds, string Tooltip)> _regions = [];
+    private readonly List<(RectangleF Bounds, string? SlotId, string Tooltip)> _regions = [];
     private string _pointerTooltip = "";
     private int _hoveredRegion = -1;
 
@@ -246,8 +246,24 @@ internal sealed class RouterVerifyStrip : Control
 
     internal void Update(JsonElement? overview)
     {
+        var previousSlotId = _hoveredRegion >= 0 && _hoveredRegion < _regions.Count
+            ? _regions[_hoveredRegion].SlotId
+            : null;
         _model = RouterVerifyOverviewModel.Parse(overview);
         AccessibleDescription = _model.AccessibleSummary();
+        if (_model.Available && previousSlotId is not null
+            && IsHandleCreated && ClientRectangle.Contains(PointToClient(Cursor.Position)))
+        {
+            var matched = _model.Slots.FirstOrDefault(slot => string.Equals(slot.SlotId, previousSlotId, StringComparison.Ordinal));
+            if (matched is not null)
+            {
+                var updatedTooltip = RouterVerifyOverviewModel.SlotTooltip(matched);
+                _regions[_hoveredRegion] = _regions[_hoveredRegion] with { Tooltip = updatedTooltip };
+                UpdatePointerTooltip(updatedTooltip, regionChanged: false);
+                Invalidate();
+                return;
+            }
+        }
         _hoveredRegion = -1;
         UpdatePointerTooltip(_model.Available ? _model.SummaryTooltip() : "", regionChanged: false);
         Invalidate();
@@ -346,14 +362,14 @@ internal sealed class RouterVerifyStrip : Control
             if (cursor + pillW > slotMaxX) break;
             var rect = new RectangleF(cursor, pillY, pillW, pillH);
             UiPaint.Pill(g, rect, text, pillFont, RouterVerifyOverviewModel.PillAccent(slot), fill, s, dot: true);
-            _regions.Add((rect, RouterVerifyOverviewModel.SlotTooltip(slot)));
+            _regions.Add((rect, slot.SlotId, RouterVerifyOverviewModel.SlotTooltip(slot)));
             cursor += pillW + 5f * s;
         }
 
         if (right > kpiStart + 12f * s)
         {
             MonitorStripPaint.DrawKpiItems(g, kpiStart, right, 2f * s, Height - 4f * s, kpis, labelFont, valueFont, labelFont, s);
-            _regions.Add((new RectangleF(kpiStart, 0, right - kpiStart, Height), _model.SummaryTooltip()));
+            _regions.Add((new RectangleF(kpiStart, 0, right - kpiStart, Height), null, _model.SummaryTooltip()));
         }
     }
 }

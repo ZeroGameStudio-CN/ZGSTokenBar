@@ -82,6 +82,103 @@ internal static class CockpitImportTests
             Check(bar.ConfigureGlassOverflow(true) == ("expanded", 1) && VisibleCount() == 2, "+N reveals imported quota through the CLI action");
             Check(bar.ConfigureGlassOverflow(true).Mode == "expanded" && bar.ConfigureGlassOverflow(false).Mode == "collapsed",
                 "explicit CLI expansion and collapse are idempotent");
+            Check(bar.ConfigureGlassOverflow(true).Mode == "expanded", "re-expand before dropping overflow");
+            var singleOnlySnapshot = snapshot with { Cards = snapshot.Cards.Where(card => card.Active).ToArray() };
+            bar.SetSnapshot(singleOnlySnapshot, new Dictionary<string, QuotaPaceEstimate>());
+            Check(bar.ConfigureGlassOverflow(null) == ("collapsed", 0), "overflow reports collapsed once no hidden rings remain");
+
+            // Transient 5xx preserves cached quota for both all-idle tracked fetches and partial failures.
+            handler.FailIdleServerError = true;
+            var partialFailure = service.FetchAsync(default).GetAwaiter().GetResult();
+            var partialMerged = QuotaCoordinator.MergeResults([partialFailure], snapshot, DateTimeOffset.UtcNow);
+            Check(partialMerged.Cards.Count == 2 && partialMerged.Cards.All(card => card.Windows.Any(w => w.UsedPercent is not null)),
+                "partial transient failure preserves tracked account cached quota");
+            var idleOnlySnapshot = QuotaCoordinator.MergeResults([first], null, DateTimeOffset.UtcNow);
+            handler.FailAllServerError = true;
+            var allIdleFailure = new CodexQuotaService(http, absentCockpit, imports: store).FetchAsync(default).GetAwaiter().GetResult();
+            Check(!allIdleFailure.ReplaceCachedCards, "transient failure on idle tracked accounts does not wipe cached cards");
+            var allIdleMerged = QuotaCoordinator.MergeResults([allIdleFailure], idleOnlySnapshot, DateTimeOffset.UtcNow);
+            Check(allIdleMerged.Cards.Count == 2 && allIdleMerged.Cards.All(card => card.Windows.Any(w => w.UsedPercent is not null)),
+                "all-idle transient failure preserves tracked accounts' cached quota");
+            handler.FailIdleServerError = false;
+            handler.FailAllServerError = false;
+
+            // interactiveOnly refreshes only the registered interactive account and preserves tracked cached cards.
+            var beforeScopedCalls = handler.UsageRequests;
+            var scopedResult = service.FetchAsync(default, interactiveOnly: true).GetAwaiter().GetResult();
+            Check(handler.UsageRequests == beforeScopedCalls + 1 && scopedResult.PreserveTrackedCachedCards,
+                "interactiveOnly skips idle tracked accounts during 1-minute interactive polls");
+            var scopedMerged = QuotaCoordinator.MergeResults([scopedResult], snapshot, DateTimeOffset.UtcNow);
+            Check(scopedMerged.Cards.Count == 2, "interactiveOnly merge retains tracked cached accounts");
+
+            // Exhausted-provider backoff stays disabled when any Codex card lacks usage, and activates once all are exhausted.
+            var nowExhausted = DateTimeOffset.UtcNow;
+            var exhaustedCard = new QuotaCard("codex.ex1", ProviderKind.Codex, "Codex", "pro", "#10a37f", false,
+                [new QuotaWindow("5h", 100, nowExhausted.AddHours(2), TimeSpan.FromHours(5))])
+                { CapturedAt = nowExhausted.AddMinutes(-1), CodexImport = CodexImportState.Saved };
+            var pendingCard = exhaustedCard with { Key = "codex.ex2", Windows = [new QuotaWindow("5h", null, null, TimeSpan.FromHours(5))] };
+            Check(QuotaCoordinator.ShouldDeferProviderRefresh(new([exhaustedCard], [], nowExhausted), ProviderKind.Codex, nowExhausted, nowExhausted.AddMinutes(-1)),
+                "fully exhausted tracked Codex accounts defer refreshes");
+            Check(!QuotaCoordinator.ShouldDeferProviderRefresh(new([exhaustedCard, pendingCard], [], nowExhausted), ProviderKind.Codex, nowExhausted, nowExhausted.AddMinutes(-1)),
+                "unobserved tracked Codex account prevents exhausted refresh deferral");
+
+            // A Cockpit-linked row cannot be silently downgraded by a file import, while explicit sync upgrades a file import.
+            var cockpitKey = new byte[32];
+            System.Security.Cryptography.RandomNumberGenerator.Fill(cockpitKey);
+            var syncCockpit = Path.Combine(root, "sync-cockpit");
+            var syncAccountsDir = Path.Combine(syncCockpit, "codex_accounts");
+            Directory.CreateDirectory(syncAccountsDir);
+            var previousCockpitEnv = Environment.GetEnvironmentVariable("COCKPIT_TOOLS_DATA_DIR");
+            Environment.SetEnvironmentVariable("COCKPIT_TOOLS_DATA_DIR", syncCockpit);
+            try
+            {
+                File.WriteAllText(Path.Combine(syncCockpit, "secure-account-storage.key"), Convert.ToBase64String(cockpitKey));
+                File.WriteAllText(Path.Combine(syncCockpit, "codex_accounts.json"),
+                    """{"accounts":[{"id":"idle-row","plan_type":"pro"},{"id":"active-row","plan_type":"pro"}]}""");
+                void WriteEncrypted(string fileName, string rowId, string accountId, string token)
+                {
+                    var plain = JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        id = rowId, account_id = accountId, email = accountId + "@example.test", plan_type = "pro",
+                        tokens = new { access_token = token, id_token = "id", refresh_token = "rt" },
+                    });
+                    var nonce = new byte[12];
+                    var cipher = new byte[plain.Length];
+                    var tag = new byte[16];
+                    using var aes = new System.Security.Cryptography.AesGcm(cockpitKey, 16);
+                    aes.Encrypt(nonce, plain, cipher, tag);
+                    File.WriteAllText(Path.Combine(syncAccountsDir, fileName), JsonSerializer.Serialize(new
+                    {
+                        version = 1, kind = "codex", algorithm = "AES-256-GCM",
+                        nonce = Convert.ToBase64String(nonce), ciphertext = Convert.ToBase64String([.. cipher, .. tag]),
+                    }));
+                }
+                WriteEncrypted("idle.json", "idle-row", "idle", "cockpit-idle-token");
+                WriteEncrypted("active.json", "active-row", "active", "cockpit-active-token");
+                var upgraded = CodexAccountsCommands.Execute(data, new("sync", Ids: [CodexQuotaService.AccountSelector("active")]));
+                Check(upgraded.Changed == 1 && store.Read()["active"].CockpitLinked && store.Read()["active"].RefreshToken.Length == 0,
+                    "explicit sync upgrades an existing static file import to a Cockpit link");
+                var linkedDraft = new CockpitAccountImport(data);
+                linkedDraft.ReadCockpit();
+                File.WriteAllText(single, """{"tokens":{"account_id":"active","access_token":"static-override","refresh_token":"static-rt"}}""");
+                linkedDraft.ReadExports([single]);
+                Check(!linkedDraft.HasChanges(new HashSet<string> { "active", "idle" }),
+                    "loading a JSON backup matching an already-linked Cockpit account does not mark a downgrade change");
+                var blockedDowngrade = CodexAccountsCommands.Execute(data, new("import", [single], All: true));
+                Check(blockedDowngrade.Changed == 0 && store.Read()["active"].CockpitLinked,
+                    "CLI import never silently downgrades a Cockpit-linked account to a static refresh token");
+                handler.RejectActive = true;
+                var nativeRejected = new CodexQuotaService(http, syncCockpit, registry, (homes, _) => homes.ToHashSet(), store)
+                    .FetchAsync(default).GetAwaiter().GetResult();
+                var activeCard = nativeRejected.Cards.Single(card => card.CodexAccountSelector == CodexQuotaService.AccountSelector("active"));
+                Check(activeCard.CodexImport != CodexImportState.CockpitSignInRequired,
+                    "native auth.json 401 is not misreported as CockpitSignInRequired when the account is also Cockpit-linked");
+                handler.RejectActive = false;
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("COCKPIT_TOOLS_DATA_DIR", previousCockpitEnv);
+            }
             File.WriteAllText(exported, inputs);
             reopened.ReadExports([exported]);
             reopened.Save(["idle", "active"]);
@@ -118,6 +215,9 @@ internal static class CockpitImportTests
         internal int Rotations;
         internal int UsageRequests;
         internal bool RejectIdle;
+        internal bool RejectActive;
+        internal bool FailIdleServerError;
+        internal bool FailAllServerError;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -133,6 +233,8 @@ internal static class CockpitImportTests
             Interlocked.Increment(ref UsageRequests);
             var id = request.Headers.GetValues("ChatGPT-Account-Id").Single();
             var token = request.Headers.Authorization?.Parameter;
+            if (FailAllServerError || (id == "idle" && FailIdleServerError)) return new(HttpStatusCode.BadGateway);
+            if (id == "active" && RejectActive) return new(HttpStatusCode.Unauthorized);
             if (id == "idle" && (token != "fixture-new" || RejectIdle)) return new(HttpStatusCode.Unauthorized);
             Check(id == "idle" || id == "active" && token == "fixture-active", "correct credential for account");
             return Json(JsonSerializer.Serialize(new { plan_type = "pro", rate_limit = new { primary_window = new

@@ -60,7 +60,7 @@ public static class CodexAccountsCommands
                         ? "No supported subscription sign-ins were found in the local Cockpit account store."
                         : "The export contains no supported subscription sign-ins.");
                 cancellationToken.ThrowIfCancellationRequested();
-                if (selected.Length > 0) changed = adding ? draft.AddSelected(selected) : draft.RemoveSelected(selected);
+                if (selected.Length > 0) changed = adding ? draft.AddSelected(selected, upgradeToCockpitLink: request.Action == "sync") : draft.RemoveSelected(selected);
                 draft = new CockpitAccountImport(dataDirectory);
             }
 

@@ -15,12 +15,14 @@ namespace ZGSTokenBar.App;
 internal sealed partial class QuotaApplicationContext
 {
     private async Task RefreshAsync(bool userInitiated = false, bool forceProviderRefresh = false, bool codexOnly = false,
-        bool importsChanged = false)
+        bool importsChanged = false, bool waitForGate = false, bool codexInteractiveOnly = false)
     {
         if (userInitiated) _otherToolsModule.RequestRefresh();
-        if (!await _refreshGate.WaitAsync(importsChanged ? Timeout.Infinite : 0)) return;
+        var gateAcquired = false;
         try
         {
+            gateAcquired = await _refreshGate.WaitAsync(importsChanged || waitForGate ? Timeout.Infinite : 0, _shutdown.Token);
+            if (!gateAcquired) return;
             if (_store.SettingsReadPending)
             {
                 if (!_store.TryLoad(out var restored)) return;
@@ -45,7 +47,8 @@ internal sealed partial class QuotaApplicationContext
                     _shutdown.Token,
                     allowClaudeOAuthRefresh: userInitiated,
                     forceProviderRefresh: userInitiated || forceProviderRefresh || codexOnly,
-                    activeProviders: activeProviders),
+                    activeProviders: activeProviders,
+                    codexInteractiveOnly: codexInteractiveOnly),
                 _shutdown.Token);
             if (_shutdown.IsCancellationRequested || _bar.IsDisposed) return;
             if (activeProviders.Contains(ProviderKind.Codex)) ObserveCodexQuotaHealth(activeCandidate);
@@ -64,7 +67,7 @@ internal sealed partial class QuotaApplicationContext
             var paceChanged = !stabilization.ConfirmationRequired
                 && _quotaPaceTracker.Observe(next, observedAt);
             var codexQuotaTokenCapacityChanged = !stabilization.ConfirmationRequired
-                && _activeProviders.Contains(ProviderKind.Codex)
+                && activeProviders.Contains(ProviderKind.Codex)
                 && _codexQuotaTokenTracker.Merge(
                     CodexQuotaTokenObservations(next, observedAt),
                     observedAt);
@@ -76,7 +79,7 @@ internal sealed partial class QuotaApplicationContext
                 EnqueueStateSave("codex-quota-token-history", () => _store.SaveCodexQuotaTokenHistory(exportedTokens));
             }
             if (!stabilization.ConfirmationRequired
-                && _activeProviders.Contains(ProviderKind.Codex)
+                && activeProviders.Contains(ProviderKind.Codex)
                 && _planChanges.Observe(next.CodexPlanObservations, out var planStructuralChange))
             {
                 var tick = Environment.TickCount64;
@@ -93,7 +96,7 @@ internal sealed partial class QuotaApplicationContext
                 }
             }
             if (!stabilization.ConfirmationRequired
-                && _activeProviders.Contains(ProviderKind.Codex))
+                && activeProviders.Contains(ProviderKind.Codex))
             {
                 // Refresh the non-persistent Profile activity reference even when
                 // the lifetime counter itself did not advance.
@@ -134,8 +137,11 @@ internal sealed partial class QuotaApplicationContext
         }
         finally
         {
-            if (!_bar.IsDisposed) _bar.SetRefreshing(false);
-            _refreshGate.Release();
+            if (gateAcquired)
+            {
+                if (!_bar.IsDisposed) _bar.SetRefreshing(false);
+                _refreshGate.Release();
+            }
         }
     }
 
@@ -156,12 +162,14 @@ internal sealed partial class QuotaApplicationContext
                 () => TimeSpan.FromMinutes(1),
                 async () =>
                 {
-                    var latest = _snapshot.Cards.Where(card => card.Provider == ProviderKind.Codex && !card.IsService)
+                    var codexCards = _snapshot.Cards.Where(card => card.Provider == ProviderKind.Codex && !card.IsService).ToArray();
+                    var activeCards = codexCards.Where(card => card.Active).ToArray();
+                    var latest = (activeCards.Length > 0 ? activeCards : codexCards)
                         .Select(card => card.CapturedAt).Where(at => at is not null).Max();
                     if (_activeProviders.Contains(ProviderKind.Codex)
                         && CodexQuotaService.HasRegisteredInteractiveHomes()
                         && (latest is null || DateTimeOffset.UtcNow - latest >= TimeSpan.FromSeconds(45)))
-                        await RefreshAsync(codexOnly: true).ConfigureAwait(true);
+                        await RefreshAsync(codexOnly: true, codexInteractiveOnly: true).ConfigureAwait(true);
                     return true;
                 });
             _refreshScheduler.Add("external-provider-tokens",

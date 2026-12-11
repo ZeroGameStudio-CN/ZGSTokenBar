@@ -16,11 +16,18 @@ public sealed partial class RouterMonitorClient : IDisposable
         { BaseAddress = Address, Timeout = TimeSpan.FromSeconds(15) };
     }
 
-    public async Task<JsonElement> ReadAsync(string route, CancellationToken cancellationToken = default)
+    private static readonly TimeSpan VerifyOverviewTimeout = TimeSpan.FromSeconds(2);
+
+    public Task<JsonElement> ReadAsync(string route, CancellationToken cancellationToken = default)
+    {
+        var history = route == "api/history" || route.StartsWith("api/history?", StringComparison.Ordinal);
+        return ReadAsync(route, TimeSpan.FromSeconds(history ? 12 : 8), history, cancellationToken);
+    }
+
+    private async Task<JsonElement> ReadAsync(string route, TimeSpan timeout, bool history, CancellationToken cancellationToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var history = route == "api/history" || route.StartsWith("api/history?", StringComparison.Ordinal);
-        deadline.CancelAfter(TimeSpan.FromSeconds(history ? 12 : 8));
+        deadline.CancelAfter(timeout);
         cancellationToken = deadline.Token;
         if (!route.StartsWith("api/", StringComparison.Ordinal) && route != "health")
             throw new ArgumentException("Use a fixed monitor route.", nameof(route));
@@ -45,11 +52,11 @@ public sealed partial class RouterMonitorClient : IDisposable
     {
         try
         {
-            var payload = await ReadAsync("api/verify/overview", cancellationToken).ConfigureAwait(false);
+            var payload = await ReadAsync("api/verify/overview", VerifyOverviewTimeout, history: false, cancellationToken).ConfigureAwait(false);
             return payload.ValueKind == JsonValueKind.Object ? payload : null;
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested
-            && error is HttpRequestException or TaskCanceledException or JsonException or InvalidDataException or IOException)
+            && error is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException or IOException)
         {
             return null;
         }
@@ -76,10 +83,21 @@ public sealed partial class RouterMonitorClient : IDisposable
         if (selected.ValueKind == JsonValueKind.Undefined) selected = projects.EnumerateArray().FirstOrDefault();
         if (selected.ValueKind == JsonValueKind.Undefined) throw new InvalidDataException("No registered projects.");
         var key = RouterJson.Text(selected, "key");
+        using var verifyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var viewTask = ProjectViewAsync(key, cancellationToken);
-        var verifyTask = supportsVerify ? TryReadVerifyOverviewAsync(cancellationToken) : Task.FromResult<JsonElement?>(null);
-        await Task.WhenAll(viewTask, verifyTask).ConfigureAwait(false);
-        var view = await viewTask.ConfigureAwait(false);
+        var verifyTask = supportsVerify ? TryReadVerifyOverviewAsync(verifyCts.Token) : Task.FromResult<JsonElement?>(null);
+        JsonElement view;
+        try
+        {
+            view = await viewTask.ConfigureAwait(false);
+        }
+        catch
+        {
+            verifyCts.Cancel();
+            try { await verifyTask.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            throw;
+        }
         var verify = await verifyTask.ConfigureAwait(false);
         var snapshot = new RouterSnapshot(RouterJson.Text(health, "instanceId"), key, projects, view, DateTimeOffset.UtcNow)
         {

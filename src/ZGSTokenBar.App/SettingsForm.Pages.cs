@@ -149,7 +149,7 @@ internal sealed partial class SettingsForm
         if (_syncCockpitAccounts is not { } sync) return;
         button.Enabled = false;
         row.SetRuntime(_text.IsChinese ? "正在同步本机账号…" : "Syncing local accounts…");
-        string status;
+        var status = _text.IsChinese ? "同步失败，请重试" : "Sync failed. Try again.";
         try
         {
             var result = await sync();
@@ -167,9 +167,18 @@ internal sealed partial class SettingsForm
         {
             status = _text.IsChinese ? "同步已取消" : "Sync canceled";
         }
-        if (row.IsDisposed) return;
-        row.SetRuntime(status);
-        button.Enabled = true;
+        catch (Exception e)
+        {
+            AppDiagnostics.Record("cockpit-sync", e);
+        }
+        finally
+        {
+            if (!row.IsDisposed)
+            {
+                row.SetRuntime(status);
+                if (!button.IsDisposed) button.Enabled = true;
+            }
+        }
     }
 
     private SettingsPage AddPage(string key, string title)

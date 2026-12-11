@@ -25,8 +25,10 @@ public sealed class CockpitAccountSync
     private const int PageSize = 12;
     private static readonly TimeSpan MaxQuotaAge = TimeSpan.FromHours(24);
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan PartialRetryInterval = TimeSpan.FromSeconds(30);
 
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Dictionary<(string Platform, string AccountId), DateTimeOffset> _lastAccountRefresh = [];
     private readonly Func<IReadOnlyList<string>, CancellationToken, Task<string?>> _run;
     private readonly string _path;
     private CockpitSavedAccounts? _saved;
@@ -67,6 +69,7 @@ public sealed class CockpitAccountSync
             var current = Keys(next);
             token.ThrowIfCancellationRequested();
             Save(next);
+            _lastAccountRefresh.Clear();
             _nextRefresh = now + RefreshInterval;
             return Describe(next, null, 0, now) with
             {
@@ -88,35 +91,77 @@ public sealed class CockpitAccountSync
             _nextRefresh = now + RefreshInterval;
             var changed = false;
             var groups = saved.Platforms.ToArray();
+            var completedAll = true;
             for (var index = 0; index < groups.Length; index++)
             {
                 var group = groups[index];
                 if (UsageParsers.CockpitUsageProvider(group.Id) is not { } provider || !enabled(provider)) continue;
                 var existing = group.Accounts.ToDictionary(account => account.Id, StringComparer.Ordinal);
-                var roster = await TryReadAccountRosterAsync(group.Id, token).ConfigureAwait(false);
+                CockpitSavedAccount Seed(CockpitSavedAccount candidate) => existing.TryGetValue(candidate.Id, out var prior)
+                    ? prior with
+                    {
+                        Label = candidate.Label,
+                        IdentityHash = candidate.IdentityHash,
+                        NameHash = candidate.NameHash,
+                        Plan = candidate.Plan,
+                    }
+                    : candidate;
+
+                CockpitSavedAccount[]? roster;
+                try
+                {
+                    roster = await TryReadAccountRosterAsync(group.Id, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    completedAll = false;
+                    break;
+                }
                 var sourceAccounts = roster ?? group.Accounts;
                 var updatedAccounts = new CockpitSavedAccount[sourceAccounts.Length];
-                for (var accountIndex = 0; accountIndex < sourceAccounts.Length; accountIndex++)
+                var accountIndex = 0;
+                try
                 {
-                    var candidate = sourceAccounts[accountIndex];
-                    var seed = existing.TryGetValue(candidate.Id, out var prior)
-                        ? prior with
+                    for (; accountIndex < sourceAccounts.Length; accountIndex++)
+                    {
+                        var candidate = sourceAccounts[accountIndex];
+                        var seed = Seed(candidate);
+                        var key = (group.Id, candidate.Id);
+                        if (_lastAccountRefresh.TryGetValue(key, out var checkedAt)
+                            && checkedAt <= now
+                            && now - checkedAt < RefreshInterval)
                         {
-                            Label = candidate.Label,
-                            IdentityHash = candidate.IdentityHash,
-                            NameHash = candidate.NameHash,
-                            Plan = candidate.Plan,
+                            updatedAccounts[accountIndex] = seed;
+                            continue;
                         }
-                        : candidate;
-                    var updated = await ReadQuotaAsync(group.Id, seed, token).ConfigureAwait(false);
-                    // A missing reply leaves this account's last observation in place until it expires.
-                    updatedAccounts[accountIndex] = updated ?? seed;
+                        var updated = await ReadQuotaAsync(group.Id, seed, token).ConfigureAwait(false);
+                        _lastAccountRefresh[key] = now;
+                        // A missing reply leaves this account's last observation in place until it expires.
+                        updatedAccounts[accountIndex] = updated ?? seed;
+                    }
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    for (var remaining = accountIndex; remaining < sourceAccounts.Length; remaining++)
+                        updatedAccounts[remaining] = Seed(sourceAccounts[remaining]);
+                    completedAll = false;
                 }
                 if (!AccountsEqual(group.Accounts, updatedAccounts))
                 {
                     groups[index] = group with { Accounts = updatedAccounts };
                     changed = true;
                 }
+                if (!completedAll) break;
+            }
+            if (!completedAll)
+            {
+                _nextRefresh = now + PartialRetryInterval;
+                if (changed)
+                {
+                    try { Save(saved with { Platforms = groups }); }
+                    catch (CockpitAccountsException) { }
+                }
+                token.ThrowIfCancellationRequested();
             }
             if (!changed) return false;
             token.ThrowIfCancellationRequested();
@@ -248,11 +293,18 @@ public sealed class CockpitAccountSync
             || root.StringProperty("accountId") != account.Id || root.ObjectProperty("quota") is not { } quota) return null;
         var status = quota.StringProperty("status");
         var sampledAt = UsageParsers.CockpitQuotaTimestamp(quota);
-        var usage = status == "available" && quota.ObjectProperty("data") is { } data
-            ? UsageParsers.ParseCockpitUsage(platform, data) : null;
+        var data = quota.ObjectProperty("data");
+        var usage = status == "available" && data is { } payload
+            ? UsageParsers.ParseCockpitUsage(platform, payload) : null;
+        var summaryStale = data is { } raw
+            && raw.TryGetProperty("summaryStale", out var staleFlag)
+            && staleFlag.ValueKind == JsonValueKind.True;
+        var normalizedStatus = status == "available" && UsageParsers.CockpitUsageProvider(platform) is not null && usage is null
+            ? (summaryStale ? "stale" : "unavailable")
+            : status is "available" or "stale" or "failed" ? status : "unavailable";
         return account with
         {
-            QuotaStatus = status is "available" or "stale" or "failed" ? status : "unavailable",
+            QuotaStatus = normalizedStatus,
             SampledAt = sampledAt,
             Windows = usage?.Windows.Take(8).ToArray() ?? [],
             Credits = usage?.Credits,

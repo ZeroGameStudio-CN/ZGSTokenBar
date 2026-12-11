@@ -264,7 +264,15 @@ public sealed class ClaudeQuotaService
         {
             if (string.IsNullOrWhiteSpace(credential.Path)) return null;
             using var refreshGate = await CredentialSupport.TryAcquireRefreshGateAsync(credential.Path, cancellationToken);
-            if (refreshGate is null) return ReadCredential();
+            if (refreshGate is null)
+            {
+                var reloaded = ReadCredential();
+                return reloaded is not null
+                    && (!string.Equals(reloaded.AccessToken, credential.AccessToken, StringComparison.Ordinal)
+                        || !string.Equals(reloaded.RefreshToken, credential.RefreshToken, StringComparison.Ordinal))
+                    ? reloaded
+                    : null;
+            }
             var latest = ReadCredential();
             if (latest is null) return null;
             if (!string.Equals(latest.AccessToken, credential.AccessToken, StringComparison.Ordinal)
@@ -282,7 +290,7 @@ public sealed class ClaudeQuotaService
                 }),
             };
             request.Headers.UserAgent.ParseAdd("claude-code/1.0");
-            using var response = await _httpClient.SendAsync(request, cancellationToken);
+            using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             if (!response.IsSuccessStatusCode) return null;
             var json = await CredentialSupport.ReadResponseWithGraceAsync(response.Content);
             var refreshed = JsonNode.Parse(json)?.AsObject();

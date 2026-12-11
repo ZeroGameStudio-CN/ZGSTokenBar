@@ -13,6 +13,8 @@ if (!['all', 'tests', 'package'].includes(mode)) {
 }
 const runTests = mode === 'all' || mode === 'tests';
 const runPackage = mode === 'all' || mode === 'package';
+const smokeCaptures = process.argv.includes('--smoke')
+  || (mode === 'tests' && !process.argv.includes('--full-captures'));
 
 const buildProps = readFileSync('Directory.Build.props', 'utf8');
 const productVersion = buildProps.match(/<ZGSTokenBarVersion>([^<]+)<\/ZGSTokenBarVersion>/)?.[1]?.trim();
@@ -187,7 +189,7 @@ try {
       const secondarySuites = [
         ['dotnet', [...testsRunPrefix, '--', '--settings-layout-regressions']],
         ['dotnet', [...testsRunPrefix, '--', '--native-window-lifecycle']],
-        ['dotnet', [...testsRunPrefix, '--', '--taskbar-mini-captures', captureOutput, '--smoke']],
+        ['dotnet', [...testsRunPrefix, '--', '--taskbar-mini-captures', captureOutput, ...(smokeCaptures ? ['--smoke'] : [])]],
       ];
       if (runPackage) {
         const pluginSha256 = createHash('sha256').update(readFileSync(pluginPackage)).digest('hex');

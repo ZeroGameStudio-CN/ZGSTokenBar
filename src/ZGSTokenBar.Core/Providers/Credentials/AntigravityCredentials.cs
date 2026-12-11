@@ -64,9 +64,7 @@ public static partial class UsageAccountDirectory
                     && appDocument.RootElement.TryGetProperty("agy.onboarding.lastLoginUsername", out var value)
                     && value.ValueKind == JsonValueKind.String)
                 {
-                    var email = value.GetString()?.Trim();
-                    // The app stores some values JSON-encoded a second time ("\"name@example.com\"").
-                    if (email is { Length: > 1 } && email[0] == '"' && email[^1] == '"') email = email[1..^1].Trim();
+                    var email = AntigravityInstanceActivity.NormalizeStoredEmail(value.GetString());
                     if (IsValidEmail(email))
                     {
                         appStorageCandidate = (email!, SafeLastWriteUtc(appStoragePath));

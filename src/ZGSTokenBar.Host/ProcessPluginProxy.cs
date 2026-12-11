@@ -237,10 +237,7 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         TimeSpan timeout,
         CancellationToken cancellationToken)
     {
-        var process = _process;
-        var standardInput = _standardInput;
-        var standardOutput = _standardOutput;
-        if (process is null || standardInput is null || standardOutput is null)
+        if (_process is null || _standardInput is null || _standardOutput is null)
             throw new HostCommandException("plugin_disabled", "Plugin process is not running.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
@@ -248,6 +245,11 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
         var requestMayHaveBeenWritten = false;
         try
         {
+            var process = _process;
+            var standardInput = _standardInput;
+            var standardOutput = _standardOutput;
+            if (process is null || standardInput is null || standardOutput is null)
+                throw new HostCommandException("plugin_disabled", "Plugin process is not running.");
             if (process.HasExited)
             {
                 throw new HostCommandException("internal", "Plugin process exited.");
@@ -318,6 +320,10 @@ public sealed class ProcessPluginProxy : IZgsPlugin, IDataSource, ICommandContri
                 await StopProcessAsync();
             }
             throw;
+        }
+        catch (ObjectDisposedException) when (_process is null || _standardInput is null || _standardOutput is null)
+        {
+            throw new HostCommandException("plugin_disabled", "Plugin process is not running.");
         }
         catch (Exception exception) when (
             exception is IOException or InvalidDataException or JsonException or EndOfStreamException)

@@ -343,6 +343,7 @@ public sealed record ProviderResult(
     public IReadOnlyList<CodexQuotaTokenCounter> CodexQuotaTokenCounters { get; init; } = [];
     public IReadOnlyList<CodexPlanObservation> CodexPlanObservations { get; init; } = [];
     public bool ReplaceCachedCards { get; init; }
+    public bool PreserveTrackedCachedCards { get; init; }
 }
 
 public static class BarLayoutMath

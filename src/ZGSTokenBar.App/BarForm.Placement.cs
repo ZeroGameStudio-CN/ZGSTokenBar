@@ -185,7 +185,7 @@ internal sealed partial class BarForm
                     }
                 }
             }
-            if (!rowCandidate && !crowdedInRow && _embedRequested && !_glassExpanded && returnSeat is null
+            if (!rowCandidate && !crowdedInRow && _embedRequested
                 && (reason is "layout-unavailable" or "waiting-for-space"))
             {
                 // A transient recheck is not a request to switch to a desktop overlay.
@@ -266,7 +266,7 @@ internal sealed partial class BarForm
                     : remote ? "overlay:remote-session" : "overlay:embed-unavailable";
             }
             _lastPlacedRow = inRow ? track : null;
-            if (inRow && !_glassExpanded) _overflowReturnSeat = null;
+            if (!_glassExpanded) _overflowReturnSeat = null;
             _adjacentTaskbarTrack = inRow ? null : track;
             _adjacentTaskbarAnchor = anchor;
             if (EmbeddedInTaskbar && !wasEmbedded && wasVisible) RepushLayeredFrame();

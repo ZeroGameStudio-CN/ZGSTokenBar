@@ -131,6 +131,12 @@ internal abstract class UiCardPopoverForm : Form
 
     protected void StopEntrance() => _entranceTimer.Stop();
 
+    protected void StopMotion()
+    {
+        _entranceTimer.Stop();
+        _exitTimer?.Stop();
+    }
+
     protected void HideWithMotion()
     {
         StopEntrance();

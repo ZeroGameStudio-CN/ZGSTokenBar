@@ -75,13 +75,21 @@ internal sealed class CodexImportDialog : Form
         try
         {
             var count = await Task.Run(_draft.ReadCockpit);
+            if (IsDisposed || Disposing) return;
             ReloadChoices(selected);
             _status.Text = count == 0 ? T("本机 Cockpit 中没有可同步的 Codex 订阅账号。", "No Codex subscription accounts were found in the local Cockpit library.")
                 : T($"找到 {count} 个本机 Cockpit 账号。", $"Found {count} local Cockpit accounts.");
         }
         catch (Exception e) when (IsImportError(e))
         {
-            _status.Text = T("无法读取本机 Cockpit 账号。", "Could not read local Cockpit accounts.");
+            if (!IsDisposed && !Disposing)
+                _status.Text = T("无法读取本机 Cockpit 账号。", "Could not read local Cockpit accounts.");
+        }
+        catch (Exception e)
+        {
+            AppDiagnostics.Record("codex-import", e);
+            if (!IsDisposed && !Disposing)
+                _status.Text = T("无法读取本机 Cockpit 账号。", "Could not read local Cockpit accounts.");
         }
         finally { SetBusy(false); }
     }
@@ -114,6 +122,7 @@ internal sealed class CodexImportDialog : Form
         try
         {
             var skipped = await Task.Run(() => _draft.ReadExports(files));
+            if (IsDisposed || Disposing) return;
             ReloadChoices(selected);
             _status.Text = skipped == 0
                 ? T("勾选要保留的账号，然后保存。", "Check the accounts to keep, then save.")
@@ -121,8 +130,15 @@ internal sealed class CodexImportDialog : Form
         }
         catch (Exception e) when (IsImportError(e))
         {
-            _status.Text = T("无法读取这批文件。请选择 Cockpit 导出的 Codex 账号 JSON（总计最多 32 MB）。",
-                "Could not read these files. Choose Codex JSON exported by Cockpit (up to 32 MB total).");
+            if (!IsDisposed && !Disposing)
+                _status.Text = T("无法读取这批文件。请选择 Cockpit 导出的 Codex 账号 JSON（总计最多 32 MB）。",
+                    "Could not read these files. Choose Codex JSON exported by Cockpit (up to 32 MB total).");
+        }
+        catch (Exception e)
+        {
+            AppDiagnostics.Record("codex-import", e);
+            if (!IsDisposed && !Disposing)
+                _status.Text = T("无法读取这批文件，请重试。", "Could not read these files. Please try again.");
         }
         finally { SetBusy(false); }
     }
@@ -131,18 +147,29 @@ internal sealed class CodexImportDialog : Form
     {
         var selected = Selected();
         SetBusy(true);
+        var saved = false;
         try
         {
             await Task.Run(() => _draft.Save(selected));
-            SetBusy(false);
-            DialogResult = DialogResult.OK;
+            saved = true;
         }
         catch (Exception e) when (IsImportError(e))
         {
-            SetBusy(false);
-            _status.Text = T("保存失败。每次最多保留 64 个账号，请检查数量和数据目录后重试。",
-                "Could not save. Check the data folder and the 64-account limit, then retry.");
+            if (!IsDisposed && !Disposing)
+                _status.Text = T("保存失败。每次最多保留 64 个账号，请检查数量和数据目录后重试。",
+                    "Could not save. Check the data folder and the 64-account limit, then retry.");
         }
+        catch (Exception e)
+        {
+            AppDiagnostics.Record("codex-import", e);
+            if (!IsDisposed && !Disposing)
+                _status.Text = T("保存失败，请重试。", "Could not save. Please try again.");
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+        if (saved && !IsDisposed && !Disposing) DialogResult = DialogResult.OK;
     }
 
     internal static bool IsImportError(Exception e) => e is IOException or JsonException or CryptographicException
@@ -151,6 +178,7 @@ internal sealed class CodexImportDialog : Form
     private void SetBusy(bool busy)
     {
         _busy = busy;
+        if (IsDisposed || Disposing) return;
         UseWaitCursor = busy;
         _files.Enabled = _accounts.Enabled = _cancel.Enabled = !busy;
         _save.Enabled = !busy && _draft.HasChanges(Selected());

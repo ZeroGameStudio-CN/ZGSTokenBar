@@ -25,7 +25,9 @@ internal static class CredentialSupport
         string? newRefresh)
     {
         if (!string.Equals(diskRefresh, expectedRefresh, StringComparison.Ordinal)) return false;
-        if (!string.Equals(diskAccess, expectedAccess, StringComparison.Ordinal) && newRefresh is null) return false;
+        var rotatedRefresh = !string.IsNullOrEmpty(newRefresh)
+            && !string.Equals(newRefresh, expectedRefresh, StringComparison.Ordinal);
+        if (!string.Equals(diskAccess, expectedAccess, StringComparison.Ordinal) && !rotatedRefresh) return false;
         return true;
     }
 
@@ -97,9 +99,9 @@ internal static class CredentialSupport
                 result = AtomicUpdate(path, update);
                 return true;
             }
-            catch (IOException) when (attempt < totalAttempts - 1)
+            catch (IOException)
             {
-                Thread.Sleep(50 * (attempt + 1));
+                if (attempt < totalAttempts - 1) Thread.Sleep(50 * (attempt + 1));
             }
         }
         result = default!;

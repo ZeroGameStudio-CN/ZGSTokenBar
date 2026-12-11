@@ -28,7 +28,8 @@ public sealed class QuotaCoordinator : IDisposable
         CancellationToken cancellationToken = default,
         bool allowClaudeOAuthRefresh = false,
         bool forceProviderRefresh = false,
-        IReadOnlySet<ProviderKind>? activeProviders = null)
+        IReadOnlySet<ProviderKind>? activeProviders = null,
+        bool codexInteractiveOnly = false)
     {
         var tasks = new List<Task<ProviderResult>>();
         var now = DateTimeOffset.UtcNow;
@@ -41,8 +42,11 @@ public sealed class QuotaCoordinator : IDisposable
                 // The slow exhausted cadence only applies after this process has fetched the
                 // provider once: a restart always reads live quota instead of trusting the cache's
                 // sample time (which kept a restarted bar on 30-minute-old Codex data).
+                var hasUnobservedImports = provider == ProviderKind.Codex
+                    && _imports.Exists
+                    && previous?.Cards.Any(card => card.Provider == ProviderKind.Codex && card.CodexImport is not null) != true;
                 deferred = !forceProviderRefresh
-                    && (provider != ProviderKind.Codex || !_imports.Exists)
+                    && !hasUnobservedImports
                     && _lastProviderAttemptAt.TryGetValue(provider, out var lastAttempt)
                     && ShouldDeferProviderRefresh(
                         previous,
@@ -73,7 +77,7 @@ public sealed class QuotaCoordinator : IDisposable
         if (settings.IsEnabled(ProviderKind.Codex)
             && (activeProviders is null || activeProviders.Contains(ProviderKind.Codex)))
         {
-            AddProviderTask(ProviderKind.Codex, () => _codex.FetchAsync(cancellationToken));
+            AddProviderTask(ProviderKind.Codex, () => _codex.FetchAsync(cancellationToken, interactiveOnly: codexInteractiveOnly));
         }
         var results = await Task.WhenAll(tasks);
         return MergeResults(results, previous, now);
@@ -235,9 +239,28 @@ public sealed class QuotaCoordinator : IDisposable
             }
             if (liveCards.Length > 0)
             {
-                cards.AddRange(providerCards.Select(card => card.CapturedAt is null
-                    ? card with { CapturedAt = now }
-                    : card));
+                var freshPrevious = result.Provider == ProviderKind.Codex
+                    ? FreshPreviousCodexCards(previous, now)
+                    : [];
+                foreach (var card in providerCards)
+                {
+                    if (!HasUsage(card)
+                        && card.CodexImport == CodexImportState.Saved
+                        && FindMatchingCachedCard(freshPrevious, card) is { } cached)
+                    {
+                        cards.Add(cached);
+                        continue;
+                    }
+                    cards.Add(card.CapturedAt is null ? card with { CapturedAt = now } : card);
+                }
+                if (result.PreserveTrackedCachedCards)
+                {
+                    foreach (var cached in freshPrevious)
+                    {
+                        if (cached.CodexImport is not null && !providerCards.Any(current => SameCachedCodexCard(cached, current)))
+                            cards.Add(cached);
+                    }
+                }
                 cards.AddRange(serviceCards.Select(card => card.CapturedAt is null
                     ? card with { CapturedAt = now }
                     : card));
@@ -250,21 +273,15 @@ public sealed class QuotaCoordinator : IDisposable
                     .Select(card => KeepActiveExhaustedWindows(card, now))
                     .Where(HasUsage)
                     .ToArray() ?? []
-                : previous?.Cards
-                    .Where(card => card.Provider == result.Provider && HasUsage(card))
-                    .Where(card => !providerCards.Any(current => current.Key == card.Key
+                : FreshPreviousCodexCards(previous, now, result.Provider)
+                    .Where(card => !providerCards.Any(current => SameCachedCodexCard(card, current)
                             && current.CodexImport is CodexImportState.SignInRequired or CodexImportState.CockpitSignInRequired)
-                        && (card.CodexImport is null || providerCards.Any(current => current.Key == card.Key)))
-                    .Select(card => card.CapturedAt is null
-                        ? card with { CapturedAt = previous.CapturedAt }
-                        : card)
-                    .Where(card => IsFresh(card.CapturedAt, now))
-                    .Select(card => RemoveResetWindows(card, now))
-                    .Where(HasUsage)
-                    .ToArray() ?? [];
+                        && (card.CodexImport is null || result.PreserveTrackedCachedCards
+                            || providerCards.Any(current => SameCachedCodexCard(card, current))))
+                    .ToArray();
             cards.AddRange(cachedCards.Length > 0
                 ? cachedCards.Concat(providerCards.Where(card => card.CodexImport is not null
-                    && !cachedCards.Any(cached => cached.Key == card.Key)))
+                    && !cachedCards.Any(cached => SameCachedCodexCard(cached, card))))
                 : result.Cards.Select(card => card with { CapturedAt = now }));
             if (cachedCards.Length > 0)
             {
@@ -294,6 +311,26 @@ public sealed class QuotaCoordinator : IDisposable
         return snapshot;
     }
 
+    private static QuotaCard[] FreshPreviousCodexCards(
+        QuotaSnapshot? previous,
+        DateTimeOffset now,
+        ProviderKind provider = ProviderKind.Codex) =>
+        previous?.Cards
+            .Where(card => card.Provider == provider && HasUsage(card))
+            .Select(card => card.CapturedAt is null ? card with { CapturedAt = previous.CapturedAt } : card)
+            .Where(card => IsFresh(card.CapturedAt, now))
+            .Select(card => RemoveResetWindows(card, now))
+            .Where(HasUsage)
+            .ToArray() ?? [];
+
+    private static QuotaCard? FindMatchingCachedCard(QuotaCard[] cachedCards, QuotaCard current) =>
+        cachedCards.FirstOrDefault(cached => SameCachedCodexCard(cached, current));
+
+    private static bool SameCachedCodexCard(QuotaCard left, QuotaCard right) =>
+        string.Equals(left.Key, right.Key, StringComparison.Ordinal)
+        || !string.IsNullOrWhiteSpace(left.CodexAccountSelector)
+            && string.Equals(left.CodexAccountSelector, right.CodexAccountSelector, StringComparison.Ordinal);
+
     private static bool HasUsage(QuotaCard card) => card.Windows.Any(window => window.UsedPercent is not null);
 
     internal static bool ShouldDeferProviderRefresh(
@@ -302,6 +339,11 @@ public sealed class QuotaCoordinator : IDisposable
         DateTimeOffset now,
         DateTimeOffset? lastAttemptAt = null)
     {
+        if (provider == ProviderKind.Codex
+            && snapshot?.Cards.Any(card => card.Provider == ProviderKind.Codex && !card.IsService && !HasUsage(card)) == true)
+        {
+            return false;
+        }
         var cards = snapshot?.Cards
             .Where(card => card.Provider == provider && HasUsage(card))
             .ToArray() ?? [];

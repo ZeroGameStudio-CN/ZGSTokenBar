@@ -85,7 +85,17 @@ public sealed class CodexTokenUsageLedger
         {
             if (_pending is null && _store.TryLoadCodexTokenUsageIndex(out var index))
                 _summary = new CodexTokenUsageReader(index).Snapshot(now);
-            return _summary is null ? null : _titles.Apply(_summary, _homes(), default, _recentSessionPaths);
+            if (_summary is null) return null;
+            var effective = _deferredConversationTurns.Count > 0
+                ? _summary with
+                {
+                    ConversationHistory = MergeConversationHistory(
+                        _summary.ConversationHistory,
+                        _deferredConversationTurns.Values.ToArray(),
+                        now),
+                }
+                : _summary;
+            return _titles.Apply(effective, _homes(), default, _recentSessionPaths);
         }
     }
 
@@ -278,17 +288,22 @@ public sealed class CodexTokenUsageLedger
         // pending saves and due retention still merge the latest index under lock.
         // This runs every second; the cheap check avoids rebuilding the 500-turn history.
         if (!_conversationHistoryDirty && HistoryAlreadyHolds(summary.ConversationHistory, completed, now)) return summary;
-        var mergedLocal = MergeConversationHistory(summary.ConversationHistory, completed, now);
+        var localUpdates = _deferredConversationTurns.Count > 0
+            ? _deferredConversationTurns.Values.Concat(completed).ToArray()
+            : completed;
+        var mergedLocal = MergeConversationHistory(summary.ConversationHistory, localUpdates, now);
         if (!_conversationHistoryDirty && HistoryEquals(summary.ConversationHistory, mergedLocal))
             return summary;
 
         foreach (var turn in completed)
             _deferredConversationTurns[TurnKey(turn)] = turn;
 
+        var elapsed = now - _lastConversationPersistAt;
         if (!forcePersist
             && _conversationPersistInterval > TimeSpan.Zero
             && _lastConversationPersistAt != default
-            && now - _lastConversationPersistAt < _conversationPersistInterval)
+            && elapsed >= TimeSpan.Zero
+            && elapsed < _conversationPersistInterval)
         {
             _conversationHistoryDirty = true;
             return summary with { ConversationHistory = mergedLocal };
@@ -317,7 +332,7 @@ public sealed class CodexTokenUsageLedger
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             _conversationHistoryDirty = true;
-            return summary;
+            return summary with { ConversationHistory = mergedLocal };
         }
     }
 

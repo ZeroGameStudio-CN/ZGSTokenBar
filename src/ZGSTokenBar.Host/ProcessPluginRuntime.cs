@@ -233,14 +233,14 @@ internal sealed class WindowsJobObject : IDisposable
         var security = new SecurityAttributes
         {
             Length = Marshal.SizeOf<SecurityAttributes>(),
-            InheritHandle = 1,
+            InheritHandle = 0,
         };
         if (!CreatePipe(out readHandle, out writeHandle, ref security, 0))
         {
             throw new Win32Exception(Marshal.GetLastWin32Error());
         }
-        var parentEnd = inheritReadEnd ? writeHandle : readHandle;
-        if (!SetHandleInformation(parentEnd, HandleFlagInherit, 0))
+        var childEnd = inheritReadEnd ? readHandle : writeHandle;
+        if (!SetHandleInformation(childEnd, HandleFlagInherit, HandleFlagInherit))
         {
             var error = Marshal.GetLastWin32Error();
             CloseIfOpen(ref readHandle);

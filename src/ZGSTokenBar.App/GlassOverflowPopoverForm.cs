@@ -28,6 +28,7 @@ internal sealed class GlassOverflowPopoverForm : UiCardPopoverForm
     private int _columns;
     private int _rows;
     private int _hoveredIndex = -1;
+    private int _pressedIndex = -1;
     private bool _chinese;
     private float _logicalBodyWidth = MinLogicalWidth;
     private float _logicalBodyHeight = PadTop + HeaderHeight + PadBottom;
@@ -83,6 +84,7 @@ internal sealed class GlassOverflowPopoverForm : UiCardPopoverForm
         _entries = entries.ToArray();
         _chinese = chinese;
         _hoveredIndex = -1;
+        _pressedIndex = -1;
         UiScale = Math.Max(1f, scale);
         AccessibleName = chinese ? "隐藏的账号" : "Hidden accounts";
         var area = Screen.FromRectangle(anchorScreen).WorkingArea;
@@ -97,10 +99,11 @@ internal sealed class GlassOverflowPopoverForm : UiCardPopoverForm
     public void HidePopover(bool immediate = false)
     {
         _hoveredIndex = -1;
+        _pressedIndex = -1;
         Cursor = Cursors.Default;
         if (immediate)
         {
-            StopEntrance();
+            StopMotion();
             Opacity = 1;
             if (Visible) Hide();
             return;
@@ -159,9 +162,21 @@ internal sealed class GlassOverflowPopoverForm : UiCardPopoverForm
         Invalidate();
     }
 
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (IsClosing || e.Button != MouseButtons.Left)
+        {
+            _pressedIndex = -1;
+            return;
+        }
+        _pressedIndex = HitTest(e.Location);
+    }
+
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
+        _pressedIndex = -1;
         if (_hoveredIndex < 0) return;
         _hoveredIndex = -1;
         Cursor = Cursors.Default;
@@ -171,9 +186,11 @@ internal sealed class GlassOverflowPopoverForm : UiCardPopoverForm
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
-        if (e.Button != MouseButtons.Left) return;
+        var pressed = _pressedIndex;
+        _pressedIndex = -1;
+        if (IsClosing || e.Button != MouseButtons.Left || pressed < 0) return;
         var hit = HitTest(e.Location);
-        if (hit < 0 || hit >= _entries.Length) return;
+        if (hit != pressed || hit >= _entries.Length) return;
         ItemSelected?.Invoke(_entries[hit].Id);
     }
 

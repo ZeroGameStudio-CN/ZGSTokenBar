@@ -74,9 +74,10 @@ internal static partial class CliApplication
 
     private static async Task<int> RouterCommandAsync(string[] commandArgs, CliArguments options)
     {
-        var action = Subcommand(commandArgs, "show");
-        if (action is "help" or "h" or "?")
+        var action = commandArgs.Length == 0 ? "show" : commandArgs[0].ToLowerInvariant();
+        if (action is "help" or "--help" or "-h" or "h" or "?")
         {
+            if (commandArgs.Length > 1) return CliOutput.Invalid(options.Json, "router help", "Unexpected help arguments.");
             const string usage = "router show|hide|verify";
             return CliOutput.Result(
                 options.Json,
@@ -84,9 +85,14 @@ internal static partial class CliApplication
                 JsonSerializer.SerializeToElement(new CliHelp("ZGSTokenBar Router", [usage]), CliJsonContext.Default.CliHelp),
                 usage);
         }
+        if (action.StartsWith('-'))
+            return CliOutput.Invalid(options.Json, "router", "Unknown router option. Use router show|hide|verify.");
         if (action == "verify")
-            return await RouterVerifyCommandAsync(options);
-        if (action is not ("show" or "hide")) return CliOutput.Unknown("router " + action, options.Json);
+            return commandArgs.Length == 1
+                ? await RouterVerifyCommandAsync(options)
+                : CliOutput.Invalid(options.Json, "router verify", "router verify takes no arguments.");
+        if (action is not ("show" or "hide") || commandArgs.Length > 1)
+            return CliOutput.Unknown("router " + action, options.Json);
         using var parameters = JsonDocument.Parse(action == "show" ? "{\"visible\":true}" : "{\"visible\":false}");
         return await UnaryAsync("router " + action, "ui.router.setVisible", parameters.RootElement.Clone(), options);
     }
@@ -123,7 +129,7 @@ internal static partial class CliApplication
             CliOutput.Write(options.Json, "router verify", null, new("router_verify_unavailable", error.UserMessage, true));
             return 3;
         }
-        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or JsonException or InvalidDataException or IOException)
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException or IOException)
         {
             CliOutput.Write(options.Json, "router verify", null, new("router_monitor_unavailable", "Router monitor at 127.0.0.1:18761 is unavailable.", true));
             return 3;
@@ -347,7 +353,8 @@ internal static partial class CliApplication
 
     private static async Task<int> MiniCommandAsync(string[] commandArgs, CliArguments options)
     {
-        if (Subcommand(commandArgs, "status") == "tiers") return await MiniTiersAsync(commandArgs[1..], options);
+        if (commandArgs.Length > 0 && string.Equals(commandArgs[0], "tiers", StringComparison.OrdinalIgnoreCase))
+            return await MiniTiersAsync(commandArgs[1..], options);
         if (options.Profile == "headless")
         {
             CliOutput.Write(options.Json, "mini", null,

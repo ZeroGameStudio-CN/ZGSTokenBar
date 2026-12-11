@@ -26,21 +26,7 @@ internal static class AntigravityInstanceActivity
         foreach (var process in processes)
             byId.TryAdd(process.ProcessId, process);
 
-        HashSet<int>? visibleTrees = null;
-        if (visibleWindowProcessIds is not null)
-        {
-            visibleTrees = new HashSet<int>();
-            foreach (var pid in visibleWindowProcessIds)
-            {
-                var current = pid;
-                var guard = 0;
-                while (current != 0 && guard++ < 64 && visibleTrees.Add(current))
-                {
-                    if (!byId.TryGetValue(current, out var entry)) break;
-                    current = entry.ParentProcessId;
-                }
-            }
-        }
+        var visibleTrees = ProviderProcessActivity.CollectVisibleProcessTree(byId, visibleWindowProcessIds);
 
         var defaultDir = defaultUserDataDirectory
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Antigravity");
@@ -62,8 +48,9 @@ internal static class AntigravityInstanceActivity
             if (visibleTrees is not null && !visibleTrees.Contains(process.ProcessId)) continue;
 
             var commandLine = commandLineReader(process.ProcessId);
-            if (!string.IsNullOrWhiteSpace(commandLine)
-                && commandLine.Contains("--type=", StringComparison.OrdinalIgnoreCase))
+            // Skip exited or inaccessible processes rather than misattributing a custom profile to defaultDir.
+            if (string.IsNullOrWhiteSpace(commandLine)
+                || commandLine.Contains("--type=", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -155,7 +142,7 @@ internal static class AntigravityInstanceActivity
                 return null;
             }
 
-            var email = value.GetString()?.Trim();
+            var email = NormalizeStoredEmail(value.GetString());
             return email is { Length: > 0 } && email.Contains('@')
                 ? AppSettingsStore.HashUsageIdentity(email)
                 : null;
@@ -164,5 +151,13 @@ internal static class AntigravityInstanceActivity
         {
             return null;
         }
+    }
+
+    internal static string? NormalizeStoredEmail(string? raw)
+    {
+        var email = raw?.Trim();
+        // The app stores some values JSON-encoded a second time ("\"name@example.com\"").
+        if (email is { Length: > 1 } && email[0] == '"' && email[^1] == '"') email = email[1..^1].Trim();
+        return email;
     }
 }

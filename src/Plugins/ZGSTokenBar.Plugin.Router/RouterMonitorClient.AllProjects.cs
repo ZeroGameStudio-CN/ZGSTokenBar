@@ -33,11 +33,22 @@ public sealed partial class RouterMonitorClient
         // This poll's project catalog already covers idle direct queues. Keep
         // individual reads for work, handoff, active external windows, and incomplete catalog metadata.
         var projectsToRead = projects.EnumerateArray().Where(ProjectNeedsViewRead).ToArray();
+        using var verifyCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         var viewsTask = MapProjectsAsync(projectsToRead, async row =>
             (Project: row, View: await ProjectViewAsync(RouterJson.Text(row, "key"), token).ConfigureAwait(false)), token);
-        var verifyTask = supportsVerify ? TryReadVerifyOverviewAsync(token) : Task.FromResult<JsonElement?>(null);
-        await Task.WhenAll(viewsTask, verifyTask).ConfigureAwait(false);
-        var views = await viewsTask.ConfigureAwait(false);
+        var verifyTask = supportsVerify ? TryReadVerifyOverviewAsync(verifyCts.Token) : Task.FromResult<JsonElement?>(null);
+        (JsonElement Project, JsonElement View)[] views;
+        try
+        {
+            views = await viewsTask.ConfigureAwait(false);
+        }
+        catch
+        {
+            verifyCts.Cancel();
+            try { await verifyTask.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            throw;
+        }
         var verify = await verifyTask.ConfigureAwait(false);
         var active = views.Where(row => RouterJson.IsHex(RouterJson.Text(row.View, "requestId"), 32)
                 || HasActiveEditorWindow(row.View))

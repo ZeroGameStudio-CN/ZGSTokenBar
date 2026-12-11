@@ -60,21 +60,7 @@ public static class ProviderProcessActivity
             foreach (var process in processes)
                 byId.TryAdd(process.ProcessId, process);
 
-            HashSet<int>? visibleTrees = null;
-            if (visibleWindowProcessIds is not null)
-            {
-                visibleTrees = new HashSet<int>();
-                foreach (var pid in visibleWindowProcessIds)
-                {
-                    var current = pid;
-                    var guard = 0;
-                    while (current != 0 && guard++ < 64 && visibleTrees.Add(current))
-                    {
-                        if (!byId.TryGetValue(current, out var entry)) break;
-                        current = entry.ParentProcessId;
-                    }
-                }
-            }
+            var visibleTrees = CollectVisibleProcessTree(byId, visibleWindowProcessIds);
 
             foreach (var process in processes)
             {
@@ -104,6 +90,33 @@ public static class ProviderProcessActivity
             }
             return false;
         }, StringComparer.Ordinal);
+    }
+
+    internal static HashSet<int>? CollectVisibleProcessTree(
+        IReadOnlyDictionary<int, CockpitCodexInstanceActivity.ProcessEntry> byId,
+        IReadOnlySet<int>? visibleWindowProcessIds)
+    {
+        if (visibleWindowProcessIds is null) return null;
+        var visibleTrees = new HashSet<int>();
+        foreach (var pid in visibleWindowProcessIds)
+        {
+            var ownerName = byId.TryGetValue(pid, out var root) ? root.ProcessName : null;
+            var current = pid;
+            var guard = 0;
+            while (current != 0 && guard++ < 64)
+            {
+                if (!byId.TryGetValue(current, out var entry))
+                {
+                    visibleTrees.Add(current);
+                    break;
+                }
+                if (ownerName is not null && !string.Equals(entry.ProcessName, ownerName, StringComparison.OrdinalIgnoreCase))
+                    break;
+                if (!visibleTrees.Add(current)) break;
+                current = entry.ParentProcessId;
+            }
+        }
+        return visibleTrees;
     }
 
     internal static bool TryReadVisibleWindowProcessIds(out IReadOnlySet<int> processIds)

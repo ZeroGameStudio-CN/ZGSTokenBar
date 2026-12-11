@@ -176,7 +176,9 @@ function Get-PluginSourceFingerprint([string] $RepoRoot) {
   foreach ($extra in @(
     (Join-Path $RepoRoot 'Directory.Build.props'),
     (Join-Path $RepoRoot 'global.json'),
-    (Join-Path $RepoRoot 'scripts\build-ai-gateway-observer-plugin.ps1')
+    (Join-Path $RepoRoot 'scripts\build-ai-gateway-observer-plugin.ps1'),
+    (Join-Path $RepoRoot 'src\Shared\ProcessFrameProtocol.cs'),
+    (Join-Path $RepoRoot 'src\ZGSTokenBar.App\Assets\deepseek-whale-icon.png')
   )) {
     if (Test-Path -LiteralPath $extra -PathType Leaf) { $files.Add($extra) }
   }
@@ -213,10 +215,19 @@ if ([string]::IsNullOrWhiteSpace($BundledPluginPackagePath)) {
     $cachedShaPath = "$cachedPackagePath.sha256"
   }
   if ($cachedPackagePath -and (Test-Path -LiteralPath $cachedPackagePath -PathType Leaf) -and (Test-Path -LiteralPath $cachedShaPath -PathType Leaf)) {
-    $expectedCachedSha = (Get-Content -Raw -LiteralPath $cachedShaPath).Trim()
-    if ([string]::Equals((Get-Sha256 $cachedPackagePath), $expectedCachedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
-      Copy-Item -LiteralPath $cachedPackagePath -Destination $bundledPluginPackage
-    } else {
+    try {
+      $expectedCachedSha = (Get-Content -Raw -LiteralPath $cachedShaPath).Trim()
+      if ([string]::Equals((Get-Sha256 $cachedPackagePath), $expectedCachedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -LiteralPath $cachedPackagePath -Destination $bundledPluginPackage -Force
+        if (-not [string]::Equals((Get-Sha256 $bundledPluginPackage), $expectedCachedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
+          Remove-Item -LiteralPath $bundledPluginPackage -Force -ErrorAction SilentlyContinue
+          $cachedPackagePath = $null
+        }
+      } else {
+        $cachedPackagePath = $null
+      }
+    } catch {
+      Remove-Item -LiteralPath $bundledPluginPackage -Force -ErrorAction SilentlyContinue
       $cachedPackagePath = $null
     }
   }
@@ -226,11 +237,20 @@ if ([string]::IsNullOrWhiteSpace($BundledPluginPackagePath)) {
       exit $LASTEXITCODE
     }
     if ($cachedPackagePath) {
-      New-Item -ItemType Directory -Path (Split-Path $cachedPackagePath) -Force | Out-Null
       $tempCacheCopy = "$cachedPackagePath.$([Guid]::NewGuid().ToString('N')).tmp"
-      Copy-Item -LiteralPath $bundledPluginPackage -Destination $tempCacheCopy
-      Move-Item -LiteralPath $tempCacheCopy -Destination $cachedPackagePath -Force
-      [System.IO.File]::WriteAllText($cachedShaPath, (Get-Sha256 $bundledPluginPackage), [System.Text.UTF8Encoding]::new($false))
+      $tempShaCopy = "$cachedShaPath.$([Guid]::NewGuid().ToString('N')).tmp"
+      try {
+        New-Item -ItemType Directory -Path (Split-Path $cachedPackagePath) -Force | Out-Null
+        $builtSha = Get-Sha256 $bundledPluginPackage
+        Copy-Item -LiteralPath $bundledPluginPackage -Destination $tempCacheCopy -Force
+        [System.IO.File]::WriteAllText($tempShaCopy, $builtSha, [System.Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tempCacheCopy -Destination $cachedPackagePath -Force
+        Move-Item -LiteralPath $tempShaCopy -Destination $cachedShaPath -Force
+      } catch {
+        # Cache population is best-effort; ignore contention with concurrent local builds.
+      } finally {
+        Remove-Item -LiteralPath $tempCacheCopy, $tempShaCopy -Force -ErrorAction SilentlyContinue
+      }
     }
   }
 } else {
@@ -270,8 +290,8 @@ try {
     }
   }
   foreach ($result in $publishResults) {
-    if ($result.ExitCode -ne 0) {
-      exit $result.ExitCode
+    if ($null -eq $result.ExitCode -or $result.ExitCode -ne 0) {
+      exit ($result.ExitCode ?? 1)
     }
   }
 

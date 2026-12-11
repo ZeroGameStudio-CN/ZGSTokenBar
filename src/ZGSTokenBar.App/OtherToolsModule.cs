@@ -268,7 +268,11 @@ internal sealed class OtherToolsModule : IDisposable
             if (await _cockpitAccounts.RefreshCachedQuotasAsync(enabled, now, timeout.Token).ConfigureAwait(false) && !_disposed)
                 Publish();
         }
-        catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            AppDiagnostics.RecordMonitorFailure("usage-board", "cockpit", "", "timeout");
+            if (!_disposed) Publish();
+        }
         catch (CockpitAccountsException error)
         {
             AppDiagnostics.RecordMonitorFailure("usage-board", "cockpit", "", error.Code);

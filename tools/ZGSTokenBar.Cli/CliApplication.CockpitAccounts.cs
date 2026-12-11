@@ -8,10 +8,12 @@ internal static partial class CliApplication
 {
     private static async Task<int> CockpitAccountsCommandAsync(string[] args, CliArguments options)
     {
-        var action = Subcommand(args, "help");
-        var command = "cockpit-accounts " + action;
-        if ((action is "help" or "--help" or "-h") && args.Length <= 1)
+        var action = args.Length == 0 ? "help" : args[0].ToLowerInvariant();
+        var command = "cockpit-accounts " + (action is "--help" or "-h" ? "help" : action);
+        if (action is "help" or "--help" or "-h")
         {
+            if (args.Length > 1)
+                return CliOutput.Invalid(options.Json, command, "Unexpected help arguments.");
             string[] commands = ["cockpit-accounts sync", "cockpit-accounts list [--platform <id>] [--offset <n>]"];
             return CliOutput.Result(options.Json, command,
                 JsonSerializer.SerializeToElement(commands, CliJsonContext.Default.StringArray),
@@ -19,6 +21,8 @@ internal static partial class CliApplication
                 "Sync reads the local Cockpit account libraries and saved quota. List reads the last saved sync.");
         }
 
+        if (action.StartsWith('-'))
+            return CliOutput.Invalid(options.Json, "cockpit-accounts", "Unknown option. See cockpit-accounts help.");
         if (action is not ("sync" or "list")) return CliOutput.Unknown(command, options.Json);
         string? platform = null;
         int? offset = null;

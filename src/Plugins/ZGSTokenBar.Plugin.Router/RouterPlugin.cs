@@ -94,9 +94,10 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
             phaseLabel = "状态未确认";
         }
         catch (RouterCompatibilityException error) { _seen = true; state = "接口待更新"; detail = error.Message; }
-        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         { _seen = true; state = "响应超时"; detail = "监视响应超时，原任务继续运行。"; iconState = "unknown"; phaseLabel = "状态未确认"; }
-        catch (Exception error) when (error is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException or InvalidDataException)
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested
+            && error is HttpRequestException or System.Text.Json.JsonException or InvalidDataException)
         { state = "连接中断"; detail = "状态未确认，原任务继续运行。"; }
         ContributionSummaryItem[] summary =
         [
