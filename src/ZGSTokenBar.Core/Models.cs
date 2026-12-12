@@ -525,7 +525,15 @@ public static class TaskbarMiniPopoverMath
         Size bodySize,
         int tailSize,
         int gap,
-        Rectangle workingArea)
+        Rectangle workingArea) => Place(anchor, bodySize, tailSize, gap, workingArea, Rectangle.Empty);
+
+    public static TaskbarMiniPopoverPlacement Place(
+        Rectangle anchor,
+        Size bodySize,
+        int tailSize,
+        int gap,
+        Rectangle workingArea,
+        Rectangle pinnedBounds)
     {
         if (anchor.Width <= 0 || anchor.Height <= 0) throw new ArgumentOutOfRangeException(nameof(anchor));
         if (bodySize.Width <= 0 || bodySize.Height <= 0) throw new ArgumentOutOfRangeException(nameof(bodySize));
@@ -553,31 +561,38 @@ public static class TaskbarMiniPopoverMath
 
         int x;
         int y;
-        int tailOffset;
         switch (side)
         {
             case PopoverTailSide.Top:
                 x = ClampCoordinate(anchorCenterX - windowSize.Width / 2, workingArea.Left, workingArea.Right - windowSize.Width);
                 y = ClampCoordinate(anchor.Bottom + gap, workingArea.Top, workingArea.Bottom - windowSize.Height);
-                tailOffset = ClampTail(anchorCenterX - x, windowSize.Width, tailSize);
                 break;
             case PopoverTailSide.Right:
                 x = ClampCoordinate(anchor.Left - gap - windowSize.Width, workingArea.Left, workingArea.Right - windowSize.Width);
                 y = ClampCoordinate(anchorCenterY - windowSize.Height / 2, workingArea.Top, workingArea.Bottom - windowSize.Height);
-                tailOffset = ClampTail(anchorCenterY - y, windowSize.Height, tailSize);
                 break;
             case PopoverTailSide.Left:
                 x = ClampCoordinate(anchor.Right + gap, workingArea.Left, workingArea.Right - windowSize.Width);
                 y = ClampCoordinate(anchorCenterY - windowSize.Height / 2, workingArea.Top, workingArea.Bottom - windowSize.Height);
-                tailOffset = ClampTail(anchorCenterY - y, windowSize.Height, tailSize);
                 break;
             default:
                 x = ClampCoordinate(anchorCenterX - windowSize.Width / 2, workingArea.Left, workingArea.Right - windowSize.Width);
                 y = ClampCoordinate(anchor.Top - gap - windowSize.Height, workingArea.Top, workingArea.Bottom - windowSize.Height);
-                tailOffset = ClampTail(anchorCenterX - x, windowSize.Width, tailSize);
                 break;
         }
 
+        // A changing dock counter can shift the icon under a pinned panel. Move only
+        // the pointer while it can still reach that icon along the same edge.
+        if (pinnedBounds.Size == windowSize && workingArea.Contains(pinnedBounds))
+        {
+            if (verticalTail && pinnedBounds.Y == y && anchorCenterX >= pinnedBounds.Left && anchorCenterX < pinnedBounds.Right)
+                x = pinnedBounds.X;
+            if (!verticalTail && pinnedBounds.X == x && anchorCenterY >= pinnedBounds.Top && anchorCenterY < pinnedBounds.Bottom)
+                y = pinnedBounds.Y;
+        }
+        var tailOffset = verticalTail
+            ? ClampTail(anchorCenterX - x, windowSize.Width, tailSize)
+            : ClampTail(anchorCenterY - y, windowSize.Height, tailSize);
         return new TaskbarMiniPopoverPlacement(new Point(x, y), windowSize, side, tailOffset);
     }
 

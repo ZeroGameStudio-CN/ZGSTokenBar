@@ -22,10 +22,8 @@ internal static class IsolatedAcceptance
     {
         var artifacts = Path.GetFullPath(artifactsDirectory);
         Directory.CreateDirectory(artifacts);
-        var dataRoot = Path.Combine(
-            Path.GetTempPath(),
-            $"zgstokenbar-acceptance-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dataRoot);
+        var directory = new AcceptanceDirectory("acceptance");
+        var dataRoot = directory.Root;
         var checks = new List<AcceptanceCheck>();
         var outputFiles = new List<string>();
         var stage = "host";
@@ -331,30 +329,11 @@ internal static class IsolatedAcceptance
         }
         finally
         {
-            var deleted = false;
-            for (var attempt = 0; attempt < 25; attempt++)
+            try
             {
-                try
-                {
-                    if (!Directory.Exists(dataRoot))
-                    {
-                        deleted = true;
-                        break;
-                    }
-                    Directory.Delete(dataRoot, recursive: true);
-                    deleted = true;
-                    break;
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < 24)
-                {
-                    await Task.Delay(100, CancellationToken.None);
-                }
-                catch
-                {
-                    break;
-                }
+                await directory.RemoveAsync();
             }
-            if (!deleted && Directory.Exists(dataRoot))
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 checks.Add(new("isolation.cleanup", false, "temporary data root could not be removed"));
             }

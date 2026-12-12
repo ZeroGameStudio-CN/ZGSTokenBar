@@ -19,15 +19,13 @@ internal partial class Program
 
     static void TestAiGatewayPluginPackage(string packagePath, string sha256)
     {
-        var dataRoot = Path.Combine(
-            Path.GetTempPath(),
-            $"zgstokenbar-deepseek-harness-package-{Guid.NewGuid():N}");
+        var directory = new ZGSTokenBar.AcceptanceDirectory("deepseek-harness-package");
+        var dataRoot = directory.Root;
         var harnessHome = Path.Combine(dataRoot, "empty-harness");
         var originalDshHome = Environment.GetEnvironmentVariable("DSH_HOME");
-        Directory.CreateDirectory(dataRoot);
-        Directory.CreateDirectory(harnessHome);
         try
         {
+            Directory.CreateDirectory(harnessHome);
             using (var archive = System.IO.Compression.ZipFile.OpenRead(packagePath))
             {
                 Equal(
@@ -102,7 +100,7 @@ internal partial class Program
         finally
         {
             Environment.SetEnvironmentVariable("DSH_HOME", originalDshHome);
-            if (Directory.Exists(dataRoot)) Directory.Delete(dataRoot, recursive: true);
+            directory.RemoveAsync().GetAwaiter().GetResult();
         }
     }
 }

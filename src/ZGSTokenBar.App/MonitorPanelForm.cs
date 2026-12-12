@@ -253,8 +253,9 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
             _appliedScale = _popoverScale;
             _appliedTheme = theme;
         }
+        var pinnedBounds = Visible && pinned && _workingArea == area ? Bounds : Rectangle.Empty;
         _workingArea = area;
-        PlacePanel(anchor, area, ClampedSize(area));
+        PlacePanel(anchor, area, ClampedSize(area), pinnedBounds);
     }
 
     private Size ClampedSize(Rectangle area)
@@ -273,11 +274,11 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
         if (next != _bodySize) PlacePanel(_hoverAnchor, _workingArea, next);
     }
 
-    private void PlacePanel(Rectangle anchor, Rectangle area, Size body)
+    private void PlacePanel(Rectangle anchor, Rectangle area, Size body, Rectangle pinnedBounds = default)
     {
         _bodySize = body;
         var tail = (int)(8 * _popoverScale);
-        var placement = TaskbarMiniPopoverMath.Place(anchor, _bodySize, tail, (int)(3 * _popoverScale), area);
+        var placement = TaskbarMiniPopoverMath.Place(anchor, _bodySize, tail, (int)(3 * _popoverScale), area, pinnedBounds);
         _tailSide = placement.TailSide; _tailOffset = placement.TailOffset;
         var shapeChanged = _appliedWindowSize != placement.WindowSize || _appliedTailSide != _tailSide;
         if (shapeChanged)

@@ -314,6 +314,8 @@ internal static partial class RouterModuleTests
                 $"The primary project filters the records without navigating away ({scale}x, {form.FreshnessText}, selected={primary.Selected}, filter={back.Visible}, board={board.Visible})");
             Pump(form.SetDetailsAsync(true));
             CheckDetailGeometry(form, controls, queue, history);
+            form.ConfigureFor(new Rectangle(area.X + 464, area.Bottom, 48, 44), true, scale, theme, area);
+            Check(form.Bounds == bounds && geometryChanges == 0, "Pinned details survive a live dock icon shift");
             Pump(form.SetDetailsAsync(false));
             var beforeFilter = form.Bounds;
             Pump(form.InspectVerifySlotAsync(board.Model.Slots[1]));

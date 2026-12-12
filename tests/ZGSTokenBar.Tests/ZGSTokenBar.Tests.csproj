@@ -17,6 +17,7 @@
     <Compile Include="Program.Assertions.cs" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="..\..\src\Shared\AcceptanceDirectory.cs" Link="AcceptanceDirectory.cs" />
     <ProjectReference Include="..\..\src\ProcessPlugins\ZGSTokenBar.Plugin.AiGatewayObserver\ZGSTokenBar.Plugin.AiGatewayObserver.csproj" />
     <ProjectReference Include="..\..\src\ZGSTokenBar.Host\ZGSTokenBar.Host.csproj" />
     <ProjectReference Include="..\..\src\ZGSTokenBar.PluginSdk\ZGSTokenBar.PluginSdk.csproj" />

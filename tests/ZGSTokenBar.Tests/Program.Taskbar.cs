@@ -895,6 +895,15 @@ internal partial class Program
             new Rectangle(0, 0, 1920, 1040));
         Equal(PopoverTailSide.Bottom, bottom.TailSide, "bottom taskbar bubble points down");
         Equal(new Point(660, 730), bottom.Location, "bottom taskbar bubble opens above its capsule");
+        var pinned = new Rectangle(bottom.Location, bottom.WindowSize);
+        var shifted = TaskbarMiniPopoverMath.Place(new Rectangle(864, 1040, 200, 40), body, 16, 6,
+            new Rectangle(0, 0, 1920, 1040), pinned);
+        Equal(bottom.Location, shifted.Location, "a 64px counter shift retains the pinned panel");
+        Equal(bottom.TailOffset + 64, shifted.TailOffset, "the pointer follows the moving counter");
+        var distant = new Rectangle(1400, 1040, 200, 40);
+        var area = new Rectangle(0, 0, 1920, 1040);
+        Equal(TaskbarMiniPopoverMath.Place(distant, body, 16, 6, area),
+            TaskbarMiniPopoverMath.Place(distant, body, 16, 6, area, pinned), "a distant anchor resumes normal placement");
         Equal(new Size(480, 304), bottom.WindowSize, "bottom taskbar bubble includes tail height");
 
         var top = TaskbarMiniPopoverMath.Place(
@@ -914,6 +923,10 @@ internal partial class Program
             new Rectangle(80, 0, 1840, 1080));
         Equal(PopoverTailSide.Left, left.TailSide, "left taskbar bubble points left");
         Equal(new Point(86, 356), left.Location, "left taskbar bubble opens inside the work area");
+        var movedDown = TaskbarMiniPopoverMath.Place(new Rectangle(0, 464, 80, 200), body, 16, 6,
+            new Rectangle(80, 0, 1840, 1080), new Rectangle(left.Location, left.WindowSize));
+        Equal(left.Location, movedDown.Location, "side taskbar retains a pinned panel");
+        Equal(left.TailOffset + 64, movedDown.TailOffset, "a side pointer follows vertical changes");
 
         var right = TaskbarMiniPopoverMath.Place(
             new Rectangle(1840, 400, 80, 200),

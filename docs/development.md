@@ -229,7 +229,9 @@ stays in the record dialog.
 Wheel gestures page the table under the pointer in Details. High-resolution
 partial deltas accumulate. At page boundaries no extra request is made.
 The standard hover is 624 by 532 logical pixels. Idle and disconnected hovers
-are shorter. Pinning retains one viewport for browsing. Small desktops use a
+are shorter. Pinning retains one viewport for browsing. When a dock counter changes width,
+the pointer follows the icon along the panel edge without moving the panel.
+Moving the icon beyond that edge or changing work areas restores normal placement. Small desktops use a
 quarter-step scale that fits the tables. Empty queues yield space to history.
 The bar defaults to the compact icon; the existing expand
 control reveals project/phase/elapsed metadata. Router text uses an 11-pixel
