@@ -150,6 +150,7 @@ internal sealed record RouterVerifyOverviewModel(
                 ActiveSubmission: boundSub));
         }
 
+        slots.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.SlotId, b.SlotId));
         return new(
             Available: true,
             DaemonPid: daemonPid,
@@ -250,62 +251,21 @@ internal sealed record RouterVerifyOverviewModel(
         return string.IsNullOrEmpty(leaf) ? path : leaf;
     }
 
-    internal static (string Primary, string Secondary, Color PrimaryColor, Color SecondaryColor) SlotInlineSummary(RouterVerifySlotView slot)
+    internal static string SlotCaption(RouterVerifySlotView slot) => slot.State switch
     {
-        switch (slot.State)
-        {
-            case "leased" when slot.ActiveSubmission is { } sub:
-                return (sub.DisplayName, $"{PhaseDisplay(sub.Phase)} · {sub.FileCount} 文件", UiTokens.TextStrong, PillAccent(slot));
-            case "leased":
-                return (
-                    slot.LeaseOwnerLabel.Length > 0 ? slot.LeaseOwnerLabel : "槽位租用中",
-                    slot.LeaseSubmissionId.Length > 0
-                        ? "租约 " + slot.LeaseSubmissionId[..Math.Min(8, slot.LeaseSubmissionId.Length)]
-                        : "执行中",
-                    UiTokens.TextStrong,
-                    UiTokens.Info);
-            case "reclaiming":
-                return (
-                    "清理回收工作区中",
-                    slot.LoadedChangeset is { } rcs ? $"cs:{rcs.ToString(CultureInfo.InvariantCulture)}" : "回收中",
-                    UiTokens.Warning,
-                    UiTokens.TextSecondary);
-            case "dirty_blocked":
-                if (slot.DirtySample.Count > 0)
-                {
-                    var leaf = PathLeaf(slot.DirtySample[0]);
-                    var count = Math.Max(slot.PendingCount, slot.DirtySample.Count);
-                    return (
-                        count > 1 ? $"{leaf} 等 {count} 项未清" : $"{leaf} 未清",
-                        "已拦截保护",
-                        UiTokens.TextStrong,
-                        UiTokens.Negative);
-                }
-                return (
-                    slot.PendingCount > 0 ? $"{slot.PendingCount} 项未清改动" : "存在未预期改动",
-                    "已拦截保护",
-                    UiTokens.TextStrong,
-                    UiTokens.Negative);
-            case "clean" when IsStandby(slot):
-                return ("按需待机", "未启动 Editor", UiTokens.TextSecondary, UiTokens.Muted);
-            case "clean":
-            {
-                var ram = slot.EditorRamMb is { } mb ? $"{mb / 1024d:0.0} GB" : "";
-                var runs = slot.EditorPid is not null ? $"已跑 {slot.EditorRunsSinceRestart} 轮" : "";
-                var detail = string.Join(" · ", new[] { ram, runs }.Where(t => t.Length > 0));
-                if (detail.Length == 0) detail = ModeDisplay(slot.EditorMode);
-                return (
-                    slot.EditorModeActive == "batchmode" ? "热待命 · 后台常驻" : "空闲待命",
-                    detail,
-                    UiTokens.Text,
-                    UiTokens.Muted);
-            }
-            case "offline":
-                return ("槽位离线", slot.LastError.Length > 0 ? slot.LastError : "未就绪", UiTokens.Muted, UiTokens.Muted);
-            default:
-                return (slot.State, ModeDisplay(slot.EditorMode), UiTokens.TextSecondary, UiTokens.Muted);
-        }
-    }
+        "leased" when slot.ActiveSubmission is { } sub =>
+            sub.Phase is "verifying" or "committing" or "fast_rebasing"
+                ? sub.DisplayName : $"{PhaseDisplay(sub.Phase)} · {sub.DisplayName}",
+        "leased" => slot.LeaseOwnerLabel.Length > 0 ? slot.LeaseOwnerLabel : "已分配，等待任务信息",
+        "reclaiming" => "正在释放工作区",
+        "dirty_blocked" when slot.DirtySample.Count > 0 =>
+            $"{Math.Max(slot.PendingCount, slot.DirtySample.Count)} 项未清 · {PathLeaf(slot.DirtySample[0])}",
+        "dirty_blocked" => slot.PendingCount > 0 ? $"{slot.PendingCount} 项未清改动" : "存在未预期改动",
+        "clean" when IsStandby(slot) => "按需启动 Editor",
+        "clean" => ModeDisplay(slot.EditorModeActive.Length > 0 ? slot.EditorModeActive : slot.EditorMode),
+        "offline" => slot.LastError.Length > 0 ? slot.LastError : "无法连接 Editor",
+        _ => slot.State,
+    };
 
     internal static (string Text, Color Color) SlotRightMetric(RouterVerifySlotView slot, DateTimeOffset now)
     {
@@ -333,7 +293,7 @@ internal sealed record RouterVerifyOverviewModel(
     internal static RouterSlotDrawerFields SlotDrawerFields(RouterVerifySlotView slot, DateTimeOffset now)
     {
         var csText = slot.LoadedChangeset is { } cs ? "cs:" + cs.ToString(CultureInfo.InvariantCulture) : "—";
-        var leftVal = $"{csText}  ·  {slot.PendingCount} pending";
+        var leftVal = $"{csText}  ·  {slot.PendingCount} 项改动";
         var rightVal = $"{ModeDisplay(slot.EditorMode)}  ·  {EditorLine(slot)}";
 
         string detailKey;
@@ -346,7 +306,13 @@ internal sealed record RouterVerifyOverviewModel(
             var parts = new List<string> { PhaseDisplay(sub.Phase), $"{sub.FileCount} 文件" };
             var elapsed = FormatElapsed(sub.StartedAt, now);
             if (elapsed.Length > 0) parts.Add("耗时 " + elapsed);
-            if (slot.LeaseOwnerLabel.Length > 0) parts.Add(slot.LeaseOwnerLabel);
+            if (slot.LeaseOwnerLabel.Length > 0)
+            {
+                var suffix = " · " + sub.DisplayName;
+                var owner = slot.LeaseOwnerLabel;
+                if (owner.EndsWith(suffix, StringComparison.Ordinal)) owner = owner[..^suffix.Length];
+                if (owner.Length > 0 && owner != sub.DisplayName) parts.Add(owner);
+            }
             detailKey = "任务";
             detailVal = $"{sub.DisplayName}（{string.Join(" · ", parts)}）";
             detailColor = UiTokens.TextStrong;
@@ -391,7 +357,7 @@ internal sealed record RouterVerifyOverviewModel(
             }
             else
             {
-                tagText = "仅验";
+                tagText = "仅验证";
                 tagColor = UiTokens.Info;
             }
         }
@@ -554,11 +520,8 @@ internal sealed record RouterVerifyOverviewModel(
 
     internal static string FormatDuration(int totalSeconds)
     {
-        if (totalSeconds < 60) return $"{totalSeconds}s";
-        var minutes = totalSeconds / 60;
-        var secs = totalSeconds % 60;
-        if (minutes < 60) return $"{minutes}m {secs:00}s";
-        var hours = minutes / 60;
-        return $"{hours}h {minutes % 60:00}m";
+        var time = TimeSpan.FromSeconds(totalSeconds);
+        return totalSeconds < 3600 ? $"{time.Minutes}:{time.Seconds:00}"
+            : $"{totalSeconds / 3600}:{time.Minutes:00}:{time.Seconds:00}";
     }
 }

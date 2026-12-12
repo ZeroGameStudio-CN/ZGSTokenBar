@@ -78,7 +78,7 @@ internal static partial class CliApplication
         if (action is "help" or "--help" or "-h" or "h" or "?")
         {
             if (commandArgs.Length > 1) return CliOutput.Invalid(options.Json, "router help", "Unexpected help arguments.");
-            const string usage = "router show|hide|verify";
+            const string usage = "router show|hide|verify|history";
             return CliOutput.Result(
                 options.Json,
                 "router help",
@@ -86,15 +86,26 @@ internal static partial class CliApplication
                 usage);
         }
         if (action.StartsWith('-'))
-            return CliOutput.Invalid(options.Json, "router", "Unknown router option. Use router show|hide|verify.");
+            return CliOutput.Invalid(options.Json, "router", "Unknown router option. Use router show|hide|verify|history.");
         if (action == "verify")
             return commandArgs.Length == 1
                 ? await RouterVerifyCommandAsync(options)
                 : CliOutput.Invalid(options.Json, "router verify", "router verify takes no arguments.");
-        if (action is not ("show" or "hide") || commandArgs.Length > 1)
+        if (action is not ("show" or "hide" or "history") || commandArgs.Length > 1)
             return CliOutput.Unknown("router " + action, options.Json);
-        using var parameters = JsonDocument.Parse(action == "show" ? "{\"visible\":true}" : "{\"visible\":false}");
-        return await UnaryAsync("router " + action, "ui.router.setVisible", parameters.RootElement.Clone(), options);
+        return await UnaryAsync("router " + action, "ui.router.setVisible", RouterParameters(action), options);
+    }
+
+    internal static JsonElement RouterParameters(string action)
+    {
+        using var parameters = JsonDocument.Parse(action switch
+        {
+            "show" => "{\"visible\":true}",
+            "history" => "{\"visible\":true,\"history\":true}",
+            "hide" => "{\"visible\":false}",
+            _ => throw new ArgumentOutOfRangeException(nameof(action)),
+        });
+        return parameters.RootElement.Clone();
     }
 
     private static async Task<int> RouterVerifyCommandAsync(CliArguments options)

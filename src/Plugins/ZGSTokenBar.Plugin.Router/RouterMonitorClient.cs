@@ -269,6 +269,7 @@ public sealed record RouterActiveProject(string Name, JsonElement View);
 public sealed record RouterSnapshot(string InstanceId, string ProjectKey, JsonElement Projects, JsonElement View, DateTimeOffset ReceivedAt)
 {
     public int QueuedCount { get; init; } = RouterJson.Integer(View, "queuedCount");
+    public IReadOnlyDictionary<string, int> ProjectQueueCounts { get; init; } = new Dictionary<string, int>();
     public double? QueueObservedAt { get; init; }
     public IReadOnlyList<RouterActiveProject> ActiveProjects { get; init; } = [];
     public bool SupportsVerifyOverview { get; init; }

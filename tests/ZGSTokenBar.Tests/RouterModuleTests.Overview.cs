@@ -83,7 +83,7 @@ internal static partial class RouterModuleTests
         },
     });
 
-    private static void VerifyPoolOverview()
+    private static void VerifyPoolOverview(string? captureDirectory)
     {
         using var legacy = new Fixture();
         using var legacyClient = new RouterMonitorClient(legacy);
@@ -181,7 +181,7 @@ internal static partial class RouterModuleTests
         });
         handler.ProjectViews[slot02Key] = SecondActiveProject("0:42");
         handler.VerifyOverviewPayload = SampleVerifyOverview(blocked: 0, queued: 2, active: 1, completed: 5);
-        foreach (var scale in new[] { 1f, 1.5f })
+        foreach (var scale in new[] { 1f, 1.5f, 2f })
         {
             using var form = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
             { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
@@ -194,20 +194,22 @@ internal static partial class RouterModuleTests
             var board = AllControls(form).OfType<RouterVerifyBoard>().Single();
             var recent = AllControls(form).OfType<RouterRecentFeed>().Single();
             var detailsTab = AllControls(form).OfType<RouterButton>().Single(b => b.AccessibleName == "切换视图 队列与历史");
-            Check(detailsTab.Text == "队列与历史" && detailsTab.BadgeText.Length > 0 && detailsTab.BadgeText.All(char.IsDigit),
-                $"Queue & History tab displays queued count as a separate badge chip (scale={scale})");
+            Check(detailsTab.Text == "队列与历史" && detailsTab.BadgeText == $"全部排队 {form.Snapshot!.QueuedCount}",
+                $"Queue badge labels the global scope with the observed count (scale={scale})");
             Check(board.Visible && board.Model.Available && board.Model.Slots.Count == 4
                 && board.ExpandedSlotId is null && board.Width > 200 && board.Height > 120
                 && board.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清")
                 && recent.Visible && recent.Items.Count == 2,
-                $"Overview tab renders 4-row Verify Board collapsed and Recent Feed cleanly (scale={scale})");
+                $"Overview tab renders four verification slots collapsed and Recent Feed cleanly (scale={scale})");
 
             // Paint board so hit regions are populated.
             using (var bmp = new Bitmap(board.Width, board.Height))
                 board.DrawToBitmap(bmp, board.ClientRectangle);
             var slot01Bounds = board.GetSlotRowBounds("POB_Verify_01");
             var slot02Bounds = board.GetSlotRowBounds("POB_Verify_02");
-            Check(!slot01Bounds.IsEmpty && !slot02Bounds.IsEmpty, $"Slot row hit regions are populated (scale={scale})");
+            Check(!slot01Bounds.IsEmpty && slot01Bounds.Top == slot02Bounds.Top && slot01Bounds.Right < slot02Bounds.Left
+                && board.GetSlotRowBounds("POB_Verify_03").Top > slot01Bounds.Bottom,
+                $"Slots are ordered in two distinct columns (scale={scale})");
 
             typeof(RouterVerifyBoard).GetMethod("OnMouseMove", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.None, 0, (int)(slot01Bounds.X + 20), (int)(slot01Bounds.Y + slot01Bounds.Height / 2), 0)]);
@@ -268,8 +270,14 @@ internal static partial class RouterModuleTests
                 System.Windows.Forms.Application.DoEvents();
                 Thread.Sleep(5);
             }
-            Check(form.ActiveTab == RouterMonitorTab.QueueAndHistory,
-                $"Clicking Recent Feed View All History link switches to Queue & History tab (scale={scale})");
+            Check(form.ActiveTab == RouterMonitorTab.QueueAndHistory && form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects
+                && form.HistoryScope == RouterHistoryRangeKind.All,
+                $"All history clears the previous slot and date scope (scale={scale})");
+            form.Hide();
+            form.PrepareOverview();
+            Check(form.ActiveTab == RouterMonitorTab.Overview && board.ExpandedSlotId is null,
+                "A new hover restores the overview and collapses the drawer");
+            form.Show();
 
             Pump(form.SelectTabAsync(RouterMonitorTab.Overview));
             form.ApplyUnavailable("当前状态读取超时");
@@ -279,86 +287,86 @@ internal static partial class RouterModuleTests
             form.Close();
         }
 
-        // P0 short-screen regression: headless 1024x768 CI runners at 1.5x DPI with an expanded drawer
-        // must preserve >= 40px Recent Feed height and keep the drawer action button inside the board bounds.
-        using (var shortForm = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
-        { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) })
-        {
-            var shortArea = new Rectangle(0, 0, 1024, 728);
-            shortForm.ConfigureFor(new Rectangle(400, shortArea.Bottom, 48, 44), false, 1.5f,
-                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), shortArea);
-            shortForm.Show();
-            Pump(shortForm.RefreshViewAsync());
-            var shortBoard = AllControls(shortForm).OfType<RouterVerifyBoard>().Single();
-            var shortRecent = AllControls(shortForm).OfType<RouterRecentFeed>().Single();
-            shortBoard.ToggleSlot("POB_Verify_02");
-            shortForm.PerformLayout();
-            System.Windows.Forms.Application.DoEvents();
-            Check(shortRecent.Visible && shortRecent.Height >= 40,
-                $"Short-screen 1024x728 @ 1.5x retains Recent Feed height >= 40 after expanding drawer (actual={shortRecent.Height})");
-            using (var rBmp = new Bitmap(shortRecent.Width, shortRecent.Height))
-                shortRecent.DrawToBitmap(rBmp, shortRecent.ClientRectangle);
-            using (var bBmp = new Bitmap(shortBoard.Width, shortBoard.Height))
-                shortBoard.DrawToBitmap(bBmp, shortBoard.ClientRectangle);
-            var shortAction = shortBoard.GetExpandedActionBounds();
-            Check(!shortAction.IsEmpty && shortAction.Bottom <= shortBoard.Height,
-                $"Short-screen 1024x728 @ 1.5x keeps expanded POB_Verify_02 drawer inside board bounds (bottom={shortAction.Bottom:0.##}, boardHeight={shortBoard.Height})");
+        CheckShortOverview(handler, fourProjects: false);
+        CheckAdditionalOverviewStates(captureDirectory);
+    }
 
-            // Also verify the bottom-most slot fits without clipping when expanded on short screens.
-            shortBoard.ToggleSlot("POB_Verify_04");
-            shortForm.PerformLayout();
-            System.Windows.Forms.Application.DoEvents();
-            using (var bBmp4 = new Bitmap(shortBoard.Width, shortBoard.Height))
-                shortBoard.DrawToBitmap(bBmp4, shortBoard.ClientRectangle);
-            var shortAction4 = shortBoard.GetExpandedActionBounds();
-            Check(shortRecent.Height >= 48 && !shortAction4.IsEmpty && shortAction4.Bottom <= shortBoard.ClientSize.Height,
-                $"Short-screen 1024x728 @ 1.5x keeps expanded POB_Verify_04 drawer inside board bounds (recentH={shortRecent.Height}, bottom={shortAction4.Bottom:0.##}, boardHeight={shortBoard.ClientSize.Height})");
-            shortForm.Close();
+    private static void CheckAdditionalOverviewStates(string? directory)
+    {
+        using var many = CreateFourPrimaryProjectsVerifyFixture();
+        CheckShortOverview(many, fourProjects: true, directory);
+        CheckQuietOverview(directory);
+    }
+
+    private static void CheckShortOverview(Fixture fixture, bool fourProjects, string? directory = null)
+    {
+        using var form = new RouterMonitorForm(new RouterMonitorClient(fixture), observe: false)
+        { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        var area = new Rectangle(-30000, -30000, 1024, 728);
+        form.ConfigureFor(new Rectangle(area.Left + 400, area.Bottom, 48, 44), fourProjects, 1.5f,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+        form.Show();
+        Pump(form.RefreshViewAsync());
+        var board = AllControls(form).OfType<RouterVerifyBoard>().Single();
+        var recent = AllControls(form).OfType<RouterRecentFeed>().Single();
+        if (fourProjects)
+        {
+            var grid = AllControls(form).OfType<RouterGrid>().Single(g => g.AccessibleName == "当前项目任务");
+            Check(grid.Visible && grid.RowCount == 4, "All four primary projects are present");
         }
-
-        // Dedicated regression: 1024x728 @ 1.5x with 4 primary projects (_primaryLogicalHeight == 162)
-        // must keep ALL 4 verify slots, expanded drawer and action button inside _verifyBoard.ClientSize.Height
-        // AND keep Recent Feed visible (>= 48px and >= 1 rendered row) for BOTH POB_Verify_02 and POB_Verify_04 expanded.
-        using (var fourProjHandler = CreateFourPrimaryProjectsVerifyFixture())
-        using (var fourProjForm = new RouterMonitorForm(new RouterMonitorClient(fourProjHandler), observe: false)
-        { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) })
+        foreach (var id in new[] { "POB_Verify_04", "POB_Verify_02" })
         {
-            var shortArea = new Rectangle(0, 0, 1024, 728);
-            fourProjForm.ConfigureFor(new Rectangle(400, shortArea.Bottom, 48, 44), true, 1.5f,
-                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), shortArea);
-            fourProjForm.Show();
-            Pump(fourProjForm.RefreshViewAsync());
-            var activeGrid = AllControls(fourProjForm).OfType<RouterGrid>().Single(g => g.AccessibleName == "当前项目任务");
-            Check(activeGrid.Visible && activeGrid.RowCount == 4,
-                $"4-primary-project short-screen fixture populates 4 primary project rows (actual={activeGrid.RowCount})");
-            var board = AllControls(fourProjForm).OfType<RouterVerifyBoard>().Single();
-            var recent = AllControls(fourProjForm).OfType<RouterRecentFeed>().Single();
+            board.ToggleSlot(id);
+            form.PerformLayout();
+            System.Windows.Forms.Application.DoEvents();
+            using var frame = new Bitmap(form.Width, form.Height);
+            form.DrawToBitmap(frame, form.ClientRectangle);
+            var last = board.GetSlotRowBounds("POB_Verify_04");
+            var drawer = board.GetExpandedDrawerBounds();
+            var action = board.GetExpandedActionBounds();
+            Check(board.ExpandedSlotId == id && !last.IsEmpty && last.Bottom <= board.Height
+                && !drawer.IsEmpty && drawer.Bottom <= board.Height && !action.IsEmpty && drawer.Contains(action),
+                $"1024x728 at 150%, four projects={fourProjects}: {id} drawer, action and last tile fit");
+            Check(recent.Visible && recent.Height >= 48 && recent.VisibleRowCount >= 2,
+                $"Short screen keeps two whole recent results for {id}. Actual rows: {recent.VisibleRowCount}");
+            if (directory is not null && id == "POB_Verify_02")
+                frame.Save(Path.Combine(directory, fourProjects ? "router-short-4proj-144.png" : "router-short-overview-144.png"),
+                    System.Drawing.Imaging.ImageFormat.Png);
+        }
+    }
 
-            foreach (var expandedSlot in new[] { "POB_Verify_02", "POB_Verify_04" })
+    private static void CheckQuietOverview(string? directory = null)
+    {
+        using var fixture = new Fixture
+        {
+            Empty = true, HistoryItems = [], AdvertiseVerifyOverview = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new[] { new { key = Fixture.Project, name = "POB", pending = 1, recorded = 0 } }),
+            VerifyOverviewPayload = JsonSerializer.SerializeToElement(new
             {
-                board.ToggleSlot(expandedSlot);
-                fourProjForm.PerformLayout();
-                System.Windows.Forms.Application.DoEvents();
-                Check(board.ExpandedSlotId == expandedSlot, $"Slot {expandedSlot} expanded on 4-project short screen");
-                using (var rBmp = new Bitmap(Math.Max(1, recent.Width), Math.Max(1, recent.Height)))
-                    recent.DrawToBitmap(rBmp, recent.ClientRectangle);
-                using (var bBmp = new Bitmap(Math.Max(1, board.Width), Math.Max(1, board.Height)))
-                    board.DrawToBitmap(bBmp, board.ClientRectangle);
-
-                var lastSlot = board.GetSlotRowBounds("POB_Verify_04");
-                var drawer = board.GetExpandedDrawerBounds();
-                var action = board.GetExpandedActionBounds();
-                Check(!lastSlot.IsEmpty && lastSlot.Bottom <= board.ClientSize.Height,
-                    $"4-project 1024x728 @ 1.5x ({expandedSlot} expanded): slot 04 bottom ({lastSlot.Bottom:0.##}) <= board ClientSize.Height ({board.ClientSize.Height})");
-                Check(!drawer.IsEmpty && drawer.Bottom <= board.ClientSize.Height,
-                    $"4-project 1024x728 @ 1.5x ({expandedSlot} expanded): drawer bottom ({drawer.Bottom:0.##}) <= board ClientSize.Height ({board.ClientSize.Height})");
-                Check(!action.IsEmpty && action.Bottom <= board.ClientSize.Height && action.Bottom <= drawer.Bottom,
-                    $"4-project 1024x728 @ 1.5x ({expandedSlot} expanded): action button bottom ({action.Bottom:0.##}) <= drawer ({drawer.Bottom:0.##}) and board ({board.ClientSize.Height})");
-                Check(recent.Visible && recent.Height >= 48 && recent.VisibleRowCount >= 1,
-                    $"4-project 1024x728 @ 1.5x ({expandedSlot} expanded): Recent Feed remains visible with >= 1 row (height={recent.Height}, rows={recent.VisibleRowCount})");
-            }
-            fourProjForm.Close();
-        }
+                available = true, counts = new { active = 0, queued = 0 },
+                slots = Enumerable.Range(1, 4).Reverse().Select(i => new { slotId = $"POB_Verify_{i:00}",
+                    state = "clean", editorModeActive = "batchmode", loadedChangeset = 20180 }),
+            }),
+        };
+        using var form = new RouterMonitorForm(new RouterMonitorClient(fixture), observe: false) { Opacity = 0 };
+        var area = new Rectangle(-30000, -30000, 1920, 1080);
+        form.ConfigureFor(new Rectangle(area.X + 500, area.Bottom, 48, 44), false, 1,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+        form.Show();
+        Pump(form.RefreshViewAsync());
+        var quiet = form.Bounds;
+        Check(form.WorkspaceStatus == "空闲" && quiet.Width == 672 && quiet.Height < 410 && form.RecentCount == 0
+            && !AllControls(form).Any(c => c.Visible && c.AccessibleName == "查看主工作区排队"),
+            "A pending catalog item is not necessarily queued, and idle hover has no blank results well");
+        var board = AllControls(form).OfType<RouterVerifyBoard>().Single();
+        Check(board.Model.Slots[0].ShortLabel == "01", "Slot order is stable across reversed responses");
+        if (directory is not null) Save(form, Path.Combine(directory, "router-idle.png"));
+        Pump(form.RefreshViewAsync());
+        Check(form.Bounds == quiet, "Repeated snapshots keep the panel in place");
+        form.ApplyUnavailable("当前状态读取失败");
+        Check(form.Height < quiet.Height && form.Bottom == quiet.Bottom && form.VerifyQueueCount is null
+            && form.WorkspaceStatus == "状态未确认" && form.RecentCount == 0, "Offline is compact, anchored and never reported as idle");
+        if (directory is not null) Save(form, Path.Combine(directory, "router-offline.png"));
     }
 
     private static Fixture CreateFourPrimaryProjectsVerifyFixture()

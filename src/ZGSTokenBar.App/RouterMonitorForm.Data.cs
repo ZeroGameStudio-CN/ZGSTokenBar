@@ -28,14 +28,12 @@ internal sealed partial class RouterMonitorForm
     private RouterHistoryRangeKind _historyScope = RouterHistoryRangeKind.Today;
     private string _customHistoryDay = "all";
     private string _project;
-    private string _detailsProject;
 
     internal void ApplySnapshot(RouterSnapshot snapshot)
     {
         if (_snapshot is { } previous && previous.InstanceId != snapshot.InstanceId) ResetPages(clearHistoryCache: true);
         _snapshot = snapshot;
         _project = snapshot.ProjectKey;
-        if (_activeTab == RouterMonitorTab.QueueAndHistory) _detailsProject = snapshot.ProjectKey;
         _available = true;
         if (_notice.Text == _viewFailureNotice) _notice.Text = "";
         _viewFailureNotice = "";
@@ -69,7 +67,8 @@ internal sealed partial class RouterMonitorForm
         _brand.Invalidate();
 
         var tabQueued = fresh ? Math.Max(snapshot.QueuedCount, RouterJson.Integer(snapshot.View, "queuedCount")) : 0;
-        var nextBadge = tabQueued > 0 ? tabQueued.ToString(CultureInfo.InvariantCulture) : "";
+        var scope = snapshot.ProjectKey == RouterMonitorClient.AllProjects ? "全部排队" : "本项目排队";
+        var nextBadge = tabQueued > 0 ? $"{scope} {tabQueued}" : "";
         if (_tabDetails.BadgeText != nextBadge)
         {
             _tabDetails.BadgeText = nextBadge;
@@ -78,7 +77,16 @@ internal sealed partial class RouterMonitorForm
         }
 
         ApplyDetailsCurrentTask(snapshot, fresh);
-        ApplyOverviewSections(snapshot, fresh);
+        if (snapshot.ProjectKey == RouterMonitorClient.AllProjects)
+        {
+            _verifySection.Visible = _recentSection.Visible = true;
+            ApplyOverviewSections(snapshot, fresh, verifyModel);
+        }
+        else
+        {
+            _primaryProjectKey = "";
+            _primaryView = default;
+        }
 
         if (fresh && RouterJson.Integer(snapshot.View, "queuedCount") > 0) SetEmptyTopTable(_detailsPage, _queue, false);
         _freshness.Text = fresh ? "更新于 " + snapshot.ReceivedAt.ToLocalTime().ToString("HH:mm:ss") : "数据过期 · 状态未确认";
@@ -89,6 +97,7 @@ internal sealed partial class RouterMonitorForm
     internal void ApplyUnavailable(string message)
     {
         _available = false;
+        _recentFallbackItems = [];
         var localQueueUnavailable = message.StartsWith("Router 监视进程在线", StringComparison.Ordinal);
         var timedOut = message.Contains("超时", StringComparison.Ordinal);
         _freshness.Text = localQueueUnavailable ? "队列暂不可用 · 状态未确认"
@@ -103,17 +112,10 @@ internal sealed partial class RouterMonitorForm
             _tabStrip.PerformLayout();
             _tabStrip.Parent?.PerformLayout();
         }
-        if (_snapshot is { } snapshot)
-        {
-            ApplyDetailsCurrentTask(snapshot, fresh: false);
-            ApplyOverviewSections(snapshot, fresh: false);
-        }
-        else
-        {
-            _verifyBoard.Update(null);
-            _recentFeed.Update([], "");
-            SyncOverviewLayout();
-        }
+        if (_snapshot is { } snapshot) ApplyDetailsCurrentTask(snapshot, fresh: false);
+        _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
+        _recentFeed.Update([], "");
+        _verifySection.Visible = _recentSection.Visible = false;
         if (!_queueReady)
         {
             _queue.EmptyTitle = "等待连接";
@@ -124,7 +126,11 @@ internal sealed partial class RouterMonitorForm
             _history.EmptyTitle = "等待连接";
             _history.Invalidate();
         }
+        _active.Visible = _primarySingle.Visible = _primaryQueueBadge.Visible = false;
+        _primaryLogicalHeight = 56;
         _notice.Text = _viewFailureNotice = message;
+        SyncOverviewLayout();
+        FitPanel();
         UpdateControls();
     }
 
@@ -132,7 +138,6 @@ internal sealed partial class RouterMonitorForm
     {
         if (_controlling) return;
         if (!_pinned) RequestPinChange(true);
-        _detailsProject = key;
         var switchedTab = _activeTab != RouterMonitorTab.QueueAndHistory;
         if (switchedTab)
         {
@@ -148,16 +153,17 @@ internal sealed partial class RouterMonitorForm
             }
             return;
         }
-        await SwitchObservedProjectAsync(key, keepTab: true);
+        await SwitchObservedProjectAsync(key);
     }
 
-    private async Task SwitchObservedProjectAsync(string key, bool keepTab)
+    private async Task SwitchObservedProjectAsync(string key)
     {
-        if (!keepTab && key != RouterMonitorClient.AllProjects)
-        {
-            _activeTab = RouterMonitorTab.QueueAndHistory;
-            SyncActiveTabVisibility();
-        }
+        ResetObservedProject(key);
+        await RefreshViewAsync(forceHistory: false);
+    }
+
+    private void ResetObservedProject(string key)
+    {
         _project = key;
         _generation++;
         ResetPages(clearHistoryCache: false);
@@ -167,7 +173,6 @@ internal sealed partial class RouterMonitorForm
         _currentMenuButton.Visible = key != RouterMonitorClient.AllProjects;
         SyncDetailsLayout();
         UpdateControls();
-        await RefreshViewAsync(forceHistory: false);
     }
 
     private void CancelPrefetch()
@@ -182,6 +187,8 @@ internal sealed partial class RouterMonitorForm
     private void ResetPages(bool clearHistoryCache = true)
     {
         _queueGeneration++; _queueRequest?.Cancel(); _queueLoading = _queueReady = false;
+        _recentFallbackItems = [];
+        _recentFeed.Update([], "");
         _queueOffset = _historyOffset = _queueTotal = _historyTotal = 0;
         _queueHeading.Text = "排队"; _historySummary.Text = "";
         if (clearHistoryCache && _historyScope == RouterHistoryRangeKind.Day)
@@ -538,11 +545,14 @@ internal sealed partial class RouterMonitorForm
             PopulateHistoryRows(slice.Items, selectedHistory);
 
             // Feed fallback recent items for Tab 1 when Verify overview has no recent records.
-            if (offset == 0 && slice.Items.Count > 0)
+            if (offset == 0 && project == RouterMonitorClient.AllProjects)
             {
-                _recentFallbackItems = slice.Items.Take(5).Select(ToFallbackRecentItem).ToArray();
+                _recentFallbackItems = kind == "all" && outcome == "finished" && string.IsNullOrWhiteSpace(query)
+                    && _historyScope != RouterHistoryRangeKind.Day && _available && snapshot.IsFresh(DateTimeOffset.UtcNow)
+                    ? slice.Items.Take(5).Select(ToFallbackRecentItem).ToArray() : [];
                 if (!_verifyBoard.Model.Available || _verifyBoard.Model.RecentSubmissions.Count == 0)
-                    _recentFeed.Update(_recentFallbackItems, "近期记录");
+                    _recentFeed.Update(_recentFallbackItems, HistorySource);
+                FitPanel();
             }
 
             _historyPage.Text = PageLabel(_historyOffset, total, _historyPageSize);
@@ -559,6 +569,11 @@ internal sealed partial class RouterMonitorForm
         {
             if (!IsDisposed && generation == _generation && historyGeneration == _historyGeneration)
             {
+                if (project == RouterMonitorClient.AllProjects && offset == 0)
+                {
+                    _recentFallbackItems = [];
+                    if (_verifyBoard.Model.RecentSubmissions.Count == 0) _recentFeed.Update([], "读取失败");
+                }
                 var code = RecordReadFailure("history", project, e);
                 _historySummary.Text = code == "timeout" ? "读取超时" : "暂不可用";
                 if (_history.RowCount > 0)
@@ -694,17 +709,6 @@ internal sealed partial class RouterMonitorForm
         string.IsNullOrWhiteSpace(path)
             ? ""
             : path.Trim().Replace('/', '\\').TrimEnd('\\');
-
-    private static string ResolveProjectPathByName(RouterSnapshot snapshot, string name)
-    {
-        if (snapshot.Projects.ValueKind != JsonValueKind.Array) return "";
-        foreach (var row in snapshot.Projects.EnumerateArray())
-        {
-            if (string.Equals(RouterJson.Text(row, "name"), name, StringComparison.OrdinalIgnoreCase))
-                return RouterJson.Text(row, "projectPath");
-        }
-        return "";
-    }
 
     private static string ResolveProjectKey(RouterSnapshot snapshot, string projectPath, string slotId)
     {

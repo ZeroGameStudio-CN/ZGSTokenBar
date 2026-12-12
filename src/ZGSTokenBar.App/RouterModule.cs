@@ -1,5 +1,6 @@
 using ZGSTokenBar.Core;
 using ZGSTokenBar.Host;
+using ZGSTokenBar.PluginSdk;
 using ZGSTokenBar.Plugin.Router;
 
 namespace ZGSTokenBar.App;
@@ -22,6 +23,12 @@ internal sealed class RouterModule : IDisposable
     public event EventHandler<string>? HistoryScopeChanged;
     internal string HistoryScopePreference => _historyScopePreference;
     public bool Visible => _window is { Visible: true, IsDisposed: false };
+    internal string? Page => !Visible ? null : _window!.ActiveTab == RouterMonitorTab.Overview ? "overview" : "history";
+    internal string? WorkspaceStatus => Page == "overview" ? _window!.WorkspaceStatus : null;
+    internal int? VerifyQueueCount => Page == "overview" ? _window!.VerifyQueueCount : null;
+    internal int? RecentCount => Page == "overview" ? _window!.RecentCount : null;
+    internal UiBounds? PanelBounds => Visible && _window is { } panel
+        ? new UiBounds(panel.Left, panel.Top, panel.Width, panel.Height) : null;
     public RouterSnapshot? Snapshot => _window is { IsDisposed: false } ? _window.Snapshot : null;
     internal (bool? Healthy, long Version) MonitorHealth => _enabled() ? _monitorHealth : default;
     private (bool? Healthy, long Version) _monitorHealth;
@@ -71,6 +78,7 @@ internal sealed class RouterModule : IDisposable
         if (request.PluginId != RouterPlugin.Id || !_enabled()) return;
         var clicked = System.Diagnostics.Stopwatch.GetTimestamp();
         var window = EnsureWindow();
+        if (!request.Pinned && !window.Visible) window.PrepareOverview();
         if (request.Pinned && !window.Visible) window.MarkOpenRequested(clicked);
         using (PerfTrace.Measure("router.panel.show"))
             window.ShowFor(_bar, request.Anchor, request.Pinned, request.Scale, request.Theme, request.Animate, request.Immediate);
@@ -101,11 +109,15 @@ internal sealed class RouterModule : IDisposable
         return _window;
     }
 
-    public void SetVisible(bool visible)
+    public async Task SetVisibleAsync(bool visible, bool history)
     {
         if (!visible) { _bar.HidePluginPopover(RouterPlugin.Id); return; }
         if (!_enabled()) throw new HostCommandException("plugin_disabled", "Router module is disabled.");
+        var window = EnsureWindow();
+        if (!history && !window.Visible) window.PrepareOverview();
         _bar.OpenPluginPopover(RouterPlugin.Id, pinned: true);
+        if (history) await window.OpenAllHistoryAsync();
+        else await window.SelectTabAsync(RouterMonitorTab.Overview);
     }
     public void Dispose()
     {

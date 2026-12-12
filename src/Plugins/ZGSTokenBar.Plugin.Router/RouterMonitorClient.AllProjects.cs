@@ -55,7 +55,10 @@ public sealed partial class RouterMonitorClient
             .OrderBy(row => RouterJson.Text(row.Project, "name"), StringComparer.OrdinalIgnoreCase)
             .ThenBy(row => RouterJson.Text(row.Project, "key"), StringComparer.Ordinal)
             .Select(row => new RouterActiveProject(RouterJson.Text(row.Project, "name"), row.View)).ToArray();
-        var queued = views.Sum(row => RouterJson.Integer(row.View, "queuedCount"));
+        var queues = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var row in views)
+            queues[RouterJson.Text(row.Project, "key")] = RouterJson.Integer(row.View, "queuedCount");
+        var queued = queues.Values.Sum();
         var observed = views.Select(row => RouterJson.Number(row.View, "observedAt")).DefaultIfEmpty(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d).Min();
         var tones = views.Select(row => RouterJson.Text(row.View, "tone")).ToArray();
         var tone = tones.Any(value => value is "negative" or "failed" or "attention" or "danger") ? "negative"
@@ -75,7 +78,7 @@ public sealed partial class RouterMonitorClient
         });
         return new(instance, AllProjects, projects, view, DateTimeOffset.UtcNow)
         {
-            QueuedCount = queued, QueueObservedAt = observed, ActiveProjects = active,
+            QueuedCount = queued, ProjectQueueCounts = queues, QueueObservedAt = observed, ActiveProjects = active,
             SupportsVerifyOverview = supportsVerify, VerifyOverview = verify,
         };
     }

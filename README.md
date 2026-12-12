@@ -45,6 +45,9 @@ Use `codex-accounts preview --json` to discover Codex subscriptions in the local
 
 ```powershell
 ZGSTokenBar.Cli.exe settings
+ZGSTokenBar.Cli.exe router show --json
+ZGSTokenBar.Cli.exe router history --json
+ZGSTokenBar.Cli.exe router hide --json
 ZGSTokenBar.Cli.exe status --json
 ZGSTokenBar.Cli.exe plugin list
 ZGSTokenBar.Cli.exe mini collapse zgstokenbar.provider.codex

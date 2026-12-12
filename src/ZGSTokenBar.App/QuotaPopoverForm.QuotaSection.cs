@@ -7,10 +7,7 @@ namespace ZGSTokenBar.App;
 internal sealed partial class QuotaPopoverForm
 {
     /// <summary>
-    /// The single quota card used by every provider ring: header (logo, name, window chip, plan
-    /// pill + account), hero remaining % with reset countdown, progress rail, then fixed rows in a
-    /// fixed order (pace, tokens + detail) and a footer (freshness, pin hint). Missing data keeps
-    /// its row and shows a dash so all providers share one geometry.
+    /// Shared layout. A missing metric consumes no space. Recorded zeroes remain visible.
     /// </summary>
     private void DrawQuotaCard(Graphics graphics, RectangleF body, QuotaPopoverContent content)
     {
@@ -95,33 +92,36 @@ internal sealed partial class QuotaPopoverForm
             valueColor, Color.White.WithAlpha(18), minFill: 6);
         if (!blocked && remaining is not null && QuotaDisplayFormatting.ExpectedRemaining(content.Window, now) is { } expected)
             UiPaint.PaceMarker(graphics, rail, expected / 100);
-        graphics.DrawLine(hairline, left, y + 104.5f, right, y + 104.5f);
+        var rowY = y + 112;
+        if (content.Pace is not null || HasTokenNote(content))
+            graphics.DrawLine(hairline, left, y + 104.5f, right, y + 104.5f);
+        if (content.Pace is { } estimate)
+        {
+            var pace = _text.QuotaPace(estimate, now, content.Window.ResetsAt);
+            var hasPace = pace.Right.Length > 0;
+            UiIcons.Trend(graphics, new RectangleF(left, rowY + 3, 10, 10), hasPace ? CardTeal : CardMuted);
+            UiPaint.Text(graphics, pace.Left, _cardRowFont, hasPace ? tealBrush : mutedBrush,
+                new RectangleF(left + 16, rowY, hasPace ? 110 : right - left - 16, 16), StringAlignment.Near);
+            if (hasPace)
+                UiPaint.Text(graphics, pace.Right, _cardRowStrongFont, tealBrush,
+                    new RectangleF(right - 96, rowY, 96, 16), StringAlignment.Far);
+            rowY += MetricRowHeight;
+        }
+        if (HasTokenNote(content) && QuotaTokenUsage is { } tokens)
+        {
+            UiIcons.Tokens(graphics, new RectangleF(left, rowY + 3, 10, 10), CardValue);
+            UiPaint.Text(graphics, tokens.Label, _cardRowFont, mutedBrush,
+                new RectangleF(left + 16, rowY, 120, 16), StringAlignment.Near);
+            UiPaint.Text(graphics, tokens.Value, _cardRowStrongFont, valueBrush,
+                new RectangleF(right - 96, rowY, 96, 16), StringAlignment.Far);
+            UiPaint.Text(graphics, tokens.Detail, _cardSmallFont, dimBrush,
+                new RectangleF(left + 16, rowY + 17, right - left - 16, 12), StringAlignment.Near);
+        }
 
-        // Row 1: pace.
-        var pace = _text.QuotaPace(content.Pace?.ForDisplay(now), now, content.Window.ResetsAt);
-        var hasPace = pace.Right.Length > 0;
-        UiIcons.Trend(graphics, new RectangleF(left, y + 115, 10, 10), hasPace ? CardTeal : CardMuted);
-        UiPaint.Text(graphics, pace.Left, _cardRowFont, hasPace ? tealBrush : mutedBrush,
-            new RectangleF(left + 16, y + 112, hasPace ? 110 : right - left - 16, 16), StringAlignment.Near);
-        UiPaint.Text(graphics, hasPace ? pace.Right : "—", _cardRowStrongFont, hasPace ? tealBrush : dimBrush,
-            new RectangleF(right - 96, y + 112, 96, 16), StringAlignment.Far);
-
-        // Row 2: tokens (label, value) + detail line.
-        var tokens = QuotaTokenUsage;
-        UiIcons.Tokens(graphics, new RectangleF(left, y + 135, 10, 10), tokens is null ? CardMuted : CardValue);
-        UiPaint.Text(graphics, tokens?.Label ?? (_text.IsChinese ? "Token 用量" : "Tokens"), _cardRowFont, mutedBrush,
-            new RectangleF(left + 16, y + 132, 120, 16), StringAlignment.Near);
-        UiPaint.Text(graphics, tokens?.Value ?? "—", _cardRowStrongFont, tokens is null ? dimBrush : valueBrush,
-            new RectangleF(right - 96, y + 132, 96, 16), StringAlignment.Far);
-        // A provider without token stats keeps the row (one geometry for every ring) but only its dash.
-        if (HasTokenNote(content) && tokens?.Detail is { Length: > 0 } tokenDetail)
-            UiPaint.Text(graphics, tokenDetail, _cardSmallFont, dimBrush, new RectangleF(left + 16, y + 149, right - left - 16, 12), StringAlignment.Near);
-
-        // Detail rows (CodexBar-style): every window with its own reset, credits, subscription dates.
-        var lift = TokenNoteLift(content);
-        var rowY = y + 166 - lift + DetailSectionPadding / 2f;
-        var rows = 0;
-        if (DetailRowCount(content) > 0) graphics.DrawLine(hairline, left, y + 166.5f - lift, right, y + 166.5f - lift);
+        // Keep all switchable windows, including the selected window, as hit targets.
+        rowY = y + 166 - MissingMetricHeight(content);
+        if (DetailRowCount(content) > 0) graphics.DrawLine(hairline, left, rowY + .5f, right, rowY + .5f);
+        rowY += DetailSectionPadding / 2f;
         foreach (var detail in DetailWindows(content.Card))
         {
             var detailUsed = detail.UsedPercent is { } value ? Math.Clamp(value, 0, 100) : (double?)null;
@@ -151,10 +151,11 @@ internal sealed partial class QuotaPopoverForm
             UiPaint.Text(graphics, detail.ResetsAt is { } at ? CompactResetTime(at, now) : "—", _cardSmallFont, dimBrush,
                 new RectangleF(right - 140, rowY + 1, 96, DetailRowHeight), StringAlignment.Far);
             using (var percentBrush = new SolidBrush(detailRemaining is null ? CardDim : tone))
-                UiPaint.Text(graphics, detailRemaining is null ? "—" : FormatPercent(detailRemaining.Value), _cardRowStrongFont, percentBrush,
+                UiPaint.Text(graphics, detailRemaining is null ? "—" : current && remaining == detailRemaining
+                        ? (_text.IsChinese ? "当前" : "Current") : FormatPercent(detailRemaining.Value),
+                    current ? _cardSmallFont : _cardRowStrongFont, percentBrush,
                     new RectangleF(right - 42, rowY, 42, DetailRowHeight), StringAlignment.Far);
             rowY += DetailRowHeight;
-            rows++;
         }
         if (content.Card.Provider == ProviderKind.Codex && content.Card.Credits is { } credits)
         {
@@ -165,7 +166,6 @@ internal sealed partial class QuotaPopoverForm
                 credits.HasCredits || credits.Unlimited ? valueBrush : dimBrush,
                 new RectangleF(right - 120, rowY, 120, DetailRowHeight), StringAlignment.Far);
             rowY += DetailRowHeight;
-            rows++;
         }
         if (content.Card.Provider == ProviderKind.Codex && content.ResetCards is { } cards)
         {
@@ -177,8 +177,8 @@ internal sealed partial class QuotaPopoverForm
                 hasCards ? valueBrush : dimBrush,
                 new RectangleF(right - 160, rowY, 160, DetailRowHeight), StringAlignment.Far);
             rowY += DetailRowHeight;
-            rows++;
         }
+        if (content.Card.Subscription?.End is not null)
         {
             var (label, value) = SubscriptionText(content.Card.Subscription, now, _text.IsChinese);
             UiIcons.Calendar(graphics, new RectangleF(left, rowY + 4, 10, 10), value is null ? CardMuted : CardValue);
@@ -187,9 +187,8 @@ internal sealed partial class QuotaPopoverForm
             UiPaint.Text(graphics, value ?? "—", _cardRowStrongFont,
                 value is null ? dimBrush : valueBrush,
                 new RectangleF(right - 140, rowY, 140, DetailRowHeight), StringAlignment.Far);
-            rows++;
         }
-        var footerY = y + (UnifiedBodyHeight(content) - LogicalUnifiedQuotaBodyHeight);  // includes the token-note lift
+        var footerY = y + (UnifiedBodyHeight(content) - LogicalUnifiedQuotaBodyHeight);
         if (content.CanOpenCodexStrategy)
         {
             _strategyButtonBounds = new RectangleF(left, footerY + 166.5f - StrategyActionRowHeight, right - left, StrategyActionRowHeight - 5f);
@@ -287,7 +286,7 @@ internal sealed partial class QuotaPopoverForm
             case { End: { } end }:
                 var start = period.Start is { } from ? from.ToLocalTime().ToString("M/d", culture) + "–" : "";
                 return (chinese ? "计费周期" : "Billing period",
-                    start + end.ToLocalTime().ToString("M/d", culture) + " · " + (chinese ? "续费" : "renews ") + (chinese ? Days(end) : Days(end)));
+                    start + end.ToLocalTime().ToString("M/d", culture) + " · " + (chinese ? "续费" : "renews ") + Days(end));
             default:
                 return (chinese ? "订阅" : "Subscription", null);
         }

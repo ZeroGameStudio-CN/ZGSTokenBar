@@ -143,11 +143,7 @@ internal sealed class GlassOverflowPopoverForm : UiCardPopoverForm
                 graphics,
                 new RectangleF(cell.X, 0f, cell.Width, GlassDockLayout.Height),
                 visual,
-                light: false,
-                GlassRingStyle.IconPercentBelow,
-                GlassDockPainter.DefaultIconRingSize,
-                GlassDockPainter.DefaultLabelSize,
-                GlassPercentPosition.BottomLeft);
+                light: false);
             graphics.Restore(state);
         }
     }

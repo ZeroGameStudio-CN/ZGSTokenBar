@@ -20,6 +20,7 @@ internal sealed partial class SettingsForm
         general.Add(new ToggleSettingRow(_openAtLogin, _text.StartWithWindows, _text.StartWithWindowsHint, _theme, _scale));
         general.Add(new ToggleSettingRow(_animations, _text.AnimationsTitle, _text.Animations, _theme, _scale));
         general.Add(new ToggleSettingRow(_embedTaskbar, _text.EmbedTaskbarTitle, _text.EmbedTaskbarHint, _theme, _scale));
+        general.Add(new ToggleSettingRow(_usageAlerts, _text.UsageAlertsTitle, _text.UsageAlerts, _theme, _scale));
 
         var providers = AddPage("providers", _text.Modules);
         providers.Add(new ToggleSettingRow(
@@ -52,17 +53,6 @@ internal sealed partial class SettingsForm
             var name = UsageProviderRegistry.Find(id)?.Definition.DisplayName ?? id;
             providers.Add(new ToggleSettingRow(toggle, name, UsageProviderHint(name), _theme, _scale));
         }
-        if (_dockItemToggles.Count > 0)
-        {
-            providers.Add(new SectionNote(_text.IsChinese
-                ? "Bar 显示项目：逐个开关某个服务或账号是否显示在 Bar 上（只影响显示，不停止读取）。"
-                : "Bar items: choose which services or accounts appear on the Bar (display only; reading continues).", _theme, _scale));
-            foreach (var (entry, toggle) in _dockItemToggles)
-            {
-                var title = entry.Detail is { Length: > 0 } detail ? $"{entry.Title} · {detail}" : entry.Title;
-                providers.Add(new ToggleSettingRow(toggle, title, DockItemHint, _theme, _scale));
-            }
-        }
         providers.Add(new ToggleSettingRow(
             _codexLocalUsage,
             _text.CodexLocalUsageModule,
@@ -87,8 +77,6 @@ internal sealed partial class SettingsForm
                 _theme,
                 _scale));
         }
-        var notifications = AddPage("notifications", _text.Notifications);
-        notifications.Add(new ToggleSettingRow(_usageAlerts, _text.UsageAlertsTitle, _text.UsageAlerts, _theme, _scale));
 
         var display = AddPage("display", _text.Display);
         display.Add(new PaletteSettingRow(
@@ -106,16 +94,28 @@ internal sealed partial class SettingsForm
             _scale));
 
         display.Add(new SectionNote(_text.IsChinese
-            ? "Codex 显示档位：仅筛选任务栏和折叠区，不影响读取、统计和日志；账号的手动隐藏仍优先。"
-            : "Codex tiers: filters the dock and overflow only. Reading, statistics and logs are unchanged; manual account hiding still takes precedence.",
+            ? "Codex 显示档位 · 只影响任务栏和折叠区，手动隐藏优先。"
+            : "Codex tiers · Dock and overflow only. Hidden accounts stay hidden.",
             _theme, _scale));
         foreach (var (tier, toggle) in _codexTierToggles)
-            display.Add(new ToggleSettingRow(toggle, DockTierTitle(tier), DockTierHint, _theme, _scale));
+            display.Add(new ToggleSettingRow(toggle, DockTierTitle(tier), "", _theme, _scale));
 
         display.Add(new SectionNote(_text.IsChinese ? "Antigravity 显示档位" : "Antigravity display tiers",
             _theme, _scale, lines: 1));
         foreach (var (tier, toggle) in _antigravityTierToggles)
-            display.Add(new ToggleSettingRow(toggle, DockTierTitle(tier), DockTierHint, _theme, _scale));
+            display.Add(new ToggleSettingRow(toggle, DockTierTitle(tier), "", _theme, _scale));
+
+        if (_dockItemToggles.Count > 0)
+        {
+            display.Add(new SectionNote(_text.IsChinese
+                ? "Bar 显示项目 · 隐藏后仍继续读取用量。"
+                : "Bar items · Hidden accounts still record usage.", _theme, _scale));
+            foreach (var (entry, toggle) in _dockItemToggles)
+            {
+                var title = entry.Detail is { Length: > 0 } detail ? $"{entry.Title} · {detail}" : entry.Title;
+                display.Add(new ToggleSettingRow(toggle, title, "", _theme, _scale));
+            }
+        }
 
         var advanced = AddPage("advanced", _text.Advanced);
         var manageAccounts = new RoundedButton(_theme, _scale, primary: false)

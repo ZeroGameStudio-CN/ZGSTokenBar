@@ -16,7 +16,8 @@ ZGSTokenBar 是一个开源、本地优先的 Windows 任务栏用量工具。�
 - `codex-accounts tiers` 查询显示档位，`codex-accounts tiers --set all` 显示所有档位。`mini overflow expand` 打开任务栏的 `+N`，`mini overflow status` 返回实际展开方式。
 - 悬停圆环查看全部窗口、重置时间、速度预测与订阅日期；实时速率悬浮卡汇总会话 tok/s、近 24 小时曲线，以及总 Token / 今日 Token / 缓存命中率。
 - 可选“登录时启动”。
-- 可选 Router 模块：原生查看多工程执行、队列、清理与历史，并通过 Router 的原请求入口调整队列、取消和复检清理。
+- 悬停 Router 即可查看多工程任务、外部窗口、验证槽位和近期结果。固定后可管理队列。用 `router show` 打开总览，`router history` 查看所有项目的完整历史，`router hide` 收起。
+- 用量提醒在「常规」。在「模块」切换数据读取，在「外观」选择任务栏要显示的账号和档位。
 - 类型化 Provider SDK、严格 Manifest、自动生成的内置注册表，以及隔离的进程插件支持。
 - 本机命名管道控制 API 和 NativeAOT 命令行工具。
 - 无遥测、无云同步。

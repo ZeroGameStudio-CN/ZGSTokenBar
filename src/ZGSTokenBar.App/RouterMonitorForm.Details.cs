@@ -299,22 +299,6 @@ internal sealed partial class RouterMonitorForm
         if (changed && performLayout) _detailsPage.PerformLayout();
     }
 
-    private async Task OpenDetailsForProjectAsync(string projectKey)
-    {
-        if (_controlling || IsDisposed) return;
-        if (!_pinned) RequestPinChange(true);
-        _detailsProject = projectKey;
-        _activeTab = RouterMonitorTab.QueueAndHistory;
-        SyncActiveTabVisibility();
-        if (_project != projectKey)
-            await SwitchObservedProjectAsync(projectKey, keepTab: true);
-        else
-        {
-            SyncDetailsLayout();
-            await RefreshViewAsync(forceHistory: false);
-        }
-    }
-
     private void PaintQueuePriority(object? sender, DataGridViewCellPaintingEventArgs e)
     {
         if (e.RowIndex < 0 || e.ColumnIndex != _queue.Columns["priority"]!.Index) return;
@@ -378,10 +362,9 @@ internal sealed partial class RouterMonitorForm
         var ordered = snapshot.Projects.ValueKind == JsonValueKind.Array
             ? OrderedProjects(snapshot.Projects)
             : [];
-        var totalPending = ordered.Sum(row => RouterJson.Integer(row, "pending"));
         var choices = new List<(string Key, string Text)>
         {
-            (RouterMonitorClient.AllProjects, totalPending > 0 ? $"全部项目  ({totalPending})" : "全部项目"),
+            (RouterMonitorClient.AllProjects, "全部项目"),
         };
 
         var normalProjects = ordered.Where(r => !RouterJson.Text(r, "name").StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase));
@@ -396,7 +379,7 @@ internal sealed partial class RouterMonitorForm
             var pending = RouterJson.Integer(row, "pending");
             var caption = RouterTaskPresentation.ProjectCaption(name);
             var label = caption == name ? name : $"{caption} ({name})";
-            choices.Add((key, pending > 0 ? $"{label}  ·  {pending}" : label));
+            choices.Add((key, pending > 0 ? $"{label}  ·  未结束 {pending}" : label));
         }
 
         foreach (var row in verifyProjects)
@@ -406,7 +389,7 @@ internal sealed partial class RouterMonitorForm
             var pending = RouterJson.Integer(row, "pending");
             var shortId = RouterVerifyOverviewModel.ShortSlotName(name);
             var label = $"验证槽 {shortId} · {name}";
-            choices.Add((key, pending > 0 ? $"{label}  ·  {pending}" : label));
+            choices.Add((key, pending > 0 ? $"{label}  ·  未结束 {pending}" : label));
         }
 
         _syncingProjectPicker = true;

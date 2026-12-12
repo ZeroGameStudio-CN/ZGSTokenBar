@@ -90,7 +90,7 @@ internal partial class Program
         }
     }
 
-    // The "providers" page with the Bar display toggles (synthetic dock items, one hidden), scrolled
+    // The "display" page with the Bar display toggles (synthetic dock items, one hidden), scrolled
     // so the "Bar 显示项目" section is at the top; zh-CN and en at 144 DPI.
     static void RenderSettingsDockCapture(string outputDirectory)
     {
@@ -111,7 +111,7 @@ internal partial class Program
             form.Show();
             System.Windows.Forms.Application.DoEvents();
             LayoutControlTree(form);
-            form.SelectPageForRendering("providers");
+            form.SelectPageForRendering("display");
             form.SetScrollOffsetForAcceptance(0);
             System.Windows.Forms.Application.DoEvents();
             var note = DescendantControls(form).OfType<System.Windows.Forms.Label>()
@@ -121,7 +121,7 @@ internal partial class Program
             var row = note.Parent!;
             var stack = row.Parent!;
             var index = stack.Controls.GetChildIndex(row);
-            Check(index > 0, "the Bar display toggles follow the provider toggles");
+            Check(index > 0, "the Bar display toggles follow the display filters");
             for (var i = 0; i < index; i++) stack.Controls[i].Visible = false;
             LayoutControlTree(form);
             form.SetScrollOffsetForAcceptance(0);

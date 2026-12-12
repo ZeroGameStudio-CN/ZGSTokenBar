@@ -1,22 +1,56 @@
 using System.ComponentModel;
 using System.Drawing.Drawing2D;
 using System.Globalization;
-using System.Text.Json;
 
 namespace ZGSTokenBar.App;
 
-/// <summary>Live 4-row Verify/Submit Router board with 4-tier dark surface polish, 2-column KV drawer and short-screen fit.</summary>
-internal sealed class RouterVerifyBoard : Control
+// Each control owns a bounded font set. Drop it on scale changes, not on every pointer move.
+internal abstract class RouterOverviewControl : Control
+{
+    private readonly Dictionary<(float Pixels, FontStyle Style, bool Mono), Font> _fonts = [];
+    private float _fontScale;
+
+    protected Font Face(float pixels, FontStyle style = FontStyle.Regular, bool mono = false)
+    {
+        var scale = RouterVisualGeometry.Scale(this);
+        if (Math.Abs(scale - _fontScale) > .001f)
+        {
+            ClearFonts();
+            _fontScale = scale;
+        }
+        var key = (pixels, style, mono);
+        if (!_fonts.TryGetValue(key, out var font))
+        {
+            font = mono ? RouterVerifyBoard.CreateMonoFont(pixels * scale, style)
+                : new Font("Microsoft YaHei UI", pixels * scale, style, GraphicsUnit.Pixel);
+            _fonts.Add(key, font);
+        }
+        return font;
+    }
+
+    private void ClearFonts()
+    {
+        foreach (var font in _fonts.Values) font.Dispose();
+        _fonts.Clear();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) ClearFonts();
+        base.Dispose(disposing);
+    }
+}
+
+internal sealed class RouterVerifyBoard : RouterOverviewControl
 {
     private const int HeaderLogical = 24;
     private const int HeaderGapLogical = 6;
-    private const int OfflineBarLogical = 32;
-    private const int SlotRowLogical = 40;
-    private const int SlotGapLogical = 5;
+    private const int SlotRowLogical = 56;
+    private const int SlotGapLogical = 6;
     private const int DrawerLogical = 82;
     private const int QueuedBarLogical = 26;
     private const int QueuedGapLogical = 6;
-    private const float MinSlotRowLogical = 20f;
+    private const float MinSlotRowLogical = 28f;
     private const float MinSlotGapLogical = 2f;
     private const float MinDrawerLogical = 50f;
     private const float MinDrawerGapLogical = 2f;
@@ -31,7 +65,6 @@ internal sealed class RouterVerifyBoard : Control
     private string? _expandedSlotId;
     private string _pointerTooltip = "";
     private int _hoveredIndex = -1;
-    private int _lastDesiredLogicalHeight;
 
     internal event EventHandler<bool>? PointerTooltipChanged;
     internal event EventHandler? LayoutHeightChanged;
@@ -43,13 +76,15 @@ internal sealed class RouterVerifyBoard : Control
     internal string? ExpandedSlotId => _expandedSlotId;
     internal string PointerTooltip => _pointerTooltip;
 
+    private int Columns => _model.Slots.Count > 1 && Width >= 460 * RouterVisualGeometry.Scale(this) ? 2 : 1;
+    private int RowCount => (_model.Slots.Count + Columns - 1) / Columns;
     internal int DesiredLogicalHeight
     {
         get
         {
             if (!_model.Available || _model.Slots.Count == 0)
-                return HeaderLogical + HeaderGapLogical + OfflineBarLogical;
-            var rows = _model.Slots.Count;
+                return HeaderLogical;
+            var rows = RowCount;
             var height = HeaderLogical + HeaderGapLogical + rows * SlotRowLogical + Math.Max(0, rows - 1) * SlotGapLogical;
             if (!string.IsNullOrEmpty(_expandedSlotId) && _model.Slots.Any(s => string.Equals(s.SlotId, _expandedSlotId, StringComparison.Ordinal)))
                 height += DrawerLogical + 3;
@@ -63,13 +98,13 @@ internal sealed class RouterVerifyBoard : Control
     {
         var s = Math.Max(1f, scale);
         if (!_model.Available || _model.Slots.Count == 0)
-            return (float)Math.Ceiling((HeaderLogical + HeaderGapLogical + OfflineBarLogical) * s);
-        var slotCount = _model.Slots.Count;
+            return (float)Math.Ceiling(HeaderLogical * s);
+        var rows = RowCount;
         var hasExpanded = !string.IsNullOrEmpty(_expandedSlotId)
             && _model.Slots.Any(slot => string.Equals(slot.SlotId, _expandedSlotId, StringComparison.Ordinal));
         var logical = HeaderLogical + HeaderGapLogical
-            + slotCount * MinSlotRowLogical
-            + Math.Max(0, slotCount - 1) * MinSlotGapLogical
+            + rows * MinSlotRowLogical
+            + Math.Max(0, rows - 1) * MinSlotGapLogical
             + (hasExpanded ? MinDrawerGapLogical + MinDrawerLogical : 0f)
             + 2f;
         return (float)Math.Ceiling(logical * s);
@@ -88,19 +123,15 @@ internal sealed class RouterVerifyBoard : Control
         Invalidate();
     }
 
-    internal void Update(JsonElement? overview)
+    internal void Update(RouterVerifyOverviewModel model)
     {
-        _model = RouterVerifyOverviewModel.Parse(overview);
+        _model = model;
         if (!string.IsNullOrEmpty(_expandedSlotId)
             && (!_model.Available || _model.Slots.All(s => !string.Equals(s.SlotId, _expandedSlotId, StringComparison.Ordinal))))
         {
             _expandedSlotId = null;
         }
         AccessibleDescription = _model.Available ? _model.AccessibleSummary() : "Verify/Submit Router 未连接";
-        var nextHeight = DesiredLogicalHeight;
-        var heightChanged = nextHeight != _lastDesiredLogicalHeight;
-        _lastDesiredLogicalHeight = nextHeight;
-        if (heightChanged) LayoutHeightChanged?.Invoke(this, EventArgs.Empty);
         RefreshHoverTooltip();
         Invalidate();
     }
@@ -110,12 +141,7 @@ internal sealed class RouterVerifyBoard : Control
         if (!_model.Available || _model.Slots.All(s => !string.Equals(s.SlotId, slotId, StringComparison.Ordinal)))
             return;
         _expandedSlotId = string.Equals(_expandedSlotId, slotId, StringComparison.Ordinal) ? null : slotId;
-        var nextHeight = DesiredLogicalHeight;
-        if (nextHeight != _lastDesiredLogicalHeight)
-        {
-            _lastDesiredLogicalHeight = nextHeight;
-            LayoutHeightChanged?.Invoke(this, EventArgs.Empty);
-        }
+        LayoutHeightChanged?.Invoke(this, EventArgs.Empty);
         Invalidate();
     }
 
@@ -214,16 +240,16 @@ internal sealed class RouterVerifyBoard : Control
         UiPaint.PrepareQuality(g);
         var now = DateTimeOffset.UtcNow;
         var headerH = HeaderLogical * s;
-        using var titleFont = new Font("Segoe UI", UiTokens.FontBody * s, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var kpiLabelFont = new Font("Microsoft YaHei UI", 10f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var kpiValueFont = new Font("Segoe UI", 10.8f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var pillFont = new Font("Microsoft YaHei UI", 9.8f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var primaryFont = new Font("Microsoft YaHei UI", 10.8f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var secondaryFont = new Font("Microsoft YaHei UI", 10f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var monoFont = CreateMonoFont(10.4f * s, FontStyle.Bold);
-        using var drawerKeyFont = new Font("Microsoft YaHei UI", 9.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var drawerValFont = new Font("Microsoft YaHei UI", 9.8f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var linkFont = new Font("Microsoft YaHei UI", 9.8f * s, FontStyle.Bold, GraphicsUnit.Pixel);
+        var titleFont = Face(12, FontStyle.Bold);
+        var kpiLabelFont = Face(10.5f);
+        var kpiValueFont = Face(11.5f, FontStyle.Bold);
+        var pillFont = Face(11, FontStyle.Bold);
+        var primaryFont = Face(11.5f, FontStyle.Bold);
+        var secondaryFont = Face(11);
+        var monoFont = Face(11.5f, FontStyle.Bold, mono: true);
+        var drawerKeyFont = Face(10.5f);
+        var drawerValFont = Face(10.5f);
+        var linkFont = Face(10.5f, FontStyle.Bold);
 
         const string heading = "验证提交池";
         var headingW = MonitorStripPaint.MeasureWidth(g, heading, titleFont);
@@ -233,16 +259,9 @@ internal sealed class RouterVerifyBoard : Control
 
         if (!_model.Available || _model.Slots.Count == 0)
         {
-            TextRenderer.DrawText(g, "未连接", secondaryFont,
+            TextRenderer.DrawText(g, _model.Available ? "暂无槽位" : "未连接或未启用", secondaryFont,
                 new Rectangle(headingW + (int)(10 * s), 0, Width - headingW - (int)(12 * s), (int)Math.Round(headerH)),
                 UiTokens.Muted, MonitorStripPaint.DrawFlags);
-            var barTop = headerH + HeaderGapLogical * s;
-            var barH = Math.Max(18f * s, Math.Min(OfflineBarLogical * s, Height - barTop - 1f));
-            var offlineRect = new RectangleF(0.5f, barTop, Math.Max(1f, Width - 1f), barH);
-            UiPaint.CardShell(g, offlineRect, _palette.ElevatedRow, _palette.SubtleBorder, UiTokens.RadiusControl * s);
-            TextRenderer.DrawText(g, "Verify/Submit Router 未连接或当前监视服务未启用验证池", secondaryFont,
-                Rectangle.Round(RectangleF.Inflate(offlineRect, -10 * s, 0)),
-                UiTokens.Muted, MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
             base.OnPaint(e);
             return;
         }
@@ -254,13 +273,13 @@ internal sealed class RouterVerifyBoard : Control
         var hotTotal = Math.Max(ready, _model.Slots.Count - standby);
         var kpis = new List<MonitorKpiItem>(4)
         {
-            new("热备", $"{ready}/{hotTotal}", ready > 0 ? UiTokens.Positive : UiTokens.Muted),
+            new("就绪", $"{ready}/{hotTotal}", ready > 0 ? UiTokens.Positive : UiTokens.Muted),
         };
         if (_model.Active > 0) kpis.Add(new("执行", _model.Active.ToString(CultureInfo.InvariantCulture), UiTokens.Info));
         kpis.Add(new("排队", _model.Queued.ToString(CultureInfo.InvariantCulture), _model.Queued > 0 ? UiTokens.Accent : UiTokens.Muted));
         if (_model.Blocked > 0) kpis.Add(new("阻塞", _model.Blocked.ToString(CultureInfo.InvariantCulture), UiTokens.Negative));
-        else if (dirty > 0) kpis.Add(new("待清", dirty.ToString(CultureInfo.InvariantCulture), UiTokens.Negative));
-        else kpis.Add(new("完成", _model.Completed.ToString(CultureInfo.InvariantCulture), _model.Completed > 0 ? UiTokens.Positive : UiTokens.Muted));
+        if (dirty > 0) kpis.Add(new("待清", dirty.ToString(CultureInfo.InvariantCulture), UiTokens.Negative));
+        if (standby > 0) kpis.Add(new("待机", standby.ToString(CultureInfo.InvariantCulture), UiTokens.Muted));
 
         var kpiEstimate = 0f;
         for (var i = 0; i < kpis.Count; i++)
@@ -283,152 +302,67 @@ internal sealed class RouterVerifyBoard : Control
             base.OnPaint(e);
             return;
         }
-        var slotCount = _model.Slots.Count;
-        var hasExpanded = !string.IsNullOrEmpty(_expandedSlotId)
-            && _model.Slots.Any(slot => string.Equals(slot.SlotId, _expandedSlotId, StringComparison.Ordinal));
-        var showQueuedBar = _model.QueuedSubmissions.Count > 0;
-
-        var rowH = SlotRowLogical * s;
-        var gap = SlotGapLogical * s;
-        var drawerH = hasExpanded ? DrawerLogical * s : 0f;
-        var drawerGap = hasExpanded ? 3f * s : 0f;
-        var queuedReserve = showQueuedBar ? (QueuedGapLogical + QueuedBarLogical) * s : 0f;
-
-        var idealTotal = slotCount * rowH + Math.Max(0, slotCount - 1) * gap + drawerH + drawerGap + queuedReserve;
-        if (idealTotal > availBodyH)
-        {
-            // First yield optional queued bar if space is tight (it stays visible in header KPI + tooltip).
-            showQueuedBar = false;
-            queuedReserve = 0f;
-            var withoutQueued = slotCount * rowH + Math.Max(0, slotCount - 1) * gap + drawerH + drawerGap;
-            if (withoutQueued > availBodyH)
-            {
-                var minGap = MinSlotGapLogical * s;
-                var minDrawerGap = hasExpanded ? MinDrawerGapLogical * s : 0f;
-                var minRowsAndDrawer = slotCount * MinSlotRowLogical * s + (hasExpanded ? MinDrawerLogical * s : 0f);
-                var minGapsTotal = Math.Max(0, slotCount - 1) * minGap + minDrawerGap;
-
-                if (availBodyH >= minRowsAndDrawer + minGapsTotal)
-                {
-                    var idealGapsTotal = Math.Max(0, slotCount - 1) * gap + drawerGap;
-                    var idealRowsAndDrawer = slotCount * rowH + drawerH;
-                    var t = Math.Clamp(
-                        (availBodyH - (minRowsAndDrawer + minGapsTotal))
-                        / Math.Max(1f, (idealRowsAndDrawer + idealGapsTotal) - (minRowsAndDrawer + minGapsTotal)),
-                        0f, 1f);
-                    gap = minGap + (gap - minGap) * t;
-                    drawerGap = hasExpanded ? minDrawerGap + (drawerGap - minDrawerGap) * t : 0f;
-                    var contentBudget = Math.Max(1f, availBodyH - Math.Max(0, slotCount - 1) * gap - drawerGap);
-                    if (hasExpanded)
-                    {
-                        rowH = (MinSlotRowLogical + (SlotRowLogical - MinSlotRowLogical) * t) * s;
-                        drawerH = Math.Max(MinDrawerLogical * s, contentBudget - slotCount * rowH);
-                    }
-                    else
-                    {
-                        rowH = Math.Min(SlotRowLogical * s, contentBudget / Math.Max(1, slotCount));
-                    }
-                }
-                else
-                {
-                    // Ultra-compact fallback: allocate proportionally inside availBodyH so nothing can clip past Height.
-                    gap = Math.Min(minGap, Math.Max(1f, availBodyH * 0.01f));
-                    drawerGap = hasExpanded ? Math.Min(minDrawerGap, Math.Max(1f, gap)) : 0f;
-                    var contentBudget = Math.Max(1f, availBodyH - Math.Max(0, slotCount - 1) * gap - drawerGap);
-                    if (hasExpanded)
-                    {
-                        var totalWeight = slotCount * MinSlotRowLogical + MinDrawerLogical;
-                        rowH = contentBudget * MinSlotRowLogical / totalWeight;
-                        drawerH = Math.Max(1f, contentBudget - slotCount * rowH);
-                    }
-                    else
-                    {
-                        rowH = contentBudget / Math.Max(1, slotCount);
-                    }
-                }
-            }
-        }
-
+        var cols = Columns;
+        var rows = RowCount;
+        var expandedSlot = _model.Slots.FirstOrDefault(slot => slot.SlotId == _expandedSlotId);
+        var drawerGap = expandedSlot is not null ? MinDrawerGapLogical * s : 0f;
+        var minDrawer = expandedSlot is null ? 0 : MinDrawerLogical * s;
+        var minRows = rows * MinSlotRowLogical * s + Math.Max(0, rows - 1) * MinSlotGapLogical * s;
+        var showQueuedBar = _model.QueuedSubmissions.Count > 0 &&
+            availBodyH >= minRows + minDrawer + drawerGap + (QueuedGapLogical + QueuedBarLogical) * s;
+        var height = availBodyH - (showQueuedBar ? (QueuedGapLogical + QueuedBarLogical) * s : 0);
+        var drawerH = expandedSlot is null ? 0 : Math.Min(DrawerLogical * s,
+            Math.Max(Math.Min(minDrawer, height * .46f), height - minRows - drawerGap));
+        var gap = height >= (rows * SlotRowLogical + (rows - 1) * SlotGapLogical) * s + drawerH + drawerGap
+            ? SlotGapLogical * s : MinSlotGapLogical * s;
+        var rowH = Math.Max(1, Math.Min(SlotRowLogical * s, (height - drawerH - drawerGap - (rows - 1) * gap) / rows));
+        var colGap = SlotGapLogical * s;
+        var tileW = (Width - 1f - (cols - 1) * colGap) / cols;
         var y = bodyTop;
-        var pillW = 74f * s;
-        var pillH = Math.Max(1f, Math.Min(rowH - 2f, Math.Max(12f * s, Math.Min(rowH - 4f * s, 22f * s))));
-        var rightMetricW = 76f * s;
-        var chevronAreaW = 20f * s;
         var pointer = IsHandleCreated ? PointToClient(Cursor.Position) : new Point(-10000, -10000);
         var pointerInside = ClientRectangle.Contains(pointer);
 
-        for (var i = 0; i < slotCount; i++)
+        for (var row = 0; row < rows; row++)
         {
-            var slot = _model.Slots[i];
-            var expanded = string.Equals(_expandedSlotId, slot.SlotId, StringComparison.Ordinal);
-            var rowRect = new RectangleF(0.5f, y, Math.Max(1f, Width - 1f), rowH);
-            var accent = RouterVerifyOverviewModel.PillAccent(slot);
-            var hovered = pointerInside && rowRect.Contains(pointer);
-            var rowFill = expanded
-                ? UiTokens.Mix(_palette.ElevatedRowHover, accent, .07f)
-                : hovered
-                    ? _palette.ElevatedRowHover
-                    : _palette.ElevatedRow;
-            var rowBorder = expanded
-                ? accent.WithAlpha(150)
-                : hovered
-                    ? accent.WithAlpha(90)
-                    : _palette.SubtleBorder;
-            UiPaint.CardShell(g, rowRect, rowFill, rowBorder, UiTokens.RadiusControl * s);
-
-            if (slot.State is "leased" or "reclaiming" or "dirty_blocked" || expanded)
+            var expandRow = false;
+            for (var col = 0; col < cols; col++)
             {
-                var stripe = new RectangleF(rowRect.X + 1.5f * s, rowRect.Y + 7f * s, 2.5f * s, Math.Max(6f, rowRect.Height - 14f * s));
-                using var stripeBrush = new SolidBrush(accent.WithAlpha(expanded ? 235 : 185));
-                UiPaint.FillRounded(g, stripeBrush, stripe, 1.5f * s);
+                var i = row * cols + col;
+                if (i >= _model.Slots.Count) break;
+                var item = _model.Slots[i];
+                var expanded = item == expandedSlot;
+                expandRow |= expanded;
+                var tile = new RectangleF(.5f + col * (tileW + colGap), y, tileW, rowH);
+                var accent = RouterVerifyOverviewModel.PillAccent(item);
+                var hovered = pointerInside && tile.Contains(pointer);
+                var fill = expanded ? UiTokens.Mix(_palette.ElevatedRowHover, accent, .07f)
+                    : hovered ? _palette.ElevatedRowHover : _palette.ElevatedRow;
+                var border = expanded || hovered ? accent.WithAlpha(expanded ? 170 : 98) : _palette.SubtleBorder;
+                UiPaint.CardShell(g, tile, fill, border, UiTokens.RadiusControl * s);
+
+                var stacked = rowH >= 44f * s;
+                var lineH = stacked ? rowH * .5f : rowH;
+                var pillH = Math.Min(lineH, 20 * s);
+                var pill = new RectangleF(tile.Left + 8 * s, y + (lineH - pillH) / 2f, 72 * s, pillH);
+                UiPaint.Pill(g, pill, RouterVerifyOverviewModel.PillLabel(item), pillFont, accent, fill, s, dot: true);
+                var (metric, color) = RouterVerifyOverviewModel.SlotRightMetric(item, now);
+                var metricBox = new RectangleF(tile.Right - 104 * s, y, 78 * s, lineH);
+                TextRenderer.DrawText(g, metric, monoFont, Rectangle.Round(metricBox), color,
+                    MonitorStripPaint.DrawFlags | TextFormatFlags.Right | TextFormatFlags.EndEllipsis);
+                DrawChevron(g, tile.Right - 13 * s, y + lineH / 2, expanded, hovered ? UiTokens.TextStrong : UiTokens.Muted, s);
+                var caption = stacked
+                    ? new RectangleF(tile.Left + 11 * s, y + lineH - s, tile.Width - 22 * s, lineH - s)
+                    : new RectangleF(pill.Right + 6 * s, y, Math.Max(0, metricBox.Left - pill.Right - 8 * s), lineH);
+                var quiet = item.State == "clean";
+                TextRenderer.DrawText(g, RouterVerifyOverviewModel.SlotCaption(item), quiet ? secondaryFont : primaryFont,
+                    Rectangle.Round(caption), quiet ? UiTokens.TextSecondary : UiTokens.TextStrong,
+                    MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
+                _regions.Add(new(tile, RegionKind.SlotRow, item, RouterVerifyOverviewModel.SlotTooltip(item, now)));
             }
-
-            var padX = 10f * s;
-            var pillRect = new RectangleF(rowRect.X + padX, rowRect.Y + (rowH - pillH) / 2f, pillW, pillH);
-            UiPaint.Pill(g, pillRect, RouterVerifyOverviewModel.PillLabel(slot), pillFont, accent, rowFill, s, dot: true);
-
-            var rightX = rowRect.Right - padX - chevronAreaW - rightMetricW;
-            var textLeft = pillRect.Right + 10f * s;
-            var textAvailW = Math.Max(20f, rightX - textLeft - 8f * s);
-            var (primary, secondary, primaryColor, secondaryColor) = RouterVerifyOverviewModel.SlotInlineSummary(slot);
-            var primaryW = MonitorStripPaint.MeasureWidth(g, primary, primaryFont);
-            var rowIntY = (int)Math.Round(rowRect.Y);
-            var rowIntH = (int)Math.Round(rowRect.Height);
-
-            if (secondary.Length == 0 || primaryW + 24f * s >= textAvailW)
-            {
-                var combined = secondary.Length > 0 ? $"{primary}  ·  {secondary}" : primary;
-                TextRenderer.DrawText(g, combined, primaryFont,
-                    new Rectangle((int)Math.Round(textLeft), rowIntY, (int)Math.Floor(textAvailW), rowIntH),
-                    primaryColor, MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
-            }
-            else
-            {
-                var pDrawW = Math.Min(primaryW, (int)Math.Floor(textAvailW));
-                TextRenderer.DrawText(g, primary, primaryFont,
-                    new Rectangle((int)Math.Round(textLeft), rowIntY, pDrawW, rowIntH),
-                    primaryColor, MonitorStripPaint.DrawFlags);
-                var sepX = textLeft + pDrawW + 8f * s;
-                var secAvail = (int)Math.Floor(textLeft + textAvailW - sepX);
-                if (secAvail > 12)
-                {
-                    TextRenderer.DrawText(g, "·  " + secondary, secondaryFont,
-                        new Rectangle((int)Math.Round(sepX), rowIntY, secAvail, rowIntH),
-                        secondaryColor, MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
-                }
-            }
-
-            var (metricText, metricColor) = RouterVerifyOverviewModel.SlotRightMetric(slot, now);
-            TextRenderer.DrawText(g, metricText, monoFont,
-                new Rectangle((int)Math.Round(rightX), rowIntY, (int)Math.Round(rightMetricW), rowIntH),
-                metricColor, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
-
-            DrawChevron(g, rowRect.Right - padX - chevronAreaW / 2f + 2f * s, rowRect.Y + rowH / 2f, expanded, hovered ? UiTokens.TextStrong : UiTokens.Muted, s);
-            _regions.Add(new(rowRect, RegionKind.SlotRow, slot, RouterVerifyOverviewModel.SlotTooltip(slot, now)));
             y += rowH;
-
-            if (expanded)
+            if (expandRow && expandedSlot is { } slot)
             {
+                var accent = RouterVerifyOverviewModel.PillAccent(slot);
                 y += drawerGap;
                 var drawerRect = new RectangleF(8f * s, y, Math.Max(1f, Width - 16f * s), drawerH);
                 _expandedDrawerBounds = drawerRect;
@@ -484,7 +418,7 @@ internal sealed class RouterVerifyBoard : Control
                 y += drawerH;
             }
 
-            if (i + 1 < slotCount) y += gap;
+            if (row + 1 < rows) y += gap;
         }
 
         if (showQueuedBar && y + QueuedGapLogical * s + 18f * s <= Height)
@@ -494,9 +428,9 @@ internal sealed class RouterVerifyBoard : Control
             var qRect = new RectangleF(0.5f, y, Math.Max(1f, Width - 1f), qH);
             var qFill = UiTokens.Mix(_palette.ElevatedRow, UiTokens.Accent, .07f);
             UiPaint.CardShell(g, qRect, qFill, UiTokens.Accent.WithAlpha(85), UiTokens.RadiusControl * s);
-            var qNames = string.Join("  ·  ", _model.QueuedSubmissions.Take(3).Select(sub => $"{sub.DisplayName}（{sub.FileCount} 文件）"));
-            var more = _model.Queued > 3 ? $"  等 {_model.Queued} 项" : "";
-            TextRenderer.DrawText(g, $"验证队列 ({_model.Queued})：{qNames}{more}", secondaryFont,
+            var qNames = string.Join("   ·   ", _model.QueuedSubmissions.Take(2).Select(sub => sub.DisplayName));
+            var more = _model.Queued > 2 ? $"  +{_model.Queued - 2}" : "";
+            TextRenderer.DrawText(g, $"待验证    {qNames}{more}", secondaryFont,
                 Rectangle.Round(RectangleF.Inflate(qRect, -10 * s, 0)),
                 UiTokens.TextSecondary, MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
             _regions.Add(new(qRect, RegionKind.QueuedBar, null, _model.SummaryTooltip(now)));
@@ -551,11 +485,11 @@ internal sealed class RouterVerifyBoard : Control
 }
 
 /// <summary>Compact recent completions feed for the Router overview tab with crisp vector glyphs and explicit jump-to-history link.</summary>
-internal sealed class RouterRecentFeed : Control
+internal sealed class RouterRecentFeed : RouterOverviewControl
 {
     private const int HeaderLogical = 24;
     private const int HeaderGapLogical = 6;
-    internal const int MinimumFeedLogicalHeight = 52;
+    internal const int MinimumFeedLogicalHeight = 76;
 
     private RouterVisualPalette _palette = new(RouterVisualPalette.PanelCanvas);
     private IReadOnlyList<RouterRecentItem> _items = [];
@@ -668,14 +602,14 @@ internal sealed class RouterRecentFeed : Control
 
         UiPaint.PrepareQuality(g);
         var headerH = Math.Min(HeaderLogical * s, Height);
-        using var titleFont = new Font("Segoe UI", UiTokens.FontBody * s, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var badgeFont = new Font("Microsoft YaHei UI", 9.6f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var linkFont = new Font("Microsoft YaHei UI", 10f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var rowTitleFont = new Font("Microsoft YaHei UI", 10.6f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var tagFont = new Font("Microsoft YaHei UI", 9.4f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var monoFont = RouterVerifyBoard.CreateMonoFont(10f * s);
+        var titleFont = Face(12, FontStyle.Bold);
+        var badgeFont = Face(10.5f);
+        var linkFont = Face(11, FontStyle.Bold);
+        var rowTitleFont = Face(11.5f);
+        var tagFont = Face(10.5f, FontStyle.Bold);
+        var monoFont = Face(11, mono: true);
 
-        const string heading = "近期动态";
+        const string heading = "近期结果";
         var headingW = MonitorStripPaint.MeasureWidth(g, heading, titleFont);
         TextRenderer.DrawText(g, heading, titleFont,
             new Rectangle(0, 0, headingW + (int)(6 * s), (int)Math.Round(headerH)),
@@ -718,8 +652,7 @@ internal sealed class RouterRecentFeed : Control
         }
 
         var maxTarget = Math.Min(5, _items.Count);
-        var desiredRowH = Math.Clamp(bodyH / Math.Max(1, maxTarget), 20f * s, 34f * s);
-        var visibleCount = Math.Min(maxTarget, Math.Max(1, (int)Math.Floor(bodyH / desiredRowH)));
+        var visibleCount = Math.Min(maxTarget, Math.Max(1, (int)Math.Floor(bodyH / (23f * s))));
         var rowH = Math.Min(34f * s, bodyH / visibleCount);
 
         using var dividerPen = new Pen(UiTokens.Mix(surface, Color.White, .055f), 1f);
@@ -751,11 +684,11 @@ internal sealed class RouterRecentFeed : Control
             var rightCursor = durX - 6f * s;
             if (item.SourceTag.Length > 0)
             {
-                var sW = Math.Max(slotW, MonitorStripPaint.MeasureWidth(g, item.SourceTag, monoFont) + 4f * s);
+                var sW = Math.Clamp(MonitorStripPaint.MeasureWidth(g, item.SourceTag, monoFont) + 4f * s, slotW, 95f * s);
                 rightCursor -= sW;
                 TextRenderer.DrawText(g, item.SourceTag, monoFont,
                     new Rectangle((int)Math.Round(rightCursor), intY, (int)Math.Round(sW), intH),
-                    UiTokens.Muted, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                    UiTokens.Muted, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
                 rightCursor -= 6f * s;
             }
 

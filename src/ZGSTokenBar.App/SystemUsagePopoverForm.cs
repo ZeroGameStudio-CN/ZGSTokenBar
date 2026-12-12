@@ -56,8 +56,8 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
     private static readonly Color GraphiteRail = Color.FromArgb(19, 255, 255, 255);
     private static readonly Color GraphiteHeroText = Color.FromArgb(247, 248, 250);
     private static readonly Color GraphitePrimaryText = Color.FromArgb(230, 233, 239);
-    private static readonly Color GraphiteSecondaryText = Color.FromArgb(140, 147, 163);
-    private static readonly Color GraphiteMutedText = Color.FromArgb(98, 105, 120);
+    private static readonly Color GraphiteSecondaryText = Color.FromArgb(162, 172, 190);
+    private static readonly Color GraphiteMutedText = Color.FromArgb(130, 140, 160);
     private static readonly Color TopSpeedAccent = Color.FromArgb(124, 232, 192);
     private static readonly Color RecordedAccent = Color.FromArgb(91, 212, 170);
     private static readonly Color EstimateAccent = Color.FromArgb(232, 185, 92);
@@ -846,7 +846,9 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
         {
             for (var index = 0; index < _processes.Length; index++)
             {
-                DrawProcessRow(graphics, body, body.Y + 236 + index * 18, _processes[index], primary, muted);
+                var rowY = body.Y + 236 + index * 18;
+                if (index > 0) graphics.DrawLine(divider, body.X + 16, rowY - 1, body.Right - 16, rowY - 1);
+                DrawProcessRow(graphics, body, rowY, _processes[index], primary, muted);
             }
         }
 

@@ -43,6 +43,29 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
 
     internal event EventHandler<string>? HistoryScopeChanged;
     internal RouterMonitorTab ActiveTab => _activeTab;
+    internal int RecentCount => _recentFeed.Items.Count;
+    internal int? VerifyQueueCount => _verifyBoard.Model.Available ? _verifyBoard.Model.Queued : null;
+    internal string WorkspaceStatus => _primaryHeadline.Text;
+    protected override Size PanelSize
+    {
+        get
+        {
+            if (_activeTab != RouterMonitorTab.Overview) return PreferredBodySize;
+            if (!_available && _viewFailureNotice.Length > 0) return new(672, 158);
+            if (_snapshot is null || _verifyBoard.ExpandedSlotId is not null) return new(672, 552);
+            // Reserve space for a stable number of recent rows, independent of incoming traffic.
+            var hasPool = _verifyBoard.Model.Available && _verifyBoard.Model.Slots.Count > 0;
+            var quiet = _primaryLogicalHeight <= 56 && _verifyBoard.Model is { Active: 0, Queued: 0, Blocked: 0 }
+                && _verifyBoard.Model.Slots.All(slot => slot.State == "clean");
+            return new(672, (hasPool, quiet) switch
+            {
+                (true, false) => 552,
+                (true, true) => _recentFeed.Items.Count == 0 ? 388 : 464,
+                (false, false) => 432,
+                _ => _recentFeed.Items.Count == 0 ? 292 : 348,
+            });
+        }
+    }
     internal RouterHistoryRangeKind HistoryScope => _historyScope;
     internal string CustomHistoryDay => _customHistoryDay;
     internal RouterSnapshot? Snapshot => _snapshot;
@@ -55,7 +78,6 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     internal RouterMonitorForm(RouterMonitorClient? client = null, bool observe = true, string? initialProject = null)
     {
         _project = initialProject ?? RouterMonitorClient.AllProjects;
-        _detailsProject = _project;
         _activeTab = initialProject is { Length: > 0 } && initialProject != RouterMonitorClient.AllProjects
             ? RouterMonitorTab.QueueAndHistory
             : RouterMonitorTab.Overview;
@@ -92,6 +114,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _tabOverview.Margin = new Padding(1, 0, 1, 0);
         _tabDetails = Button("队列与历史", () => SelectTabAsync(RouterMonitorTab.QueueAndHistory));
         _tabDetails.AccessibleName = "切换视图 队列与历史";
+        _tips.SetToolTip(_tabDetails, "数字为当前范围的待调度任务数，不含验证提交队列");
         _tabDetails.Margin = new Padding(1, 0, 1, 0);
         var tabFlow = Flow(_tabOverview, _tabDetails);
         tabFlow.Dock = DockStyle.Fill;
@@ -273,11 +296,61 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _tabDetails.Selected = !overview;
         _overviewPage.Visible = overview;
         _detailsPage.Visible = !overview;
+        FitPanel();
         if (performLayout)
         {
             _pageHost.PerformLayout();
             (overview ? _overviewPage : _detailsPage).PerformLayout();
         }
+    }
+
+    // A new hover or an explicit Overview selection returns to global scope. Geometry refreshes never do.
+    internal void PrepareOverview()
+    {
+        if (_controlling || IsDisposed) return;
+        if (_verifyBoard.ExpandedSlotId is { } slot) _verifyBoard.ToggleSlot(slot);
+        _activeTab = RouterMonitorTab.Overview;
+        if (_project != RouterMonitorClient.AllProjects)
+        {
+            ResetObservedProject(RouterMonitorClient.AllProjects);
+            _primaryHeadline.Text = "读取中";
+            _primaryHeadline.Accent = UiTokens.Muted;
+            _viewFailureNotice = _notice.Text = "";
+            _freshness.ForeColor = UiTokens.Muted;
+            _primaryProjectTag.Text = "";
+            _primarySingle.Visible = _active.Visible = _primaryQueueBadge.Visible = false;
+            _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
+            _tabDetails.BadgeText = "";
+            _freshness.Text = "连接中";
+        }
+        else if (_available && _snapshot is { } last && !last.IsFresh(DateTimeOffset.UtcNow))
+        {
+            ApplySnapshot(last);
+        }
+        SyncActiveTabVisibility();
+    }
+
+    internal async Task OpenAllHistoryAsync()
+    {
+        if (_controlling || IsDisposed) return;
+        _kind.SelectedIndex = _outcome.SelectedIndex = 0;
+        _query.Clear();
+        _customHistoryDay = "all";
+        _historyScope = RouterHistoryRangeKind.All;
+        _queueOffset = _historyOffset = 0;
+        SyncHistoryScopeButtons();
+        if (_project != RouterMonitorClient.AllProjects)
+        {
+            await SelectProjectAsync(RouterMonitorClient.AllProjects);
+            return;
+        }
+        if (!_pinned) RequestPinChange(true);
+        _activeTab = RouterMonitorTab.QueueAndHistory;
+        SyncActiveTabVisibility();
+        SyncDetailsLayout();
+        if (_snapshot is null) await RefreshViewAsync();
+        else await Task.WhenAll(RefreshQueueAsync(), HistoryAsync());
+        UpdateControls();
     }
 
     internal async Task SelectTabAsync(RouterMonitorTab tab)
@@ -288,17 +361,9 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
 
         if (tab == RouterMonitorTab.Overview)
         {
-            _detailsProject = _project;
-            _activeTab = RouterMonitorTab.Overview;
-            SyncActiveTabVisibility();
-            if (_project != RouterMonitorClient.AllProjects)
-            {
-                await SwitchObservedProjectAsync(RouterMonitorClient.AllProjects, keepTab: true);
-            }
-            else if (_snapshot is not null)
-            {
-                ApplyOverviewSections(_snapshot, _snapshot.IsFresh(DateTimeOffset.UtcNow));
-            }
+            PrepareOverview();
+            if (_snapshot is null) await RefreshViewAsync();
+            else if (_available) ApplyOverviewSections(_snapshot, _snapshot.IsFresh(DateTimeOffset.UtcNow));
             UpdateControls();
             return;
         }
@@ -306,11 +371,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _activeTab = RouterMonitorTab.QueueAndHistory;
         SyncActiveTabVisibility();
         SyncDetailsLayout();
-        if (_project != _detailsProject)
-        {
-            await SwitchObservedProjectAsync(_detailsProject, keepTab: true);
-        }
-        else if (_snapshot is not null)
+        if (_snapshot is not null)
         {
             var needQueue = !_queueReady || PageRows(_queue) != _queuePageSize;
             var needHistory = _historyReadAt == default || PageRows(_history) != _historyPageSize;
@@ -336,7 +397,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _nativeStop.Text = RouterJson.Text(primary, "label", "停止并收尾");
 
         // Overview primary workspace menu
-        var primaryControllable = snapshotFresh
+        var primaryControllable = _activeTab == RouterMonitorTab.Overview && snapshotFresh
             && RouterJson.IsHex(_primaryProjectKey, 64)
             && _primaryView.ValueKind == JsonValueKind.Object
             && RouterJson.IsHex(RouterJson.Text(_primaryView, "requestId"), 32);

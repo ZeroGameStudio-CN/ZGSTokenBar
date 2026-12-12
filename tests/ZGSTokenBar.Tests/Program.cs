@@ -222,8 +222,8 @@ if (args.Length == 2 && args[0] == "--router-capture")
 if (args.Length > 0 && args[0] == "--router-module")
 {
     System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
-    RouterModuleTests.Run();
-    if (args.Length == 2) RouterModuleTests.Capture(args[1]);
+    RouterModuleTests.Run(args.Length == 2 ? args[1] : null);
+    if (args.Length == 2) RouterModuleTests.Capture(args[1], includeSharedChecks: false);
     Console.WriteLine("PASS native Router transport, controls, freshness and presentation");
     return 0;
 }

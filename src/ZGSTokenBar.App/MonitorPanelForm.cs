@@ -13,6 +13,8 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
     private float _appliedScale = -1;
     private QuotaBackgroundTheme? _appliedTheme;
     private Size _bodySize = PreferredBodySize;
+    private Rectangle _workingArea;
+    protected virtual Size PanelSize => PreferredBodySize;
     private PopoverTailSide _tailSide = PopoverTailSide.Bottom;
     private float _tailOffset;
     private Size _appliedWindowSize;
@@ -245,8 +247,28 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
             _appliedScale = _popoverScale;
             _appliedTheme = theme;
         }
-        _bodySize = new(Math.Min((int)(PreferredBodySize.Width * _popoverScale), area.Width - (int)(16 * _popoverScale)),
-            Math.Min((int)(PreferredBodySize.Height * _popoverScale), area.Height - (int)(28 * _popoverScale)));
+        _workingArea = area;
+        PlacePanel(anchor, area, ClampedSize(area));
+    }
+
+    private Size ClampedSize(Rectangle area)
+    {
+        var desired = PanelSize;
+        return new(Math.Min((int)(desired.Width * _popoverScale), area.Width - (int)(16 * _popoverScale)),
+            Math.Min((int)(desired.Height * _popoverScale), area.Height - (int)(28 * _popoverScale)));
+    }
+
+    // Only a change of surface or density should move a live panel. Retain the original dock anchor.
+    protected void FitPanel()
+    {
+        if (_workingArea.IsEmpty || !Visible || IsDisposed || Disposing) return;
+        var next = ClampedSize(_workingArea);
+        if (next != _bodySize) PlacePanel(_hoverAnchor, _workingArea, next);
+    }
+
+    private void PlacePanel(Rectangle anchor, Rectangle area, Size body)
+    {
+        _bodySize = body;
         var tail = (int)(8 * _popoverScale);
         var placement = TaskbarMiniPopoverMath.Place(anchor, _bodySize, tail, (int)(3 * _popoverScale), area);
         _tailSide = placement.TailSide; _tailOffset = placement.TailOffset;

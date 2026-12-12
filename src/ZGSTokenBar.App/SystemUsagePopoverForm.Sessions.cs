@@ -122,7 +122,7 @@ internal sealed partial class SystemUsagePopoverForm
 
         var contentRight = panel.Right - pad - (isScrollable ? 8f : 0f);
         var hasNumberedInstance = _displayedSessions.Any(s => s.InstanceNumber > 0 || (s.InstanceLabel is { Length: > 5 }));
-        var chipWidth = hasNumberedInstance ? 62f : 50f;
+        var chipWidth = hasNumberedInstance ? 58f : 47f;
         var chipLeft = panel.X + pad;
         var speedLeft = contentRight - speedWidth;
         var titleLeft = chipLeft + chipWidth + 6f;
@@ -162,19 +162,9 @@ internal sealed partial class SystemUsagePopoverForm
                 ? InstanceRingColor(turn.InstanceRemainingPercent)
                 : ProviderSessionAccent(turn.ProviderId);
             var chip = new RectangleF(chipLeft, top + 2.5f, chipWidth, 15f);
-            using (var path = RoundedRectangle(chip, 4.5f))
-            using (var chipFill = new SolidBrush(UiTokens.Mix(GraphiteTileSurface, ringColor, 0.14f)))
-            using (var chipBorder = new Pen(Color.FromArgb(72, ringColor), 1f))
-            {
-                graphics.FillPath(chipFill, path);
-                graphics.DrawPath(chipBorder, path);
-            }
             DrawInstanceRing(graphics, new RectangleF(chip.X + 2.5f, chip.Y + 1.5f, 12f, 12f), turn.InstanceRemainingPercent, ringColor, turn.ProviderId);
-            using (var chipText = new SolidBrush(ringColor))
-            {
-                graphics.DrawString(instanceLabel, _subtitleFont, chipText,
-                    new RectangleF(chip.X + 15.5f, chip.Y, chip.Width - 17.5f, chip.Height), chipLabel);
-            }
+            graphics.DrawString(instanceLabel, _subtitleFont, muted,
+                new RectangleF(chip.X + 15.5f, chip.Y, chip.Width - 15.5f, chip.Height), chipLabel);
 
             graphics.DrawString(_text.CodexTurnName(turn), _detailFont, primary,
                 new RectangleF(titleLeft, top + 2.5f, titleWidth, 15f), trimmed);

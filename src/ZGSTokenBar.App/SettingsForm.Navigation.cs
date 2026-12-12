@@ -14,7 +14,6 @@ internal sealed partial class SettingsForm
     {
         AddNavigation("general", "\uE713", _text.General);
         AddNavigation("providers", "\uE77B", _text.Modules);
-        AddNavigation("notifications", "\uEA8F", _text.Notifications);
         AddNavigation("display", "\uE790", _text.Display);
         AddNavigation("advanced", "\uE9F9", _text.Advanced);
         AddNavigation("about", "\uE946", _text.About);

@@ -8,12 +8,16 @@ using ZGSTokenBar.Plugin.Router;
 
 internal static partial class RouterModuleTests
 {
-    internal static void Capture(string directory)
+    internal static void Capture(string directory, bool includeSharedChecks = true)
     {
         Directory.CreateDirectory(directory);
         CaptureIcons(directory);
         CaptureHoverAndCloseUp(directory);
-        DailyDurationBreakdown(directory);
+        if (includeSharedChecks)
+        {
+            DailyDurationBreakdown(directory);
+            CheckAdditionalOverviewStates(directory);
+        }
         foreach (var dpi in new[] { 96, 144, 192 })
         {
             using var form = new RouterMonitorForm(new RouterMonitorClient(new Fixture()), observe: false, initialProject: Fixture.Project)
@@ -24,7 +28,7 @@ internal static partial class RouterModuleTests
             form.ConfigureFor(new Rectangle(400, (int)(600 * scale), 48, 44), true, scale,
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new Rectangle(0, 0, (int)(1280 * scale), (int)(800 * scale)));
             form.Show();
-            form.RefreshViewAsync().GetAwaiter().GetResult();
+            Pump(form.RefreshViewAsync());
             form.PerformLayout();
             System.Windows.Forms.Application.DoEvents();
             var taskTitle = AllControls(form).OfType<System.Windows.Forms.Label>().Single(label => label.Text == "Boot To Base · Then Verify Scenario");
@@ -40,7 +44,7 @@ internal static partial class RouterModuleTests
             var closePosition = form.PointToClient(close.PointToScreen(Point.Empty));
             Check(closePosition.X + close.Width <= form.ClientSize.Width, $"Header controls fit popup at {dpi} DPI");
 
-            form.HistoryAsync().GetAwaiter().GetResult();
+            Pump(form.HistoryAsync());
             form.PerformLayout();
             System.Windows.Forms.Application.DoEvents();
             var grid = AllControls(form).OfType<System.Windows.Forms.DataGridView>().Single(g => g.Columns.Count == 6);
@@ -295,7 +299,6 @@ internal static partial class RouterModuleTests
         foreach (var table in AllControls(compactDurations).OfType<RouterGrid>().Where(t => t.Visible))
             Check(table.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(row => row.Height) <= table.ClientSize.Height - table.ColumnHeadersHeight,
                 "Compact duration strip retains scroll-free tables at 192 DPI");
-        CaptureVerifyPool(directory);
         var compactFilterBtn = AllControls(compactDurations).OfType<RouterButton>().Single(b => b.AccessibleName == "筛选记录");
         compactFilterBtn.PerformClick();
         Pump(compactDurations.HistoryAsync());
@@ -312,6 +315,7 @@ internal static partial class RouterModuleTests
         Check(compactStrip.Visible && compactStrip.DesiredLogicalHeight == 28,
             "Collapsing filters on a compact viewport restores the single-row metrics strip");
         compactDurations.Close();
+        CaptureVerifyPool(directory);
     }
 
     private static void CaptureVerifyPool(string directory)
@@ -532,73 +536,7 @@ internal static partial class RouterModuleTests
             form.Close();
         }
 
-        // P0 short-screen 144 DPI capture (1024x728 @ 1.5x with POB_Verify_02 expanded)
-        using (var shortForm = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
-        {
-            ShowInTaskbar = false,
-            StartPosition = System.Windows.Forms.FormStartPosition.Manual,
-            Location = new(-30000, -30000),
-        })
-        {
-            var shortArea = new Rectangle(0, 0, 1024, 728);
-            shortForm.ConfigureFor(new Rectangle(400, shortArea.Bottom, 48, 44), true, scale,
-                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), shortArea);
-            shortForm.Show();
-            Pump(shortForm.RefreshViewAsync());
-            var shortBoard = AllControls(shortForm).OfType<RouterVerifyBoard>().Single();
-            var shortRecent = AllControls(shortForm).OfType<RouterRecentFeed>().Single();
-            shortBoard.ToggleSlot("POB_Verify_02");
-            shortForm.PerformLayout();
-            System.Windows.Forms.Application.DoEvents();
-            Check(shortRecent.Visible && shortRecent.Height >= 48,
-                $"Short-screen overview capture keeps Recent Feed visible (height={shortRecent.Height})");
-            Save(shortForm, Path.Combine(directory, "router-short-overview-144.png"));
-            shortForm.Close();
-        }
-
-        // Short-screen 144 DPI capture with 4 primary projects (1024x728 @ 1.5x) proving zero clipping on Verify Board + Recent Feed.
-        using (var fourProjHandler = CreateFourPrimaryProjectsVerifyFixture())
-        using (var fourProjForm = new RouterMonitorForm(new RouterMonitorClient(fourProjHandler), observe: false)
-        {
-            ShowInTaskbar = false,
-            StartPosition = System.Windows.Forms.FormStartPosition.Manual,
-            Location = new(-30000, -30000),
-        })
-        {
-            var shortArea = new Rectangle(0, 0, 1024, 728);
-            fourProjForm.ConfigureFor(new Rectangle(400, shortArea.Bottom, 48, 44), true, scale,
-                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), shortArea);
-            fourProjForm.Show();
-            Pump(fourProjForm.RefreshViewAsync());
-            var shortBoard = AllControls(fourProjForm).OfType<RouterVerifyBoard>().Single();
-            var shortRecent = AllControls(fourProjForm).OfType<RouterRecentFeed>().Single();
-
-            // Verify POB_Verify_04 expanded fits cleanly first, then capture with POB_Verify_02 expanded so both drawer and trailing slots 03/04 are visible.
-            shortBoard.ToggleSlot("POB_Verify_04");
-            fourProjForm.PerformLayout();
-            System.Windows.Forms.Application.DoEvents();
-            using (var probe4 = new Bitmap(shortBoard.Width, shortBoard.Height))
-                shortBoard.DrawToBitmap(probe4, shortBoard.ClientRectangle);
-            Check(!shortBoard.GetExpandedActionBounds().IsEmpty
-                && shortBoard.GetExpandedActionBounds().Bottom <= shortBoard.ClientSize.Height
-                && shortBoard.GetExpandedDrawerBounds().Bottom <= shortBoard.ClientSize.Height,
-                "Short-screen 4-project capture confirms POB_Verify_04 drawer & button stay unclipped");
-
-            shortBoard.ToggleSlot("POB_Verify_02");
-            fourProjForm.PerformLayout();
-            System.Windows.Forms.Application.DoEvents();
-            using (var rProbe = new Bitmap(shortRecent.Width, shortRecent.Height))
-                shortRecent.DrawToBitmap(rProbe, shortRecent.ClientRectangle);
-            using (var bProbe = new Bitmap(shortBoard.Width, shortBoard.Height))
-                shortBoard.DrawToBitmap(bProbe, shortBoard.ClientRectangle);
-            Check(shortRecent.Visible && shortRecent.Height >= 48 && shortRecent.VisibleRowCount >= 1
-                && shortBoard.GetSlotRowBounds("POB_Verify_04").Bottom <= shortBoard.ClientSize.Height
-                && shortBoard.GetExpandedDrawerBounds().Bottom <= shortBoard.ClientSize.Height
-                && shortBoard.GetExpandedActionBounds().Bottom <= shortBoard.ClientSize.Height,
-                $"Short-screen 4-project capture confirms zero clipping (recentH={shortRecent.Height}, recentRows={shortRecent.VisibleRowCount}, slot04Bottom={shortBoard.GetSlotRowBounds("POB_Verify_04").Bottom:0.##}, boardH={shortBoard.ClientSize.Height})");
-            Save(fourProjForm, Path.Combine(directory, "router-short-4proj-144.png"));
-            fourProjForm.Close();
-        }
+        CheckShortOverview(handler, fourProjects: false, directory);
     }
 
     private static void CaptureHoverAndCloseUp(string directory)
@@ -610,7 +548,7 @@ internal static partial class RouterModuleTests
             var area = new Rectangle(0, 0, (int)(1280 * scale), (int)(900 * scale));
             form.ConfigureFor(new Rectangle(400, area.Bottom, 48, 44), false, scale,
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
-            form.Show(); form.RefreshViewAsync().GetAwaiter().GetResult();
+            form.Show(); Pump(form.RefreshViewAsync());
             Check(!form.Pinned && form.Width == (int)(760 * scale), $"Hover uses the full monitor layout at {dpi} DPI");
         }
         // Close-up: the dock icon (26 px slot) for every state at 6x, with and without a queue.

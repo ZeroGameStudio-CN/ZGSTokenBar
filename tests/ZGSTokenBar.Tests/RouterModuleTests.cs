@@ -13,8 +13,11 @@ using ZGSTokenBar.Host;
 
 internal static partial class RouterModuleTests
 {
-    internal static void Run()
+    internal static void Run() => Run(null);
+
+    internal static void Run(string? captureDirectory)
     {
+        if (captureDirectory is not null) Directory.CreateDirectory(captureDirectory);
         ProjectOrdering();
         PopoverInteraction();
         TaskHeading();
@@ -41,8 +44,8 @@ internal static partial class RouterModuleTests
         OwnedFontScaling();
         DailyThroughputSummary();
         CrossProjectSlotOverlap();
-        DailyDurationBreakdown();
-        VerifyPoolOverview();
+        DailyDurationBreakdown(captureDirectory);
+        VerifyPoolOverview(captureDirectory);
         using var handler = new Fixture();
         using var client = new RouterMonitorClient(handler);
         var snapshot = client.SnapshotAsync().GetAwaiter().GetResult();
@@ -1992,6 +1995,19 @@ internal static partial class RouterModuleTests
         Check(mixedAll.ActiveProjects.Count == 2
             && RouterJson.Text(mixedAll.View, "headline") == "1 个任务 · 1 个窗口",
             "All-project overview separates running job count from external-window-only projects.");
+        using (var fallback = new Fixture { ProjectCatalog = handler.ProjectCatalog })
+        using (var overview = new RouterMonitorForm(new RouterMonitorClient(fallback), observe: false))
+        {
+            overview.ApplySnapshot(mixedAll);
+            Check(overview.WorkspaceStatus == "1 个任务 · 1 个窗口", "Headline distinguishes an Editor window from an active request");
+            fallback.HistoryItems = [JsonSerializer.SerializeToElement(new { id = "old", task = "Old result",
+                outcome = "completed", createdAt = 1720000000 })];
+            Pump(overview.HistoryAsync(forceRefresh: true));
+            Check(overview.RecentCount > 0, "An unfiltered global history can populate the fallback");
+            fallback.HistoryItems = [];
+            Pump(overview.HistoryAsync(forceRefresh: true));
+            Check(overview.RecentCount == 0, "An empty refreshed first page removes obsolete fallback rows");
+        }
         handler.ProjectCatalog = savedCatalog;
         handler.ProjectViews.Remove(idleKey);
 

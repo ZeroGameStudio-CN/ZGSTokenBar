@@ -71,6 +71,17 @@ internal static class IsolatedAcceptance
                 describe,
                 ApiJsonContext.Default.ApiResponseEnvelope));
 
+            foreach (var (action, page) in new[] { ("show", "overview"), ("history", "history"), ("hide", (string?)null) })
+            {
+                var sent = await client.InvokeAsync(Request("ui.router.setVisible", CliApplication.RouterParameters(action)),
+                    TimeSpan.FromSeconds(3), cancellationToken);
+                var readback = await client.InvokeAsync(Request("window.inspect"), TimeSpan.FromSeconds(3), cancellationToken);
+                var state = readback.Result?.Deserialize(ApiJsonContext.Default.WindowInspection);
+                checks.Add(new("router." + action,
+                    sent.Ok && state is not null && state.RouterPage == page && state.RouterVisible == (page is not null),
+                    "Isolated pipe selects and inspects Router presentation"));
+            }
+
             var picker = await client.InvokeAsync(Request("ui.codex.import.open"), TimeSpan.FromSeconds(3), cancellationToken);
             var window = await client.InvokeAsync(Request("window.inspect"), TimeSpan.FromSeconds(3), cancellationToken);
             var accounts = await client.InvokeAsync(Request("codex.accounts.manage", Object(("action", "list"))),
@@ -891,6 +902,13 @@ internal static class IsolatedAcceptance
             }),
         ];
 
+        private string? _routerPage;
+        public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken, bool history = false)
+        {
+            _routerPage = visible ? history ? "history" : "overview" : null;
+            return ValueTask.CompletedTask;
+        }
+
         public ValueTask<WindowInspection> InspectWindowAsync(CancellationToken cancellationToken) =>
             ValueTask.FromResult(new WindowInspection(
                 true,
@@ -899,7 +917,7 @@ internal static class IsolatedAcceptance
                 true,
                 Bounds,
                 true,
-                96) { CodexImportVisible = _importVisible });
+                96) { CodexImportVisible = _importVisible, RouterVisible = _routerPage is not null, RouterPage = _routerPage });
 
         public ValueTask OpenCodexImportsAsync(CancellationToken cancellationToken)
         {

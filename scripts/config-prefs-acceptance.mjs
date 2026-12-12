@@ -28,6 +28,9 @@ function invoke(args, expectedStatus = 0) {
 const rootHelp = invoke(['help']);
 assert.ok(rootHelp.result.commands.some(line => line.startsWith('config prefs')));
 
+const routerHelp = invoke(['router', 'help']);
+assert.ok(routerHelp.result.commands.some(line => line.includes('|history')));
+
 const configHelp = invoke(['config', 'help']);
 assert.equal(configHelp.command, 'config help');
 assert.ok(configHelp.result.commands.some(line => line.includes('--period')));

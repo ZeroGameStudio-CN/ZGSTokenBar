@@ -157,15 +157,22 @@ The compact bar area contains a state glyph and optional queue-count badge, with
 the badge summing waiting requests across all projects with pending work. Running
 and blocked requests are excluded using each project's public `queuedCount`; stale
 or failed contributing observations make the aggregate unavailable. The selected
-project still supplies the execution summary and popup contents.
+project supplies the compact execution summary. The popup opens in global scope.
 Hover opens the complete delayed, anchored panel; clicking pins that same window.
 The popup has no taskbar entry or window chrome. The shared
 pointer timer provides the same leave grace, outside-click and Escape dismissal
 as Codex; dialogs/dropdowns retain interaction. Only a pinned view enables
 execution controls. Data-only card refreshes do not reset window placement or
 dismiss a pinned popup. Screen placement, palette and DPI geometry reuse the bar.
-Current execution, queue and recent history share one page with no tab navigation
-or scrollbars. Queue pages request the visible row count and bypass background
+New hovers return to an all-project overview. The overview separates requests from
+external Editor windows and labels global, project and verification queues separately.
+Catalog pending counts include blocked or running work. They are never used as waiting
+counts. Four verification slots appear in a two-column grid, with diagnostics in the
+selected drawer. Recent verification results take precedence over unfiltered, completed
+global history. An empty first page, context change or disconnection clears stale rows.
+Selecting a slot or opening the queue pins the panel. Full history starts at the first
+page for all projects and all dates without overwriting the saved date preference.
+Queue pages request the visible row count and bypass background
 snapshot polling. History requests only finished requests (successful, failed or
 cancelled), excluding queued, running and cleanup-pending work before totals,
 date groups, statistics and paging are calculated. The result filter uses
@@ -187,11 +194,10 @@ actions use the existing dark context-menu renderer. Filters are collapsed by
 default; full timestamps and waiting/cleanup durations remain in row hover/details.
 Wheel gestures page the table under the pointer, including hover previews;
 high-resolution partial deltas accumulate and page boundaries do not reread.
-The preferred popup body is 760 by 796 logical pixels. A confirmed empty queue
-leaves more of the viewport for history. Short desktops clamp the popup to their
-working area and retain whole-row pages.
-Current, queue and history each have a named rounded surface with consistent
-headings and spacing. The bar defaults to the compact icon; the existing expand
+The overview uses 672 by 552 logical pixels when busy, with compact idle and
+unavailable states. The management page keeps 760 by 796 logical pixels for queue
+and history paging. Both clamp to the monitor working area and keep their dock anchor.
+The bar defaults to the compact icon; the existing expand
 control reveals project/phase/elapsed metadata. Router text uses an 11-pixel
 logical body size, compact secondary labels and a 12-pixel task title, scaled
 with the existing DPI geometry. Full task details remain
@@ -208,19 +214,17 @@ Editor active time, cleanup wait, other occupied time, and separate unmeasured
 history when present, plus cross-project slot overlap and hover/click filtering
 (`script_no_cli`) for scripts without observed Unity CLI calls, degrading
 cleanly on older monitors.
-The project selector has its own full-width surface below the observation/actions
-row. Projects sort by cumulative recorded task count, then pending count and a
-stable name/key tie-break. The top three remain visible; a selected lower-ranked
-project replaces the last visible slot, preserving the two busiest projects.
-Overflow follows the same ranking in the styled More menu.
-The registered project selector uses flat chips for the current small catalog,
-with selected state and pending counts. Switching uses the opaque registered key;
-short display labels never select a path. A larger catalog retains every other
-project behind the existing styled More menu, without horizontal scrolling.
-`ZGSTokenBar.Cli router show --json`, `router hide --json` and `window inspect
---json` expose presentation-only acceptance. Synthetic HTTP, control and capture
-checks run with `dotnet run --project tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj
--c Release -- --router-module <temporary-capture-directory>`.
+The project picker groups normal projects and verification slots and always uses
+the registered project key. Use the desktop commands below to check the panel.
+
+- `ZGSTokenBar.Cli router show --json` opens the pinned global overview.
+- `ZGSTokenBar.Cli router history --json` opens all projects and dates.
+- `ZGSTokenBar.Cli router hide --json` closes the panel.
+- `ZGSTokenBar.Cli window inspect --json` returns `routerPage`, `routerPanelBounds`,
+  `routerWorkspaceStatus`, `routerVerifyQueuedCount` and `routerRecentCount` when applicable.
+
+Run the isolated transport, control and capture checks with
+`dotnet run --project tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj -c Release -- --router-module <temporary-capture-directory>`.
 The current task uses a readable method title, separate progress/source lines and
 the exact full task/source in hover and accessibility descriptions. An explicit
 read-only local performance probe runs with the same command and
@@ -247,8 +251,8 @@ Geometry refresh does not restart that lifecycle.
 Pinning, Escape, module disable and dragging still dismiss or settle immediately;
 the existing animation setting disables the fades.
 
-The first All Projects hover paints the prepared history grid and timing strip
-before starting a stale-data refresh. A fresh page keeps its normal polling
+Opening the queue page can paint the prepared history grid and timing strip
+before refreshing stale data. A fresh page keeps its normal polling
 cadence. While hidden, the first history read requests enough rows per project
 for the viewport and its next page. Totals and timing still cover the full
 selection, and paging beyond the prepared rows loads the normal history window.
@@ -285,6 +289,10 @@ actually painted on the bar.
 All acceptance is non-interactive and CLI-only. Do not use desktop automation, injected pointer/keyboard input, or user-performed GUI interaction as required evidence.
 
 Each user-facing feature has a supported operation in the shipped CLI, discoverable in help, with a machine-readable result and exit status. Verify the actual command against isolated state, including its readback. A UI shortcut also exposes its visible state. Instructions for clicking a control and internal fixture switches alone do not provide a production CLI operation.
+
+Usage alerts are under General. Modules controls data collection. Appearance
+controls account and tier visibility without disabling the provider. Quota cards
+omit absent pace, Token and subscription rows. A measured zero remains visible.
 
 The **Sync local accounts** button under **Settings → Modules** uses `cockpit-accounts sync --json` to read the running Cockpit Tools account directory through its bundled CLI. The saved roster covers all platform libraries. Antigravity and Antigravity IDE share a library, as do CodeBuddy CN and its CLI. Read the snapshot with `cockpit-accounts list [--platform <id>] [--offset <n>] --json`. Antigravity, Copilot, Grok and Cursor use Cockpit's saved quota for additional accounts, with the existing local reading taking precedence for a matching account. Idle accounts appear in `+N`. `window inspect --json` reports `dockAccountCounts` including overflow. Saved accounts, tiers, and quotas are refreshed while Cockpit is running. Expired windows and stale readings show as unavailable.
 
@@ -465,8 +473,7 @@ A positive live balance also queries the same account's read-only
 Only confirmed `codex_rate_limits`/legacy `full` credits contribute full rounds.
 The optional query has a five-second deadline and 32 KiB response limit; a failed
 query preserves valid usage and known cached metadata. No redemption is performed.
-A forecast never confirms a future refill. The former Codex account strategy page
-and the account/pool display-mode setting were removed; the glass dock shows one
+A forecast never confirms a future refill. The account/pool display-mode setting was removed. The glass dock shows one
 ring per account, and a legacy `codexMiniDisplayMode` key in settings.json is ignored.
 The taskbar quota rail has no obsolete goal marker. Quota cards show remaining
 percentage once; pinning uses a small icon and the existing interaction footer.

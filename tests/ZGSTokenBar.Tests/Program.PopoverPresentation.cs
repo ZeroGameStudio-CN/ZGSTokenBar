@@ -148,13 +148,18 @@ internal partial class Program
                 Equal(unified, missing.Size,
                     $"{dpi} DPI quota without observations keeps the shared card geometry");
                 Equal(withNote, observed.Size,
-                    $"{dpi} DPI observed usage adds only the token note to the shared geometry");
+                    $"{dpi} DPI observed usage adds the token row and its note");
             }
+            Equal(QuotaPopoverForm.MetricRowHeight, QuotaPopoverForm.UnifiedBodyHeight(content)
+                - QuotaPopoverForm.UnifiedBodyHeight(content with { Pace = null }), "No placeholder row when pace is missing");
+            Equal(QuotaPopoverForm.UnifiedBodyHeight(content with { CodexQuotaTokens = capacity }),
+                QuotaPopoverForm.UnifiedBodyHeight(content with { CodexQuotaTokens = capacity with { CurrentObservedTokens = 0 } }),
+                "An observed zero still occupies its row");
             Check(!QuotaPopoverForm.HasTokenNote(content), "no token observation means no note under the token row");
             Check(QuotaPopoverForm.HasTokenNote(content with { CodexQuotaTokens = capacity }), "a Codex token observation carries its note");
-            Equal(QuotaPopoverForm.TokenNoteHeight,
+            Equal(QuotaPopoverForm.MetricRowHeight + QuotaPopoverForm.TokenNoteHeight,
                 QuotaPopoverForm.UnifiedBodyHeight(content with { CodexQuotaTokens = capacity }) - QuotaPopoverForm.UnifiedBodyHeight(content),
-                "providers without a token note collapse exactly the note height, leaving no blank band");
+                "a missing Token observation removes the metric and its note");
         }
         var paceWindow = new QuotaWindow("7d", 40, now.AddDays(3.5), TimeSpan.FromDays(7));
         Equal(50d, Math.Round(QuotaDisplayFormatting.ExpectedRemaining(paceWindow, now)!.Value, 6),

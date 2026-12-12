@@ -110,6 +110,7 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
     }
 
     private const int DetailRowHeight = 18;
+    internal const int MetricRowHeight = 20;
     private const int DetailSectionPadding = 6;
     private const int StrategyActionRowHeight = 24;
 
@@ -118,7 +119,7 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
     {
         var rows = DetailRowCount(content);
         return LogicalUnifiedQuotaBodyHeight
-            - TokenNoteLift(content)
+            - MissingMetricHeight(content)
             + (rows == 0 ? 0 : rows * DetailRowHeight + DetailSectionPadding)
             + (content.CanOpenCodexStrategy ? StrategyActionRowHeight : 0);
     }
@@ -131,7 +132,8 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
         content.Card is { Provider: ProviderKind.Codex, IsService: false }
         && content.CodexQuotaTokens is { HasCurrentObservation: true, CurrentObservedTokens: >= 0 };
 
-    private static int TokenNoteLift(QuotaPopoverContent content) => HasTokenNote(content) ? 0 : TokenNoteHeight;
+    private static int MissingMetricHeight(QuotaPopoverContent content) =>
+        (content.Pace is null ? MetricRowHeight : 0) + (HasTokenNote(content) ? 0 : MetricRowHeight + TokenNoteHeight);
 
     /// <summary>Windows listed under the hero: every window when there is more than one (each with its reset).</summary>
     internal static IReadOnlyList<QuotaWindow> DetailWindows(QuotaCard card) =>
@@ -141,7 +143,7 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
         DetailWindows(content.Card).Count
         + (content.Card.Provider == ProviderKind.Codex && content.Card.Credits is not null ? 1 : 0)
         + (content.Card.Provider == ProviderKind.Codex && content.ResetCards is not null ? 1 : 0)
-        + 1; // subscription row (a dash when the source has no dates)
+        + (content.Card.Subscription?.End is null ? 0 : 1);
 
     internal static int AccountAvailabilityBodyHeight(
         int accountCount,

@@ -843,6 +843,6 @@ internal sealed partial class SettingsForm : Form
     private string DockRingWindowModeTitle => _text.IsChinese ? "配额环默认窗口" : "Default ring window";
 
     private string DockRingWindowModeHint => _text.IsChinese
-        ? "外环主显示窗口（双环内弧显示另一周期）；悬停配额卡可按工具覆盖"
-        : "Primary outer ring window (inner arc shows the other); click a hover card row to override per tool";
+        ? "可在额度卡中为每个工具单独选择周期。"
+        : "Select a different window on each tool’s quota card.";
 }

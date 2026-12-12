@@ -142,6 +142,11 @@ public sealed record WindowInspection(
     public bool CodexImportVisible { get; init; }
     public bool? SettingsFontsMatchLayout { get; init; }
     public bool RouterVisible { get; init; }
+    public string? RouterPage { get; init; }
+    public string? RouterWorkspaceStatus { get; init; }
+    public int? RouterVerifyQueuedCount { get; init; }
+    public int? RouterRecentCount { get; init; }
+    public UiBounds? RouterPanelBounds { get; init; }
     public int VisibleCodexAccountCount { get; init; }
     public Dictionary<string, int>? DockAccountCounts { get; init; }
     public long? DisplayedRouterQueuedCount { get; init; }

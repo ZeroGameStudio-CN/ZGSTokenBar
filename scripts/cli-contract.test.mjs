@@ -44,7 +44,7 @@ test('shipped CLI exposes canonical API commands and compatibility aliases', () 
   assert.match(cli, /\("expectedUiRevision", current\.UiRevision\)/);
   assert.match(host, /"ui\.mini\.moveArea" => await MiniAreaMoveAsync/);
   assert.match(cli, /"watch" => await WatchCommandAsync/);
-  assert.match(cli, /router show\|hide\|verify/);
+  assert.match(cli, /router show\|hide\|verify\|history/);
   assert.match(cli, /RouterVerifyCommandAsync/);
   assert.match(cli, /acceptance run --isolated/);
   assert.match(cli, /DeprecatedAlias/);

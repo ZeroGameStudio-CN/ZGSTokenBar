@@ -109,7 +109,7 @@ internal sealed partial class SettingsForm
             string description,
             SettingsTheme theme,
             float scale)
-            : base(theme, scale, 76)
+            : base(theme, scale, description.Length == 0 ? 42 : 68)
         {
             _toggle = toggle;
             _title = CreateTitle(title, theme, scale);
@@ -127,8 +127,10 @@ internal sealed partial class SettingsForm
             if (_title is null || _description is null || _toggle is null) return;
             var gap = Scale(20);
             var textWidth = Math.Max(1, Width - _toggle.Width - gap);
-            _title.SetBounds(0, Scale(11), textWidth, Scale(24));
-            _description.SetBounds(0, _title.Bottom - Scale(1), textWidth, Scale(26));
+            var compact = _description.Text.Length == 0;
+            _title.SetBounds(0, compact ? (Height - Scale(24)) / 2 : Scale(8), textWidth, Scale(24));
+            _description.Visible = !compact;
+            _description.SetBounds(0, _title.Bottom, textWidth, Scale(30));
             _toggle.Location = new Point(Width - _toggle.Width, Math.Max(0, (Height - _toggle.Height) / 2));
         }
     }
