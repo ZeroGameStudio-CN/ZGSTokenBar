@@ -62,7 +62,7 @@ internal static partial class RouterModuleTests
             Check(sections.Select(section => section.AccessibleName).SequenceEqual(new[] { "当前", "排队", "历史" }), "Three named sections share one visible popup");
             Check(sections.Zip(sections.Skip(1)).All(pair => pair.First.Bottom < pair.Second.Top), "Current, queue and history have distinct gaps and do not overlap");
             var visibleTables = AllControls(form).OfType<RouterGrid>().Where(table => table.Visible).ToArray();
-            Check(visibleTables.Length == 2 && visibleTables.All(table => table.Rows.Count >= 7), $"Taller popup exposes at least seven queue/history rows at {dpi} DPI: "
+            Check(visibleTables.Length == 2 && visibleTables.All(table => table.Rows.Count >= 3), $"Shared viewport exposes whole queue and history rows at {dpi} DPI: "
                 + string.Join("; ", visibleTables.Select(table => $"{table.Rows.Count} rows, height {table.ClientSize.Height}, header {table.ColumnHeadersHeight}")));
             if (dpi == 144)
             {
@@ -184,14 +184,14 @@ internal static partial class RouterModuleTests
             }
 
             var tabButtons = AllControls(form).OfType<RouterButton>().Where(button => button.AccessibleName?.StartsWith("切换视图 ") == true).ToArray();
-            Check(tabButtons.Length == 2 && tabButtons.Count(button => button.Selected) == 1, "Top bar exposes exactly two clean view tabs");
+            Check(tabButtons.Length == 0, "Workspace and history share a surface without navigation tabs");
             var projectPicker = AllControls(form).OfType<RouterCombo>().Single(combo => combo.AccessibleName == "项目筛选");
             Check(projectPicker.Items.Count >= 3 && projectPicker.Items[0]!.ToString()!.StartsWith("全部项目", StringComparison.Ordinal),
-                "Queue & History tab offers one unified project dropdown with All Projects first");
+                "The shared header offers one unified project dropdown with All Projects first");
 
             Pump(form.SelectProjectAsync(new string('e', 64)));
             System.Windows.Forms.Application.DoEvents();
-            Check(form.Snapshot?.ProjectKey == new string('e', 64) && form.ActiveTab == RouterMonitorTab.QueueAndHistory,
+            Check(form.Snapshot?.ProjectKey == new string('e', 64),
                 "Project selector switches cleanly to the exact registered key inside Queue & History");
             Pump(form.SelectProjectAsync(Fixture.Project));
             System.Windows.Forms.Application.DoEvents();
@@ -517,7 +517,7 @@ internal static partial class RouterModuleTests
             System.Windows.Forms.Application.DoEvents();
             Save(form, Path.Combine(directory, "router-overview-expanded-144.png"));
 
-            Pump(form.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
+            board.ToggleSlot("POB_Verify_02");
             form.PerformLayout();
             System.Windows.Forms.Application.DoEvents();
             var detailsControls = AllControls(form).ToArray();
@@ -532,7 +532,9 @@ internal static partial class RouterModuleTests
                 && historyGrid.Rows.Cast<System.Windows.Forms.DataGridViewRow>()
                     .All(row => (row.Cells[0].Value?.ToString() ?? "").StartsWith(todayPrefix, StringComparison.Ordinal)),
                 $"Queue & History capture aligns Today scope counts ({historySummary.Text} / {metricsStrip.Text}) and today-dated rows ({todayPrefix})");
-            Save(form, Path.Combine(directory, "router-queue-history-144.png"));
+            Pump(form.OpenAllHistoryAsync());
+            form.PerformLayout();
+            Save(form, Path.Combine(directory, "router-all-history-144.png"));
             form.Close();
         }
 
@@ -549,7 +551,7 @@ internal static partial class RouterModuleTests
             form.ConfigureFor(new Rectangle(400, area.Bottom, 48, 44), false, scale,
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
             form.Show(); Pump(form.RefreshViewAsync());
-            Check(!form.Pinned && form.Width == (int)(760 * scale), $"Hover uses the full monitor layout at {dpi} DPI");
+            Check(!form.Pinned && form.Width == (int)(704 * scale), $"Project and global filters share the same viewport at {dpi} DPI");
         }
         // Close-up: the dock icon (26 px slot) for every state at 6x, with and without a queue.
         var states = new[] { "idle", "running", "waiting", "cleanup", "attention", "offline", "unknown" };

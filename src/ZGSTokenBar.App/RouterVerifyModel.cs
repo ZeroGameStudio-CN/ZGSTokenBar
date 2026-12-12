@@ -36,16 +36,7 @@ internal sealed record RouterVerifySlotView(
     IReadOnlyList<string> DirtySample,
     RouterVerifySubmissionView? ActiveSubmission);
 
-internal sealed record RouterRecentItem(
-    string Id,
-    string Title,
-    string Icon,
-    Color Accent,
-    string TagText,
-    Color TagColor,
-    string SourceTag,
-    string DurationText,
-    string Tooltip);
+internal sealed record RouterRecentItem(string Title, string TagText, Color TagColor, string Tooltip);
 
 internal sealed record RouterSlotDrawerFields(
     string LeftKey,
@@ -345,7 +336,6 @@ internal sealed record RouterVerifyOverviewModel(
         var isOk = sub.Phase == "completed";
         var isCancelled = sub.Phase == "cancelled";
         var icon = isOk ? "✓" : isCancelled ? "–" : "✗";
-        var accent = isOk ? UiTokens.Positive : isCancelled ? UiTokens.Muted : UiTokens.Negative;
         string tagText;
         Color tagColor;
         if (isOk)
@@ -383,7 +373,7 @@ internal sealed record RouterVerifyOverviewModel(
         }
         if (duration != "—") tipLines.Add($"耗时：{duration}");
         if (sub.Error.Length > 0) tipLines.Add($"原因：{sub.Error}");
-        return new(sub.Id, sub.DisplayName, icon, accent, tagText, tagColor, slotTag, duration, string.Join(Environment.NewLine, tipLines));
+        return new(sub.DisplayName, tagText, tagColor, string.Join(Environment.NewLine, tipLines));
     }
 
     internal static string SlotTooltip(RouterVerifySlotView slot, DateTimeOffset? now = null)

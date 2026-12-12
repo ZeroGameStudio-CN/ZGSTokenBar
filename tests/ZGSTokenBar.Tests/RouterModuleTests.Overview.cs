@@ -185,23 +185,56 @@ internal static partial class RouterModuleTests
         {
             using var form = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
             { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
-            var area = new Rectangle(0, 0, (int)(1440 * scale), (int)(1000 * scale));
-            form.ConfigureFor(new Rectangle(400, area.Bottom, 48, 44), false, scale,
-                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
-            Check(form.ActiveTab == RouterMonitorTab.Overview, $"Default Router panel opens on Overview tab (scale={scale})");
+            var area = new Rectangle(-30000, -30000, (int)(1440 * scale), (int)(1000 * scale));
+            var theme = QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette);
+            form.Prewarm(scale, theme);
+            Pump(form.WarmInBackgroundAsync());
+            form.PinChanged += (_, pinned) => form.SetPinned(pinned);
+            form.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), false, scale, theme, area);
             form.Show();
-            Pump(form.RefreshViewAsync());
-            var board = AllControls(form).OfType<RouterVerifyBoard>().Single();
-            var recent = AllControls(form).OfType<RouterRecentFeed>().Single();
-            var detailsTab = AllControls(form).OfType<RouterButton>().Single(b => b.AccessibleName == "切换视图 队列与历史");
-            Check(detailsTab.Text == "队列与历史" && detailsTab.BadgeText == $"全部排队 {form.Snapshot!.QueuedCount}",
-                $"Queue badge labels the global scope with the observed count (scale={scale})");
-            Check(board.Visible && board.Model.Available && board.Model.Slots.Count == 4
-                && board.ExpandedSlotId is null && board.Width > 200 && board.Height > 120
+            var controls = AllControls(form).ToArray();
+            var board = controls.OfType<RouterVerifyBoard>().Single();
+            var grids = controls.OfType<RouterGrid>().Where(g => g.Columns.Contains("priority") || g.Columns.Count == 6).ToArray();
+            var picker = controls.OfType<RouterCombo>().Single(c => c.AccessibleName == "项目筛选");
+            Check(board.Visible && board.Model.Slots.Count == 4 && board.ExpandedSlotId is null
                 && board.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清")
-                && recent.Visible && recent.Items.Count == 2,
-                $"Overview tab renders four verification slots collapsed and Recent Feed cleanly (scale={scale})");
-
+                && form.RecentCount == 2 && grids.Length == 2 && grids.All(g => g.Visible && g.RowCount > 0),
+                $"One frame contains verification, queue and history at {scale}x");
+            Check(controls.OfType<RouterButton>().Single(b => b.AccessibleName == "查看主工作区排队").Text == "本项目排队 41",
+                "Hidden prewarm sets the project badge before the first frame");
+            var queue = grids.Single(g => g.Columns.Contains("priority"));
+            var history = grids.Single(g => g.Columns.Count == 6);
+            foreach (var name in new[] { "task", "source" })
+            {
+                int ColumnLeft(RouterGrid grid) => grid.PointToScreen(grid.GetColumnDisplayRectangle(grid.Columns[name]!.Index, false).Location).X;
+                Check(Math.Abs(ColumnLeft(queue) - ColumnLeft(history)) <= 2,
+                    $"The {name} columns share a screen position at {scale}x");
+            }
+            var bounds = form.Bounds;
+            var header = picker.RectangleToScreen(picker.ClientRectangle);
+            var geometryChanges = 0;
+            form.LocationChanged += (_, _) => geometryChanges++;
+            form.SizeChanged += (_, _) => geometryChanges++;
+            if (scale == 2f)
+            {
+                handler.HoldHistory = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                var pending = form.OpenAllHistoryAsync();
+                Check(!pending.IsCompleted && grids.All(g => g.Visible) && board.Visible,
+                    "Slow history cannot hide the workspace or queue");
+                handler.HoldHistory.SetResult();
+                Pump(pending);
+                handler.HoldHistory = null;
+            }
+            Pump(form.OpenAllHistoryAsync());
+            var reads = handler.Routes.Count;
+            Pump(form.ShowOverviewAsync());
+            Pump(form.OpenAllHistoryAsync());
+            Check(form.Pinned && form.Bounds == bounds && geometryChanges == 0
+                && picker.RectangleToScreen(picker.ClientRectangle) == header && handler.Routes.Count == reads,
+                $"Cached history and project focus stay in place without extra requests at {scale}x");
+            Check(grids.All(g => g.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(r => r.Height)
+                <= g.ClientSize.Height - (g.ColumnHeadersVisible ? g.ColumnHeadersHeight : 0)),
+                $"Both grids show whole rows at {scale}x: " + string.Join(", ", grids.Select(g => $"{g.RowCount}x{g.RowTemplate.Height} / {g.ClientSize.Height}-{g.ColumnHeadersHeight}")));
             // Paint board so hit regions are populated.
             using (var bmp = new Bitmap(board.Width, board.Height))
                 board.DrawToBitmap(bmp, board.ClientRectangle);
@@ -224,7 +257,6 @@ internal static partial class RouterModuleTests
             System.Windows.Forms.Application.DoEvents();
             Check(board.ExpandedSlotId == "POB_Verify_02"
                 && board.DesiredLogicalHeight > collapsedLogical
-                && form.ActiveTab == RouterMonitorTab.Overview
                 && form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects,
                 $"Clicking a slot row toggles in-place accordion drawer without leaving Overview (scale={scale})");
 
@@ -240,49 +272,27 @@ internal static partial class RouterModuleTests
             typeof(RouterVerifyBoard).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(actionBounds.X + actionBounds.Width / 2), (int)(actionBounds.Y + actionBounds.Height / 2), 0)]);
             var waitSwitch = Stopwatch.StartNew();
-            while ((form.ActiveTab != RouterMonitorTab.QueueAndHistory || form.Snapshot?.ProjectKey != slot02Key)
+            while (form.Snapshot?.ProjectKey != slot02Key
                 && waitSwitch.Elapsed < TimeSpan.FromSeconds(4))
             {
                 System.Windows.Forms.Application.DoEvents();
                 Thread.Sleep(5);
             }
             Check(inspectedSlot is { SlotId: "POB_Verify_02" }
-                && form.ActiveTab == RouterMonitorTab.QueueAndHistory
                 && form.Snapshot?.ProjectKey == slot02Key,
                 $"Clicking drawer drilldown switches cleanly to Queue & History filtered to POB_Verify_02 (scale={scale})");
 
-            // Switching back to Overview restores global AllProjects scope.
-            Pump(form.SelectTabAsync(RouterMonitorTab.Overview));
-            Check(form.ActiveTab == RouterMonitorTab.Overview
-                && form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects,
-                $"Returning to Overview restores global AllProjects view cleanly (scale={scale})");
-
-            // Recent feed explicit "查看全部历史 →" link switches cleanly to Queue & History.
-            using (var rBmp = new Bitmap(recent.Width, Math.Max(1, recent.Height)))
-                recent.DrawToBitmap(rBmp, recent.ClientRectangle);
-            var viewAllBounds = recent.ViewAllLinkBounds;
-            Check(!viewAllBounds.IsEmpty, $"Recent feed exposes View All History link (scale={scale})");
-            typeof(RouterRecentFeed).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                .Invoke(recent, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(viewAllBounds.X + viewAllBounds.Width / 2), (int)(viewAllBounds.Y + viewAllBounds.Height / 2), 0)]);
-            waitSwitch.Restart();
-            while (form.ActiveTab != RouterMonitorTab.QueueAndHistory && waitSwitch.Elapsed < TimeSpan.FromSeconds(4))
-            {
-                System.Windows.Forms.Application.DoEvents();
-                Thread.Sleep(5);
-            }
-            Check(form.ActiveTab == RouterMonitorTab.QueueAndHistory && form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects
-                && form.HistoryScope == RouterHistoryRangeKind.All,
-                $"All history clears the previous slot and date scope (scale={scale})");
+            Pump(form.OpenAllHistoryAsync());
+            Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects
+                && form.HistoryScope == RouterHistoryRangeKind.All && board.Visible && form.Bounds == bounds,
+                $"All history clears the slot filter without replacing the panel at {scale}x");
             form.Hide();
             form.PrepareOverview();
-            Check(form.ActiveTab == RouterMonitorTab.Overview && board.ExpandedSlotId is null,
-                "A new hover restores the overview and collapses the drawer");
+            Check(board.ExpandedSlotId is null, "A new hover collapses the drawer");
             form.Show();
-
-            Pump(form.SelectTabAsync(RouterMonitorTab.Overview));
             form.ApplyUnavailable("当前状态读取超时");
             Check(!board.Model.Available && board.ExpandedSlotId is null && board.DesiredLogicalHeight < 80
-                && detailsTab.BadgeText.Length == 0,
+                && !board.Visible && form.RecentCount == 0,
                 $"Unavailable state resets Verify Board to compact offline indicator cleanly (scale={scale})");
             form.Close();
         }
@@ -308,7 +318,7 @@ internal static partial class RouterModuleTests
         form.Show();
         Pump(form.RefreshViewAsync());
         var board = AllControls(form).OfType<RouterVerifyBoard>().Single();
-        var recent = AllControls(form).OfType<RouterRecentFeed>().Single();
+        var history = AllControls(form).OfType<RouterGrid>().Single(g => g.ColumnCount == 6);
         if (fourProjects)
         {
             var grid = AllControls(form).OfType<RouterGrid>().Single(g => g.AccessibleName == "当前项目任务");
@@ -327,8 +337,8 @@ internal static partial class RouterModuleTests
             Check(board.ExpandedSlotId == id && !last.IsEmpty && last.Bottom <= board.Height
                 && !drawer.IsEmpty && drawer.Bottom <= board.Height && !action.IsEmpty && drawer.Contains(action),
                 $"1024x728 at 150%, four projects={fourProjects}: {id} drawer, action and last tile fit");
-            Check(recent.Visible && recent.Height >= 48 && recent.VisibleRowCount >= 2,
-                $"Short screen keeps two whole recent results for {id}. Actual rows: {recent.VisibleRowCount}");
+            Check(history.Visible && history.Height >= 48 && history.RowCount >= 1,
+                $"Short screen keeps the history grid visible for {id}");
             if (directory is not null && id == "POB_Verify_02")
                 frame.Save(Path.Combine(directory, fourProjects ? "router-short-4proj-144.png" : "router-short-overview-144.png"),
                     System.Drawing.Imaging.ImageFormat.Png);
@@ -355,7 +365,7 @@ internal static partial class RouterModuleTests
         form.Show();
         Pump(form.RefreshViewAsync());
         var quiet = form.Bounds;
-        Check(form.WorkspaceStatus == "空闲" && quiet.Width == 672 && quiet.Height < 410 && form.RecentCount == 0
+        Check(form.WorkspaceStatus == "空闲" && quiet.Width == 704 && quiet.Height < 570 && form.RecentCount == 0
             && !AllControls(form).Any(c => c.Visible && c.AccessibleName == "查看主工作区排队"),
             "A pending catalog item is not necessarily queued, and idle hover has no blank results well");
         var board = AllControls(form).OfType<RouterVerifyBoard>().Single();

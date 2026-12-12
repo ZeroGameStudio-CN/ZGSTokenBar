@@ -139,9 +139,9 @@ internal partial class Program
                     Equal(false, form.TopMost, "settings stay in the normal window band");
                     Equal(true, form.ShowInTaskbar, "settings remain reachable like a normal window");
                     Equal(
-                        5,
+                        3,
                         descendants.Count(control => control.Tag is string tag && tag.StartsWith("settings.page.", StringComparison.Ordinal) && tag != "settings.page.title"),
-                        $"{locale} {dpi} DPI {(constrained ? "constrained" : "default")} exposes five settings pages");
+                        $"{locale} {dpi} DPI {(constrained ? "constrained" : "default")} exposes the three grouped settings pages");
                     var viewport = descendants.Single(control => Equals(control.Tag, "settings.content"));
                     Equal(true, viewport.Width > 0 && viewport.Height > 0, "settings viewport remains usable");
                     Equal(
@@ -205,7 +205,7 @@ internal partial class Program
         Equal(1, syncCalls, "the Modules button invokes the account sync directly");
         Equal(true, DescendantControls(syncAccounts.Parent!).Any(control => control.Text == "Synced 5 accounts"),
             "the sync result is shown in the same settings row");
-        var pageKeys = new[] { "general", "providers", "display", "advanced", "about" };
+        var pageKeys = new[] { "general", "providers", "display" };
         for (var pass = 0; pass < 4; pass++)
         {
             foreach (var pageKey in pageKeys)

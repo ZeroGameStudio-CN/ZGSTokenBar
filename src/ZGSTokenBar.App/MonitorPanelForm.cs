@@ -7,7 +7,7 @@ namespace ZGSTokenBar.App;
 /// <summary>Native panel host for Router: DPI, anchor, tail, pinning and fonts.</summary>
 internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
 {
-    protected static readonly Size PreferredBodySize = new(760, 796);
+    protected static readonly Size PreferredBodySize = new(704, 696);
     protected float _popoverScale = 1;
     protected bool _pinned;
     private float _appliedScale = -1;
@@ -131,16 +131,6 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
                     break;
             }
         }
-    }
-
-    protected void SetEmptyTopTable(TableLayoutPanel root, RouterGrid grid, bool empty)
-    {
-        grid.ColumnHeadersVisible = !empty;
-        var row = root.RowStyles[2];
-        var sizeType = empty ? SizeType.Absolute : SizeType.Percent;
-        if (row.SizeType == sizeType) return;
-        row.SizeType = sizeType;
-        row.Height = empty ? (int)Math.Round(82 * _popoverScale) : 50;
     }
 
     internal static TableLayoutPanel CreateHeader(Control left, Control right, int rightWidth)

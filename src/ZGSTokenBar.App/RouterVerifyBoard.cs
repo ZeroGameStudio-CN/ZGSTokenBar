@@ -45,7 +45,7 @@ internal sealed class RouterVerifyBoard : RouterOverviewControl
 {
     private const int HeaderLogical = 24;
     private const int HeaderGapLogical = 6;
-    private const int SlotRowLogical = 56;
+    private const int SlotRowLogical = 34;
     private const int SlotGapLogical = 6;
     private const int DrawerLogical = 82;
     private const int QueuedBarLogical = 26;
@@ -55,7 +55,7 @@ internal sealed class RouterVerifyBoard : RouterOverviewControl
     private const float MinDrawerLogical = 50f;
     private const float MinDrawerGapLogical = 2f;
 
-    private enum RegionKind { Summary, SlotRow, DrawerAction, QueuedBar }
+    private enum RegionKind { Summary, SlotRow, DrawerAction, QueuedBar, Recent }
     private readonly record struct HitRegion(RectangleF Bounds, RegionKind Kind, RouterVerifySlotView? Slot, string Tooltip);
 
     private RouterVerifyOverviewModel _model = RouterVerifyOverviewModel.Empty;
@@ -90,6 +90,7 @@ internal sealed class RouterVerifyBoard : RouterOverviewControl
                 height += DrawerLogical + 3;
             if (_model.QueuedSubmissions.Count > 0)
                 height += QueuedGapLogical + QueuedBarLogical;
+            if (_model.RecentSubmissions.Count > 0) height += 28;
             return height;
         }
     }
@@ -311,6 +312,8 @@ internal sealed class RouterVerifyBoard : RouterOverviewControl
         var showQueuedBar = _model.QueuedSubmissions.Count > 0 &&
             availBodyH >= minRows + minDrawer + drawerGap + (QueuedGapLogical + QueuedBarLogical) * s;
         var height = availBodyH - (showQueuedBar ? (QueuedGapLogical + QueuedBarLogical) * s : 0);
+        var showRecent = _model.RecentSubmissions.Count > 0 && height >= minRows + minDrawer + drawerGap + 28 * s;
+        if (showRecent) height -= 28 * s;
         var drawerH = expandedSlot is null ? 0 : Math.Min(DrawerLogical * s,
             Math.Max(Math.Min(minDrawer, height * .46f), height - minRows - drawerGap));
         var gap = height >= (rows * SlotRowLogical + (rows - 1) * SlotGapLogical) * s + drawerH + drawerGap
@@ -340,8 +343,7 @@ internal sealed class RouterVerifyBoard : RouterOverviewControl
                 var border = expanded || hovered ? accent.WithAlpha(expanded ? 170 : 98) : _palette.SubtleBorder;
                 UiPaint.CardShell(g, tile, fill, border, UiTokens.RadiusControl * s);
 
-                var stacked = rowH >= 44f * s;
-                var lineH = stacked ? rowH * .5f : rowH;
+                var lineH = rowH;
                 var pillH = Math.Min(lineH, 20 * s);
                 var pill = new RectangleF(tile.Left + 8 * s, y + (lineH - pillH) / 2f, 72 * s, pillH);
                 UiPaint.Pill(g, pill, RouterVerifyOverviewModel.PillLabel(item), pillFont, accent, fill, s, dot: true);
@@ -350,9 +352,7 @@ internal sealed class RouterVerifyBoard : RouterOverviewControl
                 TextRenderer.DrawText(g, metric, monoFont, Rectangle.Round(metricBox), color,
                     MonitorStripPaint.DrawFlags | TextFormatFlags.Right | TextFormatFlags.EndEllipsis);
                 DrawChevron(g, tile.Right - 13 * s, y + lineH / 2, expanded, hovered ? UiTokens.TextStrong : UiTokens.Muted, s);
-                var caption = stacked
-                    ? new RectangleF(tile.Left + 11 * s, y + lineH - s, tile.Width - 22 * s, lineH - s)
-                    : new RectangleF(pill.Right + 6 * s, y, Math.Max(0, metricBox.Left - pill.Right - 8 * s), lineH);
+                var caption = new RectangleF(pill.Right + 6 * s, y, Math.Max(0, metricBox.Left - pill.Right - 8 * s), lineH);
                 var quiet = item.State == "clean";
                 TextRenderer.DrawText(g, RouterVerifyOverviewModel.SlotCaption(item), quiet ? secondaryFont : primaryFont,
                     Rectangle.Round(caption), quiet ? UiTokens.TextSecondary : UiTokens.TextStrong,
@@ -405,7 +405,7 @@ internal sealed class RouterVerifyBoard : RouterOverviewControl
                 TextRenderer.DrawText(g, actionText, linkFont, Rectangle.Round(actionRect),
                     actionHovered ? UiTokens.TextStrong : UiTokens.Accent,
                     TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-                _regions.Add(new(actionRect, RegionKind.DrawerAction, slot, $"切换到「队列与历史」并筛选 {slot.SlotId}"));
+                _regions.Add(new(actionRect, RegionKind.DrawerAction, slot, $"查看 {slot.SlotId} 的队列和历史"));
 
                 var footerAvail = Math.Max(0, (int)Math.Floor(actionRect.X - innerX - 10f * s));
                 if (footerAvail > 24)
@@ -434,6 +434,28 @@ internal sealed class RouterVerifyBoard : RouterOverviewControl
                 Rectangle.Round(RectangleF.Inflate(qRect, -10 * s, 0)),
                 UiTokens.TextSecondary, MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
             _regions.Add(new(qRect, RegionKind.QueuedBar, null, _model.SummaryTooltip(now)));
+            y += qH;
+        }
+        if (showRecent)
+        {
+            var top = y + 4 * s;
+            var labelWidth = 58 * s;
+            var entries = Math.Min(Width < 480 * s ? 1 : 2, _model.RecentSubmissions.Count);
+            var entryWidth = (Width - labelWidth) / entries;
+            TextRenderer.DrawText(g, "最近验证", secondaryFont, Rectangle.Round(new RectangleF(0, top, labelWidth, 24 * s)),
+                UiTokens.Muted, MonitorStripPaint.DrawFlags);
+            for (var i = 0; i < entries; i++)
+            {
+                var result = RouterVerifyOverviewModel.ToRecentItem(_model.RecentSubmissions[i]);
+                var rect = new RectangleF(labelWidth + i * entryWidth, top, entryWidth, 24 * s);
+                var tagWidth = Math.Min(entryWidth * .43f, MonitorStripPaint.MeasureWidth(g, result.TagText, pillFont) + 14 * s);
+                var tag = new RectangleF(rect.X + 4 * s, top + 2 * s, tagWidth, 20 * s);
+                UiPaint.Pill(g, tag, result.TagText, pillFont, result.TagColor, surface, s, dot: false);
+                TextRenderer.DrawText(g, result.Title, secondaryFont,
+                    Rectangle.Round(new RectangleF(tag.Right + 6 * s, top, Math.Max(1, rect.Right - tag.Right - 10 * s), rect.Height)),
+                    UiTokens.TextSecondary, MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
+                _regions.Add(new(rect, RegionKind.Recent, null, result.Tooltip));
+            }
         }
         base.OnPaint(e);
     }
@@ -480,262 +502,6 @@ internal sealed class RouterVerifyBoard : RouterOverviewControl
             g.DrawLines(pen, [new PointF(cx - 3.5f * s, cy - 1.5f * s), new PointF(cx, cy + 2f * s), new PointF(cx + 3.5f * s, cy - 1.5f * s)]);
         else
             g.DrawLines(pen, [new PointF(cx - 1.5f * s, cy - 3.5f * s), new PointF(cx + 2f * s, cy), new PointF(cx - 1.5f * s, cy + 3.5f * s)]);
-        g.SmoothingMode = prev;
-    }
-}
-
-/// <summary>Compact recent completions feed for the Router overview tab with crisp vector glyphs and explicit jump-to-history link.</summary>
-internal sealed class RouterRecentFeed : RouterOverviewControl
-{
-    private const int HeaderLogical = 24;
-    private const int HeaderGapLogical = 6;
-    internal const int MinimumFeedLogicalHeight = 76;
-
-    private RouterVisualPalette _palette = new(RouterVisualPalette.PanelCanvas);
-    private IReadOnlyList<RouterRecentItem> _items = [];
-    private string _sourceBadge = "验证提交池";
-    private RectangleF _viewAllBounds;
-    private readonly List<(RectangleF Bounds, string Tooltip)> _rowRegions = [];
-    private bool _viewAllHovered;
-    private int _hoveredRow = -1;
-    private string _pointerTooltip = "";
-
-    internal event EventHandler? ViewAllHistoryRequested;
-    internal event EventHandler<bool>? PointerTooltipChanged;
-
-    internal IReadOnlyList<RouterRecentItem> Items => _items;
-    internal int VisibleRowCount => _rowRegions.Count;
-    internal RectangleF ViewAllLinkBounds => _viewAllBounds;
-    internal string PointerTooltip => _pointerTooltip;
-
-    internal RouterRecentFeed()
-    {
-        AccessibleName = "近期动态";
-        Margin = Padding.Empty;
-        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-    }
-
-    internal void ApplyPalette(RouterVisualPalette palette)
-    {
-        _palette = palette;
-        Invalidate();
-    }
-
-    internal void Update(IReadOnlyList<RouterRecentItem> items, string sourceBadge)
-    {
-        _items = items;
-        _sourceBadge = sourceBadge;
-        AccessibleDescription = items.Count == 0
-            ? "暂无近期动态"
-            : $"近期动态 {items.Count} 条：{string.Join("；", items.Take(3).Select(i => i.Title))}";
-        Invalidate();
-    }
-
-    protected override void OnMouseMove(MouseEventArgs e)
-    {
-        base.OnMouseMove(e);
-        var overLink = !_viewAllBounds.IsEmpty && _viewAllBounds.Contains(e.Location);
-        var rowHit = -1;
-        if (!overLink)
-        {
-            for (var i = 0; i < _rowRegions.Count; i++)
-            {
-                if (_rowRegions[i].Bounds.Contains(e.Location))
-                {
-                    rowHit = i;
-                    break;
-                }
-            }
-        }
-        var changed = overLink != _viewAllHovered || rowHit != _hoveredRow;
-        _viewAllHovered = overLink;
-        _hoveredRow = rowHit;
-        var nextCursor = overLink ? Cursors.Hand : Cursors.Default;
-        if (Cursor != nextCursor) Cursor = nextCursor;
-        if (changed) Invalidate();
-        var nextTip = overLink
-            ? "切换到「队列与历史」查看完整筛选、统计与导出"
-            : rowHit >= 0 ? _rowRegions[rowHit].Tooltip : "";
-        UpdatePointerTooltip(nextTip, changed);
-    }
-
-    protected override void OnMouseClick(MouseEventArgs e)
-    {
-        base.OnMouseClick(e);
-        if (e.Button == MouseButtons.Left && !_viewAllBounds.IsEmpty && _viewAllBounds.Contains(e.Location))
-            ViewAllHistoryRequested?.Invoke(this, EventArgs.Empty);
-    }
-
-    protected override void OnMouseLeave(EventArgs e)
-    {
-        base.OnMouseLeave(e);
-        if (Cursor != Cursors.Default) Cursor = Cursors.Default;
-        if (_viewAllHovered || _hoveredRow != -1)
-        {
-            _viewAllHovered = false;
-            _hoveredRow = -1;
-            Invalidate();
-            UpdatePointerTooltip("", regionChanged: true);
-        }
-    }
-
-    private void UpdatePointerTooltip(string next, bool regionChanged)
-    {
-        if (!regionChanged && string.Equals(_pointerTooltip, next, StringComparison.Ordinal)) return;
-        _pointerTooltip = next;
-        PointerTooltipChanged?.Invoke(this, regionChanged);
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var g = e.Graphics;
-        var s = RouterVisualGeometry.Scale(this);
-        var surface = Parent?.BackColor ?? _palette.Surface;
-        g.Clear(surface);
-        _rowRegions.Clear();
-        _viewAllBounds = RectangleF.Empty;
-        if (Width <= 8 || Height <= 8)
-        {
-            base.OnPaint(e);
-            return;
-        }
-
-        UiPaint.PrepareQuality(g);
-        var headerH = Math.Min(HeaderLogical * s, Height);
-        var titleFont = Face(12, FontStyle.Bold);
-        var badgeFont = Face(10.5f);
-        var linkFont = Face(11, FontStyle.Bold);
-        var rowTitleFont = Face(11.5f);
-        var tagFont = Face(10.5f, FontStyle.Bold);
-        var monoFont = Face(11, mono: true);
-
-        const string heading = "近期结果";
-        var headingW = MonitorStripPaint.MeasureWidth(g, heading, titleFont);
-        TextRenderer.DrawText(g, heading, titleFont,
-            new Rectangle(0, 0, headingW + (int)(6 * s), (int)Math.Round(headerH)),
-            UiTokens.TextStrong, MonitorStripPaint.DrawFlags);
-
-        if (_sourceBadge.Length > 0)
-        {
-            TextRenderer.DrawText(g, "·  " + _sourceBadge, badgeFont,
-                new Rectangle(headingW + (int)(8 * s), 0, (int)(160 * s), (int)Math.Round(headerH)),
-                UiTokens.Muted, MonitorStripPaint.DrawFlags);
-        }
-
-        const string linkText = "查看全部历史 →";
-        var linkW = MonitorStripPaint.MeasureWidth(g, linkText, linkFont) + 12f * s;
-        var linkH = Math.Min(headerH, 22f * s);
-        _viewAllBounds = new RectangleF(Math.Max(headingW + 16f * s, Width - linkW), (headerH - linkH) / 2f, linkW, linkH);
-        if (_viewAllHovered)
-        {
-            UiPaint.CardShell(g, _viewAllBounds, UiTokens.Mix(surface, UiTokens.Accent, .16f), UiTokens.Accent.WithAlpha(115), 5f * s);
-        }
-        TextRenderer.DrawText(g, linkText, linkFont, Rectangle.Round(_viewAllBounds),
-            _viewAllHovered ? UiTokens.TextStrong : UiTokens.Accent,
-            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-
-        var headerGap = Height < (HeaderLogical + HeaderGapLogical + 20f) * s
-            ? Math.Max(2f * s, Math.Min(HeaderGapLogical * s, Height - headerH - 18f * s))
-            : HeaderGapLogical * s;
-        var bodyTop = headerH + Math.Max(0f, headerGap);
-        var bodyH = Math.Max(0f, Height - bodyTop);
-        if (_items.Count == 0 || bodyH < 16f * s)
-        {
-            if (bodyH >= 16f * s)
-            {
-                TextRenderer.DrawText(g, "暂无近期完成记录", rowTitleFont,
-                    new Rectangle(0, (int)Math.Round(bodyTop), Width, (int)Math.Round(bodyH)),
-                    UiTokens.Muted, TextFormatFlags.SingleLine | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            }
-            base.OnPaint(e);
-            return;
-        }
-
-        var maxTarget = Math.Min(5, _items.Count);
-        var visibleCount = Math.Min(maxTarget, Math.Max(1, (int)Math.Floor(bodyH / (23f * s))));
-        var rowH = Math.Min(34f * s, bodyH / visibleCount);
-
-        using var dividerPen = new Pen(UiTokens.Mix(surface, Color.White, .055f), 1f);
-        var durationW = 58f * s;
-        var slotW = 34f * s;
-        var iconW = 20f * s;
-
-        for (var i = 0; i < visibleCount; i++)
-        {
-            var item = _items[i];
-            var y = bodyTop + i * rowH;
-            var rowRect = new RectangleF(0, y, Width, rowH);
-            if (i == _hoveredRow)
-            {
-                using var hoverBrush = new SolidBrush(_palette.ElevatedRow);
-                UiPaint.FillRounded(g, hoverBrush, RectangleF.Inflate(rowRect, 0, -1f * s), 4f * s);
-            }
-            if (i > 0) g.DrawLine(dividerPen, 4f * s, y, Width - 4f * s, y);
-
-            var intY = (int)Math.Round(y);
-            var intH = (int)Math.Round(rowH);
-            DrawOutcomeGlyph(g, 4f * s + iconW / 2f, y + rowH / 2f, item.Icon, item.Accent, s);
-
-            var durX = Width - 6f * s - durationW;
-            TextRenderer.DrawText(g, item.DurationText, monoFont,
-                new Rectangle((int)Math.Round(durX), intY, (int)Math.Round(durationW), intH),
-                UiTokens.TextSecondary, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-
-            var rightCursor = durX - 6f * s;
-            if (item.SourceTag.Length > 0)
-            {
-                var sW = Math.Clamp(MonitorStripPaint.MeasureWidth(g, item.SourceTag, monoFont) + 4f * s, slotW, 95f * s);
-                rightCursor -= sW;
-                TextRenderer.DrawText(g, item.SourceTag, monoFont,
-                    new Rectangle((int)Math.Round(rightCursor), intY, (int)Math.Round(sW), intH),
-                    UiTokens.Muted, TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-                rightCursor -= 6f * s;
-            }
-
-            if (item.TagText.Length > 0)
-            {
-                var tagW = Math.Max(52f * s, MonitorStripPaint.MeasureWidth(g, item.TagText, tagFont) + 14f * s);
-                var tagH = Math.Max(1f, Math.Min(rowH - 6f * s, 20f * s));
-                rightCursor -= tagW;
-                var tagRect = new RectangleF(rightCursor, y + (rowH - tagH) / 2f, tagW, tagH);
-                UiPaint.Pill(g, tagRect, item.TagText, tagFont, item.TagColor, surface, s, dot: false);
-                rightCursor -= 8f * s;
-            }
-
-            var titleX = 4f * s + iconW + 4f * s;
-            var titleAvail = Math.Max(20, (int)Math.Floor(rightCursor - titleX));
-            TextRenderer.DrawText(g, item.Title, rowTitleFont,
-                new Rectangle((int)Math.Round(titleX), intY, titleAvail, intH),
-                UiTokens.Text, MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
-
-            _rowRegions.Add((rowRect, item.Tooltip));
-        }
-        base.OnPaint(e);
-    }
-
-    private static void DrawOutcomeGlyph(Graphics g, float cx, float cy, string icon, Color color, float s)
-    {
-        var prev = g.SmoothingMode;
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        using var pen = new Pen(color, Math.Max(1.4f, 1.55f * s))
-        {
-            StartCap = LineCap.Round,
-            EndCap = LineCap.Round,
-            LineJoin = LineJoin.Round,
-        };
-        if (icon == "✓")
-        {
-            g.DrawLines(pen, [new PointF(cx - 3.6f * s, cy + 0.2f * s), new PointF(cx - 1.0f * s, cy + 2.8f * s), new PointF(cx + 3.8f * s, cy - 2.8f * s)]);
-        }
-        else if (icon == "✗")
-        {
-            g.DrawLine(pen, cx - 3.0f * s, cy - 3.0f * s, cx + 3.0f * s, cy + 3.0f * s);
-            g.DrawLine(pen, cx - 3.0f * s, cy + 3.0f * s, cx + 3.0f * s, cy - 3.0f * s);
-        }
-        else
-        {
-            g.DrawLine(pen, cx - 3.2f * s, cy, cx + 3.2f * s, cy);
-        }
         g.SmoothingMode = prev;
     }
 }

@@ -15,8 +15,6 @@ internal sealed partial class SettingsForm
         AddNavigation("general", "\uE713", _text.General);
         AddNavigation("providers", "\uE77B", _text.Modules);
         AddNavigation("display", "\uE790", _text.Display);
-        AddNavigation("advanced", "\uE9F9", _text.Advanced);
-        AddNavigation("about", "\uE946", _text.About);
     }
 
     private void AddNavigation(string key, string glyph, string label)

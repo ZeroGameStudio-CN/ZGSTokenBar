@@ -144,9 +144,8 @@ internal static class ContractBehaviorTests
         Check(zh.CodexUnknownModel == "未知模型" && en.CodexUnknownModel == "Unknown model",
             "Unknown model label is bilingual.");
         Check(zh.General == "常规" && en.General == "General"
-            && zh.Notifications == "通知" && en.Notifications == "Notifications"
-            && zh.Advanced == "高级" && en.Advanced == "Advanced"
-            && zh.About == "关于" && en.About == "About",
+            && zh.Modules == "模块" && en.Modules == "Modules"
+            && zh.Display == "外观" && en.Display == "Appearance",
             "Settings navigation copy is bilingual.");
         var now = new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.Zero);
         Check(!string.IsNullOrWhiteSpace(zh.SettingsSubtitle) && !string.IsNullOrWhiteSpace(en.SettingsSubtitle)

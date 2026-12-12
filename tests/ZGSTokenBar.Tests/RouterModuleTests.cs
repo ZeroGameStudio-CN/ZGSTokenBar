@@ -151,8 +151,6 @@ internal static partial class RouterModuleTests
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new(-30000, -30000, 3840, 2160));
             form.Show();
             Pump(form.RefreshViewAsync());
-            if (project == RouterMonitorClient.AllProjects)
-                Pump(form.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
             var date = AllControls(form).OfType<System.Windows.Forms.ComboBox>().Single(combo => combo.AccessibleName == "日期");
             var choose = date.Items.Cast<object>().Single(option => option.ToString() == "指定日期…");
             var previous = date.SelectedItem;
@@ -1284,7 +1282,6 @@ internal static partial class RouterModuleTests
         { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
         form.Show();
         Pump(form.RefreshViewAsync());
-        Pump(form.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
         var controls = AllControls(form).ToArray();
         var todayBtn = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
         var allBtn = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
@@ -1567,7 +1564,6 @@ internal static partial class RouterModuleTests
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new Rectangle(0, 0, 1920, 1200));
         durationForm.Show();
         Pump(durationForm.RefreshViewAsync());
-        Pump(durationForm.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
         var durationControls = AllControls(durationForm).ToArray();
         var todayBtn = durationControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
         var allBtn = durationControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
@@ -1655,7 +1651,6 @@ internal static partial class RouterModuleTests
         { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
         rollbackForm.Show();
         Pump(rollbackForm.RefreshViewAsync());
-        Pump(rollbackForm.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
         var rollbackControls = AllControls(rollbackForm).ToArray();
         var rollbackAllBtn = rollbackControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
         var rollbackStrip = rollbackControls.OfType<RouterHistoryMetricsStrip>().Single();
@@ -1855,7 +1850,6 @@ internal static partial class RouterModuleTests
         var history = AllControls(form).OfType<System.Windows.Forms.DataGridView>().Single(grid => grid.Columns.Count == 6);
         Check(limit >= 2 * history.RowCount && limit < RouterHistoryBuffer.Capacity && history.RowCount > 0,
             "A hidden all-project window warms the viewport and the next page without fetching 100 rows per project");
-        Pump(form.SelectTabAsync(RouterMonitorTab.QueueAndHistory));
         var reads = handler.Routes.Count;
         var firstPaintReads = -1;
         history.Paint += (_, _) =>
@@ -2003,10 +1997,10 @@ internal static partial class RouterModuleTests
             fallback.HistoryItems = [JsonSerializer.SerializeToElement(new { id = "old", task = "Old result",
                 outcome = "completed", createdAt = 1720000000 })];
             Pump(overview.HistoryAsync(forceRefresh: true));
-            Check(overview.RecentCount > 0, "An unfiltered global history can populate the fallback");
+            Check(overview.RecentCount > 0, "An unfiltered global history populates the shared table");
             fallback.HistoryItems = [];
             Pump(overview.HistoryAsync(forceRefresh: true));
-            Check(overview.RecentCount == 0, "An empty refreshed first page removes obsolete fallback rows");
+            Check(overview.RecentCount == 0, "An empty refreshed first page removes obsolete results");
         }
         handler.ProjectCatalog = savedCatalog;
         handler.ProjectViews.Remove(idleKey);

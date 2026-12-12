@@ -25,9 +25,6 @@ internal sealed class NativeText
     public string SettingsHeading => T("实时配额栏", "Live quota bar");
     public string SettingsSubtitle => T("Windows 原生实时配额栏", "Native live quota bar for Windows");
     public string General => T("常规", "General");
-    public string Notifications => T("通知", "Notifications");
-    public string Advanced => T("高级", "Advanced");
-    public string About => T("关于", "About");
     public string Modules => T("模块", "Modules");
     public string SystemMetricsModuleHint => T(
         "显示 CPU、内存、磁盘与 GPU 占用；关闭后停止采样。",

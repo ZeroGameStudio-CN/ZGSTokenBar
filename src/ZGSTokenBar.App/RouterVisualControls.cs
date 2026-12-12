@@ -36,7 +36,6 @@ internal enum RouterButtonIcon { None, Refresh, Pin, Close, Previous, Next, Top,
 internal sealed class RouterButton : Button
 {
     private bool _hovered, _selected;
-    private string _badgeText = "";
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal RouterVisualPalette Palette { get; set; } = new(RouterVisualPalette.PanelCanvas);
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -45,20 +44,6 @@ internal sealed class RouterButton : Button
     internal RouterButtonIcon Icon { get; set; }
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal bool Selected { get => _selected; set { _selected = value; Invalidate(); } }
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal string BadgeText
-    {
-        get => _badgeText;
-        set
-        {
-            var next = value ?? "";
-            if (_badgeText == next) return;
-            _badgeText = next;
-            Invalidate();
-            PerformLayout();
-            Parent?.PerformLayout();
-        }
-    }
     internal bool IconOnly => Icon != RouterButtonIcon.None;
     internal RouterButton()
     {
@@ -71,11 +56,6 @@ internal sealed class RouterButton : Button
         var s = RouterVisualGeometry.Scale(this);
         if (IconOnly) return new((int)Math.Ceiling(26 * s), (int)Math.Ceiling(26 * s));
         var width = TextRenderer.MeasureText(Text, Font).Width + 16 * s;
-        if (_badgeText.Length > 0)
-        {
-            using var badgeFont = new Font("Segoe UI", 9.2f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-            width += Math.Max(18f * s, TextRenderer.MeasureText(_badgeText, badgeFont).Width + 10f * s) + 5f * s;
-        }
         return new((int)Math.Ceiling(width), (int)Math.Ceiling(26 * s));
     }
     protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
@@ -102,26 +82,8 @@ internal sealed class RouterButton : Button
         { using var border = new Pen(RouterVisualPalette.Mix(fill, accent, _selected ? .38f : .28f), s); g.DrawPath(border, shape); }
         if (!IconOnly)
         {
-            if (_badgeText.Length > 0)
-            {
-                using var badgeFont = new Font("Segoe UI", 9.2f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-                var badgeW = Math.Max(18f * s, TextRenderer.MeasureText(_badgeText, badgeFont).Width + 10f * s);
-                var badgeH = Math.Min(Height - 8f * s, 16f * s);
-                var textW = TextRenderer.MeasureText(Text, Font).Width;
-                var totalW = textW + 5f * s + badgeW;
-                var startX = Math.Max(6f * s, (Width - totalW) / 2f);
-                TextRenderer.DrawText(g, Text, Font, new Rectangle((int)Math.Round(startX), 0, textW + 2, Height), ink,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-                var badgeRect = new RectangleF(startX + textW + 5f * s, (Height - badgeH) / 2f, badgeW, badgeH);
-                var badgeBg = _selected ? RouterVisualPalette.Mix(fill, accent, .28f) : RouterVisualPalette.Mix(surface, accent, .18f);
-                UiPaint.CardShell(g, badgeRect, badgeBg, accent.WithAlpha(90), badgeH / 2f, Math.Max(0.8f, 0.8f * s));
-                TextRenderer.DrawText(g, _badgeText, badgeFont, Rectangle.Round(badgeRect), accent,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-            }
-            else
-            {
-                TextRenderer.DrawText(g, Text, Font, ClientRectangle, ink, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
-            }
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
         }
         else DrawIcon(g, ink, s);
     }
@@ -343,7 +305,8 @@ internal sealed class RouterCombo : ComboBox
         using var nativeEdge = new Pen(Palette.Input, 4 * s);
         g.DrawRectangle(nativeEdge, 2 * s, 2 * s, Width - 4 * s, Height - 4 * s);
         using var arrowBackground = new SolidBrush(Palette.Input);
-        g.FillRectangle(arrowBackground, Width - 26 * s, 0, 26 * s, Height);
+        var arrowWidth = Math.Max(26 * s, SystemInformation.VerticalScrollBarWidth + 5);
+        g.FillRectangle(arrowBackground, Width - arrowWidth, 0, arrowWidth, Height);
         using var shape = RouterVisualGeometry.Rounded(new RectangleF(.5f, .5f, Width - 1, Height - 1), 5 * s);
         using var border = new Pen(Focused && ShowFocusCues ? Palette.Accent : Palette.Border, s); g.DrawPath(border, shape);
         var x = Width - 12 * s; var y = Height / 2f;

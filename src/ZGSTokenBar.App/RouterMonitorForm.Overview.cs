@@ -5,11 +5,8 @@ namespace ZGSTokenBar.App;
 
 internal sealed partial class RouterMonitorForm
 {
-    // Tab 1: Overview (Primary Workspace + Verify Board + Recent Feed)
-    private TableLayoutPanel _overviewPage = null!;
     private RouterSurface _primarySection = null!;
     private RouterSurface _verifySection = null!;
-    private RouterSurface _recentSection = null!;
     private readonly Label _primaryHeading = Label("主工作区", 64);
     private readonly Label _primaryProjectTag = Label("", 120);
     private readonly RouterStatusBadge _primaryHeadline = new() { Text = "读取中", Margin = Padding.Empty };
@@ -24,21 +21,11 @@ internal sealed partial class RouterMonitorForm
     private readonly Label _primaryAlert = Label("", 720);
     private readonly RouterGrid _active = Grid();
     private readonly RouterVerifyBoard _verifyBoard = new() { Dock = DockStyle.Fill };
-    private readonly RouterRecentFeed _recentFeed = new() { Dock = DockStyle.Fill };
-    private string HistorySource => _historyScope == RouterHistoryRangeKind.Today ? "全部项目 · 今日" : "全部项目";
     private string _primaryProjectKey = "";
     private JsonElement _primaryView;
     private int _primaryLogicalHeight = 102;
-    private IReadOnlyList<RouterRecentItem> _recentFallbackItems = [];
-
-    private void BuildOverviewPage()
+    private void BuildWorkspaceSections()
     {
-        _overviewPage = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 3 };
-        _overviewPage.ColumnStyles.Add(new(SizeType.Percent, 100));
-        _overviewPage.RowStyles.Add(new(SizeType.Absolute, _primaryLogicalHeight));
-        _overviewPage.RowStyles.Add(new(SizeType.Absolute, 240));
-        _overviewPage.RowStyles.Add(new(SizeType.Percent, 100));
-
         // Section A: Primary Workspace card
         _primaryHeading.Height = _primaryProjectTag.Height = 25;
         _primaryHeading.AutoSize = true;
@@ -53,8 +40,6 @@ internal sealed partial class RouterMonitorForm
         {
             if (_primaryProjectKey.Length > 0)
                 await SelectProjectAsync(_primaryProjectKey);
-            else
-                await SelectTabAsync(RouterMonitorTab.QueueAndHistory);
         });
         _primaryQueueBadge.AccessibleName = "查看主工作区排队";
         _primaryQueueBadge.Visible = false;
@@ -108,7 +93,7 @@ internal sealed partial class RouterMonitorForm
 
         _primarySection = RouterSurface.Section("主工作区", featured: true);
         _primarySection.Controls.Add(primaryLayout);
-        _overviewPage.Controls.Add(_primarySection, 0, 0);
+        _body.Controls.Add(_primarySection, 0, 0);
 
         // Section B: Verify Pool Live Board
         _verifyBoard.PointerTooltipChanged += (_, regionChanged) =>
@@ -119,13 +104,14 @@ internal sealed partial class RouterMonitorForm
             if (regionChanged || !string.Equals(_tips.GetToolTip(_verifyBoard), next, StringComparison.Ordinal))
                 _tips.SetToolTip(_verifyBoard, next);
         };
-        _verifyBoard.LayoutHeightChanged += (_, _) =>
+        _verifyBoard.LayoutHeightChanged += async (_, _) =>
         {
             if (!IsDisposed && !Disposing)
             {
                 if (!_pinned && _verifyBoard.ExpandedSlotId is not null) RequestPinChange(true);
-                SyncOverviewLayout();
-                FitPanel();
+                SyncBodyLayout();
+                if (Visible && _available && _historyReadAt != default && _historyPageSize != PageRows(_history))
+                    await HistoryAsync();
             }
         };
         _verifyBoard.InspectSlotQueueRequested += async (_, slot) =>
@@ -134,80 +120,7 @@ internal sealed partial class RouterMonitorForm
         };
         _verifySection = RouterSurface.Section("验证提交池");
         _verifySection.Controls.Add(_verifyBoard);
-        _overviewPage.Controls.Add(_verifySection, 0, 1);
-
-        // Section C: Recent Completions Feed
-        _recentFeed.PointerTooltipChanged += (_, regionChanged) =>
-        {
-            if (IsDisposed || Disposing) return;
-            var next = _recentFeed.PointerTooltip;
-            if (regionChanged) _tips.Hide(_recentFeed);
-            if (regionChanged || !string.Equals(_tips.GetToolTip(_recentFeed), next, StringComparison.Ordinal))
-                _tips.SetToolTip(_recentFeed, next);
-        };
-        _recentFeed.ViewAllHistoryRequested += async (_, _) =>
-        {
-            await OpenAllHistoryAsync();
-        };
-        _recentSection = RouterSurface.Section("近期动态");
-        _recentSection.Margin = Padding.Empty;
-        _recentSection.Controls.Add(_recentFeed);
-        _overviewPage.Controls.Add(_recentSection, 0, 2);
-    }
-
-    private void SyncOverviewLayout(bool performLayout = true)
-    {
-        var primaryH = _primaryLogicalHeight * _popoverScale;
-        var verifyOverhead = _verifySection.Margin.Vertical + _verifySection.Padding.Vertical + 2f;
-        var desiredBoardH = (float)Math.Ceiling(_verifyBoard.DesiredLogicalHeight * _popoverScale + verifyOverhead);
-        var availableH = Math.Max(0, _pageHost.ClientSize.Height);
-        var boardH = desiredBoardH;
-        if (availableH > 0)
-        {
-            // Protect recent results while fitting the verification grid and any open drawer.
-            var recentOverhead = _recentSection.Margin.Vertical + _recentSection.Padding.Vertical + 2f;
-            var minRecentH = Math.Min(
-                availableH * 0.28f,
-                recentOverhead + RouterRecentFeed.MinimumFeedLogicalHeight * _popoverScale);
-            var minBoardH = Math.Min(
-                desiredBoardH,
-                _verifyBoard.ComputeMinimumHeight(_popoverScale) + verifyOverhead);
-            var maxBoardWithDesiredPrimary = Math.Max(0f, availableH - primaryH - minRecentH);
-
-            if (desiredBoardH <= maxBoardWithDesiredPrimary)
-            {
-                boardH = desiredBoardH;
-            }
-            else if (minBoardH <= maxBoardWithDesiredPrimary)
-            {
-                boardH = maxBoardWithDesiredPrimary;
-            }
-            else
-            {
-                // Multi-project primary card would starve the verify board (e.g. 4 primary projects on 1024x728 @ 1.5x):
-                // compact _primarySection so MonitorTablePager pages cleanly while _verifySection keeps its full minimum height.
-                var minPrimaryH = (_active.Visible ? 82f : 76f) * _popoverScale;
-                var maxBoardAfterPrimaryCompact = Math.Max(0f, availableH - minPrimaryH - minRecentH);
-                boardH = Math.Min(desiredBoardH, Math.Max(Math.Min(minBoardH, maxBoardAfterPrimaryCompact), maxBoardWithDesiredPrimary));
-                primaryH = Math.Max(minPrimaryH, Math.Min(primaryH, availableH - boardH - minRecentH));
-                if (primaryH + boardH + minRecentH > availableH)
-                {
-                    boardH = Math.Max(60f * _popoverScale, availableH - primaryH - minRecentH);
-                }
-            }
-        }
-        var changed = false;
-        if (Math.Abs(_overviewPage.RowStyles[0].Height - primaryH) >= 0.5f)
-        {
-            _overviewPage.RowStyles[0].Height = primaryH;
-            changed = true;
-        }
-        if (Math.Abs(_overviewPage.RowStyles[1].Height - boardH) >= 0.5f)
-        {
-            _overviewPage.RowStyles[1].Height = boardH;
-            changed = true;
-        }
-        if (changed && performLayout) _overviewPage.PerformLayout();
+        _body.Controls.Add(_verifySection, 0, 2);
     }
 
     internal async Task InspectVerifySlotAsync(RouterVerifySlotView slot)
@@ -231,26 +144,8 @@ internal sealed partial class RouterMonitorForm
 
     private void ApplyOverviewSections(RouterSnapshot snapshot, bool fresh, RouterVerifyOverviewModel? parsed = null)
     {
-        if (!fresh) _recentFallbackItems = [];
         _verifyBoard.Update(parsed ?? RouterVerifyOverviewModel.Parse(fresh ? snapshot.VerifyOverview : null));
         var verifyModel = _verifyBoard.Model;
-
-        if (verifyModel.Available && verifyModel.RecentSubmissions.Count > 0)
-        {
-            var items = verifyModel.RecentSubmissions
-                .Take(5)
-                .Select(RouterVerifyOverviewModel.ToRecentItem)
-                .ToArray();
-            _recentFeed.Update(items, "验证提交池");
-        }
-        else if (_recentFallbackItems.Count > 0)
-        {
-            _recentFeed.Update(_recentFallbackItems, HistorySource);
-        }
-        else
-        {
-            _recentFeed.Update([], fresh ? HistorySource : "状态未确认");
-        }
 
         // Primary Workspace card (filters out POB_Verify_* slots so they never duplicate the Verify Board)
         var verifyPaths = new HashSet<string>(
@@ -378,8 +273,9 @@ internal sealed partial class RouterMonitorForm
             _primaryHeadline.Invalidate();
 
             var pQueued = hasView ? RouterJson.Integer(primaryView, "queuedCount") : primaryWaiting;
+            // Visible also reflects the parent page. Populate the badge even while prewarming.
+            if (pQueued > 0) _primaryQueueBadge.Text = $"本项目排队 {pQueued}";
             _primaryQueueBadge.Visible = fresh && pQueued > 0;
-            if (_primaryQueueBadge.Visible) _primaryQueueBadge.Text = $"本项目排队 {pQueued}";
 
             var heading = hasView ? RouterTaskPresentation.Heading(RouterJson.Text(primaryView, "task")) : new("", "", "");
             _primaryTask.Text = isActive && heading.Title.Length > 0
@@ -413,7 +309,7 @@ internal sealed partial class RouterMonitorForm
             _primaryLogicalHeight = showAlert ? 118 : isActive ? 98 : 56;
         }
 
-        SyncOverviewLayout();
+        SyncBodyLayout();
         FitPanel();
     }
 
@@ -428,27 +324,5 @@ internal sealed partial class RouterMonitorForm
         var stateTip = JoinDetails(state, Observation(view));
         var elapsedTip = JoinDetails(elapsed, fresh ? RouterJson.Text(view, "progressClock") : "");
         return (name, heading.Title, taskTip, state, tone, elapsed, elapsedTip, stateTip);
-    }
-
-    private static RouterRecentItem ToFallbackRecentItem(JsonElement row)
-    {
-        var outcome = RouterJson.Text(row, "outcome");
-        var isOk = outcome == "completed";
-        var isCancelled = outcome == "cancelled";
-        var icon = isOk ? "✓" : isCancelled ? "–" : "✗";
-        var accent = isOk ? UiTokens.Positive : isCancelled ? UiTokens.Muted : UiTokens.Negative;
-        var title = RouterJson.HistoryTask(row);
-        var result = ResultName(row);
-        var proj = RouterJson.Text(row, "projectName");
-        if (proj.Length > 0 && title.StartsWith(proj + " · ", StringComparison.Ordinal)) title = title[(proj.Length + 3)..];
-        var slotTag = proj.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase)
-            ? RouterVerifyOverviewModel.ShortSlotName(proj)
-            : RouterTaskPresentation.ProjectCaption(proj);
-        var dur = RouterTaskPresentation.FormatCellDuration(RouterJson.Number(row, "occupiedSeconds") ?? RouterJson.Number(row, "executionSeconds"));
-        var tip = JoinDetails(
-            $"{icon} {title}",
-            $"结果：{result}  ·  提交 {SubmittedTime(RouterJson.HistoryCreatedLocal(row))}",
-            TimingDetails(row, includeSectionHeaders: false));
-        return new(RouterJson.Text(row, "id"), title, icon, accent, result, accent, slotTag, dur, tip);
     }
 }

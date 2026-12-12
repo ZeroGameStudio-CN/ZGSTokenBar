@@ -57,27 +57,27 @@ internal partial class Program
                     form.ScrollViewport.AutoScrollPosition = Point.Empty;
                     using var top = CaptureSettingsForm(form);
 
-                    form.SelectPageForRendering("advanced");
+                    form.SelectPageForRendering("providers");
                     form.ScrollViewport.AutoScrollPosition = Point.Empty;
                     System.Windows.Forms.Application.DoEvents();
-                    using var advanced = CaptureSettingsForm(form);
+                    using var modules = CaptureSettingsForm(form);
 
-                    form.SelectPageForRendering("about");
+                    form.SelectPageForRendering("display");
                     System.Windows.Forms.Application.DoEvents();
                     using var bottom = CaptureSettingsForm(form);
                     form.Hide();
 
                     var gap = Math.Max(16, dpi / 6);
                     using var composite = new Bitmap(
-                        top.Width + gap + advanced.Width + gap + bottom.Width,
-                        Math.Max(top.Height, Math.Max(advanced.Height, bottom.Height)),
+                        top.Width + gap + modules.Width + gap + bottom.Width,
+                        Math.Max(top.Height, Math.Max(modules.Height, bottom.Height)),
                         PixelFormat.Format32bppPArgb);
                     using (var graphics = Graphics.FromImage(composite))
                     {
                         graphics.Clear(Color.FromArgb(7, 7, 7));
                         graphics.DrawImageUnscaled(top, 0, 0);
-                        graphics.DrawImageUnscaled(advanced, top.Width + gap, 0);
-                        graphics.DrawImageUnscaled(bottom, top.Width + gap + advanced.Width + gap, 0);
+                        graphics.DrawImageUnscaled(modules, top.Width + gap, 0);
+                        graphics.DrawImageUnscaled(bottom, top.Width + gap + modules.Width + gap, 0);
                     }
 
                     var path = Path.GetFullPath(Path.Combine(

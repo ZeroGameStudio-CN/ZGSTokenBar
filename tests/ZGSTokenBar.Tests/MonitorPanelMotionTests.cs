@@ -122,7 +122,7 @@ internal static class MonitorPanelMotionTests
                 popup.Prewarm(scale, owner.UiTheme);
                 popup.ConfigureFor(new(-29500, -28000, 52, 52), false, scale, owner.UiTheme,
                     new(-30000, -30000, 3840, 2160));
-                var grids = Descendants(popup).Where(c => c is DataGridView or RouterVerifyBoard or RouterRecentFeed).ToArray();
+                var grids = Descendants(popup).Where(c => c is DataGridView or RouterVerifyBoard).ToArray();
                 var painted = new HashSet<Control>();
                 var visibleOpacity = -1d;
                 byte? visibleAlpha = null;

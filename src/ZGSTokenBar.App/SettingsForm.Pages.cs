@@ -43,6 +43,23 @@ internal sealed partial class SettingsForm
             syncAccounts, _theme, _scale);
         syncAccounts.Click += async (_, _) => await SyncLocalCockpitAccountsAsync(cockpitSync, syncAccounts);
         providers.Add(cockpitSync);
+        var manageAccounts = new RoundedButton(_theme, _scale, primary: false)
+        {
+            Text = _text.IsChinese ? "管理账号…" : "Manage accounts…",
+            Tag = "settings.codex.import",
+            Size = new Size(Scale(166), Scale(34)),
+        };
+        manageAccounts.Click += (_, _) => ManageCodexImports?.Invoke();
+        providers.Add(new ActionSettingRow(_text.IsChinese ? "Codex 账号" : "Codex accounts",
+            _text.IsChinese ? "管理单个账号的同步和导入备份" : "Manage individual accounts and import backups",
+            string.Empty, manageAccounts, _theme, _scale));
+        providers.Add(new ToggleSettingRow(
+            _refreshClaudeOAuth,
+            _text.AllowClaudeRefresh,
+            _text.ClaudeRefreshHint,
+            _theme,
+            _scale));
+
         providers.Add(new ToggleSettingRow(_grok, "Grok",
             _text.IsChinese ? "读取本机 Grok 登录的套餐额度和预付余额" : "Reads the local Grok sign-in for plan quota and prepaid balance", _theme, _scale));
         providers.Add(new ToggleSettingRow(_antigravity, "Antigravity",
@@ -117,26 +134,7 @@ internal sealed partial class SettingsForm
             }
         }
 
-        var advanced = AddPage("advanced", _text.Advanced);
-        var manageAccounts = new RoundedButton(_theme, _scale, primary: false)
-        {
-            Text = _text.IsChinese ? "管理账号…" : "Manage accounts…",
-            Tag = "settings.codex.import",
-            Size = new Size(Scale(166), Scale(34)),
-        };
-        manageAccounts.Click += (_, _) => ManageCodexImports?.Invoke();
-        advanced.Add(new ActionSettingRow(_text.IsChinese ? "Codex 账号" : "Codex accounts",
-            _text.IsChinese ? "管理单个账号的同步和导入备份" : "Manage individual accounts and import backups",
-            string.Empty, manageAccounts, _theme, _scale));
-        advanced.Add(new ToggleSettingRow(
-            _refreshClaudeOAuth,
-            _text.AllowClaudeRefresh,
-            _text.ClaudeRefreshHint,
-            _theme,
-            _scale));
-
-        var about = AddPage("about", _text.About);
-        about.Add(new AboutRow(
+        general.Add(new AboutRow(
             ReadSemanticVersion() is { } version ? $"v{version}" : _text.VersionUnknown,
             _text.AboutDescription,
             _text.LocalFirstPrivacy,

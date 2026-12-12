@@ -23,10 +23,10 @@ internal sealed class RouterModule : IDisposable
     public event EventHandler<string>? HistoryScopeChanged;
     internal string HistoryScopePreference => _historyScopePreference;
     public bool Visible => _window is { Visible: true, IsDisposed: false };
-    internal string? Page => !Visible ? null : _window!.ActiveTab == RouterMonitorTab.Overview ? "overview" : "history";
-    internal string? WorkspaceStatus => Page == "overview" ? _window!.WorkspaceStatus : null;
-    internal int? VerifyQueueCount => Page == "overview" ? _window!.VerifyQueueCount : null;
-    internal int? RecentCount => Page == "overview" ? _window!.RecentCount : null;
+    internal string? Page => !Visible ? null : _window!.HistoryFocused ? "history" : "overview";
+    internal string? WorkspaceStatus => Visible ? _window!.WorkspaceStatus : null;
+    internal int? VerifyQueueCount => Visible ? _window!.VerifyQueueCount : null;
+    internal int? RecentCount => Visible ? _window!.RecentCount : null;
     internal UiBounds? PanelBounds => Visible && _window is { } panel
         ? new UiBounds(panel.Left, panel.Top, panel.Width, panel.Height) : null;
     public RouterSnapshot? Snapshot => _window is { IsDisposed: false } ? _window.Snapshot : null;
@@ -115,9 +115,10 @@ internal sealed class RouterModule : IDisposable
         if (!_enabled()) throw new HostCommandException("plugin_disabled", "Router module is disabled.");
         var window = EnsureWindow();
         if (!history && !window.Visible) window.PrepareOverview();
-        _bar.OpenPluginPopover(RouterPlugin.Id, pinned: true);
+        if ((!window.Visible || !window.Pinned) && !_bar.OpenPluginPopover(RouterPlugin.Id, pinned: true))
+            throw new HostCommandException("router_unavailable", "The Router panel could not be opened.");
         if (history) await window.OpenAllHistoryAsync();
-        else await window.SelectTabAsync(RouterMonitorTab.Overview);
+        else await window.ShowOverviewAsync();
     }
     public void Dispose()
     {
