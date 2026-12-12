@@ -45,7 +45,7 @@ internal sealed partial class RouterMonitorForm
 
         _overviewMenuButton = IconButton(RouterButtonIcon.More, "主工作区操作", () =>
         {
-            _overviewMenu.Show(_overviewMenuButton, new Point(0, _overviewMenuButton.Height));
+            if (!Switching) _overviewMenu.Show(_overviewMenuButton, new Point(0, _overviewMenuButton.Height));
             return Task.CompletedTask;
         });
         _overviewStop = MenuItem("停止并收尾", () => PrimaryControlAsync("stop"));
@@ -75,7 +75,7 @@ internal sealed partial class RouterMonitorForm
         var primaryActions = Flow([_overviewMenuButton, .. activePager.Buttons.Reverse()]);
         primaryActions.FlowDirection = FlowDirection.RightToLeft;
 
-        var primaryLayout = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
+        var primaryLayout = new UiTable { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
         primaryLayout.ColumnStyles.Add(new(SizeType.Percent, 100));
         primaryLayout.RowStyles.Add(new(SizeType.Absolute, 26));
         primaryLayout.RowStyles.Add(new(SizeType.Percent, 100));
@@ -89,14 +89,14 @@ internal sealed partial class RouterMonitorForm
         primaryHeader.ColumnStyles[1].SizeType = SizeType.AutoSize;
         primaryLayout.Controls.Add(primaryHeader, 0, 0);
 
-        _primarySingle = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
+        _primarySingle = new UiTable { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
         _primarySingle.ColumnStyles.Add(new(SizeType.Percent, 100));
         _primarySingle.RowStyles.Add(new(SizeType.Absolute, 24));
         _primarySingle.RowStyles.Add(new(SizeType.Absolute, 0));
         _primarySingle.Controls.Add(Header(_primaryTask, _primaryElapsed, 138), 0, 0);
         _primarySingle.Controls.Add(_primaryAlert, 0, 1);
 
-        var primaryBody = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var primaryBody = new UiPanel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         primaryBody.Controls.AddRange([_primarySingle, _active]);
         primaryLayout.Controls.Add(primaryBody, 0, 1);
 
@@ -323,11 +323,7 @@ internal sealed partial class RouterMonitorForm
         }
         var slotId = _project == RouterMonitorClient.AllProjects ? null
             : _verifyBoard.Model.Slots.FirstOrDefault(slot => ResolveProjectKey(snapshot, slot.ProjectPath, slot.SlotId) == _project)?.SlotId;
-        if (_verifyBoard.SelectedSlotId != slotId)
-        {
-            _verifyBoard.SelectedSlotId = slotId;
-            _verifyBoard.Invalidate();
-        }
+        _verifyBoard.SelectedSlotId = slotId;
         SyncProjectPicker(snapshot);
     }
 

@@ -212,7 +212,7 @@ internal sealed partial class SettingsForm
                 | ControlStyles.OptimizedDoubleBuffer
                 | ControlStyles.ResizeRedraw,
                 true);
-            _stack = new FlowLayoutPanel
+            _stack = new UiFlow
             {
                 AutoScroll = false,
                 BackColor = theme.Content,

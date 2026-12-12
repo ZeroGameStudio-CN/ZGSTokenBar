@@ -514,11 +514,15 @@ internal static partial class RouterModuleTests
         Check(buffer.TryRead("instance/project/filter", 95, 5, out var retainedSlice) && retainedSlice!.Items.Count == 5,
             "LRU history cache preserves recently visited filter windows across scope switches");
         Check(buffer.TryRead("last", 204, 5, out slice) && slice!.Items.Count == 2, "Partial final page is retained");
-        buffer.Store("empty", Window(0, 0));
+        buffer.Store("empty", JsonSerializer.SerializeToElement(new { offset = 0, total = 0,
+            items = Array.Empty<object>(), days = new[] { new { date = "2026-10-27", total = 4 } } }), daysKey: "scope");
+        Check(buffer.TryReadDays("scope", out var days) && days.GetArrayLength() == 1
+            && !buffer.TryReadDays("other-scope", out _), "Date previews use only matching retained windows");
         Check(buffer.TryRead("empty", 0, 5, out slice) && slice!.Items.Count == 0, "Empty filtered history is a valid snapshot");
         for (var i = 0; i < RouterHistoryBuffer.MaxCachedKeys; i++)
             buffer.Store("lru-" + i, Window(0, 10));
-        Check(!buffer.TryRead("last", 204, 5, out _), "LRU eviction bounds retained cache entries");
+        Check(!buffer.TryRead("last", 204, 5, out _) && !buffer.TryReadDays("scope", out _),
+            "LRU eviction bounds both page rows and their date metadata");
         Throws<InvalidDataException>(() => buffer.Store("bad", Window(0, 206, 101)));
         Throws<InvalidDataException>(() => buffer.Store("short", Window(0, 206, 5)));
         buffer.Clear(); Check(!buffer.TryRead("empty", 0, 5, out _), "History reset removes prior bindings");
@@ -920,8 +924,16 @@ internal static partial class RouterModuleTests
         bar.Show();
         Check(bar.OpenPluginPopover(RouterPlugin.Id), "Existing bar dispatches native popup");
         Check(popup.Pinned && popup.Visible && !popup.ShowInTaskbar, "Click pins an owned popup without a taskbar window");
+        Check(!bar.WantsFastMetrics && !bar.WantsFastConversations, "Router does not accelerate unrelated samplers");
+        var unchanged = view with { Card = view.Card with { Summary = view.Card.Summary.ToArray() },
+            Text = new Dictionary<string, string>() };
+        bar.SetPluginMiniCards([unchanged]);
+        Check(ReferenceEquals(bar.RouterCard, view.Card), "Equivalent plugin projections keep the existing dock model");
+        Check(!view.SameContent(unchanged with { Text = new Dictionary<string, string> { ["title"] = "New" } })
+            && !view.SameContent(unchanged with { IconPng = [1, 2] }), "Localization and icon changes still reach the dock");
         bar.SetPluginMiniCards([view with { Card = Card("cleanup", 2) }]);
-        Check(popup.Visible && popup.Pinned, "Data-only refresh preserves a pinned popup");
+        Check(popup.Visible && popup.Pinned && bar.DisplayedRouterQueuedCount == 2,
+            "A changed count is displayed without closing a pinned popup");
         bar.HidePluginPopover();
         Check(!popup.Visible, "Presentation hide never sends Router controls");
     }

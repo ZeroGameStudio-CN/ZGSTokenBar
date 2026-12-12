@@ -85,7 +85,7 @@ internal sealed partial class SettingsForm
                 | ControlStyles.OptimizedDoubleBuffer
                 | ControlStyles.ResizeRedraw,
                 true);
-            _stack = new FlowLayoutPanel
+            _stack = new UiFlow
             {
                 Dock = DockStyle.Fill,
                 BackColor = theme.Sidebar,

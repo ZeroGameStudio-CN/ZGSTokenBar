@@ -18,7 +18,6 @@ internal sealed partial class RouterMonitorForm
     private readonly RouterHistoryBuffer _historyBuffer = new();
     // Only the read-only aggregate may be reused, and only during this exact poll.
     private (RouterSnapshot Snapshot, JsonElement Page, int Limit)? _overviewQueue;
-    private readonly Dictionary<string, JsonElement> _historyDaysByScope = new(StringComparer.Ordinal);
     private CancellationTokenSource? _historyRequest, _queueRequest, _prefetchRequest;
     private Task<JsonElement>? _historyLoad, _prefetchLoad;
     private string _historyLoadKey = "", _prefetchKey = "";
@@ -37,7 +36,7 @@ internal sealed partial class RouterMonitorForm
         var search = _query.Text;
         return new(project, kind, outcome, day, search, today,
             HistoryKey(snapshot, project, kind, outcome, day, search),
-            $"{snapshot.InstanceId}|{project}|{kind}|{outcome}|{search}");
+            HistoryKey(snapshot, project, kind, outcome, "", search));
     }
 
     private static string HistoryKey(RouterSnapshot snapshot, string project, string kind, string outcome, string day, string search) =>
@@ -58,7 +57,8 @@ internal sealed partial class RouterMonitorForm
         if (projectHistory is { } history && !IsDisposed && generation == _generation)
         {
             var key = HistoryKey(snapshot, primary, query.Kind, query.Outcome, query.Day, query.Search);
-            _historyBuffer.Store(key, history, limit, ComputeHistorySignature(snapshot, primary));
+            _historyBuffer.Store(key, history, limit, ComputeHistorySignature(snapshot, primary),
+                HistoryKey(snapshot, primary, query.Kind, query.Outcome, "", query.Search));
         }
         return page;
     }
@@ -96,8 +96,6 @@ internal sealed partial class RouterMonitorForm
             return;
         }
         var tone = fresh ? RouterJson.Text(snapshot.View, "tone") : "warning";
-        _headline.Text = fresh ? RouterJson.Text(snapshot.View, "headline", "状态未确认") : "状态未确认";
-        _headline.Accent = RouterVisualPalette.State(tone);
 
         var verifyModel = RouterVerifyOverviewModel.Parse(fresh ? snapshot.VerifyOverview : null);
         var brandTone = fresh && snapshot.ForProject(RouterMonitorClient.AllProjects) is { } overview
@@ -155,7 +153,6 @@ internal sealed partial class RouterMonitorForm
             : timedOut ? "响应超时 · 状态未确认"
             : "连接中断 · 状态未确认";
         _freshness.ForeColor = localQueueUnavailable || timedOut ? UiTokens.Warning : UiTokens.Negative;
-        _headline.Text = "状态未确认"; _headline.Accent = RouterVisualPalette.State("warning");
         _primaryHeadline.Text = "状态未确认"; _primaryHeadline.Accent = RouterVisualPalette.State("warning");
         if (_snapshot is { } snapshot) ApplyDetailsCurrentTask(snapshot, fresh: false);
         _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
@@ -203,6 +200,12 @@ internal sealed partial class RouterMonitorForm
         }
     }
 
+    private static async Task<bool> StillReadingAsync(Task read, CancellationToken token)
+    {
+        await Task.WhenAny(read, Task.Delay(350, token));
+        return !read.IsCompleted && !token.IsCancellationRequested;
+    }
+
     internal async Task SelectProjectAsync(string key)
     {
         if (_controlling || IsDisposed) return;
@@ -227,11 +230,13 @@ internal sealed partial class RouterMonitorForm
             var load = LoadProjectAsync(key, request.Token);
             if (!load.IsCompleted)
             {
-                pending = true;
-                UpdateControls();
-                await Task.WhenAny(load, Task.Delay(150, request.Token));
-                if (!load.IsCompleted && !request.IsCancellationRequested && !IsDisposed)
+                // Switching guards every command immediately. Delay visual busy
+                // state so normal reads never dim and relight the whole toolbar.
+                if (_filtersVisible) SetFilterInputsEnabled(false);
+                if (await StillReadingAsync(load, request.Token) && !IsDisposed)
                 {
+                    pending = true;
+                    UpdateControls();
                     _freshness.Text = "正在切换…";
                     _freshness.ForeColor = UiTokens.Muted;
                     _freshness.Visible = true;
@@ -266,7 +271,7 @@ internal sealed partial class RouterMonitorForm
             {
                 _switchRequest = null;
                 _switchTarget = null;
-                if (pending && !IsDisposed) UpdateControls();
+                if ((pending || _filtersVisible) && !IsDisposed) UpdateControls();
             }
         }
     }
@@ -284,14 +289,12 @@ internal sealed partial class RouterMonitorForm
         if (next is null) throw new InvalidDataException("Unknown registered project.");
 
         var query = CurrentHistoryQuery(next);
-        var limit = _inlineQueue && next.QueuedCount > 0 ? 2 : PageRows(_queue);
+        var limit = _inlineQueue && next.QueuedCount > 0 ? QueuePreviewRows : PageRows(_queue);
         var queue = key == RouterMonitorClient.AllProjects && _overviewQueue is { } cached && cached.Limit == limit
             && ReferenceEquals(cached.Snapshot.ProjectViews, next.ProjectViews) && next.IsFresh(DateTimeOffset.UtcNow)
             ? Task.FromResult(cached.Page) : _client.QueueAsync(key, 0, token, limit);
         var signature = ComputeHistorySignature(next);
-        var hasSlice = _historyBuffer.TryRead(query.Key, 0, MaxPageRows, out var history)
-            && history is not null && now - history.CapturedAt < HistoryRefreshInterval
-            && history.Signature == signature;
+        var hasSlice = TryFirstHistory(query, signature, out var history);
         var window = _details ? RouterHistoryBuffer.Capacity : MaxPageRows;
         var read = hasSlice ? null : ReadHistoryWindowAsync(next, query, 0, window, token);
         if (read is not null) await Task.WhenAll(queue, read);
@@ -300,11 +303,26 @@ internal sealed partial class RouterMonitorForm
         var items = QueueItems(page, limit);
         if (read is not null)
         {
-            _historyBuffer.Store(query.Key, await read, window, signature);
+            _historyBuffer.Store(query.Key, await read, window, signature, query.DaysKey);
             if (!_historyBuffer.TryRead(query.Key, 0, MaxPageRows, out history))
                 throw new InvalidDataException("Missing first page.");
         }
         return new(next, query, page, items, limit, history!);
+    }
+
+    private bool TryFirstHistory(HistoryQuery query, string signature, out RouterHistorySlice? history) =>
+        _historyBuffer.TryRead(query.Key, 0, MaxPageRows, out history) && history is not null
+        && DateTimeOffset.UtcNow - history.CapturedAt < HistoryRefreshInterval && history.Signature == signature;
+
+    private bool TryRestoreOverview()
+    {
+        if (!_sharedWorkspace || !_available || !_queueReady || _historyDeferredWhileHidden
+            || _overviewQueue is not { } cached || !cached.Snapshot.IsFresh(DateTimeOffset.UtcNow)
+            || !ReferenceEquals(_snapshot?.ProjectViews, cached.Snapshot.ProjectViews)) return false;
+        var query = CurrentHistoryQuery(cached.Snapshot);
+        if (!TryFirstHistory(query, ComputeHistorySignature(cached.Snapshot), out var history)) return false;
+        ApplyProject(new(cached.Snapshot, query, cached.Page, QueueItems(cached.Page, cached.Limit), cached.Limit, history!));
+        return true;
     }
 
     private void ApplyProject(ProjectPage page)
@@ -331,8 +349,6 @@ internal sealed partial class RouterMonitorForm
         _generation++;
         ResetPages(clearHistoryCache: false);
         _snapshot = null; _available = false;
-        _headline.Text = "读取中"; _task.Text = ""; _detail.Text = ""; _source.Text = ""; _metrics.Text = "";
-        _headline.Accent = UiTokens.Muted;
         _currentMenuButton.Visible = key != RouterMonitorClient.AllProjects;
         SyncBodyLayout();
         UpdateControls();
@@ -382,7 +398,6 @@ internal sealed partial class RouterMonitorForm
         {
             _historyBuffer.Clear();
             _overviewQueue = null;
-            _historyDaysByScope.Clear();
             for (var i = _kind.Items.Count - 1; i >= 0; i--)
             {
                 if (_kind.Items[i] is Choice choice && choice.Key == "script_no_cli")
@@ -506,7 +521,7 @@ internal sealed partial class RouterMonitorForm
         var offset = PageOffset(_historyOffset, pages, _historyPageSize, _historyTotal);
         if (offset == _historyOffset) return;
         _historyOffset = offset;
-        await HistoryAsync();
+        if (!TryShowCachedPage()) await HistoryAsync();
     }
 
     private static int PageOffset(int offset, int pages, int size, int total) =>
@@ -521,12 +536,16 @@ internal sealed partial class RouterMonitorForm
         _queueRequest = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
         var token = _queueRequest.Token;
         _queueLoading = true;
-        if (_pinned && project != RouterMonitorClient.AllProjects) UpdateControls();
         try
         {
             SyncBodyLayout();
             _queuePageSize = _inlineQueue ? 1 : PageRows(_queue);
-            var page = await _client.QueueAsync(project, _queueOffset, token, _queuePageSize);
+            var load = _client.QueueAsync(project, _queueOffset, token, _queuePageSize);
+            if (!load.IsCompleted && _pinned && _details && project != RouterMonitorClient.AllProjects
+                && _queue.SelectedRows.Count > 0 && (userInitiated || await StillReadingAsync(load, token))
+                && !IsDisposed && queueGeneration == _queueGeneration)
+                UpdateControls();
+            var page = await load;
             if (generation != _generation || queueGeneration != _queueGeneration || IsDisposed) return;
             ApplyQueuePage(page, QueueItems(page, _queuePageSize), Selected(_queue));
         }
@@ -601,7 +620,7 @@ internal sealed partial class RouterMonitorForm
             _historyPageSize = PageRows(_history);
             if (forceRefresh || !_historyBuffer.TryRead(key, offset, _historyPageSize, out _))
             {
-                if (!forceRefresh && _historyDaysByScope.TryGetValue(daysScopeKey, out var cachedDays) && cachedDays.ValueKind == JsonValueKind.Array)
+                if (!forceRefresh && _historyBuffer.TryReadDays(daysScopeKey, out var cachedDays))
                 {
                     var previewThroughput = RouterTaskPresentation.SummarizeDailyThroughput(cachedDays.EnumerateArray(), today, day);
                     var previewTip = previewThroughput.TooltipSection;
@@ -653,7 +672,7 @@ internal sealed partial class RouterMonitorForm
                 }
                 var page = await _historyLoad;
                 if (generation != _generation || historyGeneration != _historyGeneration || IsDisposed) return;
-                _historyBuffer.Store(key, page, _historyLoadLimit, ComputeHistorySignature(snapshot));
+                _historyBuffer.Store(key, page, _historyLoadLimit, ComputeHistorySignature(snapshot), daysScopeKey);
                 offset = Math.Max(RouterJson.Integer(page, "offset"), Math.Min(offset, RouterJson.Integer(page, "total")));
             }
             if (generation != _generation || historyGeneration != _historyGeneration || IsDisposed) return;
@@ -684,7 +703,7 @@ internal sealed partial class RouterMonitorForm
     }
 
     // A presentation change needs a new slice, not a new aggregation or network read.
-    private bool TryResizeHistory()
+    private bool TryShowCachedPage()
     {
         if (_snapshot is not { } snapshot || _displayedHistoryKey is null || _historyLoad is { IsCompleted: false }
             || _historySummary.ForeColor == UiTokens.Warning) return false;
@@ -702,13 +721,10 @@ internal sealed partial class RouterMonitorForm
 
     private void ApplyHistorySlice(RouterSnapshot snapshot, HistoryQuery request, RouterHistorySlice slice, string selectedHistory)
     {
-        var (project, kind, outcome, day, query, today, key, daysScopeKey) = request;
-        var offset = slice.Offset;
+        var (project, kind, outcome, day, query, today, key, _) = request;
         _historySignature = slice.Signature;
         var metadata = slice.Metadata; var total = slice.Total; _historyOffset = slice.Offset;
         _historyTotal = total;
-        if (metadata.ValueKind == JsonValueKind.Object && metadata.TryGetProperty("days", out var daysElement) && daysElement.ValueKind == JsonValueKind.Array)
-            _historyDaysByScope[daysScopeKey] = daysElement;
         var dayChoices = new List<(string Key, string Text)> { ("all", "全部日期") };
         var seenDays = new HashSet<string>(StringComparer.Ordinal);
         foreach (var d in RouterJson.Rows(metadata, "days"))
@@ -777,11 +793,12 @@ internal sealed partial class RouterMonitorForm
         if (slice.Items.Count == 0) _history.Invalidate();
         _historySummary.AccessibleDescription = statistics;
         UpdateControls();
-        StartSiblingPrefetch(snapshot, project, kind, outcome, day, query, offset, today, daysScopeKey, _generation);
+        StartSiblingPrefetch(snapshot, request, slice.Offset);
     }
 
-    private void StartSiblingPrefetch(RouterSnapshot snapshot, string project, string kind, string outcome, string day, string query, int offset, DateOnly today, string daysScopeKey, int generation)
+    private void StartSiblingPrefetch(RouterSnapshot snapshot, HistoryQuery request, int offset)
     {
+        var (project, kind, outcome, day, query, today, _, daysScopeKey) = request;
         if (!_observe || !_details || !Visible || IsDisposed || _controlling || offset != 0 || kind != "all" || outcome != "finished" || !string.IsNullOrEmpty(query)) return;
         var todayKey = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         if (day != "all" && day != todayKey) return;
@@ -796,7 +813,7 @@ internal sealed partial class RouterMonitorForm
         _prefetchRequest = cts;
         _prefetchLoad = load;
         _prefetchKey = siblingKey;
-        _ = CompletePrefetchAsync(load, cts, snapshot, siblingKey, daysScopeKey, generation);
+        _ = CompletePrefetchAsync(load, cts, snapshot, siblingKey, daysScopeKey, _generation);
     }
 
     private async Task CompletePrefetchAsync(Task<JsonElement> load, CancellationTokenSource cts, RouterSnapshot snapshot, string siblingKey, string daysScopeKey, int generation)
@@ -806,9 +823,7 @@ internal sealed partial class RouterMonitorForm
             var page = await load;
             if (!IsDisposed && generation == _generation && ReferenceEquals(_prefetchLoad, load))
             {
-                _historyBuffer.Store(siblingKey, page, signature: ComputeHistorySignature(snapshot));
-                if (page.ValueKind == JsonValueKind.Object && page.TryGetProperty("days", out var daysEl) && daysEl.ValueKind == JsonValueKind.Array)
-                    _historyDaysByScope[daysScopeKey] = daysEl;
+                _historyBuffer.Store(siblingKey, page, signature: ComputeHistorySignature(snapshot), daysKey: daysScopeKey);
             }
         }
         catch (OperationCanceledException) { }
@@ -849,7 +864,7 @@ internal sealed partial class RouterMonitorForm
 
     private Task QueueControlAsync(string action, int? direction)
     {
-        if (_snapshot is null || !_queueReady || _queue.SelectedRows.Count == 0 || _queue.SelectedRows[0].Tag is not JsonElement row) return Task.CompletedTask;
+        if (Switching || _queueLoading || _snapshot is null || !_queueReady || _queue.SelectedRows.Count == 0 || _queue.SelectedRows[0].Tag is not JsonElement row) return Task.CompletedTask;
         var rank = RouterJson.Integer(row, "rank");
         return ControlAsync(_snapshot, RouterJson.Text(row, "id"), action, RouterJson.Text(row, "version"),
             direction == 1 ? 1 : direction == -1 ? rank - 1 : direction == 0 ? rank + 1 : null, queuedOnly: action == "cancel");

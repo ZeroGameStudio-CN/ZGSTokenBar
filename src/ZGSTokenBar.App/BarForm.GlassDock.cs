@@ -88,8 +88,7 @@ internal sealed partial class BarForm
             }
         }
 
-        if (_systemUsagePopover?.Visible == true && _systemAnchorIsLive)
-            _systemUsagePopover.UpdateContent(SystemPopoverContent(_systemUsage, _popoverPinned), _text);
+        RefreshUsagePopover(liveOnly: true);
         Invalidate();
         if (notify) DockRingWindowModeChanged?.Invoke(this, (providerId, mode));
     }
@@ -774,7 +773,7 @@ internal sealed partial class BarForm
     private void ShowGlassMenu(Point location)
     {
         _glassMenu ??= new ContextMenuStrip();
-        _glassMenu.Items.Clear();
+        UiPaint.ClearMenu(_glassMenu);
         AddDockBlockMoveItems(_glassMenu, ToLogical(location));
         _glassMenu.Items.Add(_text.IsChinese ? "刷新" : "Refresh", null, (_, _) => RefreshRequested?.Invoke(this, EventArgs.Empty));
         var strategyItem = new ToolStripMenuItem(

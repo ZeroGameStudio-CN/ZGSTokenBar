@@ -296,7 +296,7 @@ internal sealed partial class SettingsForm : Form
         }
         UpdateBackgroundPaletteSelection();
 
-        var root = new TableLayoutPanel
+        var root = new UiTable
         {
             Dock = DockStyle.Fill,
             BackColor = _theme.Content,
@@ -310,7 +310,7 @@ internal sealed partial class SettingsForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, Scale(64)));
         Controls.Add(root);
 
-        _bodyLayout = new TableLayoutPanel
+        _bodyLayout = new UiTable
         {
             Dock = DockStyle.Fill,
             BackColor = _theme.Content,
@@ -332,7 +332,7 @@ internal sealed partial class SettingsForm : Form
         };
         _bodyLayout.Controls.Add(_navigation, 0, 0);
 
-        _pageHost = new Panel
+        _pageHost = new UiPanel
         {
             Dock = DockStyle.Fill,
             BackColor = _theme.Content,
@@ -526,7 +526,7 @@ internal sealed partial class SettingsForm : Form
             Padding = new Padding(Scale(24), Scale(14), Scale(24), Scale(14)),
             Tag = "settings.footer",
         };
-        var layout = new TableLayoutPanel
+        var layout = new UiTable
         {
             Dock = DockStyle.Fill,
             BackColor = _theme.Footer,
@@ -553,7 +553,7 @@ internal sealed partial class SettingsForm : Form
         };
         layout.Controls.Add(dirtyLabel, 0, 0);
 
-        var actions = new FlowLayoutPanel
+        var actions = new UiFlow
         {
             AutoSize = true,
             BackColor = _theme.Footer,

@@ -176,8 +176,11 @@ pointer timer provides the same leave grace, outside-click and Escape dismissal
 as Codex; dialogs/dropdowns retain interaction. Only a pinned view enables
 execution controls. Data-only card refreshes do not reset window placement or
 dismiss a pinned popup. Screen placement, palette and DPI geometry reuse the bar.
-The Router hover shows the current task, four verification slots, up to two
-queued tasks and three results with submission times and occupied durations.
+The dock compares plugin contributions by content before updating its layout.
+Only system and rate views accelerate system sampling. Only the rate view
+accelerates external conversation scanning. Router keeps its independent poll.
+The Router hover shows the current task, four verification slots, up to three
+queued tasks and four results with submission times and occupied durations.
 The workspace and verification strip stay live across filter changes. Click
 a project name, workspace row label or slot to filter the queue and history.
 The workspace row keeps All (全部), the primary project and More together.
@@ -192,7 +195,11 @@ omitted from the poll is read on demand.
 The previous scope, rows and timing totals remain visible until the next queue
 and history are both ready. A newer selection cancels an earlier one. A failed
 read leaves the previous scope in place. During a switch, management actions
-are disabled. Expanding details reuses matching cached rows.
+are blocked. The visible busy state is delayed for 350 ms to avoid a flash
+during short reads. Controls remain guarded from the moment a switch starts.
+Expanding details and paging reuse matching cached rows. A fresh aggregate
+can be restored before the next hover without clearing either grid.
+Date previews expire with their underlying history windows (eight keys).
 The history heading shows the selected scope's total and average occupied time,
 plus overlapping time saved when available. The bar splits occupancy into Editor
 execution, cleanup, other activity and unmeasured time. Cleanup is included
@@ -237,7 +244,7 @@ default. Time cells give short waiting and cleanup hints. The full breakdown
 stays in the record dialog.
 Wheel gestures page the table under the pointer in Details. High-resolution
 partial deltas accumulate. At page boundaries no extra request is made.
-The standard hover is 624 by 532 logical pixels. Idle and disconnected hovers
+The standard hover is 680 by 600 logical pixels. Idle and disconnected hovers
 are shorter. Pinning retains one viewport for browsing. When a dock counter changes width,
 the pointer follows the icon along the panel edge without moving the panel.
 Moving the icon beyond that edge or changing work areas restores normal placement. Small desktops use a

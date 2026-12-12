@@ -47,7 +47,19 @@ internal sealed class RouterVerifyBoard : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal RouterVerifyOverviewModel Model { get; private set; } = RouterVerifyOverviewModel.Empty;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal string? SelectedSlotId { get; set; }
+    internal string? SelectedSlotId
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            var previous = field;
+            field = value;
+            for (var i = 0; i < Model.Slots.Count; i++)
+                if (Model.Slots[i].SlotId == previous || Model.Slots[i].SlotId == value)
+                    Invalidate(Rectangle.Ceiling(SlotBounds(i)));
+        }
+    }
     internal string PointerTooltip => _tooltip;
     private int Rows => Math.Max(1, (Model.Slots.Count + SlotsPerRow - 1) / SlotsPerRow);
     internal int DesiredLogicalHeight => 40 * Rows;
@@ -69,12 +81,32 @@ internal sealed class RouterVerifyBoard : Control
 
     internal void Update(RouterVerifyOverviewModel model)
     {
+        var previous = Model;
         Model = model;
         _focus = Math.Clamp(_focus, 0, Math.Max(0, model.Slots.Count - 1));
         AccessibleDescription = model.Available ? model.AccessibleSummary() : "验证池未连接";
         if (IsHandleCreated && Visible && ClientRectangle.Contains(PointToClient(Cursor.Position)))
             Track(PointToClient(Cursor.Position), refreshed: true);
-        Invalidate();
+        if (previous.Available != model.Available || previous.Slots.Count != model.Slots.Count
+            || previous.Queued != model.Queued || previous.Blocked != model.Blocked)
+        {
+            Invalidate();
+            return;
+        }
+        for (var i = 0; i < model.Slots.Count; i++)
+        {
+            var old = previous.Slots[i];
+            var slot = model.Slots[i];
+            if (old.State != slot.State || RouterVerifyOverviewModel.IsStandby(old) != RouterVerifyOverviewModel.IsStandby(slot))
+            {
+                // State and standby also affect the availability label on the right.
+                Invalidate();
+                return;
+            }
+            if (old.SlotId != slot.SlotId || old.EditorModeActive != slot.EditorModeActive
+                || old.ActiveSubmission != slot.ActiveSubmission || slot.ActiveSubmission?.StartedAt is > 0)
+                Invalidate(Rectangle.Ceiling(SlotBounds(i)));
+        }
     }
 
     private RectangleF SlotBounds(int index)

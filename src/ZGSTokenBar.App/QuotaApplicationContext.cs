@@ -286,16 +286,15 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
                 {
                     if (_activeProviders.Contains(ProviderKind.Codex))
                         _ = RefreshCodexConversationsAsync();
-                    var externalThresholdMs = _bar.HasOpenHoverOrPopover ? 2_000L : 5_000L;
+                    var externalThresholdMs = _bar.WantsFastConversations ? 2_000L : 5_000L;
                     if (Environment.TickCount64 - Volatile.Read(ref _lastExternalConversationsTick) >= externalThresholdMs)
                         _ = RefreshExternalConversationsAsync();
                 }
             }
             var minute = DateTimeOffset.UtcNow.Ticks / TimeSpan.TicksPerMinute;
-            if (!_bar.IsTaskbarMode
-                || _bar.HasOpenHoverOrPopover
-                || !_settings.IsPluginEnabled("zgstokenbar.metrics.system", true)
-                || minute != _lastClockInvalidateMinute)
+            // Samples and hover surfaces invalidate their own content. The
+            // remaining bar clock only needs the minute boundary in taskbar mode.
+            if (!_bar.IsTaskbarMode || minute != _lastClockInvalidateMinute)
             {
                 _lastClockInvalidateMinute = minute;
                 _bar.Invalidate();

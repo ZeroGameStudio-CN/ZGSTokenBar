@@ -1,5 +1,4 @@
 using System.Drawing.Drawing2D;
-using System.Runtime.InteropServices;
 using ZGSTokenBar.Core;
 
 namespace ZGSTokenBar.App;
@@ -107,46 +106,43 @@ internal static class UiPalette
     internal static Color WithAlpha(this Color color, int alpha) => Color.FromArgb(alpha, color);
 }
 
+// Buffer each window that can expose a background during native child moves.
+// Buffering the containing Form alone does not cover nested WinForms panels.
+internal sealed class UiTable : TableLayoutPanel
+{
+    internal UiTable() => DoubleBuffered = true;
+}
+
+internal sealed class UiFlow : FlowLayoutPanel
+{
+    internal UiFlow() => DoubleBuffered = true;
+}
+
+internal sealed class UiPanel : Panel
+{
+    internal UiPanel() => DoubleBuffered = true;
+}
+
 /// <summary>Reusable drawing components built on <see cref="UiTokens"/>.</summary>
 internal static class UiPaint
 {
-    private const int WmSetRedraw = 0x000B;
-    private const uint RedrawChildren = 0x0485; // RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr parameter, IntPtr data);
-
-    [DllImport("user32.dll")]
-    private static extern bool RedrawWindow(IntPtr window, IntPtr updateRectangle, IntPtr updateRegion, uint flags);
-
-    // The host remains visible throughout. Never hold painting or layout across an await.
-    internal static void ApplyLayout(Control host, Action change, params Control[] groups) =>
-        UpdateFrame(host, () =>
-        {
-            host.SuspendLayout();
-            foreach (var group in groups) group.SuspendLayout();
-            try { change(); }
-            finally
-            {
-                host.ResumeLayout(true);
-                foreach (var group in groups) group.ResumeLayout(true);
-            }
-        });
-
-    internal static void UpdateFrame(Control host, Action change)
+    // One synchronous layout pass. Leave clean children alone and never freeze
+    // a visible HWND or invalidate its whole subtree while applying local changes.
+    internal static void ApplyLayout(Control host, Action change, params Control[] groups)
     {
-        var handle = host.IsHandleCreated && host.Visible ? host.Handle : IntPtr.Zero;
-        if (handle != IntPtr.Zero) SendMessage(handle, WmSetRedraw, IntPtr.Zero, IntPtr.Zero);
+        host.SuspendLayout();
+        foreach (var group in groups) group.SuspendLayout();
         try { change(); }
         finally
         {
-            if (handle != IntPtr.Zero && host.IsHandleCreated && host.Handle == handle)
-            {
-                SendMessage(handle, WmSetRedraw, new IntPtr(1), IntPtr.Zero);
-                RedrawWindow(handle, IntPtr.Zero, IntPtr.Zero, RedrawChildren);
-            }
-            else if (!host.IsDisposed) host.Invalidate(true);
+            host.ResumeLayout(true);
+            foreach (var group in groups) group.ResumeLayout(true);
         }
+    }
+
+    internal static void ClearMenu(ContextMenuStrip menu)
+    {
+        foreach (var item in menu.Items.Cast<ToolStripItem>().ToArray()) item.Dispose();
     }
 
     /// <summary>The one rounded-rectangle path used by every surface.</summary>

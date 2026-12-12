@@ -147,10 +147,20 @@ internal static class AntigravityLocalQuotaTests
         try
         {
             var deadline = Stopwatch.StartNew();
-            while (!File.Exists(marker) && !running.IsCompleted && deadline.Elapsed < TimeSpan.FromSeconds(8))
-                await Task.Delay(25);
-            Check(File.Exists(marker), "The fixture reached the blocked-pipe state.");
-            child = Process.GetProcessById(int.Parse(File.ReadAllText(marker)));
+            // The child publishes by rename. The marker can be visible while
+            // Windows still holds a sharing lock. Keep the same readiness deadline.
+            int? pid = null;
+            while (pid is null && !running.IsCompleted && deadline.Elapsed < TimeSpan.FromSeconds(8))
+            {
+                if (File.Exists(marker))
+                {
+                    try { pid = int.Parse(File.ReadAllText(marker)); }
+                    catch (IOException e) when ((e.HResult & 0xffff) is 32 or 33) { }
+                }
+                if (pid is null) await Task.Delay(25);
+            }
+            Check(pid is > 0, "The fixture reached the blocked-pipe state.");
+            child = Process.GetProcessById(pid!.Value);
             cancellation.Cancel();
             try { await running.WaitAsync(TimeSpan.FromSeconds(5)); }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }

@@ -35,7 +35,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
 
     // Shared layout shell & palette
     private readonly TableLayoutPanel _root;
-    private readonly TableLayoutPanel _body = new() { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 5 };
+    private readonly TableLayoutPanel _body = new UiTable() { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 5 };
     private readonly Label _notice = Label("", 760);
     private readonly UiHints _tips;
     private RouterVisualPalette _palette = new(RouterVisualPalette.PanelCanvas);
@@ -48,8 +48,9 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     internal bool HistoryFocused => _details && (ActiveControl == _history || _history.ContainsFocus);
     internal int RecentCount => _available ? _history.RowCount : 0;
     internal int? VerifyQueueCount => _verifyBoard.Model.Available ? _verifyBoard.Model.Queued : null;
-    internal string WorkspaceStatus => _sharedWorkspace || _project == RouterMonitorClient.AllProjects ? _primaryHeadline.Text : _headline.Text;
-    private static readonly Size GlanceSize = new(624, 532);
+    internal string WorkspaceStatus => _direct is not null && _project != RouterMonitorClient.AllProjects ? _direct.Headline.Text : _primaryHeadline.Text;
+    private const int QueuePreviewRows = 3, HistoryPreviewRows = 4;
+    private static readonly Size GlanceSize = new(680, 600);
     private Size? _pinnedSize;
     protected override Size PanelSize
     {
@@ -98,7 +99,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         TopMost = true;
         DoubleBuffered = true;
 
-        _root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new(12), ColumnCount = 1, RowCount = 3 };
+        _root = new UiTable { Dock = DockStyle.Fill, Padding = new(12), ColumnCount = 1, RowCount = 3 };
         _root.ColumnStyles.Add(new(SizeType.Percent, 100));
         _root.RowStyles.Add(new(SizeType.Absolute, 38));
         _root.RowStyles.Add(new(SizeType.Percent, 100));
@@ -134,15 +135,12 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _root.Controls.Add(header, 0, 0);
 
         // Shared logical font setup
-        SetLogicalFont(_headline, Font.FontFamily.Name, 10.5f, FontStyle.Bold);
         SetLogicalFont(_primaryHeadline, Font.FontFamily.Name, 10.5f, FontStyle.Bold);
-        SetLogicalFont(_task, Font.FontFamily.Name, 12, FontStyle.Bold);
         SetLogicalFont(_primaryTask, Font.FontFamily.Name, 12, FontStyle.Bold);
-        SetLogicalFont(_metrics, Font.FontFamily.Name, 12, FontStyle.Bold);
         SetLogicalFont(_primaryElapsed, Font.FontFamily.Name, 12, FontStyle.Bold);
-        foreach (var label in new[] { _detail, _source, _primaryDetail, _primaryAlert, _freshness, _notice, _historySummary })
+        foreach (var label in new[] { _primaryDetail, _primaryAlert, _freshness, _notice, _historySummary })
             SetLogicalFont(label, Font.FontFamily.Name, 10.5f);
-        foreach (var label in new[] { _primaryHeading, _currentHeading, _queueHeading, _historyHeading })
+        foreach (var label in new[] { _primaryHeading, _queueHeading, _historyHeading })
             SetLogicalFont(label, "Segoe UI", UiTokens.FontBody, FontStyle.Bold);
 
         _body.Resize += (_, _) => SyncBodyLayout();
@@ -159,7 +157,14 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         if (observe) VisibleChanged += (_, _) =>
         {
             _presentWarmHistory = Visible && _project == RouterMonitorClient.AllProjects && _historyReadAt != default;
-            if (!Visible) { _timer.Stop(); CancelPrefetch(); return; }
+            if (!Visible)
+            {
+                _timer.Stop();
+                CancelPrefetch();
+                if (_sharedWorkspace && IsHandleCreated && !Disposing && (_details || _project != RouterMonitorClient.AllProjects))
+                    BeginInvoke(new Action(PrepareNextHover));
+                return;
+            }
             _timer.Start();
             if (!_presentWarmHistory) BeginInvoke(new Action(async () => { if (Visible && !IsDisposed) await RefreshViewAsync(); }));
         };
@@ -246,10 +251,10 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     protected override void ApplyPalette(QuotaBackgroundTheme theme)
     {
         _palette = new(RouterVisualPalette.PanelCanvas);
-        ApplyMonitorPalette(_palette, _task, _primaryTask);
+        ApplyMonitorPalette(_palette, _primaryTask, _direct?.Title);
         _query.BackColor = _palette.ElevatedRow;
         _timingSummary.ForeColor = UiTokens.TextSecondary;
-        _metrics.ForeColor = UiTokens.Info;
+        if (_direct is not null) _direct.Time.ForeColor = UiTokens.Info;
         _primaryElapsed.ForeColor = UiTokens.Info;
         _lastBodyLayout = null;
         _verifyBoard.ApplyPalette(_palette);
@@ -272,21 +277,22 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         if (!_available && _snapshot is not null) _freshness.ForeColor = RouterVisualPalette.State("warning");
     }
 
+    private void PrepareNextHover()
+    {
+        if (Visible || IsDisposed || Disposing || _controlling || _stop.IsCancellationRequested) return;
+        PrepareOverview();
+        if (!_queueReady || _historyReadAt == default) _ = RefreshViewAsync(backgroundWarm: true);
+    }
+
     internal void PrepareOverview()
     {
         if (_controlling || IsDisposed) return;
         CancelSwitch();
-        if (_details)
-        {
-            _details = false;
-            _filtersVisible = false;
-            ((RouterButton)_filterToggle).Selected = false;
-            _kind.SelectedIndex = _outcome.SelectedIndex = 0;
-            _query.Clear();
-            _historyOffset = _queueOffset = 0;
+        var wasDetailed = _details;
+        if (wasDetailed) SetDensity(false);
+        if ((wasDetailed || _project != RouterMonitorClient.AllProjects) && TryRestoreOverview()) return;
+        if (wasDetailed && _project == RouterMonitorClient.AllProjects)
             ResetPages(clearHistoryCache: false);
-            ApplyDensity();
-        }
         if (_project != RouterMonitorClient.AllProjects)
         {
             ResetObservedProject(RouterMonitorClient.AllProjects);
@@ -326,7 +332,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         var alreadyExpanded = _details;
         if (!alreadyExpanded) await SetDetailsAsync(true);
         if (_snapshot is null) await RefreshViewAsync();
-        else if (alreadyExpanded && !TryResizeHistory()) await Task.WhenAll(HistoryAsync(), _queueReady && _queuePageSize == PageRows(_queue)
+        else if (alreadyExpanded && !TryShowCachedPage()) await Task.WhenAll(HistoryAsync(), _queueReady && _queuePageSize == PageRows(_queue)
             ? Task.CompletedTask : RefreshQueueAsync());
         if (!IsDisposed && Visible && _pinned) _history.Focus();
     }
@@ -390,8 +396,11 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _primaryProjectTag.Enabled = !_controlling;
         _allProjects.Enabled = !_controlling;
         _allProjects.Selected = _project == RouterMonitorClient.AllProjects;
-        _query.Enabled = _kind.Enabled = _outcome.Enabled = _day.Enabled = _pinned && !Switching;
+        SetFilterInputsEnabled(_pinned && !Switching);
     }
+
+    private void SetFilterInputsEnabled(bool enabled) =>
+        _query.Enabled = _kind.Enabled = _outcome.Enabled = _day.Enabled = enabled;
 
     private static string Selected(DataGridView grid) => grid.SelectedRows.Count > 0 && grid.SelectedRows[0].Tag is JsonElement row ? RouterJson.Text(row, "id") : "";
     private static string Key(ComboBox combo) => (combo.SelectedItem as Choice)?.Key ?? "all";
@@ -432,14 +441,14 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
 
     private static ComboBox Combo(int width) => new RouterCombo { Width = width };
     private static Label Label(string text, int width) => new MonitorLabel { Text = text, Width = width, Height = 26, UseMnemonic = false, TextAlign = ContentAlignment.MiddleLeft };
-    private static FlowLayoutPanel Flow(params Control[] children) { var flow = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = false, AutoScroll = false }; flow.Controls.AddRange(children); return flow; }
+    private static FlowLayoutPanel Flow(params Control[] children) { var flow = new UiFlow { Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = false, AutoScroll = false }; flow.Controls.AddRange(children); return flow; }
     private static RouterSurface Section(string title) => RouterSurface.Section(title);
     private static TableLayoutPanel Header(Control left, Control right, int rightWidth) => CreateHeader(left, right, rightWidth);
     private static ToolStripMenuItem MenuItem(string text, Func<Task> action)
     { var item = new ToolStripMenuItem(text); item.Click += async (_, _) => await action(); return item; }
     private int PageRows(RouterGrid grid)
     {
-        var limit = _details ? MaxPageRows : grid == _history ? 3 : 2;
+        var limit = _details ? MaxPageRows : grid == _history ? HistoryPreviewRows : QueuePreviewRows;
         return Math.Clamp((grid.ClientSize.Height - (grid.ColumnHeadersVisible ? grid.ColumnHeadersHeight : 0) - 2) /
             Math.Max(1, (int)Math.Round(UiTokens.RowHeight * _popoverScale)), 1, limit);
     }

@@ -14,6 +14,8 @@ internal readonly record struct MonitorKpiItem(
 /// <summary>Keep the full value for accessibility while fitting monitor text to one row.</summary>
 internal sealed class MonitorLabel : Label
 {
+    internal MonitorLabel() => DoubleBuffered = true;
+
     protected override void OnPaint(PaintEventArgs e)
     {
         var alignment = TextAlign switch
@@ -243,6 +245,11 @@ internal sealed class RouterHistoryMetricsStrip : Control
 
     internal void Update(RouterDailyThroughput data, string accessibleDescription)
     {
+        if (_data == data)
+        {
+            AccessibleDescription = accessibleDescription;
+            return;
+        }
         _data = data;
         UpdateTimingSummary(data);
         if (data.ZeroEditorScriptCount <= 0)

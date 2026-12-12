@@ -809,6 +809,10 @@ internal static class LiveMetricTests
             var paths = Enumerable.Range(0, 48).Select(Session).ToList();
             var reader = new CodexConversationUsageReader();
             var turns = reader.Refresh([.. paths, paths[0]], at);
+            Check(turns.Count + reader.PendingSessions == paths.Count, "The first pass discovers all distinct logs.");
+            for (var pass = 0; reader.PendingSessions > 0 && pass < paths.Count; pass++)
+                turns = reader.Refresh(paths, at);
+            Check(reader.PendingSessions == 0, "Cold reads drain within the bounded number of passes.");
             var rate = new ObservedOutputRate().Observe(reader.LiveRateFeed, at);
             Check(turns.Count == 48 && rate.Sessions == 48 && rate.Generating == 32 && rate.Tools == 16,
                 "Every generating and tool-running conversation is included beyond twelve, without duplicate paths.");
@@ -821,13 +825,25 @@ internal static class LiveMetricTests
             var duplicate = Path.Combine(homes[1], "sessions", at.ToString("yyyy/MM/dd"), Path.GetFileName(paths[0]));
             File.Copy(paths[0], duplicate);
             var ledger = new CodexTokenUsageLedger(store, () => homes);
-            var initial = ledger.Refresh(at)!;
+            CodexTokenUsageSummary FinishScan(CodexTokenUsageSummary sample)
+            {
+                // Discovery must be complete immediately. The reader explicitly
+                // defers cold parsing once its per-tick time or byte budget is spent.
+                Check(sample.RecentTurns.Count + sample.PendingConversationCount == paths.Count,
+                    $"Expected {paths.Count} distinct logs on discovery, got {sample.RecentTurns.Count} read and {sample.PendingConversationCount} pending.");
+                for (var pass = 0; sample.PendingConversationCount > 0 && pass < paths.Count; pass++)
+                    sample = ledger.RefreshConversations(at)!;
+                Check(sample.PendingConversationCount == 0, "All discovered conversations must finish scanning.");
+                return sample;
+            }
+
+            var initial = FinishScan(ledger.Refresh(at)!);
             var initialRate = new ObservedOutputRate().Observe(initial.LiveRateFeed, at);
             Check(initial.RecentTurns.Count == 48 && initialRate.Sessions == 48 && initialRate.Total == 1760,
                 "Full refresh discovers all homes and old date folders and deduplicates copied sessions before summing.");
             var indexBefore = SHA256.HashData(File.ReadAllBytes(store.CodexTokenUsageIndexPath));
             paths.AddRange(Enumerable.Range(48, 24).Select(Session));
-            var refreshed = ledger.RefreshConversations(at)!;
+            var refreshed = FinishScan(ledger.RefreshConversations(at)!);
             var live = new ObservedOutputRate().Observe(refreshed.LiveRateFeed, at);
             var view = CodexConversationView.Create(refreshed with { LiveOutputRate = live }, new(), at);
             Check(refreshed.RecentTurns.Count == 72 && live.Sessions == 72 && live.Generating == 48 && live.Tools == 24,

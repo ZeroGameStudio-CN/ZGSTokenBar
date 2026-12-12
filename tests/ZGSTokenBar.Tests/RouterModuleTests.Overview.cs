@@ -225,11 +225,11 @@ internal static partial class RouterModuleTests
             var history = grids.Single(g => g.ColumnCount == 6);
             Check(!form.DetailsVisible && board.Visible && board.Model.Slots.Count == 4
                 && board.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清")
-                && primary.Text == "POB" && queue.RowCount == 2 && history.RowCount == 3
+                && primary.Text == "POB" && queue.RowCount == 3 && history.RowCount == 4
                 && grids.All(g => g.Visible && !g.ShowCellToolTips && !g.ColumnHeadersVisible && !g.Columns["source"]!.Visible)
                 && !queue.Columns["priority"]!.Visible && history.Columns["createdLocal"]!.Visible && history.Columns["task"]!.DisplayIndex == 0
                 && !controls.OfType<RouterHistoryMetricsStrip>().Any(strip => strip.Visible),
-                $"Compact hover shows four slots, two waiting tasks and three results at {scale}x, {form.Size}, "
+                $"Compact hover shows four slots, three waiting tasks and four results at {scale}x, {form.Size}, "
                 + string.Join(", ", grids.Select(g => $"grid {g.Size} visible={g.Visible} rows={g.RowCount}")));
             if (shortScreen && captureDirectory is not null)
                 Save(form, Path.Combine(captureDirectory, "router-short-200.png"));
@@ -242,6 +242,13 @@ internal static partial class RouterModuleTests
                 $"Compact task and duration columns line up at {scale}x");
             var boardBounds = board.RectangleToScreen(board.ClientRectangle);
             var bounds = form.Bounds;
+            var track = System.Windows.Forms.SystemInformation.MaxWindowTrackSize;
+            var effectiveScale = MonitorPanelForm.LayoutScale(scale, area);
+            var expectedWidth = Math.Min((int)(680 * effectiveScale), Math.Min(area.Width, track.Width) - (int)(16 * effectiveScale));
+            var expectedHeight = Math.Min((int)(600 * effectiveScale), Math.Min(area.Height, track.Height) - (int)(28 * effectiveScale))
+                + (int)(8 * effectiveScale);
+            Check(bounds.Size == new Size(expectedWidth, expectedHeight) && area.Contains(bounds),
+                $"Enlarged panel respects the host track limit at {scale}x: {bounds.Size}, limit {track}");
             var header = more.RectangleToScreen(more.ClientRectangle);
             var geometryChanges = 0;
             form.LocationChanged += (_, _) => geometryChanges++;
@@ -401,7 +408,7 @@ internal static partial class RouterModuleTests
         var cleared = false;
         queue.RowsRemoved += (_, _) => cleared |= queue.RowCount == 0;
         history.RowsRemoved += (_, _) => cleared |= history.RowCount == 0;
-        bool Unchanged() => form.Snapshot == initial && queue.RowCount == 2 && history.RowCount == 3
+        bool Unchanged() => form.Snapshot == initial && queue.RowCount == 3 && history.RowCount == 4
             && firstQueue == queue.Rows[0] && firstHistory == history.Rows[0] && stats.Data == initialData && !cleared;
 
         handler.HoldQueue = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -428,11 +435,45 @@ internal static partial class RouterModuleTests
         Pump(Task.WhenAll(superseded, primary));
         Check(form.Snapshot?.ProjectKey == Fixture.Project && firstQueue == queue.Rows[0] && firstHistory == history.Rows[0]
             && !cleared && handler.Posts == 0, "A second selection supersedes the first without clearing or controlling");
+        Pump(form.SetDetailsAsync(true));
+        var controls = AllControls(form).OfType<RouterButton>().ToArray();
+        var filter = controls.Single(b => b.AccessibleName == "筛选记录");
+        var filterTransitions = 0;
+        filter.EnabledChanged += (_, _) => filterTransitions++;
+        queue.Rows[1].Selected = true;
+        var move = controls.Single(b => b.AccessibleName == "上移");
+        Check(move.Enabled, "A valid selected queue item has actions before switching");
+        var actionTransitions = 0;
+        move.EnabledChanged += (_, _) => actionTransitions++;
+        handler.HoldQueue = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var polling = form.RefreshQueueAsync();
+        move.PerformClick();
+        Check(!polling.IsCompleted && handler.Posts == 0 && actionTransitions == 0,
+            "A routine queue poll cannot flash actions or execute a stale move");
+        handler.HoldQueue.SetResult();
+        Pump(polling);
+        handler.HoldQueue = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var switching = form.SelectProjectAsync(other);
+        move.PerformClick();
+        Check(!switching.IsCompleted && handler.Posts == 0 && filterTransitions == 0,
+            "Pending selection blocks commands immediately without dimming the toolbar");
+        handler.HoldQueue.SetResult();
+        Pump(switching);
+        handler.HoldQueue = null;
+        Check(form.Snapshot?.ProjectKey == other && handler.Posts == 0, "A pending command is never replayed");
+
         Pump(form.SelectProjectAsync(RouterMonitorClient.AllProjects));
+        Pump(form.RefreshViewAsync(forceHistory: true));
         var reads = handler.Routes.Count;
+        form.Hide();
+        form.PrepareOverview();
+        Check(!cleared && form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects
+            && history.RowCount == 4 && queue.RowCount == 3 && handler.Routes.Count == reads,
+            "A fresh first page survives reopening without an empty frame or another read");
+        form.Show();
         Pump(form.SetDetailsAsync(true));
         Pump(form.SetDetailsAsync(false));
-        Check(!cleared && handler.Routes.Count == reads && history.RowCount == 3 && queue.RowCount == 2,
+        Check(!cleared && handler.Routes.Count == reads && history.RowCount == 4 && queue.RowCount == 3,
             "Density changes reuse the current data and keep rows bound");
     }
 
@@ -506,7 +547,7 @@ internal static partial class RouterModuleTests
         form.Show();
         Pump(form.RefreshViewAsync());
         var quiet = form.Bounds;
-        Check(form.WorkspaceStatus == "空闲" && quiet.Width == 624 && quiet.Height < 340 && form.RecentCount == 0
+        Check(form.WorkspaceStatus == "空闲" && quiet.Width == 680 && quiet.Height < 340 && form.RecentCount == 0
             && !AllControls(form).OfType<RouterGrid>().Any(g => g.Columns.Contains("priority") && g.Visible),
             "A pending catalog item is not necessarily queued, and idle hover has no blank results well");
         var board = AllControls(form).OfType<RouterVerifyBoard>().Single();

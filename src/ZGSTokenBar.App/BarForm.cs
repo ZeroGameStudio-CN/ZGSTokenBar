@@ -285,13 +285,11 @@ internal sealed partial class BarForm : Form
         AppSettings.CopyMiniAreaOrder(_miniAreaOrder);
     public bool WantsSystemUsageDetails =>
         _showSystemMetrics && !_systemAnchorIsLive && (_hoverSystemUsage || _systemUsagePopover?.Visible == true);
-    /// <summary>True while the pointer is on a bar item or any bar hover/popover is showing.</summary>
-    public bool HasOpenHoverOrPopover =>
-        _hoverTarget != HoverTarget.None || _hoverSystemUsage
-        || _quotaPopover?.Visible == true || _codexAccountsPopover?.Visible == true
-        || _systemUsagePopover?.Visible == true
-        || _pluginPopover?.Visible == true
-        || _codexStrategyPopover?.IsOpen == true;
+    // Only a consumer of the counters needs their higher sampling cadence.
+    // Router, quota and strategy popovers have their own refresh schedules.
+    internal bool WantsFastMetrics => _hoverSystemUsage || _systemUsagePopover is { Visible: true, IsClosing: false };
+    internal bool WantsFastConversations => WantsFastMetrics && _systemAnchorIsLive;
+
     internal void SetGlassExpandedForAcceptance(bool expanded) => SetGlassExpanded(expanded);
 
     /// <summary>Renders the hover popover a glass ring opens, or null when the ring has no scoped quota card.</summary>
@@ -378,41 +376,35 @@ internal sealed partial class BarForm : Form
 
     public void SetCodexTokenUsage(CodexTokenUsageSummary? summary)
     {
-        var previousTotal = CombinedTotalTokens();
-        var previousCumulative = _systemUsage.CumulativeTokens;
+        if (ReferenceEquals(_codexTokenUsage, summary)) return;
         _codexTokenUsage = summary;
-        var nextTotal = CombinedTotalTokens();
-        _systemUsage = _systemUsage with { CumulativeTokens = nextTotal };
-        if (_systemUsagePopover?.Visible == true && _systemAnchorIsLive)
-        {
-            var previousHeight = _systemUsagePopover.CurrentLogicalBodyHeight;
-            _systemUsagePopover.UpdateContent(SystemPopoverContent(_systemUsage, _popoverPinned), _text);
-            if (previousHeight != _systemUsagePopover.CurrentLogicalBodyHeight)
-            {
-                RepositionPopovers();
-            }
-        }
-        if (previousTotal != nextTotal || previousCumulative != nextTotal || HasOpenHoverOrPopover) Invalidate();
+        RefreshTokenTotal(liveOnly: true);
     }
 
     public void SetExternalProviderTokens(ExternalProviderTokenSummary? summary)
     {
         if (ReferenceEquals(_externalProviderTokens, summary)) return;
-        var previousTotal = CombinedTotalTokens();
-        var previousCumulative = _systemUsage.CumulativeTokens;
         _externalProviderTokens = summary;
-        var nextTotal = CombinedTotalTokens();
-        _systemUsage = _systemUsage with { CumulativeTokens = nextTotal };
-        if (_systemUsagePopover?.Visible == true)
+        RefreshTokenTotal(liveOnly: false);
+    }
+
+    private void RefreshTokenTotal(bool liveOnly)
+    {
+        var total = CombinedTotalTokens();
+        if (_systemUsage.CumulativeTokens != total)
         {
-            var previousHeight = _systemUsagePopover.CurrentLogicalBodyHeight;
-            _systemUsagePopover.UpdateContent(SystemPopoverContent(_systemUsage, _popoverPinned), _text);
-            if (previousHeight != _systemUsagePopover.CurrentLogicalBodyHeight)
-            {
-                RepositionPopovers();
-            }
+            _systemUsage = _systemUsage with { CumulativeTokens = total };
+            Invalidate();
         }
-        if (previousTotal != nextTotal || previousCumulative != nextTotal || HasOpenHoverOrPopover) Invalidate();
+        RefreshUsagePopover(liveOnly);
+    }
+
+    private void RefreshUsagePopover(bool liveOnly = false)
+    {
+        if (_systemUsagePopover is not { Visible: true, IsClosing: false } popup || liveOnly && !_systemAnchorIsLive) return;
+        var previousHeight = popup.CurrentLogicalBodyHeight;
+        popup.UpdateContent(SystemPopoverContent(_systemUsage, _popoverPinned), _text);
+        if (previousHeight != popup.CurrentLogicalBodyHeight) RepositionPopovers();
     }
 
     public void SetExternalConversations(IReadOnlyList<CodexConversationTurn>? turns)
@@ -421,16 +413,7 @@ internal sealed partial class BarForm : Form
         if (_externalConversations.Count == 0 && next.Count == 0) return;
         if (_externalConversations.SequenceEqual(next)) return;
         _externalConversations = next;
-        if (_systemUsagePopover?.Visible == true && _systemAnchorIsLive)
-        {
-            var previousHeight = _systemUsagePopover.CurrentLogicalBodyHeight;
-            _systemUsagePopover.UpdateContent(SystemPopoverContent(_systemUsage, _popoverPinned), _text);
-            if (previousHeight != _systemUsagePopover.CurrentLogicalBodyHeight)
-            {
-                RepositionPopovers();
-            }
-        }
-        if (HasOpenHoverOrPopover) Invalidate();
+        RefreshUsagePopover(liveOnly: true);
     }
 
     public void SetPluginMiniCards(IReadOnlyList<PluginMiniCardView> cards)
@@ -439,7 +422,8 @@ internal sealed partial class BarForm : Form
             .OrderBy(card => card.Card.Order)
             .ThenBy(card => card.Card.Id, StringComparer.Ordinal)
             .ToArray();
-        if (_pluginMiniCards.SequenceEqual(ordered)) return;
+        if (_pluginMiniCards.Length == ordered.Length && _pluginMiniCards
+            .Zip(ordered).All(pair => pair.First.SameContent(pair.Second))) return;
         var layoutChanged = !_pluginMiniCards.Select(card => (card.PluginId, card.Card.Id, card.Card.Order, card.Card.Kind))
             .SequenceEqual(ordered.Select(card => (card.PluginId, card.Card.Id, card.Card.Order, card.Card.Kind)));
 
@@ -456,7 +440,7 @@ internal sealed partial class BarForm : Form
         foreach (var card in nextIcons)
         {
             if (_pluginIconBytes.TryGetValue(card.Key, out var existing)
-                && ReferenceEquals(existing, card.Value)) continue;
+                && existing.AsSpan().SequenceEqual(card.Value)) continue;
             try
             {
                 using var stream = new MemoryStream(card.Value, writable: false);
@@ -507,15 +491,7 @@ internal sealed partial class BarForm : Form
         var first = _systemUsage.OutputRateCapturedAt is null;
         _systemUsage = _systemUsage with { ObservedOutputTokensPerSecond = rate.RecordedTotal, OutputRateCapturedAt = rate.CapturedAt, LiveRate = rate };
         if (first) ApplySnapshotLayout();
-        if (_systemUsagePopover?.Visible == true && _systemAnchorIsLive)
-        {
-            var previousHeight = _systemUsagePopover.CurrentLogicalBodyHeight;
-            _systemUsagePopover.UpdateContent(SystemPopoverContent(_systemUsage, _popoverPinned), _text);
-            if (previousHeight != _systemUsagePopover.CurrentLogicalBodyHeight)
-            {
-                RepositionPopovers();
-            }
-        }
+        RefreshUsagePopover(liveOnly: true);
         Invalidate();
     }
 
@@ -688,20 +664,13 @@ internal sealed partial class BarForm : Form
     {
         snapshot = snapshot with { ObservedOutputTokensPerSecond = _systemUsage.ObservedOutputTokensPerSecond, OutputRateCapturedAt = _systemUsage.OutputRateCapturedAt, LiveRate = _systemUsage.LiveRate, CumulativeTokens = CombinedTotalTokens() };
         _systemUsage = snapshot;
-        if (_systemUsagePopover?.Visible == true)
-        {
-            var previousHeight = _systemUsagePopover.CurrentLogicalBodyHeight;
-            _systemUsagePopover.UpdateContent(SystemPopoverContent(snapshot, _popoverPinned), _text);
-            if (previousHeight != _systemUsagePopover.CurrentLogicalBodyHeight)
-            {
-                RepositionPopovers();
-            }
-        }
+        RefreshUsagePopover();
         Invalidate();
     }
 
     public void SetRefreshing(bool refreshing)
     {
+        if (_refreshing == refreshing) return;
         _refreshing = refreshing;
         if (refreshing && _animationsEnabled) EnsureAnimationTimer();
         else if (!refreshing)
@@ -986,7 +955,19 @@ internal sealed record PluginMiniCardView(
     string Title,
     MiniCardContribution Card,
     IReadOnlyDictionary<string, string> Text,
-    byte[]? IconPng = null);
+    byte[]? IconPng = null)
+{
+    // Record equality alone compares the summary collection, translations and
+    // icon bytes by reference. A fresh host projection can share all pixels.
+    internal bool SameContent(PluginMiniCardView other) =>
+        this == other || PluginId == other.PluginId && Title == other.Title
+        && (Card == other.Card || Card with { Summary = other.Card.Summary } == other.Card
+            && Card.Summary.SequenceEqual(other.Card.Summary))
+        && (ReferenceEquals(Text, other.Text) || Text.Count == other.Text.Count
+            && Text.All(p => other.Text.TryGetValue(p.Key, out var value) && p.Value == value))
+        && (ReferenceEquals(IconPng, other.IconPng) || IconPng is not null && other.IconPng is not null
+            && IconPng.AsSpan().SequenceEqual(other.IconPng));
+}
 
 internal static class GraphicsExtensions
 {

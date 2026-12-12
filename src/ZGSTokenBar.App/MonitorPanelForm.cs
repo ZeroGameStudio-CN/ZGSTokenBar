@@ -84,7 +84,7 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
     protected static IEnumerable<Control> Children(Control parent) => parent.Controls.Cast<Control>()
         .SelectMany(child => new[] { child }.Concat(Children(child)));
 
-    protected void ApplyMonitorPalette(RouterVisualPalette palette, params Label[] primaryLabels)
+    protected void ApplyMonitorPalette(RouterVisualPalette palette, params Label?[] primaryLabels)
     {
         BackColor = palette.Background;
         foreach (var control in Children(this))
@@ -136,7 +136,7 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
 
     internal static TableLayoutPanel CreateHeader(Control left, Control right, int rightWidth)
     {
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
+        var header = new UiTable { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
         header.ColumnStyles.Add(new(SizeType.Percent, 100));
         header.ColumnStyles.Add(new(SizeType.Absolute, rightWidth));
         header.RowStyles.Add(new(SizeType.Percent, 100));
@@ -154,7 +154,7 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
     internal static float LayoutScale(float requested, Rectangle area)
     {
         var available = AvailableArea(area);
-        var ceiling = Math.Min(available.Width / 656f, available.Height / 518f);
+        var ceiling = Math.Min(available.Width / 704f, available.Height / 518f);
         return Math.Max(1, requested <= ceiling ? requested : MathF.Floor(ceiling * 4) / 4);
     }
 
