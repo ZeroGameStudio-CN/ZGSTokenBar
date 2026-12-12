@@ -126,6 +126,15 @@ internal static partial class RouterModuleTests
             && summaryTip.Contains("近期记录：") && summaryTip.Contains("仅验 · 02") && summaryTip.Contains("cs:20178 · 01"),
             "RouterVerifyOverviewModel parses slots, distinct accents, Chinese phases, active task bindings and recent history");
 
+        using (var card = new TaskbarHintPopoverForm())
+        using (var hint = card.RenderForTest("验证池", slot2Tip,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 144, expanded: true))
+        {
+            Check(hint.Height > 1.5 * (TaskbarHintPopoverForm.LogicalBodyHeightFor(slot2Tip) + 8),
+                "The shared hover card includes slot details beyond the compact taskbar preview");
+            if (captureDirectory is not null) hint.Save(Path.Combine(captureDirectory, "router-slot-hint-144.png"));
+        }
+
         // Plugin mini-card publishes verify summary fields within the 8-item Host contract and promotes idle blocked state to attention.
         var plugin = new RouterPlugin(new RouterMonitorClient(handler));
         try
@@ -179,7 +188,6 @@ internal static partial class RouterModuleTests
             new { key = Fixture.Project, name = "POB", projectPath = @"D:\unity\projects\POB", mode = "direct", pending = 2, running = true, recorded = 76, legacyTasks = 0 },
             new { key = slot02Key, name = "POB_Verify_02", projectPath = @"D:\unity\projects\_workspaces\POB_Verify_02", mode = "direct", pending = 1, running = true, recorded = 18, legacyTasks = 0 },
         });
-        handler.ProjectViews[slot02Key] = SecondActiveProject("0:42");
         handler.VerifyOverviewPayload = SampleVerifyOverview(blocked: 0, queued: 2, active: 1, completed: 5);
         Check(MonitorPanelForm.LayoutScale(2f, new Rectangle(0, 0, 1024, 728)) == 1.25f,
             "Short desktop retains the minimum readable layout at 200% DPI");
@@ -191,6 +199,8 @@ internal static partial class RouterModuleTests
                 : new Rectangle(-30000, -30000, (int)(1440 * scale), (int)(1000 * scale));
             var theme = QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette);
             form.Prewarm(scale, theme, area);
+            // Each viewport observes its own fresh sample, even on a busy desktop.
+            handler.ProjectViews[slot02Key] = SecondActiveProject("0:42");
             Pump(form.WarmInBackgroundAsync());
             form.PinChanged += (_, pinned) => form.SetPinned(pinned);
             form.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), false, scale, theme, area);
@@ -205,7 +215,7 @@ internal static partial class RouterModuleTests
             Check(!form.DetailsVisible && board.Visible && board.Model.Slots.Count == 4
                 && board.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清")
                 && primary.Text == "POB" && queue.RowCount == 2 && history.RowCount == 3
-                && grids.All(g => g.Visible && !g.ColumnHeadersVisible && !g.Columns["source"]!.Visible)
+                && grids.All(g => g.Visible && !g.ShowCellToolTips && !g.ColumnHeadersVisible && !g.Columns["source"]!.Visible)
                 && !queue.Columns["priority"]!.Visible && history.Columns["createdLocal"]!.Visible && history.Columns["task"]!.DisplayIndex == 0
                 && !controls.OfType<RouterHistoryMetricsStrip>().Any(strip => strip.Visible),
                 $"Compact hover shows four slots, two waiting tasks and three results at {scale}x, {form.Size}, "
@@ -219,11 +229,13 @@ internal static partial class RouterModuleTests
             Check(Math.Abs(ColumnLeft(queue, "task") - ColumnLeft(history, "task")) <= 2
                 && Math.Abs(ColumnLeft(queue, "wait") - ColumnLeft(history, "executionSeconds")) <= 2,
                 $"Compact task and duration columns line up at {scale}x");
+            var boardBounds = board.RectangleToScreen(board.ClientRectangle);
             var bounds = form.Bounds;
             var header = more.RectangleToScreen(more.ClientRectangle);
             var geometryChanges = 0;
             form.LocationChanged += (_, _) => geometryChanges++;
             form.SizeChanged += (_, _) => geometryChanges++;
+            if (scale == 1f) CheckProjectReplacement(form, handler, queue, history, slot02Key);
             if (scale == 2f)
             {
                 handler.HoldHistory = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -236,6 +248,7 @@ internal static partial class RouterModuleTests
             }
             Pump(form.OpenAllHistoryAsync());
             Check(form.DetailsVisible && grids.All(g => g.Columns["source"]!.Visible)
+                && board.RectangleToScreen(board.ClientRectangle) == boardBounds
                 && Math.Abs(ColumnLeft(queue, "source") - ColumnLeft(history, "source")) <= 2,
                 "In-place details restore aligned source columns");
             var reads = handler.Routes.Count;
@@ -267,13 +280,16 @@ internal static partial class RouterModuleTests
             board.InspectSlotQueueRequested += (_, s) => inspectedSlot = s;
             typeof(RouterVerifyBoard).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(slot02Bounds.X + slot02Bounds.Width / 2), (int)(slot02Bounds.Y + slot02Bounds.Height / 2), 0)]);
-            var waitSwitch = Stopwatch.StartNew();
-            while (form.Snapshot?.ProjectKey != slot02Key
-                && waitSwitch.Elapsed < TimeSpan.FromSeconds(4))
+            void WaitForProject(string expected)
             {
-                System.Windows.Forms.Application.DoEvents();
-                Thread.Sleep(5);
+                var waitSwitch = Stopwatch.StartNew();
+                while (form.Snapshot?.ProjectKey != expected && waitSwitch.Elapsed < TimeSpan.FromSeconds(4))
+                {
+                    System.Windows.Forms.Application.DoEvents();
+                    Thread.Sleep(5);
+                }
             }
+            WaitForProject(slot02Key);
             Check(inspectedSlot is { SlotId: "POB_Verify_02" }
                 && form.Snapshot?.ProjectKey == slot02Key,
                 $"One click on slot 02 filters to its exact registered project (scale={scale})");
@@ -283,13 +299,13 @@ internal static partial class RouterModuleTests
                 "A selected slot keeps the whole strip and workspace visible with the correct project view");
             var back = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "清除项目筛选");
             back.PerformClick();
-            System.Windows.Forms.Application.DoEvents();
+            WaitForProject(RouterMonitorClient.AllProjects);
             Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects && board.Visible && !back.Visible,
                 "The return shortcut restores all projects in one step");
             primary.PerformClick();
-            System.Windows.Forms.Application.DoEvents();
+            WaitForProject(Fixture.Project);
             Check(form.Snapshot?.ProjectKey == Fixture.Project && back.Visible && board.Visible && primary.Selected,
-                "The primary project filters the records without navigating away");
+                $"The primary project filters the records without navigating away ({scale}x, {form.FreshnessText}, selected={primary.Selected}, filter={back.Visible}, board={board.Visible})");
             var beforeFilter = form.Bounds;
             Pump(form.InspectVerifySlotAsync(board.Model.Slots[1]));
             Check(form.Snapshot?.ProjectKey == slot02Key && board.SelectedSlotId == "POB_Verify_02"
@@ -313,8 +329,48 @@ internal static partial class RouterModuleTests
             form.Close();
         }
 
+        handler.ProjectViews[slot02Key] = SecondActiveProject("0:42");
         CheckShortOverview(handler, fourProjects: false);
         CheckAdditionalOverviewStates(captureDirectory);
+    }
+
+    private static void CheckProjectReplacement(RouterMonitorForm form, Fixture handler,
+        RouterGrid queue, RouterGrid history, string other)
+    {
+        var initial = form.Snapshot;
+        var firstQueue = queue.Rows[0];
+        var firstHistory = history.Rows[0];
+        var stats = AllControls(form).OfType<RouterHistoryMetricsStrip>().Single();
+        var initialData = stats.Data;
+        var cleared = false;
+        queue.RowsRemoved += (_, _) => cleared |= queue.RowCount == 0;
+        history.RowsRemoved += (_, _) => cleared |= history.RowCount == 0;
+        bool Unchanged() => form.Snapshot == initial && queue.RowCount == 2 && history.RowCount == 3
+            && firstQueue == queue.Rows[0] && firstHistory == history.Rows[0] && stats.Data == initialData && !cleared;
+
+        handler.HoldQueue = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        handler.FailQueue = true;
+        var failing = form.SelectProjectAsync(Fixture.Project);
+        Check(!failing.IsCompleted && Unchanged(), "Pending queue retains both grids and statistics");
+        handler.HoldQueue.SetResult();
+        Pump(failing);
+        handler.HoldQueue = null;
+        handler.FailQueue = false;
+        Check(Unchanged() && form.FreshnessText.Contains("切换失败"), "A failed read leaves the previous scope intact");
+
+        handler.HoldHistory = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var superseded = form.SelectProjectAsync(Fixture.Project);
+        Check(!superseded.IsCompleted && Unchanged(), "A ready queue cannot replace the previous scope before history");
+        handler.HoldHistory = null;
+        Pump(Task.WhenAll(superseded, form.SelectProjectAsync(other)));
+        Check(form.Snapshot?.ProjectKey == other && firstQueue == queue.Rows[0] && firstHistory == history.Rows[0]
+            && !cleared && handler.Posts == 0, "A second selection supersedes the first without clearing or controlling");
+        Pump(form.SelectProjectAsync(RouterMonitorClient.AllProjects));
+        var reads = handler.Routes.Count;
+        Pump(form.SetDetailsAsync(true));
+        Pump(form.SetDetailsAsync(false));
+        Check(!cleared && handler.Routes.Count == reads && history.RowCount == 3 && queue.RowCount == 2,
+            "Density changes reuse the current data and keep rows bound");
     }
 
     private static void CheckAdditionalOverviewStates(string? directory)

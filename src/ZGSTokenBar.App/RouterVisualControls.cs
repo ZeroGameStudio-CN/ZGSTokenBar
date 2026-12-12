@@ -1,5 +1,7 @@
-using System.Drawing.Drawing2D;
 using System.ComponentModel;
+using System.Drawing.Drawing2D;
+using System.Text.Json;
+using ZGSTokenBar.Plugin.Router;
 
 namespace ZGSTokenBar.App;
 
@@ -43,7 +45,7 @@ internal sealed class RouterButton : Button
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal RouterButtonIcon Icon { get; set; }
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal bool Selected { get => _selected; set { _selected = value; Invalidate(); } }
+    internal bool Selected { get => _selected; set { if (_selected != value) { _selected = value; Invalidate(); } } }
     internal bool IconOnly => Icon != RouterButtonIcon.None;
     internal RouterButton()
     {
@@ -70,16 +72,12 @@ internal sealed class RouterButton : Button
         g.Clear(surface); g.SmoothingMode = SmoothingMode.AntiAlias;
         var accent = Palette.Accent;
         var emphasized = _selected || Kind == RouterButtonKind.Primary;
-        var fill = _hovered && Enabled ? RouterVisualPalette.Mix(surface, accent, .18f)
-            : emphasized ? RouterVisualPalette.Mix(surface, accent, .14f) : surface;
+        UiPaint.ActionSurface(g, RectangleF.Inflate(ClientRectangle, -s / 2, -s / 2), surface, s,
+            _hovered && Enabled, emphasized, Focused && ShowFocusCues, Enabled && Kind == RouterButtonKind.Link);
         var ink = !Enabled ? Color.FromArgb(104, 117, 135)
             : _selected ? UiTokens.TextStrong
             : Kind is RouterButtonKind.Primary or RouterButtonKind.Link ? accent
             : _hovered ? UiTokens.TextStrong : Palette.Text;
-        using var shape = RouterVisualGeometry.Rounded(new RectangleF(.5f, .5f, Width - 1, Height - 1), 6 * s);
-        using var background = new SolidBrush(fill); g.FillPath(background, shape);
-        if ((_hovered || Focused && ShowFocusCues || _selected) && Enabled)
-        { using var border = new Pen(RouterVisualPalette.Mix(fill, accent, _selected ? .38f : .28f), s); g.DrawPath(border, shape); }
         if (!IconOnly)
         {
             TextRenderer.DrawText(g, Text, Font, ClientRectangle, ink,
@@ -123,7 +121,7 @@ internal sealed class RouterButton : Button
 internal sealed class RouterStatusBadge : Control
 {
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal Color Accent { get; set; } = RouterVisualPalette.State(null);
+    internal Color Accent { get; set { if (field != value) { field = value; Invalidate(); } } } = RouterVisualPalette.State(null);
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal RouterVisualPalette Palette { get; set; } = new(Color.FromArgb(9, 11, 15));
     internal RouterStatusBadge() { AutoSize = true; Height = 25; SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint, true); }
@@ -143,7 +141,7 @@ internal sealed class RouterStatusBadge : Control
 internal sealed class MonitorBrandMark : Control
 {
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal string State { get; set; } = "idle";
+    internal string State { get; set { if (field != value) { field = value; Invalidate(); } } } = "idle";
     internal MonitorBrandMark(string title = "Router")
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint | ControlStyles.SupportsTransparentBackColor, true);
@@ -208,6 +206,114 @@ internal sealed class RouterGrid : DataGridView
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal RouterVisualPalette Palette { get; set; } = new(Color.FromArgb(9, 11, 15));
     internal RouterGrid() { DoubleBuffered = true; }
+
+    internal int HoveredRow { get; private set; } = -1;
+
+    protected override void OnCellMouseEnter(DataGridViewCellEventArgs e)
+    {
+        base.OnCellMouseEnter(e);
+        if (e.RowIndex < 0 || e.ColumnIndex < 0) return;
+        var cell = this[e.ColumnIndex, e.RowIndex];
+        if (cell.Tag is string && cell.OwningColumn?.Name == "project")
+        {
+            HoveredRow = e.RowIndex;
+            Cursor = Cursors.Hand;
+            InvalidateCell(cell);
+        }
+        else if (cell.ToolTipText.Length > 0) Cursor = Cursors.Help;
+    }
+
+    protected override void OnCellMouseLeave(DataGridViewCellEventArgs e)
+    {
+        base.OnCellMouseLeave(e);
+        Cursor = Cursors.Default;
+        if (HoveredRow < 0) return;
+        HoveredRow = -1;
+        if (e.RowIndex >= 0 && e.RowIndex < RowCount) InvalidateCell(e.ColumnIndex, e.RowIndex);
+    }
+
+    private readonly Dictionary<DataGridViewColumn, int> _fixedWidths = [];
+    private bool _fitColumns, _fitting;
+    private int _fittedWidth;
+
+    // Size once from the existing column weights. Native Fill otherwise redistributes
+    // every other column after each individual visibility, order or width change.
+    internal void SetColumnLayout(float scale, params (string Name, int LogicalWidth)[] fixedWidths)
+    {
+        AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.None;
+        _fixedWidths.Clear();
+        foreach (var (name, width) in fixedWidths)
+            _fixedWidths[Columns[name]!] = (int)Math.Round(width * scale);
+        _fitColumns = true;
+        _fittedWidth = 0;
+        FitColumns();
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        if (_fitColumns) FitColumns();
+    }
+
+    private void FitColumns()
+    {
+        int width = ClientSize.Width;
+        if (_fitting || width <= 0 || width == _fittedWidth || IsDisposed || Disposing) return;
+        _fitting = true;
+        try
+        {
+            var columns = Columns.Cast<DataGridViewColumn>().Where(c => c.Visible).OrderBy(c => c.DisplayIndex).ToArray();
+            var remaining = width - _fixedWidths.Values.Sum();
+            var weight = columns.Where(c => !_fixedWidths.ContainsKey(c)).Sum(c => c.FillWeight);
+            var min = columns.Where(c => !_fixedWidths.ContainsKey(c)).Sum(c => c.MinimumWidth);
+            if (remaining < min) return;
+            foreach (var column in columns)
+            {
+                if (!_fixedWidths.TryGetValue(column, out var pixels))
+                {
+                    min -= column.MinimumWidth;
+                    pixels = Math.Clamp((int)Math.Round(remaining * column.FillWeight / weight), column.MinimumWidth, remaining - min);
+                    weight -= column.FillWeight;
+                    remaining -= pixels;
+                }
+                if (column.Width != pixels) column.Width = pixels;
+            }
+            _fittedWidth = width;
+        }
+        finally { _fitting = false; }
+    }
+
+    // Keep native rows and selection when a new page replaces the old one. Never select
+    // the same-looking request from a different scope just because its short id matches.
+    internal void BindRows(IReadOnlyList<JsonElement> items, string selectedId,
+        Action<DataGridViewRow, JsonElement> bind)
+    {
+        SuspendLayout();
+        try
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                var data = items[i];
+                var row = Rows[i < RowCount ? i : Rows.Add()];
+                if (row.Tag is not JsonElement old || !JsonElement.DeepEquals(old, data))
+                {
+                    bind(row, data);
+                    row.Tag = data;
+                }
+                var select = selectedId.Length != 0 && RouterJson.Text(data, "id") == selectedId;
+                if (row.Selected != select) row.Selected = select;
+            }
+            while (RowCount > items.Count) Rows.RemoveAt(RowCount - 1);
+            if (selectedId.Length == 0 && CurrentCell is not null) CurrentCell = null;
+        }
+        finally { ResumeLayout(true); }
+    }
+
+    internal static void SetCell(DataGridViewCell cell, string value, string? tip = null)
+    {
+        if (!Equals(cell.Value, value)) cell.Value = value;
+        if (tip is not null && cell.ToolTipText != tip) cell.ToolTipText = tip;
+    }
 
     internal void ApplyPalette(RouterVisualPalette palette, Color surface, float scale)
     {

@@ -94,7 +94,7 @@ internal abstract class UiCardPopoverForm : Form
         return wasVisible;
     }
 
-    protected void ShowAtAnchor(BarForm owner, Rectangle anchor, bool wasVisible)
+    protected void ShowAtAnchor(Form owner, Rectangle anchor, bool wasVisible)
     {
         var body = LogicalBodySize;
         var placement = TaskbarMiniPopoverMath.Place(anchor, new Size(Scale(body.Width), Scale(body.Height)),
@@ -113,11 +113,15 @@ internal abstract class UiCardPopoverForm : Form
             return;
         }
         Opacity = 1;
-        if (!wasVisible) this.ShowPopover(BarForm.PopoverOwnerFor(owner));
+        if (!wasVisible)
+        {
+            Location = RestingLocation;
+            this.ShowPopover(BarForm.PopoverOwnerFor(owner));
+        }
         MoveTo(RestingLocation, placement.WindowSize);
     }
 
-    protected void ShowEntrance(BarForm owner, Size size, bool reassertPosition)
+    protected void ShowEntrance(Form owner, Size size, bool reassertPosition)
     {
         _reassertEntrance = reassertPosition;
         _entranceLocation = TaskbarPopoverMath.OffsetFromAnchor(RestingLocation, TailSide, Scale(3));

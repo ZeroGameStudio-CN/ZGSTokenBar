@@ -285,13 +285,24 @@ export function acquireCacheLock(cacheDir, {
   });
 }
 
+export function secondarySuites({ runTests, runPackage, smokeCaptures }, captureOutput, pluginPackage) {
+  const suites = [];
+  if (runTests) suites.push(['--settings-layout-regressions'], ['--native-window-lifecycle']);
+  if (runPackage) {
+    const digest = createHash('sha256').update(readFileSync(pluginPackage)).digest('hex');
+    suites.push(['--ai-gateway-plugin-package', pluginPackage, digest]);
+  }
+  if (runTests) suites.push(['--taskbar-mini-captures', captureOutput, ...(smokeCaptures ? ['--smoke'] : [])]);
+  return suites;
+}
+
 async function runGate() {
   const options = parseGateOptions(process.argv.slice(2), process.env);
   if (!options.ok) {
     console.error(options.error);
     process.exit(options.exitCode);
   }
-  const { mode, runTests, runPackage, smokeCaptures, reuseCache } = options;
+  const { mode, runTests, runPackage, reuseCache } = options;
 
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const buildProps = readFileSync('Directory.Build.props', 'utf8');
@@ -426,7 +437,8 @@ async function runGate() {
       () => runCommand('node', ['--test', ...fastTestFiles], { buffered: true }),
     ]);
 
-    // Phase 1: build main test suite once; run ProviderTests (tests/all) and build process plugin package (package/all) in parallel.
+    // ProviderTests owns the portable fixtures. Run them once alongside the Windows test build.
+    // Keep independent output paths to prevent concurrent writes to shared Core artifacts.
     if (failureCode === 0) {
       const phase1Tasks = [
         () => runCommand('dotnet', [
@@ -465,32 +477,18 @@ async function runGate() {
     if (failureCode === 0) {
       const phase3Tasks = [];
       if (runPackage) {
-        const pluginSha256 = createHash('sha256').update(readFileSync(pluginPackage)).digest('hex');
         phase3Tasks.push(() => runCommand('pwsh', [
           '-NoProfile',
           '-File', 'scripts/build-native-portable.ps1',
           '-BundledPluginPackagePath', pluginPackage,
           '-ReleaseDirectory', portableOutput,
         ], { buffered: true }));
-        if (!runTests) {
-          phase3Tasks.push(() => runCommand('dotnet', [...testsRunPrefix, '--', '--ai-gateway-plugin-package', pluginPackage, pluginSha256], { buffered: true }));
-        }
       }
-      if (runTests) {
-        const secondarySuites = [
-          ['dotnet', [...testsRunPrefix, '--', '--settings-layout-regressions']],
-          ['dotnet', [...testsRunPrefix, '--', '--native-window-lifecycle']],
-          ['dotnet', [...testsRunPrefix, '--', '--taskbar-mini-captures', captureOutput, ...(smokeCaptures ? ['--smoke'] : [])]],
-        ];
-        if (runPackage) {
-          const pluginSha256 = createHash('sha256').update(readFileSync(pluginPackage)).digest('hex');
-          secondarySuites.splice(2, 0, ['dotnet', [...testsRunPrefix, '--', '--ai-gateway-plugin-package', pluginPackage, pluginSha256]]);
-        }
-        phase3Tasks.push(() => runChain(secondarySuites, { buffered: true }));
-        if (!runPackage && cleanupTestFiles.length > 0) {
-          // Run the two isolated cleanup test files concurrently alongside secondary UI/capture suites.
-          phase3Tasks.push(() => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true }));
-        }
+      const suites = secondarySuites(options, captureOutput, pluginPackage)
+        .map(args => ['dotnet', [...testsRunPrefix, '--', ...args]]);
+      phase3Tasks.push(() => runChain(suites, { buffered: true }));
+      if (runTests && !runPackage && cleanupTestFiles.length > 0) {
+        phase3Tasks.push(() => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true }));
       }
       failureCode = await runParallel(phase3Tasks);
     }

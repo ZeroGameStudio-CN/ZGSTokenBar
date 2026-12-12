@@ -16,11 +16,11 @@ internal sealed partial class RouterMonitorForm
     private TableLayoutPanel _primarySingle = null!;
     private readonly Label _primaryTask = Label("", 560);
     private readonly Label _primaryElapsed = Label("", 130);
-    private readonly Label _primaryDetail = Label("", 720);
+    private readonly Label _primaryDetail = Label("", 206);
     private readonly Label _primaryAlert = Label("", 720);
     private readonly RouterGrid _active = Grid();
     private readonly RouterVerifyBoard _verifyBoard = new() { Dock = DockStyle.Fill };
-    private string _primaryProjectKey = "";
+    private string _primaryProjectKey = "", _primaryProjectName = "";
     private JsonElement _primaryView;
     private int _primaryLogicalHeight = 102;
     private void BuildWorkspaceSections()
@@ -32,13 +32,14 @@ internal sealed partial class RouterMonitorForm
         });
         _primaryProjectTag.AccessibleName = "筛选主工作区";
         _primaryProjectTag.Kind = RouterButtonKind.Link;
-        _primaryHeading.Height = _primaryProjectTag.Height = 25;
+        _primaryHeading.Height = _primaryDetail.Height = _primaryProjectTag.Height = 25;
         _primaryProjectTag.AutoSize = true;
         _primaryHeading.Margin = Padding.Empty;
         _primaryProjectTag.Margin = new Padding(0, 0, 6, 0);
         _primaryElapsed.TextAlign = ContentAlignment.MiddleRight;
-        _primaryTask.Dock = _primaryElapsed.Dock = _primaryDetail.Dock = _primaryAlert.Dock = DockStyle.Fill;
-        _primaryTask.Margin = _primaryElapsed.Margin = _primaryDetail.Margin = _primaryAlert.Margin = Padding.Empty;
+        _primaryTask.Dock = _primaryElapsed.Dock = _primaryAlert.Dock = DockStyle.Fill;
+        _primaryTask.Margin = _primaryElapsed.Margin = _primaryAlert.Margin = Padding.Empty;
+        _primaryDetail.Margin = new Padding(8, 0, 0, 0);
 
         _overviewMenuButton = IconButton(RouterButtonIcon.More, "主工作区操作", () =>
         {
@@ -67,8 +68,6 @@ internal sealed partial class RouterMonitorForm
             if (e.RowIndex >= 0 && e.ColumnIndex == 0 && _active.Rows[e.RowIndex].Cells[0].Tag is string key)
                 await ToggleProjectAsync(key);
         };
-        _active.CellMouseEnter += (_, e) => _active.Cursor = e.RowIndex >= 0 && e.ColumnIndex == 0
-            ? Cursors.Hand : Cursors.Default;
         var activePager = new MonitorTablePager(_active, hideSinglePage: true);
 
         var primaryActions = Flow([_overviewMenuButton, .. activePager.Buttons.Reverse()]);
@@ -78,16 +77,14 @@ internal sealed partial class RouterMonitorForm
         primaryLayout.ColumnStyles.Add(new(SizeType.Percent, 100));
         primaryLayout.RowStyles.Add(new(SizeType.Absolute, 26));
         primaryLayout.RowStyles.Add(new(SizeType.Percent, 100));
-        primaryLayout.Controls.Add(Header(Flow(_primaryHeading, _primaryProjectTag, _primaryHeadline), primaryActions, 170), 0, 0);
+        primaryLayout.Controls.Add(Header(Flow(_primaryHeading, _primaryProjectTag, _primaryHeadline, _primaryDetail), primaryActions, 170), 0, 0);
 
-        _primarySingle = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 3 };
+        _primarySingle = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
         _primarySingle.ColumnStyles.Add(new(SizeType.Percent, 100));
         _primarySingle.RowStyles.Add(new(SizeType.Absolute, 24));
-        _primarySingle.RowStyles.Add(new(SizeType.Absolute, 20));
         _primarySingle.RowStyles.Add(new(SizeType.Absolute, 0));
         _primarySingle.Controls.Add(Header(_primaryTask, _primaryElapsed, 138), 0, 0);
-        _primarySingle.Controls.Add(_primaryDetail, 0, 1);
-        _primarySingle.Controls.Add(_primaryAlert, 0, 2);
+        _primarySingle.Controls.Add(_primaryAlert, 0, 1);
 
         var primaryBody = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         primaryBody.Controls.AddRange([_primarySingle, _active]);
@@ -98,14 +95,7 @@ internal sealed partial class RouterMonitorForm
         _body.Controls.Add(_primarySection, 0, 0);
 
         // The verification strip shares the same project selection as the workspace.
-        _verifyBoard.PointerTooltipChanged += (_, regionChanged) =>
-        {
-            if (IsDisposed || Disposing) return;
-            var next = _verifyBoard.PointerTooltip;
-            if (regionChanged) _tips.Hide(_verifyBoard);
-            if (regionChanged || !string.Equals(_tips.GetToolTip(_verifyBoard), next, StringComparison.Ordinal))
-                _tips.SetToolTip(_verifyBoard, next);
-        };
+        _verifyBoard.PointerTooltipChanged += (_, _) => _tips.Set(_verifyBoard, _verifyBoard.PointerTooltip);
         _verifyBoard.InspectSlotQueueRequested += async (_, slot) => await InspectVerifySlotAsync(slot);
         _verifySection = RouterSurface.Section("验证提交池");
         _verifySection.Controls.Add(_verifyBoard);
@@ -127,6 +117,17 @@ internal sealed partial class RouterMonitorForm
 
     private void PaintActiveStatus(object? sender, DataGridViewCellPaintingEventArgs e)
     {
+        if (e.RowIndex >= 0 && e.ColumnIndex == 0 && e.Graphics is { } graphics)
+        {
+            var selected = Equals(_active.Rows[e.RowIndex].Cells[0].Tag, _project);
+            var s = RouterVisualGeometry.Scale(_active);
+            e.PaintBackground(e.ClipBounds, false);
+            UiPaint.ActionSurface(graphics, RectangleF.Inflate(e.CellBounds, -2 * s, -2 * s),
+                _active.BackgroundColor, s, _active.HoveredRow == e.RowIndex, selected, false, outlined: true);
+            e.PaintContent(e.ClipBounds);
+            e.Handled = true;
+            return;
+        }
         if (e.RowIndex < 0 || e.ColumnIndex != _active.Columns["state"]!.Index
             || _active.Rows[e.RowIndex].Tag is not Color accent) return;
         _active.PaintPill(e, accent);
@@ -136,8 +137,6 @@ internal sealed partial class RouterMonitorForm
     {
         _verifyBoard.Update(parsed ?? RouterVerifyOverviewModel.Parse(fresh ? snapshot.VerifyOverview : null));
         var verifyModel = _verifyBoard.Model;
-        _verifyBoard.SelectedSlotId = _project == RouterMonitorClient.AllProjects ? null
-            : verifyModel.Slots.FirstOrDefault(slot => ResolveProjectKey(snapshot, slot.ProjectPath, slot.SlotId) == _project)?.SlotId;
 
         // Primary Workspace card (filters out POB_Verify_* slots so they never duplicate the Verify Board)
         var verifyPaths = new HashSet<string>(
@@ -186,12 +185,11 @@ internal sealed partial class RouterMonitorForm
             : (string.Equals(snapshot.ProjectKey, primaryKey, StringComparison.OrdinalIgnoreCase) ? snapshot.View : default);
 
         _primaryProjectKey = primaryKey;
-        _primaryProjectTag.Selected = _project == primaryKey;
         _primaryView = primaryView;
 
         var showMulti = secondaryActive.Length > 0 || secondaryQueuedOnly.Length > 0;
         _active.Visible = showMulti;
-        _primarySingle.Visible = !showMulti;
+        if (showMulti) _primarySingle.Visible = _primaryDetail.Visible = false;
 
         if (showMulti)
         {
@@ -225,18 +223,15 @@ internal sealed partial class RouterMonitorForm
                 var item = rowsToDisplay[i];
                 var row = _active.Rows[i < _active.RowCount ? i : _active.Rows.Add()];
                 row.Tag = item.Tone;
-                row.SetValues(RouterTaskPresentation.ProjectCaption(item.Name), item.Task, item.State, item.Elapsed);
                 row.Cells[0].Tag = item.Key;
-                row.Cells[0].Style.BackColor = item.Key == _project ? UiTokens.Mix(_active.BackgroundColor, UiTokens.Accent, .18f) : Color.Empty;
-                row.Cells[0].ToolTipText = item.Key == _project ? "取消筛选" : $"筛选 {item.Name}";
-                row.Cells[1].ToolTipText = item.TaskTip;
-                row.Cells[2].ToolTipText = item.StateTip;
-                row.Cells[3].ToolTipText = item.ElapsedTip;
+                RouterGrid.SetCell(row.Cells[0], RouterTaskPresentation.ProjectCaption(item.Name));
+                RouterGrid.SetCell(row.Cells[1], item.Task, item.TaskTip);
+                RouterGrid.SetCell(row.Cells[2], item.State, item.StateTip);
+                RouterGrid.SetCell(row.Cells[3], item.Elapsed, item.ElapsedTip);
                 row.Cells[3].Style.ForeColor = item.Elapsed is "—" or "用时 —" ? UiTokens.Muted : UiTokens.Info;
             }
             while (_active.RowCount > rowsToDisplay.Count) _active.Rows.RemoveAt(_active.RowCount - 1);
             if (!hadSelection) { _active.ClearSelection(); _active.CurrentCell = null; }
-            _active.Invalidate();
 
             var jobs = activeNonVerify.Count(p => RouterJson.IsHex(RouterJson.Text(p.View, "requestId"), 32));
             var windows = activeNonVerify.Length - jobs;
@@ -246,14 +241,13 @@ internal sealed partial class RouterMonitorForm
                 : windows > 0 ? $"{jobs} 个任务 · {windows} 个窗口"
                 : jobs > 0 ? $"{jobs} 项运行中" : "等待调度";
             _primaryHeadline.Accent = RouterVisualPalette.State(!fresh ? "warning" : needsAttention ? "negative" : jobs > 0 ? "running" : "waiting");
-            _primaryHeadline.Invalidate();
             _primaryLogicalHeight = Math.Clamp(54 + rowsToDisplay.Count * 28, 108, 162);
         }
         else
         {
             _primaryProjectTag.Visible = primaryKey.Length > 0;
             _primaryProjectTag.Text = RouterTaskPresentation.ProjectCaption(primaryName);
-            SetTip(_primaryProjectTag, _primaryProjectTag.Selected ? "取消筛选" : $"筛选 {primaryName}");
+            _primaryProjectName = primaryName;
             var hasView = primaryView.ValueKind == JsonValueKind.Object;
             var hasWindow = hasView && RouterMonitorClient.HasActiveEditorWindow(primaryView);
             var hasActiveReq = hasView && RouterJson.IsHex(RouterJson.Text(primaryView, "requestId"), 32);
@@ -266,7 +260,6 @@ internal sealed partial class RouterMonitorForm
                 : (primaryWaiting > 0 ? "等待调度" : "空闲");
             _primaryHeadline.Text = pHeadline;
             _primaryHeadline.Accent = RouterVisualPalette.State(pTone);
-            _primaryHeadline.Invalidate();
 
             var heading = hasView ? RouterTaskPresentation.Heading(RouterJson.Text(primaryView, "task")) : new("", "", "");
             _primaryTask.Text = isActive && heading.Title.Length > 0
@@ -288,21 +281,48 @@ internal sealed partial class RouterMonitorForm
                 detailParts.Add("来源 " + (source.Length > 30 ? source[..30] + "…" : source));
             }
             _primaryDetail.Text = string.Join("  ·  ", detailParts);
-            SetTip(_primaryTask, JoinDetails(heading.Original, owner, progress, observation));
-            SetTip(_primaryDetail, JoinDetails(owner, heading.Context, progress, observation));
+            _tips.Set(_primaryElapsed, progress);
+            _tips.Set(_primaryHeadline, observation);
+            _tips.Set(_primaryTask, JoinDetails(heading.Original, owner, progress, observation));
+            _tips.Set(_primaryDetail, JoinDetails(owner, heading.Context, progress, observation));
 
             var showAlert = fresh && (pTone is "warning" or "negative" or "failed" or "attention" || hasWindow) && observation.Length > 0;
             _primaryAlert.Visible = showAlert;
             _primaryAlert.Text = showAlert ? observation : "";
-            SetTip(_primaryAlert, observation);
+            _tips.Set(_primaryAlert, observation);
             _primaryAlert.ForeColor = pTone is "negative" or "failed" or "attention" ? UiTokens.Negative : UiTokens.Warning;
-            _primarySingle.RowStyles[2].Height = showAlert ? 20 * _popoverScale : 0;
+            _primarySingle.RowStyles[1].Height = showAlert ? 20 * _popoverScale : 0;
             _primarySingle.Visible = isActive || showAlert;
             _primaryLogicalHeight = showAlert ? 98 : isActive ? 78 : 56;
+            _primaryDetail.Visible = _details && (isActive || showAlert);
         }
 
-        SyncBodyLayout();
+        SyncProjectSelection(snapshot);
         FitPanel();
+    }
+
+    private void SyncProjectSelection(RouterSnapshot snapshot)
+    {
+        _primaryProjectTag.Selected = _project == _primaryProjectKey;
+        _tips.Set(_primaryProjectTag, _primaryProjectTag.Selected ? "取消筛选" : $"筛选 {_primaryProjectName}");
+        foreach (DataGridViewRow row in _active.Rows)
+        {
+            var cell = row.Cells[0];
+            var selected = Equals(cell.Tag, _project);
+            var tip = selected ? "取消筛选" : $"筛选 {cell.Value}";
+            if (cell.ToolTipText != tip)
+            {
+                cell.ToolTipText = tip;
+                _active.InvalidateCell(cell);
+            }
+        }
+        var slotId = _project == RouterMonitorClient.AllProjects ? null
+            : _verifyBoard.Model.Slots.FirstOrDefault(slot => ResolveProjectKey(snapshot, slot.ProjectPath, slot.SlotId) == _project)?.SlotId;
+        if (_verifyBoard.SelectedSlotId != slotId)
+        {
+            _verifyBoard.SelectedSlotId = slotId;
+            _verifyBoard.Invalidate();
+        }
     }
 
     private static (string Key, string Name, string Task, string TaskTip, string State, Color Tone, string Elapsed, string ElapsedTip, string StateTip) BuildActiveRow(

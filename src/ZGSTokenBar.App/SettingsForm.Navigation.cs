@@ -56,10 +56,7 @@ internal sealed partial class SettingsForm
             button.SetSelected(string.Equals(candidateKey, key, StringComparison.Ordinal));
         }
 
-        var suspendPainting = _pageHost.IsHandleCreated;
-        if (suspendPainting) SendMessage(_pageHost.Handle, WmSetRedraw, IntPtr.Zero, IntPtr.Zero);
-        _pageHost.SuspendLayout();
-        try
+        UiPaint.ApplyLayout(_pageHost, () =>
         {
             if (_activePage is not null && !ReferenceEquals(_activePage, page))
             {
@@ -69,20 +66,7 @@ internal sealed partial class SettingsForm
             page.BringToFront();
             page.ScrollToTop();
             page.Visible = true;
-        }
-        finally
-        {
-            _pageHost.ResumeLayout(true);
-            if (suspendPainting)
-            {
-                SendMessage(_pageHost.Handle, WmSetRedraw, new IntPtr(1), IntPtr.Zero);
-                RedrawWindow(_pageHost.Handle, IntPtr.Zero, IntPtr.Zero, RedrawNowAllChildren);
-            }
-            else
-            {
-                _pageHost.Invalidate(true);
-            }
-        }
+        });
         if (focusPage) page.Focus();
     }
 

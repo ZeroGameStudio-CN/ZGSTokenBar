@@ -37,7 +37,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     private readonly TableLayoutPanel _root;
     private readonly TableLayoutPanel _body = new() { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 5 };
     private readonly Label _notice = Label("", 760);
-    private readonly ToolTip _tips = new() { InitialDelay = 450, ReshowDelay = 150, AutoPopDelay = 12000 };
+    private readonly UiHints _tips;
     private RouterVisualPalette _palette = new(RouterVisualPalette.PanelCanvas);
     private bool _disposed;
     private long _openStamp;
@@ -82,6 +82,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _observe = observe;
         _recordReadFailures = client is null && observe;
         _client = client ?? new();
+        _tips = new(() => _popoverScale);
 
         SuspendLayout();
         Text = "Router";
@@ -109,6 +110,9 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _body.RowStyles.Add(new(SizeType.Percent, 100));
         BuildWorkspaceSections();
         BuildTables();
+        foreach (var grid in new[] { _active, _queue, _history }) _tips.Bind(grid);
+        _tips.Set(_verifyBoard, "");
+        _tips.Set(_historyMetrics, "");
 
         _freshness.TextAlign = ContentAlignment.MiddleRight;
         _pin = IconButton(RouterButtonIcon.Pin, "固定弹层", () => { RequestPinChange(!_pinned); return Task.CompletedTask; });
@@ -147,8 +151,9 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _notice.TextChanged += (_, _) =>
         {
             _root.RowStyles[2].Height = _notice.Text.Length == 0 ? 0 : 24 * _popoverScale;
-            _tips.SetToolTip(_notice, _notice.Text);
+            _tips.Set(_notice, _notice.Text);
         };
+        VisibleChanged += (_, _) => { if (!Visible) { _tips.Hide(); CancelSwitch(); } };
         if (observe) VisibleChanged += (_, _) =>
         {
             _presentWarmHistory = Visible && !_pinned && _project == RouterMonitorClient.AllProjects && _historyReadAt != default;
@@ -173,7 +178,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         base.SetPinned(pinned);
         ((RouterButton)_pin).Selected = pinned;
         _pin.AccessibleName = pinned ? "取消固定" : "固定弹层";
-        _tips.SetToolTip(_pin, pinned ? "取消固定" : "固定后可操作队列与历史");
+        _tips.Set(_pin, pinned ? "取消固定" : "固定后可操作队列与历史");
         UpdateControls();
     }
 
@@ -243,6 +248,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _timingSummary.ForeColor = UiTokens.TextSecondary;
         _metrics.ForeColor = UiTokens.Info;
         _primaryElapsed.ForeColor = UiTokens.Info;
+        _lastBodyLayout = null;
         _verifyBoard.ApplyPalette(_palette);
         _historyMetrics.ApplyPalette(_palette);
         _root.RowStyles[0].Height = 38 * _popoverScale;
@@ -270,6 +276,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     internal void PrepareOverview()
     {
         if (_controlling || IsDisposed) return;
+        CancelSwitch();
         if (_details)
         {
             _details = false;
@@ -289,7 +296,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
             _viewFailureNotice = _notice.Text = "";
             _freshness.ForeColor = UiTokens.Muted;
             _primaryProjectTag.Text = "";
-            _primarySingle.Visible = _active.Visible = false;
+            _primarySingle.Visible = _primaryDetail.Visible = _active.Visible = false;
             _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
             _freshness.Visible = true;
             _freshness.Text = "连接中";
@@ -304,12 +311,12 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     internal async Task OpenAllHistoryAsync()
     {
         if (_controlling || IsDisposed) return;
+        CancelSwitch();
         if (!_pinned) RequestPinChange(true);
-        if (!_details)
+        if (_project != RouterMonitorClient.AllProjects)
         {
-            _details = true;
-            ApplyDensity();
-            SyncBodyLayout();
+            await SelectProjectAsync(RouterMonitorClient.AllProjects);
+            if (IsDisposed || Switching || _project != RouterMonitorClient.AllProjects) return;
         }
         _kind.SelectedIndex = _outcome.SelectedIndex = 0;
         _query.Clear();
@@ -317,24 +324,27 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _historyScope = RouterHistoryRangeKind.All;
         _historyOffset = 0;
         SyncHistoryScopeButtons();
-        if (_project != RouterMonitorClient.AllProjects) await SelectProjectAsync(RouterMonitorClient.AllProjects);
-        else if (_snapshot is null) await RefreshViewAsync();
-        else await Task.WhenAll(HistoryAsync(), _queueReady && _queuePageSize == PageRows(_queue)
+        var alreadyExpanded = _details;
+        if (!alreadyExpanded) await SetDetailsAsync(true);
+        if (_snapshot is null) await RefreshViewAsync();
+        else if (alreadyExpanded && !TryResizeHistory()) await Task.WhenAll(HistoryAsync(), _queueReady && _queuePageSize == PageRows(_queue)
             ? Task.CompletedTask : RefreshQueueAsync());
         if (!IsDisposed && Visible && _pinned) _history.Focus();
     }
 
     internal async Task ShowOverviewAsync()
     {
-        if (_project == RouterMonitorClient.AllProjects && _details) await SetDetailsAsync(false);
-        PrepareOverview();
+        if (_controlling || IsDisposed) return;
+        CancelSwitch();
+        if (_details) await SetDetailsAsync(false);
+        if (_project != RouterMonitorClient.AllProjects) await SelectProjectAsync(RouterMonitorClient.AllProjects);
         if (_snapshot is null || !_queueReady || _historyReadAt == default) await RefreshViewAsync();
         if (!IsDisposed && Visible && _pinned) _detailsToggle.Focus();
     }
 
     private void UpdateControls()
     {
-        var snapshotFresh = _pinned && _available && !_controlling && _snapshot?.IsFresh(DateTimeOffset.UtcNow) == true;
+        var snapshotFresh = _pinned && _available && !_controlling && !Switching && _snapshot?.IsFresh(DateTimeOffset.UtcNow) == true;
         var fresh = snapshotFresh && _snapshot?.ProjectKey != RouterMonitorClient.AllProjects;
         var current = fresh && RouterJson.IsHex(RouterJson.Text(_snapshot!.View, "requestId"), 32);
         _currentMenuButton.Enabled = current;
@@ -359,30 +369,28 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _overviewStop.Text = RouterJson.Text(overviewRecovery, "label", "停止并收尾");
 
         var row = _queue.SelectedRows.Count == 0 ? default : _queue.SelectedRows[0].Tag is JsonElement element ? element : default;
-        _queueCancel.Enabled = fresh && _queueReady && !_queueLoading && row.ValueKind == JsonValueKind.Object;
+        _queueCancel.Enabled = _details && fresh && _queueReady && !_queueLoading && row.ValueKind == JsonValueKind.Object;
         _top.Enabled = _up.Enabled = _queueCancel.Enabled && RouterJson.Integer(row, "rank") > 1;
         _down.Enabled = _queueCancel.Enabled && !RouterJson.Boolean(row, "last");
-        _top.Visible = _up.Visible = _down.Visible = _queueCancel.Visible = _details && _queueTotal > 0 && _project != RouterMonitorClient.AllProjects;
-        _queuePrevious.Visible = _queueNext.Visible = _queuePage.Visible = _details && _queueTotal > _queuePageSize;
+        if (_details)
+        {
+            _top.Visible = _up.Visible = _down.Visible = _queueCancel.Visible = _queueTotal > 0 && _project != RouterMonitorClient.AllProjects;
+            _queuePrevious.Visible = _queueNext.Visible = _queuePage.Visible = _queueTotal > _queuePageSize;
+            _historyPrevious.Visible = _historyNext.Visible = _historyPage.Visible = _historyTotal > _historyPageSize;
+        }
         _queuePrevious.Enabled = _available && _queueReady && _queueOffset > 0;
         _queueNext.Enabled = _available && _queueReady && _queueOffset + _queuePageSize < _queueTotal;
-        _historyPrevious.Visible = _historyNext.Visible = _historyPage.Visible = _details && _historyTotal > _historyPageSize;
         _historyPrevious.Enabled = _available && _historyOffset > 0;
         _historyNext.Enabled = _available && _historyOffset + _historyPageSize < _historyTotal;
-        _filterToggle.Enabled = _pinned && !_controlling;
-        var canExport = _available && !_controlling && _project != RouterMonitorClient.AllProjects;
+        _filterToggle.Enabled = _pinned && !_controlling && !Switching;
+        var canExport = _available && !_controlling && !Switching && _project != RouterMonitorClient.AllProjects;
         _export.Enabled = canExport;
-        SetTip(_export, _project == RouterMonitorClient.AllProjects ? "导出 CSV（请先选择单个项目）" : "导出 CSV");
-        _historyToday.Enabled = _historyAll.Enabled = !_controlling;
+        _tips.Set(_export, _project == RouterMonitorClient.AllProjects ? "导出 CSV（请先选择单个项目）" : "导出 CSV");
+        _historyToday.Enabled = _historyAll.Enabled = !_controlling && !Switching;
         _more.Enabled = _detailsToggle.Enabled = !_controlling;
         _primaryProjectTag.Enabled = !_controlling;
         _scopeButton.Enabled = !_controlling;
-        _query.Enabled = _kind.Enabled = _outcome.Enabled = _day.Enabled = _pinned;
-    }
-
-    private void SetTip(Control control, string text)
-    {
-        if (_tips.GetToolTip(control) != text) _tips.SetToolTip(control, text);
+        _query.Enabled = _kind.Enabled = _outcome.Enabled = _day.Enabled = _pinned && !Switching;
     }
 
     private static string Selected(DataGridView grid) => grid.SelectedRows.Count > 0 && grid.SelectedRows[0].Tag is JsonElement row ? RouterJson.Text(row, "id") : "";
@@ -439,7 +447,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     private static RouterButton Button(string text, Func<Task> action, RouterButtonKind kind = RouterButtonKind.Quiet)
     { var button = new RouterButton { Text = text, AccessibleName = text, Kind = kind }; button.Click += async (_, _) => await action(); return button; }
     private RouterButton IconButton(RouterButtonIcon icon, string label, Func<Task> action)
-    { var button = Button(label, action); button.Icon = icon; button.AutoSize = true; _tips.SetToolTip(button, label); return button; }
+    { var button = Button(label, action); button.Icon = icon; button.AutoSize = true; _tips.Set(button, label); return button; }
 
     private static void Align(DataGridViewColumn column, DataGridViewContentAlignment alignment)
     {

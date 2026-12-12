@@ -22,9 +22,7 @@ internal sealed partial class SettingsForm : Form
     private const int LogicalCompactNavigationWidth = 72;
     private const int LogicalResponsiveBreakpoint = 640;
     private const int PhysicalSafeMargin = 16;
-    private const int WmSetRedraw = 0x000B;
     private const int WmDpiChanged = 0x02E0;
-    private const uint RedrawNowAllChildren = 0x0181;
 
     private readonly AppSettings _original;
     private readonly NativeText _text;
@@ -794,12 +792,6 @@ internal sealed partial class SettingsForm : Form
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int valueSize);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr parameter, IntPtr data);
-
-    [DllImport("user32.dll")]
-    private static extern bool RedrawWindow(IntPtr window, IntPtr updateRectangle, IntPtr updateRegion, uint flags);
 
     protected override void Dispose(bool disposing)
     {

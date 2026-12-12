@@ -583,7 +583,9 @@ internal static partial class RouterModuleTests
         form.Show();
         Pump(form.RefreshViewAsync());
         var queue = AllControls(form).OfType<System.Windows.Forms.DataGridView>().Single(grid => grid.Columns.Contains("priority"));
-        Check(queue.ShowCellToolTips, "Queue task cells support hover details");
+        var taskHint = queue.Rows[0].Cells["task"]!.ToolTipText;
+        Check(!queue.ShowCellToolTips && taskHint.Contains("合成测试") && taskHint.Contains("解除共享编译阻塞")
+            && taskHint.Contains("原对话 0"), "Shared queue hints include the full title, priority reason and source");
         var rows = queue.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Take(4).ToArray();
         Check(rows.Select(row => RouterJson.Integer((JsonElement)row.Tag!, "rank")).SequenceEqual([1, 2, 3, 4]),
             "Priority decoration retains the server's queue order");

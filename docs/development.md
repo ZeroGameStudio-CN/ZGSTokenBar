@@ -61,6 +61,10 @@ unavailable and long-name cases at 96, 144 and 192 DPI.
 
 `npm run verify` is the graduation gate: static and Node contracts, .NET contracts, single-file App and NativeAOT CLI publication, isolated process-plugin acceptance, deterministic captures, and whitespace validation.
 
+The portable Provider fixtures run once in `ZGSTokenBar.ProviderTests`.
+The Windows suite keeps separate native DPI and window lifecycle checks.
+Combined and split gates use the same package check and capture selection.
+
 `scripts/build-ai-gateway-observer-plugin.ps1` builds the independently verifiable DeepSeek Harness package. The portable build embeds that exact package so a normal application start can idempotently install the missing bundled version before local-only Provider discovery runs. Version 1.2.5 uses the same length-prefixed frame reader and writer as the host. It installs alongside earlier immutable versions. No runtime package or pricing download is required.
 
 ## Task cleanup
@@ -171,6 +175,10 @@ a project name, workspace row label or slot to filter the queue and history.
 Click the same target or the filter chip to clear it. More lists all registered
 projects. Filter changes use exact keys and reuse fresh views from the same
 observation. An idle project omitted from the poll is read on demand.
+The previous scope, rows and timing totals remain visible until the next queue
+and history are both ready. A newer selection cancels an earlier one. A failed
+read leaves the previous scope in place. During a switch, management actions
+are disabled. Expanding details reuses matching cached rows.
 The history heading shows the selected scope's total and average occupied time,
 plus overlapping time saved when available. The bar splits occupancy into Editor
 execution, cleanup, other activity and unmeasured time. Cleanup is included
@@ -192,7 +200,11 @@ journal. Rows from both engines use their original submission time for display
 and cross-project ordering. The date filter can open a calendar for a specific
 day, including when Direct Core omits daily metadata. Result breakdowns require
 totals from the monitor.
-History reads one bounded 100-record window and slices visible
+A compact project switch starts with up to 20 records. Clearing the filter
+can reuse the read-only aggregate queue from the same fresh poll. Individual
+project queues always come from the monitor. Router cells, actions and status
+hints use the same non-activating card as the taskbar.
+History reads a bounded window of up to 100 records and slices visible
 pages locally, keyed by server instance, project and filters. Obsolete read requests
 are cancelled; matching in-flight history reads are shared. Outside text or menu
 interaction, the first history page refreshes when project counts change or after

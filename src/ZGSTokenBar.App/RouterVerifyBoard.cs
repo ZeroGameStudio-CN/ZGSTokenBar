@@ -73,7 +73,7 @@ internal sealed class RouterVerifyBoard : Control
         _focus = Math.Clamp(_focus, 0, Math.Max(0, model.Slots.Count - 1));
         AccessibleDescription = model.Available ? model.AccessibleSummary() : "验证池未连接";
         if (IsHandleCreated && Visible && ClientRectangle.Contains(PointToClient(Cursor.Position)))
-            Track(PointToClient(Cursor.Position));
+            Track(PointToClient(Cursor.Position), refreshed: true);
         Invalidate();
     }
 
@@ -101,15 +101,16 @@ internal sealed class RouterVerifyBoard : Control
         return -1;
     }
 
-    private void Track(Point point)
+    private void Track(Point point, bool refreshed = false)
     {
         var index = Hit(point);
         var changed = index != _hot;
+        if (!changed && !refreshed && _tooltip.Length > 0) return;
         var tip = index >= 0 ? RouterVerifyOverviewModel.SlotTooltip(Model.Slots[index]) : Model.SummaryTooltip();
         if (!changed && tip == _tooltip) return;
         _hot = index;
         _tooltip = tip;
-        Cursor = index < 0 ? Cursors.Default : Cursors.Hand;
+        Cursor = index < 0 ? Cursors.Help : Cursors.Hand;
         PointerTooltipChanged?.Invoke(this, changed);
         if (changed) Invalidate();
     }
@@ -162,10 +163,8 @@ internal sealed class RouterVerifyBoard : Control
             var accent = RouterVerifyOverviewModel.PillAccent(slot);
             var focused = Focused && ShowFocusCues && i == _focus;
             var selected = slot.SlotId == SelectedSlotId;
-            if (i == _hot || focused || selected)
-                UiPaint.CardShell(g, RectangleF.Inflate(rect, -2 * s, -2 * s),
-                    selected ? UiTokens.Mix(_palette.Surface, UiTokens.Accent, .18f) : _palette.ElevatedRowHover,
-                    focused || selected ? UiTokens.Accent : _palette.SubtleBorder, 5 * s);
+            UiPaint.ActionSurface(g, RectangleF.Inflate(rect, -2 * s, -4 * s),
+                BackColor, s, i == _hot, selected, focused, outlined: true);
             var cy = rect.Top + rect.Height / 2;
             using var dot = new SolidBrush(accent);
             g.FillEllipse(dot, rect.Left + 8 * s, cy - 3 * s, 6 * s, 6 * s);

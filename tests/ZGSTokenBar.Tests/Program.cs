@@ -638,7 +638,6 @@ var tests = new (string Name, Action Run)[]
     ("Built-in plugin host data-root isolation", PersistenceRegressionTests.BuiltinDataRootIsolation),
     ("Plugin refresh and disable lifecycle", PluginLifecycleRegressionTests.Run),
     ("Claude usage parser", TestClaudeParser),
-    ("Unified usage providers", () => UsageProviderFixtureTests.Run()),
     ("AGY quota uses the existing headless session and recovers after unavailability", AntigravityLocalQuotaTests.Run),
     ("Claude Retry-After backoff", TestClaudeRetryAfterBackoff),
     ("Claude explicit OAuth refresh", TestClaudeExplicitOAuthRefresh),

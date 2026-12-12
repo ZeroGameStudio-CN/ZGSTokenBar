@@ -1,4 +1,5 @@
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using ZGSTokenBar.Core;
 
 namespace ZGSTokenBar.App;
@@ -109,6 +110,45 @@ internal static class UiPalette
 /// <summary>Reusable drawing components built on <see cref="UiTokens"/>.</summary>
 internal static class UiPaint
 {
+    private const int WmSetRedraw = 0x000B;
+    private const uint RedrawChildren = 0x0081; // RDW_INVALIDATE | RDW_ALLCHILDREN
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr parameter, IntPtr data);
+
+    [DllImport("user32.dll")]
+    private static extern bool RedrawWindow(IntPtr window, IntPtr updateRectangle, IntPtr updateRegion, uint flags);
+
+    // The host remains visible throughout. Never hold painting or layout across an await.
+    internal static void ApplyLayout(Control host, Action change, params Control[] groups) =>
+        UpdateFrame(host, () =>
+        {
+            host.SuspendLayout();
+            foreach (var group in groups) group.SuspendLayout();
+            try { change(); }
+            finally
+            {
+                host.ResumeLayout(true);
+                foreach (var group in groups) group.ResumeLayout(true);
+            }
+        });
+
+    internal static void UpdateFrame(Control host, Action change)
+    {
+        var handle = host.IsHandleCreated && host.Visible ? host.Handle : IntPtr.Zero;
+        if (handle != IntPtr.Zero) SendMessage(handle, WmSetRedraw, IntPtr.Zero, IntPtr.Zero);
+        try { change(); }
+        finally
+        {
+            if (handle != IntPtr.Zero && host.IsHandleCreated && host.Handle == handle)
+            {
+                SendMessage(handle, WmSetRedraw, new IntPtr(1), IntPtr.Zero);
+                RedrawWindow(handle, IntPtr.Zero, IntPtr.Zero, RedrawChildren);
+            }
+            else if (!host.IsDisposed) host.Invalidate(true);
+        }
+    }
+
     /// <summary>The one rounded-rectangle path used by every surface.</summary>
     internal static GraphicsPath RoundedPath(RectangleF bounds, float radius)
     {
@@ -160,6 +200,16 @@ internal static class UiPaint
         }
 
         g.SmoothingMode = smoothing;
+    }
+
+    internal static void ActionSurface(Graphics g, RectangleF bounds, Color background, float scale,
+        bool hovered, bool selected, bool focused, bool outlined)
+    {
+        if (!hovered && !selected && !focused && !outlined) return;
+        var fill = UiTokens.Mix(background, UiTokens.Accent, hovered ? .22f : selected ? .16f : .06f);
+        var border = focused ? UiTokens.Accent : UiTokens.Mix(background, UiTokens.Accent,
+            hovered ? .68f : selected ? .48f : .20f);
+        CardShell(g, bounds, fill, border, UiTokens.RadiusControl * scale, scale);
     }
 
     /// <summary>Status pill / badge: tinted fill, accent text, optional leading dot.</summary>

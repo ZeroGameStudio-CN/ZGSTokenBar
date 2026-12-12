@@ -9,7 +9,7 @@ internal sealed class CodexStrategyPopoverForm : UiCardPopoverForm
     private const int LogicalWidth = 640;
     private const int LogicalRowHeight = 24;
     private readonly VScrollBar _scrollbar = new() { Visible = false, TabStop = false };
-    private readonly ToolTip _detailsTip = new() { InitialDelay = 450, ReshowDelay = 150, AutoPopDelay = 12000, ShowAlways = true };
+    private readonly UiHints _detailsTip;
     private string? _hoverDetails;
     private readonly Font _headingFont = new("Segoe UI", 18, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _bodyFont = new("Segoe UI", 12, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -28,6 +28,8 @@ internal sealed class CodexStrategyPopoverForm : UiCardPopoverForm
 
     internal CodexStrategyPopoverForm() : base(LogicalWidth / 2f)
     {
+        _detailsTip = new(() => UiScale);
+        _detailsTip.Set(this, "");
         _scrollbar.ValueChanged += (_, _) => Invalidate();
         Text = TitleFor(_text);
         Controls.Add(_scrollbar);
@@ -116,7 +118,7 @@ internal sealed class CodexStrategyPopoverForm : UiCardPopoverForm
         var details = point is { } position ? DetailAt(position) : null;
         if (details == _hoverDetails) return;
         _hoverDetails = details;
-        _detailsTip.SetToolTip(this, details);
+        _detailsTip.Set(this, details);
     }
 
     internal string? DetailAt(Point point)
@@ -393,7 +395,7 @@ internal sealed class CodexStrategyPopoverForm : UiCardPopoverForm
     internal void HidePopover()
     {
         UpdateRowTip(null);
-        _detailsTip.Hide(this);
+        _detailsTip.Hide();
         HideWithMotion();
     }
 
