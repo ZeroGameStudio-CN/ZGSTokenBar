@@ -150,6 +150,7 @@ internal static partial class RouterModuleTests
             form.ConfigureFor(new(-29400, -27800, 52, 52), true, 1,
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new(-30000, -30000, 3840, 2160));
             form.Show();
+            Pump(form.SetDetailsAsync(true));
             Pump(form.RefreshViewAsync());
             var date = AllControls(form).OfType<System.Windows.Forms.ComboBox>().Single(combo => combo.AccessibleName == "日期");
             var choose = date.Items.Cast<object>().Single(option => option.ToString() == "指定日期…");
@@ -1016,7 +1017,7 @@ internal static partial class RouterModuleTests
         internal string Elapsed = "1:25";
         internal bool FailQueue, FailHistory, EmptyQueue, QueuePriorities, RespectDayFilter;
         internal bool AdvertiseVerifyOverview;
-        internal string[]? HistoryTaskSamples;
+        internal string[]? HistoryTaskSamples, QueueTaskSamples;
         internal string[]? HistorySourceSamples;
         internal JsonElement? VerifyOverviewPayload;
         internal bool LoseControlReply, OldApi, WrongProject, Stale, Oversized, Empty, NativeError, PreflightRefusal, LocalQueueUnavailable, SimulateProjectsTimeout, SimulateConnectionRefused;
@@ -1082,7 +1083,8 @@ internal static partial class RouterModuleTests
                 offset, total = Empty || EmptyQueue ? 0 : 41,
                 items = Enumerable.Range(offset, Empty || EmptyQueue ? 0 : Math.Min(limit, Math.Max(0, 41 - offset))).Select(i => new
                 {
-                    id = i.ToString("x32"), task = "合成测试 · " + i + " · " + new string('长', 28),
+                    id = i.ToString("x32"), task = QueueTaskSamples is { Length: > 0 } queued ? queued[i % queued.Length]
+                        : "合成测试 · " + i + " · " + new string('长', 28),
                     source = i == 0 && FirstSource is { } first ? first : "原对话 " + i, wait = "2:10", rank = i + 1, last = false, version = new string('b', 64),
                     queuePriority = QueuePriorities ? i switch { 0 => "high", 1 => "low", 2 => "normal", _ => null } : null,
                     queuePriorityReason = QueuePriorities ? i switch { 0 => "解除共享编译阻塞", 1 => "可推迟的对比", _ => null } : null,
@@ -1182,13 +1184,14 @@ internal static partial class RouterModuleTests
                             ? $"{itemDate}T{minuteOfDay / 60:00}:{minuteOfDay % 60:00}:00+08:00"
                             : "2026-10-27T21:00:00+08:00";
                         var isFailed = RespectDayFilter ? i < failedCount : i % 3 == 0;
+                        var sampleIndex = i + (selectedProject[0] switch { '1' => 1, 'e' => 2, _ => 0 });
                         var taskText = HistoryTaskSamples is { Length: > 0 } samples
-                            ? samples[i % samples.Length]
+                            ? samples[sampleIndex % samples.Length]
                             : "独立测试与回执 " + i;
                         var sourceText = i == 0 && FirstSource is { } first
                             ? first
                             : HistorySourceSamples is { Length: > 0 } sources
-                                ? sources[i % sources.Length]
+                                ? sources[sampleIndex % sources.Length]
                                 : "原对话 " + i;
                         return new
                         {
@@ -1281,6 +1284,7 @@ internal static partial class RouterModuleTests
         using var form = new RouterMonitorForm(client, observe: false)
         { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
         form.Show();
+        Pump(form.SetDetailsAsync(true));
         Pump(form.RefreshViewAsync());
         var controls = AllControls(form).ToArray();
         var todayBtn = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
@@ -1563,6 +1567,7 @@ internal static partial class RouterModuleTests
             durationForm.ConfigureFor(new Rectangle(400, 900, 48, 44), false, 1.5f,
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), new Rectangle(0, 0, 1920, 1200));
         durationForm.Show();
+        Pump(durationForm.SetDetailsAsync(true));
         Pump(durationForm.RefreshViewAsync());
         var durationControls = AllControls(durationForm).ToArray();
         var todayBtn = durationControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
@@ -1650,6 +1655,7 @@ internal static partial class RouterModuleTests
         using var rollbackForm = new RouterMonitorForm(new RouterMonitorClient(rollbackHandler), observe: false)
         { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
         rollbackForm.Show();
+        Pump(rollbackForm.SetDetailsAsync(true));
         Pump(rollbackForm.RefreshViewAsync());
         var rollbackControls = AllControls(rollbackForm).ToArray();
         var rollbackAllBtn = rollbackControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
@@ -1843,6 +1849,7 @@ internal static partial class RouterModuleTests
         };
         using var form = new RouterMonitorForm(new RouterMonitorClient(handler))
             { StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        Pump(form.SetDetailsAsync(true));
         form.Prewarm(1, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette));
         Pump(form.WarmInBackgroundAsync());
         var first = handler.Routes.Single(uri => uri.AbsolutePath == "/api/history");

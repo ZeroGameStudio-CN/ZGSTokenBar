@@ -8,7 +8,7 @@ namespace ZGSTokenBar.App;
 internal sealed partial class RouterMonitorForm
 {
     private RouterSnapshot? _snapshot;
-    private bool _refreshing, _refreshHistoryRequested, _controlling, _available, _syncingProjectPicker;
+    private bool _refreshing, _refreshHistoryRequested, _controlling, _available;
     private int _queueOffset, _historyOffset, _generation, _historyGeneration, _queuePageSize = 3, _historyPageSize = 5, _queueTotal, _historyTotal, _metricsLogicalHeight;
     private bool _modal, _filtersVisible;
     private DateTimeOffset _historyReadAt, _historyAttemptAt;
@@ -38,7 +38,7 @@ internal sealed partial class RouterMonitorForm
         if (_notice.Text == _viewFailureNotice) _notice.Text = "";
         _viewFailureNotice = "";
 
-        SyncProjectPicker(snapshot);
+        SyncProjectTitle(snapshot);
         var fresh = snapshot.IsFresh(DateTimeOffset.UtcNow);
         var tone = fresh ? RouterJson.Text(snapshot.View, "tone") : "warning";
         _headline.Text = fresh ? RouterJson.Text(snapshot.View, "headline", "状态未确认") : "状态未确认";
@@ -79,6 +79,7 @@ internal sealed partial class RouterMonitorForm
         }
 
         SyncBodyLayout();
+        _freshness.Visible = _details || !fresh;
         _freshness.Text = fresh ? "更新于 " + snapshot.ReceivedAt.ToLocalTime().ToString("HH:mm:ss") : "数据过期 · 状态未确认";
         _freshness.ForeColor = fresh ? UiTokens.Muted : UiTokens.Negative;
         UpdateControls();
@@ -87,6 +88,7 @@ internal sealed partial class RouterMonitorForm
     internal void ApplyUnavailable(string message)
     {
         _available = false;
+        _freshness.Visible = true;
         var localQueueUnavailable = message.StartsWith("Router 监视进程在线", StringComparison.Ordinal);
         var timedOut = message.Contains("超时", StringComparison.Ordinal);
         _freshness.Text = localQueueUnavailable ? "队列暂不可用 · 状态未确认"
@@ -107,7 +109,7 @@ internal sealed partial class RouterMonitorForm
             _history.EmptyTitle = "等待连接";
             _history.Invalidate();
         }
-        _active.Visible = _primarySingle.Visible = _primaryQueueBadge.Visible = false;
+        _active.Visible = _primarySingle.Visible = false;
         _primaryLogicalHeight = 56;
         _notice.Text = _viewFailureNotice = message;
         SyncBodyLayout();
@@ -120,7 +122,7 @@ internal sealed partial class RouterMonitorForm
         if (_controlling) return;
         if (!_pinned) RequestPinChange(true);
         if (key == _project) return;
-        if (_verifyBoard.ExpandedSlotId is { } slot) _verifyBoard.ToggleSlot(slot);
+        if (key != RouterMonitorClient.AllProjects && !RouterJson.IsHex(key, 64)) return;
         ResetObservedProject(key);
         await RefreshViewAsync(forceHistory: false);
     }
@@ -128,6 +130,7 @@ internal sealed partial class RouterMonitorForm
     private void ResetObservedProject(string key)
     {
         _project = key;
+        if (_snapshot is { } current) SyncProjectTitle(current);
         _generation++;
         ResetPages(clearHistoryCache: false);
         _snapshot = null; _available = false;
@@ -152,6 +155,7 @@ internal sealed partial class RouterMonitorForm
         _queueGeneration++; _queueRequest?.Cancel(); _queueLoading = _queueReady = false;
         _queueOffset = _historyOffset = _queueTotal = _historyTotal = 0;
         _queueHeading.Text = "排队"; _historySummary.Text = "";
+        _historySummary.Visible = _details;
         if (clearHistoryCache && _historyScope == RouterHistoryRangeKind.Day)
         {
             _historyScope = RouterHistoryRangeKind.Today;
@@ -212,7 +216,14 @@ internal sealed partial class RouterMonitorForm
         {
             var snapshot = await _client.SnapshotAsync(_project, _stop.Token);
             if (generation == _generation && !IsDisposed)
+            {
+                if (_project != snapshot.ProjectKey)
+                {
+                    ApplyUnavailable("项目已不可用，请返回全部项目");
+                    return;
+                }
                 ApplySnapshot(snapshot);
+            }
         }
         catch (Exception e) when (Expected(e))
         {
@@ -325,6 +336,7 @@ internal sealed partial class RouterMonitorForm
                         priority.Label,
                         RouterTaskPresentation.Source(RouterJson.Text(row, "source")),
                         RouterJson.Text(row, "wait"));
+                    displayed.Cells["task"]!.ToolTipText = JoinDetails(RouterJson.Text(row, "task"), priority.ToolTip, RouterJson.Text(row, "source"));
                     displayed.Cells["priority"]!.Tag = priority.Tone;
                     displayed.Cells["priority"]!.ToolTipText = priority.ToolTip;
                     displayed.Cells["source"]!.ToolTipText = RouterJson.Text(row, "source");
@@ -466,6 +478,8 @@ internal sealed partial class RouterMonitorForm
                 ? $"结果合计：成功 {RouterJson.Integer(counts, "completed")} · 失败 {failed} · 取消 {RouterJson.Integer(counts, "cancelled")}"
                 : "Router 未提供结果分项统计";
             if (groupLines.Length > 0) statistics += Environment.NewLine + groupLines;
+            _historySummary.Visible = _details;
+            _historySummary.ForeColor = UiTokens.Muted;
             _historySummary.Text = outcome != "failed" && failed > 0 ? $"{total:N0} 条  ·  {failed:N0} 失败" : $"{total:N0} 条";
             var throughput = RouterTaskPresentation.ReconcileScopedTotal(
                 RouterTaskPresentation.SummarizeDailyThroughput(
@@ -514,6 +528,8 @@ internal sealed partial class RouterMonitorForm
             if (!IsDisposed && generation == _generation && historyGeneration == _historyGeneration)
             {
                 var code = RecordReadFailure("history", project, e);
+                _historySummary.Visible = true;
+                _historySummary.ForeColor = UiTokens.Warning;
                 _historySummary.Text = code == "timeout" ? "读取超时" : "暂不可用";
                 if (_history.RowCount > 0)
                 {
@@ -654,6 +670,7 @@ internal sealed partial class RouterMonitorForm
         if (snapshot.Projects.ValueKind != JsonValueKind.Array) return "";
         var normTarget = NormalizePath(projectPath);
         var fallbackByName = "";
+        var matches = 0;
         foreach (var row in snapshot.Projects.EnumerateArray())
         {
             var key = RouterJson.Text(row, "key");
@@ -661,10 +678,14 @@ internal sealed partial class RouterMonitorForm
             var rowPath = NormalizePath(RouterJson.Text(row, "projectPath"));
             if (normTarget.Length > 0 && string.Equals(rowPath, normTarget, StringComparison.OrdinalIgnoreCase))
                 return key;
-            if (fallbackByName.Length == 0 && string.Equals(RouterJson.Text(row, "name"), slotId, StringComparison.OrdinalIgnoreCase))
+            if ((normTarget.Length == 0 || rowPath.Length == 0)
+                && string.Equals(RouterJson.Text(row, "name"), slotId, StringComparison.OrdinalIgnoreCase))
+            {
+                matches++;
                 fallbackByName = key;
+            }
         }
-        return fallbackByName;
+        return matches == 1 ? fallbackByName : "";
     }
 
     private static bool Expected(Exception e) => e is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException or IOException or InvalidOperationException or RouterCompatibilityException;

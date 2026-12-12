@@ -198,26 +198,29 @@ internal static partial class RouterModuleTests
             var controls = AllControls(form).ToArray();
             var board = controls.OfType<RouterVerifyBoard>().Single();
             var grids = controls.OfType<RouterGrid>().Where(g => g.Columns.Contains("priority") || g.Columns.Count == 6).ToArray();
-            var picker = controls.OfType<RouterCombo>().Single(c => c.AccessibleName == "项目筛选");
-            Check(board.Visible && board.Model.Slots.Count == 4 && board.ExpandedSlotId is null
+            var more = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "更多项目");
+            var primary = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "筛选主工作区");
+            var queue = grids.Single(g => g.Columns.Contains("priority"));
+            var history = grids.Single(g => g.ColumnCount == 6);
+            Check(!form.DetailsVisible && board.Visible && board.Model.Slots.Count == 4
                 && board.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清")
-                && form.RecentCount == 2 && grids.Length == 2 && grids.All(g => g.Visible && g.RowCount > 0),
-                $"One frame contains verification, queue and history at {scale}x, {form.Size}, board {board.Size}, "
+                && primary.Text == "POB" && queue.RowCount == 2 && history.RowCount == 3
+                && grids.All(g => g.Visible && !g.ColumnHeadersVisible && !g.Columns["source"]!.Visible)
+                && !queue.Columns["priority"]!.Visible && !history.Columns["createdLocal"]!.Visible
+                && !controls.OfType<RouterHistoryMetricsStrip>().Any(strip => strip.Visible),
+                $"Compact hover shows four slots, two waiting tasks and three results at {scale}x, {form.Size}, "
                 + string.Join(", ", grids.Select(g => $"grid {g.Size} visible={g.Visible} rows={g.RowCount}")));
             if (shortScreen && captureDirectory is not null)
                 Save(form, Path.Combine(captureDirectory, "router-short-200.png"));
-            Check(controls.OfType<RouterButton>().Single(b => b.AccessibleName == "查看主工作区排队").Text == "本项目排队 41",
-                "Hidden prewarm sets the project badge before the first frame");
-            var queue = grids.Single(g => g.Columns.Contains("priority"));
-            var history = grids.Single(g => g.Columns.Count == 6);
-            foreach (var name in new[] { "task", "source" })
-            {
-                int ColumnLeft(RouterGrid grid) => grid.PointToScreen(grid.GetColumnDisplayRectangle(grid.Columns[name]!.Index, false).Location).X;
-                Check(Math.Abs(ColumnLeft(queue) - ColumnLeft(history)) <= 2,
-                    $"The {name} columns share a screen position at {scale}x");
-            }
+            var menu = form.BuildProjectMenu();
+            Check(menu.Items.Cast<System.Windows.Forms.ToolStripMenuItem>().Any(item => Equals(item.Tag, slot02Key))
+                && form.BuildProjectMenu().Items.Count == 2, "More projects uses registered keys and never accumulates duplicates");
+            int ColumnLeft(RouterGrid grid, string name) => grid.PointToScreen(grid.GetColumnDisplayRectangle(grid.Columns[name]!.Index, false).Location).X;
+            Check(Math.Abs(ColumnLeft(queue, "task") - ColumnLeft(history, "task")) <= 2
+                && Math.Abs(ColumnLeft(queue, "wait") - ColumnLeft(history, "executionSeconds")) <= 2,
+                $"Compact task and duration columns line up at {scale}x");
             var bounds = form.Bounds;
-            var header = picker.RectangleToScreen(picker.ClientRectangle);
+            var header = more.RectangleToScreen(more.ClientRectangle);
             var geometryChanges = 0;
             form.LocationChanged += (_, _) => geometryChanges++;
             form.SizeChanged += (_, _) => geometryChanges++;
@@ -232,11 +235,14 @@ internal static partial class RouterModuleTests
                 handler.HoldHistory = null;
             }
             Pump(form.OpenAllHistoryAsync());
+            Check(form.DetailsVisible && grids.All(g => g.Columns["source"]!.Visible)
+                && Math.Abs(ColumnLeft(queue, "source") - ColumnLeft(history, "source")) <= 2,
+                "In-place details restore aligned source columns");
             var reads = handler.Routes.Count;
             Pump(form.ShowOverviewAsync());
             Pump(form.OpenAllHistoryAsync());
             Check(form.Pinned && form.Bounds == bounds && geometryChanges == 0
-                && picker.RectangleToScreen(picker.ClientRectangle) == header && handler.Routes.Count == reads,
+                && more.RectangleToScreen(more.ClientRectangle) == header && handler.Routes.Count == reads,
                 $"Cached history and project focus stay in place without extra requests at {scale}x");
             Check(grids.All(g => g.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Sum(r => r.Height)
                 <= g.ClientSize.Height - (g.ColumnHeadersVisible ? g.ColumnHeadersHeight : 0)),
@@ -246,9 +252,9 @@ internal static partial class RouterModuleTests
                 board.DrawToBitmap(bmp, board.ClientRectangle);
             var slot01Bounds = board.GetSlotRowBounds("POB_Verify_01");
             var slot02Bounds = board.GetSlotRowBounds("POB_Verify_02");
-            Check(!slot01Bounds.IsEmpty && slot01Bounds.Top == slot02Bounds.Top && slot01Bounds.Right < slot02Bounds.Left
-                && board.GetSlotRowBounds("POB_Verify_03").Top > slot01Bounds.Bottom,
-                $"Slots are ordered in two distinct columns (scale={scale})");
+            Check(!slot01Bounds.IsEmpty && slot01Bounds.Top == slot02Bounds.Top && slot01Bounds.Right <= slot02Bounds.Left + .01f
+                && board.GetSlotRowBounds("POB_Verify_04").Top == slot01Bounds.Top,
+                $"All four slots form one row at {scale}x");
 
             typeof(RouterVerifyBoard).GetMethod("OnMouseMove", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.None, 0, (int)(slot01Bounds.X + 20), (int)(slot01Bounds.Y + slot01Bounds.Height / 2), 0)]);
@@ -256,27 +262,11 @@ internal static partial class RouterModuleTests
                 && board.Cursor == System.Windows.Forms.Cursors.Hand,
                 $"Hovering a Verify Board slot row surfaces exact slot tooltip and hand cursor (scale={scale})");
 
-            // Clicking a slot row expands in-place WITHOUT jumping tabs or changing selected project.
-            var collapsedLogical = board.DesiredLogicalHeight;
-            typeof(RouterVerifyBoard).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(slot02Bounds.X + 20), (int)(slot02Bounds.Y + slot02Bounds.Height / 2), 0)]);
-            System.Windows.Forms.Application.DoEvents();
-            Check(board.ExpandedSlotId == "POB_Verify_02"
-                && board.DesiredLogicalHeight > collapsedLogical
-                && form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects,
-                $"Clicking a slot row toggles in-place accordion drawer without leaving Overview (scale={scale})");
-
-            // Repaint expanded board so drawer action button hit region is populated, then click explicit drilldown link.
-            form.PerformLayout();
-            using (var bmp = new Bitmap(board.Width, Math.Max(1, board.Height)))
-                board.DrawToBitmap(bmp, board.ClientRectangle);
-            var actionBounds = board.GetExpandedActionBounds();
-            Check(!actionBounds.IsEmpty, $"Expanded drawer exposes explicit queue/history drilldown button (scale={scale})");
-
+            Pump(form.SetDetailsAsync(false));
             RouterVerifySlotView? inspectedSlot = null;
             board.InspectSlotQueueRequested += (_, s) => inspectedSlot = s;
             typeof(RouterVerifyBoard).GetMethod("OnMouseClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-                .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(actionBounds.X + actionBounds.Width / 2), (int)(actionBounds.Y + actionBounds.Height / 2), 0)]);
+                .Invoke(board, [new System.Windows.Forms.MouseEventArgs(System.Windows.Forms.MouseButtons.Left, 1, (int)(slot02Bounds.X + slot02Bounds.Width / 2), (int)(slot02Bounds.Y + slot02Bounds.Height / 2), 0)]);
             var waitSwitch = Stopwatch.StartNew();
             while (form.Snapshot?.ProjectKey != slot02Key
                 && waitSwitch.Elapsed < TimeSpan.FromSeconds(4))
@@ -286,18 +276,27 @@ internal static partial class RouterModuleTests
             }
             Check(inspectedSlot is { SlotId: "POB_Verify_02" }
                 && form.Snapshot?.ProjectKey == slot02Key,
-                $"Clicking drawer drilldown switches cleanly to Queue & History filtered to POB_Verify_02 (scale={scale})");
+                $"One click on slot 02 filters to its exact registered project (scale={scale})");
 
+            var back = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "回到全部项目");
+            back.PerformClick();
+            System.Windows.Forms.Application.DoEvents();
+            Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects && board.Visible && !back.Visible,
+                "The return shortcut restores all projects in one step");
+            primary.PerformClick();
+            System.Windows.Forms.Application.DoEvents();
+            Check(form.Snapshot?.ProjectKey == Fixture.Project && back.Visible && !board.Visible,
+                "The project caption filters by the registered primary key");
             Pump(form.OpenAllHistoryAsync());
             Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects
                 && form.HistoryScope == RouterHistoryRangeKind.All && board.Visible && form.Bounds == bounds,
                 $"All history clears the slot filter without replacing the panel at {scale}x");
             form.Hide();
             form.PrepareOverview();
-            Check(board.ExpandedSlotId is null, "A new hover collapses the drawer");
+            Check(!form.DetailsVisible, "A new hover is compact");
             form.Show();
             form.ApplyUnavailable("当前状态读取超时");
-            Check(!board.Model.Available && board.ExpandedSlotId is null && board.DesiredLogicalHeight < 80
+            Check(!board.Model.Available && board.DesiredLogicalHeight < 80
                 && !board.Visible && form.RecentCount == 0,
                 $"Unavailable state resets Verify Board to compact offline indicator cleanly (scale={scale})");
             form.Close();
@@ -330,25 +329,18 @@ internal static partial class RouterModuleTests
             var grid = AllControls(form).OfType<RouterGrid>().Single(g => g.AccessibleName == "当前项目任务");
             Check(grid.Visible && grid.RowCount == 4, "All four primary projects are present");
         }
-        foreach (var id in new[] { "POB_Verify_04", "POB_Verify_02" })
-        {
-            board.ToggleSlot(id);
-            form.PerformLayout();
-            System.Windows.Forms.Application.DoEvents();
-            using var frame = new Bitmap(form.Width, form.Height);
-            form.DrawToBitmap(frame, form.ClientRectangle);
-            var last = board.GetSlotRowBounds("POB_Verify_04");
-            var drawer = board.GetExpandedDrawerBounds();
-            var action = board.GetExpandedActionBounds();
-            Check(board.ExpandedSlotId == id && !last.IsEmpty && last.Bottom <= board.Height
-                && !drawer.IsEmpty && drawer.Bottom <= board.Height && !action.IsEmpty && drawer.Contains(action),
-                $"1024x728 at 150%, four projects={fourProjects}: {id} drawer, action and last tile fit");
-            Check(history.Visible && history.Height >= 48 && history.RowCount >= 1,
-                $"Short screen keeps the history grid visible for {id}");
-            if (directory is not null && id == "POB_Verify_02")
-                frame.Save(Path.Combine(directory, fourProjects ? "router-short-4proj-144.png" : "router-short-overview-144.png"),
-                    System.Drawing.Imaging.ImageFormat.Png);
-        }
+        form.PerformLayout();
+        System.Windows.Forms.Application.DoEvents();
+        using var frame = new Bitmap(form.Width, form.Height);
+        form.DrawToBitmap(frame, form.ClientRectangle);
+        var first = board.GetSlotRowBounds("POB_Verify_01");
+        var last = board.GetSlotRowBounds("POB_Verify_04");
+        Check(!first.IsEmpty && !last.IsEmpty && first.Top == last.Top && last.Right <= board.Width + .01f
+            && last.Bottom <= board.Height && history.Visible && history.RowCount > 0,
+            "Short screens retain the single verification row and visible results");
+        if (directory is not null)
+            frame.Save(Path.Combine(directory, fourProjects ? "router-short-4proj-144.png" : "router-short-overview-144.png"),
+                System.Drawing.Imaging.ImageFormat.Png);
     }
 
     private static void CheckQuietOverview(string? directory = null)
@@ -371,8 +363,8 @@ internal static partial class RouterModuleTests
         form.Show();
         Pump(form.RefreshViewAsync());
         var quiet = form.Bounds;
-        Check(form.WorkspaceStatus == "空闲" && quiet.Width == 704 && quiet.Height < 570 && form.RecentCount == 0
-            && !AllControls(form).Any(c => c.Visible && c.AccessibleName == "查看主工作区排队"),
+        Check(form.WorkspaceStatus == "空闲" && quiet.Width == 624 && quiet.Height < 340 && form.RecentCount == 0
+            && !AllControls(form).OfType<RouterGrid>().Any(g => g.Columns.Contains("priority") && g.Visible),
             "A pending catalog item is not necessarily queued, and idle hover has no blank results well");
         var board = AllControls(form).OfType<RouterVerifyBoard>().Single();
         Check(board.Model.Slots[0].ShortLabel == "01", "Slot order is stable across reversed responses");

@@ -781,7 +781,7 @@ internal static class AuditFixRegressionTests
         public ValueTask OpenSettingsAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
         public ValueTask RequestExitAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
         public ValueTask PersistPluginEnabledAsync(string pluginId, bool enabled, CancellationToken cancellationToken) => ValueTask.CompletedTask;
-        public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken, bool history = false) => ValueTask.CompletedTask;
+        public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken, bool history = false, string? projectKey = null, bool details = false) => ValueTask.CompletedTask;
         public ValueTask<CodexHistoryExportChunk> ReadCodexHistoryAsync(CodexHistoryExportRequest request, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
         public ValueTask OpenCodexImportsAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;

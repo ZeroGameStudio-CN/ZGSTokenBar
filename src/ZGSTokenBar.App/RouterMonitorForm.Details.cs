@@ -8,7 +8,7 @@ namespace ZGSTokenBar.App;
 
 internal sealed partial class RouterMonitorForm
 {
-    private readonly RouterCombo _projectPicker = new() { Width = 198, Margin = new Padding(6, 1, 6, 0) };
+    private FlowLayoutPanel _scopeFlow = null!;
     private RouterSurface _queueSection = null!, _historySection = null!;
     private bool _layingOutBody, _inlineQueue;
     private readonly Label _queueEmpty = Label("暂无排队任务", 210);
@@ -38,20 +38,9 @@ internal sealed partial class RouterMonitorForm
 
     private void BuildTables()
     {
-        _projectPicker.AccessibleName = "项目筛选";
-        _projectPicker.Items.Add(new Choice(RouterMonitorClient.AllProjects, "全部项目"));
-        _projectPicker.SelectedIndex = 0;
-        _projectPicker.SelectionChangeCommitted += async (_, _) =>
-        {
-            if (_syncingProjectPicker || _controlling || IsDisposed) return;
-            var picked = (_projectPicker.SelectedItem as Choice)?.Key ?? RouterMonitorClient.AllProjects;
-            await SelectProjectAsync(picked);
-        };
-        _backToAllButton = Button("全部项目", () => SelectProjectAsync(RouterMonitorClient.AllProjects));
+        _backToAllButton = Button("‹ 全部项目", () => SelectProjectAsync(RouterMonitorClient.AllProjects), RouterButtonKind.Link);
         _backToAllButton.AccessibleName = "回到全部项目";
         _backToAllButton.Visible = false;
-        _tips.SetToolTip(_projectPicker, "选择项目可管理队列并导出历史记录");
-        _projectPicker.DropDown += (_, _) => { if (!_pinned) RequestPinChange(true); };
 
         _currentHeading.Height = 25; _queueHeading.Height = 30; _historyHeading.Height = _historySummary.Height = 28;
         _currentHeading.Margin = _queueHeading.Margin = _historyHeading.Margin = _historySummary.Margin = Padding.Empty;
@@ -105,6 +94,8 @@ internal sealed partial class RouterMonitorForm
         Align(_queue.Columns["priority"]!, DataGridViewContentAlignment.MiddleLeft);
         Align(_queue.Columns["wait"]!, DataGridViewContentAlignment.MiddleRight);
         _queue.CellPainting += PaintQueuePriority;
+        _queue.CellFormatting += FormatPreviewCell;
+        _history.CellFormatting += FormatPreviewCell;
         _queue.Columns["source"]!.DefaultCellStyle.ForeColor = UiTokens.TextSecondary;
         _queue.Columns["wait"]!.DefaultCellStyle.ForeColor = UiTokens.Accent;
         _queue.SelectionChanged += (_, _) => { if (!_applyingQueue) UpdateControls(); };
@@ -134,7 +125,7 @@ internal sealed partial class RouterMonitorForm
         _body.Controls.Add(_queueSection, 0, 3);
 
         // History
-        _kind.Width = _outcome.Width = 92; _day.Width = 184; _query.Width = 152;
+        _kind.Width = _outcome.Width = 86; _day.Width = 154; _query.Width = 136;
         _kind.AccessibleName = "任务类型"; _outcome.AccessibleName = "结果"; _day.AccessibleName = "日期"; _query.AccessibleName = "搜索任务或对话";
         _historyBody = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 4 };
         _historyBody.ColumnStyles.Add(new(SizeType.Percent, 100));
@@ -173,18 +164,18 @@ internal sealed partial class RouterMonitorForm
         _historyHeading.Margin = Padding.Empty;
         _historySummary.Dock = DockStyle.Fill;
         _historySummary.Margin = Padding.Empty;
-        var scopeFlow = Flow(_historyToday, _historyAll);
-        scopeFlow.Dock = DockStyle.None;
-        scopeFlow.AutoSize = true;
-        scopeFlow.Anchor = AnchorStyles.Left;
-        scopeFlow.Margin = new Padding(8, 0, 8, 0);
+        _scopeFlow = Flow(_historyToday, _historyAll);
+        _scopeFlow.Dock = DockStyle.None;
+        _scopeFlow.AutoSize = true;
+        _scopeFlow.Anchor = AnchorStyles.Left;
+        _scopeFlow.Margin = new Padding(8, 0, 8, 0);
         var historyLeft = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 3, RowCount = 1 };
         historyLeft.ColumnStyles.Add(new(SizeType.AutoSize));
         historyLeft.ColumnStyles.Add(new(SizeType.AutoSize));
         historyLeft.ColumnStyles.Add(new(SizeType.Percent, 100));
         historyLeft.RowStyles.Add(new(SizeType.Percent, 100));
         historyLeft.Controls.Add(_historyHeading, 0, 0);
-        historyLeft.Controls.Add(scopeFlow, 1, 0);
+        historyLeft.Controls.Add(_scopeFlow, 1, 0);
         historyLeft.Controls.Add(_historySummary, 2, 0);
         _export = IconButton(RouterButtonIcon.Export, "导出 CSV", ExportAsync);
         _historyBody.Controls.Add(Header(historyLeft, Flow(_filterToggle, _export, _historyPrevious, _historyPage, _historyNext), 184), 0, 0);
@@ -205,7 +196,7 @@ internal sealed partial class RouterMonitorForm
         {
             if (Key(_day) == PickDateKey) await ApplyHistoryFiltersAsync();
         };
-        var search = new RouterSurface { Input = true, Width = 176, Height = 30, Padding = new Padding(8, 6, 8, 6) };
+        var search = new RouterSurface { Input = true, Width = 150, Height = 30, Padding = new Padding(8, 6, 8, 6) };
         _query.Dock = DockStyle.Fill; _query.BorderStyle = BorderStyle.None; search.Controls.Add(_query);
         _filters = Flow(_kind, _outcome, _day, search, Button("筛选", () => ApplyHistoryFiltersAsync(), RouterButtonKind.Primary));
         _filters.Visible = false;
@@ -237,8 +228,74 @@ internal sealed partial class RouterMonitorForm
     private bool IsCompactMetricsViewport() =>
         _historySection.ClientSize.Height / Math.Max(1f, _popoverScale) < 205f;
 
-    // One stack, one geometry calculation. Reserve whole rows for both pagers before
-    // assigning the workspace and the verification drawer their remaining space.
+    private void ApplyDensity()
+    {
+        _detailsToggle.Text = _details ? "收起" : "明细";
+        _tips.SetToolTip(_detailsToggle, _details ? "只保留当前任务、前两项排队和最近三条记录" : "显示优先级、来源、筛选与统计");
+        _scopeFlow.Visible = _filterToggle.Visible = _export.Visible = _details;
+        _freshness.Visible = _details || !_available || _snapshot?.IsFresh(DateTimeOffset.UtcNow) != true;
+        _filters.Visible = _details && _filtersVisible;
+        _historyBody.RowStyles[2].Height = _details && _filtersVisible ? 34 * _popoverScale : 0;
+        _historySummary.Visible = _details || _historySummary.ForeColor == UiTokens.Warning;
+        _queue.Columns["priority"]!.Visible = _queue.Columns["source"]!.Visible = _details;
+        _queue.Columns["wait"]!.DefaultCellStyle.ForeColor = _details ? UiTokens.Accent : UiTokens.Muted;
+        _history.Columns["createdLocal"]!.Visible = _history.Columns["source"]!.Visible =
+            _history.Columns["cleanupVerified"]!.Visible = _details;
+        foreach (var grid in new[] { _queue, _history })
+        {
+            grid.CellBorderStyle = _details ? DataGridViewCellBorderStyle.SingleHorizontal : DataGridViewCellBorderStyle.None;
+            var duration = grid.Columns[grid == _queue ? "wait" : "executionSeconds"]!;
+            duration.AutoSizeMode = _details ? DataGridViewAutoSizeColumnMode.Fill : DataGridViewAutoSizeColumnMode.None;
+            if (!_details) duration.Width = (int)Math.Round(78 * _popoverScale);
+            grid.DefaultCellStyle.Padding = new Padding((int)Math.Round((_details ? 6 : 1) * _popoverScale), 0,
+                (int)Math.Round((_details ? 6 : 1) * _popoverScale), 0);
+        }
+        _primarySingle.RowStyles[1].Height = _details ? 20 * _popoverScale : 0;
+        _primaryDetail.Visible = _details;
+        _source.Visible = _details;
+        _detail.Visible = _details || _headline.Accent == UiTokens.Warning || _headline.Accent == UiTokens.Negative;
+        _historySection.Invalidate(true);
+        _queueSection.Invalidate(true);
+    }
+
+    internal async Task SetDetailsAsync(bool enabled)
+    {
+        if (_controlling || _details == enabled || IsDisposed) return;
+        if (!_pinned) RequestPinChange(true);
+        var resetQueue = !enabled && _queueOffset != 0;
+        _details = enabled;
+        if (!enabled)
+        {
+            _filtersVisible = false;
+            ((RouterButton)_filterToggle).Selected = false;
+            _kind.SelectedIndex = _outcome.SelectedIndex = 0;
+            _query.Clear();
+            _historyOffset = _queueOffset = 0;
+        }
+        _body.SuspendLayout();
+        try
+        {
+            ApplyDensity();
+            SyncBodyLayout();
+            UpdateControls();
+        }
+        finally { _body.ResumeLayout(true); }
+        if (_snapshot is null || !_available) return;
+        var queue = !_queueReady || (!_inlineQueue && _queuePageSize != PageRows(_queue)) || resetQueue
+            ? RefreshQueueAsync(userInitiated: true) : Task.CompletedTask;
+        await Task.WhenAll(queue, HistoryAsync());
+    }
+
+    private void FormatPreviewCell(object? sender, DataGridViewCellFormattingEventArgs e)
+    {
+        if (_details || sender is not RouterGrid grid || e.RowIndex < 0 || e.ColumnIndex < 0 || e.Value is not string value) return;
+        if (grid.Columns[e.ColumnIndex].Name == "wait" && value.Length > 0 && value != "—")
+            e.Value = "已等 " + value;
+        else if (grid.Columns[e.ColumnIndex].Name == "task" && value.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase))
+            e.Value = "验证 " + value[11..];
+    }
+
+    // Use the same controls, anchors and column order for a glance and for in-place detail.
     private void SyncBodyLayout()
     {
         if (_layingOutBody || IsDisposed || Disposing || _historySection is null || _historySection.IsDisposed) return;
@@ -253,38 +310,34 @@ internal sealed partial class RouterMonitorForm
             var pool = !single && !disconnected && _verifyBoard.Model.Available;
             var empty = _queueReady && _queueTotal == 0 && _snapshot?.QueuedCount == 0;
             var primary = single ? 0f : _primaryLogicalHeight;
-            var current = single ? 104f : 0f;
-            var compact = height < 465;
-            var historyMin = _filtersVisible ? 144f : compact ? 80f : 108f;
-            var verifyMin = pool ? _verifyBoard.ComputeMinimumHeight(s) / s + 26 : 0;
-            var minQueue = empty ? 54f : compact ? 84f : 110f;
-            if (primary + current + verifyMin + minQueue + historyMin > height && primary > 120)
-                primary = Math.Clamp(height - verifyMin - minQueue - historyMin, 82, primary);
-
-            var space = Math.Max(0, height - primary - current);
-            var queue = empty ? 54f : Math.Clamp(space * (pool ? .28f : .47f), minQueue, pool ? 136f : 270f);
-            if (pool && !empty)
+            if (primary > 120) primary = Math.Min(primary, height >= 476 ? 162 : 105);
+            else if (_details && primary is 78 or 98) primary += 20;
+            var urgent = _headline.Accent == UiTokens.Warning || _headline.Accent == UiTokens.Negative;
+            var current = !single || disconnected ? 0f : _details ? 104f : urgent ? 98f : 78f;
+            var verify = pool ? _verifyBoard.DesiredLogicalHeight + 24f : 0;
+            var available = Math.Max(0, height - primary - current - verify);
+            var queue = empty ? 54f : !_details || available < 270 ? 108f : Math.Clamp(available * .46f, 136f, 270f);
+            var historyMin = _filtersVisible ? 132 : _details ? 110 : 124;
+            if (available - queue < historyMin) queue = Math.Max(empty ? 54f : 84f, available - historyMin);
+            if (disconnected) queue = 0;
+            var history = available - queue;
+            _history.ColumnHeadersVisible = _details && history >= 138;
+            _historyHeading.Text = _details ? "历史" : _historyScope switch
             {
-                if (compact || space - verifyMin - historyMin < 110) queue = 84f;
-                if (space - verifyMin - historyMin < 84) queue = 54f;
-            }
-            var boardLimit = Math.Min(192f, _verifyBoard.DesiredLogicalHeight + 26f);
-            var verify = pool ? Math.Clamp(space - queue - historyMin, 0f, boardLimit) : 0;
-            if (disconnected) { queue = 0; current = 0; }
-            var history = space - queue - verify;
-            _history.ColumnHeadersVisible = history >= (_filtersVisible ? 138 : 103);
+                RouterHistoryRangeKind.Today => "今日记录",
+                RouterHistoryRangeKind.Day => _customHistoryDay,
+                _ => "最近记录",
+            };
             _primarySection.Visible = !single;
             _currentSection.Visible = single && !disconnected;
-            _backToAllButton.Visible = single;
-            _verifySection.Visible = verify > 0;
+            _backToAllButton.Visible = _selectedProject.Visible = single;
+            _verifySection.Visible = pool;
             _queueSection.Visible = _historySection.Visible = !disconnected;
-            _inlineQueue = queue < 80;
-            _queueEmpty.Visible = _inlineQueue;
-            var preview = !empty && _queue.RowCount > 0 ? _queue.Rows[0].Cells["task"]!.Value?.ToString() : null;
-            _queueEmpty.Text = empty ? "暂无排队任务" : preview ?? _queue.EmptyTitle;
-            _queueEmpty.AccessibleDescription = _queueEmpty.Text;
-            _queue.Visible = !_inlineQueue;
-            _queue.ColumnHeadersVisible = queue >= 110;
+            _inlineQueue = empty;
+            _queueEmpty.Visible = empty;
+            _queue.Visible = !empty;
+            _queue.ColumnHeadersVisible = _details && queue >= 110;
+            _detail.Visible = _details || urgent;
             SetHeight(0, primary);
             SetHeight(1, current);
             SetHeight(2, verify);
@@ -325,7 +378,17 @@ internal sealed partial class RouterMonitorForm
         if (column is not ("state" or "cleanupVerified")) return;
         if (column == "state")
         {
-            _history.PaintPill(e, RouterVisualPalette.State(RouterJson.Text(row, "outcome")));
+            var status = RouterVisualPalette.State(RouterJson.Text(row, "outcome"));
+            if (_details) _history.PaintPill(e, status);
+            else
+            {
+                e.Paint(e.ClipBounds, DataGridViewPaintParts.Background | DataGridViewPaintParts.SelectionBackground);
+                var label = e.FormattedValue?.ToString() ?? "";
+                if (!RouterJson.Boolean(row, "cleanupVerified")) { label += " · 待确认"; if (status == UiTokens.Positive) status = UiTokens.Warning; }
+                TextRenderer.DrawText(graphics, label, _history.Font, e.CellBounds, status == UiTokens.Positive ? UiTokens.TextSecondary : status,
+                    TextFormatFlags.SingleLine | TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                e.Handled = true;
+            }
             return;
         }
         e.Paint(e.ClipBounds, DataGridViewPaintParts.Background | DataGridViewPaintParts.SelectionBackground | DataGridViewPaintParts.Border);
@@ -338,8 +401,7 @@ internal sealed partial class RouterMonitorForm
     private void ApplyDetailsCurrentTask(RouterSnapshot snapshot, bool fresh)
     {
         var all = snapshot.ProjectKey == RouterMonitorClient.AllProjects;
-        _currentMenuButton.Visible = !all;
-        SyncBodyLayout();
+        _currentMenuButton.Visible = _details && !all && _pinned;
 
         var hasWindow = RouterMonitorClient.HasActiveEditorWindow(snapshot.View);
         var active = RouterJson.IsHex(RouterJson.Text(snapshot.View, "requestId"), 32) || hasWindow;
@@ -354,6 +416,7 @@ internal sealed partial class RouterMonitorForm
         var progress = fresh ? RouterJson.Text(snapshot.View, "progressClock") : "";
         var detailText = string.Join("  ·  ", new[] { progress, observation.Length == 0 ? taskHeading.Context : observation }
             .Where(text => !string.IsNullOrWhiteSpace(text)));
+        if (!_details && observation.Length > 0) detailText = observation;
         _detail.Text = !active && string.IsNullOrWhiteSpace(detailText)
             ? (fresh ? "当前无运行中任务" : "")
             : detailText;
@@ -362,50 +425,44 @@ internal sealed partial class RouterMonitorForm
         SetTip(_metrics, progress);
     }
 
-    private void SyncProjectPicker(RouterSnapshot snapshot)
+    private void SyncProjectTitle(RouterSnapshot snapshot)
     {
-        var ordered = snapshot.Projects.ValueKind == JsonValueKind.Array
-            ? OrderedProjects(snapshot.Projects)
-            : [];
-        var choices = new List<(string Key, string Text)>
-        {
-            (RouterMonitorClient.AllProjects, "全部项目"),
-        };
+        if (_project == RouterMonitorClient.AllProjects) { _selectedProject.Text = ""; return; }
+        var name = snapshot.Projects.ValueKind == JsonValueKind.Array
+            ? RouterJson.Text(snapshot.Projects.EnumerateArray().FirstOrDefault(p => RouterJson.Text(p, "key") == _project), "name")
+            : "";
+        _selectedProject.Text = name.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase)
+            ? $"验证 {RouterVerifyOverviewModel.ShortSlotName(name)}"
+            : name.Length == 0 ? "当前项目" : RouterTaskPresentation.ProjectCaption(name);
+        SetTip(_selectedProject, name);
+    }
 
-        var normalProjects = ordered.Where(r => !RouterJson.Text(r, "name").StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase));
-        var verifyProjects = ordered
-            .Where(r => RouterJson.Text(r, "name").StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase))
-            .OrderBy(r => RouterJson.Text(r, "name"), StringComparer.OrdinalIgnoreCase);
+    private Task ShowProjectsAsync()
+    {
+        if (!_pinned) RequestPinChange(true);
+        BuildProjectMenu();
+        _projectsMenu.Show(_more, new Point(0, _more.Height));
+        return Task.CompletedTask;
+    }
 
-        foreach (var row in normalProjects)
+    internal ContextMenuStrip BuildProjectMenu()
+    {
+        foreach (var previous in _projectsMenu.Items.Cast<ToolStripItem>().ToArray()) previous.Dispose();
+        if (_snapshot is { Projects.ValueKind: JsonValueKind.Array } snapshot)
         {
-            var key = RouterJson.Text(row, "key");
-            var name = RouterJson.Text(row, "name");
-            var pending = RouterJson.Integer(row, "pending");
-            var caption = RouterTaskPresentation.ProjectCaption(name);
-            var label = caption == name ? name : $"{caption} ({name})";
-            choices.Add((key, pending > 0 ? $"{label}  ·  未结束 {pending}" : label));
+            foreach (var row in OrderedProjects(snapshot.Projects))
+            {
+                var key = RouterJson.Text(row, "key");
+                var name = RouterJson.Text(row, "name");
+                if (!RouterJson.IsHex(key, 64) || name.Length == 0) continue;
+                var item = MenuItem(name.Replace("&", "&&", StringComparison.Ordinal), () => SelectProjectAsync(key));
+                item.Enabled = key != _project;
+                item.Tag = key;
+                _projectsMenu.Items.Add(item);
+            }
         }
-
-        foreach (var row in verifyProjects)
-        {
-            var key = RouterJson.Text(row, "key");
-            var name = RouterJson.Text(row, "name");
-            var pending = RouterJson.Integer(row, "pending");
-            var shortId = RouterVerifyOverviewModel.ShortSlotName(name);
-            var label = $"验证槽 {shortId} · {name}";
-            choices.Add((key, pending > 0 ? $"{label}  ·  未结束 {pending}" : label));
-        }
-
-        _syncingProjectPicker = true;
-        try
-        {
-            SyncChoices(_projectPicker, choices, snapshot.ProjectKey);
-        }
-        finally
-        {
-            _syncingProjectPicker = false;
-        }
+        if (_projectsMenu.Items.Count == 0) _projectsMenu.Items.Add(new ToolStripMenuItem("暂无可用项目") { Enabled = false });
+        return _projectsMenu;
     }
 
     private void SyncHistoryScopeButtons()
@@ -566,7 +623,7 @@ internal sealed partial class RouterMonitorForm
     }
 
     private int EffectiveMetricsLogicalHeight() =>
-        (_filtersVisible && IsCompactMetricsViewport()) || _historySection.Height < 146 * _popoverScale
+        !_details || (_filtersVisible && IsCompactMetricsViewport()) || _historySection.Height < 106 * _popoverScale
             ? 0 : _historyMetrics.DesiredLogicalHeight;
 
     private void SyncHistoryMetricsLayout(bool performLayout = true)
@@ -609,6 +666,7 @@ internal sealed partial class RouterMonitorForm
                         RouterJson.Boolean(rowData, "cleanupVerified") ? "✓" : "待确认");
                     var added = _history.Rows[n];
                     added.Tag = rowData;
+                    added.Cells["task"]!.ToolTipText = JoinDetails(RouterJson.HistoryTask(rowData), rawSource);
                     added.Cells[0].ToolTipText = RouterJson.HistoryCreatedLocal(rowData);
                     added.Cells[2].ToolTipText = rawSource;
                     added.Cells[4].ToolTipText = TimingDetails(rowData, includeSectionHeaders: false);
@@ -638,6 +696,7 @@ internal sealed partial class RouterMonitorForm
                         ResultName(rowData),
                         RouterTaskPresentation.FormatCellDuration(RouterJson.Number(rowData, "occupiedSeconds") ?? RouterJson.Number(rowData, "executionSeconds")),
                         RouterJson.Boolean(rowData, "cleanupVerified") ? "✓" : "待确认");
+                    existing.Cells["task"]!.ToolTipText = JoinDetails(RouterJson.HistoryTask(rowData), nextSource);
                     existing.Cells[0].ToolTipText = RouterJson.HistoryCreatedLocal(rowData);
                     existing.Cells[2].ToolTipText = nextSource;
                     existing.Cells[4].ToolTipText = TimingDetails(rowData, includeSectionHeaders: false);

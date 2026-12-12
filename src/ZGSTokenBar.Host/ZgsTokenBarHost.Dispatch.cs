@@ -176,12 +176,17 @@ public sealed partial class ZgsTokenBarHost
 
     private async ValueTask<JsonElement> RouterVisibleAsync(JsonElement? parameters, CancellationToken cancellationToken)
     {
-        EnsureFields(parameters, ["visible", "history"]);
+        EnsureFields(parameters, ["visible", "history", "projectKey", "details"]);
         var visible = RequiredBoolean(parameters, "visible");
         var history = OptionalBoolean(parameters, "history") ?? false;
-        if (history && !visible) throw new HostCommandException("invalid_request", "Opening Router history requires a visible panel.");
+        var details = OptionalBoolean(parameters, "details") ?? false;
+        var project = OptionalString(parameters, "projectKey");
+        var selections = (history ? 1 : 0) + (details ? 1 : 0) + (project is null ? 0 : 1);
+        if (selections > (visible ? 1 : 0) || project is not null and not "all"
+            && (project.Length != 64 || !project.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+            throw new HostCommandException("invalid_request", "Invalid Router presentation selection.");
         var desktop = RequireDesktop();
-        await desktop.SetRouterVisibleAsync(visible, cancellationToken, history);
+        await desktop.SetRouterVisibleAsync(visible, cancellationToken, history, project, details);
         using var result = JsonDocument.Parse(visible ? "{\"visible\":true}" : "{\"visible\":false}");
         return result.RootElement.Clone();
     }

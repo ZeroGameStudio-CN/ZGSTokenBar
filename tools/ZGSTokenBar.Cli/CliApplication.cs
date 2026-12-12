@@ -78,7 +78,7 @@ internal static partial class CliApplication
         if (action is "help" or "--help" or "-h" or "h" or "?")
         {
             if (commandArgs.Length > 1) return CliOutput.Invalid(options.Json, "router help", "Unexpected help arguments.");
-            const string usage = "router show|hide|verify|history";
+            const string usage = "router show|hide|verify|history|details|projects|project <key|all>";
             return CliOutput.Result(
                 options.Json,
                 "router help",
@@ -86,26 +86,77 @@ internal static partial class CliApplication
                 usage);
         }
         if (action.StartsWith('-'))
-            return CliOutput.Invalid(options.Json, "router", "Unknown router option. Use router show|hide|verify|history.");
+            return CliOutput.Invalid(options.Json, "router", "Unknown router option. Use router help.");
         if (action == "verify")
             return commandArgs.Length == 1
                 ? await RouterVerifyCommandAsync(options)
                 : CliOutput.Invalid(options.Json, "router verify", "router verify takes no arguments.");
-        if (action is not ("show" or "hide" or "history") || commandArgs.Length > 1)
+        if (action == "projects")
+            return commandArgs.Length == 1
+                ? await RouterProjectsAsync(options)
+                : CliOutput.Invalid(options.Json, "router projects", "router projects takes no arguments.");
+        if (action == "project")
+        {
+            if (commandArgs.Length != 2 || (commandArgs[1] != "all" && !RouterJson.IsHex(commandArgs[1], 64)))
+                return CliOutput.Invalid(options.Json, "router project", "Use a key from router projects or all.");
+            return await UnaryAsync("router project", "ui.router.setVisible", RouterParameters(action, commandArgs[1]), options);
+        }
+        if (action is not ("show" or "hide" or "history" or "details") || commandArgs.Length > 1)
             return CliOutput.Unknown("router " + action, options.Json);
         return await UnaryAsync("router " + action, "ui.router.setVisible", RouterParameters(action), options);
     }
 
-    internal static JsonElement RouterParameters(string action)
+    internal static JsonElement RouterParameters(string action, string? project = null)
     {
-        using var parameters = JsonDocument.Parse(action switch
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer))
         {
-            "show" => "{\"visible\":true}",
-            "history" => "{\"visible\":true,\"history\":true}",
-            "hide" => "{\"visible\":false}",
-            _ => throw new ArgumentOutOfRangeException(nameof(action)),
-        });
+            writer.WriteStartObject();
+            writer.WriteBoolean("visible", action != "hide");
+            if (action == "history") writer.WriteBoolean("history", true);
+            if (action == "details") writer.WriteBoolean("details", true);
+            if (action == "project") writer.WriteString("projectKey", project);
+            writer.WriteEndObject();
+        }
+        using var parameters = JsonDocument.Parse(buffer.ToArray());
         return parameters.RootElement.Clone();
+    }
+
+    private static async Task<int> RouterProjectsAsync(CliArguments options)
+    {
+        using var client = new RouterMonitorClient();
+        using var timeout = new CancellationTokenSource(options.Timeout);
+        try
+        {
+            var catalog = await client.ReadAsync("api/projects", timeout.Token);
+            if (catalog.ValueKind != JsonValueKind.Array || catalog.GetArrayLength() > 128)
+                throw new InvalidDataException();
+            var lines = new List<string>();
+            using var buffer = new MemoryStream();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartArray();
+                foreach (var item in catalog.EnumerateArray())
+                {
+                    var key = RouterJson.Text(item, "key");
+                    var name = RouterJson.Text(item, "name");
+                    if (!RouterJson.IsHex(key, 64)) throw new InvalidDataException();
+                    lines.Add($"{key}  {name}");
+                    writer.WriteStartObject();
+                    writer.WriteString("key", key);
+                    writer.WriteString("name", name);
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+            }
+            using var projects = JsonDocument.Parse(buffer.ToArray());
+            return CliOutput.Result(options.Json, "router projects", projects.RootElement, string.Join(Environment.NewLine, lines));
+        }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException or IOException)
+        {
+            CliOutput.Write(options.Json, "router projects", null, new("router_monitor_unavailable", "Cannot load the registered Router projects.", true));
+            return 3;
+        }
     }
 
     private static async Task<int> RouterVerifyCommandAsync(CliArguments options)

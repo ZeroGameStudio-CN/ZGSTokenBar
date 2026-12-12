@@ -29,7 +29,7 @@ const rootHelp = invoke(['help']);
 assert.ok(rootHelp.result.commands.some(line => line.startsWith('config prefs')));
 
 const routerHelp = invoke(['router', 'help']);
-assert.ok(routerHelp.result.commands.some(line => line.includes('|history')));
+assert.ok(routerHelp.result.commands.some(line => line.includes('|history|details|projects|project <key|all>')));
 
 const configHelp = invoke(['config', 'help']);
 assert.equal(configHelp.command, 'config help');

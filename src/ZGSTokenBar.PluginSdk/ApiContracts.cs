@@ -143,6 +143,7 @@ public sealed record WindowInspection(
     public bool? SettingsFontsMatchLayout { get; init; }
     public bool RouterVisible { get; init; }
     public string? RouterPage { get; init; }
+    public bool RouterDetailsVisible { get; init; }
     public string? RouterWorkspaceStatus { get; init; }
     public int? RouterVerifyQueuedCount { get; init; }
     public int? RouterRecentCount { get; init; }

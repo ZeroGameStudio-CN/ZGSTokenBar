@@ -23,6 +23,7 @@ internal sealed class RouterModule : IDisposable
     public event EventHandler<string>? HistoryScopeChanged;
     internal string HistoryScopePreference => _historyScopePreference;
     public bool Visible => _window is { Visible: true, IsDisposed: false };
+    internal bool DetailsVisible => Visible && _window!.DetailsVisible;
     internal string? Page => !Visible ? null : _window!.HistoryFocused ? "history" : "overview";
     internal string? WorkspaceStatus => Visible ? _window!.WorkspaceStatus : null;
     internal int? VerifyQueueCount => Visible ? _window!.VerifyQueueCount : null;
@@ -109,7 +110,7 @@ internal sealed class RouterModule : IDisposable
         return _window;
     }
 
-    public async Task SetVisibleAsync(bool visible, bool history)
+    public async Task SetVisibleAsync(bool visible, bool history, string? projectKey, bool details)
     {
         if (!visible) { _bar.HidePluginPopover(RouterPlugin.Id); return; }
         if (!_enabled()) throw new HostCommandException("plugin_disabled", "Router module is disabled.");
@@ -117,7 +118,15 @@ internal sealed class RouterModule : IDisposable
         if (!history && !window.Visible) window.PrepareOverview();
         if ((!window.Visible || !window.Pinned) && !_bar.OpenPluginPopover(RouterPlugin.Id, pinned: true))
             throw new HostCommandException("router_unavailable", "The Router panel could not be opened.");
-        if (history) await window.OpenAllHistoryAsync();
+        if (projectKey is not null)
+        {
+            if (window.DetailsVisible) await window.SetDetailsAsync(false);
+            await window.SelectProjectAsync(projectKey);
+            if (window.Snapshot?.ProjectKey != projectKey)
+                throw new HostCommandException("router_project_unavailable", "Project is unavailable. Refresh router projects.");
+        }
+        else if (details) await window.SetDetailsAsync(true);
+        else if (history) await window.OpenAllHistoryAsync();
         else await window.ShowOverviewAsync();
     }
     public void Dispose()

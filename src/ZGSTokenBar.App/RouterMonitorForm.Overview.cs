@@ -7,10 +7,9 @@ internal sealed partial class RouterMonitorForm
 {
     private RouterSurface _primarySection = null!;
     private RouterSurface _verifySection = null!;
-    private readonly Label _primaryHeading = Label("主工作区", 64);
-    private readonly Label _primaryProjectTag = Label("", 120);
+    private readonly Label _primaryHeading = Label("当前", 35);
+    private RouterButton _primaryProjectTag = null!;
     private readonly RouterStatusBadge _primaryHeadline = new() { Text = "读取中", Margin = Padding.Empty };
-    private RouterButton _primaryQueueBadge = null!;
     private Button _overviewMenuButton = null!;
     private readonly ContextMenuStrip _overviewMenu = new() { ShowImageMargin = false };
     private ToolStripMenuItem _overviewStop = null!, _overviewCancel = null!, _overviewRelease = null!;
@@ -27,23 +26,19 @@ internal sealed partial class RouterMonitorForm
     private void BuildWorkspaceSections()
     {
         // Section A: Primary Workspace card
+        _primaryProjectTag = Button("", async () =>
+        {
+            if (_primaryProjectKey.Length > 0) await SelectProjectAsync(_primaryProjectKey);
+        });
+        _primaryProjectTag.AccessibleName = "筛选主工作区";
+        _primaryProjectTag.Kind = RouterButtonKind.Link;
         _primaryHeading.Height = _primaryProjectTag.Height = 25;
-        _primaryHeading.AutoSize = true;
         _primaryProjectTag.AutoSize = true;
         _primaryHeading.Margin = Padding.Empty;
-        _primaryProjectTag.Margin = new Padding(6, 0, 8, 0);
+        _primaryProjectTag.Margin = new Padding(0, 0, 6, 0);
         _primaryElapsed.TextAlign = ContentAlignment.MiddleRight;
         _primaryTask.Dock = _primaryElapsed.Dock = _primaryDetail.Dock = _primaryAlert.Dock = DockStyle.Fill;
         _primaryTask.Margin = _primaryElapsed.Margin = _primaryDetail.Margin = _primaryAlert.Margin = Padding.Empty;
-
-        _primaryQueueBadge = Button("本项目排队 0", async () =>
-        {
-            if (_primaryProjectKey.Length > 0)
-                await SelectProjectAsync(_primaryProjectKey);
-        });
-        _primaryQueueBadge.AccessibleName = "查看主工作区排队";
-        _primaryQueueBadge.Visible = false;
-        _primaryQueueBadge.Margin = new Padding(0, 0, 4, 0);
 
         _overviewMenuButton = IconButton(RouterButtonIcon.More, "主工作区操作", () =>
         {
@@ -67,9 +62,16 @@ internal sealed partial class RouterMonitorForm
         _active.Columns["elapsed"]!.DefaultCellStyle.ForeColor = UiTokens.Info;
         Align(_active.Columns["elapsed"]!, DataGridViewContentAlignment.MiddleRight);
         _active.CellPainting += PaintActiveStatus;
+        _active.CellClick += async (_, e) =>
+        {
+            if (e.RowIndex >= 0 && e.ColumnIndex == 0 && _active.Rows[e.RowIndex].Cells[0].Tag is string key)
+                await SelectProjectAsync(key);
+        };
+        _active.CellMouseEnter += (_, e) => _active.Cursor = e.RowIndex >= 0 && e.ColumnIndex == 0
+            ? Cursors.Hand : Cursors.Default;
         var activePager = new MonitorTablePager(_active, hideSinglePage: true);
 
-        var primaryActions = Flow([_overviewMenuButton, _primaryQueueBadge, .. activePager.Buttons.Reverse()]);
+        var primaryActions = Flow([_overviewMenuButton, .. activePager.Buttons.Reverse()]);
         primaryActions.FlowDirection = FlowDirection.RightToLeft;
 
         var primaryLayout = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
@@ -95,7 +97,7 @@ internal sealed partial class RouterMonitorForm
         _primarySection.Controls.Add(primaryLayout);
         _body.Controls.Add(_primarySection, 0, 0);
 
-        // Section B: Verify Pool Live Board
+        // The verification strip shares the same project selection as the workspace.
         _verifyBoard.PointerTooltipChanged += (_, regionChanged) =>
         {
             if (IsDisposed || Disposing) return;
@@ -104,20 +106,7 @@ internal sealed partial class RouterMonitorForm
             if (regionChanged || !string.Equals(_tips.GetToolTip(_verifyBoard), next, StringComparison.Ordinal))
                 _tips.SetToolTip(_verifyBoard, next);
         };
-        _verifyBoard.LayoutHeightChanged += async (_, _) =>
-        {
-            if (!IsDisposed && !Disposing)
-            {
-                if (!_pinned && _verifyBoard.ExpandedSlotId is not null) RequestPinChange(true);
-                SyncBodyLayout();
-                if (Visible && _available && _historyReadAt != default && _historyPageSize != PageRows(_history))
-                    await HistoryAsync();
-            }
-        };
-        _verifyBoard.InspectSlotQueueRequested += async (_, slot) =>
-        {
-            try { await InspectVerifySlotAsync(slot); } catch { }
-        };
+        _verifyBoard.InspectSlotQueueRequested += async (_, slot) => await InspectVerifySlotAsync(slot);
         _verifySection = RouterSurface.Section("验证提交池");
         _verifySection.Controls.Add(_verifyBoard);
         _body.Controls.Add(_verifySection, 0, 2);
@@ -129,7 +118,8 @@ internal sealed partial class RouterMonitorForm
         var targetKey = ResolveProjectKey(_snapshot, slot.ProjectPath, slot.SlotId);
         if (targetKey.Length == 0)
         {
-            _notice.Text = $"{slot.SlotId} 暂无可切换的 Direct Core 队列记录。";
+            if (!_pinned) RequestPinChange(true);
+            _notice.Text = $"槽位 {slot.ShortLabel} 尚未注册项目队列。悬停可查看状态。";
             return;
         }
         await SelectProjectAsync(targetKey);
@@ -202,28 +192,28 @@ internal sealed partial class RouterMonitorForm
 
         if (showMulti)
         {
-            var rowsToDisplay = new List<(string Name, string Task, string TaskTip, string State, Color Tone, string Elapsed, string ElapsedTip, string StateTip)>();
+            var rowsToDisplay = new List<(string Key, string Name, string Task, string TaskTip, string State, Color Tone, string Elapsed, string ElapsedTip, string StateTip)>();
 
             if (primaryActive is not null)
             {
-                rowsToDisplay.Add(BuildActiveRow(primaryActive.Name, primaryActive.View, fresh));
+                rowsToDisplay.Add(BuildActiveRow(primaryKey, primaryActive.Name, primaryActive.View, fresh));
             }
             else if (primaryRow.ValueKind == JsonValueKind.Object)
             {
                 var idleState = fresh ? (primaryWaiting > 0 ? $"排队 {primaryWaiting}" : "空闲") : "状态未确认";
                 var idleTone = fresh ? (primaryWaiting > 0 ? UiTokens.Accent : UiTokens.Muted) : UiTokens.Warning;
-                rowsToDisplay.Add((primaryName, "当前无运行中任务", primaryName, idleState, idleTone, "—", "", idleState));
+                rowsToDisplay.Add((primaryKey, primaryName, "当前无运行中任务", primaryName, idleState, idleTone, "—", "", idleState));
             }
 
             foreach (var sec in secondaryActive)
-                rowsToDisplay.Add(BuildActiveRow(sec.Name, sec.View, fresh));
+                rowsToDisplay.Add(BuildActiveRow(RouterJson.Text(sec.View, "projectKey"), sec.Name, sec.View, fresh));
 
             foreach (var qRow in secondaryQueuedOnly)
             {
                 var qName = RouterJson.Text(qRow, "name");
                 var qPend = snapshot.ProjectQueueCounts[RouterJson.Text(qRow, "key")];
                 var qState = fresh ? $"排队 {qPend}" : "状态未确认";
-                rowsToDisplay.Add((qName, "等待调度", qName, qState, fresh ? UiTokens.Accent : UiTokens.Warning, "—", "", qState));
+                rowsToDisplay.Add((RouterJson.Text(qRow, "key"), qName, "等待调度", qName, qState, fresh ? UiTokens.Accent : UiTokens.Warning, "—", "", qState));
             }
 
             var hadSelection = _active.CurrentCell is not null;
@@ -233,7 +223,8 @@ internal sealed partial class RouterMonitorForm
                 var row = _active.Rows[i < _active.RowCount ? i : _active.Rows.Add()];
                 row.Tag = item.Tone;
                 row.SetValues(RouterTaskPresentation.ProjectCaption(item.Name), item.Task, item.State, item.Elapsed);
-                row.Cells[0].ToolTipText = item.Name;
+                row.Cells[0].Tag = item.Key;
+                row.Cells[0].ToolTipText = $"筛选 {item.Name}";
                 row.Cells[1].ToolTipText = item.TaskTip;
                 row.Cells[2].ToolTipText = item.StateTip;
                 row.Cells[3].ToolTipText = item.ElapsedTip;
@@ -246,18 +237,19 @@ internal sealed partial class RouterMonitorForm
             var jobs = activeNonVerify.Count(p => RouterJson.IsHex(RouterJson.Text(p.View, "requestId"), 32));
             var windows = activeNonVerify.Length - jobs;
             var needsAttention = activeNonVerify.Any(p => RouterJson.Text(p.View, "tone") is "negative" or "failed" or "attention" or "danger");
-            _primaryProjectTag.Text = "";
+            _primaryProjectTag.Visible = false;
             _primaryHeadline.Text = !fresh ? "状态未确认"
                 : windows > 0 ? $"{jobs} 个任务 · {windows} 个窗口"
                 : jobs > 0 ? $"{jobs} 项运行中" : "等待调度";
             _primaryHeadline.Accent = RouterVisualPalette.State(!fresh ? "warning" : needsAttention ? "negative" : jobs > 0 ? "running" : "waiting");
             _primaryHeadline.Invalidate();
-            _primaryQueueBadge.Visible = false;
             _primaryLogicalHeight = Math.Clamp(54 + rowsToDisplay.Count * 28, 108, 162);
         }
         else
         {
+            _primaryProjectTag.Visible = primaryKey.Length > 0;
             _primaryProjectTag.Text = RouterTaskPresentation.ProjectCaption(primaryName);
+            SetTip(_primaryProjectTag, $"筛选 {primaryName}");
             var hasView = primaryView.ValueKind == JsonValueKind.Object;
             var hasWindow = hasView && RouterMonitorClient.HasActiveEditorWindow(primaryView);
             var hasActiveReq = hasView && RouterJson.IsHex(RouterJson.Text(primaryView, "requestId"), 32);
@@ -272,17 +264,11 @@ internal sealed partial class RouterMonitorForm
             _primaryHeadline.Accent = RouterVisualPalette.State(pTone);
             _primaryHeadline.Invalidate();
 
-            var pQueued = hasView ? RouterJson.Integer(primaryView, "queuedCount") : primaryWaiting;
-            // Visible also reflects the parent page. Populate the badge even while prewarming.
-            if (pQueued > 0) _primaryQueueBadge.Text = $"本项目排队 {pQueued}";
-            _primaryQueueBadge.Visible = fresh && pQueued > 0;
-
             var heading = hasView ? RouterTaskPresentation.Heading(RouterJson.Text(primaryView, "task")) : new("", "", "");
             _primaryTask.Text = isActive && heading.Title.Length > 0
                 ? heading.Title
                 : (fresh ? "当前无运行中任务" : "等待重新同步主工作区状态");
             _primaryTask.ForeColor = isActive ? UiTokens.TextStrong : UiTokens.TextSecondary;
-            SetTip(_primaryTask, heading.Original);
             _primaryTask.AccessibleDescription = heading.Original;
 
             _primaryElapsed.Text = isActive ? ElapsedText(primaryView, fresh) : "";
@@ -298,23 +284,25 @@ internal sealed partial class RouterMonitorForm
                 detailParts.Add("来源 " + (source.Length > 30 ? source[..30] + "…" : source));
             }
             _primaryDetail.Text = string.Join("  ·  ", detailParts);
+            SetTip(_primaryTask, JoinDetails(heading.Original, owner, progress, observation));
             SetTip(_primaryDetail, JoinDetails(owner, heading.Context, progress, observation));
 
             var showAlert = fresh && (pTone is "warning" or "negative" or "failed" or "attention" || hasWindow) && observation.Length > 0;
             _primaryAlert.Visible = showAlert;
-            _primaryAlert.Text = showAlert ? "⚠ " + observation : "";
+            _primaryAlert.Text = showAlert ? observation : "";
+            SetTip(_primaryAlert, observation);
             _primaryAlert.ForeColor = pTone is "negative" or "failed" or "attention" ? UiTokens.Negative : UiTokens.Warning;
             _primarySingle.RowStyles[2].Height = showAlert ? 20 * _popoverScale : 0;
             _primarySingle.Visible = isActive || showAlert;
-            _primaryLogicalHeight = showAlert ? 118 : isActive ? 98 : 56;
+            _primaryLogicalHeight = showAlert ? 98 : isActive ? 78 : 56;
         }
 
         SyncBodyLayout();
         FitPanel();
     }
 
-    private static (string Name, string Task, string TaskTip, string State, Color Tone, string Elapsed, string ElapsedTip, string StateTip) BuildActiveRow(
-        string name, JsonElement view, bool fresh)
+    private static (string Key, string Name, string Task, string TaskTip, string State, Color Tone, string Elapsed, string ElapsedTip, string StateTip) BuildActiveRow(
+        string key, string name, JsonElement view, bool fresh)
     {
         var heading = RouterTaskPresentation.Heading(RouterJson.Text(view, "task"));
         var state = fresh ? RouterJson.Text(view, "headline", "状态未确认") : "状态未确认";
@@ -323,6 +311,6 @@ internal sealed partial class RouterMonitorForm
         var taskTip = JoinDetails(heading.Original, RouterJson.Text(RouterJson.Field(view, "owner"), "label"));
         var stateTip = JoinDetails(state, Observation(view));
         var elapsedTip = JoinDetails(elapsed, fresh ? RouterJson.Text(view, "progressClock") : "");
-        return (name, heading.Title, taskTip, state, tone, elapsed, elapsedTip, stateTip);
+        return (key, name, heading.Title, taskTip, state, tone, elapsed, elapsedTip, stateTip);
     }
 }

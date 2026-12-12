@@ -164,15 +164,17 @@ pointer timer provides the same leave grace, outside-click and Escape dismissal
 as Codex; dialogs/dropdowns retain interaction. Only a pinned view enables
 execution controls. Data-only card refreshes do not reset window placement or
 dismiss a pinned popup. Screen placement, palette and DPI geometry reuse the bar.
-Router uses one panel. The header selects a project. The default view shows
-workspace activity, verification slots, the queue and finished history together.
-Active requests and external Editor windows have separate counts. The project
-queue uses the monitor's waiting count, since pending includes running and
-blocked work. Verification has its own queue and two recent results, with
-diagnostics in the slot drawer. Queue and history columns share the task and
-source positions. Selecting a project narrows both tables in place and enables
-the corresponding controls after pinning. Opening all history clears project,
-date and search filters without overwriting the saved date preference.
+The Router hover shows the current task and elapsed time, four verification
+slots on one line, up to two waiting tasks and three recent results. Alerts
+and unconfirmed cleanup remain visible. The project name, active project
+rows and verification slots are direct filters. Use More for other registered
+projects and All projects to return. Only registered keys select a queue.
+Hover a slot for its task, baseline, editor and unclaimed changes. Hover the
+pool label for pending and recent submissions. The queue count excludes
+running and blocked work. Editor windows are counted separately from requests.
+Details reveals sources, priority, pagination, metrics, filters and management
+controls in the same panel. Opening all history clears the project and date
+filters without overwriting the saved date preference.
 Queue pages request the visible row count and bypass background
 snapshot polling. History requests only finished requests (successful, failed or
 cancelled), excluding queued, running and cleanup-pending work before totals,
@@ -193,13 +195,11 @@ timings and resource release status. The detail dialog can copy the original JSO
 History is never used as execution or release authority. Current execution
 actions use the existing dark context-menu renderer. Filters are collapsed by
 default; full timestamps and waiting/cleanup durations remain in row hover/details.
-Wheel gestures page the table under the pointer, including hover previews;
-high-resolution partial deltas accumulate and page boundaries do not reread.
-The viewport is at most 704 by 696 logical pixels and is clamped to the
-monitor. Very small desktops use the largest quarter-step scale that fits the tables.
-Idle and disconnected hovers are shorter. Pinning retains one viewport
-for the session. On short screens, the queue heading can show the first waiting
-task beside the page controls. Empty queues yield space to history.
+Wheel gestures page the table under the pointer in Details. High-resolution
+partial deltas accumulate. At page boundaries no extra request is made.
+The standard hover is 624 by 464 logical pixels. Idle and disconnected hovers
+are shorter. Pinning retains one viewport for browsing. Small desktops use a
+quarter-step scale that fits the tables. Empty queues yield space to history.
 The bar defaults to the compact icon; the existing expand
 control reveals project/phase/elapsed metadata. Router text uses an 11-pixel
 logical body size, compact secondary labels and a 12-pixel task title, scaled
@@ -217,14 +217,18 @@ Editor active time, cleanup wait, other occupied time, and separate unmeasured
 history when present, plus cross-project slot overlap and hover/click filtering
 (`script_no_cli`) for scripts without observed Unity CLI calls, degrading
 cleanly on older monitors.
-The project picker groups normal projects and verification slots and always uses
-the registered project key. Use the desktop commands below to check the panel.
+The following CLI commands control presentation only.
 
-- `ZGSTokenBar.Cli router show --json` opens the pinned global overview.
-- `ZGSTokenBar.Cli router history --json` focuses the history table for all projects and dates.
+- `ZGSTokenBar.Cli router show --json` opens the compact global view.
+- `ZGSTokenBar.Cli router projects --json` lists registered names and keys.
+- `ZGSTokenBar.Cli router project <key> --json` selects a registered project.
+  Use `router project all` to return to all projects.
+- `ZGSTokenBar.Cli router details --json` shows details for the current scope.
+- `ZGSTokenBar.Cli router history --json` focuses results for all projects and dates.
 - `ZGSTokenBar.Cli router hide --json` closes the panel.
-- `ZGSTokenBar.Cli window inspect --json` reports the focused section in `routerPage` and returns `routerPanelBounds`,
-  `routerWorkspaceStatus`, `routerVerifyQueuedCount` and `routerRecentCount` when applicable.
+- `ZGSTokenBar.Cli window inspect --json` reports `routerPage`, `routerProjectKey`,
+  `routerDetailsVisible`, `routerPanelBounds`, `routerWorkspaceStatus`,
+  `routerVerifyQueuedCount` and the displayed `routerRecentCount`.
 
 Run the isolated transport, control and capture checks with
 `dotnet run --project tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj -c Release -- --router-module <temporary-capture-directory>`.

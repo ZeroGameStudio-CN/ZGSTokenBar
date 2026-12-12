@@ -71,14 +71,21 @@ internal static class IsolatedAcceptance
                 describe,
                 ApiJsonContext.Default.ApiResponseEnvelope));
 
-            foreach (var (action, page) in new[] { ("show", "overview"), ("history", "history"), ("hide", (string?)null) })
+            var key = new string('a', 64);
+            foreach (var (action, project, page, details) in new (string, string?, string?, bool)[]
             {
-                var sent = await client.InvokeAsync(Request("ui.router.setVisible", CliApplication.RouterParameters(action)),
+                ("show", null, "overview", false), ("project", key, "overview", false),
+                ("details", null, "overview", true), ("project", "all", "overview", false),
+                ("history", null, "history", true), ("hide", null, null, false),
+            })
+            {
+                var sent = await client.InvokeAsync(Request("ui.router.setVisible", CliApplication.RouterParameters(action, project)),
                     TimeSpan.FromSeconds(3), cancellationToken);
                 var readback = await client.InvokeAsync(Request("window.inspect"), TimeSpan.FromSeconds(3), cancellationToken);
                 var state = readback.Result?.Deserialize(ApiJsonContext.Default.WindowInspection);
-                checks.Add(new("router." + action,
-                    sent.Ok && state is not null && state.RouterPage == page && state.RouterVisible == (page is not null),
+                checks.Add(new(action == "project" && project == "all" ? "router.all" : "router." + action,
+                    sent.Ok && state is not null && state.RouterPage == page && state.RouterVisible == (page is not null)
+                    && state.RouterDetailsVisible == details && (project is null || state.RouterProjectKey == project),
                     "Isolated pipe selects and inspects Router presentation"));
             }
 
@@ -902,10 +909,13 @@ internal static class IsolatedAcceptance
             }),
         ];
 
-        private string? _routerPage;
-        public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken, bool history = false)
+        private string? _routerPage, _routerProject;
+        private bool _routerDetails;
+        public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken, bool history = false, string? projectKey = null, bool details = false)
         {
             _routerPage = visible ? history ? "history" : "overview" : null;
+            _routerProject = projectKey ?? (details ? _routerProject : "all");
+            _routerDetails = visible && (details || history);
             return ValueTask.CompletedTask;
         }
 
@@ -917,7 +927,8 @@ internal static class IsolatedAcceptance
                 true,
                 Bounds,
                 true,
-                96) { CodexImportVisible = _importVisible, RouterVisible = _routerPage is not null, RouterPage = _routerPage });
+                96) { CodexImportVisible = _importVisible, RouterVisible = _routerPage is not null, RouterPage = _routerPage,
+                    RouterProjectKey = _routerProject, RouterDetailsVisible = _routerDetails });
 
         public ValueTask OpenCodexImportsAsync(CancellationToken cancellationToken)
         {

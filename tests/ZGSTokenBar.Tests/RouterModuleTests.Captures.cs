@@ -185,9 +185,8 @@ internal static partial class RouterModuleTests
 
             var tabButtons = AllControls(form).OfType<RouterButton>().Where(button => button.AccessibleName?.StartsWith("切换视图 ") == true).ToArray();
             Check(tabButtons.Length == 0, "Workspace and history share a surface without navigation tabs");
-            var projectPicker = AllControls(form).OfType<RouterCombo>().Single(combo => combo.AccessibleName == "项目筛选");
-            Check(projectPicker.Items.Count >= 3 && projectPicker.Items[0]!.ToString()!.StartsWith("全部项目", StringComparison.Ordinal),
-                "The shared header offers one unified project dropdown with All Projects first");
+            Check(!AllControls(form).OfType<RouterCombo>().Any(c => c.AccessibleName == "项目筛选")
+                && form.BuildProjectMenu().Items.Count >= 2, "Registered projects remain available without a persistent dropdown");
 
             Pump(form.SelectProjectAsync(new string('e', 64)));
             System.Windows.Forms.Application.DoEvents();
@@ -331,6 +330,7 @@ internal static partial class RouterModuleTests
             AdvertiseVerifyOverview = true,
             QueuePriorities = true,
             RespectDayFilter = true,
+            QueueTaskSamples = ["主界面字体图集校验", "背包排序规则回归", "移动端布局检查"],
             HistoryTaskSamples =
             [
                 "ZOS-1324 移动端底部栏适配 · EditMode",
@@ -511,15 +511,10 @@ internal static partial class RouterModuleTests
             System.Windows.Forms.Application.DoEvents();
             Save(form, Path.Combine(directory, "router-overview-144.png"));
 
-            var board = AllControls(form).OfType<RouterVerifyBoard>().Single();
-            board.ToggleSlot("POB_Verify_02");
+            Pump(form.SetDetailsAsync(true));
             form.PerformLayout();
             System.Windows.Forms.Application.DoEvents();
-            Save(form, Path.Combine(directory, "router-overview-expanded-144.png"));
-
-            board.ToggleSlot("POB_Verify_02");
-            form.PerformLayout();
-            System.Windows.Forms.Application.DoEvents();
+            Save(form, Path.Combine(directory, "router-detail-144.png"));
             var detailsControls = AllControls(form).ToArray();
             var todayBtn = detailsControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
             var metricsStrip = detailsControls.OfType<RouterHistoryMetricsStrip>().Single();
@@ -535,6 +530,10 @@ internal static partial class RouterModuleTests
             Pump(form.OpenAllHistoryAsync());
             form.PerformLayout();
             Save(form, Path.Combine(directory, "router-all-history-144.png"));
+            Pump(form.SetDetailsAsync(false));
+            Pump(form.SelectProjectAsync(Fixture.Project));
+            form.PerformLayout();
+            Save(form, Path.Combine(directory, "router-project-144.png"));
             form.Close();
         }
 

@@ -332,6 +332,7 @@ internal sealed partial class QuotaApplicationContext
                 SettingsFontsMatchLayout = _settingsDialog?.FontsMatchLayout,
                 RouterVisible = _routerModule.Visible,
                 RouterPage = _routerModule.Page,
+                RouterDetailsVisible = _routerModule.DetailsVisible,
                 RouterWorkspaceStatus = _routerModule.WorkspaceStatus,
                 RouterVerifyQueuedCount = _routerModule.VerifyQueueCount,
                 RouterRecentCount = _routerModule.RecentCount,
@@ -495,8 +496,8 @@ internal sealed partial class QuotaApplicationContext
         catch (CockpitAccountsException error) { throw new HostCommandException(error.Code, error.Message); }
     }
 
-    public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken, bool history = false) =>
-        new(InvokeOnUiAsync(() => _routerModule.SetVisibleAsync(visible, history), cancellationToken).Unwrap());
+    public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken, bool history = false, string? projectKey = null, bool details = false) =>
+        new(InvokeOnUiAsync(() => _routerModule.SetVisibleAsync(visible, history, projectKey, details), cancellationToken).Unwrap());
 
     public ValueTask RequestExitAsync(CancellationToken cancellationToken) =>
         new(InvokeOnUiAsync(

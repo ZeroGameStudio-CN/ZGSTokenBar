@@ -30,7 +30,7 @@ internal static class RouterVisualGeometry
         ? control.Font.Size / LogicalFontPixels : control.Font.SizeInPoints * 96 / 72 / LogicalFontPixels);
 }
 
-internal enum RouterButtonKind { Quiet, Primary }
+internal enum RouterButtonKind { Quiet, Primary, Link }
 internal enum RouterButtonIcon { None, Refresh, Pin, Close, Previous, Next, Top, Up, Down, More, Filter, Export }
 
 internal sealed class RouterButton : Button
@@ -74,7 +74,7 @@ internal sealed class RouterButton : Button
             : emphasized ? RouterVisualPalette.Mix(surface, accent, .14f) : surface;
         var ink = !Enabled ? Color.FromArgb(104, 117, 135)
             : _selected ? UiTokens.TextStrong
-            : Kind == RouterButtonKind.Primary ? accent
+            : Kind is RouterButtonKind.Primary or RouterButtonKind.Link ? accent
             : _hovered ? UiTokens.TextStrong : Palette.Text;
         using var shape = RouterVisualGeometry.Rounded(new RectangleF(.5f, .5f, Width - 1, Height - 1), 6 * s);
         using var background = new SolidBrush(fill); g.FillPath(background, shape);
@@ -173,26 +173,27 @@ internal sealed class RouterSurface : Panel
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal bool Input { get; set; }
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal bool EmphasizedBorder { get; set; }
-    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal bool Featured { get; set; }
     internal Color Fill => Input ? Palette.ElevatedRow
-        : Featured ? RouterVisualPalette.Mix(Palette.Surface, Palette.Accent, .035f) : Palette.Surface;
+        : Featured ? RouterVisualPalette.Mix(Palette.Surface, Palette.Accent, .035f) : Palette.Background;
 
     internal RouterSurface() { DoubleBuffered = true; }
     internal static RouterSurface Section(string title, bool featured = false) => new()
     {
         Dock = DockStyle.Fill, Margin = new(0, 0, 0, 9), Padding = new(11, 7, 11, 8),
-        EmphasizedBorder = true, Featured = featured, AccessibleName = title, AccessibleRole = AccessibleRole.Grouping,
+        Featured = featured, AccessibleName = title, AccessibleRole = AccessibleRole.Grouping,
     };
     protected override void OnPaintBackground(PaintEventArgs e)
     {
         e.Graphics.Clear(Parent?.BackColor ?? Palette.Background);
-        // Sections share a calibrated card shell with calm subtle borders so cards float cleanly over the canvas.
-        var border = Featured ? Palette.Accent.WithAlpha(78)
-            : EmphasizedBorder ? Palette.SubtleBorder : Palette.Border;
-        UiPaint.CardShell(e.Graphics, new RectangleF(.5f, .5f, Width - 1, Height - 1), Fill, border,
-            UiTokens.RadiusCard * RouterVisualGeometry.Scale(this));
+        if (Featured || Input)
+        {
+            UiPaint.CardShell(e.Graphics, new RectangleF(.5f, .5f, Width - 1, Height - 1), Fill,
+                Featured ? Palette.Accent.WithAlpha(58) : Palette.SubtleBorder, UiTokens.RadiusCard * RouterVisualGeometry.Scale(this));
+            return;
+        }
+        using var hairline = new Pen(Palette.SubtleBorder);
+        e.Graphics.DrawLine(hairline, Padding.Left, 0, Width - Padding.Right, 0);
     }
 }
 
@@ -224,7 +225,7 @@ internal sealed class RouterGrid : DataGridView
         cells.SelectionBackColor = RouterVisualPalette.Mix(surface, palette.Accent, .15f);
         cells.SelectionForeColor = UiTokens.TextStrong;
         cells.Padding = new Padding((int)(6 * scale), 0, (int)(6 * scale), 0);
-        AlternatingRowsDefaultCellStyle.BackColor = RouterVisualPalette.Mix(surface, Color.White, .018f);
+        RowsDefaultCellStyle.BackColor = AlternatingRowsDefaultCellStyle.BackColor = surface;
         RowTemplate.Height = (int)Math.Round(UiTokens.RowHeight * scale);
         foreach (DataGridViewRow row in Rows) row.Height = RowTemplate.Height;
         Invalidate();

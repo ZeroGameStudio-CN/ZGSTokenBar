@@ -36,18 +36,6 @@ internal sealed record RouterVerifySlotView(
     IReadOnlyList<string> DirtySample,
     RouterVerifySubmissionView? ActiveSubmission);
 
-internal sealed record RouterRecentItem(string Title, string TagText, Color TagColor, string Tooltip);
-
-internal sealed record RouterSlotDrawerFields(
-    string LeftKey,
-    string LeftValue,
-    string RightKey,
-    string RightValue,
-    string DetailKey,
-    string DetailValue,
-    Color DetailColor,
-    string FooterText);
-
 internal sealed record RouterVerifyOverviewModel(
     bool Available,
     int? DaemonPid,
@@ -242,34 +230,6 @@ internal sealed record RouterVerifyOverviewModel(
         return string.IsNullOrEmpty(leaf) ? path : leaf;
     }
 
-    internal static string SlotCaption(RouterVerifySlotView slot) => slot.State switch
-    {
-        "leased" when slot.ActiveSubmission is { } sub =>
-            sub.Phase is "verifying" or "committing" or "fast_rebasing"
-                ? sub.DisplayName : $"{PhaseDisplay(sub.Phase)} · {sub.DisplayName}",
-        "leased" => slot.LeaseOwnerLabel.Length > 0 ? slot.LeaseOwnerLabel : "已分配，等待任务信息",
-        "reclaiming" => "正在释放工作区",
-        "dirty_blocked" when slot.DirtySample.Count > 0 =>
-            $"{Math.Max(slot.PendingCount, slot.DirtySample.Count)} 项未清 · {PathLeaf(slot.DirtySample[0])}",
-        "dirty_blocked" => slot.PendingCount > 0 ? $"{slot.PendingCount} 项未清改动" : "存在未预期改动",
-        "clean" when IsStandby(slot) => "按需启动 Editor",
-        "clean" => ModeDisplay(slot.EditorModeActive.Length > 0 ? slot.EditorModeActive : slot.EditorMode),
-        "offline" => slot.LastError.Length > 0 ? slot.LastError : "无法连接 Editor",
-        _ => slot.State,
-    };
-
-    internal static (string Text, Color Color) SlotRightMetric(RouterVerifySlotView slot, DateTimeOffset now)
-    {
-        if (slot.ActiveSubmission is { } sub)
-        {
-            var elapsed = FormatElapsed(sub.StartedAt, now);
-            if (elapsed.Length > 0) return (elapsed, UiTokens.Info);
-        }
-        if (slot.LoadedChangeset is { } cs)
-            return ($"cs:{cs.ToString(CultureInfo.InvariantCulture)}", UiTokens.Muted);
-        return ("—", UiTokens.Muted);
-    }
-
     internal static string EditorLine(RouterVerifySlotView slot)
     {
         if (slot.EditorPid is { } pid)
@@ -281,108 +241,13 @@ internal sealed record RouterVerifyOverviewModel(
         return slot.EditorMode == "on_demand_gui" ? "按需待机（未启动）" : "未运行";
     }
 
-    internal static RouterSlotDrawerFields SlotDrawerFields(RouterVerifySlotView slot, DateTimeOffset now)
-    {
-        var csText = slot.LoadedChangeset is { } cs ? "cs:" + cs.ToString(CultureInfo.InvariantCulture) : "—";
-        var leftVal = $"{csText}  ·  {slot.PendingCount} 项改动";
-        var rightVal = $"{ModeDisplay(slot.EditorMode)}  ·  {EditorLine(slot)}";
-
-        string detailKey;
-        string detailVal;
-        Color detailColor;
-        string footer;
-
-        if (slot.ActiveSubmission is { } sub)
-        {
-            var parts = new List<string> { PhaseDisplay(sub.Phase), $"{sub.FileCount} 文件" };
-            var elapsed = FormatElapsed(sub.StartedAt, now);
-            if (elapsed.Length > 0) parts.Add("耗时 " + elapsed);
-            if (slot.LeaseOwnerLabel.Length > 0)
-            {
-                var suffix = " · " + sub.DisplayName;
-                var owner = slot.LeaseOwnerLabel;
-                if (owner.EndsWith(suffix, StringComparison.Ordinal)) owner = owner[..^suffix.Length];
-                if (owner.Length > 0 && owner != sub.DisplayName) parts.Add(owner);
-            }
-            detailKey = "任务";
-            detailVal = $"{sub.DisplayName}（{string.Join(" · ", parts)}）";
-            detailColor = UiTokens.TextStrong;
-            footer = slot.LastError.Length > 0 ? "备注：" + slot.LastError : slot.SlotId;
-        }
-        else if (slot.DirtySample.Count > 0)
-        {
-            var sample = string.Join("，", slot.DirtySample.Take(4).Select(PathLeaf));
-            var suffix = slot.PendingCount > slot.DirtySample.Count ? $" 等 {slot.PendingCount} 项" : "";
-            detailKey = "未清";
-            detailVal = $"{sample}{suffix}";
-            detailColor = UiTokens.Warning;
-            footer = slot.LastError.Length > 0 ? slot.LastError : slot.SlotId;
-        }
-        else
-        {
-            detailKey = slot.LastError.Length > 0 ? "备注" : "目录";
-            detailVal = slot.LastError.Length > 0
-                ? slot.LastError
-                : (slot.ProjectPath.Length > 0 ? slot.ProjectPath : StateDisplay(slot));
-            detailColor = slot.LastError.Length > 0 ? UiTokens.Warning : UiTokens.TextSecondary;
-            footer = $"{slot.SlotId}  ·  {StateDisplay(slot)}";
-        }
-
-        return new("基线", leftVal, "运行", rightVal, detailKey, detailVal, detailColor, footer);
-    }
-
-    internal static RouterRecentItem ToRecentItem(RouterVerifySubmissionView sub)
-    {
-        var isOk = sub.Phase == "completed";
-        var isCancelled = sub.Phase == "cancelled";
-        var icon = isOk ? "✓" : isCancelled ? "–" : "✗";
-        string tagText;
-        Color tagColor;
-        if (isOk)
-        {
-            if (sub.LandedChangeset is { } cs)
-            {
-                tagText = $"cs:{cs.ToString(CultureInfo.InvariantCulture)}";
-                tagColor = UiTokens.Positive;
-            }
-            else
-            {
-                tagText = "仅验证";
-                tagColor = UiTokens.Info;
-            }
-        }
-        else
-        {
-            tagText = PhaseDisplay(sub.Phase);
-            tagColor = isCancelled ? UiTokens.Muted : UiTokens.Negative;
-        }
-        var slotTag = sub.SlotId.Length > 0 ? ShortSlotName(sub.SlotId) : "";
-        var duration = sub.StartedAt is { } s && sub.FinishedAt is { } f && f >= s
-            ? FormatDuration((int)Math.Round(f - s))
-            : "—";
-        var tipLines = new List<string>
-        {
-            $"{icon} {sub.DisplayName}",
-            $"状态：{PhaseDisplay(sub.Phase)}  ·  {sub.FileCount} 文件{(slotTag.Length > 0 ? $"  ·  槽位 {sub.SlotId}" : "")}",
-        };
-        if (sub.BaseChangeset is { } bcs || sub.LandedChangeset is { } lcs)
-        {
-            var basePart = sub.BaseChangeset is { } b ? $"cs:{b}" : "—";
-            var landPart = sub.LandedChangeset is { } l ? $"cs:{l}" : "未签入";
-            tipLines.Add($"变更集：{basePart} → {landPart}");
-        }
-        if (duration != "—") tipLines.Add($"耗时：{duration}");
-        if (sub.Error.Length > 0) tipLines.Add($"原因：{sub.Error}");
-        return new(sub.DisplayName, tagText, tagColor, string.Join(Environment.NewLine, tipLines));
-    }
-
     internal static string SlotTooltip(RouterVerifySlotView slot, DateTimeOffset? now = null)
     {
         var clock = now ?? DateTimeOffset.UtcNow;
         var lines = new List<string>
         {
             $"{slot.SlotId}  ·  {ModeDisplay(slot.EditorMode)}  ·  {StateDisplay(slot)}",
-            $"基线 {(slot.LoadedChangeset is { } cs ? "cs:" + cs.ToString(CultureInfo.InvariantCulture) : "—")}  ·  {slot.PendingCount} pending",
+            $"基线 {(slot.LoadedChangeset is { } cs ? "cs:" + cs.ToString(CultureInfo.InvariantCulture) : "—")}  ·  {slot.PendingCount} 项改动",
         };
         if (slot.ActiveSubmission is { } sub)
         {
@@ -402,7 +267,7 @@ internal sealed record RouterVerifyOverviewModel(
             lines.Add("未清变更样例：" + string.Join("，", slot.DirtySample.Select(PathLeaf)));
         if (slot.LastError.Length > 0)
             lines.Add("备注：" + slot.LastError);
-        lines.Add("点击就地展开/收起槽位详情");
+        lines.Add("点击查看此槽位的排队和历史");
         return string.Join(Environment.NewLine, lines);
     }
 
