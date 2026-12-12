@@ -144,6 +144,8 @@ public sealed record WindowInspection(
     public bool RouterVisible { get; init; }
     public string? RouterPage { get; init; }
     public bool RouterDetailsVisible { get; init; }
+    public string? RouterTimingSummary { get; init; }
+    public string? RouterSelectedSlot { get; init; }
     public string? RouterWorkspaceStatus { get; init; }
     public int? RouterVerifyQueuedCount { get; init; }
     public int? RouterRecentCount { get; init; }

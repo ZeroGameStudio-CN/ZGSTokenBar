@@ -129,6 +129,11 @@ internal sealed class RouterHistoryMetricsStrip : Control
     private RouterDailyThroughput _data = new(0, 0, 0, null, "", "");
     private RouterVisualPalette _palette = new(UiTokens.CardSurface);
     private bool _compact;
+    private bool _preview;
+    private IReadOnlyList<MonitorKpiItem> _shares = [];
+    private (double Cleanup, double Other, double Unknown) _timingParts;
+    internal string TimingSummary { get; private set; } = "";
+    internal string ShareSummary { get; private set; } = "";
     private RectangleF _warningBadgeBounds;
     private bool _warningBadgeHovered;
     private Point? _lastMouseLocation;
@@ -142,7 +147,7 @@ internal sealed class RouterHistoryMetricsStrip : Control
 
     internal RectangleF WarningBadgeBounds => _warningBadgeBounds;
 
-    internal int DesiredLogicalHeight => _data.HasDurations
+    internal int DesiredLogicalHeight => _preview ? (_shares.Count > 0 ? 38 : 0) : _data.HasDurations
         ? (_compact ? 28 : 55)
         : (_data.TotalProcessed > 0 || _data.HasAnyHistory ? 28 : 0);
 
@@ -161,10 +166,63 @@ internal sealed class RouterHistoryMetricsStrip : Control
         if (_data.ZeroEditorScriptCount > 0) ZeroEditorScriptsClicked?.Invoke(this, EventArgs.Empty);
     }
 
+    internal void SetPreview(bool preview)
+    {
+        if (_preview == preview) return;
+        _preview = preview;
+        _warningBadgeBounds = RectangleF.Empty;
+        _warningBadgeHovered = false;
+        Invalidate();
+    }
+
+    private void UpdateTimingSummary(RouterDailyThroughput data)
+    {
+        _shares = [];
+        TimingSummary = ShareSummary = "";
+        var total = data.TotalOccupiedSeconds;
+        if (!data.HasDurations || !double.IsFinite(total) || total <= 0) return;
+        var average = data.AverageTaskOccupiedSeconds is { } avg
+            ? $"    均占 {RouterTaskPresentation.FormatSlotDuration(avg)}" : "";
+        var parallel = data.SlotDetails?.SavedTime is { Length: > 0 } saved ? $"    并行省 {saved}" : "";
+        TimingSummary = $"总占用 {RouterTaskPresentation.FormatSlotDuration(total)}{average}{parallel}";
+
+        var (cleanup, other) = RouterTaskPresentation.SplitOverhead(data.TotalRouterOverheadSeconds, data.TotalCleanupSeconds);
+        other += data.TotalNonEditorScriptSeconds;
+        var editor = data.TotalEditorActiveSeconds;
+        // Old or partial journals may account for only part of the occupied interval.
+        var known = editor + cleanup + other;
+        var unknown = Math.Max(data.TotalUnmeasuredSeconds, total - known);
+        if (known + unknown > total + .05) return;
+
+        _timingParts = (cleanup, other, unknown);
+        // Allocate tenths by the largest remainder so the displayed shares sum to 100%.
+        var parts = new[] { editor, cleanup, other, unknown };
+        var units = parts.Select(value => value * 1000 / (known + unknown)).ToArray();
+        var rounded = units.Select(value => (int)Math.Floor(value)).ToArray();
+        foreach (var index in Enumerable.Range(0, parts.Length)
+            .OrderByDescending(i => units[i] - rounded[i]).Take(1000 - rounded.Sum()))
+            rounded[index]++;
+        var items = new List<MonitorKpiItem>(4);
+        void Add(int index, string label, Color color)
+        {
+            var value = parts[index];
+            var percent = value > 0 && rounded[index] == 0 ? "<0.1%"
+                : (rounded[index] / 10d).ToString("0.#", CultureInfo.InvariantCulture) + "%";
+            items.Add(new(label, RouterTaskPresentation.FormatSlotDuration(value), color, percent, UiTokens.TextSecondary));
+        }
+        if (data.MeasuredCount > 0 || editor > 0) Add(0, "执行", UiTokens.Positive);
+        if (data.MeasuredCount > 0 || cleanup > 0) Add(1, "清理", UiTokens.Warning);
+        if (data.MeasuredCount > 0 || other > 0) Add(2, "其他", UiPalette.Indigo300);
+        if (unknown > .05 || rounded[3] > 0) Add(3, "未拆分", UiTokens.Muted);
+        _shares = items;
+        ShareSummary = string.Join(" · ", items.Select(item => $"{item.Label} {item.Value} {item.Suffix}"));
+    }
+
     internal void Update(RouterDailyThroughput data, bool compact, string accessibleDescription)
     {
         _data = data;
         _compact = compact;
+        UpdateTimingSummary(data);
         if (data.ZeroEditorScriptCount <= 0)
         {
             _warningBadgeBounds = RectangleF.Empty;
@@ -257,19 +315,32 @@ internal sealed class RouterHistoryMetricsStrip : Control
         var s = RouterVisualGeometry.Scale(this);
         var previousBadgeBounds = _warningBadgeBounds;
         _warningBadgeBounds = RectangleF.Empty;
-        MonitorStripPaint.DrawInsetCard(g, this, _palette, s);
+        if (_preview)
+        {
+            g.Clear(Parent?.BackColor ?? _palette.Surface);
+            UiPaint.PrepareQuality(g);
+        }
+        else MonitorStripPaint.DrawInsetCard(g, this, _palette, s);
         if (DesiredLogicalHeight == 0 || Width <= 24 || Height <= 10)
         {
             SyncBadgeHoverAfterPaint(previousBadgeBounds);
             return;
         }
 
-        var padX = 10f * s;
+        var padX = (_preview ? 2f : 10f) * s;
         var left = padX;
         var right = Width - padX;
         using var labelFont = new Font(Font.FontFamily, 10f * s, FontStyle.Regular, GraphicsUnit.Pixel);
         using var valueFont = new Font(Font.FontFamily, 10.5f * s, FontStyle.Bold, GraphicsUnit.Pixel);
         using var captionFont = new Font(Font.FontFamily, 9.8f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+
+        if (_preview)
+        {
+            var (clean, rest, remainder) = _timingParts;
+            MonitorStripPaint.DrawKpiItems(g, left, right, 0, 21f * s, _shares, labelFont, valueFont, captionFont, s);
+            DrawSlotBar(g, left, right, s, clean, rest, remainder);
+            return;
+        }
 
         var isSingleDay = _data.RangeKind != RouterHistoryRangeKind.All;
         var dayLabel = _data.RangeKind == RouterHistoryRangeKind.Today

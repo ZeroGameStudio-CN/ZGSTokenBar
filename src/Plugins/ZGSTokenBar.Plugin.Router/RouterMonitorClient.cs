@@ -63,7 +63,7 @@ public sealed partial class RouterMonitorClient : IDisposable
     }
 
     public async Task<RouterSnapshot> SnapshotAsync(string? projectKey = null, CancellationToken cancellationToken = default,
-        bool aggregateQueuedCount = false)
+        bool aggregateQueuedCount = false, string? includeProjectKey = null)
     {
         var health = await ReadAsync("health", cancellationToken).ConfigureAwait(false);
         if (RouterJson.Integer(health, "apiVersion") != 1 || RouterJson.Text(health, "instanceId").Length != 32)
@@ -74,7 +74,7 @@ public sealed partial class RouterMonitorClient : IDisposable
             throw new InvalidDataException("Invalid project catalog.");
         _allCatalog = new(projects, DateTimeOffset.UtcNow);
         if (projectKey == AllProjects)
-            return await AllSnapshotAsync(RouterJson.Text(health, "instanceId"), projects, supportsVerify, cancellationToken).ConfigureAwait(false);
+            return await AllSnapshotAsync(RouterJson.Text(health, "instanceId"), projects, supportsVerify, cancellationToken, includeProjectKey).ConfigureAwait(false);
         var selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Text(row, "key") == projectKey);
         if (selected.ValueKind == JsonValueKind.Undefined)
             selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Integer(row, "pending") > 0);
@@ -269,7 +269,16 @@ public sealed record RouterActiveProject(string Name, JsonElement View);
 public sealed record RouterSnapshot(string InstanceId, string ProjectKey, JsonElement Projects, JsonElement View, DateTimeOffset ReceivedAt)
 {
     public int QueuedCount { get; init; } = RouterJson.Integer(View, "queuedCount");
-    public IReadOnlyDictionary<string, int> ProjectQueueCounts { get; init; } = new Dictionary<string, int>();
+    // Only observations from this one poll may be reused to select a project.
+    public IReadOnlyDictionary<string, JsonElement> ProjectViews { get; init; } = new Dictionary<string, JsonElement>();
+    public int WaitingFor(string key) => ProjectViews.TryGetValue(key, out var row) ? RouterJson.Integer(row, "queuedCount") : 0;
+
+    public RouterSnapshot? ForProject(string key)
+    {
+        if (key == ProjectKey) return this;
+        if (!ProjectViews.TryGetValue(key, out var row) || RouterJson.Text(row, "projectKey") != key) return null;
+        return this with { ProjectKey = key, View = row, QueuedCount = RouterJson.Integer(row, "queuedCount") };
+    }
     public double? QueueObservedAt { get; init; }
     public IReadOnlyList<RouterActiveProject> ActiveProjects { get; init; } = [];
     public bool SupportsVerifyOverview { get; init; }

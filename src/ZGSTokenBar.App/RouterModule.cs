@@ -23,6 +23,8 @@ internal sealed class RouterModule : IDisposable
     public event EventHandler<string>? HistoryScopeChanged;
     internal string HistoryScopePreference => _historyScopePreference;
     public bool Visible => _window is { Visible: true, IsDisposed: false };
+    internal string? TimingSummary => Visible ? _window!.TimingSummary : null;
+    internal string? SelectedSlot => Visible ? _window!.SelectedSlot : null;
     internal bool DetailsVisible => Visible && _window!.DetailsVisible;
     internal string? Page => !Visible ? null : _window!.HistoryFocused ? "history" : "overview";
     internal string? WorkspaceStatus => Visible ? _window!.WorkspaceStatus : null;
@@ -120,7 +122,6 @@ internal sealed class RouterModule : IDisposable
             throw new HostCommandException("router_unavailable", "The Router panel could not be opened.");
         if (projectKey is not null)
         {
-            if (window.DetailsVisible) await window.SetDetailsAsync(false);
             await window.SelectProjectAsync(projectKey);
             if (window.Snapshot?.ProjectKey != projectKey)
                 throw new HostCommandException("router_project_unavailable", "Project is unavailable. Refresh router projects.");

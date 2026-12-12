@@ -212,9 +212,10 @@ internal static partial class RouterModuleTests
         Check(Equals(active.Rows[0].Cells["elapsed"].Value, "用时 —") && form.FreshnessText.Contains("未确认"),
             "Stale observations cannot present cached values as live clocks");
         Pump(form.SelectProjectAsync(Fixture.Project));
-        Check(form.Snapshot?.ProjectKey == Fixture.Project && !active.Visible
-            && AllControls(form).OfType<System.Windows.Forms.Label>().Any(label => label.Visible && label.Text == "用时 1:25"),
-            "A project filter restores the original exact-project route and clock");
+        Check(form.Snapshot?.ProjectKey == Fixture.Project && active.Visible
+            && active.RowCount == 2 && Equals(active.Rows[0].Cells["elapsed"].Value, "用时 1:25")
+            && Equals(active.Rows[0].Cells["project"]!.Tag, Fixture.Project),
+            "Project filters keep the live workspace list and the selected request binding");
     }
 
     private static void AllProjectSnapshotSkipsKnownIdleViews()

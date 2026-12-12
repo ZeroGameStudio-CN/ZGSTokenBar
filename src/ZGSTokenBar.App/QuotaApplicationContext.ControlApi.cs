@@ -333,6 +333,8 @@ internal sealed partial class QuotaApplicationContext
                 RouterVisible = _routerModule.Visible,
                 RouterPage = _routerModule.Page,
                 RouterDetailsVisible = _routerModule.DetailsVisible,
+                RouterTimingSummary = _routerModule.TimingSummary,
+                RouterSelectedSlot = _routerModule.SelectedSlot,
                 RouterWorkspaceStatus = _routerModule.WorkspaceStatus,
                 RouterVerifyQueuedCount = _routerModule.VerifyQueueCount,
                 RouterRecentCount = _routerModule.RecentCount,

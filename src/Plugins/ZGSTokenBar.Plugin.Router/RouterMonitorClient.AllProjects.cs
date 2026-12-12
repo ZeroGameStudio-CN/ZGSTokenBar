@@ -28,11 +28,12 @@ public sealed partial class RouterMonitorClient
         RouterJson.Number(row, "recorded") is null or > 0
         || RouterJson.Number(row, "pending") is null or > 0;
 
-    private async Task<RouterSnapshot> AllSnapshotAsync(string instance, JsonElement projects, bool supportsVerify, CancellationToken token)
+    private async Task<RouterSnapshot> AllSnapshotAsync(string instance, JsonElement projects, bool supportsVerify, CancellationToken token, string? includeProjectKey)
     {
         // This poll's project catalog already covers idle direct queues. Keep
         // individual reads for work, handoff, active external windows, and incomplete catalog metadata.
-        var projectsToRead = projects.EnumerateArray().Where(ProjectNeedsViewRead).ToArray();
+        var projectsToRead = projects.EnumerateArray().Where(row => ProjectNeedsViewRead(row)
+            || (includeProjectKey is not null && RouterJson.Text(row, "key") == includeProjectKey)).ToArray();
         using var verifyCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         var viewsTask = MapProjectsAsync(projectsToRead, async row =>
             (Project: row, View: await ProjectViewAsync(RouterJson.Text(row, "key"), token).ConfigureAwait(false)), token);
@@ -55,10 +56,10 @@ public sealed partial class RouterMonitorClient
             .OrderBy(row => RouterJson.Text(row.Project, "name"), StringComparer.OrdinalIgnoreCase)
             .ThenBy(row => RouterJson.Text(row.Project, "key"), StringComparer.Ordinal)
             .Select(row => new RouterActiveProject(RouterJson.Text(row.Project, "name"), row.View)).ToArray();
-        var queues = new Dictionary<string, int>(StringComparer.Ordinal);
+        var observedViews = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (var row in views)
-            queues[RouterJson.Text(row.Project, "key")] = RouterJson.Integer(row.View, "queuedCount");
-        var queued = queues.Values.Sum();
+            observedViews[RouterJson.Text(row.Project, "key")] = row.View;
+        var queued = observedViews.Values.Sum(row => RouterJson.Integer(row, "queuedCount"));
         var observed = views.Select(row => RouterJson.Number(row.View, "observedAt")).DefaultIfEmpty(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d).Min();
         var tones = views.Select(row => RouterJson.Text(row.View, "tone")).ToArray();
         var tone = tones.Any(value => value is "negative" or "failed" or "attention" or "danger") ? "negative"
@@ -76,9 +77,10 @@ public sealed partial class RouterMonitorClient
             ["headline"] = headline,
             ["tone"] = tone, ["requestId"] = "",
         });
+        observedViews[AllProjects] = view;
         return new(instance, AllProjects, projects, view, DateTimeOffset.UtcNow)
         {
-            QueuedCount = queued, ProjectQueueCounts = queues, QueueObservedAt = observed, ActiveProjects = active,
+            QueuedCount = queued, ProjectViews = observedViews, QueueObservedAt = observed, ActiveProjects = active,
             SupportsVerifyOverview = supportsVerify, VerifyOverview = verify,
         };
     }

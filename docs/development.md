@@ -164,11 +164,19 @@ pointer timer provides the same leave grace, outside-click and Escape dismissal
 as Codex; dialogs/dropdowns retain interaction. Only a pinned view enables
 execution controls. Data-only card refreshes do not reset window placement or
 dismiss a pinned popup. Screen placement, palette and DPI geometry reuse the bar.
-The Router hover shows the current task and elapsed time, four verification
-slots on one line, up to two waiting tasks and three recent results. Alerts
-and unconfirmed cleanup remain visible. The project name, active project
-rows and verification slots are direct filters. Use More for other registered
-projects and All projects to return. Only registered keys select a queue.
+The Router hover shows the current task, four verification slots, up to two
+queued tasks and three results with submission times and occupied durations.
+The workspace and verification strip stay live across filter changes. Click
+a project name, workspace row label or slot to filter the queue and history.
+Click the same target or the filter chip to clear it. More lists all registered
+projects. Filter changes use exact keys and reuse fresh views from the same
+observation. An idle project omitted from the poll is read on demand.
+The history heading shows the selected scope's total and average occupied time,
+plus overlapping time saved when available. The bar splits occupancy into Editor
+execution, cleanup, other activity and unmeasured time. Cleanup is included
+in Router overhead and is subtracted before drawing other activity. Shares use
+the occupied total and are rounded to tenths by largest remainder. Missing
+timing evidence does not become a zero-duration execution.
 Hover a slot for its task, baseline, editor and unclaimed changes. Hover the
 pool label for pending and recent submissions. The queue count excludes
 running and blocked work. Editor windows are counted separately from requests.
@@ -197,7 +205,7 @@ actions use the existing dark context-menu renderer. Filters are collapsed by
 default; full timestamps and waiting/cleanup durations remain in row hover/details.
 Wheel gestures page the table under the pointer in Details. High-resolution
 partial deltas accumulate. At page boundaries no extra request is made.
-The standard hover is 624 by 464 logical pixels. Idle and disconnected hovers
+The standard hover is 624 by 532 logical pixels. Idle and disconnected hovers
 are shorter. Pinning retains one viewport for browsing. Small desktops use a
 quarter-step scale that fits the tables. Empty queues yield space to history.
 The bar defaults to the compact icon; the existing expand
@@ -228,7 +236,9 @@ The following CLI commands control presentation only.
 - `ZGSTokenBar.Cli router hide --json` closes the panel.
 - `ZGSTokenBar.Cli window inspect --json` reports `routerPage`, `routerProjectKey`,
   `routerDetailsVisible`, `routerPanelBounds`, `routerWorkspaceStatus`,
-  `routerVerifyQueuedCount` and the displayed `routerRecentCount`.
+  `routerVerifyQueuedCount`, `routerSelectedSlot`, the scoped `routerTimingSummary`
+  and the displayed `routerRecentCount`. Selecting a project from the CLI is
+  idempotent and keeps the current detail level.
 
 Run the isolated transport, control and capture checks with
 `dotnet run --project tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj -c Release -- --router-module <temporary-capture-directory>`.

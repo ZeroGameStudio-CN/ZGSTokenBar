@@ -28,7 +28,7 @@ internal sealed partial class RouterMonitorForm
         // Section A: Primary Workspace card
         _primaryProjectTag = Button("", async () =>
         {
-            if (_primaryProjectKey.Length > 0) await SelectProjectAsync(_primaryProjectKey);
+            if (_primaryProjectKey.Length > 0) await ToggleProjectAsync(_primaryProjectKey);
         });
         _primaryProjectTag.AccessibleName = "筛选主工作区";
         _primaryProjectTag.Kind = RouterButtonKind.Link;
@@ -65,7 +65,7 @@ internal sealed partial class RouterMonitorForm
         _active.CellClick += async (_, e) =>
         {
             if (e.RowIndex >= 0 && e.ColumnIndex == 0 && _active.Rows[e.RowIndex].Cells[0].Tag is string key)
-                await SelectProjectAsync(key);
+                await ToggleProjectAsync(key);
         };
         _active.CellMouseEnter += (_, e) => _active.Cursor = e.RowIndex >= 0 && e.ColumnIndex == 0
             ? Cursors.Hand : Cursors.Default;
@@ -122,7 +122,7 @@ internal sealed partial class RouterMonitorForm
             _notice.Text = $"槽位 {slot.ShortLabel} 尚未注册项目队列。悬停可查看状态。";
             return;
         }
-        await SelectProjectAsync(targetKey);
+        await ToggleProjectAsync(targetKey);
     }
 
     private void PaintActiveStatus(object? sender, DataGridViewCellPaintingEventArgs e)
@@ -136,6 +136,8 @@ internal sealed partial class RouterMonitorForm
     {
         _verifyBoard.Update(parsed ?? RouterVerifyOverviewModel.Parse(fresh ? snapshot.VerifyOverview : null));
         var verifyModel = _verifyBoard.Model;
+        _verifyBoard.SelectedSlotId = _project == RouterMonitorClient.AllProjects ? null
+            : verifyModel.Slots.FirstOrDefault(slot => ResolveProjectKey(snapshot, slot.ProjectPath, slot.SlotId) == _project)?.SlotId;
 
         // Primary Workspace card (filters out POB_Verify_* slots so they never duplicate the Verify Board)
         var verifyPaths = new HashSet<string>(
@@ -163,7 +165,7 @@ internal sealed partial class RouterMonitorForm
         var primaryName = primaryRow.ValueKind == JsonValueKind.Object ? RouterJson.Text(primaryRow, "name") : "";
         var primaryKey = primaryRow.ValueKind == JsonValueKind.Object ? RouterJson.Text(primaryRow, "key") : "";
         // Catalog pending also includes running/blocked work. Use only the observed waiting count.
-        var primaryWaiting = snapshot.ProjectQueueCounts.GetValueOrDefault(primaryKey);
+        var primaryWaiting = snapshot.WaitingFor(primaryKey);
         var activeByKey = new Dictionary<string, RouterActiveProject>(StringComparer.Ordinal);
         foreach (var act in snapshot.ActiveProjects)
         {
@@ -176,7 +178,7 @@ internal sealed partial class RouterMonitorForm
         var secondaryQueuedOnly = nonVerifyCatalog.Where(r =>
         {
             var key = RouterJson.Text(r, "key");
-            return key != primaryKey && !activeByKey.ContainsKey(key) && snapshot.ProjectQueueCounts.GetValueOrDefault(key) > 0;
+            return key != primaryKey && !activeByKey.ContainsKey(key) && snapshot.WaitingFor(key) > 0;
         }).ToArray();
         activeByKey.TryGetValue(primaryKey, out var primaryActive);
         JsonElement primaryView = primaryActive is not null
@@ -184,6 +186,7 @@ internal sealed partial class RouterMonitorForm
             : (string.Equals(snapshot.ProjectKey, primaryKey, StringComparison.OrdinalIgnoreCase) ? snapshot.View : default);
 
         _primaryProjectKey = primaryKey;
+        _primaryProjectTag.Selected = _project == primaryKey;
         _primaryView = primaryView;
 
         var showMulti = secondaryActive.Length > 0 || secondaryQueuedOnly.Length > 0;
@@ -211,7 +214,7 @@ internal sealed partial class RouterMonitorForm
             foreach (var qRow in secondaryQueuedOnly)
             {
                 var qName = RouterJson.Text(qRow, "name");
-                var qPend = snapshot.ProjectQueueCounts[RouterJson.Text(qRow, "key")];
+                var qPend = snapshot.WaitingFor(RouterJson.Text(qRow, "key"));
                 var qState = fresh ? $"排队 {qPend}" : "状态未确认";
                 rowsToDisplay.Add((RouterJson.Text(qRow, "key"), qName, "等待调度", qName, qState, fresh ? UiTokens.Accent : UiTokens.Warning, "—", "", qState));
             }
@@ -224,7 +227,8 @@ internal sealed partial class RouterMonitorForm
                 row.Tag = item.Tone;
                 row.SetValues(RouterTaskPresentation.ProjectCaption(item.Name), item.Task, item.State, item.Elapsed);
                 row.Cells[0].Tag = item.Key;
-                row.Cells[0].ToolTipText = $"筛选 {item.Name}";
+                row.Cells[0].Style.BackColor = item.Key == _project ? UiTokens.Mix(_active.BackgroundColor, UiTokens.Accent, .18f) : Color.Empty;
+                row.Cells[0].ToolTipText = item.Key == _project ? "取消筛选" : $"筛选 {item.Name}";
                 row.Cells[1].ToolTipText = item.TaskTip;
                 row.Cells[2].ToolTipText = item.StateTip;
                 row.Cells[3].ToolTipText = item.ElapsedTip;
@@ -249,7 +253,7 @@ internal sealed partial class RouterMonitorForm
         {
             _primaryProjectTag.Visible = primaryKey.Length > 0;
             _primaryProjectTag.Text = RouterTaskPresentation.ProjectCaption(primaryName);
-            SetTip(_primaryProjectTag, $"筛选 {primaryName}");
+            SetTip(_primaryProjectTag, _primaryProjectTag.Selected ? "取消筛选" : $"筛选 {primaryName}");
             var hasView = primaryView.ValueKind == JsonValueKind.Object;
             var hasWindow = hasView && RouterMonitorClient.HasActiveEditorWindow(primaryView);
             var hasActiveReq = hasView && RouterJson.IsHex(RouterJson.Text(primaryView, "requestId"), 32);

@@ -75,7 +75,7 @@ internal static class IsolatedAcceptance
             foreach (var (action, project, page, details) in new (string, string?, string?, bool)[]
             {
                 ("show", null, "overview", false), ("project", key, "overview", false),
-                ("details", null, "overview", true), ("project", "all", "overview", false),
+                ("details", null, "overview", true), ("project", "all", "overview", true),
                 ("history", null, "history", true), ("hide", null, null, false),
             })
             {
@@ -915,7 +915,7 @@ internal static class IsolatedAcceptance
         {
             _routerPage = visible ? history ? "history" : "overview" : null;
             _routerProject = projectKey ?? (details ? _routerProject : "all");
-            _routerDetails = visible && (details || history);
+            _routerDetails = visible && (details || history || projectKey is not null && _routerDetails);
             return ValueTask.CompletedTask;
         }
 

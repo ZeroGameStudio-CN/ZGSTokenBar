@@ -509,7 +509,19 @@ internal static partial class RouterModuleTests
             Pump(form.RefreshViewAsync());
             form.PerformLayout();
             System.Windows.Forms.Application.DoEvents();
+            var metrics = AllControls(form).OfType<RouterHistoryMetricsStrip>().Single();
+            Check(metrics.Visible && metrics.ShareSummary.Contains("57m 52.8%") && metrics.ShareSummary.Contains("18m 16.6%")
+                && metrics.ShareSummary.Contains("未拆分") && metrics.TimingSummary.Contains("1h48m"),
+                $"Overview includes measured durations, shares and old unmeasured runs: {form.TimingSummary}");
             Save(form, Path.Combine(directory, "router-overview-144.png"));
+            var panel = AllControls(form).OfType<RouterVerifyBoard>().Single();
+            var stable = form.Bounds;
+            Pump(form.InspectVerifySlotAsync(panel.Model.Slots[1]));
+            Check(form.Snapshot?.ProjectKey == slot02Key && panel.Visible && panel.SelectedSlotId == "POB_Verify_02"
+                && metrics.TimingSummary.Contains("36m") && form.Bounds == stable,
+                "Selecting a slot narrows time totals and retains the workspace");
+            Save(form, Path.Combine(directory, "router-slot-filter-144.png"));
+            Pump(form.InspectVerifySlotAsync(panel.Model.Slots[1]));
 
             Pump(form.SetDetailsAsync(true));
             form.PerformLayout();

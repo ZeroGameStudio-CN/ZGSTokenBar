@@ -206,7 +206,7 @@ internal static partial class RouterModuleTests
                 && board.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清")
                 && primary.Text == "POB" && queue.RowCount == 2 && history.RowCount == 3
                 && grids.All(g => g.Visible && !g.ColumnHeadersVisible && !g.Columns["source"]!.Visible)
-                && !queue.Columns["priority"]!.Visible && !history.Columns["createdLocal"]!.Visible
+                && !queue.Columns["priority"]!.Visible && history.Columns["createdLocal"]!.Visible && history.Columns["task"]!.DisplayIndex == 0
                 && !controls.OfType<RouterHistoryMetricsStrip>().Any(strip => strip.Visible),
                 $"Compact hover shows four slots, two waiting tasks and three results at {scale}x, {form.Size}, "
                 + string.Join(", ", grids.Select(g => $"grid {g.Size} visible={g.Visible} rows={g.RowCount}")));
@@ -278,15 +278,26 @@ internal static partial class RouterModuleTests
                 && form.Snapshot?.ProjectKey == slot02Key,
                 $"One click on slot 02 filters to its exact registered project (scale={scale})");
 
-            var back = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "回到全部项目");
+            Check(board.Visible && primary.Visible && board.SelectedSlotId == "POB_Verify_02"
+                && RouterJson.Text(form.Snapshot!.View, "projectKey") == slot02Key && !form.DetailsVisible,
+                "A selected slot keeps the whole strip and workspace visible with the correct project view");
+            var back = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "清除项目筛选");
             back.PerformClick();
             System.Windows.Forms.Application.DoEvents();
             Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects && board.Visible && !back.Visible,
                 "The return shortcut restores all projects in one step");
             primary.PerformClick();
             System.Windows.Forms.Application.DoEvents();
-            Check(form.Snapshot?.ProjectKey == Fixture.Project && back.Visible && !board.Visible,
-                "The project caption filters by the registered primary key");
+            Check(form.Snapshot?.ProjectKey == Fixture.Project && back.Visible && board.Visible && primary.Selected,
+                "The primary project filters the records without navigating away");
+            var beforeFilter = form.Bounds;
+            Pump(form.InspectVerifySlotAsync(board.Model.Slots[1]));
+            Check(form.Snapshot?.ProjectKey == slot02Key && board.SelectedSlotId == "POB_Verify_02"
+                && !primary.Selected && form.Bounds == beforeFilter, "Direct switching leaves the anchor and other targets in place");
+            Pump(form.InspectVerifySlotAsync(board.Model.Slots[1]));
+            Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects && board.SelectedSlotId is null
+                && !back.Visible && geometryChanges == 0, "Selecting the same slot clears the filter");
+            Pump(form.SelectProjectAsync(Fixture.Project));
             Pump(form.OpenAllHistoryAsync());
             Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects
                 && form.HistoryScope == RouterHistoryRangeKind.All && board.Visible && form.Bounds == bounds,

@@ -46,7 +46,8 @@ internal sealed partial class RouterMonitorForm
         _headline.Invalidate();
 
         var verifyModel = RouterVerifyOverviewModel.Parse(fresh ? snapshot.VerifyOverview : null);
-        var brandTone = tone;
+        var brandTone = fresh && snapshot.ForProject(RouterMonitorClient.AllProjects) is { } overview
+            ? RouterJson.Text(overview.View, "tone") : tone;
         if (fresh && brandTone is "" or "idle" && verifyModel.Available)
         {
             if (verifyModel.Blocked > 0 || verifyModel.Slots.Any(s => s.State == "dirty_blocked"))
@@ -67,9 +68,9 @@ internal sealed partial class RouterMonitorForm
         _brand.Invalidate();
 
         ApplyDetailsCurrentTask(snapshot, fresh);
-        if (snapshot.ProjectKey == RouterMonitorClient.AllProjects)
+        if (_sharedWorkspace || snapshot.ProjectKey == RouterMonitorClient.AllProjects)
         {
-            ApplyOverviewSections(snapshot, fresh, verifyModel);
+            ApplyOverviewSections(snapshot.ForProject(RouterMonitorClient.AllProjects) ?? snapshot, fresh, verifyModel);
         }
         else
         {
@@ -117,14 +118,31 @@ internal sealed partial class RouterMonitorForm
         UpdateControls();
     }
 
+    // A second click clears a filter. CLI selection remains absolute and idempotent.
+    private Task ToggleProjectAsync(string key) =>
+        SelectProjectAsync(key == _project ? RouterMonitorClient.AllProjects : key);
+
     internal async Task SelectProjectAsync(string key)
     {
         if (_controlling) return;
         if (!_pinned) RequestPinChange(true);
-        if (key == _project) return;
+        if (key == _project)
+        {
+            if (_snapshot is null) await RefreshViewAsync();
+            return;
+        }
         if (key != RouterMonitorClient.AllProjects && !RouterJson.IsHex(key, 64)) return;
+        var now = DateTimeOffset.UtcNow;
+        var cached = _sharedWorkspace && _available && _snapshot is { } last && last.IsFresh(now)
+            && now - last.ReceivedAt < TimeSpan.FromMilliseconds(_timer.Interval) ? last.ForProject(key) : null;
         ResetObservedProject(key);
-        await RefreshViewAsync(forceHistory: false);
+        if (cached is null)
+        {
+            await RefreshViewAsync();
+            return;
+        }
+        ApplySnapshot(cached);
+        await Task.WhenAll(RefreshQueueAsync(), HistoryAsync());
     }
 
     private void ResetObservedProject(string key)
@@ -155,7 +173,7 @@ internal sealed partial class RouterMonitorForm
         _queueGeneration++; _queueRequest?.Cancel(); _queueLoading = _queueReady = false;
         _queueOffset = _historyOffset = _queueTotal = _historyTotal = 0;
         _queueHeading.Text = "排队"; _historySummary.Text = "";
-        _historySummary.Visible = _details;
+        _historySummary.Visible = true;
         if (clearHistoryCache && _historyScope == RouterHistoryRangeKind.Day)
         {
             _historyScope = RouterHistoryRangeKind.Today;
@@ -214,10 +232,13 @@ internal sealed partial class RouterMonitorForm
         var generation = _generation;
         try
         {
-            var snapshot = await _client.SnapshotAsync(_project, _stop.Token);
+            var key = _project;
+            var snapshot = _sharedWorkspace
+                ? (await _client.SnapshotAsync(RouterMonitorClient.AllProjects, _stop.Token, includeProjectKey: key)).ForProject(key)
+                : await _client.SnapshotAsync(key, _stop.Token);
             if (generation == _generation && !IsDisposed)
             {
-                if (_project != snapshot.ProjectKey)
+                if (snapshot is null || _project != snapshot.ProjectKey)
                 {
                     ApplyUnavailable("项目已不可用，请返回全部项目");
                     return;
@@ -478,7 +499,7 @@ internal sealed partial class RouterMonitorForm
                 ? $"结果合计：成功 {RouterJson.Integer(counts, "completed")} · 失败 {failed} · 取消 {RouterJson.Integer(counts, "cancelled")}"
                 : "Router 未提供结果分项统计";
             if (groupLines.Length > 0) statistics += Environment.NewLine + groupLines;
-            _historySummary.Visible = _details;
+            _historySummary.Visible = true;
             _historySummary.ForeColor = UiTokens.Muted;
             _historySummary.Text = outcome != "failed" && failed > 0 ? $"{total:N0} 条  ·  {failed:N0} 失败" : $"{total:N0} 条";
             var throughput = RouterTaskPresentation.ReconcileScopedTotal(

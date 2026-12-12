@@ -26,9 +26,12 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     private readonly RouterButton _detailsToggle;
     private readonly Button _more;
     private readonly ContextMenuStrip _projectsMenu = new() { ShowImageMargin = false };
-    private readonly Label _selectedProject = Label("", 136);
+    private readonly bool _sharedWorkspace;
     private bool _details;
     internal bool DetailsVisible => _details;
+    internal string? TimingSummary => _available && _historyMetrics.TimingSummary.Length > 0
+        ? JoinDetails(_historyMetrics.TimingSummary, _historyMetrics.ShareSummary) : null;
+    internal string? SelectedSlot => _verifyBoard.SelectedSlotId;
 
     // Shared layout shell & palette
     private readonly TableLayoutPanel _root;
@@ -45,8 +48,8 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     internal bool HistoryFocused => _details && (ActiveControl == _history || _history.ContainsFocus);
     internal int RecentCount => _available ? _history.RowCount : 0;
     internal int? VerifyQueueCount => _verifyBoard.Model.Available ? _verifyBoard.Model.Queued : null;
-    internal string WorkspaceStatus => _project == RouterMonitorClient.AllProjects ? _primaryHeadline.Text : _headline.Text;
-    private static readonly Size GlanceSize = new(624, 464);
+    internal string WorkspaceStatus => _sharedWorkspace || _project == RouterMonitorClient.AllProjects ? _primaryHeadline.Text : _headline.Text;
+    private static readonly Size GlanceSize = new(624, 532);
     private Size? _pinnedSize;
     protected override Size PanelSize
     {
@@ -55,10 +58,10 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
             if (_pinnedSize is { } pinned) return pinned;
             if (!_available && _viewFailureNotice.Length > 0) return new(GlanceSize.Width, 158);
             if (_details) return PreferredBodySize;
-            if (_project == RouterMonitorClient.AllProjects && _snapshot is not null && _primaryLogicalHeight <= 56
+            if (_snapshot is not null && _primaryLogicalHeight <= 56
                 && _snapshot.QueuedCount == 0 && _verifyBoard.Model is { Active: 0, Queued: 0, Blocked: 0 }
                 && _verifyBoard.Model.Slots.All(slot => slot.State == "clean"))
-                return new(GlanceSize.Width, _history.RowCount == 0 ? 302 : 364);
+                return new(GlanceSize.Width, _history.RowCount == 0 ? 302 : 416);
             return GlanceSize;
         }
     }
@@ -74,7 +77,8 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     internal RouterMonitorForm(RouterMonitorClient? client = null, bool observe = true, string? initialProject = null)
     {
         _project = initialProject ?? RouterMonitorClient.AllProjects;
-        _details = _project != RouterMonitorClient.AllProjects;
+        _sharedWorkspace = _project == RouterMonitorClient.AllProjects;
+        _details = !_sharedWorkspace;
         _observe = observe;
         _recordReadFailures = client is null && observe;
         _client = client ?? new();
@@ -111,17 +115,15 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _detailsToggle = Button("明细", () => SetDetailsAsync(!_details), RouterButtonKind.Link);
         _detailsToggle.AccessibleName = "显示或收起明细";
         _more = IconButton(RouterButtonIcon.More, "更多项目", ShowProjectsAsync);
-        _selectedProject.TextAlign = ContentAlignment.MiddleLeft;
-        _selectedProject.Margin = Padding.Empty;
-        _selectedProject.Height = 26;
-        _selectedProject.Visible = false;
         var headerRight = Flow(
             IconButton(RouterButtonIcon.Close, "收起弹层", () => { RequestClose(); return Task.CompletedTask; }),
             _pin,
             IconButton(RouterButtonIcon.Refresh, "刷新", () => RefreshViewAsync(forceHistory: true)),
             _more, _detailsToggle, _freshness);
         headerRight.FlowDirection = FlowDirection.RightToLeft;
-        var header = Header(Flow(_brand, _backToAllButton, _selectedProject), headerRight, 318);
+        var headerLeft = Flow(_brand, _scopeButton);
+        if (_sharedWorkspace) headerLeft.Controls.Add(_currentMenuButton);
+        var header = Header(headerLeft, headerRight, 318);
         header.Margin = new Padding(0, 0, 0, 6);
         _root.Controls.Add(header, 0, 0);
 
@@ -238,9 +240,9 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _palette = new(RouterVisualPalette.PanelCanvas);
         ApplyMonitorPalette(_palette, _task, _primaryTask);
         _query.BackColor = _palette.ElevatedRow;
+        _timingSummary.ForeColor = UiTokens.TextSecondary;
         _metrics.ForeColor = UiTokens.Info;
         _primaryElapsed.ForeColor = UiTokens.Info;
-        _selectedProject.ForeColor = UiTokens.TextStrong;
         _verifyBoard.ApplyPalette(_palette);
         _historyMetrics.ApplyPalette(_palette);
         _root.RowStyles[0].Height = 38 * _popoverScale;
@@ -337,7 +339,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         var current = fresh && RouterJson.IsHex(RouterJson.Text(_snapshot!.View, "requestId"), 32);
         _currentMenuButton.Enabled = current;
         _currentMenuButton.Visible = _details && _project != RouterMonitorClient.AllProjects && _pinned;
-        _overviewMenuButton.Visible = _pinned && _primaryProjectKey.Length > 0 && _details;
+        _overviewMenuButton.Visible = _project == RouterMonitorClient.AllProjects && _pinned && _primaryProjectKey.Length > 0 && _details;
         _cancel.Enabled = _release.Enabled = current;
         var primary = _snapshot is null ? default : RouterJson.Field(RouterJson.Field(_snapshot.View, "resourceRecovery"), "primary");
         _nativeStop.Enabled = current && primary.ValueKind == JsonValueKind.Object;
@@ -374,7 +376,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _historyToday.Enabled = _historyAll.Enabled = !_controlling;
         _more.Enabled = _detailsToggle.Enabled = !_controlling;
         _primaryProjectTag.Enabled = !_controlling;
-        _backToAllButton.Enabled = !_controlling;
+        _scopeButton.Enabled = !_controlling;
         _query.Enabled = _kind.Enabled = _outcome.Enabled = _day.Enabled = _pinned;
     }
 

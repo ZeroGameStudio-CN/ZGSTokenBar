@@ -46,9 +46,11 @@ internal sealed class RouterVerifyBoard : Control
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     internal RouterVerifyOverviewModel Model { get; private set; } = RouterVerifyOverviewModel.Empty;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    internal string? SelectedSlotId { get; set; }
     internal string PointerTooltip => _tooltip;
     private int Rows => Math.Max(1, (Model.Slots.Count + SlotsPerRow - 1) / SlotsPerRow);
-    internal int DesiredLogicalHeight => 32 * Rows;
+    internal int DesiredLogicalHeight => 40 * Rows;
 
     internal RouterVerifyBoard()
     {
@@ -79,8 +81,8 @@ internal sealed class RouterVerifyBoard : Control
     {
         if (index < 0 || index >= Model.Slots.Count) return RectangleF.Empty;
         var scale = RouterVisualGeometry.Scale(this);
-        var start = 68f * scale;
-        var end = Model.Queued > 0 || Model.Blocked > 0 ? 90f * scale : 0;
+        var start = 62f * scale;
+        var end = 70f * scale;
         var width = Math.Max(1f, Width - start - end) / Math.Min(SlotsPerRow, Model.Slots.Count);
         var height = (float)Height / Rows;
         return new(start + index % SlotsPerRow * width, index / SlotsPerRow * height, width, height);
@@ -159,22 +161,34 @@ internal sealed class RouterVerifyBoard : Control
             var rect = SlotBounds(i);
             var accent = RouterVerifyOverviewModel.PillAccent(slot);
             var focused = Focused && ShowFocusCues && i == _focus;
-            if (i == _hot || focused)
-                UiPaint.CardShell(g, RectangleF.Inflate(rect, -2 * s, -2 * s), _palette.ElevatedRowHover,
-                    focused ? UiTokens.Accent : _palette.SubtleBorder, 5 * s);
+            var selected = slot.SlotId == SelectedSlotId;
+            if (i == _hot || focused || selected)
+                UiPaint.CardShell(g, RectangleF.Inflate(rect, -2 * s, -2 * s),
+                    selected ? UiTokens.Mix(_palette.Surface, UiTokens.Accent, .18f) : _palette.ElevatedRowHover,
+                    focused || selected ? UiTokens.Accent : _palette.SubtleBorder, 5 * s);
             var cy = rect.Top + rect.Height / 2;
             using var dot = new SolidBrush(accent);
             g.FillEllipse(dot, rect.Left + 8 * s, cy - 3 * s, 6 * s, 6 * s);
             var text = RouterVerifyOverviewModel.PillLabel(slot);
+            var elapsed = RouterVerifyOverviewModel.FormatElapsed(slot.ActiveSubmission?.StartedAt, DateTimeOffset.UtcNow);
+            if (elapsed.Length > 0) text += "  " + elapsed;
             var important = slot.State is "dirty_blocked" or "offline" or "leased" or "reclaiming";
             var box = Rectangle.Round(RectangleF.FromLTRB(rect.Left + 19 * s, rect.Top, rect.Right - 2 * s, rect.Bottom));
             TextRenderer.DrawText(g, text, Face(11.5f, important ? FontStyle.Bold : FontStyle.Regular), box,
                 important ? accent : UiTokens.TextSecondary, flags);
         }
-        var summary = Model.Blocked > 0 ? $"阻塞 {Model.Blocked}" : Model.Queued > 0 ? $"等候 {Model.Queued}"
+        var standby = Model.Slots.Count(RouterVerifyOverviewModel.IsStandby);
+        var ready = Model.Slots.Count(slot => slot.State == "clean" && !RouterVerifyOverviewModel.IsStandby(slot));
+        var availability = Model.Slots.Count > standby ? $"就绪 {ready}/{Model.Slots.Count - standby}" : "";
+        var status = Model.Blocked > 0 ? $"阻塞 {Model.Blocked}" : Model.Queued > 0 ? $"等候 {Model.Queued}"
             : Model.Slots.Count == 0 ? "暂无槽位" : "";
-        if (summary.Length > 0)
-            TextRenderer.DrawText(g, summary, Face(11), new Rectangle(Width - (int)(90 * s), 0, (int)(90 * s), Height),
+        var line = status.Length > 0 && availability.Length > 0 ? Height / 2 : Height;
+        var side = (int)(70 * s);
+        if (availability.Length > 0)
+            TextRenderer.DrawText(g, availability, Face(10.5f), new Rectangle(Width - side, 0, side, line),
+                UiTokens.TextSecondary, flags | TextFormatFlags.Right);
+        if (status.Length > 0)
+            TextRenderer.DrawText(g, status, Face(10.5f), new Rectangle(Width - side, Height - line, side, line),
                 Model.Blocked > 0 ? UiTokens.Negative : UiTokens.Muted, flags | TextFormatFlags.Right);
         base.OnPaint(e);
     }
