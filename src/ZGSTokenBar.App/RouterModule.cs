@@ -44,7 +44,7 @@ internal sealed class RouterModule : IDisposable
             _warmup.Stop();
             if (_shutdown.IsCancellationRequested || !_enabled()) return;
             var window = EnsureWindow();
-            window.Prewarm(_bar.UiScale, _bar.UiTheme);
+            window.Prewarm(_bar.UiScale, _bar.UiTheme, Screen.FromRectangle(_bar.ScreenBounds).WorkingArea);
             _ = window.WarmInBackgroundAsync();
         };
         _warmup.Start();

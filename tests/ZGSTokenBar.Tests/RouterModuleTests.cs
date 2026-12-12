@@ -842,8 +842,8 @@ internal static partial class RouterModuleTests
                         fonts.Add(inflated); control.Font = inflated;
                     }
                 }
-                var scale = scales[i];
-                form.ShowFor(owner, anchor, i % 2 == 1, scale, QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette));
+                var scale = MonitorPanelForm.LayoutScale(scales[i], System.Windows.Forms.Screen.FromRectangle(anchor).WorkingArea);
+                form.ShowFor(owner, anchor, i % 2 == 1, scales[i], QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette));
                 Check(Math.Abs(form.Font.Size - 11 * scale) < .1, "Reopening restores the design font even at the same DPI");
                 Pump(form.RefreshViewAsync());
                 System.Windows.Forms.Application.DoEvents();

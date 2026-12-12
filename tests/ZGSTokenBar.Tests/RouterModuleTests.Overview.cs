@@ -181,13 +181,16 @@ internal static partial class RouterModuleTests
         });
         handler.ProjectViews[slot02Key] = SecondActiveProject("0:42");
         handler.VerifyOverviewPayload = SampleVerifyOverview(blocked: 0, queued: 2, active: 1, completed: 5);
-        foreach (var scale in new[] { 1f, 1.5f, 2f })
+        Check(MonitorPanelForm.LayoutScale(2f, new Rectangle(0, 0, 1024, 728)) == 1.25f,
+            "Short desktop retains the minimum readable layout at 200% DPI");
+        foreach (var (scale, shortScreen) in new[] { (1f, false), (1.5f, false), (2f, false), (2f, true) })
         {
             using var form = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
             { Opacity = 0, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
-            var area = new Rectangle(-30000, -30000, (int)(1440 * scale), (int)(1000 * scale));
+            var area = shortScreen ? new Rectangle(-30000, -30000, 1024, 728)
+                : new Rectangle(-30000, -30000, (int)(1440 * scale), (int)(1000 * scale));
             var theme = QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette);
-            form.Prewarm(scale, theme);
+            form.Prewarm(scale, theme, area);
             Pump(form.WarmInBackgroundAsync());
             form.PinChanged += (_, pinned) => form.SetPinned(pinned);
             form.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), false, scale, theme, area);
@@ -199,7 +202,10 @@ internal static partial class RouterModuleTests
             Check(board.Visible && board.Model.Slots.Count == 4 && board.ExpandedSlotId is null
                 && board.AccessibleDescription!.Contains("验证池 1/3 就绪 · 1 待机 · 1 验证 · 1 待清")
                 && form.RecentCount == 2 && grids.Length == 2 && grids.All(g => g.Visible && g.RowCount > 0),
-                $"One frame contains verification, queue and history at {scale}x");
+                $"One frame contains verification, queue and history at {scale}x, {form.Size}, board {board.Size}, "
+                + string.Join(", ", grids.Select(g => $"grid {g.Size} visible={g.Visible} rows={g.RowCount}")));
+            if (shortScreen && captureDirectory is not null)
+                Save(form, Path.Combine(captureDirectory, "router-short-200.png"));
             Check(controls.OfType<RouterButton>().Single(b => b.AccessibleName == "查看主工作区排队").Text == "本项目排队 41",
                 "Hidden prewarm sets the project badge before the first frame");
             var queue = grids.Single(g => g.Columns.Contains("priority"));

@@ -551,7 +551,7 @@ internal static partial class RouterModuleTests
             form.ConfigureFor(new Rectangle(400, area.Bottom, 48, 44), false, scale,
                 QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
             form.Show(); Pump(form.RefreshViewAsync());
-            Check(!form.Pinned && form.Width == (int)(704 * scale), $"Project and global filters share the same viewport at {dpi} DPI");
+            Check(!form.Pinned && form.Width == (int)(704 * MonitorPanelForm.LayoutScale(scale, area)), $"Project and global filters share the same viewport at {dpi} DPI");
         }
         // Close-up: the dock icon (26 px slot) for every state at 6x, with and without a queue.
         var states = new[] { "idle", "running", "waiting", "cleanup", "attention", "offline", "unknown" };

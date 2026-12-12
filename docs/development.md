@@ -196,7 +196,8 @@ default; full timestamps and waiting/cleanup durations remain in row hover/detai
 Wheel gestures page the table under the pointer, including hover previews;
 high-resolution partial deltas accumulate and page boundaries do not reread.
 The viewport is at most 704 by 696 logical pixels and is clamped to the
-monitor. Idle and disconnected hovers are shorter. Pinning retains one viewport
+monitor. Very small desktops use the largest quarter-step scale that fits the tables.
+Idle and disconnected hovers are shorter. Pinning retains one viewport
 for the session. On short screens, the queue heading can show the first waiting
 task beside the page controls. Empty queues yield space to history.
 The bar defaults to the compact icon; the existing expand

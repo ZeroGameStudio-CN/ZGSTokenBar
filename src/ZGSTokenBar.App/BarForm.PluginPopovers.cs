@@ -141,6 +141,8 @@ internal sealed partial class BarForm
         if (ShouldDismissPopover(_popoverPinned, inside, newClick, newEscape,
             _popoverLeaveStarted is { } left ? now - left : null))
         {
+            if (PerfTrace.Enabled && IsMonitorPlugin(_pluginPopoverId))
+                PerfTrace.Note(newEscape ? "router.dismiss.escape" : _popoverPinned ? "router.dismiss.outside" : "router.dismiss.leave");
             if (!_popoverPinned && !newEscape && popup is MonitorPanelForm panel) panel.DismissHover();
             else { _dismissedHoverPlugin = _pluginPopoverId; HidePluginPopover(); }
         }

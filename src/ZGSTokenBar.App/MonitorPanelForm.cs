@@ -142,16 +142,32 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
         header.Controls.Add(left, 0, 0); header.Controls.Add(right, 1, 0);
         return header;
     }
-    internal void Prewarm(float scale, QuotaBackgroundTheme theme)
+    // WinForms may enforce a smaller desktop track size than a supplied monitor rectangle.
+    // Clamp before scaling children so a large DPI never squeezes the lower tables out.
+    private static Rectangle AvailableArea(Rectangle area)
+    {
+        var track = SystemInformation.MaxWindowTrackSize;
+        return new Rectangle(area.Location, new Size(Math.Min(area.Width, track.Width), Math.Min(area.Height, track.Height)));
+    }
+
+    internal static float LayoutScale(float requested, Rectangle area)
+    {
+        var available = AvailableArea(area);
+        var ceiling = Math.Min(available.Width / 656f, available.Height / 518f);
+        return Math.Max(1, requested <= ceiling ? requested : MathF.Floor(ceiling * 4) / 4);
+    }
+
+    internal void Prewarm(float scale, QuotaBackgroundTheme theme, Rectangle? workingArea = null)
     {
         if (IsDisposed || Visible) return;
         using var trace = PerfTrace.Measure("router.panel.prewarm");
         SetPinned(false);
-        var nextScale = Math.Max(1, scale);
+        var area = AvailableArea(workingArea ?? new Rectangle(Point.Empty, SystemInformation.MaxWindowTrackSize));
+        var nextScale = LayoutScale(scale, area);
         SuspendLayout();
         if (Math.Abs(nextScale - _popoverScale) > .001) Scale(new SizeF(nextScale / _popoverScale, nextScale / _popoverScale));
         _popoverScale = nextScale;
-        _bodySize = new Size((int)(PreferredBodySize.Width * nextScale), (int)(PreferredBodySize.Height * nextScale));
+        _bodySize = ClampedSize(area);
         var tail = (int)(8 * nextScale);
         _tailSide = PopoverTailSide.Bottom;
         _tailOffset = _bodySize.Width / 2f;
@@ -220,7 +236,7 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
     {
         _hoverAnchor = anchor;
         SetPinned(pinned);
-        var nextScale = Math.Max(1, scale);
+        var nextScale = LayoutScale(scale, area);
         if (Math.Abs(nextScale - _popoverScale) > .001)
         {
             SuspendLayout();
@@ -243,6 +259,7 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
 
     private Size ClampedSize(Rectangle area)
     {
+        area = AvailableArea(area);
         var desired = PanelSize;
         return new(Math.Min((int)(desired.Width * _popoverScale), area.Width - (int)(16 * _popoverScale)),
             Math.Min((int)(desired.Height * _popoverScale), area.Height - (int)(28 * _popoverScale)));
