@@ -36,12 +36,32 @@ internal sealed partial class RouterMonitorForm
         var day = EffectiveHistoryDay(today);
         var search = _query.Text;
         return new(project, kind, outcome, day, search, today,
-            JsonSerializer.Serialize(new[] { snapshot.InstanceId, project, kind, outcome, day, search }),
+            HistoryKey(snapshot, project, kind, outcome, day, search),
             $"{snapshot.InstanceId}|{project}|{kind}|{outcome}|{search}");
     }
 
-    private Task<JsonElement> ReadHistoryWindowAsync(HistoryQuery query, int offset, int limit, CancellationToken token) =>
-        _client.HistoryAsync(query.Project, query.Kind, query.Outcome, query.Day, query.Search, offset, token, limit);
+    private static string HistoryKey(RouterSnapshot snapshot, string project, string kind, string outcome, string day, string search) =>
+        JsonSerializer.Serialize(new[] { snapshot.InstanceId, project, kind, outcome, day, search });
+
+    private async Task<JsonElement> ReadHistoryWindowAsync(RouterSnapshot snapshot, HistoryQuery query,
+        int offset, int limit, CancellationToken token)
+    {
+        if (!_sharedWorkspace || query.Project != RouterMonitorClient.AllProjects || offset != 0
+            || !RouterJson.IsHex(_primaryProjectKey, 64))
+            return await _client.HistoryAsync(query.Project, query.Kind, query.Outcome, query.Day, query.Search, offset, token, limit);
+
+        var primary = _primaryProjectKey;
+        var generation = _generation;
+        var (page, projectHistory) = await _client.OverviewHistoryAsync(primary, query.Kind,
+            query.Outcome, query.Day, query.Search, limit, token);
+        token.ThrowIfCancellationRequested();
+        if (projectHistory is { } history && !IsDisposed && generation == _generation)
+        {
+            var key = HistoryKey(snapshot, primary, query.Kind, query.Outcome, query.Day, query.Search);
+            _historyBuffer.Store(key, history, limit, ComputeHistorySignature(snapshot, primary));
+        }
+        return page;
+    }
 
     private bool _queueLoading, _applyingQueue, _queueReady, _historyDeferredWhileHidden;
     private bool _presentWarmHistory;
@@ -67,7 +87,6 @@ internal sealed partial class RouterMonitorForm
         if (_notice.Text == _viewFailureNotice) _notice.Text = "";
         _viewFailureNotice = "";
 
-        SyncProjectTitle(snapshot);
         var fresh = snapshot.IsFresh(DateTimeOffset.UtcNow);
         if (sameObservation && fresh)
         {
@@ -111,6 +130,7 @@ internal sealed partial class RouterMonitorForm
             _primaryProjectKey = "";
             _primaryView = default;
             _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
+            SyncProjectPicker(snapshot);
         }
 
         SyncBodyLayout();
@@ -187,7 +207,7 @@ internal sealed partial class RouterMonitorForm
     {
         if (_controlling || IsDisposed) return;
         if (key != RouterMonitorClient.AllProjects && !RouterJson.IsHex(key, 64)) return;
-        if (!_pinned) RequestPinChange(true);
+        if (!_pinned) RequestPinChange(true, activate: false);
         CancelSwitch();
         _tips.Hide();
         if (key == _project)
@@ -273,7 +293,7 @@ internal sealed partial class RouterMonitorForm
             && history is not null && now - history.CapturedAt < HistoryRefreshInterval
             && history.Signature == signature;
         var window = _details ? RouterHistoryBuffer.Capacity : MaxPageRows;
-        var read = hasSlice ? null : ReadHistoryWindowAsync(query, 0, window, token);
+        var read = hasSlice ? null : ReadHistoryWindowAsync(next, query, 0, window, token);
         if (read is not null) await Task.WhenAll(queue, read);
         var page = await queue;
         token.ThrowIfCancellationRequested();
@@ -307,7 +327,7 @@ internal sealed partial class RouterMonitorForm
     private void ResetObservedProject(string key)
     {
         _project = key;
-        if (_snapshot is { } current) SyncProjectTitle(current);
+        if (_snapshot is { } current) SyncProjectPicker(current);
         _generation++;
         ResetPages(clearHistoryCache: false);
         _snapshot = null; _available = false;
@@ -375,17 +395,19 @@ internal sealed partial class RouterMonitorForm
         }
     }
 
-    private static string ComputeHistorySignature(RouterSnapshot snapshot)
+    private static string ComputeHistorySignature(RouterSnapshot snapshot, string? projectKey = null)
     {
+        var project = projectKey ?? snapshot.ProjectKey;
+        var view = project == snapshot.ProjectKey ? snapshot.View : snapshot.ProjectViews.GetValueOrDefault(project);
         var recorded = 0;
         var pending = 0;
         foreach (var row in snapshot.Projects.EnumerateArray())
         {
-            if (snapshot.ProjectKey != RouterMonitorClient.AllProjects && RouterJson.Text(row, "key") != snapshot.ProjectKey) continue;
+            if (project != RouterMonitorClient.AllProjects && RouterJson.Text(row, "key") != project) continue;
             recorded += RouterJson.Integer(row, "recorded");
             pending += RouterJson.Integer(row, "pending");
         }
-        return $"{snapshot.InstanceId}|{snapshot.ProjectKey}|{recorded}|{pending}|{RouterJson.Text(snapshot.View, "requestId")}";
+        return $"{snapshot.InstanceId}|{project}|{recorded}|{pending}|{RouterJson.Text(view, "requestId")}";
     }
 
     internal async Task RefreshViewAsync(bool forceHistory = false, bool backgroundWarm = false)
@@ -459,11 +481,14 @@ internal sealed partial class RouterMonitorForm
             : Task.CompletedTask;
 
         await Task.WhenAll(queue, history);
-        if (_openDataPending && generation == _generation)
-        {
-            _openDataPending = false;
-            PerfTrace.Note($"router.panel.open-to-data {System.Diagnostics.Stopwatch.GetElapsedTime(_openDataStamp).TotalMilliseconds:0.00}ms");
-        }
+        if (generation == _generation) MarkDataReady();
+    }
+
+    private void MarkDataReady()
+    {
+        if (!_openDataPending) return;
+        _openDataPending = false;
+        PerfTrace.Note($"router.panel.open-to-data {System.Diagnostics.Stopwatch.GetElapsedTime(_openDataStamp).TotalMilliseconds:0.00}ms");
     }
 
     private async Task PageQueueAsync(int pages)
@@ -623,7 +648,7 @@ internal sealed partial class RouterMonitorForm
                         _historyLoadLimit = backgroundWarm && project == RouterMonitorClient.AllProjects
                             ? Math.Max(MaxPageRows, 2 * _historyPageSize) : RouterHistoryBuffer.Capacity;
                         _historyAttemptAt = DateTimeOffset.UtcNow;
-                        _historyLoad = ReadHistoryWindowAsync(request, offset, _historyLoadLimit, _historyRequest.Token);
+                        _historyLoad = ReadHistoryWindowAsync(snapshot, request, offset, _historyLoadLimit, _historyRequest.Token);
                     }
                 }
                 var page = await _historyLoad;
@@ -757,11 +782,11 @@ internal sealed partial class RouterMonitorForm
 
     private void StartSiblingPrefetch(RouterSnapshot snapshot, string project, string kind, string outcome, string day, string query, int offset, DateOnly today, string daysScopeKey, int generation)
     {
-        if (!_observe || !Visible || IsDisposed || _controlling || offset != 0 || kind != "all" || outcome != "finished" || !string.IsNullOrEmpty(query)) return;
+        if (!_observe || !_details || !Visible || IsDisposed || _controlling || offset != 0 || kind != "all" || outcome != "finished" || !string.IsNullOrEmpty(query)) return;
         var todayKey = today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         if (day != "all" && day != todayKey) return;
         var siblingDay = day == "all" ? todayKey : "all";
-        var siblingKey = JsonSerializer.Serialize(new[] { snapshot.InstanceId, project, kind, outcome, siblingDay, query });
+        var siblingKey = HistoryKey(snapshot, project, kind, outcome, siblingDay, query);
         if (_historyBuffer.TryRead(siblingKey, 0, Math.Max(1, _historyPageSize), out _)) return;
         if (_prefetchLoad is { IsCompleted: false } && _prefetchKey == siblingKey) return;
 

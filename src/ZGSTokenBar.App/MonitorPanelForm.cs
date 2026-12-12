@@ -26,7 +26,12 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
     public abstract bool InteractionOpen { get; }
     public event EventHandler<bool>? PinChanged;
     public event EventHandler? CloseRequested;
-    protected void RequestPinChange(bool pinned) => PinChanged?.Invoke(this, pinned);
+    protected void RequestPinChange(bool pinned, bool activate = true)
+    {
+        var wasPinned = _pinned;
+        PinChanged?.Invoke(this, pinned);
+        if (activate && !wasPinned && _pinned && Visible) Activate();
+    }
     protected void RequestClose() => CloseRequested?.Invoke(this, EventArgs.Empty);
     internal bool HandlePanelShortcut(Keys key)
     {
@@ -68,11 +73,7 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
             style = pinned ? style & ~0x08000000L : style | 0x08000000L;
             SetWindowLongPtr(Handle, -20, (nint)style);
         }
-        if (pinned)
-        {
-            FinishHoverMotion();
-            if (changed && Visible) Activate();
-        }
+        if (pinned) FinishHoverMotion();
     }
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
     private static extern nint GetWindowLongPtr(nint window, int index);

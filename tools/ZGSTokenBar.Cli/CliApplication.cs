@@ -79,11 +79,12 @@ internal static partial class CliApplication
         {
             if (commandArgs.Length > 1) return CliOutput.Invalid(options.Json, "router help", "Unexpected help arguments.");
             const string usage = "router show|hide|verify|history|details|projects|project <key|all>";
+            const string clear = "router project all  Clear the project filter and keep the date range and detail mode.";
             return CliOutput.Result(
                 options.Json,
                 "router help",
-                JsonSerializer.SerializeToElement(new CliHelp("ZGSTokenBar Router", [usage]), CliJsonContext.Default.CliHelp),
-                usage);
+                JsonSerializer.SerializeToElement(new CliHelp("ZGSTokenBar Router", [usage, clear]), CliJsonContext.Default.CliHelp),
+                usage + Environment.NewLine + clear);
         }
         if (action.StartsWith('-'))
             return CliOutput.Invalid(options.Json, "router", "Unknown router option. Use router help.");

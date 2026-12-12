@@ -24,7 +24,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     private readonly Label _freshness = Label("连接中", 140);
     private readonly Button _pin;
     private readonly RouterButton _detailsToggle;
-    private readonly Button _more;
+    private readonly RouterButton _allProjects, _more;
     private readonly ContextMenuStrip _projectsMenu = new() { ShowImageMargin = false };
     private readonly bool _sharedWorkspace;
     private bool _details;
@@ -108,6 +108,10 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _body.ColumnStyles.Add(new(SizeType.Percent, 100));
         for (var i = 0; i < 4; i++) _body.RowStyles.Add(new(SizeType.Absolute, 0));
         _body.RowStyles.Add(new(SizeType.Percent, 100));
+        _allProjects = Button("全部", () => SelectProjectAsync(RouterMonitorClient.AllProjects), RouterButtonKind.Link);
+        _allProjects.AccessibleName = "全部项目";
+        _allProjects.Margin = new Padding(0, 0, 4, 0);
+        _more = IconButton(RouterButtonIcon.More, "更多项目", ShowProjectsAsync);
         BuildWorkspaceSections();
         BuildTables();
         foreach (var grid in new[] { _active, _queue, _history }) grid.BindHints(_tips);
@@ -118,15 +122,13 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _pin = IconButton(RouterButtonIcon.Pin, "固定弹层", () => { RequestPinChange(!_pinned); return Task.CompletedTask; });
         _detailsToggle = Button("明细", () => SetDetailsAsync(!_details), RouterButtonKind.Link);
         _detailsToggle.AccessibleName = "显示或收起明细";
-        _more = IconButton(RouterButtonIcon.More, "更多项目", ShowProjectsAsync);
         var headerRight = Flow(
             IconButton(RouterButtonIcon.Close, "收起弹层", () => { RequestClose(); return Task.CompletedTask; }),
             _pin,
             IconButton(RouterButtonIcon.Refresh, "刷新", () => RefreshViewAsync(forceHistory: true)),
-            _more, _detailsToggle, _freshness);
+            _detailsToggle, _freshness);
         headerRight.FlowDirection = FlowDirection.RightToLeft;
-        var headerLeft = Flow(_brand, _scopeButton);
-        if (_sharedWorkspace) headerLeft.Controls.Add(_currentMenuButton);
+        var headerLeft = _sharedWorkspace ? Flow(_brand, _currentMenuButton) : Flow(_brand, _allProjects, _more);
         var header = Header(headerLeft, headerRight, 318);
         header.Margin = new Padding(0, 0, 0, 6);
         _root.Controls.Add(header, 0, 0);
@@ -156,16 +158,14 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         VisibleChanged += (_, _) => { if (!Visible) { _tips.Hide(); CancelSwitch(); } };
         if (observe) VisibleChanged += (_, _) =>
         {
-            _presentWarmHistory = Visible && !_pinned && _project == RouterMonitorClient.AllProjects && _historyReadAt != default;
-            if (!Visible) { _timer.Stop(); return; }
+            _presentWarmHistory = Visible && _project == RouterMonitorClient.AllProjects && _historyReadAt != default;
+            if (!Visible) { _timer.Stop(); CancelPrefetch(); return; }
             _timer.Start();
             if (!_presentWarmHistory) BeginInvoke(new Action(async () => { if (Visible && !IsDisposed) await RefreshViewAsync(); }));
         };
 
-        ApplyDensity();
-        SyncBodyLayout();
-        UpdateControls();
         ApplyPalette(QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette));
+        UpdateControls();
         ResumeLayout(true);
     }
 
@@ -226,16 +226,19 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     private Task OpenVisiblePageAsync()
     {
         if (!Visible || IsDisposed) return Task.CompletedTask;
-        if (!_pinned && _project == RouterMonitorClient.AllProjects && _historyReadAt != default)
+        if (_project == RouterMonitorClient.AllProjects && _historyReadAt != default)
         {
-            _history.Update();
-            _historyMetrics.Update();
             var now = DateTimeOffset.UtcNow;
-            if (_available && _queueReady && !_historyDeferredWhileHidden
+            if (_snapshot is { } shown && _displayedHistoryKey != CurrentHistoryQuery(shown).Key)
+                return RefreshViewAsync(forceHistory: true);
+            if (_available && _queueReady && _overviewQueue is not null && !_historyDeferredWhileHidden
                 && PageRows(_history) == _historyPageSize
                 && now - _historyReadAt < HistoryRefreshInterval && _snapshot is { } snapshot && snapshot.IsFresh(now)
                 && now - snapshot.ReceivedAt < TimeSpan.FromMilliseconds(_timer.Interval))
+            {
+                MarkDataReady();
                 return Task.CompletedTask;
+            }
         }
         return RefreshViewAsync();
     }
@@ -385,7 +388,8 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _historyToday.Enabled = _historyAll.Enabled = !_controlling && !Switching;
         _more.Enabled = _detailsToggle.Enabled = !_controlling;
         _primaryProjectTag.Enabled = !_controlling;
-        _scopeButton.Enabled = !_controlling;
+        _allProjects.Enabled = !_controlling;
+        _allProjects.Selected = _project == RouterMonitorClient.AllProjects;
         _query.Enabled = _kind.Enabled = _outcome.Enabled = _day.Enabled = _pinned && !Switching;
     }
 

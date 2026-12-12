@@ -180,9 +180,15 @@ The Router hover shows the current task, four verification slots, up to two
 queued tasks and three results with submission times and occupied durations.
 The workspace and verification strip stay live across filter changes. Click
 a project name, workspace row label or slot to filter the queue and history.
-Click the same target or the filter chip to clear it. More lists all registered
-projects. Filter changes use exact keys and reuse fresh views from the same
-observation. An idle project omitted from the poll is read on demand.
+The workspace row keeps All (全部), the primary project and More together.
+All clears only the project filter, preserving the selected date range,
+filters and detail mode. Clicking an already selected target also clears it.
+More lists registered projects and shows the selected name when it has no
+dedicated tile. Filter clicks pin the panel without forcing foreground focus.
+Explicit pinning still activates the window. The first idle turn prepares
+the panel. Hover and pinned openings paint available data before a refresh.
+Only a fresh observation may satisfy a project selection. An idle project
+omitted from the poll is read on demand.
 The previous scope, rows and timing totals remain visible until the next queue
 and history are both ready. A newer selection cancels an earlier one. A failed
 read leaves the previous scope in place. During a switch, management actions
@@ -211,6 +217,9 @@ journal. Rows from both engines use their original submission time for display
 and cross-project ordering. The date filter can open a calendar for a specific
 day, including when Direct Core omits daily metadata. Result breakdowns require
 totals from the monitor.
+The first aggregate history read also retains the primary project's own page
+in the bounded cache, without raw timing ranges. Reuse requires matching
+instance, project, query, date and history signature and a non-expired window.
 A compact project switch starts with up to 20 records. Clearing the filter
 can reuse the read-only aggregate queue from the same fresh poll. Individual
 project queues always come from the monitor. Router cells, actions and status
@@ -255,7 +264,7 @@ The following CLI commands control presentation only.
 - `ZGSTokenBar.Cli router show --json` opens the compact global view.
 - `ZGSTokenBar.Cli router projects --json` lists registered names and keys.
 - `ZGSTokenBar.Cli router project <key> --json` selects a registered project.
-  Use `router project all` to return to all projects.
+  Use `router project all` for the workspace All button. It leaves the date range and detail mode unchanged.
 - `ZGSTokenBar.Cli router details --json` shows details for the current scope.
 - `ZGSTokenBar.Cli router history --json` focuses results for all projects and dates.
 - `ZGSTokenBar.Cli router hide --json` closes the panel.

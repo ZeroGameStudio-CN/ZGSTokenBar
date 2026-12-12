@@ -16,7 +16,6 @@ internal sealed class RouterModule : IDisposable
     /// <summary>A failing monitor read backs off 2 → 4 → 8 → 16 s and returns to 2 s on success.</summary>
     internal static readonly TimeSpan MaxRefreshBackoff = TimeSpan.FromSeconds(16);
     private readonly RefreshScheduler _scheduler;
-    private readonly System.Windows.Forms.Timer _warmup = new() { Interval = 600 };
     private RouterMonitorForm? _window;
     private string _historyScopePreference = UsagePopoverPreferences.DefaultRouterHistoryScope;
     private bool _disposed;
@@ -41,17 +40,20 @@ internal sealed class RouterModule : IDisposable
         (_bar, _host, _enabled, _shutdown, _scheduler) = (bar, host, enabled, shutdown, scheduler);
         _bar.PluginPopoverRequested += Requested;
         _scheduler.Add(RefreshSource, () => RefreshInterval, RefreshMonitorAsync, maxBackoff: MaxRefreshBackoff);
-        // Build the (control-heavy) panel and warm initial data shortly after startup so first click is instant.
-        _warmup.Tick += (_, _) =>
-        {
-            _warmup.Stop();
-            if (_shutdown.IsCancellationRequested || !_enabled()) return;
-            var window = EnsureWindow();
-            window.Prewarm(_bar.UiScale, _bar.UiTheme, Screen.FromRectangle(_bar.ScreenBounds).WorkingArea);
-            _ = window.WarmInBackgroundAsync();
-        };
-        _warmup.Start();
+        // Use the first free message-loop turn instead of racing the user's first click.
+        Application.Idle += WarmOnIdle;
     }
+
+    private void WarmOnIdle(object? sender, EventArgs args)
+    {
+        Application.Idle -= WarmOnIdle;
+        if (_disposed || _shutdown.IsCancellationRequested || !_enabled() || _bar.IsDisposed) return;
+        var window = EnsureWindow();
+        if (window.Visible) return;
+        window.Prewarm(_bar.UiScale, _bar.UiTheme, Screen.FromRectangle(_bar.ScreenBounds).WorkingArea);
+        _ = window.WarmInBackgroundAsync();
+    }
+
     /// <summary>One monitor read; false (back off) when the Router host rejects or fails it.</summary>
     private async Task<bool> RefreshMonitorAsync()
     {
@@ -135,7 +137,8 @@ internal sealed class RouterModule : IDisposable
         _bar.PluginPopoverRequested -= Requested;
         _disposed = true;
         _scheduler.Remove(RefreshSource);
-        _warmup.Stop(); _warmup.Dispose(); _window?.Dispose();
+        Application.Idle -= WarmOnIdle;
+        _window?.Dispose();
         // The monitor and all Editor jobs have their own lifetime and ownership.
     }
 }

@@ -216,6 +216,11 @@ internal static partial class RouterModuleTests
             var grids = controls.OfType<RouterGrid>().Where(g => g.Columns.Contains("priority") || g.Columns.Count == 6).ToArray();
             var more = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "更多项目");
             var primary = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "筛选主工作区");
+            var allProjects = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "全部项目");
+            Check(allProjects.Visible && allProjects.Text == "全部" && allProjects.Selected && !primary.Selected
+                && allProjects.Parent == primary.Parent && allProjects.Right <= primary.Left
+                && !controls.OfType<RouterButton>().Any(b => b.Text.StartsWith("只看 ")),
+                "All and primary filters share the workspace row with no duplicate clear chip");
             var queue = grids.Single(g => g.Columns.Contains("priority"));
             var history = grids.Single(g => g.ColumnCount == 6);
             Check(!form.DetailsVisible && board.Visible && board.Model.Slots.Count == 4
@@ -303,17 +308,29 @@ internal static partial class RouterModuleTests
             Check(board.Visible && primary.Visible && board.SelectedSlotId == "POB_Verify_02"
                 && RouterJson.Text(form.Snapshot!.View, "projectKey") == slot02Key && !form.DetailsVisible,
                 "A selected slot keeps the whole strip and workspace visible with the correct project view");
-            var back = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "清除项目筛选");
-            back.PerformClick();
+            Check(allProjects.Visible && !allProjects.Selected, "A slot keeps All accessible");
+            allProjects.PerformClick();
             WaitForProject(RouterMonitorClient.AllProjects);
-            Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects && board.Visible && !back.Visible,
+            Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects && board.Visible && allProjects.Selected,
                 "The return shortcut restores all projects in one step");
             primary.PerformClick();
             WaitForProject(Fixture.Project);
-            Check(form.Snapshot?.ProjectKey == Fixture.Project && back.Visible && board.Visible && primary.Selected,
-                $"The primary project filters the records without navigating away ({scale}x, {form.FreshnessText}, selected={primary.Selected}, filter={back.Visible}, board={board.Visible})");
+            Check(form.Snapshot?.ProjectKey == Fixture.Project && !allProjects.Selected && board.Visible && primary.Selected,
+                $"The primary project filters the records without navigating away ({scale}x, {form.FreshnessText}, selected={primary.Selected}, all={allProjects.Selected}, board={board.Visible})");
             Pump(form.SetDetailsAsync(true));
             CheckDetailGeometry(form, controls, queue, history);
+            var scope = form.HistoryScope;
+            var filterButton = controls.OfType<RouterButton>().Single(button => button.AccessibleName == "筛选记录");
+            var search = controls.OfType<System.Windows.Forms.TextBox>().Single();
+            filterButton.PerformClick();
+            search.Text = "focus";
+            Pump(form.ApplyHistoryFiltersAsync());
+            allProjects.PerformClick();
+            WaitForProject(RouterMonitorClient.AllProjects);
+            Check(form.DetailsVisible && form.HistoryScope == scope && allProjects.Selected && !primary.Selected
+                && form.Bounds == bounds && filterButton.Selected && search.Visible && search.Text == "focus",
+                "All keeps the current date range, search, details and viewport");
+            Pump(form.SelectProjectAsync(Fixture.Project));
             form.ConfigureFor(new Rectangle(area.X + 464, area.Bottom, 48, 44), true, scale, theme, area);
             Check(form.Bounds == bounds && geometryChanges == 0, "Pinned details survive a live dock icon shift");
             Pump(form.SetDetailsAsync(false));
@@ -323,7 +340,7 @@ internal static partial class RouterModuleTests
                 && !primary.Selected && form.Bounds == beforeFilter, "Direct switching leaves the anchor and other targets in place");
             Pump(form.InspectVerifySlotAsync(board.Model.Slots[1]));
             Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects && board.SelectedSlotId is null
-                && !back.Visible && geometryChanges == 0, "Selecting the same slot clears the filter");
+                && allProjects.Selected && geometryChanges == 0, "Selecting the same slot clears the filter");
             Pump(form.SelectProjectAsync(Fixture.Project));
             Pump(form.OpenAllHistoryAsync());
             Check(form.Snapshot?.ProjectKey == RouterMonitorClient.AllProjects
@@ -398,11 +415,18 @@ internal static partial class RouterModuleTests
         Check(Unchanged() && form.FreshnessText.Contains("切换失败"), "A failed read leaves the previous scope intact");
 
         handler.HoldHistory = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        var superseded = form.SelectProjectAsync(Fixture.Project);
+        var superseded = form.SelectProjectAsync(other);
         Check(!superseded.IsCompleted && Unchanged(), "A ready queue cannot replace the previous scope before history");
+        var historyReads = handler.Routes.Count(route => route.AbsolutePath == "/api/history");
+        var queueReads = handler.Routes.Count(route => route.AbsolutePath == "/api/queue");
+        var primary = form.SelectProjectAsync(Fixture.Project);
+        Check(handler.Routes.Count(route => route.AbsolutePath == "/api/history") == historyReads
+            && handler.Routes.Count(route => route.AbsolutePath == "/api/queue") == queueReads + 1,
+            "First primary selection reuses its own overview history and still obtains a live queue");
+        handler.HoldHistory.SetResult();
         handler.HoldHistory = null;
-        Pump(Task.WhenAll(superseded, form.SelectProjectAsync(other)));
-        Check(form.Snapshot?.ProjectKey == other && firstQueue == queue.Rows[0] && firstHistory == history.Rows[0]
+        Pump(Task.WhenAll(superseded, primary));
+        Check(form.Snapshot?.ProjectKey == Fixture.Project && firstQueue == queue.Rows[0] && firstHistory == history.Rows[0]
             && !cleared && handler.Posts == 0, "A second selection supersedes the first without clearing or controlling");
         Pump(form.SelectProjectAsync(RouterMonitorClient.AllProjects));
         var reads = handler.Routes.Count;

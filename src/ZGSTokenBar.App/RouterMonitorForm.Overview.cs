@@ -34,8 +34,10 @@ internal sealed partial class RouterMonitorForm
         _primaryProjectTag.Kind = RouterButtonKind.Link;
         _primaryHeading.Height = _primaryDetail.Height = _primaryProjectTag.Height = 25;
         _primaryProjectTag.AutoSize = true;
+        _primaryProjectTag.MaximumSize = new Size(108, 0);
         _primaryHeading.Margin = Padding.Empty;
-        _primaryProjectTag.Margin = new Padding(0, 0, 6, 0);
+        _primaryProjectTag.Margin = Padding.Empty;
+        _more.Margin = new Padding(2, 0, 5, 0);
         _primaryElapsed.TextAlign = ContentAlignment.MiddleRight;
         _primaryTask.Dock = _primaryElapsed.Dock = _primaryAlert.Dock = DockStyle.Fill;
         _primaryTask.Margin = _primaryElapsed.Margin = _primaryAlert.Margin = Padding.Empty;
@@ -77,7 +79,15 @@ internal sealed partial class RouterMonitorForm
         primaryLayout.ColumnStyles.Add(new(SizeType.Percent, 100));
         primaryLayout.RowStyles.Add(new(SizeType.Absolute, 26));
         primaryLayout.RowStyles.Add(new(SizeType.Percent, 100));
-        primaryLayout.Controls.Add(Header(Flow(_primaryHeading, _primaryProjectTag, _primaryHeadline, _primaryDetail), primaryActions, 170), 0, 0);
+        var projectBar = _sharedWorkspace
+            ? Flow(_primaryHeading, _allProjects, _primaryProjectTag, _more, _primaryHeadline, _primaryDetail)
+            : Flow(_primaryHeading, _primaryProjectTag, _primaryHeadline, _primaryDetail);
+        primaryActions.AutoSize = true;
+        primaryActions.Dock = DockStyle.None;
+        primaryActions.Anchor = AnchorStyles.Right;
+        var primaryHeader = Header(projectBar, primaryActions, 0);
+        primaryHeader.ColumnStyles[1].SizeType = SizeType.AutoSize;
+        primaryLayout.Controls.Add(primaryHeader, 0, 0);
 
         _primarySingle = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
         _primarySingle.ColumnStyles.Add(new(SizeType.Percent, 100));
@@ -186,6 +196,9 @@ internal sealed partial class RouterMonitorForm
 
         _primaryProjectKey = primaryKey;
         _primaryView = primaryView;
+        _primaryProjectTag.Visible = primaryKey.Length > 0;
+        _primaryProjectTag.Text = RouterTaskPresentation.ProjectCaption(primaryName);
+        _primaryProjectName = primaryName;
 
         var showMulti = secondaryActive.Length > 0 || secondaryQueuedOnly.Length > 0;
         _active.Visible = showMulti;
@@ -236,7 +249,6 @@ internal sealed partial class RouterMonitorForm
             var jobs = activeNonVerify.Count(p => RouterJson.IsHex(RouterJson.Text(p.View, "requestId"), 32));
             var windows = activeNonVerify.Length - jobs;
             var needsAttention = activeNonVerify.Any(p => RouterJson.Text(p.View, "tone") is "negative" or "failed" or "attention" or "danger");
-            _primaryProjectTag.Visible = false;
             _primaryHeadline.Text = !fresh ? "状态未确认"
                 : windows > 0 ? $"{jobs} 个任务 · {windows} 个窗口"
                 : jobs > 0 ? $"{jobs} 项运行中" : "等待调度";
@@ -245,9 +257,6 @@ internal sealed partial class RouterMonitorForm
         }
         else
         {
-            _primaryProjectTag.Visible = primaryKey.Length > 0;
-            _primaryProjectTag.Text = RouterTaskPresentation.ProjectCaption(primaryName);
-            _primaryProjectName = primaryName;
             var hasView = primaryView.ValueKind == JsonValueKind.Object;
             var hasWindow = hasView && RouterMonitorClient.HasActiveEditorWindow(primaryView);
             var hasActiveReq = hasView && RouterJson.IsHex(RouterJson.Text(primaryView, "requestId"), 32);
@@ -319,6 +328,7 @@ internal sealed partial class RouterMonitorForm
             _verifyBoard.SelectedSlotId = slotId;
             _verifyBoard.Invalidate();
         }
+        SyncProjectPicker(snapshot);
     }
 
     private static (string Key, string Name, string Task, string TaskTip, string State, Color Tone, string Elapsed, string ElapsedTip, string StateTip) BuildActiveRow(

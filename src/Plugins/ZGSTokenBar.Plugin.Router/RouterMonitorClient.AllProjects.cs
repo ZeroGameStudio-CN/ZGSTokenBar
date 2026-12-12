@@ -101,7 +101,18 @@ public sealed partial class RouterMonitorClient
     }
 
     private async Task<JsonElement> AllPageAsync(bool history, string kind, string outcome, string day, string query,
-        int offset, int limit, CancellationToken token)
+        int offset, int limit, CancellationToken token) =>
+        (await ReadAllPageAsync(history, kind, outcome, day, query, offset, limit, token, null).ConfigureAwait(false)).Page;
+
+    // The overview already reads each project's first window. Keep just the requested
+    // history alongside the aggregate, with the same redaction as a single-project read.
+    public Task<(JsonElement Page, JsonElement? ProjectHistory)> OverviewHistoryAsync(
+        string project, string kind, string outcome, string day, string query, int limit, CancellationToken token) =>
+        ReadAllPageAsync(true, kind, outcome, day, query, 0, PageLimit(limit), token, Project(project));
+
+    private async Task<(JsonElement Page, JsonElement? ProjectHistory)> ReadAllPageAsync(
+        bool history, string kind, string outcome, string day, string query, int offset, int limit,
+        CancellationToken token, string? keepProject)
     {
         offset = Math.Max(0, offset);
         var projects = await ProjectCatalogAsync(token).ConfigureAwait(false);
@@ -249,7 +260,20 @@ public sealed partial class RouterMonitorClient
             writer.WriteEndObject();
         }
         using var document = JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length));
-        return document.RootElement.Clone();
+        JsonElement? projectHistory = null;
+        if (keepProject is not null)
+        {
+            foreach (var page in pages)
+            {
+                if (RouterJson.Text(page.Project, "key") != keepProject) continue;
+                var rows = RouterJson.Field(page.Metadata, "items");
+                if (rows.ValueKind == JsonValueKind.Array && rows.GetArrayLength() == Math.Min(limit, page.Total)
+                    && RouterJson.Integer(page.Metadata, "offset") == 0)
+                    projectHistory = RouterSlotHistory.WithoutRanges(page.Metadata);
+                break;
+            }
+        }
+        return (document.RootElement.Clone(), projectHistory);
     }
 
     private static JsonElement Element(JsonNode node)

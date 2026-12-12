@@ -20,7 +20,6 @@ internal sealed partial class RouterMonitorForm
     private FlowLayoutPanel _queueActions = null!;
     private TableLayoutPanel _historyLeft = null!;
     private readonly Label _queueEmpty = Label("暂无排队任务", 156);
-    private RouterButton _scopeButton = null!;
     private RouterSurface _currentSection = null!;
     private readonly RouterStatusBadge _headline = new() { Text = "读取中", Margin = Padding.Empty };
     private readonly Label _metrics = Label("", 420);
@@ -41,16 +40,12 @@ internal sealed partial class RouterMonitorForm
     private TableLayoutPanel _singleTask = null!;
     private FlowLayoutPanel _filters = null!;
     private readonly Label _currentHeading = Label("当前", 52), _queueHeading = Label("排队", 120), _historyHeading = Label("历史", 40), _historySummary = Label("", 260);
-    private readonly RouterHistoryMetricsStrip _historyMetrics = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 4), Visible = false };
+    private readonly Panel _historyTools = new() { Dock = DockStyle.Fill, Margin = Padding.Empty };
+    private readonly RouterHistoryMetricsStrip _historyMetrics = new() { Dock = DockStyle.Fill, Visible = false };
     private TableLayoutPanel _historyBody = null!;
 
     private void BuildTables()
     {
-        _scopeButton = Button("", () => SelectProjectAsync(RouterMonitorClient.AllProjects), RouterButtonKind.Link);
-        _scopeButton.AccessibleName = "清除项目筛选";
-        _scopeButton.Selected = true;
-        _scopeButton.Visible = false;
-
         _currentHeading.Height = 25; _queueHeading.Height = 30; _historyHeading.Height = _historySummary.Height = 28;
         _currentHeading.Margin = _queueHeading.Margin = _historyHeading.Margin = _historySummary.Margin = Padding.Empty;
         _metrics.TextAlign = ContentAlignment.MiddleRight;
@@ -153,7 +148,7 @@ internal sealed partial class RouterMonitorForm
         _historyToday = Button("今日", () => SelectHistoryScopeAsync(RouterHistoryRangeKind.Today));
         _historyToday.AccessibleName = "历史范围 今日";
         _historyToday.Margin = new Padding(1, 0, 1, 0);
-        _historyAll = Button("全部", () => SelectHistoryScopeAsync(RouterHistoryRangeKind.All));
+        _historyAll = Button("全部日期", () => SelectHistoryScopeAsync(RouterHistoryRangeKind.All));
         _historyAll.AccessibleName = "历史范围 全部";
         _historyAll.Margin = new Padding(1, 0, 1, 0);
         SyncHistoryScopeButtons();
@@ -188,9 +183,8 @@ internal sealed partial class RouterMonitorForm
         _historyHeader = Header(_historyLeft, right, 264);
         _historyBody.Controls.Add(_historyHeader, 0, 0);
         // Filters replace the timing row in place. Keep a single header and a fixed table origin.
-        var tools = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-        tools.Controls.Add(_historyMetrics);
-        _historyBody.Controls.Add(tools, 0, 1);
+        _historyTools.Controls.Add(_historyMetrics);
+        _historyBody.Controls.Add(_historyTools, 0, 1);
         _historyMetrics.ZeroEditorScriptsClicked += async (_, _) => await FilterZeroEditorScriptsAsync();
         _historyMetrics.PointerTooltipChanged += (_, _) => _tips.Set(_historyMetrics, _historyMetrics.PointerTooltip);
         Options(_kind, [("all", "全部类型"), ("compile", "编译"), ("editmode", "EditMode"), ("playmode", "PlayMode"), ("script", "脚本")]);
@@ -204,7 +198,7 @@ internal sealed partial class RouterMonitorForm
         _query.Dock = DockStyle.Fill; _query.BorderStyle = BorderStyle.None; search.Controls.Add(_query);
         _filters = Flow(_kind, _outcome, _day, search, Button("筛选", () => ApplyHistoryFiltersAsync(), RouterButtonKind.Primary));
         _filters.Visible = false;
-        tools.Controls.Add(_filters);
+        _historyTools.Controls.Add(_filters);
 
         _history.EmptyTitle = "正在读取历史…"; _history.EmptyDetail = "";
         _history.Columns.AddRange(
@@ -232,7 +226,7 @@ internal sealed partial class RouterMonitorForm
     private float _historyLogicalHeight;
 
     private void ApplyPanelLayout(Action change) =>
-        UiPaint.ApplyLayout(_body, change, _historyBody, _historyHeader, _historyLeft,
+        UiPaint.ApplyLayout(_body, change, _historyBody, _historyTools, _historyHeader, _historyLeft,
             _historyActions, _scopeFlow, _queueActions, _queue, _history);
 
     private void ApplyDensity()
@@ -269,11 +263,12 @@ internal sealed partial class RouterMonitorForm
         if (_controlling || _details == enabled || IsDisposed) return;
         CancelSwitch();
         _tips.Hide();
-        if (!_pinned) RequestPinChange(true);
+        if (!_pinned) RequestPinChange(true, activate: false);
         var resetQueue = !enabled && _queueOffset != 0;
         _details = enabled;
         if (!enabled)
         {
+            CancelPrefetch();
             _filtersVisible = false;
             ((RouterButton)_filterToggle).Selected = false;
             _kind.SelectedIndex = _outcome.SelectedIndex = 0;
@@ -360,7 +355,6 @@ internal sealed partial class RouterMonitorForm
             };
             _primarySection.Visible = !single;
             _currentSection.Visible = single && !disconnected;
-            _scopeButton.Visible = filtered;
             _verifySection.Visible = pool;
             _queueSection.Visible = _historySection.Visible = !disconnected;
             _inlineQueue = empty;
@@ -454,15 +448,19 @@ internal sealed partial class RouterMonitorForm
         _tips.Set(_metrics, progress);
     }
 
-    private void SyncProjectTitle(RouterSnapshot snapshot)
+    private void SyncProjectPicker(RouterSnapshot snapshot)
     {
-        if (_project == RouterMonitorClient.AllProjects) { _scopeButton.Text = ""; return; }
-        var name = snapshot.Projects.ValueKind == JsonValueKind.Array
+        // A slot or primary project already identifies itself. Name a selection
+        // from the overflow list here when it has no corresponding visible tile.
+        var showName = _project != RouterMonitorClient.AllProjects && _project != _primaryProjectKey && SelectedSlot is null;
+        var name = showName && snapshot.Projects.ValueKind == JsonValueKind.Array
             ? RouterJson.Text(snapshot.Projects.EnumerateArray().FirstOrDefault(p => RouterJson.Text(p, "key") == _project), "name")
             : "";
-        var caption = name.Length == 0 ? "当前项目" : RouterTaskPresentation.ProjectCaption(name);
-        _scopeButton.Text = $"只看 {(caption.Length > 10 ? caption[..9] + "…" : caption)}  ×";
-        _scopeButton.AccessibleDescription = $"清除 {name} 的项目筛选";
+        var caption = RouterTaskPresentation.ProjectCaption(name);
+        _more.Icon = showName ? RouterButtonIcon.None : RouterButtonIcon.More;
+        _more.Text = showName ? (caption.Length > 9 ? caption[..8] + "…" : caption) + " ▾" : "更多项目";
+        _more.Selected = showName;
+        _tips.Set(_more, showName ? name : "更多项目");
     }
 
     private Task ShowProjectsAsync()
@@ -664,7 +662,10 @@ internal sealed partial class RouterMonitorForm
         var space = _historyLogicalHeight - (_details ? 98 : 72);
         var row = _details ? Math.Max(34, desired) : desired;
         _historyMetrics.Visible = !filters && desired > 0 && space >= row;
-        _historyMetrics.Margin = new Padding(0, 0, 0, (int)Math.Round((row - desired + 4) * _popoverScale));
+        // A dock-filled child ignores Margin inside a Panel. Pad the host so a
+        // compact timing strip stays one line while filters keep the same origin.
+        _historyTools.Padding = filters || desired == 0 ? Padding.Empty
+            : new Padding(0, 0, 0, (int)Math.Round((row - desired + 4) * _popoverScale));
         var height = (filters || space >= row ? row : 0) * _popoverScale;
         if (Math.Abs(_historyBody.RowStyles[1].Height - height) < .5f) return;
         _historyBody.RowStyles[1].Height = height;
