@@ -402,9 +402,7 @@ if (args.Length == 1
 if (args.Length == 3
     && string.Equals(args[0], "--ai-gateway-plugin-package", StringComparison.OrdinalIgnoreCase))
 {
-    TestAiGatewayPluginPackage(args[1], args[2]);
-    Console.WriteLine("PASS AI Gateway verified package host protocol");
-    return 0;
+    return RunPluginPackage(args);
 }
 
 if (args.Length == 1

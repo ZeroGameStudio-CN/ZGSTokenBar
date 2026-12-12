@@ -98,20 +98,6 @@ sealed class LocalProbeTestPlugin(
     }
 }
 
-sealed class RecordingPluginCredentialBroker : IPluginCredentialBroker
-{
-    public int ResolveCalls { get; private set; }
-
-    public ValueTask<string?> ResolveAsync(
-        string pluginId,
-        string slot,
-        CancellationToken cancellationToken)
-    {
-        ResolveCalls++;
-        return ValueTask.FromResult<string?>(null);
-    }
-}
-
 sealed class RuntimeCatalogTestPlugin : IZgsPlugin
 {
     private readonly bool _publishOnStart;

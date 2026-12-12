@@ -62,11 +62,13 @@ unavailable and long-name cases at 96, 144 and 192 DPI.
 `npm run verify` is the graduation gate: static and Node contracts, .NET contracts, single-file App and NativeAOT CLI publication, isolated process-plugin acceptance, deterministic captures, and whitespace validation.
 
 The portable Provider fixtures run once in `ZGSTokenBar.ProviderTests`.
-Each gate builds the self-contained Windows test runner once in its own output
-directory and executes it directly. DPI and window lifetime checks use fresh
-processes. Cleanup fixtures run alongside packaging and UI checks, after the
-timing-sensitive suite. CI keeps distinct test and package checks in a matrix.
-Both modes use the same package check and capture selection as the combined gate.
+Each gate builds its Windows test runner once and launches it directly. CI
+runs the complete Windows suite in the tests job. The package job compiles
+only the shared plugin protocol test, assertions and their dependencies.
+That runner rejects all other commands. The combined gate uses the full
+runner for the same protocol check. DPI and window lifetime checks use fresh
+processes. Isolated cleanup fixtures overlap compilation in the tests job or
+packaging in the combined gate, outside the timing-sensitive suite.
 Standalone packaging starts the NativeAOT CLI while preparing the embedded
 plugin. The App waits for that plugin. Both publications must succeed before
 the signing and archive checks.

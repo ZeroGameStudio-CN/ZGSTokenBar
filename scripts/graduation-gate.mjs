@@ -432,6 +432,7 @@ async function runGate() {
       () => runCommand('node', ['--test', ...fastTestFiles], { buffered: true }),
     ]);
 
+    const runCleanupTests = () => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true });
     // ProviderTests owns the portable fixtures. Run them once alongside the Windows test build.
     // Keep independent output paths to prevent concurrent writes to shared Core artifacts.
     if (failureCode === 0) {
@@ -442,6 +443,7 @@ async function runGate() {
           '-c', 'Release',
           '--artifacts-path', buildArtifactsPath,
           '--output', testsOutput,
+          '-p:PackageProtocolOnly=' + (mode === 'package'),
           '--disable-build-servers',
         ], { buffered: true }),
       ];
@@ -461,6 +463,8 @@ async function runGate() {
           '-OutputPath', pluginPackage,
         ], { buffered: true }));
       }
+      // Without a packaging phase, overlap the isolated cleanup fixtures with compilation.
+      if (mode === 'tests' && cleanupTestFiles.length > 0) phase1Tasks.push(runCleanupTests);
       failureCode = await runParallel(phase1Tasks);
     }
 
@@ -483,9 +487,7 @@ async function runGate() {
       const suites = secondarySuites(options, captureOutput, pluginPackage)
         .map(args => [testsExe, args]);
       phase3Tasks.push(() => runChain(suites, { buffered: true }));
-      if (runTests && cleanupTestFiles.length > 0) {
-        phase3Tasks.push(() => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true }));
-      }
+      if (mode === 'all' && cleanupTestFiles.length > 0) phase3Tasks.push(runCleanupTests);
       failureCode = await runParallel(phase3Tasks);
     }
 

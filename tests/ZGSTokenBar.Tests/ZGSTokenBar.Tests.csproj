@@ -6,13 +6,25 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>true</SelfContained>
   </PropertyGroup>
+  <!-- The package job only needs the real host and plugin handshake. Both builds
+       use the same protocol fixture and assertions. No other command is accepted. -->
+  <PropertyGroup Condition="'$(PackageProtocolOnly)' == 'true'">
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);PACKAGE_PROTOCOL_ONLY</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(PackageProtocolOnly)' == 'true'">
+    <Compile Include="Program.PluginPackage.cs" />
+    <Compile Include="Program.Assertions.cs" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\ProcessPlugins\ZGSTokenBar.Plugin.AiGatewayObserver\ZGSTokenBar.Plugin.AiGatewayObserver.csproj" />
+    <ProjectReference Include="..\..\src\ZGSTokenBar.Host\ZGSTokenBar.Host.csproj" />
+    <ProjectReference Include="..\..\src\ZGSTokenBar.PluginSdk\ZGSTokenBar.PluginSdk.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(PackageProtocolOnly)' != 'true'">
     <ProjectReference Include="..\..\src\ZGSTokenBar.Core\ZGSTokenBar.Core.csproj" />
     <ProjectReference Include="..\..\src\ZGSTokenBar.App\ZGSTokenBar.App.csproj" />
     <ProjectReference Include="..\..\src\ZGSTokenBar.Builtins\ZGSTokenBar.Builtins.csproj" />
-    <ProjectReference Include="..\..\src\ZGSTokenBar.Host\ZGSTokenBar.Host.csproj" />
-    <ProjectReference Include="..\..\src\ZGSTokenBar.PluginSdk\ZGSTokenBar.PluginSdk.csproj" />
     <ProjectReference Include="..\..\src\ZGSTokenBar.Transport.NamedPipe\ZGSTokenBar.Transport.NamedPipe.csproj" />
   </ItemGroup>
 </Project>
