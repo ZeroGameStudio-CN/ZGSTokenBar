@@ -82,7 +82,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _observe = observe;
         _recordReadFailures = client is null && observe;
         _client = client ?? new();
-        _tips = new(() => _popoverScale);
+        _tips = new(() => _popoverScale, maxLines: 3);
 
         SuspendLayout();
         Text = "Router";
@@ -110,7 +110,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _body.RowStyles.Add(new(SizeType.Percent, 100));
         BuildWorkspaceSections();
         BuildTables();
-        foreach (var grid in new[] { _active, _queue, _history }) _tips.Bind(grid);
+        foreach (var grid in new[] { _active, _queue, _history }) grid.BindHints(_tips);
         _tips.Set(_verifyBoard, "");
         _tips.Set(_historyMetrics, "");
 
@@ -253,11 +253,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _historyMetrics.ApplyPalette(_palette);
         _root.RowStyles[0].Height = 38 * _popoverScale;
         SyncBodyLayout();
-        if (_historyMetrics.DesiredLogicalHeight > 0)
-        {
-            var compact = IsCompactMetricsViewport();
-            _historyMetrics.Update(_historyMetrics.Data, compact, _historyMetrics.AccessibleDescription ?? "");
-        }
+        _day.DropDownWidth = (int)Math.Round(212 * _popoverScale);
         SyncHistoryMetricsLayout(performLayout: false);
         _active.Columns["project"]!.Width = (int)Math.Round(92 * _popoverScale);
         _active.Columns["task"]!.DefaultCellStyle.Font = _primaryTask.Font;
@@ -431,7 +427,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     }
 
     private static ComboBox Combo(int width) => new RouterCombo { Width = width };
-    private static Label Label(string text, int width) => new() { Text = text, Width = width, Height = 31, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+    private static Label Label(string text, int width) => new MonitorLabel { Text = text, Width = width, Height = 26, UseMnemonic = false, TextAlign = ContentAlignment.MiddleLeft };
     private static FlowLayoutPanel Flow(params Control[] children) { var flow = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = false, AutoScroll = false }; flow.Controls.AddRange(children); return flow; }
     private static RouterSurface Section(string title) => RouterSurface.Section(title);
     private static TableLayoutPanel Header(Control left, Control right, int rightWidth) => CreateHeader(left, right, rightWidth);

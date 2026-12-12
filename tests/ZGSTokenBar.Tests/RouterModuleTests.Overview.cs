@@ -120,18 +120,24 @@ internal static partial class RouterModuleTests
             && RouterVerifyOverviewModel.PillAccent(model.Slots[1]) == UiTokens.Info
             && RouterVerifyOverviewModel.PillAccent(model.Slots[2]) == UiTokens.Negative
             && RouterVerifyOverviewModel.PillAccent(model.Slots[3]) == UiTokens.Muted
-            && slot2Tip.Contains("当前任务：HUD 修复") && slot2Tip.Contains("验测中") && slot2Tip.Contains("pro1 · HUD 修复")
+            && slot2Tip.Contains("当前任务：HUD 修复") && slot2Tip.Contains("验测中") && slot2Tip.Contains("pro1")
+            && model.Slots[1].LeaseOwnerLabel == "pro1 · HUD 修复" && slot2Tip.Split("HUD 修复").Length == 2
             && RouterVerifyOverviewModel.SlotTooltip(model.Slots[2]).Contains("TestAsset.asset")
-            && summaryTip.Contains("105116") && summaryTip.Contains("背包排序校验（排队中")
-            && summaryTip.Contains("近期记录：") && summaryTip.Contains("仅验 · 02") && summaryTip.Contains("cs:20178 · 01"),
+            && summaryTip.Contains("背包排序校验") && summaryTip.Contains("仅验 · 02")
+            && summaryTip.Split(Environment.NewLine).Length <= 3 && slot2Tip.Split(Environment.NewLine).Length <= 3
+            && !slot2Tip.Contains("PID") && model.RecentSubmissions.Any(item => item.LandedChangeset == 20178),
             "RouterVerifyOverviewModel parses slots, distinct accents, Chinese phases, active task bindings and recent history");
 
+        var hintText = slot2Tip.Split(Environment.NewLine, 2);
         using (var card = new TaskbarHintPopoverForm())
-        using (var hint = card.RenderForTest("验证池", slot2Tip,
-            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 144, expanded: true))
+        using (var hint = card.RenderForTest(hintText[0], hintText[1],
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 144, maxLines: 3))
         {
-            Check(hint.Height > 1.5 * (TaskbarHintPopoverForm.LogicalBodyHeightFor(slot2Tip) + 8),
-                "The shared hover card includes slot details beyond the compact taskbar preview");
+            Check(hint.Height == (int)Math.Round(1.5 * (TaskbarHintPopoverForm.LogicalBodyHeightFor(hintText[1]) + 8)),
+                "A slot hint fits a title and two short lines in the shared card");
+            using var longHint = card.RenderForTest(hintText[0], new string('长', 200) + slot2Tip,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), 144, maxLines: 3);
+            Check(longHint.Height == hint.Height, "Wrapping a long title cannot grow the hint beyond three visual lines");
             if (captureDirectory is not null) hint.Save(Path.Combine(captureDirectory, "router-slot-hint-144.png"));
         }
 
@@ -306,6 +312,9 @@ internal static partial class RouterModuleTests
             WaitForProject(Fixture.Project);
             Check(form.Snapshot?.ProjectKey == Fixture.Project && back.Visible && board.Visible && primary.Selected,
                 $"The primary project filters the records without navigating away ({scale}x, {form.FreshnessText}, selected={primary.Selected}, filter={back.Visible}, board={board.Visible})");
+            Pump(form.SetDetailsAsync(true));
+            CheckDetailGeometry(form, controls, queue, history);
+            Pump(form.SetDetailsAsync(false));
             var beforeFilter = form.Bounds;
             Pump(form.InspectVerifySlotAsync(board.Model.Slots[1]));
             Check(form.Snapshot?.ProjectKey == slot02Key && board.SelectedSlotId == "POB_Verify_02"
@@ -332,6 +341,34 @@ internal static partial class RouterModuleTests
         handler.ProjectViews[slot02Key] = SecondActiveProject("0:42");
         CheckShortOverview(handler, fourProjects: false);
         CheckAdditionalOverviewStates(captureDirectory);
+    }
+
+    private static void CheckDetailGeometry(RouterMonitorForm form, System.Windows.Forms.Control[] controls,
+        RouterGrid queue, RouterGrid history)
+    {
+        var filter = controls.OfType<RouterButton>().Single(button => button.AccessibleName == "筛选记录");
+        var panel = form.Bounds;
+        var table = history.RectangleToScreen(history.ClientRectangle);
+        foreach (var filtering in new[] { false, true, false })
+        {
+            if (filter.Selected != filtering) filter.PerformClick();
+            System.Windows.Forms.Application.DoEvents();
+            Check(form.Bounds == panel && history.RectangleToScreen(history.ClientRectangle) == table
+                && filter.Selected == filtering, $"Filters and timing share a row without moving the results at {panel.Size}, "
+                + $"filter={filter.Selected}, expected={table}, actual={history.RectangleToScreen(history.ClientRectangle)}");
+            foreach (var grid in new[] { queue, history })
+            {
+                Check(grid.ColumnHeadersVisible && grid.RowCount > 0 && grid.Rows.Cast<System.Windows.Forms.DataGridViewRow>()
+                    .Sum(row => row.Height) + grid.ColumnHeadersHeight <= grid.ClientSize.Height,
+                    $"Every detail table has labels and only complete rows at {panel.Size}");
+                Check(grid.Columns.Cast<System.Windows.Forms.DataGridViewColumn>().Where(c => c.Visible)
+                    .Sum(c => c.Width) == grid.ClientSize.Width, "Columns fit the full client width");
+            }
+            foreach (var control in controls.Where(c => c.Visible && c is RouterButton or RouterCombo
+                or System.Windows.Forms.Label { TextAlign: ContentAlignment.MiddleCenter }))
+                Check(control.Parent!.ClientRectangle.Contains(control.Bounds),
+                    $"No clipped detail controls at {panel.Size}: {control.AccessibleName ?? control.Text}");
+        }
     }
 
     private static void CheckProjectReplacement(RouterMonitorForm form, Fixture handler,
@@ -405,6 +442,19 @@ internal static partial class RouterModuleTests
         Check(!first.IsEmpty && !last.IsEmpty && first.Top == last.Top && last.Right <= board.Width + .01f
             && last.Bottom <= board.Height && history.Visible && history.RowCount > 0,
             "Short screens retain the single verification row and visible results");
+        if (fourProjects)
+        {
+            var controls = AllControls(form).ToArray();
+            var queue = controls.OfType<RouterGrid>().Single(g => g.Columns.Contains("priority"));
+            var active = controls.OfType<RouterGrid>().Single(g => g.AccessibleName == "当前项目任务");
+            var initial = board.RectangleToScreen(board.ClientRectangle);
+            Pump(form.SetDetailsAsync(true));
+            CheckDetailGeometry(form, controls, queue, history);
+            Check(active.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Count(r => r.Visible) == 4
+                && initial == board.RectangleToScreen(board.ClientRectangle),
+                "All four project rows and the verification strip stay in place when expanding details");
+            if (directory is not null) Save(form, Path.Combine(directory, "router-short-4proj-detail.png"));
+        }
         if (directory is not null)
             frame.Save(Path.Combine(directory, fourProjects ? "router-short-4proj-144.png" : "router-short-overview-144.png"),
                 System.Drawing.Imaging.ImageFormat.Png);

@@ -47,7 +47,10 @@ internal static class RouterTaskPresentation
     internal static RouterQueuePriority.Display Priority(string? priority, string? reason) =>
         RouterQueuePriority.Describe(priority, reason);
 
-    internal static string ProjectCaption(string name) => name switch { "ZGSProject_5" => "P5", "POB_Manual" => "Manual", _ => name };
+    internal static string ProjectCaption(string name) =>
+        name.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase)
+            ? $"验证 {RouterVerifyOverviewModel.ShortSlotName(name)}"
+            : name switch { "ZGSProject_5" => "P5", "POB_Manual" => "Manual", _ => name };
 
     internal static RouterHistoryDetails PreviewHistoryDetails(bool allProjects, int withoutCliCount, bool canFilter)
     {

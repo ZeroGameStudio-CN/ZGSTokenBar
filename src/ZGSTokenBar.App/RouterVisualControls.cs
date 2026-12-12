@@ -56,9 +56,10 @@ internal sealed class RouterButton : Button
     public override Size GetPreferredSize(Size proposedSize)
     {
         var s = RouterVisualGeometry.Scale(this);
-        if (IconOnly) return new((int)Math.Ceiling(26 * s), (int)Math.Ceiling(26 * s));
+        var height = (int)Math.Round(UiTokens.RowHeight * s);
+        if (IconOnly) return new(height, height);
         var width = TextRenderer.MeasureText(Text, Font).Width + 16 * s;
-        return new((int)Math.Ceiling(width), (int)Math.Ceiling(26 * s));
+        return new((int)Math.Ceiling(width), height);
     }
     protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
     protected override void OnMouseLeave(EventArgs e) { _hovered = false; Invalidate(); base.OnMouseLeave(e); }
@@ -209,23 +210,51 @@ internal sealed class RouterGrid : DataGridView
 
     internal int HoveredRow { get; private set; } = -1;
 
+    private UiHints? _hints;
+
+    internal void BindHints(UiHints hints)
+    {
+        ShowCellToolTips = false;
+        _hints = hints;
+        hints.Set(this, "");
+    }
+
+    internal static string CellHint(DataGridViewCell cell)
+    {
+        var tip = cell.ToolTipText;
+        if (tip.Length == 0) return "";
+        var column = cell.OwningColumn!;
+        if (column.Name == "project") return "";
+        if (column.Name == "source") tip = RouterTaskPresentation.Source(tip);
+        if (column.Name is "task" or "source" or "createdLocal" or "elapsed" or "state")
+        {
+            var text = cell.FormattedValue?.ToString() ?? "";
+            if ((column.Name == "task" || text == tip) && cell.PreferredSize.Width <= column.Width) return "";
+            if (column.Name == "task") return cell.Value?.ToString() ?? "";
+        }
+        return tip;
+    }
+
     protected override void OnCellMouseEnter(DataGridViewCellEventArgs e)
     {
         base.OnCellMouseEnter(e);
-        if (e.RowIndex < 0 || e.ColumnIndex < 0) return;
-        var cell = this[e.ColumnIndex, e.RowIndex];
-        if (cell.Tag is string && cell.OwningColumn?.Name == "project")
+        if (_hints is null || e.RowIndex < 0 || e.ColumnIndex < 0) return;
+        var hint = CellHint(this[e.ColumnIndex, e.RowIndex]);
+        _hints.Set(this, hint);
+        Cursor = hint.Length > 0 ? Cursors.Help : Cursors.Default;
+        if (Columns[e.ColumnIndex].Name == "project")
         {
             HoveredRow = e.RowIndex;
             Cursor = Cursors.Hand;
-            InvalidateCell(cell);
+            InvalidateCell(e.ColumnIndex, e.RowIndex);
         }
-        else if (cell.ToolTipText.Length > 0) Cursor = Cursors.Help;
     }
 
     protected override void OnCellMouseLeave(DataGridViewCellEventArgs e)
     {
         base.OnCellMouseLeave(e);
+        if (_hints is null) return;
+        _hints.Hide();
         Cursor = Cursors.Default;
         if (HoveredRow < 0) return;
         HoveredRow = -1;
@@ -398,9 +427,11 @@ internal sealed class RouterCombo : ComboBox
         using var brush = new SolidBrush(background); e.Graphics.FillRectangle(brush, e.Bounds);
         var index = e.Index >= 0 ? e.Index : SelectedIndex;
         var text = index >= 0 && index < Items.Count ? GetItemText(Items[index]) : Text;
-        var bounds = Rectangle.Inflate(e.Bounds, -(int)(7 * RouterVisualGeometry.Scale(this)), 0);
+        if (e.State.HasFlag(DrawItemState.ComboBoxEdit) && text?.IndexOf(" (", StringComparison.Ordinal) == 10)
+            text = text[..10];
+        var bounds = Rectangle.Inflate(e.Bounds, -(int)(4 * RouterVisualGeometry.Scale(this)), 0);
         TextRenderer.DrawText(e.Graphics, text, Font, bounds, Enabled ? Palette.Text : Palette.Muted,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis);
     }
     protected override void WndProc(ref Message message)
     {

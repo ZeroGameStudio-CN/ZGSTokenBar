@@ -230,77 +230,30 @@ internal sealed record RouterVerifyOverviewModel(
         return string.IsNullOrEmpty(leaf) ? path : leaf;
     }
 
-    internal static string EditorLine(RouterVerifySlotView slot)
+    internal static string SlotTooltip(RouterVerifySlotView slot)
     {
-        if (slot.EditorPid is { } pid)
+        var baseline = slot.LoadedChangeset is { } cs ? $"  ·  cs:{cs}" : "";
+        var title = $"{slot.SlotId}  ·  {StateDisplay(slot)}{baseline}";
+        if (slot.State is "dirty_blocked" or "offline")
         {
-            var ram = slot.EditorRamMb is { } mb ? $" · {mb / 1024d:0.0} GB" : "";
-            var mode = slot.EditorModeActive.Length > 0 ? slot.EditorModeActive : "running";
-            return $"PID {pid}（{mode}{ram} · {slot.EditorRunsSinceRestart} 轮）";
+            var sample = slot.DirtySample.FirstOrDefault();
+            return string.Join(Environment.NewLine, new[] { title, slot.LastError,
+                sample is null ? "" : $"未清变更 {slot.PendingCount} 项  ·  {PathLeaf(sample)}" }.Where(s => s.Length > 0));
         }
-        return slot.EditorMode == "on_demand_gui" ? "按需待机（未启动）" : "未运行";
+        if (slot.ActiveSubmission is { } task)
+        {
+            var owner = slot.LeaseOwnerLabel.Split(" · ", 2)[0];
+            var by = owner.Length == 0 ? "" : $"  ·  {owner}";
+            return $"{title}{Environment.NewLine}当前任务：{task.DisplayName}{Environment.NewLine}{task.FileCount} 个文件{by}";
+        }
+        return $"{title}{Environment.NewLine}{ModeDisplay(slot.EditorMode)}  ·  {slot.PendingCount} 项改动";
     }
 
-    internal static string SlotTooltip(RouterVerifySlotView slot, DateTimeOffset? now = null)
+    internal string SummaryTooltip()
     {
-        var clock = now ?? DateTimeOffset.UtcNow;
-        var lines = new List<string>
-        {
-            $"{slot.SlotId}  ·  {ModeDisplay(slot.EditorMode)}  ·  {StateDisplay(slot)}",
-            $"基线 {(slot.LoadedChangeset is { } cs ? "cs:" + cs.ToString(CultureInfo.InvariantCulture) : "—")}  ·  {slot.PendingCount} 项改动",
-        };
-        if (slot.ActiveSubmission is { } sub)
-        {
-            var meta = new List<string> { PhaseDisplay(sub.Phase), $"{sub.FileCount} 文件" };
-            var elapsed = FormatElapsed(sub.StartedAt, clock);
-            if (elapsed.Length > 0) meta.Add($"已耗时 {elapsed}");
-            if (slot.LeaseOwnerLabel.Length > 0) meta.Add(slot.LeaseOwnerLabel);
-            lines.Add($"当前任务：{sub.DisplayName}（{string.Join(" · ", meta)}）");
-        }
-        else if (slot.LeaseSubmissionId.Length > 0)
-        {
-            var who = slot.LeaseOwnerLabel.Length > 0 ? $"（{slot.LeaseOwnerLabel}）" : "";
-            lines.Add($"租约 {slot.LeaseSubmissionId[..Math.Min(8, slot.LeaseSubmissionId.Length)]}{who}");
-        }
-        lines.Add("Editor " + EditorLine(slot));
-        if (slot.DirtySample.Count > 0)
-            lines.Add("未清变更样例：" + string.Join("，", slot.DirtySample.Select(PathLeaf)));
-        if (slot.LastError.Length > 0)
-            lines.Add("备注：" + slot.LastError);
-        lines.Add("点击查看此槽位的排队和历史");
-        return string.Join(Environment.NewLine, lines);
-    }
-
-    internal string SummaryTooltip(DateTimeOffset? now = null)
-    {
-        var clock = now ?? DateTimeOffset.UtcNow;
-        var lines = new List<string>
-        {
-            DaemonPid is { } pid ? $"Verify/Submit Router（守护 PID {pid}）" : "Verify/Submit Router（守护未报活）",
-            $"排队 {Queued} · 执行 {Active} · 阻塞 {Blocked} · 完成 {Completed} · 失败 {Failed}",
-        };
-        if (BranchLocks > 0) lines.Add($"分支串行签入锁占用：{BranchLocks}");
-        if (ActiveSubmissions.Count > 0)
-        {
-            lines.Add("");
-            lines.Add("进行/阻塞中：");
-            foreach (var sub in ActiveSubmissions.Take(5))
-                lines.Add(FormatActiveLine(sub, clock));
-        }
-        if (QueuedSubmissions.Count > 0)
-        {
-            lines.Add("");
-            lines.Add("排队中：");
-            foreach (var sub in QueuedSubmissions.Take(5))
-                lines.Add(FormatQueuedLine(sub));
-        }
-        if (RecentSubmissions.Count > 0)
-        {
-            lines.Add("");
-            lines.Add("近期记录：");
-            foreach (var sub in RecentSubmissions.Take(5))
-                lines.Add(FormatRecentLine(sub));
-        }
+        var lines = new List<string> { $"排队 {Queued} · 执行 {Active} · 阻塞 {Blocked} · 完成 {Completed} · 失败 {Failed}" };
+        if (QueuedSubmissions.FirstOrDefault() is { } queued) lines.Add($"下一项  {queued.DisplayName}");
+        if (RecentSubmissions.FirstOrDefault() is { } recent) lines.Add(FormatRecentLine(recent));
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -336,19 +289,6 @@ internal sealed record RouterVerifyOverviewModel(
             Error: RouterJson.Text(item, "error"),
             ErrorCode: RouterJson.Text(item, "errorCode"));
     }
-
-    private static string FormatActiveLine(RouterVerifySubmissionView sub, DateTimeOffset now)
-    {
-        var parts = new List<string> { PhaseDisplay(sub.Phase) };
-        if (sub.SlotId.Length > 0) parts.Add(ShortSlotName(sub.SlotId));
-        parts.Add($"{sub.FileCount} 文件");
-        var elapsed = FormatElapsed(sub.StartedAt, now);
-        if (elapsed.Length > 0) parts.Add(elapsed);
-        return $"• {sub.DisplayName}（{string.Join(" · ", parts)}）";
-    }
-
-    private static string FormatQueuedLine(RouterVerifySubmissionView sub) =>
-        $"• {sub.DisplayName}（{PhaseDisplay(sub.Phase)} · {sub.FileCount} 文件）";
 
     private static string FormatRecentLine(RouterVerifySubmissionView sub)
     {

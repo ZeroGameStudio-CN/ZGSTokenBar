@@ -12,7 +12,7 @@ internal sealed partial class RouterMonitorForm
     private string? _switchTarget;
     private bool Switching => _switchRequest is not null;
     private bool _refreshing, _refreshHistoryRequested, _controlling, _available;
-    private int _queueOffset, _historyOffset, _generation, _historyGeneration, _queuePageSize = 3, _historyPageSize = 5, _queueTotal, _historyTotal, _metricsLogicalHeight;
+    private int _queueOffset, _historyOffset, _generation, _historyGeneration, _queuePageSize = 3, _historyPageSize = 5, _queueTotal, _historyTotal;
     private bool _modal, _filtersVisible;
     private DateTimeOffset _historyReadAt, _historyAttemptAt;
     private readonly RouterHistoryBuffer _historyBuffer = new();
@@ -539,7 +539,7 @@ internal sealed partial class RouterMonitorForm
                     RouterJson.Text(data, "queuePriority"), RouterJson.Text(data, "queuePriorityReason"));
                 var task = RouterJson.Text(data, "task");
                 var source = RouterJson.Text(data, "source");
-                RouterGrid.SetCell(row.Cells["task"]!, task, JoinDetails(task, priority.ToolTip, source));
+                RouterGrid.SetCell(row.Cells["task"]!, task, task);
                 RouterGrid.SetCell(row.Cells["priority"]!, priority.Label, priority.ToolTip);
                 row.Cells["priority"]!.Tag = priority.Tone;
                 RouterGrid.SetCell(row.Cells["source"]!, RouterTaskPresentation.Source(source), source);
@@ -750,7 +750,6 @@ internal sealed partial class RouterMonitorForm
             ? "今日暂无已结束记录"
             : "没有匹配的记录";
         if (slice.Items.Count == 0) _history.Invalidate();
-        _tips.Set(_historySummary, statistics);
         _historySummary.AccessibleDescription = statistics;
         UpdateControls();
         StartSiblingPrefetch(snapshot, project, kind, outcome, day, query, offset, today, daysScopeKey, _generation);

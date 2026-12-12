@@ -6,7 +6,10 @@ internal sealed class MonitorTablePager
     private readonly RouterGrid _grid;
     private readonly RouterButton _previous = new() { Icon = RouterButtonIcon.Previous, AccessibleName = "上一页 / Previous page" };
     private readonly RouterButton _next = new() { Icon = RouterButtonIcon.Next, AccessibleName = "下一页 / Next page" };
-    private readonly Label _page = new() { Width = 54, Height = 26, Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleCenter };
+    internal static Label PageLabel(int width) =>
+        new MonitorLabel { Width = width, Height = 26, Margin = Padding.Empty, TextAlign = ContentAlignment.MiddleCenter };
+
+    private readonly Label _page = PageLabel(54);
     private readonly bool _hideSinglePage;
     private int _offset;
     private bool _queued, _applying;

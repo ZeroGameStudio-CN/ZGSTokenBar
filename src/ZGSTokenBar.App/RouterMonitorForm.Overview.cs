@@ -241,7 +241,7 @@ internal sealed partial class RouterMonitorForm
                 : windows > 0 ? $"{jobs} 个任务 · {windows} 个窗口"
                 : jobs > 0 ? $"{jobs} 项运行中" : "等待调度";
             _primaryHeadline.Accent = RouterVisualPalette.State(!fresh ? "warning" : needsAttention ? "negative" : jobs > 0 ? "running" : "waiting");
-            _primaryLogicalHeight = Math.Clamp(54 + rowsToDisplay.Count * 28, 108, 162);
+            _primaryLogicalHeight = Math.Clamp(54 + rowsToDisplay.Count * (int)UiTokens.RowHeight, 108, 158);
         }
         else
         {
@@ -272,19 +272,15 @@ internal sealed partial class RouterMonitorForm
             var owner = hasView ? RouterJson.Text(RouterJson.Field(primaryView, "owner"), "label") : "";
             var progress = fresh && hasView ? RouterJson.Text(primaryView, "progressClock") : "";
             var observation = hasView ? Observation(primaryView) : "";
-            var detailParts = new List<string>(3);
-            if (!string.IsNullOrWhiteSpace(progress)) detailParts.Add(progress);
-            if (!string.IsNullOrWhiteSpace(heading.Context) && observation.Length == 0) detailParts.Add(heading.Context);
-            if (!string.IsNullOrWhiteSpace(owner))
-            {
-                var source = RouterTaskPresentation.Source(owner).Split(" · ", 2)[0];
-                detailParts.Add("来源 " + (source.Length > 30 ? source[..30] + "…" : source));
-            }
-            _primaryDetail.Text = string.Join("  ·  ", detailParts);
+            var source = RouterTaskPresentation.Source(owner).Split(" · ", 2)[0];
+            if (source == "verify-router") source = "验证池";
+            var context = progress.Length > 0 ? progress : observation.Length == 0 ? heading.Context : "";
+            _primaryDetail.Text = string.Join("  ·  ", new[] { source.Length > 0 ? "来源 " + source : "", context }
+                .Where(part => !string.IsNullOrWhiteSpace(part)));
             _tips.Set(_primaryElapsed, progress);
-            _tips.Set(_primaryHeadline, observation);
-            _tips.Set(_primaryTask, JoinDetails(heading.Original, owner, progress, observation));
-            _tips.Set(_primaryDetail, JoinDetails(owner, heading.Context, progress, observation));
+            _primaryHeadline.AccessibleDescription = observation;
+            _tips.Set(_primaryTask, heading.Original);
+            _tips.Set(_primaryDetail, RouterTaskPresentation.Source(owner));
 
             var showAlert = fresh && (pTone is "warning" or "negative" or "failed" or "attention" || hasWindow) && observation.Length > 0;
             _primaryAlert.Visible = showAlert;
@@ -304,7 +300,7 @@ internal sealed partial class RouterMonitorForm
     private void SyncProjectSelection(RouterSnapshot snapshot)
     {
         _primaryProjectTag.Selected = _project == _primaryProjectKey;
-        _tips.Set(_primaryProjectTag, _primaryProjectTag.Selected ? "取消筛选" : $"筛选 {_primaryProjectName}");
+        _primaryProjectTag.AccessibleDescription = _primaryProjectTag.Selected ? "取消筛选" : $"筛选 {_primaryProjectName}";
         foreach (DataGridViewRow row in _active.Rows)
         {
             var cell = row.Cells[0];

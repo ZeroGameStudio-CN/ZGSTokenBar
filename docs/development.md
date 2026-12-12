@@ -62,8 +62,14 @@ unavailable and long-name cases at 96, 144 and 192 DPI.
 `npm run verify` is the graduation gate: static and Node contracts, .NET contracts, single-file App and NativeAOT CLI publication, isolated process-plugin acceptance, deterministic captures, and whitespace validation.
 
 The portable Provider fixtures run once in `ZGSTokenBar.ProviderTests`.
-The Windows suite keeps separate native DPI and window lifecycle checks.
-Combined and split gates use the same package check and capture selection.
+Each gate builds the self-contained Windows test runner once in its own output
+directory and executes it directly. DPI and window lifetime checks use fresh
+processes. Cleanup fixtures run alongside packaging and UI checks, after the
+timing-sensitive suite. CI keeps distinct test and package checks in a matrix.
+Both modes use the same package check and capture selection as the combined gate.
+Standalone packaging starts the NativeAOT CLI while preparing the embedded
+plugin. The App waits for that plugin. Both publications must succeed before
+the signing and archive checks.
 
 `scripts/build-ai-gateway-observer-plugin.ps1` builds the independently verifiable DeepSeek Harness package. The portable build embeds that exact package so a normal application start can idempotently install the missing bundled version before local-only Provider discovery runs. Version 1.2.5 uses the same length-prefixed frame reader and writer as the host. It installs alongside earlier immutable versions. No runtime package or pricing download is required.
 
@@ -185,11 +191,14 @@ execution, cleanup, other activity and unmeasured time. Cleanup is included
 in Router overhead and is subtracted before drawing other activity. Shares use
 the occupied total and are rounded to tenths by largest remainder. Missing
 timing evidence does not become a zero-duration execution.
-Hover a slot for its task, baseline, editor and unclaimed changes. Hover the
-pool label for pending and recent submissions. The queue count excludes
+Slot hints show the baseline, task or blocking detail in up to three lines.
+The pool label shows counts, the next queued item and the latest result.
+Full verification metadata remains available through the Router CLI. The queue count excludes
 running and blocked work. Editor windows are counted separately from requests.
-Details reveals sources, priority, pagination, metrics, filters and management
-controls in the same panel. Opening all history clears the project and date
+Details keeps the workspace and column headings visible, uses the same time
+shares and project abbreviations, and adds source, priority and paging controls.
+Filters replace the timing row in place. Long titles stay on one line, with
+the full record available by double-click. Opening all history clears the project and date
 filters without overwriting the saved date preference.
 Queue pages request the visible row count and bypass background
 snapshot polling. History requests only finished requests (successful, failed or
@@ -209,12 +218,12 @@ pages locally, keyed by server instance, project and filters. Obsolete read requ
 are cancelled; matching in-flight history reads are shared. Outside text or menu
 interaction, the first history page refreshes when project counts change or after
 60 seconds, with at least ten seconds between automatic attempts. Older pages
-retain their snapshot until explicit refresh or context change. The snapshot time
-is available with history statistics. Double-click a history row for its result,
+retain their snapshot until explicit refresh or context change. The accessible history description includes the snapshot time and full statistics. Double-click a history row for its result,
 timings and resource release status. The detail dialog can copy the original JSON.
 History is never used as execution or release authority. Current execution
 actions use the existing dark context-menu renderer. Filters are collapsed by
-default; full timestamps and waiting/cleanup durations remain in row hover/details.
+default. Time cells give short waiting and cleanup hints. The full breakdown
+stays in the record dialog.
 Wheel gestures page the table under the pointer in Details. High-resolution
 partial deltas accumulate. At page boundaries no extra request is made.
 The standard hover is 624 by 532 logical pixels. Idle and disconnected hovers

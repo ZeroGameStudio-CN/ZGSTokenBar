@@ -111,7 +111,7 @@ internal static class UiPalette
 internal static class UiPaint
 {
     private const int WmSetRedraw = 0x000B;
-    private const uint RedrawChildren = 0x0081; // RDW_INVALIDATE | RDW_ALLCHILDREN
+    private const uint RedrawChildren = 0x0485; // RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME
 
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr parameter, IntPtr data);

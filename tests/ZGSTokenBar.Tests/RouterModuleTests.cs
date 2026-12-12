@@ -584,8 +584,11 @@ internal static partial class RouterModuleTests
         Pump(form.RefreshViewAsync());
         var queue = AllControls(form).OfType<System.Windows.Forms.DataGridView>().Single(grid => grid.Columns.Contains("priority"));
         var taskHint = queue.Rows[0].Cells["task"]!.ToolTipText;
-        Check(!queue.ShowCellToolTips && taskHint.Contains("合成测试") && taskHint.Contains("解除共享编译阻塞")
-            && taskHint.Contains("原对话 0"), "Shared queue hints include the full title, priority reason and source");
+        Check(!queue.ShowCellToolTips && taskHint.Contains("合成测试") && !taskHint.Contains("解除共享编译阻塞")
+            && queue.Rows[0].Cells["source"]!.ToolTipText == "原对话 0"
+            && RouterGrid.CellHint(queue.Rows[0].Cells["source"]!).Length == 0
+            && RouterGrid.CellHint(queue.Rows[0].Cells["task"]!) == taskHint,
+            "A clipped task shows its title and a readable source does not spawn a second hint");
         var rows = queue.Rows.Cast<System.Windows.Forms.DataGridViewRow>().Take(4).ToArray();
         Check(rows.Select(row => RouterJson.Integer((JsonElement)row.Tag!, "rank")).SequenceEqual([1, 2, 3, 4]),
             "Priority decoration retains the server's queue order");

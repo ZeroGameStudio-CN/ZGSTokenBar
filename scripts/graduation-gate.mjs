@@ -418,14 +418,9 @@ async function runGate() {
     return codes.find(code => code !== 0) ?? 0;
   }
 
-  const testsRunPrefix = [
-    'run',
-    '--no-build',
-    '--project', 'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
-    '-c', 'Release',
-    '--artifacts-path', buildArtifactsPath,
-    '--disable-build-servers',
-  ];
+  // The Windows suite is self-contained. Launch this exact build for every isolated process.
+  const testsOutput = join(artifactsPath, 'windows-tests');
+  const testsExe = join(testsOutput, 'ZGSTokenBar.Tests.exe');
 
   const gateStartedAt = Date.now();
   let failureCode = 0;
@@ -446,6 +441,7 @@ async function runGate() {
           'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
           '-c', 'Release',
           '--artifacts-path', buildArtifactsPath,
+          '--output', testsOutput,
           '--disable-build-servers',
         ], { buffered: true }),
       ];
@@ -470,10 +466,10 @@ async function runGate() {
 
     // Phase 2: run the default .NET suite solo so allocation and timing assertions see minimal background load.
     if (failureCode === 0 && runTests) {
-      failureCode = await runCommand('dotnet', testsRunPrefix);
+      failureCode = await runCommand(testsExe, []);
     }
 
-    // Phase 3: run portable packaging (package/all) and secondary .NET suites with --no-build.
+    // Phase 3: independent cleanup fixtures overlap packaging and secondary UI checks.
     if (failureCode === 0) {
       const phase3Tasks = [];
       if (runPackage) {
@@ -485,9 +481,9 @@ async function runGate() {
         ], { buffered: true }));
       }
       const suites = secondarySuites(options, captureOutput, pluginPackage)
-        .map(args => ['dotnet', [...testsRunPrefix, '--', ...args]]);
+        .map(args => [testsExe, args]);
       phase3Tasks.push(() => runChain(suites, { buffered: true }));
-      if (runTests && !runPackage && cleanupTestFiles.length > 0) {
+      if (runTests && cleanupTestFiles.length > 0) {
         phase3Tasks.push(() => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true }));
       }
       failureCode = await runParallel(phase3Tasks);
@@ -509,7 +505,7 @@ async function runGate() {
       }
     }
 
-    // Phase 4: run shipped CLI acceptance suites (and serialized cleanup fixtures in combined 'all' mode).
+    // Phase 4: run acceptance against the complete portable package.
     if (failureCode === 0 && runPackage) {
       const phase4Tasks = [
         () => runCommand(join(cliOutput, 'ZGSTokenBar.Cli.exe'), [
@@ -525,10 +521,6 @@ async function runGate() {
           'scripts/config-prefs-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'config-prefs-cli'),
         ], { buffered: true }),
       ];
-      if (runTests && cleanupTestFiles.length > 0) {
-        // Run the two isolated cleanup test files concurrently in combined mode.
-        phase4Tasks.push(() => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true }));
-      }
       failureCode = await runParallel(phase4Tasks);
     }
 

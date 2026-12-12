@@ -36,10 +36,10 @@ internal sealed class TaskbarHintPopoverForm : UiCardPopoverForm
         string detail,
         float scale,
         bool animateMotion,
-        bool expanded = false)
+        int maxLines = 0)
     {
         var wasVisible = BeginShow(animateMotion);
-        PrepareContent(title, detail, scale, expanded, Screen.FromRectangle(anchorScreen).WorkingArea.Size);
+        PrepareContent(title, detail, scale, maxLines, Screen.FromRectangle(anchorScreen).WorkingArea.Size);
         ShowAtAnchor(owner, anchorScreen, wasVisible);
     }
 
@@ -48,11 +48,11 @@ internal sealed class TaskbarHintPopoverForm : UiCardPopoverForm
         string detail,
         QuotaBackgroundTheme theme,
         int dpi,
-        bool expanded = false)
+        int maxLines = 0)
     {
         BackgroundTheme = theme;
         BackColor = UiTokens.CardSurface;
-        PrepareContent(title, detail, dpi / 96f, expanded, new Size(1920, 1080));
+        PrepareContent(title, detail, dpi / 96f, maxLines, new Size(1920, 1080));
         TailSide = PopoverTailSide.Bottom;
         TailOffset = _logicalBodyWidth / 2f;
         ClientSize = new Size(Scale(_logicalBodyWidth), Scale(_logicalBodyHeight + LogicalTailSize));
@@ -139,10 +139,11 @@ internal sealed class TaskbarHintPopoverForm : UiCardPopoverForm
             .DefaultIfEmpty("—")
             .ToArray();
 
-    private void PrepareContent(string title, string detail, float scale, bool expanded, Size available)
+    private void PrepareContent(string title, string detail, float scale, int maxLines, Size available)
     {
         UiScale = Math.Max(1, scale);
         _title = title;
+        var expanded = maxLines > 0;
         if (!expanded) _detailLines = Lines(detail);
         var maxWidth = expanded ? Math.Clamp((int)(available.Width / UiScale) - 32, LogicalMinimumBodyWidth, 440) : LogicalBodyWidth;
 
@@ -153,7 +154,7 @@ internal sealed class TaskbarHintPopoverForm : UiCardPopoverForm
         {
             // Use the same card for short commands and multi-line diagnostic text.
             var width = maxWidth - 28;
-            var capacity = Math.Max(1, ((int)(available.Height / UiScale) - 74) / LogicalLineHeight);
+            var capacity = Math.Min(maxLines - 1, Math.Max(1, ((int)(available.Height / UiScale) - 74) / LogicalLineHeight));
             var lines = new List<string>();
             using var format = new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.Character };
             foreach (var line in (title + "\n" + detail).Split(['\n', '\r'], StringSplitOptions.RemoveEmptyEntries))
@@ -164,6 +165,13 @@ internal sealed class TaskbarHintPopoverForm : UiCardPopoverForm
                     var font = lines.Count == 0 ? _titleFont : _detailFont;
                     measurement.MeasureString(rest, font, new SizeF(width, LogicalTitleHeight * 2), format, out var count, out _);
                     count = Math.Clamp(count, 1, rest.Length);
+                    if (count < rest.Length && lines.Count == capacity)
+                    {
+                        var end = Math.Max(0, count - 2);
+                        if (end > 0 && char.IsHighSurrogate(rest[end - 1])) end--;
+                        lines.Add(rest[..end] + "…");
+                        break;
+                    }
                     lines.Add(rest[..count]);
                     rest = rest[count..];
                 }
@@ -201,7 +209,7 @@ internal sealed class TaskbarHintPopoverForm : UiCardPopoverForm
 }
 
 /// <summary>One lazy taskbar hint per surface, shared by controls and table cells.</summary>
-internal sealed class UiHints(Func<float> scale) : IDisposable
+internal sealed class UiHints(Func<float> scale, int maxLines = int.MaxValue) : IDisposable
 {
     private readonly Dictionary<Control, string> _text = [];
     private readonly System.Windows.Forms.Timer _delay = new() { Interval = 280 };
@@ -220,34 +228,16 @@ internal sealed class UiHints(Func<float> scale) : IDisposable
             source.MouseLeave += Leave;
             source.MouseDown += Leave;
             source.VisibleChanged += Leave;
-            if (source is Label label)
-            {
-                label.AutoEllipsis = false;
-                label.UseMnemonic = false;
-            }
         }
         if (previous == text) return;
         _text[source] = text;
-        if (source is Label) source.Cursor = text.Length > 0 ? Cursors.Help : Cursors.Default;
+        if (source is Label)
+            source.Cursor = text.Length > 0 && text != source.Text ? Cursors.Help : Cursors.Default;
         if (_target == source)
         {
             if (text.Length == 0) Hide();
             else if (_card?.Visible == true) Show(null, EventArgs.Empty);
         }
-    }
-
-    internal void Bind(DataGridView grid)
-    {
-        grid.ShowCellToolTips = false;
-        Set(grid, "");
-        grid.CellMouseEnter += CellEntered;
-        grid.CellMouseLeave += Leave;
-    }
-
-    private void CellEntered(object? sender, DataGridViewCellEventArgs e)
-    {
-        if (sender is DataGridView grid)
-            Set(grid, e.RowIndex >= 0 && e.ColumnIndex >= 0 ? grid[e.ColumnIndex, e.RowIndex].ToolTipText : "");
     }
 
     private void Track(object? sender, MouseEventArgs args)
@@ -268,10 +258,12 @@ internal sealed class UiHints(Func<float> scale) : IDisposable
             Hide();
             return;
         }
+        if (source is Label label && label.Text == _text[source]
+            && TextRenderer.MeasureText(label.Text, label.Font).Width <= label.Width) return;
         var content = _text[source].Split('\n', 2);
         _card ??= new TaskbarHintPopoverForm();
         _card.ShowFor(owner, new Rectangle(point.X - 2, point.Y - 6, 4, 24),
-            content[0].TrimEnd(), content.Length > 1 ? content[1] : "", scale(), animateMotion: false, expanded: true);
+            content[0].TrimEnd(), content.Length > 1 ? content[1] : "", scale(), animateMotion: false, maxLines);
     }
 
     private void Leave(object? sender, EventArgs args)
@@ -297,11 +289,6 @@ internal sealed class UiHints(Func<float> scale) : IDisposable
             source.MouseLeave -= Leave;
             source.MouseDown -= Leave;
             source.VisibleChanged -= Leave;
-            if (source is DataGridView grid)
-            {
-                grid.CellMouseEnter -= CellEntered;
-                grid.CellMouseLeave -= Leave;
-            }
         }
         _text.Clear();
     }

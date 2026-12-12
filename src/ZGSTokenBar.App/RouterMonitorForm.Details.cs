@@ -19,7 +19,7 @@ internal sealed partial class RouterMonitorForm
     private BodyLayout? _lastBodyLayout;
     private FlowLayoutPanel _queueActions = null!;
     private TableLayoutPanel _historyLeft = null!;
-    private readonly Label _queueEmpty = Label("暂无排队任务", 210);
+    private readonly Label _queueEmpty = Label("暂无排队任务", 156);
     private RouterButton _scopeButton = null!;
     private RouterSurface _currentSection = null!;
     private readonly RouterStatusBadge _headline = new() { Text = "读取中", Margin = Padding.Empty };
@@ -27,8 +27,8 @@ internal sealed partial class RouterMonitorForm
     private readonly Label _task = Label("", 760);
     private readonly Label _detail = Label("", 760);
     private readonly Label _source = Label("", 760);
-    private readonly Label _queuePage = Label("", 180);
-    private readonly Label _historyPage = Label("", 180);
+    private readonly Label _queuePage = MonitorTablePager.PageLabel(72);
+    private readonly Label _historyPage = MonitorTablePager.PageLabel(72);
     private readonly RouterGrid _queue = Grid();
     private readonly RouterGrid _history = Grid();
     private readonly ComboBox _kind = Combo(110), _outcome = Combo(110), _day = Combo(135);
@@ -94,13 +94,13 @@ internal sealed partial class RouterMonitorForm
         // Queue and history share the first two column widths and the same source offset.
         _queue.EmptyTitle = "正在读取队列…"; _queue.EmptyDetail = "";
         _queue.Columns.AddRange(
-            Column("task", "任务", 239),
-            Column("priority", "优先级", 99),
-            Column("source", "来源对话", 249),
-            Column("wait", "等待", 65));
+            Column("task", "任务", 270),
+            Column("priority", "优先级", 96),
+            Column("source", "来源", 212),
+            Column("wait", "等待", 74));
         _queue.Columns["priority"]!.DisplayIndex = 0;
         _queue.Columns["priority"]!.MinimumWidth = 56;
-        Align(_queue.Columns["priority"]!, DataGridViewContentAlignment.MiddleLeft);
+        Align(_queue.Columns["priority"]!, DataGridViewContentAlignment.MiddleCenter);
         Align(_queue.Columns["wait"]!, DataGridViewContentAlignment.MiddleRight);
         _queue.CellPainting += PaintQueuePriority;
         _queue.CellFormatting += FormatPreviewCell;
@@ -115,7 +115,6 @@ internal sealed partial class RouterMonitorForm
         _queuePrevious = IconButton(RouterButtonIcon.Previous, "队列上一页", () => PageQueueAsync(-1));
         _queueNext = IconButton(RouterButtonIcon.Next, "队列下一页", () => PageQueueAsync(1));
         _queue.PageRequested += async (_, pages) => await PageQueueAsync(pages);
-        _queuePage.Width = 64; _queuePage.TextAlign = ContentAlignment.MiddleCenter;
         var queueBody = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 2 };
         queueBody.ColumnStyles.Add(new(SizeType.Percent, 100));
         queueBody.RowStyles.Add(new(SizeType.Absolute, 30));
@@ -125,7 +124,7 @@ internal sealed partial class RouterMonitorForm
         _queueEmpty.Visible = false;
         _queueEmpty.Height = 30;
         _queueEmpty.Margin = new Padding(8, 0, 0, 0);
-        queueBody.Controls.Add(Header(Flow(_queueHeading, _queueEmpty), _queueActions, 244), 0, 0);
+        queueBody.Controls.Add(Header(Flow(_queueHeading, _queueEmpty), _queueActions, 264), 0, 0);
         _queue.Margin = Padding.Empty;
         queueBody.Controls.Add(_queue, 0, 1);
         _queueSection = Section("排队");
@@ -134,12 +133,11 @@ internal sealed partial class RouterMonitorForm
         _body.Controls.Add(_queueSection, 0, 3);
 
         // History
-        _kind.Width = _outcome.Width = 86; _day.Width = 154; _query.Width = 136;
+        _kind.Width = _outcome.Width = 94; _day.Width = 128;
         _kind.AccessibleName = "任务类型"; _outcome.AccessibleName = "结果"; _day.AccessibleName = "日期"; _query.AccessibleName = "搜索任务或对话";
-        _historyBody = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 4 };
+        _historyBody = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 1, RowCount = 3 };
         _historyBody.ColumnStyles.Add(new(SizeType.Percent, 100));
         _historyBody.RowStyles.Add(new(SizeType.Absolute, 28));
-        _historyBody.RowStyles.Add(new(SizeType.Absolute, 0));
         _historyBody.RowStyles.Add(new(SizeType.Absolute, 0));
         _historyBody.RowStyles.Add(new(SizeType.Percent, 100));
 
@@ -152,7 +150,6 @@ internal sealed partial class RouterMonitorForm
             SetFiltersVisible(!_filtersVisible);
             if (!TryResizeHistory()) await HistoryAsync();
         });
-        _historyPage.Width = 64; _historyPage.TextAlign = ContentAlignment.MiddleCenter;
         _historyToday = Button("今日", () => SelectHistoryScopeAsync(RouterHistoryRangeKind.Today));
         _historyToday.AccessibleName = "历史范围 今日";
         _historyToday.Margin = new Padding(1, 0, 1, 0);
@@ -160,8 +157,6 @@ internal sealed partial class RouterMonitorForm
         _historyAll.AccessibleName = "历史范围 全部";
         _historyAll.Margin = new Padding(1, 0, 1, 0);
         SyncHistoryScopeButtons();
-        _tips.Set(_historyToday, "仅查看今日已结束记录与槽位耗时拆解");
-        _tips.Set(_historyAll, "查看保留窗口内全部记录与日均统计");
 
         _historyHeading.Dock = DockStyle.None;
         _historyHeading.AutoSize = true;
@@ -190,9 +185,12 @@ internal sealed partial class RouterMonitorForm
         _timingSummary.Margin = Padding.Empty;
         var right = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         right.Controls.AddRange([_historyActions, _timingSummary]);
-        _historyHeader = Header(_historyLeft, right, 278);
+        _historyHeader = Header(_historyLeft, right, 264);
         _historyBody.Controls.Add(_historyHeader, 0, 0);
-        _historyBody.Controls.Add(_historyMetrics, 0, 1);
+        // Filters replace the timing row in place. Keep a single header and a fixed table origin.
+        var tools = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        tools.Controls.Add(_historyMetrics);
+        _historyBody.Controls.Add(tools, 0, 1);
         _historyMetrics.ZeroEditorScriptsClicked += async (_, _) => await FilterZeroEditorScriptsAsync();
         _historyMetrics.PointerTooltipChanged += (_, _) => _tips.Set(_historyMetrics, _historyMetrics.PointerTooltip);
         Options(_kind, [("all", "全部类型"), ("compile", "编译"), ("editmode", "EditMode"), ("playmode", "PlayMode"), ("script", "脚本")]);
@@ -202,20 +200,20 @@ internal sealed partial class RouterMonitorForm
         {
             if (Key(_day) == PickDateKey) await ApplyHistoryFiltersAsync();
         };
-        var search = new RouterSurface { Input = true, Width = 150, Height = 30, Padding = new Padding(8, 6, 8, 6) };
+        var search = new RouterSurface { Input = true, Width = 166, Height = 30, Padding = new Padding(8, 6, 8, 6) };
         _query.Dock = DockStyle.Fill; _query.BorderStyle = BorderStyle.None; search.Controls.Add(_query);
         _filters = Flow(_kind, _outcome, _day, search, Button("筛选", () => ApplyHistoryFiltersAsync(), RouterButtonKind.Primary));
         _filters.Visible = false;
-        _historyBody.Controls.Add(_filters, 0, 2);
+        tools.Controls.Add(_filters);
 
         _history.EmptyTitle = "正在读取历史…"; _history.EmptyDetail = "";
         _history.Columns.AddRange(
-            Column("createdLocal", "提交时间", 99),
-            Column("task", "任务", 239),
-            Column("source", "来源对话", 111),
-            Column("state", "结果", 77),
-            Column("executionSeconds", "占用", 61),
-            Column("cleanupVerified", "释放", 65));
+            Column("createdLocal", "提交时间", 96),
+            Column("task", "任务", 270),
+            Column("source", "来源", 83),
+            Column("state", "结果", 76),
+            Column("executionSeconds", "占用", 72),
+            Column("cleanupVerified", "释放", 55));
         Align(_history.Columns["state"]!, DataGridViewContentAlignment.MiddleCenter);
         Align(_history.Columns["executionSeconds"]!, DataGridViewContentAlignment.MiddleRight);
         Align(_history.Columns["cleanupVerified"]!, DataGridViewContentAlignment.MiddleCenter);
@@ -224,15 +222,14 @@ internal sealed partial class RouterMonitorForm
         _history.CellDoubleClick += (_, e) => { if (e.RowIndex >= 0) ShowRecord(_history.Rows[e.RowIndex]); };
         _history.CellPainting += PaintHistoryStatus;
         _history.Margin = Padding.Empty;
-        _historyBody.Controls.Add(_history, 0, 3);
+        _historyBody.Controls.Add(_history, 0, 2);
         _historySection = Section("历史");
         _historySection.Margin = Padding.Empty;
         _historySection.Controls.Add(_historyBody);
         _body.Controls.Add(_historySection, 0, 4);
     }
 
-    private bool IsCompactMetricsViewport() =>
-        _historySection.ClientSize.Height / Math.Max(1f, _popoverScale) < 205f;
+    private float _historyLogicalHeight;
 
     private void ApplyPanelLayout(Action change) =>
         UiPaint.ApplyLayout(_body, change, _historyBody, _historyHeader, _historyLeft,
@@ -241,14 +238,11 @@ internal sealed partial class RouterMonitorForm
     private void ApplyDensity()
     {
         _detailsToggle.Text = _details ? "收起" : "明细";
-        _tips.Set(_detailsToggle, _details ? "只保留当前任务、前两项排队和最近三条记录" : "显示优先级、来源、筛选与统计");
         _scopeFlow.Visible = _queueActions.Visible = _details;
         _freshness.Visible = _details || !_available || _snapshot?.IsFresh(DateTimeOffset.UtcNow) != true;
         _filters.Visible = _details && _filtersVisible;
-        _historyBody.RowStyles[2].Height = _details && _filtersVisible ? 34 * _popoverScale : 0;
         _historySummary.Visible = true;
         _historySummary.Margin = new Padding((int)Math.Round((_details ? 0 : 10) * _popoverScale), 0, 0, 0);
-        _historyMetrics.SetPreview(!_details);
         _historyActions.Visible = _details;
         _timingSummary.Visible = !_details;
         _queue.Columns["priority"]!.Visible = _queue.Columns["source"]!.Visible = _details;
@@ -300,14 +294,23 @@ internal sealed partial class RouterMonitorForm
 
     private void FormatPreviewCell(object? sender, DataGridViewCellFormattingEventArgs e)
     {
-        if (_details || sender is not RouterGrid grid || e.RowIndex < 0 || e.ColumnIndex < 0 || e.Value is not string value) return;
-        if (grid.Columns[e.ColumnIndex].Name == "createdLocal" && value.Length == 11 && value[5] == ' '
+        if (sender is not RouterGrid grid || e.RowIndex < 0 || e.ColumnIndex < 0 || e.Value is not string value) return;
+        var column = grid.Columns[e.ColumnIndex].Name;
+        if (!_details && column == "createdLocal" && value.Length == 11 && value[5] == ' '
             && _historyScope != RouterHistoryRangeKind.All)
             e.Value = value[6..];
-        else if (grid.Columns[e.ColumnIndex].Name == "wait" && value.Length > 0 && value != "—")
+        else if (!_details && column == "wait" && value.Length > 0 && value != "—")
             e.Value = "已等 " + value;
-        else if (grid.Columns[e.ColumnIndex].Name == "task" && value.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase))
-            e.Value = "验证 " + value[11..];
+        else if (column == "task" && grid.Rows[e.RowIndex].Tag is JsonElement task
+            && RouterJson.Text(task, "projectName") is { Length: > 0 } project
+            && value.StartsWith(project + " · ", StringComparison.Ordinal))
+            e.Value = RouterTaskPresentation.ProjectCaption(project) + value[project.Length..];
+        else if (column == "source")
+        {
+            var splitAt = value.IndexOf(" · ", StringComparison.Ordinal);
+            var source = splitAt is > 0 and < 32 ? value[..splitAt] : value;
+            e.Value = source == "verify-router" ? "验证池" : source;
+        }
     }
 
     // Use the same controls, anchors and column order for a glance and for in-place detail.
@@ -337,14 +340,18 @@ internal sealed partial class RouterMonitorForm
             var urgent = layout.Urgent;
             var current = !single || disconnected ? 0f : _details ? 104f : urgent ? 98f : 78f;
             var verify = pool ? _verifyBoard.DesiredLogicalHeight + 24f : 0;
+            // Reserve the headers and at least one whole row in each visible table.
+            // Compute from the target dimensions even when the parent is suspended.
+            if (!single && primary > 100 && !empty)
+                primary = Math.Min(primary, Math.Max(80, height - verify - 242));
             var available = Math.Max(0, height - primary - current - verify);
-            var queue = empty ? 54f : !_details || available < 270 ? 108f
+            var queue = empty ? 54f : !_details ? 108f
                 : _sharedWorkspace ? 136f : Math.Clamp(available * .46f, 136f, 270f);
-            var historyMin = _filtersVisible ? 132 : _details ? 110 : 162;
-            if (available - queue < historyMin) queue = Math.Max(empty ? 54f : 84f, available - historyMin);
+            var minimum = _details ? 134f : 162f;
+            if (available - queue < minimum) queue = Math.Max(empty ? 54f : _details ? 110f : 84f, available - minimum);
             if (disconnected) queue = 0;
-            var history = available - queue;
-            _history.ColumnHeadersVisible = _details && history >= 138;
+            _historyLogicalHeight = available - queue;
+            _history.ColumnHeadersVisible = _details;
             _historyHeading.Text = _details ? "历史" : _historyScope switch
             {
                 RouterHistoryRangeKind.Today => "今日记录",
@@ -359,7 +366,7 @@ internal sealed partial class RouterMonitorForm
             _inlineQueue = empty;
             _queueEmpty.Visible = empty;
             _queue.Visible = !empty;
-            _queue.ColumnHeadersVisible = _details && queue >= 110;
+            _queue.ColumnHeadersVisible = _details && !empty;
             _detail.Visible = _details || urgent;
             SetHeight(0, primary);
             SetHeight(1, current);
@@ -453,11 +460,9 @@ internal sealed partial class RouterMonitorForm
         var name = snapshot.Projects.ValueKind == JsonValueKind.Array
             ? RouterJson.Text(snapshot.Projects.EnumerateArray().FirstOrDefault(p => RouterJson.Text(p, "key") == _project), "name")
             : "";
-        var caption = name.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase)
-            ? $"验证 {RouterVerifyOverviewModel.ShortSlotName(name)}"
-            : name.Length == 0 ? "当前项目" : RouterTaskPresentation.ProjectCaption(name);
+        var caption = name.Length == 0 ? "当前项目" : RouterTaskPresentation.ProjectCaption(name);
         _scopeButton.Text = $"只看 {(caption.Length > 10 ? caption[..9] + "…" : caption)}  ×";
-        _tips.Set(_scopeButton, $"正在筛选 {name} 的队列和历史，点击清除");
+        _scopeButton.AccessibleDescription = $"清除 {name} 的项目筛选";
     }
 
     private Task ShowProjectsAsync()
@@ -540,7 +545,6 @@ internal sealed partial class RouterMonitorForm
         ApplyPanelLayout(() =>
         {
             _filtersVisible = _filters.Visible = ((RouterButton)_filterToggle).Selected = visible;
-            _historyBody.RowStyles[2].Height = visible ? 34 * _popoverScale : 0;
             SyncBodyLayout();
         });
     }
@@ -642,37 +646,35 @@ internal sealed partial class RouterMonitorForm
 
     private void ClearHistoryMetrics()
     {
-        _metricsLogicalHeight = 0;
         _committedHistoryMetrics = null;
         _committedHistoryMetricsTooltip = "";
         _historyMetrics.Visible = false;
-        _historyMetrics.Update(new(0, 0, 0, null, "", ""), false, "");
+        _historyMetrics.Update(new(0, 0, 0, null, "", ""), "");
         _timingSummary.Text = "";
         _historyBody.RowStyles[1].Height = 0;
     }
 
-    private int EffectiveMetricsLogicalHeight() =>
-        (_filtersVisible && IsCompactMetricsViewport()) || _historySection.Height < (_details ? 106 : 112) * _popoverScale
-            ? 0 : _historyMetrics.DesiredLogicalHeight;
-
     private void SyncHistoryMetricsLayout(bool performLayout = true)
     {
-        var targetMetricsLogical = EffectiveMetricsLogicalHeight();
-        _metricsLogicalHeight = targetMetricsLogical;
-        _historyMetrics.Visible = targetMetricsLogical > 0;
-        var targetMetricsHeight = targetMetricsLogical * _popoverScale;
-        if (Math.Abs(_historyBody.RowStyles[1].Height - targetMetricsHeight) >= 0.5f)
-        {
-            _historyBody.RowStyles[1].Height = targetMetricsHeight;
-            if (performLayout) _historyBody.PerformLayout();
-        }
+        var compact = _historyLogicalHeight < (_sharedWorkspace ? 144 : 205);
+        _historyMetrics.SetLayout(preview: !_details, compact: compact);
+        var filters = _details && _filtersVisible;
+        _tips.Set(_historySummary, _details ? _historyMetrics.TimingSummary : "");
+        var desired = _historyMetrics.DesiredLogicalHeight;
+        var space = _historyLogicalHeight - (_details ? 98 : 72);
+        var row = _details ? Math.Max(34, desired) : desired;
+        _historyMetrics.Visible = !filters && desired > 0 && space >= row;
+        _historyMetrics.Margin = new Padding(0, 0, 0, (int)Math.Round((row - desired + 4) * _popoverScale));
+        var height = (filters || space >= row ? row : 0) * _popoverScale;
+        if (Math.Abs(_historyBody.RowStyles[1].Height - height) < .5f) return;
+        _historyBody.RowStyles[1].Height = height;
+        if (performLayout) _historyBody.PerformLayout();
     }
 
     private void ApplyHistoryMetrics(RouterDailyThroughput throughput, string tooltip)
     {
-        _historyMetrics.Update(throughput, IsCompactMetricsViewport(), tooltip);
+        _historyMetrics.Update(throughput, tooltip);
         _timingSummary.Text = _historyMetrics.TimingSummary;
-        _tips.Set(_timingSummary, tooltip);
         SyncHistoryMetricsLayout();
     }
 
@@ -683,7 +685,7 @@ internal sealed partial class RouterMonitorForm
             var rawSource = RouterJson.Text(data, "source", RouterJson.Text(data, "threadId"));
             var task = RouterJson.HistoryTask(data);
             RouterGrid.SetCell(row.Cells[0], SubmittedTime(rawTime), rawTime);
-            RouterGrid.SetCell(row.Cells[1], task, JoinDetails(task, rawSource, "双击查看完整记录"));
+            RouterGrid.SetCell(row.Cells[1], task, task);
             RouterGrid.SetCell(row.Cells[2], RouterTaskPresentation.Source(rawSource), rawSource);
             RouterGrid.SetCell(row.Cells[3], ResultName(data));
             RouterGrid.SetCell(row.Cells[4], RouterTaskPresentation.FormatCellDuration(
@@ -786,8 +788,17 @@ internal sealed partial class RouterMonitorForm
 
     private static string TimingDetails(JsonElement row, bool includeSectionHeaders = false)
     {
-        var lines = new List<string>();
-        if (includeSectionHeaders) lines.Add("── 阶段耗时");
+        if (!includeSectionHeaders)
+        {
+            if (RouterJson.Text(row, "failureClass") == "dispatch_preflight_failed")
+                return JoinDetails("原生操作未执行", RouterJson.Number(row, "dispatchRecoveryWaitSeconds") is null
+                    ? "" : "派发恢复等待 " + Seconds(row, "dispatchRecoveryWaitSeconds"));
+            var parts = new List<string>();
+            foreach (var (key, title) in new[] { ("queueSeconds", "排队"), ("executionSeconds", "执行"), ("cleanupSeconds", "清理") })
+                if (RouterJson.Number(row, key) is double seconds) parts.Add(title + " " + RouterTaskPresentation.FormatDuration(seconds));
+            return parts.Count > 1 ? string.Join("  ·  ", parts) : "";
+        }
+        var lines = new List<string> { "── 阶段耗时" };
         lines.Add($"排队 {Seconds(row, "queueSeconds")}");
         lines.Add($"资源占用 {Seconds(row, "executionSeconds")}");
         if (RouterJson.Text(row, "failureClass") == "dispatch_preflight_failed") lines.Add("原生操作未执行");
@@ -801,11 +812,8 @@ internal sealed partial class RouterMonitorForm
             lines.Add("就绪到派发 " + RouterTaskPresentation.DispatchLatency(delay));
         if (RouterJson.Number(row, "occupiedSeconds") is { } occ)
         {
-            if (includeSectionHeaders)
-            {
-                lines.Add("");
-                lines.Add("── 槽位时间拆解");
-            }
+            lines.Add("");
+            lines.Add("── 槽位时间拆解");
             lines.Add("槽位总占用 " + RouterTaskPresentation.FormatDuration(occ));
             var edVal = RouterJson.Number(row, "editorActiveSeconds");
             var edText = edVal is { } ed ? RouterTaskPresentation.FormatDuration(ed) : "未观测";

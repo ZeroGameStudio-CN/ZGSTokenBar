@@ -204,7 +204,17 @@ Recover-StaleBackups
 New-Item -ItemType Directory -Path $stagingRoot | Out-Null
 New-Item -ItemType Directory -Path $artifactsPath | Out-Null
 New-Item -ItemType Directory -Path $cliArtifactsPath | Out-Null
+$cliJob = $null
 try {
+# Only the App embeds the observer. Start the independent CLI while the plugin is prepared.
+$cliJob = Start-ThreadJob -ArgumentList $root, $cliProjectPath, $cliArtifactsPath, $cliOutputStage -ScriptBlock {
+  param($repo, $cliProjectPath, $cliArtifactsPath, $cliOutputStage)
+  Set-Location -LiteralPath $repo
+  $log = & dotnet publish $cliProjectPath -c Release -r win-x64 --disable-build-servers `
+    --artifacts-path $cliArtifactsPath -o $cliOutputStage 2>&1
+  [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($log -join [Environment]::NewLine) }
+}
+
 if ([string]::IsNullOrWhiteSpace($BundledPluginPackagePath)) {
   $cachedPackagePath = $null
   $cachedShaPath = $null
@@ -261,57 +271,29 @@ if ([string]::IsNullOrWhiteSpace($BundledPluginPackagePath)) {
   Copy-Item -LiteralPath $resolvedBundledPluginPackage -Destination $bundledPluginPackage
 }
 
-try {
-  $publishResults = @('app', 'cli') | ForEach-Object -ThrottleLimit 2 -Parallel {
-    if ($_ -eq 'app') {
-      $projectPath = $using:projectPath
-      $output = & dotnet publish $projectPath `
-        -c Release `
-        -r win-x64 `
-        --disable-build-servers `
-        --artifacts-path $using:artifactsPath `
-        "-p:BundledPluginPackage=$using:bundledPluginPackage" `
-        -o $using:outputStage 2>&1
-      [pscustomobject]@{ Target = 'app'; ExitCode = $LASTEXITCODE; Output = ($output -join [Environment]::NewLine) }
-    } else {
-      $cliProjectPath = $using:cliProjectPath
-      $output = & dotnet publish $cliProjectPath `
-        -c Release `
-        -r win-x64 `
-        --disable-build-servers `
-        --artifacts-path $using:cliArtifactsPath `
-        -o $using:cliOutputStage 2>&1
-      [pscustomobject]@{ Target = 'cli'; ExitCode = $LASTEXITCODE; Output = ($output -join [Environment]::NewLine) }
-    }
-  }
-  foreach ($result in @($publishResults | Sort-Object Target)) {
-    if (-not [string]::IsNullOrWhiteSpace($result.Output)) {
-      Write-Output $result.Output
-    }
-  }
-  foreach ($result in $publishResults) {
-    if ($null -eq $result.ExitCode -or $result.ExitCode -ne 0) {
-      exit ($result.ExitCode ?? 1)
-    }
-  }
-
-  $publishedFiles = @(Get-ChildItem -LiteralPath $outputStage -File)
-  if ($publishedFiles.Count -ne 1 -or $publishedFiles[0].Name -ne 'ZGSTokenBar.exe') {
-    throw "Expected a single portable executable, found: $($publishedFiles.Name -join ', ')"
-  }
-  $executable = $publishedFiles[0]
-
-  $cliFiles = @(Get-ChildItem -LiteralPath $cliOutputStage -File)
-  if ($cliFiles.Count -ne 1 -or $cliFiles[0].Name -ne 'ZGSTokenBar.Cli.exe') {
-    throw "Expected one native CLI executable, found: $($cliFiles.Name -join ', ')"
-  }
-  $cliExecutable = Join-Path $outputStage 'ZGSTokenBar.Cli.exe'
-  Copy-Item -LiteralPath $cliFiles[0].FullName -Destination $cliExecutable
-} finally {
-  if (Test-Path -LiteralPath $cliOutputStage) {
-    Remove-Item -LiteralPath $cliOutputStage -Recurse -Force
-  }
+& dotnet publish $projectPath -c Release -r win-x64 --disable-build-servers `
+  --artifacts-path $artifactsPath "-p:BundledPluginPackage=$bundledPluginPackage" -o $outputStage
+$appExit = $LASTEXITCODE
+$cliResult = Receive-Job -Job $cliJob -Wait -ErrorAction Stop
+if ($cliJob.State -ne 'Completed' -or $null -eq $cliResult.ExitCode) {
+  throw 'Native CLI publication did not return a result.'
 }
+Write-Output $cliResult.Output
+if ($appExit -ne 0) { exit $appExit }
+if ($cliResult.ExitCode -ne 0) { exit $cliResult.ExitCode }
+
+$publishedFiles = @(Get-ChildItem -LiteralPath $outputStage -File)
+if ($publishedFiles.Count -ne 1 -or $publishedFiles[0].Name -ne 'ZGSTokenBar.exe') {
+  throw "Expected a single portable executable, found: $($publishedFiles.Name -join ', ')"
+}
+$executable = $publishedFiles[0]
+
+$cliFiles = @(Get-ChildItem -LiteralPath $cliOutputStage -File)
+if ($cliFiles.Count -ne 1 -or $cliFiles[0].Name -ne 'ZGSTokenBar.Cli.exe') {
+  throw "Expected one native CLI executable, found: $($cliFiles.Name -join ', ')"
+}
+$cliExecutable = Join-Path $outputStage 'ZGSTokenBar.Cli.exe'
+Copy-Item -LiteralPath $cliFiles[0].FullName -Destination $cliExecutable
 
 foreach ($notice in @(
   @{ Source = $licensePath; Destination = (Join-Path $outputStage 'LICENSE') },
@@ -416,6 +398,11 @@ finally {
 $executable = Get-Item -LiteralPath (Join-Path $output 'ZGSTokenBar.exe')
 $cliExecutable = Join-Path $output 'ZGSTokenBar.Cli.exe'
 } finally {
+  # A failed plugin build can exit before the App build. Join before removing any staging files.
+  if ($null -ne $cliJob) {
+    Wait-Job -Job $cliJob | Out-Null
+    Remove-Job -Job $cliJob
+  }
   if (Test-Path -LiteralPath $artifactsPath) {
     Remove-Item -LiteralPath $artifactsPath -Recurse -Force
   }

@@ -11,6 +11,22 @@ internal readonly record struct MonitorKpiItem(
     string? Suffix = null,
     Color? SuffixColor = null);
 
+/// <summary>Keep the full value for accessibility while fitting monitor text to one row.</summary>
+internal sealed class MonitorLabel : Label
+{
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var alignment = TextAlign switch
+        {
+            ContentAlignment.MiddleRight => TextFormatFlags.Right,
+            ContentAlignment.MiddleCenter => TextFormatFlags.HorizontalCenter,
+            _ => TextFormatFlags.Left,
+        };
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, ForeColor,
+            MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis | alignment);
+    }
+}
+
 internal static class MonitorStripPaint
 {
     internal const TextFormatFlags MeasureFlags = TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
@@ -130,7 +146,7 @@ internal sealed class RouterHistoryMetricsStrip : Control
     private RouterVisualPalette _palette = new(UiTokens.CardSurface);
     private bool _compact;
     private bool _preview;
-    private IReadOnlyList<MonitorKpiItem> _shares = [];
+    private IReadOnlyList<MonitorKpiItem> _shares = [], _totals = [];
     private (double Cleanup, double Other, double Unknown) _timingParts;
     internal string TimingSummary { get; private set; } = "";
     internal string ShareSummary { get; private set; } = "";
@@ -148,11 +164,11 @@ internal sealed class RouterHistoryMetricsStrip : Control
     internal RectangleF WarningBadgeBounds => _warningBadgeBounds;
 
     internal int DesiredLogicalHeight => _preview ? (_shares.Count > 0 ? 38 : 0) : _data.HasDurations
-        ? (_compact ? 28 : 55)
+        ? (_compact ? 28 : 38)
         : (_data.TotalProcessed > 0 || _data.HasAnyHistory ? 28 : 0);
 
     internal string PointerTooltip => _warningBadgeHovered && _data.SlotDetails is { } slots
-        ? slots.WithoutCliTooltip : AccessibleDescription ?? "";
+        ? slots.WithoutCliTooltip : "";
 
     internal RouterHistoryMetricsStrip()
     {
@@ -166,25 +182,31 @@ internal sealed class RouterHistoryMetricsStrip : Control
         if (_data.ZeroEditorScriptCount > 0) ZeroEditorScriptsClicked?.Invoke(this, EventArgs.Empty);
     }
 
-    internal void SetPreview(bool preview)
+    internal void SetLayout(bool preview, bool compact)
     {
-        if (_preview == preview) return;
+        if (_preview == preview && _compact == compact) return;
         _preview = preview;
+        _compact = compact;
         _warningBadgeBounds = RectangleF.Empty;
         _warningBadgeHovered = false;
+        Cursor = Cursors.Default;
+        NotifyTooltipChanged(true);
         Invalidate();
     }
 
     private void UpdateTimingSummary(RouterDailyThroughput data)
     {
-        _shares = [];
+        _shares = _totals = [];
         TimingSummary = ShareSummary = "";
         var total = data.TotalOccupiedSeconds;
         if (!data.HasDurations || !double.IsFinite(total) || total <= 0) return;
         var average = data.AverageTaskOccupiedSeconds is { } avg
             ? $"    均占 {RouterTaskPresentation.FormatSlotDuration(avg)}" : "";
         var parallel = data.SlotDetails?.SavedTime is { Length: > 0 } saved ? $"    并行省 {saved}" : "";
-        TimingSummary = $"总占用 {RouterTaskPresentation.FormatSlotDuration(total)}{average}{parallel}";
+        var duration = RouterTaskPresentation.FormatSlotDuration(total);
+        TimingSummary = $"总占用 {duration}{average}{parallel}";
+        var occupied = new MonitorKpiItem("总占用", duration, UiTokens.Info);
+        _totals = [occupied];
 
         var (cleanup, other) = RouterTaskPresentation.SplitOverhead(data.TotalRouterOverheadSeconds, data.TotalCleanupSeconds);
         other += data.TotalNonEditorScriptSeconds;
@@ -215,13 +237,13 @@ internal sealed class RouterHistoryMetricsStrip : Control
         if (data.MeasuredCount > 0 || other > 0) Add(2, "其他", UiPalette.Indigo300);
         if (unknown > .05 || rounded[3] > 0) Add(3, "未拆分", UiTokens.Muted);
         _shares = items;
+        _totals = [occupied, .. items];
         ShareSummary = string.Join(" · ", items.Select(item => $"{item.Label} {item.Value} {item.Suffix}"));
     }
 
-    internal void Update(RouterDailyThroughput data, bool compact, string accessibleDescription)
+    internal void Update(RouterDailyThroughput data, string accessibleDescription)
     {
         _data = data;
-        _compact = compact;
         UpdateTimingSummary(data);
         if (data.ZeroEditorScriptCount <= 0)
         {
@@ -315,7 +337,7 @@ internal sealed class RouterHistoryMetricsStrip : Control
         var s = RouterVisualGeometry.Scale(this);
         var previousBadgeBounds = _warningBadgeBounds;
         _warningBadgeBounds = RectangleF.Empty;
-        if (_preview)
+        if (_preview || _data.HasDurations)
         {
             g.Clear(Parent?.BackColor ?? _palette.Surface);
             UiPaint.PrepareQuality(g);
@@ -327,27 +349,19 @@ internal sealed class RouterHistoryMetricsStrip : Control
             return;
         }
 
-        var padX = (_preview ? 2f : 10f) * s;
+        var padX = (_preview || _data.HasDurations ? 2f : 10f) * s;
         var left = padX;
         var right = Width - padX;
         using var labelFont = new Font(Font.FontFamily, 10f * s, FontStyle.Regular, GraphicsUnit.Pixel);
         using var valueFont = new Font(Font.FontFamily, 10.5f * s, FontStyle.Bold, GraphicsUnit.Pixel);
         using var captionFont = new Font(Font.FontFamily, 9.8f * s, FontStyle.Regular, GraphicsUnit.Pixel);
 
-        if (_preview)
-        {
-            var (clean, rest, remainder) = _timingParts;
-            MonitorStripPaint.DrawKpiItems(g, left, right, 0, 21f * s, _shares, labelFont, valueFont, captionFont, s);
-            DrawSlotBar(g, left, right, s, clean, rest, remainder);
-            return;
-        }
-
         var isSingleDay = _data.RangeKind != RouterHistoryRangeKind.All;
         var dayLabel = _data.RangeKind == RouterHistoryRangeKind.Today
             ? "今日"
             : (_data.RangeDate.Length == 10 ? _data.RangeDate[5..] : _data.RangeDate);
 
-        if (isSingleDay && _data.TotalProcessed == 0)
+        if (!_preview && isSingleDay && _data.TotalProcessed == 0)
         {
             SyncBadgeHoverAfterPaint(previousBadgeBounds);
             var emptyItems = new MonitorKpiItem[]
@@ -380,29 +394,17 @@ internal sealed class RouterHistoryMetricsStrip : Control
                 compactItems.Add(new("活跃", string.Create(CultureInfo.InvariantCulture, $"{_data.ActiveDays:N0} 天"), UiTokens.TextSecondary));
                 compactItems.Add(new("累计", string.Create(CultureInfo.InvariantCulture, $"{_data.TotalProcessed:N0} 条"), UiTokens.TextSecondary));
             }
-            DrawCompactStripRow(g, left, right, compactItems, isSingleDay ? "悬停查看近14日明细" : "悬停查看每日明细", labelFont, valueFont, captionFont, s);
+            MonitorStripPaint.DrawKpiItems(g, left, right, 0, Height, compactItems, labelFont, valueFont, captionFont, s);
             return;
         }
 
-        // Row 1: Scoped KPIs + right badge
-        var (cleanup, other) = RouterTaskPresentation.SplitOverhead(_data.TotalRouterOverheadSeconds, _data.TotalCleanupSeconds);
-        var otherOccupied = other + _data.TotalNonEditorScriptSeconds;
-        var unmeasured = Math.Max(0d, _data.TotalUnmeasuredSeconds);
-        var hasUnmeasured = unmeasured > 0.05;
-        var kpis = new MonitorKpiItem[]
-        {
-            new("槽位总占用", RouterTaskPresentation.FormatSlotDuration(_data.TotalOccupiedSeconds), UiTokens.Info),
-            new("Editor 实际执行", _data.MeasuredCount > 0 ? RouterTaskPresentation.FormatSlotDuration(_data.TotalEditorActiveSeconds) : "—", UiTokens.Positive),
-            new("清理等待", RouterTaskPresentation.FormatSlotDuration(cleanup), UiTokens.Warning),
-            new("其他占用", RouterTaskPresentation.FormatSlotDuration(otherOccupied), UiPalette.Indigo300),
-        };
         var kpiRight = right;
-        if (_data.ZeroEditorScriptCount > 0)
+        if (!_preview && _data.ZeroEditorScriptCount > 0)
         {
             var badgeText = string.Create(CultureInfo.InvariantCulture, $"未见 CLI {_data.ZeroEditorScriptCount:N0} 条");
             var size = UiPaint.PillSize(badgeText, captionFont, s);
             var badgeH = Math.Min(18f * s, size.Height);
-            var badgeY = _compact ? (Height - badgeH) / 2f : 3f * s;
+            var badgeY = _compact ? (Height - badgeH) / 2f : 1f * s;
             _warningBadgeBounds = new(right - size.Width, badgeY, size.Width, badgeH);
             if (_lastMouseLocation is { } pt && previousBadgeBounds != _warningBadgeBounds)
                 SyncBadgeHoverState(pt);
@@ -415,26 +417,12 @@ internal sealed class RouterHistoryMetricsStrip : Control
             SyncBadgeHoverAfterPaint(previousBadgeBounds);
         }
 
-        var rowY = 2f * s;
-        var rowH = _compact ? Math.Max(1f, Height - 4f * s) : 20f * s;
-        MonitorStripPaint.DrawKpiItems(g, left, kpiRight, rowY, rowH, kpis, labelFont, valueFont, captionFont, s);
-        if (_compact) return;
-
-        DrawSlotBar(g, left, right, s, cleanup, otherOccupied, unmeasured);
-
-        var details = _data.SlotDetails;
-        var parallel = new List<MonitorKpiItem>(3) { new("跨项目并行", details?.ParallelProjects ?? "统计中", UiTokens.TextSecondary) };
-        if (details?.SavedTime is { Length: > 0 } saved)
-            parallel.Add(new("较串行省", saved, UiTokens.Info));
-        if (hasUnmeasured)
-        {
-            var coverage = _data.DispatchedCount > 0
-                ? string.Create(CultureInfo.InvariantCulture, $"已拆解 {_data.MeasuredCount:N0}/{_data.DispatchedCount:N0}")
-                : null;
-            parallel.Add(new("未拆分", RouterTaskPresentation.FormatSlotDuration(unmeasured), UiPalette.Slate400, coverage, UiTokens.Muted));
-        }
-        MonitorStripPaint.DrawKpiItems(g, left, right, 32f * s, 20f * s, parallel,
-            labelFont, valueFont, captionFont, s);
+        var compact = !_preview && _compact;
+        MonitorStripPaint.DrawKpiItems(g, left, kpiRight, 0, compact ? Height : 21 * s,
+            _preview ? _shares : _totals, labelFont, valueFont, captionFont, s);
+        if (compact || _shares.Count == 0) return;
+        var (clean, rest, remainder) = _timingParts;
+        DrawSlotBar(g, left, right, s, clean, rest, remainder);
     }
 
     private void DrawSlotBar(Graphics g, float left, float right, float s, double cleanup, double otherOccupied, double unmeasured)

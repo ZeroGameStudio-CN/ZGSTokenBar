@@ -42,10 +42,12 @@ public static class ReviewFixTests
             var home = Path.Combine(root, "overflow");
             var folder = Path.Combine(home, "sessions", "2026", "11", "19");
             Directory.CreateDirectory(folder);
-            for (var index = 0; index <= 4096; index++)
+            const int limit = CodexTokenUsageReader.MaximumCandidateFiles;
+            Check(limit == 4096, "the real session discovery cap is unchanged");
+            var oneToken = TokenLine(1);
+            for (var index = 0; index <= limit; index++)
             {
-                var tokens = index == 4096 ? 9 : 1;
-                File.WriteAllText(Path.Combine(folder, $"f{index:D5}.jsonl"), TokenLine(tokens));
+                File.WriteAllText(Path.Combine(folder, $"f{index:D5}.jsonl"), index == limit ? TokenLine(9) : oneToken);
             }
 
             var reader = new CodexTokenUsageReader();
@@ -55,17 +57,15 @@ public static class ReviewFixTests
             Check(second.Summary!.LocalTokens == 4105 && second.Summary.SessionCount == 4097,
                 "the next refresh rotates to the deferred log without double counting");
 
-            var crowded = Path.Combine(root, "home-a", "sessions");
+            // Reuse the same full home with a fresh reader. Only the overflow file is different.
+            File.Delete(Path.Combine(folder, $"f{limit:D5}.jsonl"));
             var other = Path.Combine(root, "home-b", "sessions");
-            Directory.CreateDirectory(crowded);
             Directory.CreateDirectory(other);
-            for (var index = 0; index < 4096; index++)
-                File.WriteAllText(Path.Combine(crowded, $"a{index:D5}.jsonl"), TokenLine(1));
             File.WriteAllText(Path.Combine(other, "b00001.jsonl"), TokenLine(100));
             var homes = new CodexTokenUsageReader();
-            var starved = homes.Refresh([Path.Combine(root, "home-a"), Path.Combine(root, "home-b")], now);
+            var starved = homes.Refresh([home, Path.Combine(root, "home-b")], now);
             Check(starved.Summary!.LocalTokens == 4195, "another home is admitted inside the fresh slice");
-            var rotated = homes.Refresh([Path.Combine(root, "home-a"), Path.Combine(root, "home-b")], now);
+            var rotated = homes.Refresh([home, Path.Combine(root, "home-b")], now);
             Check(rotated.Summary!.LocalTokens == 4196, "the crowded home's deferred file follows on the next refresh");
 
             var left = Path.Combine(root, "dup-a", "sessions");
@@ -80,19 +80,17 @@ public static class ReviewFixTests
             Check(duplicate.Summary!.LocalTokens == 17 && duplicate.Summary.SessionCount == 2,
                 "the same filename in two homes counts once and the other home's unique file remains");
 
-            var hidden = Path.Combine(root, "hidden", "sessions");
-            Directory.CreateDirectory(Path.Combine(hidden, "z-new"));
-            File.WriteAllText(Path.Combine(hidden, "z-new", "unique.jsonl"), TokenLine(9));
-            for (var index = 0; index < 4096; index++)
+            // Put a full cap of duplicate entries *ahead* of the last unique name in newest-first order.
+            // Two dates supply the duplicates without creating thousands of one-file directories.
+            foreach (var day in new[] { "20", "21" })
             {
-                var oldFolder = Path.Combine(hidden, $"a-{index:D4}");
-                Directory.CreateDirectory(oldFolder);
-                File.WriteAllText(Path.Combine(oldFolder, "dup.jsonl"), TokenLine(1));
+                var newer = Directory.CreateDirectory(Path.Combine(home, "sessions", "2026", "11", day));
+                for (var index = limit / 2; index < limit; index++)
+                    File.WriteAllText(Path.Combine(newer.FullName, $"f{index:D5}.jsonl"), oneToken);
             }
-
-            var visible = new CodexTokenUsageReader().Refresh([Path.Combine(root, "hidden")], now);
-            Check(visible.Summary!.LocalTokens == 10 && visible.Summary.SessionCount == 2,
-                "repeated older names do not consume the unique-file cap ahead of a newer log");
+            var visible = new CodexSessionFileDiscovery().Collect([home]);
+            Check(visible.Count == limit && visible.ContainsKey(CodexTokenUsageReader.SessionFileKey("f00000.jsonl")),
+                "duplicate filenames never consume the cap before the last distinct log");
         }
         finally
         {
