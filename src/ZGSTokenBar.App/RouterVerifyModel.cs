@@ -16,7 +16,10 @@ internal sealed record RouterVerifySubmissionView(
     double? StartedAt,
     double? FinishedAt,
     string Error,
-    string ErrorCode);
+    string ErrorCode,
+    string Recovery,
+    string RecoveryReason,
+    string ConvergeState);
 
 internal sealed record RouterVerifySlotView(
     string SlotId,
@@ -50,6 +53,7 @@ internal sealed record RouterVerifyOverviewModel(
     IReadOnlyList<RouterVerifySubmissionView> QueuedSubmissions,
     IReadOnlyList<RouterVerifySubmissionView> RecentSubmissions)
 {
+    internal VerifyPoolStatus? Pool { get; init; }
     internal static readonly RouterVerifyOverviewModel Empty =
         new(false, null, 0, 0, 0, 0, 0, 0, [], [], [], []);
 
@@ -60,9 +64,10 @@ internal sealed record RouterVerifyOverviewModel(
 
         var daemonPid = RouterJson.Number(root, "daemonPid") is { } dp ? (int)dp : (int?)null;
         var counts = RouterJson.Field(root, "counts");
+        var pool = VerifyPoolStatus.Read(root);
 
         var activeSubs = RouterJson.Rows(root, "active")
-            .Take(8)
+            .Take(64)
             .Select(ParseSubmission)
             .Where(sub => sub.Id.Length > 0 || sub.DisplayName.Length > 0)
             .ToArray();
@@ -82,7 +87,8 @@ internal sealed record RouterVerifyOverviewModel(
         foreach (var sub in activeSubs)
         {
             if (sub.Id.Length > 0) activeById.TryAdd(sub.Id, sub);
-            if (sub.SlotId.Length > 0) activeBySlot.TryAdd(sub.SlotId, sub);
+            if (sub.SlotId.Length > 0 && sub.Phase is not ("blocked_needs_operator" or "converging_primary"))
+                activeBySlot.TryAdd(sub.SlotId, sub);
         }
 
         var slots = new List<RouterVerifySlotView>();
@@ -107,7 +113,8 @@ internal sealed record RouterVerifyOverviewModel(
             RouterVerifySubmissionView? boundSub = null;
             if (leaseId.Length > 0 && activeById.TryGetValue(leaseId, out var byId))
                 boundSub = byId;
-            else if (activeBySlot.TryGetValue(slotId, out var bySlot))
+            else if (leaseId.Length == 0 && RouterJson.Text(row, "state") is ("leased" or "reclaiming")
+                && activeBySlot.TryGetValue(slotId, out var bySlot))
                 boundSub = bySlot;
 
             slots.Add(new(
@@ -134,15 +141,15 @@ internal sealed record RouterVerifyOverviewModel(
             Available: true,
             DaemonPid: daemonPid,
             Queued: RouterJson.Integer(counts, "queued"),
-            Active: RouterJson.Integer(counts, "active"),
-            Blocked: RouterJson.Integer(counts, "blocked"),
+            Active: pool.Running,
+            Blocked: pool.BlockedSlots,
             Completed: RouterJson.Integer(counts, "completed"),
             Failed: RouterJson.Integer(counts, "failed"),
             BranchLocks: RouterJson.Rows(root, "branchLocks").Count(),
             Slots: slots,
             ActiveSubmissions: activeSubs,
             QueuedSubmissions: queuedSubs,
-            RecentSubmissions: recentSubs);
+            RecentSubmissions: recentSubs) { Pool = pool };
     }
 
     internal static bool IsStandby(RouterVerifySlotView slot) =>
@@ -184,8 +191,10 @@ internal sealed record RouterVerifyOverviewModel(
         "clean" => $"{slot.ShortLabel} 空闲",
         "leased" when slot.ActiveSubmission?.Phase is "committing" or "converging_primary" => $"{slot.ShortLabel} 签入",
         "leased" when slot.ActiveSubmission?.Phase == "fast_rebasing" => $"{slot.ShortLabel} 追平",
+        "leased" when slot.ActiveSubmission?.Phase == "awaiting_commit_gate" => $"{slot.ShortLabel} 待签",
         "leased" => $"{slot.ShortLabel} 验证",
         "reclaiming" => $"{slot.ShortLabel} 回收",
+        "dirty_blocked" when slot.ActiveSubmission?.Recovery == "waiting" => $"{slot.ShortLabel} 等清场",
         "dirty_blocked" => $"{slot.ShortLabel} 待清",
         "offline" => $"{slot.ShortLabel} 离线",
         _ => $"{slot.ShortLabel} ?",
@@ -207,7 +216,8 @@ internal sealed record RouterVerifyOverviewModel(
         "leased" when slot.ActiveSubmission is { } sub => PhaseDisplay(sub.Phase),
         "leased" => "验证中",
         "reclaiming" => "回收清理中",
-        "dirty_blocked" => "待清（有未预期改动，已拦截保护）",
+        "dirty_blocked" when slot.ActiveSubmission?.Recovery == "waiting" => "等待原编辑器清场确认",
+        "dirty_blocked" => "已隔离，需人工复核",
         "offline" => "离线",
         _ => slot.State,
     };
@@ -237,7 +247,8 @@ internal sealed record RouterVerifyOverviewModel(
         if (slot.State is "dirty_blocked" or "offline")
         {
             var sample = slot.DirtySample.FirstOrDefault();
-            return string.Join(Environment.NewLine, new[] { title, slot.LastError,
+            var reason = slot.ActiveSubmission?.RecoveryReason;
+            return string.Join(Environment.NewLine, new[] { title, string.IsNullOrWhiteSpace(reason) ? slot.LastError : reason,
                 sample is null ? "" : $"未清变更 {slot.PendingCount} 项  ·  {PathLeaf(sample)}" }.Where(s => s.Length > 0));
         }
         if (slot.ActiveSubmission is { } task)
@@ -252,6 +263,19 @@ internal sealed record RouterVerifyOverviewModel(
     internal string SummaryTooltip()
     {
         var lines = new List<string> { $"排队 {Queued} · 执行 {Active} · 阻塞 {Blocked} · 完成 {Completed} · 失败 {Failed}" };
+        if (Pool is { Limit: > 0 } pool)
+        {
+            var cpu = pool.CpuPercent is { } load ? $" · CPU {load:0}%" : "";
+            var memory = pool.AvailableMb is { } mb ? $" · 可用 {mb / 1024.0:0.0} GB" : "";
+            lines.Add($"并发上限 {pool.Limit} · 测试上限 {pool.TestLimit} · {pool.PressureLabel}{cpu}{memory}");
+            if (pool.GateWaiting > 0 || pool.CleanupWaiting > 0 || BranchLocks > 0)
+                lines.Add($"待签入 {pool.GateWaiting} · 等清场 {pool.CleanupWaiting} · 分支锁 {BranchLocks}");
+            else if (QueuedSubmissions.FirstOrDefault() is { } next)
+                lines.Add($"下一项  {next.DisplayName}");
+            else if (RecentSubmissions.FirstOrDefault() is { } latest)
+                lines.Add(FormatRecentLine(latest));
+            return string.Join(Environment.NewLine, lines);
+        }
         if (QueuedSubmissions.FirstOrDefault() is { } queued) lines.Add($"下一项  {queued.DisplayName}");
         if (RecentSubmissions.FirstOrDefault() is { } recent) lines.Add(FormatRecentLine(recent));
         return string.Join(Environment.NewLine, lines);
@@ -266,7 +290,8 @@ internal sealed record RouterVerifyOverviewModel(
         var dirty = Slots.Count(slot => slot.State == "dirty_blocked");
         var hotTotal = Math.Max(ready, Slots.Count - standby);
         var standbyPart = standby > 0 ? $" · {standby} 待机" : "";
-        return $"验证池 {ready}/{hotTotal} 就绪{standbyPart} · {leased} 验证 · {dirty} 待清 · 排队 {Queued} · 阻塞 {Blocked} · 完成 {Completed}";
+        var limits = Pool is { Limit: > 0 } pool ? $" · 上限 {pool.Limit} · {pool.PressureLabel} · 待签 {pool.GateWaiting} · 等清场 {pool.CleanupWaiting}" : "";
+        return $"验证池 {ready}/{hotTotal} 就绪{standbyPart} · {leased} 验证 · {dirty} 待清 · 排队 {Queued} · 阻塞 {Blocked} · 完成 {Completed}{limits}";
     }
 
     private static RouterVerifySubmissionView ParseSubmission(JsonElement item)
@@ -287,7 +312,10 @@ internal sealed record RouterVerifyOverviewModel(
             StartedAt: RouterJson.Number(item, "startedAt"),
             FinishedAt: RouterJson.Number(item, "finishedAt"),
             Error: RouterJson.Text(item, "error"),
-            ErrorCode: RouterJson.Text(item, "errorCode"));
+            ErrorCode: RouterJson.Text(item, "errorCode"),
+            Recovery: RouterJson.Text(item, "cleanupRecovery"),
+            RecoveryReason: RouterJson.Text(item, "cleanupReason"),
+            ConvergeState: RouterJson.Text(item, "convergeState"));
     }
 
     private static string FormatRecentLine(RouterVerifySubmissionView sub)
@@ -301,6 +329,8 @@ internal sealed record RouterVerifyOverviewModel(
         else
             parts.Add(PhaseDisplay(sub.Phase));
         if (sub.SlotId.Length > 0) parts.Add(ShortSlotName(sub.SlotId));
+        if (sub.ConvergeState == "completed_catchup_skipped") parts.Add("主区未追平");
+        if (sub.Recovery == "recovered") parts.Add("已自动回收");
         if (sub.StartedAt is { } s && sub.FinishedAt is { } f && f >= s)
             parts.Add(FormatDuration((int)Math.Round(f - s)));
         return $"{icon} {sub.DisplayName}（{string.Join(" · ", parts)}）";

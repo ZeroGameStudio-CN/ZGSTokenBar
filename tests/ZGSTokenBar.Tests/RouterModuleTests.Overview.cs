@@ -109,6 +109,38 @@ internal static partial class RouterModuleTests
             "Direct ReadVerifyOverviewAsync returns raw verify pool overview");
 
         var model = RouterVerifyOverviewModel.Parse(direct);
+        Check(model.Pool?.Limit == 0, "Older snapshots do not invent a concurrency limit");
+        var stamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        JsonElement DispatchSample(long time, int owner = 90) => JsonSerializer.SerializeToElement(new
+        {
+            available = true, daemonPid = 90,
+            admission = new { sampledAt = time, pid = owner, limit = 2, testLimit = 1,
+                pressure = "cpu", cpuPercent = 93.2, availableMb = 16384 },
+            counts = new { active = 7, blocked = 4, running = 1, blockedSlots = 1, gateWaiting = 1, cleanupWaiting = 1 },
+            slots = new[] {
+                new { slotId = "POB_Verify_01", state = "leased", leaseSubmissionId = "live" },
+                new { slotId = "POB_Verify_02", state = "dirty_blocked", leaseSubmissionId = "late" },
+                new { slotId = "POB_Verify_03", state = "clean", leaseSubmissionId = "" },
+            },
+            active = new object[] {
+                new { id = "old", slotId = "POB_Verify_03", phase = "blocked_needs_operator" },
+                new { id = "live", slotId = "POB_Verify_01", phase = "awaiting_commit_gate" },
+                new { id = "late", slotId = "POB_Verify_02", phase = "blocked_needs_operator", cleanupRecovery = "waiting" },
+            },
+        });
+        var adaptive = RouterVerifyOverviewModel.Parse(DispatchSample(stamp));
+        Check(adaptive.Pool is { Limit: 2, TestLimit: 1, Running: 1, BlockedSlots: 1 }
+            && adaptive.Blocked == 1 && adaptive.Active == 1 && adaptive.Slots[2].ActiveSubmission is null
+            && adaptive.AccessibleSummary().Contains("上限 2")
+            && adaptive.SummaryTooltip().Contains("CPU 繁忙")
+            && adaptive.SummaryTooltip().Contains("测试上限 1")
+            && adaptive.SummaryTooltip().Contains("待签入 1")
+            && RouterVerifyOverviewModel.PillLabel(adaptive.Slots[0]) == "01 待签"
+            && RouterVerifyOverviewModel.PillLabel(adaptive.Slots[1]) == "02 等清场",
+            "Admission, gate and cleanup reflect current leases, not historical blocked jobs");
+        Check(VerifyPoolStatus.Read(DispatchSample(stamp - 100)).Limit == 0
+            && VerifyPoolStatus.Read(DispatchSample(stamp, 91)).Limit == 0,
+            "Ignore stale admission data and a previous daemon's limit");
         var slot2Tip = RouterVerifyOverviewModel.SlotTooltip(model.Slots[1]);
         var summaryTip = model.SummaryTooltip();
         Check(model.Available && model.DaemonPid == 105116 && model.Slots.Count == 4

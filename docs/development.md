@@ -269,6 +269,11 @@ cleanly on older monitors.
 The following CLI commands control presentation only.
 
 - `ZGSTokenBar.Cli router show --json` opens the compact global view.
+- `ZGSTokenBar.Cli router verify --json` reads the same pool snapshot as the board.
+  The Router owns the current dispatch and test limits, CPU and memory pressure, and
+  counts of jobs waiting for the branch gate or late Editor cleanup. Hover the pool
+  heading for these details. The board hides limits from stale or replaced daemons.
+  An isolated slot stays unavailable until the Router verifies its recovery.
 - `ZGSTokenBar.Cli router projects --json` lists registered names and keys.
 - `ZGSTokenBar.Cli router project <key> --json` selects a registered project.
   Use `router project all` for the workspace All button. It leaves the date range and detail mode unchanged.

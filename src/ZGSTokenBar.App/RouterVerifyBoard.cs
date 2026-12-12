@@ -88,7 +88,8 @@ internal sealed class RouterVerifyBoard : Control
         if (IsHandleCreated && Visible && ClientRectangle.Contains(PointToClient(Cursor.Position)))
             Track(PointToClient(Cursor.Position), refreshed: true);
         if (previous.Available != model.Available || previous.Slots.Count != model.Slots.Count
-            || previous.Queued != model.Queued || previous.Blocked != model.Blocked)
+            || previous.Queued != model.Queued || previous.Blocked != model.Blocked
+            || previous.Pool?.Limit != model.Pool?.Limit || previous.Pool?.Pressure != model.Pool?.Pressure)
         {
             Invalidate();
             return;
@@ -186,8 +187,13 @@ internal sealed class RouterVerifyBoard : Control
         g.Clear(Parent?.BackColor ?? _palette.Surface);
         UiPaint.PrepareQuality(g);
         var flags = MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis;
+        var headingHeight = Model.Pool is { Limit: > 0 } ? Height / 2 : Height;
         TextRenderer.DrawText(g, "验证池", Face(11.5f, FontStyle.Bold),
-            new Rectangle(0, 0, (int)(63 * s), Height), UiTokens.TextStrong, flags);
+            new Rectangle(0, 0, (int)(62 * s), headingHeight), UiTokens.TextStrong, flags);
+        if (Model.Pool is { Limit: > 0 } policy)
+            TextRenderer.DrawText(g, $"上限 {policy.Limit}", Face(10.5f),
+                new Rectangle(0, headingHeight, (int)(62 * s), Height - headingHeight),
+                policy.Pressure is "cpu" or "memory" ? UiTokens.Warning : UiTokens.TextSecondary, flags);
         for (var i = 0; i < Model.Slots.Count; i++)
         {
             var slot = Model.Slots[i];

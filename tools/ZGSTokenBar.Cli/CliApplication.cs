@@ -169,12 +169,15 @@ internal static partial class CliApplication
             var payload = await client.ReadVerifyOverviewAsync(timeout.Token);
             var available = RouterJson.Boolean(payload, "available");
             var counts = RouterJson.Field(payload, "counts");
+            var pool = VerifyPoolStatus.Read(payload);
             var daemonPid = RouterJson.Number(payload, "daemonPid") is { } pid ? ((int)pid).ToString(CultureInfo.InvariantCulture) : "—";
             var lines = new List<string>
             {
                 $"Verify/Submit Router: {(available ? "available" : "unavailable")} (daemonPid={daemonPid})",
-                $"Queue: queued={RouterJson.Integer(counts, "queued")} active={RouterJson.Integer(counts, "active")} blocked={RouterJson.Integer(counts, "blocked")} completed={RouterJson.Integer(counts, "completed")} failed={RouterJson.Integer(counts, "failed")}",
+                $"Queue: queued={RouterJson.Integer(counts, "queued")} active={pool.Running} blocked={pool.BlockedSlots} completed={RouterJson.Integer(counts, "completed")} failed={RouterJson.Integer(counts, "failed")}",
             };
+            if (pool.Limit > 0)
+                lines.Add($"Dispatch: limit={pool.Limit} testLimit={pool.TestLimit} pressure={pool.Pressure} gateWaiting={pool.GateWaiting} cleanupWaiting={pool.CleanupWaiting}");
             foreach (var slot in RouterJson.Rows(payload, "slots"))
             {
                 var id = RouterJson.Text(slot, "slotId");

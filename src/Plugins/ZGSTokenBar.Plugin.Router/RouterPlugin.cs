@@ -72,12 +72,14 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
                 var dirtyCount = slots.Count(slot => RouterJson.Text(slot, "state") == "dirty_blocked");
                 var counts = RouterJson.Field(verify, "counts");
                 var vQueued = RouterJson.Integer(counts, "queued");
-                var vActive = RouterJson.Integer(counts, "active");
-                var vBlocked = RouterJson.Integer(counts, "blocked");
+                var pool = VerifyPoolStatus.Read(verify);
+                var vActive = pool.Running;
+                var vBlocked = pool.BlockedSlots;
                 var hotTotal = Math.Max(cleanCount, slots.Length - standbyCount);
                 var parts = new List<string>(4) { $"{cleanCount}/{hotTotal} 就绪" };
                 if (leasedCount > 0) parts.Add($"{leasedCount} 验证");
                 if (dirtyCount > 0) parts.Add($"{dirtyCount} 待清");
+                if (pool.Limit > 0) parts.Add($"上限 {pool.Limit}");
                 if (standbyCount > 0 && leasedCount == 0 && dirtyCount == 0) parts.Add($"{standbyCount} 待机");
                 verifyItems =
                 [
