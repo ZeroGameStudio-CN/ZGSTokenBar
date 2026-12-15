@@ -502,7 +502,8 @@ internal sealed partial class RouterMonitorForm
                 var key = RouterJson.Text(row, "key");
                 var name = RouterJson.Text(row, "name");
                 if (!RouterJson.IsHex(key, 64) || name.Length == 0) continue;
-                var slotLabel = _verifyBoard.Model.Slots
+                var allSlots = _verifyBoard.Model.AllSlots.Count > 0 ? _verifyBoard.Model.AllSlots : _verifyBoard.Model.Slots;
+                var slotLabel = allSlots
                     .FirstOrDefault(sl => string.Equals(sl.SlotId, name, StringComparison.OrdinalIgnoreCase))?.ShortLabel;
                 var caption = !string.IsNullOrWhiteSpace(slotLabel)
                     ? slotLabel

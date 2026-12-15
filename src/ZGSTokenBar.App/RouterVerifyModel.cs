@@ -54,6 +54,8 @@ internal sealed record RouterVerifyOverviewModel(
     IReadOnlyList<RouterVerifySubmissionView> RecentSubmissions)
 {
     internal VerifyPoolStatus? Pool { get; init; }
+    internal IReadOnlyList<RouterVerifySlotView> AllSlots { get; init; } = [];
+    internal int OfflineStandbyCount { get; init; }
     internal static readonly RouterVerifyOverviewModel Empty =
         new(false, null, 0, 0, 0, 0, 0, 0, [], [], [], []);
 
@@ -138,6 +140,10 @@ internal sealed record RouterVerifyOverviewModel(
         }
 
         slots.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.SlotId, b.SlotId));
+        var offlineCount = slots.Count(sl => string.Equals(sl.State, "offline", StringComparison.OrdinalIgnoreCase));
+        var visibleSlots = offlineCount > 0 && offlineCount < slots.Count
+            ? slots.Where(sl => !string.Equals(sl.State, "offline", StringComparison.OrdinalIgnoreCase)).ToArray()
+            : slots.ToArray();
         return new(
             Available: true,
             DaemonPid: daemonPid,
@@ -147,10 +153,10 @@ internal sealed record RouterVerifyOverviewModel(
             Completed: RouterJson.Integer(counts, "completed"),
             Failed: RouterJson.Integer(counts, "failed"),
             BranchLocks: RouterJson.Rows(root, "branchLocks").Count(),
-            Slots: slots,
+            Slots: visibleSlots,
             ActiveSubmissions: activeSubs,
             QueuedSubmissions: queuedSubs,
-            RecentSubmissions: recentSubs) { Pool = pool };
+            RecentSubmissions: recentSubs) { Pool = pool, AllSlots = slots, OfflineStandbyCount = offlineCount };
     }
 
     internal static bool IsStandby(RouterVerifySlotView slot) =>
@@ -266,7 +272,8 @@ internal sealed record RouterVerifyOverviewModel(
 
     internal string SummaryTooltip()
     {
-        var lines = new List<string> { $"排队 {Queued} · 执行 {Active} · 阻塞 {Blocked} · 完成 {Completed} · 失败 {Failed}" };
+        var cold = OfflineStandbyCount > 0 ? $" · 冷备 {OfflineStandbyCount}" : "";
+        var lines = new List<string> { $"排队 {Queued} · 执行 {Active} · 阻塞 {Blocked} · 完成 {Completed} · 失败 {Failed}{cold}" };
         if (Pool is { Limit: > 0 } pool)
         {
             var cpu = pool.CpuPercent is { } load ? $" · CPU {load:0}%" : "";
@@ -277,11 +284,11 @@ internal sealed record RouterVerifyOverviewModel(
             else if (QueuedSubmissions.FirstOrDefault() is { } next)
                 lines.Add($"下一项  {next.DisplayName}");
             else if (RecentSubmissions.FirstOrDefault() is { } latest)
-                lines.Add(FormatRecentLine(latest, Slots));
+                lines.Add(FormatRecentLine(latest, AllSlots.Count > 0 ? AllSlots : Slots));
             return string.Join(Environment.NewLine, lines);
         }
         if (QueuedSubmissions.FirstOrDefault() is { } queued) lines.Add($"下一项  {queued.DisplayName}");
-        if (RecentSubmissions.FirstOrDefault() is { } recent) lines.Add(FormatRecentLine(recent, Slots));
+        if (RecentSubmissions.FirstOrDefault() is { } recent) lines.Add(FormatRecentLine(recent, AllSlots.Count > 0 ? AllSlots : Slots));
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -294,8 +301,9 @@ internal sealed record RouterVerifyOverviewModel(
         var dirty = Slots.Count(slot => slot.State == "dirty_blocked");
         var hotTotal = Math.Max(ready, Slots.Count - standby);
         var standbyPart = standby > 0 ? $" · {standby} 待机" : "";
+        var offlinePart = OfflineStandbyCount > 0 ? $" · {OfflineStandbyCount} 冷备" : "";
         var limits = Pool is { Limit: > 0 } pool ? $" · 上限 {pool.Limit} · {pool.PressureLabel} · 待签 {pool.GateWaiting} · 等清场 {pool.CleanupWaiting}" : "";
-        return $"验证池 {ready}/{hotTotal} 就绪{standbyPart} · {leased} 验证 · {dirty} 待清 · 排队 {Queued} · 阻塞 {Blocked} · 完成 {Completed}{limits}";
+        return $"验证池 {ready}/{hotTotal} 就绪{standbyPart}{offlinePart} · {leased} 验证 · {dirty} 待清 · 排队 {Queued} · 阻塞 {Blocked} · 完成 {Completed}{limits}";
     }
 
     private static RouterVerifySubmissionView ParseSubmission(JsonElement item)

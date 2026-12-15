@@ -148,12 +148,13 @@ internal sealed partial class RouterMonitorForm
         _verifyBoard.Update(parsed ?? RouterVerifyOverviewModel.Parse(fresh ? snapshot.VerifyOverview : null));
         var verifyModel = _verifyBoard.Model;
 
-        // Primary Workspace card (filters out POB_Verify_* slots so they never duplicate the Verify Board)
+        // Primary Workspace card (filters out POB_Verify_* and all Verify slots, including offline standby)
+        var allVerifySlots = verifyModel.AllSlots.Count > 0 ? verifyModel.AllSlots : verifyModel.Slots;
         var verifyPaths = new HashSet<string>(
-            verifyModel.Slots.Select(s => NormalizePath(s.ProjectPath)).Where(p => p.Length > 0),
+            allVerifySlots.Select(s => NormalizePath(s.ProjectPath)).Where(p => p.Length > 0),
             StringComparer.OrdinalIgnoreCase);
         var verifyNames = new HashSet<string>(
-            verifyModel.Slots.Select(s => s.SlotId),
+            allVerifySlots.Select(s => s.SlotId),
             StringComparer.OrdinalIgnoreCase);
 
         bool IsVerifySlotProject(string name, string path) =>

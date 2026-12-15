@@ -167,9 +167,10 @@ internal static partial class RouterModuleTests
             counts = new { queued = 0, running = 0, blockedSlots = 0, completed = 2, failed = 0 },
             slots = new object[]
             {
-                new { slotId = "POB_Verify_01", displayLabel = "无头01", editorMode = "batchmode", state = "clean", editorModeActive = "batchmode", loadedChangeset = 20342 },
-                new { slotId = "POB_Verify_03", displayLabel = "GUI 01", editorMode = "gui", state = "clean", editorModeActive = "gui", editorPid = 64592, loadedChangeset = 20342 },
-                new { slotId = "POB_Verify_04", displayLabel = "GUI 02", editorMode = "on_demand_gui", state = "clean", editorModeActive = "", loadedChangeset = 20342 },
+                new { slotId = "POB_Verify_01", displayLabel = "POB 无头", editorMode = "batchmode", state = "clean", editorModeActive = "batchmode", loadedChangeset = 20342 },
+                new { slotId = "POB_Verify_02", displayLabel = "POB 冷备无头01", editorMode = "batchmode", state = "offline", editorModeActive = "", loadedChangeset = 20342 },
+                new { slotId = "POB_Verify_03", displayLabel = "POB GUI", editorMode = "gui", state = "clean", editorModeActive = "gui", editorPid = 64592, loadedChangeset = 20342 },
+                new { slotId = "POB_Verify_04", displayLabel = "POB 冷备无头02", editorMode = "batchmode", state = "offline", editorModeActive = "", loadedChangeset = 20342 },
             },
             active = Array.Empty<object>(),
             queued = Array.Empty<object>(),
@@ -177,12 +178,12 @@ internal static partial class RouterModuleTests
             branchLocks = Array.Empty<object>(),
         }));
         var guiTip = RouterVerifyOverviewModel.SlotTooltip(labeled.Slots[1]);
-        Check(RouterVerifyOverviewModel.PillLabel(labeled.Slots[0]) == "无头01 就绪"
-            && RouterVerifyOverviewModel.PillLabel(labeled.Slots[1]) == "GUI 01 就绪"
-            && RouterVerifyOverviewModel.PillLabel(labeled.Slots[2]) == "GUI 02 待机"
-            && guiTip.Contains("GUI 01 (POB_Verify_03)") && guiTip.Contains("就绪（热待命）")
-            && labeled.SummaryTooltip().Contains("GUI 01"),
-            "Dynamic displayLabel and warm GUI readiness flow into pills, tooltips, and recent summary");
+        Check(labeled.Slots.Count == 2 && labeled.AllSlots.Count == 4 && labeled.OfflineStandbyCount == 2
+            && RouterVerifyOverviewModel.PillLabel(labeled.Slots[0]) == "POB 无头 就绪"
+            && RouterVerifyOverviewModel.PillLabel(labeled.Slots[1]) == "POB GUI 就绪"
+            && guiTip.Contains("POB GUI (POB_Verify_03)") && guiTip.Contains("就绪（热待命）")
+            && labeled.SummaryTooltip().Contains("POB GUI") && labeled.SummaryTooltip().Contains("冷备 2"),
+            "Dynamic multi-project labels hide offline standby slots from pills while retaining full metadata");
 
         var hintText = slot2Tip.Split(Environment.NewLine, 2);
         using (var card = new TaskbarHintPopoverForm())
