@@ -63,7 +63,7 @@ internal sealed class RouterModule : IDisposable
         {
             var snapshot = await _host.RefreshPluginAsync(RouterPlugin.Id, "monitor", _shutdown);
             _monitorHealth = (snapshot.Health.Connected, Environment.TickCount64);
-            if (_window is { IsDisposed: false, Visible: false } && !_bar.IsDisposed && _bar.IsHandleCreated)
+            if (snapshot.Health.Connected && _window is { IsDisposed: false, Visible: false } && !_bar.IsDisposed && _bar.IsHandleCreated)
             {
                 try { _bar.BeginInvoke(() => { if (_window is { IsDisposed: false, Visible: false } window) _ = window.WarmInBackgroundAsync(); }); }
                 catch (InvalidOperationException) { }

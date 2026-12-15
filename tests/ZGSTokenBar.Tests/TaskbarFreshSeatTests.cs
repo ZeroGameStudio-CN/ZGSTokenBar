@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using ZGSTokenBar.App;
 using ZGSTokenBar.Core;
@@ -58,6 +59,7 @@ internal static class TaskbarFreshSeatTests
                 foreach (var overlay in new[] { false, true })
                     OverflowClickKeepsRow(dpi, overlay);
             ProbeBurstDoesNotStarveAndFailuresEscalate();
+            ExplorerRestartAndNativeVisibilityRecovery();
 
             void Set(string name, object value) => typeof(BarForm).GetField(name, Instance)!.SetValue(bar, value);
             bool Safe(Size size)
@@ -409,6 +411,128 @@ internal static class TaskbarFreshSeatTests
         void Set(string name, object value) => typeof(BarForm).GetField(name, Instance)!.SetValue(bar, value);
         object? Get(string name) => typeof(BarForm).GetField(name, Instance)!.GetValue(bar);
     }
+
+    private static void ExplorerRestartAndNativeVisibilityRecovery()
+    {
+        using var parent = new Form
+        {
+            FormBorderStyle = FormBorderStyle.None,
+            ShowInTaskbar = false,
+            StartPosition = FormStartPosition.Manual,
+            Bounds = new(-30000, -30000, 1920, 48),
+            Opacity = 0,
+        };
+        parent.Show();
+        using var bar = new BarForm(new AppSettings { TaskbarDocked = true, EnableAnimations = false },
+            QuotaSnapshot.Empty(DateTimeOffset.UtcNow), renderOnly: true, renderDpi: 96)
+            { Location = new(-29000, -30000), Opacity = 0 };
+        bar.Show();
+        Application.DoEvents();
+        Check(TaskbarEmbedding.TryGetScreenBounds(parent.Handle, out var row), "Recovery fixture has row bounds.");
+        var tray = new Rectangle(row.Right - 220, row.Top, 220, row.Height);
+        var screen = new Rectangle(row.Left, row.Bottom - 1080, row.Width, 1080);
+        var track = new TaskbarPlacement.PlacementTrack("fixture", screen, true, true, row.Left + 6, tray.Left - bar.Width - 6,
+            row.Top + (row.Height - bar.Height) / 2) { TaskbarWindow = parent.Handle, TaskbarBounds = row, TrayBounds = tray };
+        var anchor = new Point(row.Left + 900, track.Fixed);
+        Set("_embedRequested", true);
+        Set("_taskbarDocked", true);
+        Set("_watchedTaskbar", parent.Handle);
+        Set("_taskbarRowKey", (parent.Handle, row, tray));
+        Set("_taskbarRowProbePending", true);
+        Set("_primaryTaskbarProbe", (Func<nint>)(() => parent.Handle));
+        Set("_fullscreenWindowProbe", (Func<string?, bool>)(_ => false));
+        Set("_reservedTaskbarRowProbe", (Func<TaskbarPlacement.PlacementTrack, bool>)(_ => true));
+        Set("_taskbarRowSample", (new Rectangle[] { new(row.Left, row.Top, 400, row.Height), tray },
+            Environment.TickCount64 - TaskbarRowStability.ReturnDelayMs));
+        Place();
+        Set("_taskbarRowSample", (new Rectangle[] { new(row.Left, row.Top, 400, row.Height), tray }, Environment.TickCount64));
+        Place();
+        Check(bar.Visible && bar.EmbeddedInTaskbar && TaskbarEmbedding.IsVisible(bar.Handle),
+            "Recovery fixture starts embedded and natively visible.");
+
+        // 1. Native visibility drift: WinForms still reports Visible=true while Win32 WS_VISIBLE was cleared.
+        var styleBefore = GetWindowLongPtrNative(bar.Handle, -16).ToInt64();
+        _ = SetWindowLongPtrNative(bar.Handle, -16, (nint)(styleBefore & ~0x10000000L));
+        Check(bar.Visible && !TaskbarEmbedding.IsVisible(bar.Handle), "Fixture hides native window while managed Visible remains true.");
+        Place();
+        Check(bar.Visible && TaskbarEmbedding.IsVisible(bar.Handle) && bar.ObserveDockHealth() == true,
+            "ApplyDockedTarget restores native WS_VISIBLE when managed Visible stayed true.");
+
+        // 2. Race during Explorer crash: DetachFromTaskbar("taskbar-lost") clears _embedParent BEFORE WM_DESTROY arrives.
+        var watchdogTick = typeof(BarForm).GetMethod("EmbedWatchdogTick", Instance)!;
+        var onRecreated = typeof(BarForm).GetMethod("OnTaskbarRecreated", Instance)!;
+        typeof(BarForm).GetMethod("DetachFromTaskbar", Instance)!.Invoke(bar, ["taskbar-lost"]);
+        Check(bar.TaskbarEmbedStatus == "fallback:taskbar-lost", "Fixture detaches with taskbar-lost first.");
+        var doomedHandle = bar.Handle;
+        _ = DestroyWindowNative(doomedHandle);
+        Application.DoEvents();
+        Check(!bar.IsHandleCreated && (bool)Get("_embedHandleLost")!,
+            "WM_DESTROY after taskbar-lost detach still flags _embedHandleLost instead of stranding the bar.");
+        watchdogTick.Invoke(bar, []);
+        Check(bar.IsHandleCreated && TaskbarEmbedding.IsAlive(bar.Handle)
+            && bar.TaskbarEmbedStatus == "fallback:explorer-restarted",
+            "Watchdog rebuilds a fresh handle after taskbar-lost + WM_DESTROY.");
+
+        // 3. Even if _embedHandleLost was never flagged, a lost handle while visible is still rebuilt by watchdog and TaskbarCreated.
+        _ = DestroyWindowNative(bar.Handle);
+        Application.DoEvents();
+        Set("_embedHandleLost", false);
+        Check(!bar.IsHandleCreated, "Handle is absent before fallback watchdog recovery.");
+        watchdogTick.Invoke(bar, []);
+        Check(bar.IsHandleCreated && TaskbarEmbedding.IsAlive(bar.Handle),
+            "Watchdog detects !IsHandleCreated even without _embedHandleLost.");
+
+        _ = DestroyWindowNative(bar.Handle);
+        Application.DoEvents();
+        Set("_embedHandleLost", false);
+        onRecreated.Invoke(bar, []);
+        Check(bar.IsHandleCreated && TaskbarEmbedding.IsAlive(bar.Handle),
+            "OnTaskbarRecreated immediately rebuilds a lost handle.");
+
+        // 4. Hidden-to-tray bars stay handle-less until restored from tray, then rebuild cleanly.
+        bar.HideToTray();
+        _ = DestroyWindowNative(bar.Handle);
+        Application.DoEvents();
+        Set("_embedHandleLost", false);
+        watchdogTick.Invoke(bar, []);
+        Check(!bar.IsHandleCreated, "Watchdog does not recreate handles while hidden to tray.");
+        bar.RestoreFromTray();
+        Check(bar.IsHandleCreated && TaskbarEmbedding.IsAlive(bar.Handle),
+            "RestoreFromTray rebuilds a lost handle immediately.");
+
+        // 5. OnTaskbarRecreated after a prior detach clears long retry backoff and schedules a topology refresh.
+        var topology = new DisplayTopologySnapshot("fixture", "local", [new DisplayTopologyScreen("fixture", "mon-1", true, screen, screen)]);
+        using var liveBar = new BarForm(new AppSettings { TaskbarDocked = true, EmbedInTaskbar = false, EnableAnimations = false },
+            QuotaSnapshot.Empty(DateTimeOffset.UtcNow), renderOnly: false, topologyCapture: () => topology)
+            { Location = new(-29000, -30000), Opacity = 0 };
+        liveBar.Show();
+        Application.DoEvents();
+        typeof(BarForm).GetField("_embedRequested", Instance)!.SetValue(liveBar, true);
+        typeof(BarForm).GetField("_taskbarDocked", Instance)!.SetValue(liveBar, true);
+        typeof(BarForm).GetField("_embedParent", Instance)!.SetValue(liveBar, (nint)0);
+        typeof(BarForm).GetField("_taskbarRowOverlayFor", Instance)!.SetValue(liveBar, (nint)0);
+        typeof(BarForm).GetField("_embedHandleLost", Instance)!.SetValue(liveBar, false);
+        typeof(BarForm).GetField("_topologyRefreshPending", Instance)!.SetValue(liveBar, false);
+        typeof(BarForm).GetField("_embedRetryAfter", Instance)!.SetValue(liveBar, DateTime.UtcNow.AddMinutes(2));
+        onRecreated.Invoke(liveBar, []);
+        var retryAfter = (DateTime)typeof(BarForm).GetField("_embedRetryAfter", Instance)!.GetValue(liveBar)!;
+        var refreshPending = (bool)typeof(BarForm).GetField("_topologyRefreshPending", Instance)!.GetValue(liveBar)!;
+        Check(retryAfter <= DateTime.UtcNow.AddSeconds(3) && refreshPending,
+            "OnTaskbarRecreated schedules a topology refresh and clears long backoff even after a prior detach.");
+
+        void Set(string field, object value) => typeof(BarForm).GetField(field, Instance)!.SetValue(bar, value);
+        object? Get(string field) => typeof(BarForm).GetField(field, Instance)!.GetValue(bar);
+        void Place() => typeof(BarForm).GetMethod("ApplyDockedTarget", Instance)!.Invoke(bar, [track, bar.Size, anchor, true]);
+    }
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern nint GetWindowLongPtrNative(nint window, int index);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    private static extern nint SetWindowLongPtrNative(nint window, int index, nint value);
+
+    [DllImport("user32.dll", EntryPoint = "DestroyWindow")]
+    private static extern bool DestroyWindowNative(nint window);
 
     private static void Check(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
 }

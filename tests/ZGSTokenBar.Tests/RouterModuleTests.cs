@@ -35,6 +35,7 @@ internal static partial class RouterModuleTests
         AllProjectSnapshotSkipsKnownIdleViews();
         AllProjectPagesSkipIdleQueuesAndEmptyHistory();
         HiddenWarmUpSkipsRepeatedHistoryLoops();
+        DisconnectedMonitorSkipsBackgroundWarmUpAndRecovers();
         WarmAllProjectsHistoryOpensAndPages();
         EditorWindowVisibilityAcrossBarAndPanel();
         LocalQueueUnavailable();
@@ -1849,6 +1850,58 @@ internal static partial class RouterModuleTests
         Check(handler.Routes.Count(uri => uri.AbsolutePath == "/api/history") == initialHistoryReads + 1,
             "Opening the panel immediately refreshes history when the recorded signature changed");
         form.Close();
+    }
+
+    private static void DisconnectedMonitorSkipsBackgroundWarmUpAndRecovers()
+    {
+        using var pluginHandler = new Fixture { SimulateConnectionRefused = true };
+        using var panelHandler = new Fixture { EmptyQueue = true };
+        var plugin = new RouterPlugin(new RouterMonitorClient(pluginHandler));
+        var root = Path.Combine(Path.GetTempPath(), "router-module-warm-" + Guid.NewGuid().ToString("N"));
+        var host = new ZgsTokenBarHost([plugin], new EffectiveProfile(1, "test", [],
+            [new ProfilePlugin(RouterPlugin.Id, "1.0.0", true, 0, new Dictionary<string, JsonElement>())]),
+            "test", root, persistProfileState: false);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var scheduler = new RefreshScheduler();
+        using var bar = new BarForm(new AppSettings(), QuotaSnapshot.Empty(DateTimeOffset.UtcNow), renderOnly: true)
+            { Location = new(-30000, -30000), Opacity = 0 };
+        bar.Show();
+        using var module = new RouterModule(bar, host, () => true, stop.Token, scheduler);
+        using var hiddenPanel = new RouterMonitorForm(new RouterMonitorClient(panelHandler), observe: false, initialProject: Fixture.Project)
+            { ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(RouterModule).GetField("_window", flags)!.SetValue(module, hiddenPanel);
+        var refreshMethod = typeof(RouterModule).GetMethod("RefreshMonitorAsync", flags)!;
+        try
+        {
+            host.StartAsync(stop.Token).AsTask().GetAwaiter().GetResult();
+            var disconnectedTask = (Task<bool>)refreshMethod.Invoke(module, [])!;
+            Pump(disconnectedTask);
+            var disconnectedOk = disconnectedTask.GetAwaiter().GetResult();
+            System.Windows.Forms.Application.DoEvents();
+            Check(!disconnectedOk && module.MonitorHealth.Healthy == false && panelHandler.Routes.Count == 0,
+                "A failed monitor poll backs off and does not pile a redundant background warm onto a hidden panel");
+
+            pluginHandler.SimulateConnectionRefused = false;
+            var recoveredTask = (Task<bool>)refreshMethod.Invoke(module, [])!;
+            Pump(recoveredTask);
+            var recoveredOk = recoveredTask.GetAwaiter().GetResult();
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (DateTime.UtcNow < deadline && module.Snapshot is null)
+            {
+                System.Windows.Forms.Application.DoEvents();
+                Thread.Sleep(15);
+            }
+            Check(recoveredOk && module.MonitorHealth.Healthy == true && panelHandler.Routes.Count > 0 && module.Snapshot is not null,
+                "Once the monitor reconnects, the hidden panel warms in the background and refreshes RouterObservedAt");
+        }
+        finally
+        {
+            stop.Cancel();
+            module.Dispose();
+            host.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+        }
     }
 
     private static void WarmAllProjectsHistoryOpensAndPages()

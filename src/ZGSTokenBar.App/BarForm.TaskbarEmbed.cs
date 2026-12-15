@@ -38,6 +38,7 @@ internal sealed partial class BarForm
         TaskbarPlacement.HasReservedRow(track, Screen.FromHandle(track.TaskbarWindow).WorkingArea);
     private Func<nint> _primaryTaskbarProbe = TaskbarEmbedding.FindPrimaryTaskbar;
     private (long Style, long ExStyle)? _embedOriginalStyle;
+    private bool _handleEverCreated;
     private bool _embedHandleLost;
     private bool _embedClosing;
     private int _embedHungTicks;
@@ -440,26 +441,44 @@ internal sealed partial class BarForm
         RepushLayeredFrame();
     }
 
+    private bool HasLostNativeHandle =>
+        !_embedClosing && !Disposing && !IsDisposed && !RecreatingHandle
+        && (_embedHandleLost
+            || (!_hiddenToTray && ((_handleEverCreated && !IsHandleCreated)
+                || (IsHandleCreated && !TaskbarEmbedding.IsAlive(Handle)))));
+
+    private void RecoverLostHandle(int retryDelaySeconds = 4)
+    {
+        // Explorer went away and destroyed our child window with it; rebuild a top-level
+        // window (overlay) and re-embed once the new taskbar answers.
+        _embedHandleLost = false;
+        _embedParent = 0;
+        _embedOriginalStyle = null;
+        _taskbarRowOverlayFor = 0;
+        TaskbarEmbedStatus = "fallback:explorer-restarted";
+        _embedRetryAfter = DateTime.UtcNow + TimeSpan.FromSeconds(retryDelaySeconds);
+        TaskbarPlacement.InvalidateCache();
+        ResetTaskbarRowProbe();
+        if (IsHandleCreated && !TaskbarEmbedding.IsAlive(Handle))
+        {
+            DestroyHandle();
+        }
+        if (!IsHandleCreated && !_hiddenToTray)
+        {
+            Visible = false;
+            // Recreate while hidden. Placement owns the first visible frame.
+            _ = Handle;
+        }
+        if (_taskbarDocked) SyncTaskbarPlacement();
+        else if (!_hiddenToTray && !Visible) Show();
+    }
+
     private void EmbedWatchdogTick()
     {
         if (!_embedRequested || _embedTransition || IsDisposed) return;
-        if (_embedHandleLost)
+        if (HasLostNativeHandle)
         {
-            // Explorer went away and destroyed our child window with it; rebuild a top-level
-            // window (overlay) and re-embed once the new taskbar answers.
-            _embedHandleLost = false;
-            _embedParent = 0;
-            _embedOriginalStyle = null;
-            TaskbarEmbedStatus = "fallback:explorer-restarted";
-            _embedRetryAfter = DateTime.UtcNow + TimeSpan.FromSeconds(4);
-            TaskbarPlacement.InvalidateCache();
-            if (!IsHandleCreated && !_hiddenToTray)
-            {
-                Visible = false;
-                // Recreate while hidden. Placement owns the first visible frame.
-                _ = Handle;
-            }
-            if (_taskbarDocked) SyncTaskbarPlacement();
+            RecoverLostHandle();
             return;
         }
         if (_embedParent != 0)
@@ -473,11 +492,16 @@ internal sealed partial class BarForm
                 if (_taskbarDocked) SyncTaskbarPlacement();
                 return;
             }
-            if (!TaskbarEmbedding.IsAlive(_embedParent) || TaskbarEmbedding.ParentOf(Handle) != _embedParent
+            if (!IsHandleCreated || !TaskbarEmbedding.IsAlive(_embedParent) || TaskbarEmbedding.ParentOf(Handle) != _embedParent
                 || !TaskbarEmbedding.IsChild(Handle))
             {
                 DetachFromTaskbar("taskbar-lost");
                 _embedRetryAfter = DateTime.UtcNow + TimeSpan.FromSeconds(4);
+                if (HasLostNativeHandle)
+                {
+                    RecoverLostHandle();
+                    return;
+                }
                 if (_taskbarDocked) SyncTaskbarPlacement();
                 return;
             }
@@ -498,7 +522,9 @@ internal sealed partial class BarForm
             if (GlassLayered && _glassFrameSize != ClientSize) RepushLayeredFrame();
             return;
         }
-        if (_taskbarDocked && !_hiddenToTray && (_taskbarRowOverlayFor != 0 || RemoteSession() || DateTime.UtcNow >= _embedRetryAfter))
+        if (_taskbarDocked && !_hiddenToTray
+            && (_taskbarRowOverlayFor != 0 || RemoteSession() || DateTime.UtcNow >= _embedRetryAfter
+                || (Visible && IsHandleCreated && !TaskbarEmbedding.IsVisible(Handle))))
         {
             SyncTaskbarPlacement();
         }
@@ -523,13 +549,19 @@ internal sealed partial class BarForm
         ResetTaskbarRowProbe();
         ResetEmbedCompatibility();
         _embedRetryAfter = DateTime.UtcNow + TimeSpan.FromSeconds(1);
-        if (EmbeddedInTaskbar || _taskbarRowOverlayFor != 0 || _embedHandleLost) RequestTopologyRefresh(false);
+        if (HasLostNativeHandle)
+        {
+            RecoverLostHandle(retryDelaySeconds: 1);
+            return;
+        }
+        if (_taskbarDocked || EmbeddedInTaskbar || _taskbarRowOverlayFor != 0) RequestTopologyRefresh(false);
     }
 
-    /// <summary>Flags an Explorer-initiated destroy of the embedded window (not our own close).</summary>
+    /// <summary>Flags an unexpected native destroy of the bar window (not our own close).</summary>
     private void NoteEmbeddedDestroy(int message)
     {
-        if (message == WmDestroy && _embedParent != 0 && !_embedClosing && !Disposing && !RecreatingHandle)
+        if (message == WmDestroy && !_embedClosing && !Disposing && !RecreatingHandle
+            && (_embedParent != 0 || _embedTransition || _embedRequested))
         {
             _embedHandleLost = true;
         }

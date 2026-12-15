@@ -27,6 +27,7 @@ internal static class TaskbarEmbedding
     private const uint SwpFrameChanged = 0x0020;
     private const uint GaParent = 1;
     private const uint GwHwndPrev = 3;
+    private const int SwShowNoActivate = 4;
     private static readonly nint Top = 0;
 
     /// <summary>Primary taskbar window, or 0.</summary>
@@ -49,6 +50,12 @@ internal static class TaskbarEmbedding
     internal static bool IsAlive(nint window) => window != 0 && IsWindow(window);
 
     internal static bool IsVisible(nint window) => window != 0 && IsWindowVisible(window);
+
+    internal static void ShowNoActivate(nint window)
+    {
+        if (window == 0 || !IsWindow(window)) return;
+        _ = ShowWindow(window, SwShowNoActivate);
+    }
 
     internal static bool IsTopSibling(nint window) => GetWindow(window, GwHwndPrev) == 0;
 
@@ -210,6 +217,9 @@ internal static class TaskbarEmbedding
 
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(nint window);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(nint window, int command);
 
     [DllImport("user32.dll")]
     private static extern bool IsWindow(nint window);

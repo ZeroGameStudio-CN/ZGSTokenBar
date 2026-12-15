@@ -257,6 +257,11 @@ internal sealed partial class BarForm
             }
             // Showing before moving can leave a one-frame overlap while Explorer lays out its icons.
             if (!wasVisible) Show();
+            else if (!TaskbarEmbedding.IsVisible(Handle))
+            {
+                TaskbarEmbedding.ShowNoActivate(Handle);
+                RepushLayeredFrame();
+            }
             if (EmbeddedInTaskbar) TaskbarEmbedStatus = crowdedInRow ? "embedded:crowded" : "embedded";
             if (inRow && rowOverlay)
             {
@@ -307,8 +312,18 @@ internal sealed partial class BarForm
     public void RestoreFromTray()
     {
         _hiddenToTray = false;
+        if (_embedRequested && HasLostNativeHandle)
+        {
+            RecoverLostHandle(retryDelaySeconds: 1);
+            return;
+        }
         if (_taskbarDocked) SyncTaskbarPlacement();
         else if (!Visible) Show();
+        else if (IsHandleCreated && !TaskbarEmbedding.IsVisible(Handle))
+        {
+            TaskbarEmbedding.ShowNoActivate(Handle);
+            RepushLayeredFrame();
+        }
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -318,6 +333,7 @@ internal sealed partial class BarForm
         _embedOriginalStyle = null;
         _taskbarRowOverlayFor = 0;
         base.OnHandleCreated(e);
+        _handleEverCreated = true;
         _glassFrameSize = Size.Empty;
         if (!_renderOnly)
         {
