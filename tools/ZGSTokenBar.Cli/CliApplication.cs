@@ -181,12 +181,14 @@ internal static partial class CliApplication
             foreach (var slot in RouterJson.Rows(payload, "slots"))
             {
                 var id = RouterJson.Text(slot, "slotId");
+                var label = RouterJson.Text(slot, "displayLabel");
                 var mode = RouterJson.Text(slot, "editorMode");
                 var state = RouterJson.Text(slot, "state");
                 var cs = RouterJson.Number(slot, "loadedChangeset") is { } c ? $"cs:{(int)c}" : "—";
                 var pending = RouterJson.Integer(slot, "pendingCount");
                 var edPid = RouterJson.Number(slot, "editorPid") is { } ep ? $"pid={(int)ep}" : "stopped";
-                lines.Add($"  {id} [{mode}] {state} {cs} pending={pending} ({edPid})");
+                var name = label.Length > 0 ? $"{label} ({id})" : id;
+                lines.Add($"  {name} [{mode}] {state} {cs} pending={pending} ({edPid})");
             }
             return CliOutput.Result(options.Json, "router verify", payload, string.Join(Environment.NewLine, lines));
         }

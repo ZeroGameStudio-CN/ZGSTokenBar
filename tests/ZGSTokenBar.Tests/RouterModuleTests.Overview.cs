@@ -160,6 +160,30 @@ internal static partial class RouterModuleTests
             && !slot2Tip.Contains("PID") && model.RecentSubmissions.Any(item => item.LandedChangeset == 20178),
             "RouterVerifyOverviewModel parses slots, distinct accents, Chinese phases, active task bindings and recent history");
 
+        var labeled = RouterVerifyOverviewModel.Parse(JsonSerializer.SerializeToElement(new
+        {
+            available = true,
+            daemonPid = 90804,
+            counts = new { queued = 0, running = 0, blockedSlots = 0, completed = 2, failed = 0 },
+            slots = new object[]
+            {
+                new { slotId = "POB_Verify_01", displayLabel = "无头01", editorMode = "batchmode", state = "clean", editorModeActive = "batchmode", loadedChangeset = 20342 },
+                new { slotId = "POB_Verify_03", displayLabel = "GUI 01", editorMode = "gui", state = "clean", editorModeActive = "gui", editorPid = 64592, loadedChangeset = 20342 },
+                new { slotId = "POB_Verify_04", displayLabel = "GUI 02", editorMode = "on_demand_gui", state = "clean", editorModeActive = "", loadedChangeset = 20342 },
+            },
+            active = Array.Empty<object>(),
+            queued = Array.Empty<object>(),
+            recent = new object[] { new { id = "r1", displayName = "实录验收", phase = "completed", slotId = "POB_Verify_03" } },
+            branchLocks = Array.Empty<object>(),
+        }));
+        var guiTip = RouterVerifyOverviewModel.SlotTooltip(labeled.Slots[1]);
+        Check(RouterVerifyOverviewModel.PillLabel(labeled.Slots[0]) == "无头01 就绪"
+            && RouterVerifyOverviewModel.PillLabel(labeled.Slots[1]) == "GUI 01 就绪"
+            && RouterVerifyOverviewModel.PillLabel(labeled.Slots[2]) == "GUI 02 待机"
+            && guiTip.Contains("GUI 01 (POB_Verify_03)") && guiTip.Contains("就绪（热待命）")
+            && labeled.SummaryTooltip().Contains("GUI 01"),
+            "Dynamic displayLabel and warm GUI readiness flow into pills, tooltips, and recent summary");
+
         var hintText = slot2Tip.Split(Environment.NewLine, 2);
         using (var card = new TaskbarHintPopoverForm())
         using (var hint = card.RenderForTest(hintText[0], hintText[1],

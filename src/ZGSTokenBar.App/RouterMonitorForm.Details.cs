@@ -502,8 +502,12 @@ internal sealed partial class RouterMonitorForm
                 var key = RouterJson.Text(row, "key");
                 var name = RouterJson.Text(row, "name");
                 if (!RouterJson.IsHex(key, 64) || name.Length == 0) continue;
-                var caption = name.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase)
-                    ? $"验证 {RouterVerifyOverviewModel.ShortSlotName(name)}" : name;
+                var slotLabel = _verifyBoard.Model.Slots
+                    .FirstOrDefault(sl => string.Equals(sl.SlotId, name, StringComparison.OrdinalIgnoreCase))?.ShortLabel;
+                var caption = !string.IsNullOrWhiteSpace(slotLabel)
+                    ? slotLabel
+                    : name.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase)
+                        ? $"验证 {RouterVerifyOverviewModel.ShortSlotName(name)}" : name;
                 var item = MenuItem(caption.Replace("&", "&&", StringComparison.Ordinal), () => ToggleProjectAsync(key));
                 item.Checked = key == _project;
                 item.Tag = key;

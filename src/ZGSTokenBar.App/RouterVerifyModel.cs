@@ -117,9 +117,10 @@ internal sealed record RouterVerifyOverviewModel(
                 && activeBySlot.TryGetValue(slotId, out var bySlot))
                 boundSub = bySlot;
 
+            var displayLabel = RouterJson.Text(row, "displayLabel");
             slots.Add(new(
                 SlotId: slotId,
-                ShortLabel: ShortSlotName(slotId),
+                ShortLabel: displayLabel.Length > 0 ? displayLabel : ShortSlotName(slotId),
                 ProjectPath: RouterJson.Text(row, "projectPath"),
                 EditorMode: RouterJson.Text(row, "editorMode"),
                 State: RouterJson.Text(row, "state", "unknown"),
@@ -187,7 +188,7 @@ internal sealed record RouterVerifyOverviewModel(
     internal static string PillLabel(RouterVerifySlotView slot) => slot.State switch
     {
         "clean" when IsStandby(slot) => $"{slot.ShortLabel} 待机",
-        "clean" when slot.EditorModeActive == "batchmode" => $"{slot.ShortLabel} 就绪",
+        "clean" when slot.EditorModeActive is "batchmode" or "gui" => $"{slot.ShortLabel} 就绪",
         "clean" => $"{slot.ShortLabel} 空闲",
         "leased" when slot.ActiveSubmission?.Phase is "committing" or "converging_primary" => $"{slot.ShortLabel} 签入",
         "leased" when slot.ActiveSubmission?.Phase == "fast_rebasing" => $"{slot.ShortLabel} 追平",
@@ -211,7 +212,7 @@ internal sealed record RouterVerifyOverviewModel(
     internal static string StateDisplay(RouterVerifySlotView slot) => slot.State switch
     {
         "clean" when IsStandby(slot) => "待机（按需启动）",
-        "clean" when slot.EditorModeActive == "batchmode" => "就绪（热待命）",
+        "clean" when slot.EditorModeActive is "batchmode" or "gui" => "就绪（热待命）",
         "clean" => "空闲",
         "leased" when slot.ActiveSubmission is { } sub => PhaseDisplay(sub.Phase),
         "leased" => "验证中",
@@ -243,7 +244,10 @@ internal sealed record RouterVerifyOverviewModel(
     internal static string SlotTooltip(RouterVerifySlotView slot)
     {
         var baseline = slot.LoadedChangeset is { } cs ? $"  ·  cs:{cs}" : "";
-        var title = $"{slot.SlotId}  ·  {StateDisplay(slot)}{baseline}";
+        var heading = slot.ShortLabel.Length > 0 && !string.Equals(slot.ShortLabel, ShortSlotName(slot.SlotId), StringComparison.OrdinalIgnoreCase)
+            ? $"{slot.ShortLabel} ({slot.SlotId})"
+            : slot.SlotId;
+        var title = $"{heading}  ·  {StateDisplay(slot)}{baseline}";
         if (slot.State is "dirty_blocked" or "offline")
         {
             var sample = slot.DirtySample.FirstOrDefault();
@@ -273,11 +277,11 @@ internal sealed record RouterVerifyOverviewModel(
             else if (QueuedSubmissions.FirstOrDefault() is { } next)
                 lines.Add($"下一项  {next.DisplayName}");
             else if (RecentSubmissions.FirstOrDefault() is { } latest)
-                lines.Add(FormatRecentLine(latest));
+                lines.Add(FormatRecentLine(latest, Slots));
             return string.Join(Environment.NewLine, lines);
         }
         if (QueuedSubmissions.FirstOrDefault() is { } queued) lines.Add($"下一项  {queued.DisplayName}");
-        if (RecentSubmissions.FirstOrDefault() is { } recent) lines.Add(FormatRecentLine(recent));
+        if (RecentSubmissions.FirstOrDefault() is { } recent) lines.Add(FormatRecentLine(recent, Slots));
         return string.Join(Environment.NewLine, lines);
     }
 
@@ -318,7 +322,7 @@ internal sealed record RouterVerifyOverviewModel(
             ConvergeState: RouterJson.Text(item, "convergeState"));
     }
 
-    private static string FormatRecentLine(RouterVerifySubmissionView sub)
+    private static string FormatRecentLine(RouterVerifySubmissionView sub, IReadOnlyList<RouterVerifySlotView>? slots = null)
     {
         var icon = sub.Phase == "completed" ? "✓"
             : sub.Phase == "cancelled" ? "–"
@@ -328,7 +332,11 @@ internal sealed record RouterVerifyOverviewModel(
             parts.Add(sub.LandedChangeset is { } cs ? $"cs:{cs.ToString(CultureInfo.InvariantCulture)}" : "仅验");
         else
             parts.Add(PhaseDisplay(sub.Phase));
-        if (sub.SlotId.Length > 0) parts.Add(ShortSlotName(sub.SlotId));
+        if (sub.SlotId.Length > 0)
+        {
+            var matched = slots?.FirstOrDefault(sl => string.Equals(sl.SlotId, sub.SlotId, StringComparison.OrdinalIgnoreCase));
+            parts.Add(matched is not null && matched.ShortLabel.Length > 0 ? matched.ShortLabel : ShortSlotName(sub.SlotId));
+        }
         if (sub.ConvergeState == "completed_catchup_skipped") parts.Add("主区未追平");
         if (sub.Recovery == "recovered") parts.Add("已自动回收");
         if (sub.StartedAt is { } s && sub.FinishedAt is { } f && f >= s)

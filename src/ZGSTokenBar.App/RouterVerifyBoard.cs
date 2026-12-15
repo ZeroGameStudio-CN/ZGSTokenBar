@@ -104,7 +104,8 @@ internal sealed class RouterVerifyBoard : Control
                 Invalidate();
                 return;
             }
-            if (old.SlotId != slot.SlotId || old.EditorModeActive != slot.EditorModeActive
+            if (old.SlotId != slot.SlotId || old.ShortLabel != slot.ShortLabel || old.EditorMode != slot.EditorMode
+                || old.EditorModeActive != slot.EditorModeActive
                 || old.ActiveSubmission != slot.ActiveSubmission || slot.ActiveSubmission?.StartedAt is > 0)
                 Invalidate(Rectangle.Ceiling(SlotBounds(i)));
         }
