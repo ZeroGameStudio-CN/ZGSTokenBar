@@ -83,7 +83,8 @@ public sealed class QuotaCoordinator : IDisposable
         var snapshot = MergeResults(results, previous, now);
         var codex = results.FirstOrDefault(result => result.Provider == ProviderKind.Codex);
         return codex is null ? snapshot
-            : CodexResetTracker.Update(previous, snapshot, DateTimeOffset.UtcNow, codex.CockpitHistoryIds);
+            : CodexResetTracker.Update(previous, snapshot, DateTimeOffset.UtcNow, codex.CockpitHistoryIds,
+                settings.RefreshMinutes);
     }
 
     internal static QuotaSnapshot AttachSub2ApiPool(

@@ -9,6 +9,7 @@ internal partial class Program
 {
     static void TestCodexResetHistory()
     {
+        TestConcurrentCodexRefills();
         var start = DateTimeOffset.Parse("2026-08-21T03:00:00Z");
         var weekly = start.AddDays(3);
         QuotaSnapshot Observe(QuotaSnapshot? previous, int minutes, double used, DateTimeOffset reset,
@@ -61,6 +62,61 @@ internal partial class Program
             Check(row.Windows[1].PreviousReset is null, "other windows have no fabricated fallback");
         }
         finally { directory.Delete(true); }
+    }
+
+    private static void TestConcurrentCodexRefills()
+    {
+        var start = DateTimeOffset.Parse("2026-08-21T03:00:00Z");
+        QuotaCard Card(string id, double remaining, string label = "7d") =>
+            new(id, ProviderKind.Codex, "Codex", "pro", "#10a37f", true,
+                [new(label, 100 - remaining, start.AddHours(3),
+                    label == "5h" ? TimeSpan.FromHours(5) : TimeSpan.FromDays(7))])
+                { HasAccountIdentity = true, CodexAccountSelector = id };
+        QuotaSnapshot Poll(QuotaSnapshot? prior, int minute, params QuotaCard[] cards)
+        {
+            var at = start.AddMinutes(minute);
+            return CodexResetTracker.Update(prior,
+                new(cards, [new(ProviderKind.Codex, true, "", ProviderHealthCode.Current)], at), at);
+        }
+        static CodexResetReading? Reading(QuotaSnapshot snapshot, string id)
+        {
+            var card = snapshot.Cards.Single(c => c.Key == id);
+            return snapshot.PreviousReset(card, card.Windows[0]);
+        }
+
+        var before = Poll(null, 0, Card("a", 98), Card("b", 99), Card("idle", 100));
+        var together = Poll(before, 1, Card("b", 100, "1w"), Card("idle", 100), Card("a", 100));
+        Equal(new CodexResetReading(98, start), Reading(together, "a"), "98% recovered without deadline drift");
+        Equal(new CodexResetReading(99, start), Reading(together, "b"), "99% recovered independently of order");
+        Check(Reading(together, "idle") is null, "an already full account has no refill");
+
+        var first = Poll(before, 1, Card("a", 100), Card("idle", 100));
+        Check(Reading(first, "a") is null, "one small correction alongside an idle account stays unconfirmed");
+        var repeated = Poll(first, 2, Card("a", 100));
+        var delayed = Poll(repeated, 5, Card("a", 100), Card("b", 100));
+        Equal(new CodexResetReading(98, start), Reading(delayed, "a"), "staggered polling recovers the earlier account");
+        Equal(new CodexResetReading(99, start), Reading(delayed, "b"), "staggered polling recovers the later account");
+        var resumed = Poll(Poll(first, 2, Card("a", 97)), 5, Card("a", 96), Card("b", 100));
+        Equal(new CodexResetReading(98, start), Reading(resumed, "a"), "spending after refill cannot erase the earlier transition");
+        var separate = Poll(repeated, 3, Card("a", 100), Card("b", 99));
+        var later = Poll(separate, 4, Card("a", 100), Card("b", 100));
+        Check(Reading(later, "a") is null && Reading(later, "b") is null, "non-overlapping refills stay independent");
+        var old = Poll(before, 10, Card("a", 100), Card("b", 100));
+        Check(Reading(old, "a") is null, "stale samples cannot corroborate a minor change");
+        var switched = Poll(before, 1, Card("a", 100), Card("b", 100) with { Badge = "plus" });
+        Check(Reading(switched, "a") is null, "a plan switch is not corroboration");
+        var mixed = Poll(null, 0, Card("a", 98), Card("b", 99, "5h"));
+        Check(Reading(Poll(mixed, 1, Card("a", 100), Card("b", 100, "5h")), "a") is null,
+            "a short-window refill cannot confirm a weekly reset");
+
+        var big = Poll(null, 0, Card("a", 99), Card("b", 23));
+        var candidate = Poll(big, 1, Card("a", 100), Card("b", 100));
+        var stabilizer = new QuotaSnapshotStabilizer();
+        var held = stabilizer.Apply(big, candidate, start.AddMinutes(1));
+        Check(held.ConfirmationRequired && Reading(held.Snapshot, "a") is null, "large jump still needs confirmation");
+        var confirmed = stabilizer.Apply(big, Poll(big, 2, Card("a", 100), Card("b", 100)), start.AddMinutes(2));
+        Equal(new CodexResetReading(99, start), Reading(confirmed.Snapshot, "a"), "confirmed large refill supports a small one");
+        Equal(new CodexResetReading(23, start), Reading(confirmed.Snapshot, "b"), "large account keeps its own percentage");
     }
 
     private static void TestCockpitResetHistory(string home, DateTimeOffset now)

@@ -528,7 +528,17 @@ observation and at most one pre-reset reading. The popover and
 `codex-accounts quota --json` use the same `previousReset.remainingPercent` and
 `previousReset.capturedAt`. This timestamp belongs to the last sample before
 refill. A sliding reset deadline at full quota leaves it unchanged. Only an
-accepted snapshot can replace the record. For an initial 5h or 7d observation,
+accepted snapshot can replace the record.
+
+For small refills with an unchanged deadline, two distinct accounts must
+return to 100% in the same normalized window and duration. The intervals
+from the last non-full sample to the first full sample must overlap. The
+first full readings can be up to five minutes apart to allow for staggered
+polls. Each sample pair must fit within the configured refresh interval plus
+one minute. Repeated full samples never extend the match period. Pending
+observations stay in memory. The cache retains only confirmed results.
+
+For an initial 5h or 7d observation,
 an unambiguous Cockpit account can supply a recorded return to full from
 `codex-quota-history-v1.sqlite` via Windows SQLite in read-only mode. Missing
 history is optional. Hovering does no I/O. Run `--quota-pace-review` for

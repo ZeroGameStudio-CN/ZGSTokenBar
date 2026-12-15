@@ -84,6 +84,24 @@ assert.equal(idle.windows[0].remainingPercent, 63);
 assert.equal(idle.windows[0].previousReset.remainingPercent, 0);
 assert.equal(Date.parse(idle.windows[0].previousReset.capturedAt), Date.parse(previousAt));
 assert.equal(quotas.find(row => row.id === selector(a)).status, 'not_observed');
+const refills = [[selector(a), 98], [selector(b), 99]];
+fs.writeFileSync(path.join(data, 'quota-cache.json'), JSON.stringify({
+  cards: refills.map(([id]) => ({ key: id, provider: 1, label: 'Codex', badge: 'pro', accent: '#10a37f', active: false,
+    hasAccountIdentity: true, codexImport: 0, codexAccountSelector: id, capturedAt: now,
+    windows: [{ label: '7d', usedPercent: 0, resetsAt: new Date(Date.now() + 86400000).toISOString(), duration: '7.00:00:00' }] })),
+  health: [], capturedAt: now,
+  codexResetHistory: Object.fromEntries(refills.map(([id, remainingPercent]) => [
+    [id, '7d', '6048000000000'].join('\0'),
+    { plan: 'pro', capturedAt: now, usedPercent: 0, previousReset: { remainingPercent, capturedAt: previousAt } },
+  ])),
+}));
+const full = call(['quota']).result.accounts;
+for (const [id, remaining] of refills) {
+  const [window] = full.find(row => row.id === id).windows;
+  assert.equal(window.remainingPercent, 100);
+  assert.equal(window.previousReset.remainingPercent, remaining);
+  assert.equal(Date.parse(window.previousReset.capturedAt), Date.parse(previousAt));
+}
 assert.equal(call(['remove', '--id', selector(a)]).result.changed, 1);
 assert.equal(call(['remove', '--id', selector(a)]).result.changed, 0);
 assert.deepEqual(call(['list']).result.accounts.map(row => row.id), [selector(b)]);
