@@ -44,6 +44,8 @@ With Cockpit Tools 1.5.8 or later running, use **Sync local accounts** in Settin
 
 Use `codex-accounts preview --json` to discover Codex subscriptions in the local Cockpit library. Run `codex-accounts sync --id <id> --json` for selected accounts or `codex-accounts sync --all --json` for the current list. Read quota windows with `codex-accounts quota --json`. `codex-accounts help` also lists the JSON backup import commands.
 
+Hover a Codex account to see how much quota remained in the selected window before its last reset. The row shows the last recorded percentage, including zero, and the local sample time. When no reading is available, the row and the CLI window's `previousReset` field are omitted.
+
 ```powershell
 ZGSTokenBar.Cli.exe settings
 ZGSTokenBar.Cli.exe router show --json

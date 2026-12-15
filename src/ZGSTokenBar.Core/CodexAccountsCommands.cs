@@ -106,7 +106,10 @@ public static class CodexAccountsCommands
             var id = card.CodexAccountSelector ?? card.Key;
             var imported = saved.Remove(id, out var choice);
             if (!imported && card.CodexImport is not null && !card.Active) continue;
-            var windows = card.Windows.Select(window => new CodexAccountWindow(window.Label, window.UsedPercent, window.ResetsAt)).ToArray();
+            var windows = card.Windows.Select(window => new CodexAccountWindow(window.Label, window.UsedPercent, window.ResetsAt)
+            {
+                PreviousReset = snapshot!.PreviousReset(card, window),
+            }).ToArray();
             var status = card.CodexImport switch
             {
                 CodexImportState.CockpitSignInRequired => "cockpit_sign_in_required",

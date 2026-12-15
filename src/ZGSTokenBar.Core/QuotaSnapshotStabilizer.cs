@@ -6,6 +6,7 @@ public sealed record QuotaStabilizationResult(
 
 public sealed class QuotaSnapshotStabilizer
 {
+    internal const double JumpThreshold = 10;
     private static readonly TimeSpan ResetGuard = TimeSpan.FromMinutes(2);
     private QuotaSnapshot? _pending;
 
@@ -52,7 +53,7 @@ public sealed class QuotaSnapshotStabilizer
 
                 var newWindow = newCard.Windows.FirstOrDefault(window => window.Label == oldWindow.Label);
                 if (newWindow?.UsedPercent is not { } newUsed) continue;
-                if (oldWindow.UsedPercent.Value - newUsed >= 10)
+                if (oldWindow.UsedPercent.Value - newUsed >= JumpThreshold)
                 {
                     keys.Add(WindowKey(oldCard.Key, oldWindow.Label));
                 }

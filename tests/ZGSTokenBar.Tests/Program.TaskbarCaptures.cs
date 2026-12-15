@@ -77,6 +77,31 @@ internal partial class Program
                     $"quota-token-current-used-{locale}-{dpi}dpi.png"));
                 bitmap.Save(path, ImageFormat.Png);
                 Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height}");
+                var withHistory = content with
+                {
+                    Card = card with { Credits = new CodexCreditBalance(true, false, 1250) },
+                    PreviousReset = new CodexResetReading(23, now.AddDays(-3).AddMinutes(-4)),
+                    ResetCards = new CodexResetCards(0, null, null),
+                    CanOpenCodexStrategy = true,
+                };
+                using var history = popover.RenderForTest(withHistory, NativeText.For(locale),
+                    providerLogo, resetClockIcon, dpi, now);
+                history.Save(Path.Combine(outputDirectory, $"quota-token-history-{locale}-{dpi}dpi.png"), ImageFormat.Png);
+                var full = card.Windows[0] with { UsedPercent = 0, ResetsAt = now.AddDays(7) };
+                using var zero = popover.RenderForTest(content with
+                {
+                    Card = card with { Windows = [full] }, Window = full, Pace = null, CodexQuotaTokens = null,
+                    PreviousReset = new CodexResetReading(0, now.AddMinutes(-10)),
+                }, NativeText.For(locale), providerLogo, resetClockIcon, dpi, now);
+                zero.Save(Path.Combine(outputDirectory, $"quota-token-zero-{locale}-{dpi}dpi.png"), ImageFormat.Png);
+                foreach (var remaining in new[] { .6, 100 })
+                {
+                    using var edge = popover.RenderForTest(withHistory with
+                    {
+                        PreviousReset = new CodexResetReading(remaining, now.AddDays(-3)),
+                    }, NativeText.For(locale), providerLogo, resetClockIcon, dpi, now);
+                    edge.Save(Path.Combine(outputDirectory, $"quota-token-edge{(int)remaining}-{locale}-{dpi}dpi.png"), ImageFormat.Png);
+                }
             }
         }
     }

@@ -80,7 +80,10 @@ public sealed class QuotaCoordinator : IDisposable
             AddProviderTask(ProviderKind.Codex, () => _codex.FetchAsync(cancellationToken, interactiveOnly: codexInteractiveOnly));
         }
         var results = await Task.WhenAll(tasks);
-        return MergeResults(results, previous, now);
+        var snapshot = MergeResults(results, previous, now);
+        var codex = results.FirstOrDefault(result => result.Provider == ProviderKind.Codex);
+        return codex is null ? snapshot
+            : CodexResetTracker.Update(previous, snapshot, DateTimeOffset.UtcNow, codex.CockpitHistoryIds);
     }
 
     internal static QuotaSnapshot AttachSub2ApiPool(

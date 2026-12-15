@@ -16,7 +16,8 @@ internal sealed record QuotaPopoverContent(
     bool CanOpenCodexStrategy = false,
     string? RingProviderId = null,
     string? EffectiveRingWindowMode = null,
-    bool HasProviderRingOverride = false);
+    bool HasProviderRingOverride = false,
+    ZGSTokenBar.PluginSdk.CodexResetReading? PreviousReset = null);
 
 /// <summary>
 /// Codex reset cards (重置卡) of one account: the count from the usage response's
@@ -110,6 +111,7 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
     }
 
     private const int DetailRowHeight = 18;
+    private const int ResetHistoryHeight = 18;
     internal const int MetricRowHeight = 20;
     private const int DetailSectionPadding = 6;
     private const int StrategyActionRowHeight = 24;
@@ -120,6 +122,7 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
         var rows = DetailRowCount(content);
         return LogicalUnifiedQuotaBodyHeight
             - MissingMetricHeight(content)
+            + (content.PreviousReset is null ? 0 : ResetHistoryHeight)
             + (rows == 0 ? 0 : rows * DetailRowHeight + DetailSectionPadding)
             + (content.CanOpenCodexStrategy ? StrategyActionRowHeight : 0);
     }

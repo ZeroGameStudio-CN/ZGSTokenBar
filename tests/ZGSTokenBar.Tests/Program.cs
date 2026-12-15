@@ -275,6 +275,7 @@ if (args.Length == 1 && args[0] == "--quota-pace-review")
     TestQuotaPaceGuards();
     TestQuotaPaceForecastExpiry();
     TestQuotaPacePersistence();
+    TestCodexResetHistory();
     TestQuotaImportedCompaction();
     TestQuotaPacePopoverPresentation();
     Console.WriteLine("PASS quota pace calculation, reset, expiry and presentation");
@@ -656,6 +657,7 @@ var tests = new (string Name, Action Run)[]
     ("Cockpit account directory and cached provider quotas", CockpitRosterTests.Run),
     ("Automatic sync for selected Cockpit accounts", TestCockpitAccountSync),
     ("Quota jump stabilization", TestQuotaJumpStabilization),
+    ("Codex pre-reset readings and cache", TestCodexResetHistory),
     ("Claude failed-refresh cache accuracy", TestQuotaCacheFreshness),
     ("Provider exhausted refresh cadence", TestProviderExhaustedRefreshCadence),
     ("Quota pace adaptive trend estimate", TestQuotaPaceEstimate),

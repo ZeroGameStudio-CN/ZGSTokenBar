@@ -346,7 +346,8 @@ internal sealed partial class BarForm
             CanOpenCodexStrategy: target.Card is { Provider: ProviderKind.Codex, IsService: false } && HasCodexStrategy,
             RingProviderId: ringProviderId,
             EffectiveRingWindowMode: effectiveRingMode,
-            HasProviderRingOverride: hasOverride);
+            HasProviderRingOverride: hasOverride,
+            PreviousReset: _snapshot.PreviousReset(target.Card, target.Window));
     }
 
     private static string? RingProviderIdFor(QuotaCard card)

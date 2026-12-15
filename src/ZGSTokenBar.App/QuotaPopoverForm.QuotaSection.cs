@@ -24,7 +24,7 @@ internal sealed partial class QuotaPopoverForm
         using var titleBrush = new SolidBrush(CardTitle);
         using var valueBrush = new SolidBrush(CardValue);
         using var mutedBrush = new SolidBrush(CardMuted);
-        using var dimBrush = new SolidBrush(CardDim);
+        using var dimBrush = new SolidBrush(Color.FromArgb(133, 145, 165));
         using var tealBrush = new SolidBrush(CardTeal);
         using var hairline = new Pen(CardHairline, 1f);
 
@@ -68,7 +68,7 @@ internal sealed partial class QuotaPopoverForm
         UiPaint.Text(graphics, percent, _cardHeroFont, heroBrush, new RectangleF(left - 1, y + 50, 110, 32), StringAlignment.Near);
         var heroWidth = graphics.MeasureString(percent, _cardHeroFont, PointF.Empty, StringFormat.GenericTypographic).Width;
         UiPaint.Text(graphics, _text.IsChinese ? "剩余" : "left", _cardRowFont, mutedBrush,
-            new RectangleF(left + heroWidth + 4, y + 65, 40, 14), StringAlignment.Near);
+            new RectangleF(left + heroWidth + 7, y + 63, 32, 14), StringAlignment.Near);
         var countdown = blocked
             ? _text.FormatResetCountdown(content.WeeklyBlockResetAt!.Value, now)
             : content.Window.ResetsAt is { } reset ? _text.FormatResetCountdown(reset, now) : "—";
@@ -92,6 +92,18 @@ internal sealed partial class QuotaPopoverForm
             valueColor, Color.White.WithAlpha(18), minFill: 6);
         if (!blocked && remaining is not null && QuotaDisplayFormatting.ExpectedRemaining(content.Window, now) is { } expected)
             UiPaint.PaceMarker(graphics, rail, expected / 100);
+        if (content.PreviousReset is { } reading)
+        {
+            var history = _text.PreviousReset(reading);
+            UiIcons.Clock(graphics, new RectangleF(left, y + 101, 10, 10), CardMuted);
+            UiPaint.Text(graphics, history.Label, _cardSmallFont, mutedBrush,
+                new RectangleF(left + 16, y + 99, 72, 14), StringAlignment.Near);
+            UiPaint.Text(graphics, history.Value, _cardRowStrongFont, valueBrush,
+                new RectangleF(left + 87, y + 98, 39, 16), StringAlignment.Near);
+            UiPaint.Text(graphics, history.Time, _cardSmallFont, mutedBrush,
+                new RectangleF(right - 86, y + 99, 86, 14), StringAlignment.Far);
+            y += ResetHistoryHeight;
+        }
         var rowY = y + 112;
         if (content.Pace is not null || HasTokenNote(content))
             graphics.DrawLine(hairline, left, y + 104.5f, right, y + 104.5f);
@@ -188,7 +200,7 @@ internal sealed partial class QuotaPopoverForm
                 value is null ? dimBrush : valueBrush,
                 new RectangleF(right - 140, rowY, 140, DetailRowHeight), StringAlignment.Far);
         }
-        var footerY = y + (UnifiedBodyHeight(content) - LogicalUnifiedQuotaBodyHeight);
+        var footerY = body.Y + (UnifiedBodyHeight(content) - LogicalUnifiedQuotaBodyHeight);
         if (content.CanOpenCodexStrategy)
         {
             _strategyButtonBounds = new RectangleF(left, footerY + 166.5f - StrategyActionRowHeight, right - left, StrategyActionRowHeight - 5f);

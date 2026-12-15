@@ -251,6 +251,12 @@ public sealed class CodexQuotaService
                 failure?.HttpStatus))
         {
             CodexAccounts = BuildAccountQuotas(cockpitAccounts, accounts, now),
+            CockpitHistoryIds = cockpitAccounts
+                .Where(account => !account.IsApiService && !string.IsNullOrWhiteSpace(account.AccountId)
+                    && account.Key.StartsWith("cockpit:", StringComparison.Ordinal))
+                .GroupBy(account => AccountSelector(account.AccountId!), StringComparer.Ordinal)
+                .Where(group => group.Count() == 1)
+                .ToDictionary(group => group.Key, group => group.First().Key["cockpit:".Length..], StringComparer.Ordinal),
             CodexQuotaTokenCounters = visibleAccounts
                 .Where(account => account.Live
                     && account.Usage is not null

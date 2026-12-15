@@ -71,7 +71,7 @@ internal partial class Program
             true,
             RecentWeeklyAverageTokens: 5_000_000_000);
         Equal(
-            ("100%额度估算", "≈12.4M", "已用 3.60M Token · 样本 29%"),
+            ("满额 Token 估算", "≈12.4M", "已用 3.60M Token · 样本 29%"),
             zh.CodexQuotaTokenUsage(capacity)!.Value,
             "100 percent capacity and its recorded cycle sample share one section");
         var screenshotRegression = capacity with
@@ -85,7 +85,7 @@ internal partial class Program
             CoversCycleStart = false,
         };
         Equal(
-            ("100%额度估算", "≈4.31B", "部分记录 1.64B Token · 样本 38%"),
+            ("满额 Token 估算", "≈4.31B", "部分记录 1.64B Token · 样本 38%"),
             zh.CodexQuotaTokenUsage(screenshotRegression)!.Value,
             "partial cycle distinguishes recorded usage from extrapolated full-quota capacity");
         Equal(
@@ -101,7 +101,7 @@ internal partial class Program
             IsCurrentLocalFallback = true,
         };
         Equal(
-            ("100%额度估算", "≈1.58B", "本机 977M Token · 样本 62%"),
+            ("满额 Token 估算", "≈1.58B", "本机 977M Token · 样本 62%"),
             zh.CodexQuotaTokenUsage(localFallback)!.Value,
             "local capacity estimate retains its device-scoped sample");
         Equal(
@@ -130,7 +130,7 @@ internal partial class Program
         thresholdTracker.Observe(TokenObservation("codex.threshold", "7d", TimeSpan.FromDays(7),
             now, 1, thresholdReset, CodexQuotaTokenTracker.ProfileLifetimeSourceKey, 2_000_000), now);
         Equal(
-            ("100%额度估算", "≈100M", "已用 1.00M Token · 样本 1%"),
+            ("满额 Token 估算", "≈100M", "已用 1.00M Token · 样本 1%"),
             zh.CodexQuotaTokenUsage(thresholdTracker.GetSummary("codex.threshold", "7d", TimeSpan.FromDays(7).Ticks))!.Value,
             "one observed percentage point produces the full-quota estimate from token deltas");
         using (var logo = new Bitmap(24, 24))
@@ -139,6 +139,13 @@ internal partial class Program
         {
             var card = PaceCard("codex.usage", "Codex", 29, now.AddDays(4), now);
             var content = new QuotaPopoverContent(card, card.Windows[0], null, now, projected, false);
+            var history = content with { PreviousReset = new(0, now.AddHours(-1)) };
+            Equal(18, QuotaPopoverForm.UnifiedBodyHeight(history) - QuotaPopoverForm.UnifiedBodyHeight(content),
+                "a recorded zero gets one history row, missing history takes no space");
+            Equal("0%", zh.PreviousReset(history.PreviousReset!).Value, "explicit zero before reset");
+            Equal("<1%", en.PreviousReset(new(.6, now)).Value, "sub-percent remainder before reset");
+            Equal("4天后", zh.FormatResetCountdown(now.AddDays(4), now), "omit zero hours from reset countdown");
+            Equal("in 3h", en.FormatResetCountdown(now.AddHours(3), now), "omit zero minutes from reset countdown");
             foreach (var dpi in new[] { 96, 144, 192 })
             {
                 using var missing = popover.RenderForTest(content, zh, logo, clock, dpi, now);

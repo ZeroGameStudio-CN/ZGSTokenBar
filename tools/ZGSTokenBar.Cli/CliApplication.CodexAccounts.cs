@@ -14,7 +14,7 @@ internal static partial class CliApplication
         "codex-accounts sync (--id <id> [--id <id> ...] | --all)",
         "codex-accounts import --file <export.json> [--file <export.json> ...] (--id <id> [--id <id> ...] | --all)",
         "codex-accounts remove --id <id> [--id <id> ...]",
-        "codex-accounts quota [--offset N]",
+        "codex-accounts quota [--offset N] (per window, previousReset gives remainingPercent and capturedAt before the last reset when known)",
         "codex-accounts tiers [--set free,plus,pro,other | all | none] (desktop)",
         "codex-accounts open",
     ];

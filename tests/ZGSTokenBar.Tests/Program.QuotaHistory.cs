@@ -1,10 +1,107 @@
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Text;
 using ZGSTokenBar.Core;
 using ZGSTokenBar.App;
+using ZGSTokenBar.PluginSdk;
 
 internal partial class Program
 {
+    static void TestCodexResetHistory()
+    {
+        var start = DateTimeOffset.Parse("2026-08-21T03:00:00Z");
+        var weekly = start.AddDays(3);
+        QuotaSnapshot Observe(QuotaSnapshot? previous, int minutes, double used, DateTimeOffset reset,
+            string account = "a", string plan = "pro", ProviderHealthCode health = ProviderHealthCode.Current)
+        {
+            var at = start.AddMinutes(minutes);
+            var card = new QuotaCard("slot", ProviderKind.Codex, "Codex", plan, "#10a37f", true,
+                [new("7d", used, reset, TimeSpan.FromDays(7)), new("5h", 45, start.AddHours(3), TimeSpan.FromHours(5))])
+            {
+                HasAccountIdentity = true, CodexAccountSelector = account, CapturedAt = at,
+            };
+            return CodexResetTracker.Update(previous, new([card], [new(ProviderKind.Codex, true, "", health)], at), at);
+        }
+        static CodexResetReading? Reading(QuotaSnapshot snapshot, int window = 0) =>
+            snapshot.PreviousReset(snapshot.Cards[0], snapshot.Cards[0].Windows[window]);
+
+        var first = Observe(null, 0, 76, weekly);
+        var last = Observe(first, 1, 77, weekly);
+        var noise = Observe(last, 2, 76, weekly.AddSeconds(30));
+        Check(Reading(first) is null && Reading(noise) is null, "first reading and small corrections are not resets");
+        var early = Observe(last, 3, 0, start.AddDays(7));
+        var stabilizer = new QuotaSnapshotStabilizer();
+        var held = stabilizer.Apply(last, early, start.AddMinutes(3));
+        Check(held.ConfirmationRequired && Reading(held.Snapshot) is null, "unconfirmed jumps cannot publish reset history");
+        var confirmed = stabilizer.Apply(last, Observe(last, 4, 1, start.AddDays(7)), start.AddMinutes(4)).Snapshot;
+        var expected = new CodexResetReading(23, start.AddMinutes(1));
+        Equal(expected, Reading(confirmed), "early refill preserves the final pre-reset sample, not the reset time");
+        Check(Reading(confirmed, 1) is null, "weekly history does not leak to the short window");
+        Check(Reading(Observe(confirmed, 5, 2, start.AddDays(7), account: "b")) is null, "slot reuse isolates accounts");
+        Check(Reading(Observe(confirmed, 5, 2, start.AddDays(7), plan: "plus")) is null, "plan change invalidates the old cycle");
+        var cached = Observe(confirmed, 6, 98, start.AddDays(7), health: ProviderHealthCode.Cached);
+        Equal(expected, Reading(Observe(cached, 7, 2, start.AddDays(7))), "cached quota cannot advance the anchor");
+        var empty = Observe(confirmed, 8, 100, start.AddMinutes(9));
+        var full = Observe(empty, 10, 0, start.AddDays(7).AddMinutes(10));
+        var drift = Observe(full, 16, 0, start.AddDays(7).AddMinutes(16));
+        Equal(new CodexResetReading(0, start.AddMinutes(8)), Reading(drift),
+            "scheduled reset replaces prior history with a recorded zero and rolling full windows retain it");
+        var passed = Observe(Observe(null, 0, 5, start.AddMinutes(1)), 2, 7, start.AddDays(7));
+        Equal(95d, Reading(passed)!.RemainingPercent, "deadline rollover also works after immediate use");
+        var directory = Directory.CreateTempSubdirectory("zgstokenbar-reset-");
+        try
+        {
+            TestCockpitResetHistory(directory.FullName, start);
+            var store = new AppSettingsStore(directory.FullName);
+            store.SaveCache(drift);
+            var restored = store.LoadCache(start.AddMinutes(17))!;
+            Equal(Reading(drift), Reading(restored), "restart retains the actual zero reading");
+            var row = CodexAccountsCommands.Execute(directory.FullName, new("quota"), restored).Accounts.Single();
+            Equal(Reading(drift), row.Windows![0].PreviousReset, "CLI and hover share the same reading");
+            Check(row.Windows[1].PreviousReset is null, "other windows have no fabricated fallback");
+        }
+        finally { directory.Delete(true); }
+    }
+
+    private static void TestCockpitResetHistory(string home, DateTimeOffset now)
+    {
+        var week = new QuotaWindow("7d", 2, now.AddDays(7), TimeSpan.FromDays(7));
+        var path = Path.Combine(home, "codex-quota-history-v1.sqlite");
+        Check(CockpitResetHistory.Read(home, "first", week, now) is null && !File.Exists(path),
+            "optional lookup never creates a database");
+        var at = now.ToUnixTimeMilliseconds();
+        var sql = $"""
+            CREATE TABLE quota_samples(account_id TEXT, identity TEXT, observed_at INTEGER, short_remaining INTEGER, weekly_remaining INTEGER);
+            INSERT INTO quota_samples VALUES
+                ('first','x',{at - 90000},0,17), ('first','x',{at - 60000},100,100), ('first','x',{at - 30000},97,98),
+                ('second','old',{at - 80000},0,22), ('second','new',{at - 20000},100,100),
+                ('third','x',{at - 60000},0,15), ('third','x',{at - 30000},100,18);
+            """;
+        Equal(0, sqlite3_open16(path, out var db), "open disposable Cockpit history fixture");
+        try { Equal(0, sqlite3_exec(db, sql, 0, 0, 0), "seed isolated history"); }
+        finally { sqlite3_close(db); }
+        var before = File.GetLastWriteTimeUtc(path);
+        Equal(new CodexResetReading(17, now.AddSeconds(-90)), CockpitResetHistory.Read(home, "first", week, now),
+            "first observation recovers the sample before the latest full refill");
+        Equal(0d, CockpitResetHistory.Read(home, "first", new("5h", 3, now.AddHours(5), TimeSpan.FromHours(5)), now)!.RemainingPercent,
+            "short history keeps an actual zero");
+        Check(CockpitResetHistory.Read(home, "first", new("30d", 3, now.AddDays(30), TimeSpan.FromDays(30)), now) is null
+            && CockpitResetHistory.Read(home, "second", week, now) is null
+            && CockpitResetHistory.Read(home, "third", week, now) is null,
+            "no history across monthly windows, reused slots or partial corrections");
+        Equal(before, File.GetLastWriteTimeUtc(path), "history lookup leaves the source untouched");
+    }
+
+    [DllImport("winsqlite3", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int sqlite3_open16(string path, out nint db);
+    [DllImport("winsqlite3", CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int sqlite3_exec(nint db, [MarshalAs(UnmanagedType.LPUTF8Str)] string sql, nint callback, nint arg, nint error);
+    [DllImport("winsqlite3", CallingConvention = CallingConvention.Cdecl)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    private static extern int sqlite3_close(nint db);
+
     static void TestQuotaJumpStabilization()
     {
         var now = DateTimeOffset.Parse("2026-07-19T06:00:00Z");

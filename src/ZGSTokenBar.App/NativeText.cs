@@ -588,7 +588,7 @@ internal sealed class NativeText
             var source = summary.IsCurrentLocalFallback
                 ? T("本机", "Local")
                 : summary.CoversCycleStart ? T("已用", "Used") : T("部分记录", "Partial");
-            return (T("100%额度估算", "100% estimate"), "≈" + FormatTokenCount(capacity),
+            return (T("满额 Token 估算", "100% estimate"), "≈" + FormatTokenCount(capacity),
                 T($"{source} {value} Token · 样本 {sample}%", $"{source} {value} tokens · {sample}% sample"));
         }
 
@@ -783,6 +783,14 @@ internal sealed class NativeText
             : $"~{compact.Replace(" ", string.Empty, StringComparison.Ordinal)} empty";
     }
 
+    public (string Label, string Value, string Time) PreviousReset(ZGSTokenBar.PluginSdk.CodexResetReading reading)
+    {
+        var remaining = PercentFormat.Remaining(reading.RemainingPercent);
+        var time = reading.CapturedAt.ToLocalTime().ToString("MM/dd HH:mm", CultureInfo.InvariantCulture);
+        return (T("上次重置前剩余", "Left before reset"), remaining,
+            T($"{time} 记录", $"Logged {time}"));
+    }
+
     public string ResetAt(DateTimeOffset reset, DateTimeOffset now)
     {
         var local = reset.ToLocalTime();
@@ -815,11 +823,12 @@ internal sealed class NativeText
         if (remaining <= TimeSpan.Zero) return T("现在", "now");
         if (remaining.TotalDays >= 1)
         {
+            if (remaining.Hours == 0) return T($"{remaining.Days}天", $"{remaining.Days}d");
             return T(
                 $"{(int)remaining.TotalDays}天{remaining.Hours}时",
                 $"{(int)remaining.TotalDays}d {remaining.Hours}h");
         }
-        if (remaining.TotalHours >= 10)
+        if (remaining.TotalHours >= 10 || remaining.TotalHours >= 1 && remaining.Minutes == 0)
         {
             return T($"{(int)remaining.TotalHours}时", $"{(int)remaining.TotalHours}h");
         }

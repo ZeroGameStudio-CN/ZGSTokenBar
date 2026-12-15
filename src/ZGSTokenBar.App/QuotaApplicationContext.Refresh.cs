@@ -353,6 +353,8 @@ internal sealed partial class QuotaApplicationContext
             .ToArray();
         return new QuotaSnapshot(cards, health, capturedAt)
         {
+            CodexResetHistory = activeProviders.Contains(ProviderKind.Codex)
+                ? activeResult.CodexResetHistory : previous.CodexResetHistory,
             CodexAccounts = activeProviders.Contains(ProviderKind.Codex)
                 ? activeResult.CodexAccounts.Count > 0
                     ? activeResult.CodexAccounts

@@ -35,6 +35,7 @@ const call = (args, code = 0) => {
   return envelope;
 };
 assert.ok(call(['--help']).result.some(line => line.includes('preview')));
+assert.ok(call(['--help']).result.some(line => line.includes('previousReset')));
 assert.equal(call(['list']).result.total, 0);
 const files = ['--file', source, '--file', other];
 const preview = call(['preview', ...files]).result;
@@ -62,11 +63,16 @@ assert.equal(call(['tiers', '--set', 'free,pro'], 4).error.code, 'command_requir
 fs.unlinkSync(source);
 fs.unlinkSync(other);
 const now = new Date().toISOString();
+const previousAt = new Date(Date.now() - 3_600_000).toISOString();
+const previousReset = { remainingPercent: 0, capturedAt: previousAt };
 fs.writeFileSync(path.join(data, 'quota-cache.json'), JSON.stringify({
   cards: [{ key: 'codex.legacykey', provider: 1, label: 'Codex', badge: 'pro', accent: '#10a37f', active: false,
     hasAccountIdentity: true, codexImport: 0, codexAccountSelector: selector(b), capturedAt: now,
     windows: [{ label: '5h', usedPercent: 37, resetsAt: new Date(Date.now() + 3600000).toISOString(), duration: '05:00:00' }] }],
   health: [], capturedAt: now,
+  codexResetHistory: {
+    [[selector(b), '5h', '180000000000'].join('\0')]: { plan: 'pro', capturedAt: now, usedPercent: 37, previousReset },
+  },
 }));
 const quotas = call(['quota']).result.accounts;
 const idle = quotas.find(row => row.id === selector(b));
@@ -75,6 +81,8 @@ assert.equal(idle.active, false);
 assert.equal(idle.status, 'observed');
 assert.equal(idle.windows[0].usedPercent, 37);
 assert.equal(idle.windows[0].remainingPercent, 63);
+assert.equal(idle.windows[0].previousReset.remainingPercent, 0);
+assert.equal(Date.parse(idle.windows[0].previousReset.capturedAt), Date.parse(previousAt));
 assert.equal(quotas.find(row => row.id === selector(a)).status, 'not_observed');
 assert.equal(call(['remove', '--id', selector(a)]).result.changed, 1);
 assert.equal(call(['remove', '--id', selector(a)]).result.changed, 0);

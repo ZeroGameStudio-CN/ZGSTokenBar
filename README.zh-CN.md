@@ -15,6 +15,7 @@ ZGSTokenBar 是一个开源、本地优先的 Windows 任务栏用量工具。�
 - `ZGSTokenBar.Cli codex-accounts preview --json` 直接列出本机 Cockpit 账号。用 `codex-accounts sync --id <ID> --json` 选中指定账号，或用 `codex-accounts sync --all --json` 同步当前列表。用 `codex-accounts quota --json` 查看额度，`codex-accounts help` 查看全部参数和 JSON 备份导入用法。
 - `codex-accounts tiers` 查询显示档位，`codex-accounts tiers --set all` 显示所有档位。`mini overflow expand` 打开任务栏的 `+N`，`mini overflow status` 返回实际展开方式。
 - 悬停圆环查看全部窗口、重置时间、速度预测与订阅日期；实时速率悬浮卡汇总会话 tok/s、近 24 小时曲线，以及总 Token / 今日 Token / 缓存命中率。
+- Codex 账号悬浮卡在进度条下显示当前窗口上次重置前的剩余额度和本地采样时间。剩余 0% 也会显示，缺少记录时隐藏该行。切换窗口可查看相应记录，命令行可用 `codex-accounts quota --json` 查看 `previousReset`。
 - 可选“登录时启动”。
 - Router 的主任务和验证池保持可见。点项目名或槽位只筛选下方队列、历史和耗时，再点一次或点筛选标签上的 × 取消。悬停可见总占用、平均耗时、各段时间和占比，灰色表示未拆分的历史。点「明细」展开来源、优先级和管理操作。
 - 「常规」包含提醒、版本和隐私说明。「模块」管理数据读取和账号。「外观」选择任务栏要显示的账号和档位。

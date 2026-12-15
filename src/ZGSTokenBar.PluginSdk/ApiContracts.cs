@@ -199,9 +199,12 @@ public sealed record PagedPluginData(
     string? NextCursor);
 
 public sealed record CodexAccountsRequest(string Action, string[]? Files = null, string[]? Ids = null, bool All = false, int Offset = 0);
+public sealed record CodexResetReading(double RemainingPercent, DateTimeOffset CapturedAt);
 public sealed record CodexAccountWindow(string Label, double? UsedPercent, DateTimeOffset? ResetsAt)
 {
     public double? RemainingPercent => UsedPercent is { } used ? Math.Clamp(100 - used, 0, 100) : null;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CodexResetReading? PreviousReset { get; init; }
 }
 public sealed record CodexAccountRow(string Id, string Label, bool Imported, bool? Active = null, string? Plan = null,
     string? Status = null, DateTimeOffset? CapturedAt = null, CodexAccountWindow[]? Windows = null, string? Source = null);

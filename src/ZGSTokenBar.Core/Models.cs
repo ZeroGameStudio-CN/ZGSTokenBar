@@ -256,6 +256,8 @@ public sealed record QuotaSnapshot(
     DateTimeOffset CapturedAt)
 {
     public IReadOnlyList<CodexAccountQuota> CodexAccounts { get; init; } = [];
+    public IReadOnlyDictionary<string, CodexResetState> CodexResetHistory { get; init; } =
+        new Dictionary<string, CodexResetState>();
     public IReadOnlyList<CodexQuotaTokenCounter> CodexQuotaTokenCounters { get; init; } = [];
 
     /// <summary>Latest Codex plan samples. Ignored by the quota cache; the plan history file is the record.</summary>
@@ -339,6 +341,7 @@ public sealed record ProviderResult(
     IReadOnlyList<QuotaCard> Cards,
     ProviderHealth Health)
 {
+    internal IReadOnlyDictionary<string, string>? CockpitHistoryIds { get; init; }
     public IReadOnlyList<CodexAccountQuota> CodexAccounts { get; init; } = [];
     public IReadOnlyList<CodexQuotaTokenCounter> CodexQuotaTokenCounters { get; init; } = [];
     public IReadOnlyList<CodexPlanObservation> CodexPlanObservations { get; init; } = [];

@@ -523,6 +523,18 @@ remain estimates conditional on continued consumption. `--quota-pace-review`
 runs the focused calculation, weighting, reset, freshness, history and UI cases.
 When reset precedes exhaustion, the existing pace row shows the estimated
 percentage left at reset, using the same trend or explicitly labeled cycle average.
+For each identified Codex account and window, the quota cache keeps a live
+observation and at most one pre-reset reading. The popover and
+`codex-accounts quota --json` use the same `previousReset.remainingPercent` and
+`previousReset.capturedAt`. This timestamp belongs to the last sample before
+refill. A sliding reset deadline at full quota leaves it unchanged. Only an
+accepted snapshot can replace the record. For an initial 5h or 7d observation,
+an unambiguous Cockpit account can supply a recorded return to full from
+`codex-quota-history-v1.sqlite` via Windows SQLite in read-only mode. Missing
+history is optional. Hovering does no I/O. Run `--quota-pace-review` for
+isolated cache and SQLite coverage and `--quota-token-captures <directory>` for
+Chinese and English renderings at 96, 144 and 192 DPI.
+
 The quota popover keeps one pace row. Its compact Codex Token section leads with
 the estimated Token capacity of 100% quota once at least one percentage point
 has been observed. The same section retains the recorded amount, sample span
