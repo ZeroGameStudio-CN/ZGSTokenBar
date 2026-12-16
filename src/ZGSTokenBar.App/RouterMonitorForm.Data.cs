@@ -76,11 +76,12 @@ internal sealed partial class RouterMonitorForm
     internal void ApplySnapshot(RouterSnapshot snapshot)
     {
         if (_snapshot is { } previous && previous.InstanceId != snapshot.InstanceId) ResetPages(clearHistoryCache: true);
-        if (_overviewQueue is { } queue && !ReferenceEquals(queue.Snapshot.ProjectViews, snapshot.ProjectViews))
+        var now = DateTimeOffset.UtcNow;
+        if (_overviewQueue is { } queue && !VerifyQueue.CanReuse(queue.Snapshot, snapshot, now))
             _overviewQueue = null;
         var sameObservation = _sharedWorkspace && _available && _snapshot is { } shown
             && shown.InstanceId == snapshot.InstanceId && shown.ReceivedAt == snapshot.ReceivedAt
-            && ReferenceEquals(shown.ProjectViews, snapshot.ProjectViews) && shown.ProjectKey != snapshot.ProjectKey;
+            && VerifyQueue.CanReuse(shown, snapshot, now) && shown.ProjectKey != snapshot.ProjectKey;
         _snapshot = snapshot;
         _project = snapshot.ProjectKey;
         _available = true;
@@ -291,7 +292,7 @@ internal sealed partial class RouterMonitorForm
         var query = CurrentHistoryQuery(next);
         var limit = _inlineQueue && next.QueuedCount > 0 ? QueuePreviewRows : PageRows(_queue);
         var queue = key == RouterMonitorClient.AllProjects && _overviewQueue is { } cached && cached.Limit == limit
-            && ReferenceEquals(cached.Snapshot.ProjectViews, next.ProjectViews) && next.IsFresh(DateTimeOffset.UtcNow)
+            && VerifyQueue.CanReuse(cached.Snapshot, next, DateTimeOffset.UtcNow)
             ? Task.FromResult(cached.Page) : _client.WaitingPageAsync(next, 0, token, limit);
         var signature = ComputeHistorySignature(next);
         var hasSlice = TryFirstHistory(query, signature, out var history);
@@ -300,6 +301,10 @@ internal sealed partial class RouterMonitorForm
         if (read is not null) await Task.WhenAll(queue, read);
         var page = await queue;
         token.ThrowIfCancellationRequested();
+        // History can finish after the Verify snapshot expired. Re-read the
+        // Editor slice without the stale prefix before changing projects.
+        if (RouterJson.Integer(page, "verifyWaiting") > 0 && !VerifyQueue.Available(next.VerifyOverview, DateTimeOffset.UtcNow))
+            page = await _client.WaitingPageAsync(next, 0, token, limit);
         var items = QueueItems(page, limit);
         if (read is not null)
         {
@@ -317,8 +322,8 @@ internal sealed partial class RouterMonitorForm
     private bool TryRestoreOverview()
     {
         if (!_sharedWorkspace || !_available || !_queueReady || _historyDeferredWhileHidden
-            || _overviewQueue is not { } cached || !cached.Snapshot.IsFresh(DateTimeOffset.UtcNow)
-            || !ReferenceEquals(_snapshot?.ProjectViews, cached.Snapshot.ProjectViews)) return false;
+            || _overviewQueue is not { } cached || _snapshot is null
+            || !VerifyQueue.CanReuse(cached.Snapshot, _snapshot, DateTimeOffset.UtcNow)) return false;
         var query = CurrentHistoryQuery(cached.Snapshot);
         if (!TryFirstHistory(query, ComputeHistorySignature(cached.Snapshot), out var history)) return false;
         ApplyProject(new(cached.Snapshot, query, cached.Page, QueueItems(cached.Page, cached.Limit), cached.Limit, history!));
@@ -530,7 +535,8 @@ internal sealed partial class RouterMonitorForm
     internal async Task RefreshQueueAsync(bool userInitiated = false)
     {
         if (_snapshot is null || _controlling || Switching || IsDisposed || (_queueLoading && !userInitiated)) return;
-        var project = _snapshot.ProjectKey;
+        var sourceSnapshot = _snapshot;
+        var project = sourceSnapshot.ProjectKey;
         var generation = _generation; var queueGeneration = ++_queueGeneration;
         _queueRequest?.Cancel(); _queueRequest?.Dispose();
         _queueRequest = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
@@ -540,19 +546,32 @@ internal sealed partial class RouterMonitorForm
         {
             SyncBodyLayout();
             _queuePageSize = _inlineQueue ? QueuePreviewRows : PageRows(_queue);
-            var load = _client.WaitingPageAsync(_snapshot, _queueOffset, token, _queuePageSize);
-            if (!load.IsCompleted && _pinned && _details && project != RouterMonitorClient.AllProjects
-                && _queue.SelectedRows.Count > 0 && (userInitiated || await StillReadingAsync(load, token))
-                && !IsDisposed && queueGeneration == _queueGeneration)
-                UpdateControls();
-            var page = await load;
-            if (generation != _generation || queueGeneration != _queueGeneration || IsDisposed) return;
-            if (_queueOffset > 0 && _queueOffset >= RouterJson.Integer(page, "total"))
+            for (var attempt = 0; attempt < 3; attempt++)
             {
-                page = await _client.WaitingPageAsync(_snapshot, 0, token, _queuePageSize);
+                var load = _client.WaitingPageAsync(sourceSnapshot, _queueOffset, token, _queuePageSize);
+                if (!load.IsCompleted && _pinned && _details && project != RouterMonitorClient.AllProjects
+                    && _queue.SelectedRows.Count > 0 && (userInitiated || await StillReadingAsync(load, token))
+                    && !IsDisposed && queueGeneration == _queueGeneration)
+                    UpdateControls();
+                var page = await load;
                 if (generation != _generation || queueGeneration != _queueGeneration || IsDisposed) return;
+                if (_queueOffset > 0 && _queueOffset >= RouterJson.Integer(page, "total"))
+                {
+                    page = await _client.WaitingPageAsync(sourceSnapshot, 0, token, _queuePageSize);
+                    if (generation != _generation || queueGeneration != _queueGeneration || IsDisposed) return;
+                }
+                if (!_available || _snapshot is null || _snapshot.ProjectKey != project) return;
+                if (!VerifyQueue.SamePayload(sourceSnapshot.VerifyOverview, _snapshot.VerifyOverview)
+                    || (RouterJson.Integer(page, "verifyWaiting") > 0
+                        && !VerifyQueue.Available(_snapshot.VerifyOverview, DateTimeOffset.UtcNow)))
+                {
+                    sourceSnapshot = _snapshot;
+                    continue;
+                }
+                ApplyQueuePage(page, QueueItems(page, _queuePageSize), Selected(_queue));
+                return;
             }
-            ApplyQueuePage(page, QueueItems(page, _queuePageSize), Selected(_queue));
+            InvalidateWaitingPage();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception e) when (Expected(e))
@@ -577,8 +596,32 @@ internal sealed partial class RouterMonitorForm
         return items;
     }
 
+    private void InvalidateWaitingPage()
+    {
+        _overviewQueue = null;
+        _queueReady = false;
+        _queueTotal = 0;
+        _queueHeading.Text = "排队 · 待刷新";
+        _queuePage.Text = "";
+        _queueEmpty.Text = _queue.EmptyTitle = "等待重新读取";
+        _queue.Columns["source"]!.HeaderText = "来源";
+        _applyingQueue = true;
+        try { _queue.Rows.Clear(); }
+        finally { _applyingQueue = false; }
+        _queue.Invalidate();
+        SyncBodyLayout();
+        UpdateControls();
+    }
+
     private void ApplyQueuePage(JsonElement page, JsonElement[] items, string selected)
     {
+        if (RouterJson.Integer(page, "verifyWaiting") > 0 &&
+            !VerifyQueue.Available(_snapshot?.VerifyOverview, DateTimeOffset.UtcNow))
+        {
+            InvalidateWaitingPage();
+            if (!_queueLoading && _available && !Switching) _ = RefreshQueueAsync();
+            return;
+        }
         _applyingQueue = true;
         try
         {

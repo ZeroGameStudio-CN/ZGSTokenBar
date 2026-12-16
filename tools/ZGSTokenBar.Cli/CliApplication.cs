@@ -167,13 +167,15 @@ internal static partial class CliApplication
         try
         {
             var payload = await client.ReadVerifyOverviewAsync(timeout.Token);
-            var available = RouterJson.Boolean(payload, "available");
+            var now = DateTimeOffset.UtcNow;
+            if (!VerifyQueue.Available(payload, now))
+                return CliOutput.Result(options.Json, "router verify", payload, "验证池状态未确认");
             var counts = RouterJson.Field(payload, "counts");
             var pool = VerifyPoolStatus.Read(payload);
             var daemonPid = RouterJson.Number(payload, "daemonPid") is { } pid ? ((int)pid).ToString(CultureInfo.InvariantCulture) : "—";
             var lines = new List<string>
             {
-                $"Verify/Submit Router: {(available ? "available" : "unavailable")} (daemonPid={daemonPid})",
+                $"Verify/Submit Router: available (daemonPid={daemonPid})",
                 $"Queue: queued={RouterJson.Integer(counts, "queued")} active={pool.Running} blocked={pool.BlockedSlots} completed={RouterJson.Integer(counts, "completed")} failed={RouterJson.Integer(counts, "failed")}",
             };
             if (pool.Limit > 0)
@@ -190,8 +192,6 @@ internal static partial class CliApplication
                 var name = label.Length > 0 ? $"{label} ({id})" : id;
                 lines.Add($"  {name} [{mode}] {state} {cs} pending={pending} ({edPid})");
             }
-            var now = DateTimeOffset.UtcNow;
-            if (!VerifyQueue.Available(payload, now)) lines.Add("验证池状态未确认");
             foreach (var item in VerifyQueue.Read(payload, now))
                 lines.Add($"  [{item.Priority}] {item.Target} · {item.Task} · {item.Reason} · 已等 {item.Wait}");
             return CliOutput.Result(options.Json, "router verify", payload, string.Join(Environment.NewLine, lines));

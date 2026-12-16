@@ -14,6 +14,19 @@ public static class VerifyQueue
         payload is { ValueKind: JsonValueKind.Object } root && RouterJson.Boolean(root, "available")
         && (RouterJson.Number(root, "updatedAt") is not { } ts || now.ToUnixTimeSeconds() - ts is >= -5 and <= 120);
 
+    // A new poll can decode the same immutable observation into a different document.
+    public static bool SamePayload(JsonElement? left, JsonElement? right) =>
+        Nullable.Equals(left, right)
+        || (left is { } a && right is { } b && JsonElement.DeepEquals(a, b));
+
+    public static bool CanReuse(RouterSnapshot previous, RouterSnapshot next, DateTimeOffset now) =>
+        previous.InstanceId == next.InstanceId && ReferenceEquals(previous.ProjectViews, next.ProjectViews)
+        && previous.IsFresh(now) && next.IsFresh(now)
+        && previous.SupportsVerifyOverview == next.SupportsVerifyOverview
+        && SamePayload(previous.VerifyOverview, next.VerifyOverview)
+        && (previous.VerifyOverview is null || Available(next.VerifyOverview, now)
+            && Available(previous.VerifyOverview, previous.ReceivedAt));
+
     public static IReadOnlyList<Row> Read(JsonElement? payload, DateTimeOffset now, string? selectedSlot = null)
     {
         if (!Available(payload, now) || payload is not { } root) return [];
@@ -124,6 +137,8 @@ public sealed partial class RouterMonitorClient
         var waiting = VerifyQueue.Read(snapshot.VerifyOverview, DateTimeOffset.UtcNow, slotId);
         var directOffset = Math.Max(0, offset - waiting.Count);
         var direct = await QueueAsync(snapshot.ProjectKey, directOffset, token, limit).ConfigureAwait(false);
+        if (waiting.Count > 0 && !VerifyQueue.Available(snapshot.VerifyOverview, DateTimeOffset.UtcNow))
+            return directOffset == offset ? direct : await QueueAsync(snapshot.ProjectKey, offset, token, limit).ConfigureAwait(false);
         return waiting.Count == 0 ? direct : VerifyQueue.Merge(direct, waiting, offset, limit);
     }
 }

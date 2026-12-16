@@ -44,6 +44,16 @@ internal static partial class RouterModuleTests
         };
         using var client = new RouterMonitorClient(handler);
         var all = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        var captured = DateTimeOffset.FromUnixTimeSeconds(now);
+        var boundary = all with { ReceivedAt = captured, QueueObservedAt = now,
+            VerifyOverview = JsonSerializer.SerializeToElement(new { available = true, updatedAt = now - 115 }) };
+        Check(VerifyQueue.CanReuse(boundary, boundary, captured.AddSeconds(4))
+            && VerifyQueue.CanReuse(boundary, boundary with { VerifyOverview = JsonSerializer.SerializeToElement(
+                new { available = true, updatedAt = now - 115 }) }, captured.AddSeconds(4))
+            && !VerifyQueue.CanReuse(boundary, boundary, captured.AddSeconds(6))
+            && !VerifyQueue.CanReuse(boundary, boundary with { VerifyOverview = null }, captured)
+            && !VerifyQueue.CanReuse(boundary, boundary with { VerifyOverview = overview }, captured),
+            "Queue reuse requires the same live Verify payload even when Editor views are identical");
         JsonElement Page(RouterSnapshot snapshot, int offset, int limit = 3) =>
             client.WaitingPageAsync(snapshot, offset, default, limit).GetAwaiter().GetResult();
         var first = Page(all, 0);
@@ -94,5 +104,29 @@ internal static partial class RouterModuleTests
             && !cancel.Enabled,
             "Never send direct Editor controls for unassigned Verify requests");
         if (directory != null) Save(form, Path.Combine(directory, "router-verify-filter.png"));
+        var next = controls.OfType<Button>().Single(b => b.AccessibleName == "队列下一页");
+        var firstId = RouterJson.Text((JsonElement)grid.Rows[0].Tag!, "id");
+        next.PerformClick();
+        var pageTwoId = RouterJson.Text((JsonElement)grid.Rows[0].Tag!, "id");
+        Check(pageTwoId != firstId, "The second slot queue page is visible");
+        handler.HoldQueue = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = form.RefreshQueueAsync();
+        using var cloned = JsonDocument.Parse(overview.GetRawText());
+        form.ApplySnapshot(form.Snapshot! with { VerifyOverview = cloned.RootElement.Clone() });
+        handler.HoldQueue.SetResult();
+        Pump(pending);
+        Check(grid.RowCount > 0 && RouterJson.Text((JsonElement)grid.Rows[0].Tag!, "id") == pageTwoId,
+            "An equivalent poll during the queue read preserves page two");
+        handler.Empty = handler.EmptyQueue = false;
+        handler.HoldQueue = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        pending = form.RefreshQueueAsync();
+        form.ApplySnapshot(form.Snapshot! with { VerifyOverview = null });
+        handler.HoldQueue.SetResult();
+        Pump(pending);
+        handler.HoldQueue = null;
+        Check(grid.RowCount > 0 && grid.Columns["source"]!.HeaderText == "来源"
+            && grid.Rows.Cast<DataGridViewRow>().All(r => !VerifyQueue.IsPoolRow((JsonElement)r.Tag!))
+            && RouterJson.Integer((JsonElement)grid.Rows[0].Tag!, "rank") > 1,
+            "Pool disconnect during a read restores the same Editor page without a stale Verify prefix");
     }
 }
