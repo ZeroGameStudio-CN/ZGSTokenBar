@@ -179,7 +179,7 @@ dismiss a pinned popup. Screen placement, palette and DPI geometry reuse the bar
 The dock compares plugin contributions by content before updating its layout.
 Only system and rate views accelerate system sampling. Only the rate view
 accelerates external conversation scanning. Router keeps its independent poll.
-The Router hover shows the current task, four verification slots, up to three
+The Router hover shows the current task, online verification slots, up to three
 queued tasks and four results with submission times and occupied durations.
 The workspace and verification strip stay live across filter changes. Click
 a project name, workspace row label or slot to filter the queue and history.
@@ -208,8 +208,13 @@ the occupied total and are rounded to tenths by largest remainder. Missing
 timing evidence does not become a zero-duration execution.
 Slot hints show the baseline, task or blocking detail in up to three lines.
 The pool label shows counts, the next queued item and the latest result.
-Full verification metadata remains available through the Router CLI. The queue count excludes
-running and blocked work. Editor windows are counted separately from requests.
+The queue shows jobs waiting for a verification slot first, followed by the Editor queue.
+Selecting a slot filters the first group by branch and capability. These jobs have no assigned
+slot yet. Their order reflects priority and enqueue order, and the scheduler can alternate
+tasks within a priority. Only Editor rows support Editor controls. The badge counts both
+queues and excludes running jobs and historical blocks. Editor windows are counted separately.
+`ZGSTokenBar.Cli router verify` lists waiting jobs and slot availability. Its `--json` form
+preserves the monitor payload, including `queued`, `counts` and `slots`.
 Details keeps the workspace and column headings visible, uses the same time
 shares and project abbreviations, and adds source, priority and paging controls.
 Filters replace the timing row in place. Long titles stay on one line, with

@@ -59,7 +59,7 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
             if (connected && (RouterJson.Field(snapshot.View, "currentExecution").ValueKind == System.Text.Json.JsonValueKind.Object || hasWindow))
                 elapsed = RouterJson.Text(snapshot.View, "elapsed");
             if (connected && snapshot.VerifyOverview is { ValueKind: System.Text.Json.JsonValueKind.Object } verify
-                && RouterJson.Boolean(verify, "available"))
+                && VerifyQueue.Available(verify, DateTimeOffset.UtcNow))
             {
                 var slots = RouterJson.Rows(verify, "slots").ToArray();
                 static bool IsStandbySlot(System.Text.Json.JsonElement slot) =>
@@ -72,6 +72,7 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
                 var dirtyCount = slots.Count(slot => RouterJson.Text(slot, "state") == "dirty_blocked");
                 var counts = RouterJson.Field(verify, "counts");
                 var vQueued = RouterJson.Integer(counts, "queued");
+                waiting += vQueued;
                 var pool = VerifyPoolStatus.Read(verify);
                 var vActive = pool.Running;
                 var vBlocked = pool.BlockedSlots;
@@ -90,6 +91,13 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
                 {
                     iconState = "attention";
                     phaseLabel = $"验证阻塞 {vBlocked}";
+                    state = phaseLabel;
+                }
+                else if (vQueued > 0 && iconState == "idle")
+                {
+                    iconState = "waiting";
+                    phaseLabel = "等待分槽";
+                    state = "等待分槽";
                 }
             }
             if (waiting > 0) state += $" · 等待 {waiting}";

@@ -218,16 +218,17 @@ internal sealed class RouterVerifyBoard : Control
         var standby = Model.Slots.Count(RouterVerifyOverviewModel.IsStandby);
         var ready = Model.Slots.Count(slot => slot.State == "clean" && !RouterVerifyOverviewModel.IsStandby(slot));
         var availability = Model.Slots.Count > standby ? $"就绪 {ready}/{Model.Slots.Count - standby}" : "";
-        var status = Model.Blocked > 0 ? $"阻塞 {Model.Blocked}" : Model.Queued > 0 ? $"等候 {Model.Queued}"
+        if (Model.Blocked > 0 && Model.Queued > 0) availability = $"阻塞 {Model.Blocked}";
+        var status = Model.Queued > 0 ? $"等候 {Model.Queued}" : Model.Blocked > 0 ? $"阻塞 {Model.Blocked}"
             : Model.Slots.Count == 0 ? "暂无槽位" : "";
         var line = status.Length > 0 && availability.Length > 0 ? Height / 2 : Height;
         var side = (int)(70 * s);
         if (availability.Length > 0)
             TextRenderer.DrawText(g, availability, Face(10.5f), new Rectangle(Width - side, 0, side, line),
-                UiTokens.TextSecondary, flags | TextFormatFlags.Right);
+                Model.Blocked > 0 && Model.Queued > 0 ? UiTokens.Negative : UiTokens.TextSecondary, flags | TextFormatFlags.Right);
         if (status.Length > 0)
             TextRenderer.DrawText(g, status, Face(10.5f), new Rectangle(Width - side, Height - line, side, line),
-                Model.Blocked > 0 ? UiTokens.Negative : UiTokens.Muted, flags | TextFormatFlags.Right);
+                Model.Queued > 0 ? UiTokens.Warning : Model.Blocked > 0 ? UiTokens.Negative : UiTokens.Muted, flags | TextFormatFlags.Right);
         base.OnPaint(e);
     }
 }

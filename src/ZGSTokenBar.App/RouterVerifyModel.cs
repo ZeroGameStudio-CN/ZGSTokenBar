@@ -61,7 +61,7 @@ internal sealed record RouterVerifyOverviewModel(
 
     internal static RouterVerifyOverviewModel Parse(JsonElement? payload)
     {
-        if (payload is not { ValueKind: JsonValueKind.Object } root || !RouterJson.Boolean(root, "available"))
+        if (payload is not { ValueKind: JsonValueKind.Object } root || !VerifyQueue.Available(root, DateTimeOffset.UtcNow))
             return Empty;
 
         var daemonPid = RouterJson.Number(root, "daemonPid") is { } dp ? (int)dp : (int?)null;

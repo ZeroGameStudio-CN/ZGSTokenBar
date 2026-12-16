@@ -292,7 +292,7 @@ internal sealed partial class RouterMonitorForm
         var limit = _inlineQueue && next.QueuedCount > 0 ? QueuePreviewRows : PageRows(_queue);
         var queue = key == RouterMonitorClient.AllProjects && _overviewQueue is { } cached && cached.Limit == limit
             && ReferenceEquals(cached.Snapshot.ProjectViews, next.ProjectViews) && next.IsFresh(DateTimeOffset.UtcNow)
-            ? Task.FromResult(cached.Page) : _client.QueueAsync(key, 0, token, limit);
+            ? Task.FromResult(cached.Page) : _client.WaitingPageAsync(next, 0, token, limit);
         var signature = ComputeHistorySignature(next);
         var hasSlice = TryFirstHistory(query, signature, out var history);
         var window = _details ? RouterHistoryBuffer.Capacity : MaxPageRows;
@@ -539,14 +539,19 @@ internal sealed partial class RouterMonitorForm
         try
         {
             SyncBodyLayout();
-            _queuePageSize = _inlineQueue ? 1 : PageRows(_queue);
-            var load = _client.QueueAsync(project, _queueOffset, token, _queuePageSize);
+            _queuePageSize = _inlineQueue ? QueuePreviewRows : PageRows(_queue);
+            var load = _client.WaitingPageAsync(_snapshot, _queueOffset, token, _queuePageSize);
             if (!load.IsCompleted && _pinned && _details && project != RouterMonitorClient.AllProjects
                 && _queue.SelectedRows.Count > 0 && (userInitiated || await StillReadingAsync(load, token))
                 && !IsDisposed && queueGeneration == _queueGeneration)
                 UpdateControls();
             var page = await load;
             if (generation != _generation || queueGeneration != _queueGeneration || IsDisposed) return;
+            if (_queueOffset > 0 && _queueOffset >= RouterJson.Integer(page, "total"))
+            {
+                page = await _client.WaitingPageAsync(_snapshot, 0, token, _queuePageSize);
+                if (generation != _generation || queueGeneration != _queueGeneration || IsDisposed) return;
+            }
             ApplyQueuePage(page, QueueItems(page, _queuePageSize), Selected(_queue));
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -583,7 +588,8 @@ internal sealed partial class RouterMonitorForm
                     RouterJson.Text(data, "queuePriority"), RouterJson.Text(data, "queuePriorityReason"));
                 var task = RouterJson.Text(data, "task");
                 var source = RouterJson.Text(data, "source");
-                RouterGrid.SetCell(row.Cells["task"]!, task, task);
+                var tooltip = VerifyQueue.IsPoolRow(data) ? $"{task}\n验证池 · {source} · 只读" : task;
+                RouterGrid.SetCell(row.Cells["task"]!, task, tooltip);
                 RouterGrid.SetCell(row.Cells["priority"]!, priority.Label, priority.ToolTip);
                 row.Cells["priority"]!.Tag = priority.Tone;
                 RouterGrid.SetCell(row.Cells["source"]!, RouterTaskPresentation.Source(source), source);
@@ -596,10 +602,17 @@ internal sealed partial class RouterMonitorForm
             _overviewQueue = (overview, page, _queuePageSize);
         _queueTotal = RouterJson.Integer(page, "total");
         _queueReady = true;
-        _queueHeading.Text = _queueTotal == 0 ? "排队" : $"排队  ·  {_queueTotal:N0}";
-        if (_queue.EmptyTitle != "暂无排队任务")
+        var waiting = RouterJson.Integer(page, "verifyWaiting");
+        _queue.Columns["source"]!.HeaderText = waiting == 0 ? "来源" : waiting == _queueTotal ? "等待原因" : "来源 / 等待原因";
+        _queueHeading.Text = waiting > 0 && waiting == _queueTotal ? $"等待分槽  ·  {waiting:N0}"
+            : waiting > 0 ? $"排队 {_queueTotal:N0} · 待分槽 {waiting:N0}"
+            : _queueTotal == 0 ? "排队" : $"排队  ·  {_queueTotal:N0}";
+        var emptyText = _snapshot is { SupportsVerifyOverview: true } current
+            && !VerifyQueue.Available(current.VerifyOverview, DateTimeOffset.UtcNow) ? "验证池状态未确认" : "暂无排队任务";
+        _queueEmpty.Text = emptyText;
+        if (_queue.EmptyTitle != emptyText)
         {
-            _queue.EmptyTitle = "暂无排队任务";
+            _queue.EmptyTitle = emptyText;
             _queue.Invalidate();
         }
         SyncBodyLayout();
@@ -865,6 +878,7 @@ internal sealed partial class RouterMonitorForm
     private Task QueueControlAsync(string action, int? direction)
     {
         if (Switching || _queueLoading || _snapshot is null || !_queueReady || _queue.SelectedRows.Count == 0 || _queue.SelectedRows[0].Tag is not JsonElement row) return Task.CompletedTask;
+        if (_project == RouterMonitorClient.AllProjects || VerifyQueue.IsPoolRow(row)) return Task.CompletedTask;
         var rank = RouterJson.Integer(row, "rank");
         return ControlAsync(_snapshot, RouterJson.Text(row, "id"), action, RouterJson.Text(row, "version"),
             direction == 1 ? 1 : direction == -1 ? rank - 1 : direction == 0 ? rank + 1 : null, queuedOnly: action == "cancel");

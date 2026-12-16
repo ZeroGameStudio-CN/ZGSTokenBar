@@ -190,6 +190,10 @@ internal static partial class CliApplication
                 var name = label.Length > 0 ? $"{label} ({id})" : id;
                 lines.Add($"  {name} [{mode}] {state} {cs} pending={pending} ({edPid})");
             }
+            var now = DateTimeOffset.UtcNow;
+            if (!VerifyQueue.Available(payload, now)) lines.Add("验证池状态未确认");
+            foreach (var item in VerifyQueue.Read(payload, now))
+                lines.Add($"  [{item.Priority}] {item.Target} · {item.Task} · {item.Reason} · 已等 {item.Wait}");
             return CliOutput.Result(options.Json, "router verify", payload, string.Join(Environment.NewLine, lines));
         }
         catch (RouterMonitorHttpException error)

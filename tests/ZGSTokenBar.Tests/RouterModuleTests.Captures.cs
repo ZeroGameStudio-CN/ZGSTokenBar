@@ -11,6 +11,7 @@ internal static partial class RouterModuleTests
     internal static void Capture(string directory, bool includeSharedChecks = true)
     {
         Directory.CreateDirectory(directory);
+        VerifyWaitingChecks(directory);
         CaptureIcons(directory);
         CaptureHoverAndCloseUp(directory);
         if (includeSharedChecks)

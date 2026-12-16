@@ -374,12 +374,14 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _overviewStop.Text = RouterJson.Text(overviewRecovery, "label", "停止并收尾");
 
         var row = _queue.SelectedRows.Count == 0 ? default : _queue.SelectedRows[0].Tag is JsonElement element ? element : default;
-        _queueCancel.Enabled = _details && fresh && _queueReady && !_queueLoading && row.ValueKind == JsonValueKind.Object;
+        _queueCancel.Enabled = _details && fresh && _queueReady && !_queueLoading && row.ValueKind == JsonValueKind.Object
+            && _project != RouterMonitorClient.AllProjects && !VerifyQueue.IsPoolRow(row);
         _top.Enabled = _up.Enabled = _queueCancel.Enabled && RouterJson.Integer(row, "rank") > 1;
         _down.Enabled = _queueCancel.Enabled && !RouterJson.Boolean(row, "last");
         if (_details)
         {
-            _top.Visible = _up.Visible = _down.Visible = _queueCancel.Visible = _queueTotal > 0 && _project != RouterMonitorClient.AllProjects;
+            _top.Visible = _up.Visible = _down.Visible = _queueCancel.Visible = _queueTotal > 0
+                && _project != RouterMonitorClient.AllProjects && !VerifyQueue.IsPoolRow(row);
             _queuePrevious.Visible = _queueNext.Visible = _queuePage.Visible = _queueTotal > _queuePageSize;
             _historyPrevious.Visible = _historyNext.Visible = _historyPage.Visible = _historyTotal > _historyPageSize;
         }

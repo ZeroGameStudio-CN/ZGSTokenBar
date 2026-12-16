@@ -267,7 +267,8 @@ internal sealed partial class RouterMonitorForm
                 : (primaryWaiting > 0 ? "waiting" : "idle");
             var pHeadline = !fresh ? "状态未确认"
                 : hasView ? RouterJson.Text(primaryView, "headline", isActive ? "运行中" : "空闲")
-                : (primaryWaiting > 0 ? "等待调度" : "空闲");
+                : primaryWaiting > 0 ? "等待调度"
+                : verifyModel.Queued > 0 || verifyModel.Active > 0 || verifyModel.Blocked > 0 ? "主区空闲" : "空闲";
             _primaryHeadline.Text = pHeadline;
             _primaryHeadline.Accent = RouterVisualPalette.State(pTone);
 

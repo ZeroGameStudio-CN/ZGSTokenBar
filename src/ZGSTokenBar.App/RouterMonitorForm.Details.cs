@@ -36,7 +36,7 @@ internal sealed partial class RouterMonitorForm
     private RouterButton _historyToday = null!, _historyAll = null!;
     private readonly ContextMenuStrip _currentMenu = new() { ShowImageMargin = false };
     private FlowLayoutPanel _filters = null!;
-    private readonly Label _queueHeading = Label("排队", 120), _historyHeading = Label("历史", 40), _historySummary = Label("", 260);
+    private readonly Label _queueHeading = Label("排队", 165), _historyHeading = Label("历史", 40), _historySummary = Label("", 260);
     private readonly Panel _historyTools = new UiPanel() { Dock = DockStyle.Fill, Margin = Padding.Empty };
     private readonly RouterHistoryMetricsStrip _historyMetrics = new() { Dock = DockStyle.Fill, Visible = false };
     private TableLayoutPanel _historyBody = null!;
