@@ -1,5 +1,0 @@
-{
-  "schemaVersion": 1,
-  "id": "zgstokenbar.base",
-  "plugins": ["zgstokenbar.metrics.system"]
-}

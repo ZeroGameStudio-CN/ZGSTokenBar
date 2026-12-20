@@ -10,10 +10,6 @@ internal sealed record SystemUsagePopoverContent(SystemUsageSnapshot Snapshot, b
     /// null hides the section, an empty list shows that no conversation is active.
     /// </summary>
     public IReadOnlyList<CodexConversationTurn>? Conversations { get; init; }
-    /// <summary>Codex tokens counted today (local day), from the token ledger.</summary>
-    public long? TodayTokens { get; init; }
-    /// <summary>Tokens per hour for the last 24 hours (oldest first, current hour last).</summary>
-    public IReadOnlyList<long>? HourlyTokens { get; init; }
     /// <summary>Prompt-cache figures: today's read/write tokens and hit rates (today, all retained).</summary>
     public TokenCacheStats? Cache { get; init; }
     /// <summary>Compact 12-week token activity (Codex-style grid) plus week / average / total stats.</summary>
@@ -40,7 +36,6 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
     private readonly Font _metricValueFont = new("Segoe UI", 11.5f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _liveValueFont = new("Segoe UI", 23f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _tableValueFont = new("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font _totalValueFont = new("Segoe UI", 15f, FontStyle.Bold, GraphicsUnit.Pixel);
     // Palette B: Graphite Platinum (Linear / Vercel) calibrated surfaces & jewel-tone accents.
     private static readonly Color GraphitePopoverSurface = Color.FromArgb(11, 12, 15);
     private static readonly Color GraphitePopoverBorder = Color.FromArgb(26, 255, 255, 255);
@@ -64,7 +59,6 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
     private static readonly Color ReceiveAccent = Color.FromArgb(103, 184, 247);
     private static readonly Color SendAccent = Color.FromArgb(167, 150, 248);
     private static readonly Image OpenAiLogo = BarForm.LoadEmbeddedImage("ZGSTokenBar.App.Assets.openai-official-ios-icon.png");
-    private readonly AlignedStringFormats _textFormats = new();
     private SystemUsagePopoverContent? _content;
     private MetricRow[] _metrics = [];
     private ProcessRow[] _processes = [];
@@ -666,9 +660,6 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
 
     private int EffectiveTokenSectionHeight => TokenSectionHeight + BreakdownSectionHeight;
 
-    private int SessionSectionHeight => !_sessionsVisible ? 0
-        : SessionHeaderHeight + Math.Max(1, _sessions.Length) * SessionRowHeight + 8;
-
     internal int CurrentLogicalBodyWidth => _logicalBodyWidth;
 
     internal int CurrentLogicalBodyHeight => _logicalBodyHeight;
@@ -955,8 +946,6 @@ internal sealed partial class SystemUsagePopoverForm : UiCardPopoverForm
             _metricValueFont.Dispose();
             _liveValueFont.Dispose();
             _tableValueFont.Dispose();
-            _totalValueFont.Dispose();
-            _textFormats.Dispose();
         }
         base.Dispose(disposing);
     }

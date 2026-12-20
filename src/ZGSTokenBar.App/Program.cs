@@ -63,7 +63,7 @@ internal static class Program
             store.DataDirectory,
             BundledPluginInstaller.EnsureInstalled(store.DataDirectory),
             settingsAvailable ? settings : null);
-        if (settingsAvailable) ApplyProviderAutoDiscovery(store, settings);
+        var preloadedPlugins = settingsAvailable ? LoadAndDiscoverPlugins(store, settings) : null;
 
         ApplicationConfiguration.Initialize();
         var context = new QuotaApplicationContext(
@@ -71,45 +71,35 @@ internal static class Program
             openSettingsOnStart,
             store,
             allowGlobalStartupRegistration,
-            bundledPluginInstallFailed);
+            bundledPluginInstallFailed,
+            preloadedPlugins);
         Application.Run(context);
     }
 
-    private static void ApplyProviderAutoDiscovery(AppSettingsStore store, AppSettings settings)
+    private static IReadOnlyList<IZgsPlugin> LoadAndDiscoverPlugins(AppSettingsStore store, AppSettings settings)
     {
         var plugins = GeneratedBuiltinPluginRegistry.Create().ToList();
         var processPlugins = new PluginPackageManager(store.DataDirectory).LoadProcessPlugins(
             new PluginCredentialStore());
         var selection = PluginCatalogComposer.SelectOptional(plugins, processPlugins);
         plugins.AddRange(selection.Accepted);
+        foreach (var plugin in selection.Rejected)
+        {
+            try { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+            catch { }
+        }
+        using var budget = new CancellationTokenSource(ProviderDiscoveryBudget);
         try
         {
-            using var budget = new CancellationTokenSource(ProviderDiscoveryBudget);
-            try
-            {
-                PluginAutoDiscovery.ApplyAsync(store, settings, plugins, budget.Token)
-                    .GetAwaiter()
-                    .GetResult();
-            }
-            catch (OperationCanceledException) when (budget.IsCancellationRequested)
-            {
-                // A slow optional Provider must not prevent the desktop shell from appearing.
-            }
+            PluginAutoDiscovery.ApplyAsync(store, settings, plugins, budget.Token)
+                .GetAwaiter()
+                .GetResult();
         }
-        finally
+        catch (OperationCanceledException) when (budget.IsCancellationRequested)
         {
-            foreach (var plugin in plugins.Concat(selection.Rejected))
-            {
-                try
-                {
-                    plugin.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                }
-                catch
-                {
-                    // Optional discovery cleanup must not prevent the desktop UI from starting.
-                }
-            }
+            // A slow optional Provider must not prevent the desktop shell from appearing.
         }
+        return plugins;
     }
 
     internal static string? ResolveDataDirectoryArgument(IReadOnlyList<string> args)

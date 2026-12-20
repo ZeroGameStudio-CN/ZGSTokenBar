@@ -12,7 +12,6 @@ public static class UsageProjection
             ? snapshot.CodexAccounts.Select(FromCodexAccount)
             : snapshot.Cards.Where(card => card.Provider == ProviderKind.Codex).Select(FromCard);
         Add(providers, UsageProviderIds.Codex, codex);
-        Add(providers, UsageProviderIds.DeepSeek, snapshot.Cards.Where(card => card.Provider == ProviderKind.AiGateway).Select(FromGateway));
         return providers;
     }
 
@@ -62,9 +61,7 @@ public static class UsageProjection
         card.Badge,
         "quota-card",
         card.Windows.Select(FromWindow).ToArray(),
-        card.Balance is { } balance
-            ? new UsageCredits(balance.Currency, balance.TotalBalance, null, null)
-            : null,
+        null,
         null,
         [],
         card.CapturedAt is null ? UsageFreshness.Unavailable : UsageFreshness.Current,
@@ -83,23 +80,6 @@ public static class UsageProjection
         account.Error is null ? UsageFreshness.Current : UsageFreshness.Unavailable,
         account.CapturedAt,
         account.Error is null ? null : "unavailable");
-
-    private static UsageAccountSnapshot FromGateway(QuotaCard card)
-    {
-        var account = FromCard(card);
-        if (card.Balance is not { } balance) return account;
-        var freshness = balance.Status switch
-        {
-            AiGatewayBalanceStatus.Available => UsageFreshness.Current,
-            AiGatewayBalanceStatus.Stale => UsageFreshness.Stale,
-            _ => UsageFreshness.Unavailable,
-        };
-        return account with
-        {
-            Freshness = freshness,
-            ErrorKey = freshness == UsageFreshness.Current ? null : "balance_unavailable",
-        };
-    }
 
     private static UsageWindow FromWindow(QuotaWindow window) => new(
         window.Label,

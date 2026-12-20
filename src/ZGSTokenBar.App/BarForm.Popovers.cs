@@ -6,11 +6,9 @@ using ZGSTokenBar.PluginSdk;
 
 namespace ZGSTokenBar.App;
 
-/// <summary>Popover management: hover hints and the quota, Codex accounts and system-usage popovers.</summary>
+/// <summary>Popover management: hover hints and the quota and system-usage popovers.</summary>
 internal sealed partial class BarForm
 {
-    private (RectangleF Bounds, QuotaCard Card)? _codexPopoverTarget;
-
     private void UpdatePluginHoverTarget((RectangleF Bounds, PluginMiniCardView Card)? target)
     {
         var previous = _hoverPluginTarget?.Card.Card.Id;
@@ -40,7 +38,6 @@ internal sealed partial class BarForm
             || _pluginPopover?.Visible == true && _pluginPopoverId == hovered.Card.PluginId) return;
         // A fading window stays Visible. Retire it once, without cancelling the incoming dwell.
         if (_hoverSystemUsage || _systemUsagePopover is { Visible: true, IsClosing: false }) HideSystemUsagePopover();
-        if (_codexAccountsPopover is { Visible: true, IsClosing: false }) HideCodexAccountsPopover();
         if (_quotaPopover is { Visible: true, IsClosing: false }) HideQuotaPopover();
         if (_codexStrategyPopover?.IsOpen == true) HideCodexStrategyPopover();
         _popoverHoverTimer.Start();
@@ -75,41 +72,8 @@ internal sealed partial class BarForm
         Invalidate();
         if (!hovered) return;
         HideQuotaPopover();
-        HideCodexAccountsPopover();
         _hoverSystemUsage = true;
         SystemUsageDetailsRequested?.Invoke(this, EventArgs.Empty);
-        _popoverHoverTimer.Start();
-    }
-
-    private void UpdateCodexAccountsHover((RectangleF Bounds, QuotaCard Card)? target)
-    {
-        if (_popoverPinned) return;
-        var previousKey = _hoverCodexAccountTarget?.Card.Key;
-        var nextKey = target?.Card.Key;
-        if (target is not null
-            && _codexAccountsPopover?.Visible == true
-            && string.Equals(previousKey, nextKey, StringComparison.Ordinal))
-        {
-            _hoverCodexAccountTarget = target;
-            return;
-        }
-        if (string.Equals(previousKey, nextKey, StringComparison.Ordinal)) return;
-
-        _popoverHoverTimer.Stop();
-        _hoverCodexAccountTarget = target;
-        EnsureAnimationTimer();
-        Invalidate();
-        if (target is null)
-        {
-            // Keep the shown target while crossing the gap into the account list.
-            if (_codexPopoverTarget is not null) _popoverLeaveStarted ??= DateTime.UtcNow;
-            return;
-        }
-
-        HideSystemUsagePopover();
-        if (_quotaPopover?.Visible == true) HideQuotaPopover();
-        if (_codexPopoverTarget is { } shown && shown.Card.Key != nextKey) HideCodexAccountsPopover();
-        _hoverCodexAccountTarget = target;
         _popoverHoverTimer.Start();
     }
 
@@ -158,7 +122,6 @@ internal sealed partial class BarForm
         HidePluginPopover();
         var needsDetails = !_systemAnchorIsLive && _systemUsage.TopProcesses.Count == 0;
         _popoverHoverTimer.Stop();
-        if (_codexAccountsPopover?.Visible == true) HideCodexAccountsPopover();
         if (_quotaPopover?.Visible == true || _popoverTargetId is not null) HideQuotaPopover();
         if (_codexStrategyPopover?.IsOpen == true) HideCodexStrategyPopover();
         if (_systemUsagePopover is null)
@@ -224,12 +187,6 @@ internal sealed partial class BarForm
             ShowSystemUsagePopover(pinned: false);
             return;
         }
-        if (_hoverCodexAccountTarget is { } codexAccountTarget)
-        {
-            if (!QuotaTargetScreenBounds(codexAccountTarget.Bounds).Contains(cursor)) return;
-            ShowCodexAccountsPopover(codexAccountTarget);
-            return;
-        }
         if (_hoverPluginTarget is { } hoveredPlugin)
         {
             if (_dismissedHoverPlugin == hoveredPlugin.Card.PluginId) return;
@@ -244,33 +201,6 @@ internal sealed partial class BarForm
             return;
         }
         ShowHoveredQuotaPopover(cursor);
-    }
-
-    private void ShowCodexAccountsPopover((RectangleF Bounds, QuotaCard Card) target)
-    {
-        if (_popoverPinned) return;
-        HidePluginPopover();
-        _popoverHoverTimer.Stop();
-        if (_systemUsagePopover?.Visible == true || _hoverSystemUsage) HideSystemUsagePopover();
-        if (_quotaPopover?.Visible == true) HideQuotaPopover();
-        if (_codexStrategyPopover?.IsOpen == true) HideCodexStrategyPopover();
-        _codexAccountsPopover ??= new CodexAccountsPopoverForm();
-        _codexAccountsPopover.ApplyTheme(_backgroundTheme);
-        _codexAccountsPopover.ShowFor(
-            this,
-            QuotaTargetScreenBounds(target.Bounds),
-            _codexAccounts,
-            target.Card,
-            _text,
-            _scale,
-            _animationsEnabled,
-            _snapshot.CodexAccounts);
-        _codexPopoverTarget = target;
-        _popoverLeaveStarted = null;
-        _popoverMouseWasDown = Control.MouseButtons != MouseButtons.None;
-        _popoverEscapeWasDown = IsEscapeDown();
-        _popoverStateTimer.Start();
-        Invalidate();
     }
 
     private void ShowHoveredQuotaPopover(Point cursor)
@@ -295,7 +225,6 @@ internal sealed partial class BarForm
     {
         HidePluginPopover();
         _popoverHoverTimer.Stop();
-        if (_codexAccountsPopover?.Visible == true) HideCodexAccountsPopover();
         if (_systemUsagePopover?.Visible == true || _hoverSystemUsage) HideSystemUsagePopover();
         if (_codexStrategyPopover?.IsOpen == true) HideCodexStrategyPopover();
         using var trace = PerfTrace.Measure("quota-popover.open");
@@ -338,7 +267,6 @@ internal sealed partial class BarForm
             target.Card.CapturedAt ?? _snapshot.CapturedAt,
             _quotaPaceEstimates.GetValueOrDefault(target.PaceKey),
             pinned,
-            target.Card.Provider == ProviderKind.AiGateway ? _aiGatewayUsage : null,
             target.Card.Provider == ProviderKind.Codex
                 ? _codexQuotaTokenSummaries.GetValueOrDefault(target.PaceKey)
                 : null,
@@ -554,12 +482,6 @@ internal sealed partial class BarForm
                 HideSystemUsagePopover, cursor, mouseDown, escapeDown, now);
             return;
         }
-        if (_codexAccountsPopover is { Visible: true, IsClosing: false } && _codexPopoverTarget is { } account)
-        {
-            MonitorSimplePopover(_codexAccountsPopover, QuotaTargetScreenBounds(account.Bounds),
-                HideCodexAccountsPopover, cursor, mouseDown, escapeDown, now);
-            return;
-        }
         if (_overflowPopover is { Visible: true, IsClosing: false })
         {
             MonitorSimplePopover(_overflowPopover, QuotaTargetScreenBounds(_glassChipBounds),
@@ -593,18 +515,6 @@ internal sealed partial class BarForm
         _popoverEscapeWasDown = escapeWasDown;
     }
 
-    private void RefreshCodexAccountsPopover()
-    {
-        if (_codexAccountsPopover is not { Visible: true, IsClosing: false } || _codexPopoverTarget is not { } target) return;
-        var leaveStarted = _popoverLeaveStarted;
-        var mouseWasDown = _popoverMouseWasDown;
-        var escapeWasDown = _popoverEscapeWasDown;
-        ShowCodexAccountsPopover(target);
-        _popoverLeaveStarted = leaveStarted;
-        _popoverMouseWasDown = mouseWasDown;
-        _popoverEscapeWasDown = escapeWasDown;
-    }
-
     private void RepositionPopovers()
     {
         if (_pluginPopover?.Visible == true && _pluginPopoverId is { } pluginId)
@@ -623,7 +533,6 @@ internal sealed partial class BarForm
         }
         if (_systemUsagePopover is { Visible: true, IsClosing: false }) ShowSystemUsagePopover(_popoverPinned);
         if (_quotaPopover?.Visible == true) RefreshQuotaPopover();
-        if (_codexAccountsPopover?.Visible == true) RefreshCodexAccountsPopover();
         if (_overflowPopover is { Visible: true, IsClosing: false }) RefreshOverflowPopover();
         if (_codexStrategyPopover?.IsOpen == true) ShowCodexStrategyPopover(_popoverPinned);
     }
@@ -663,15 +572,6 @@ internal sealed partial class BarForm
         Invalidate();
     }
 
-    private void HideCodexAccountsPopover()
-    {
-        _codexAccountsPopover?.HidePopover();
-        _hoverCodexAccountTarget = null;
-        _codexPopoverTarget = null;
-        EnsureAnimationTimer();
-        Invalidate();
-    }
-
     private void HideSystemUsagePopover()
     {
         var ownsPin = _hoverSystemUsage
@@ -695,7 +595,6 @@ internal sealed partial class BarForm
         HidePluginPopover();
         HideSystemUsagePopover();
         HideQuotaPopover();
-        HideCodexAccountsPopover();
         HideCodexStrategyPopover();
     }
 

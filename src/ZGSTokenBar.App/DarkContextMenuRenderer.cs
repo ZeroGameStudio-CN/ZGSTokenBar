@@ -7,6 +7,14 @@ internal sealed class DarkContextMenuRenderer(
     Color text,
     Color muted) : ToolStripProfessionalRenderer
 {
+    internal DarkContextMenuRenderer() : this(
+        UiTokens.WindowSurface,
+        UiTokens.WindowHover,
+        UiTokens.WindowBorder,
+        UiTokens.TextStrong,
+        UiTokens.Muted)
+    {
+    }
     protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
     {
         e.Graphics.Clear(surface);

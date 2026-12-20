@@ -10,142 +10,6 @@ public enum ProviderKind
     AiGateway,
 }
 
-public enum AiGatewayBalanceStatus
-{
-    Available,
-    Unavailable,
-    Stale,
-    Unknown,
-}
-
-public enum Sub2ApiPoolStatus
-{
-    Available,
-    Unavailable,
-    Stale,
-    Unknown,
-}
-
-public enum Sub2ApiUsageStatus
-{
-    Available,
-    Unavailable,
-    Stale,
-    Unknown,
-}
-
-public enum Sub2ApiQuotaStatus
-{
-    Available,
-    Unavailable,
-    Stale,
-    Unknown,
-}
-
-public enum Sub2ApiAccountAvailabilityCoverage
-{
-    Complete,
-    Partial,
-    None,
-}
-
-public enum Sub2ApiAccountAvailabilityState
-{
-    Available,
-    Unavailable,
-}
-
-public sealed record AiGatewayBalance(
-    AiGatewayBalanceStatus Status,
-    string Currency,
-    decimal? TotalBalance,
-    decimal? ToppedUpBalance,
-    decimal? GrantedBalance,
-    DateTimeOffset? ObservedAt);
-
-public sealed record Sub2ApiPoolAvailability(
-    Sub2ApiPoolStatus Status,
-    int? AvailableAccounts,
-    int? TotalAccounts,
-    int? RateLimitedAccounts,
-    int? ErrorAccounts,
-    int? FreeConcurrency,
-    int? MaxConcurrency,
-    DateTimeOffset? ObservedAt);
-
-public sealed record Sub2ApiUsageSummary(
-    Sub2ApiUsageStatus Status,
-    long? TodayRequests,
-    long? TodayInputTokens,
-    long? TodayOutputTokens,
-    long? TodayCacheCreationTokens,
-    long? TodayCacheReadTokens,
-    long? TodayTokens,
-    long? TotalRequests,
-    long? TotalInputTokens,
-    long? TotalOutputTokens,
-    long? TotalCacheCreationTokens,
-    long? TotalCacheReadTokens,
-    long? TotalTokens,
-    DateTimeOffset? ObservedAt);
-
-public sealed record Sub2ApiQuotaSummary(
-    Sub2ApiQuotaStatus Status,
-    int? AccountCount,
-    int? FiveHourAccountCount,
-    double? FiveHourRemainingPercent,
-    double? FiveHourRemainingAccountEquivalents,
-    int? SevenDayAccountCount,
-    double? SevenDayRemainingPercent,
-    double? SevenDayRemainingAccountEquivalents,
-    DateTimeOffset? ObservedAt);
-
-public sealed record Sub2ApiAccountAvailabilityEntry(
-    int Slot,
-    Sub2ApiAccountAvailabilityState State,
-    double? RemainingPercent);
-
-public sealed record Sub2ApiAccountAvailabilitySummary(
-    Sub2ApiQuotaStatus Status,
-    Sub2ApiAccountAvailabilityCoverage Coverage,
-    int? EligibleAccountCount,
-    int? ReadableAccountCount,
-    double? AggregateRemainingPercent,
-    double? RemainingAccountEquivalents,
-    IReadOnlyList<Sub2ApiAccountAvailabilityEntry>? Accounts,
-    DateTimeOffset? ObservedAt);
-
-public sealed record Sub2ApiQuotaWindow(
-    string Label,
-    int AccountCount,
-    double RemainingPercent,
-    double RemainingAccountEquivalents);
-
-public sealed record AiGatewayUsagePeriod(
-    long RequestCount,
-    long PromptTokens,
-    long CompletionTokens,
-    long TotalTokens,
-    long CacheHitTokens,
-    long CacheMissTokens,
-    long CacheUnknownTokens,
-    decimal? CacheHitRatePercent,
-    decimal EstimatedCostCny);
-
-public sealed record AiGatewayUsageSummary(
-    string Currency,
-    AiGatewayBalanceStatus Status,
-    AiGatewayUsagePeriod Today,
-    AiGatewayUsagePeriod Total,
-    DateTimeOffset ObservedAt,
-    string DayBoundary = "UTC")
-{
-    public AiGatewayUsageSummary AsStale() =>
-        Status == AiGatewayBalanceStatus.Stale
-            ? this
-            : this with { Status = AiGatewayBalanceStatus.Stale };
-}
-
 public enum ProviderHealthCode
 {
     Unknown,
@@ -204,11 +68,6 @@ public sealed record QuotaCard(
     public bool IsService { get; init; }
     public int ServiceCount { get; init; }
     public string? ServiceDisplayName { get; init; }
-    public AiGatewayBalance? Balance { get; init; }
-    public Sub2ApiPoolAvailability? Sub2ApiPool { get; init; }
-    public Sub2ApiUsageSummary? Sub2ApiUsage { get; init; }
-    public Sub2ApiQuotaSummary? Sub2ApiQuota { get; init; }
-    public Sub2ApiAccountAvailabilitySummary? Sub2ApiAccountAvailability { get; init; }
     /// <summary>Codex credits balance, when the usage response carried one.</summary>
     public CodexCreditBalance? Credits { get; init; }
     /// <summary>Subscription/billing dates from the provider's own usage metadata (never credentials).</summary>
@@ -349,45 +208,6 @@ public sealed record ProviderResult(
     public bool PreserveTrackedCachedCards { get; init; }
 }
 
-public static class BarLayoutMath
-{
-    public const int Height = 42;
-    public const int CardWidth = 192;
-    public const int CardGap = 5;
-    public const int LabelWidth = 82;
-    public const int ControlsWidth = 72;
-    public const int SectionGap = 7;
-    public const int OuterPadding = 5;
-    public const int HealthDotWidth = 6;
-    public const int HealthDotGap = 4;
-    public const int OverflowWidth = 36;
-    public const int MinimumWidth = 323;
-    public const int MaximumWidth = 840;
-
-    public static int ContentWidth(int cardCount, int healthCount, bool hasOverflow = false)
-    {
-        cardCount = Math.Max(1, cardCount);
-        healthCount = Math.Max(1, healthCount);
-        var cards = cardCount * CardWidth + Math.Max(0, cardCount - 1) * CardGap;
-        if (hasOverflow) cards += CardGap + OverflowWidth;
-        var health = healthCount * HealthDotWidth + Math.Max(0, healthCount - 1) * HealthDotGap;
-        return Math.Clamp(RawContentWidth(cards, health), MinimumWidth, MaximumWidth);
-    }
-
-    public static int RawContentWidthForCounts(int cardCount, int healthCount, bool hasOverflow = false)
-    {
-        cardCount = Math.Max(1, cardCount);
-        healthCount = Math.Max(1, healthCount);
-        var cards = cardCount * CardWidth + Math.Max(0, cardCount - 1) * CardGap;
-        if (hasOverflow) cards += CardGap + OverflowWidth;
-        var health = healthCount * HealthDotWidth + Math.Max(0, healthCount - 1) * HealthDotGap;
-        return RawContentWidth(cards, health);
-    }
-
-    private static int RawContentWidth(int cards, int health) =>
-        OuterPadding * 2 + LabelWidth + SectionGap * 3 + cards + health + ControlsWidth;
-}
-
 public static class TaskbarMiniLayoutMath
 {
     public const int Height = 44;
@@ -409,55 +229,6 @@ public static class TaskbarMiniLayoutMath
     public const int MaximumCards = 4;
     public const int MaximumWindows = 3;
 
-    public static int ContentWidth(int cardCount, bool hasOverflow = false)
-    {
-        cardCount = Math.Clamp(cardCount, 1, MaximumCards);
-        var width = OuterPadding * 2
-            + cardCount * AreaWidth(CardWidth, collapsed: false)
-            + Math.Max(0, cardCount - 1) * CardGap;
-        if (hasOverflow) width += CardGap + OverflowWidth;
-        return width
-            + SystemUsageGap
-            + AreaWidth(SystemUsageContentWidth, collapsed: false)
-            + ControlGap
-            + ControlsWidth;
-    }
-
-    public static int ContentWidth(IReadOnlyList<int> cardWidths, bool hasOverflow = false)
-    {
-        return ContentWidth(
-            cardWidths,
-            AreaWidth(SystemUsageContentWidth, collapsed: false),
-            hasOverflow);
-    }
-
-    public static int ContentWidth(
-        IReadOnlyList<int> cardWidths,
-        int systemAreaWidth,
-        bool hasOverflow = false)
-    {
-        var width = cardWidths.Count == 0
-            ? OuterPadding * 2 + AreaWidth(CardWidth, collapsed: false)
-            : OuterPadding * 2
-                + cardWidths.Sum()
-                + Math.Max(0, cardWidths.Count - 1) * CardGap;
-        if (hasOverflow) width += CardGap + OverflowWidth;
-        return width + SystemUsageGap + systemAreaWidth + ControlGap + ControlsWidth;
-    }
-
-    public static int ModuleContentWidth(
-        IReadOnlyList<int> areaWidths,
-        bool hasOverflow = false)
-    {
-        var width = areaWidths.Count == 0
-            ? OuterPadding * 2 + AreaWidth(CardWidth, collapsed: false)
-            : OuterPadding * 2
-                + areaWidths.Sum()
-                + Math.Max(0, areaWidths.Count - 1) * ModuleGap;
-        if (hasOverflow) width += ModuleGap + OverflowWidth;
-        return width + ControlGap + ControlsWidth;
-    }
-
     public static int CardWidthFor(QuotaCard card) => card.IsService
         ? ServiceCardWidth
         : CardWidth;
@@ -473,12 +244,6 @@ public static class TaskbarMiniLayoutMath
     public static int AreaWidth(int contentWidth, bool collapsed) =>
         ProviderCollapseHandleWidth
         + (collapsed ? CollapsedCardWidth : NormalizeAreaContentWidth(contentWidth));
-
-    public static int AreaWidth(int contentWidth, bool collapsed, string? areaId) =>
-        ProviderCollapseHandleWidth
-        + (collapsed
-            ? areaId == MiniAreaIds.LiveMetrics ? 50 : CollapsedCardWidth
-            : NormalizeAreaContentWidth(contentWidth, areaId));
 
     public static IReadOnlyList<QuotaWindow> VisibleWindows(IReadOnlyList<QuotaWindow> windows)
     {

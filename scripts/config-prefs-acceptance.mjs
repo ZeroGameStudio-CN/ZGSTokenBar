@@ -76,13 +76,6 @@ const resetProvider = invoke(['--profile', 'headless', 'config', 'prefs', '--pro
 assert.equal(resetProvider.result.usageSelectedProvider, '');
 assert.deepEqual(resetProvider.result.usageBoardCollapsedLedgers, []);
 
-const sub2ApiHelp = invoke(['sub2api', 'help']);
-assert.equal(sub2ApiHelp.command, 'sub2api help');
-assert.ok(Array.isArray(sub2ApiHelp.result.commands));
-const sub2ApiStatus = invoke(['sub2api', 'status']);
-assert.equal(sub2ApiStatus.command, 'sub2api status');
-assert.equal(typeof sub2ApiStatus.result.configured, 'boolean');
-
 const doctor = invoke(['--profile', 'headless', 'plugin', 'doctor']);
 assert.equal(doctor.result.healthy, true);
 

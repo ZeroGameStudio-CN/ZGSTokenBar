@@ -51,12 +51,6 @@ internal static class ContractBehaviorTests
         var unavailableOnly = TaskbarMiniLayoutMath.VisibleWindows([empty]);
         Check(unavailableOnly.Count == 1 && unavailableOnly[0].Label == "7d",
             "VisibleWindows retains labels when every window is unavailable.");
-
-        Check(AiGatewayBalanceFormatting.CompactAmount(null) == "—"
-            && AiGatewayBalanceFormatting.CompactAmount(8.5m) == "¥8.5"
-            && AiGatewayBalanceFormatting.CompactAmount(12m) == "¥12"
-            && AiGatewayBalanceFormatting.CompactAmount(1500m) == "¥1.5K",
-            "Balance compact formatting renders unavailable, single-digit, integer and K amounts cleanly.");
     }
 
     private static void TestBackgroundPaletteAndDarkTokens()
@@ -155,15 +149,9 @@ internal static class ContractBehaviorTests
             && !string.IsNullOrWhiteSpace(en.UpdateAvailableBody)
             && !string.IsNullOrWhiteSpace(en.CodexAccountsHeading)
             && !string.IsNullOrWhiteSpace(en.ApiServiceNoQuota)
-            && !string.IsNullOrWhiteSpace(en.Sub2ApiUnavailable)
             && !string.IsNullOrWhiteSpace(zh.ResetAt(now.AddHours(2), now))
             && !string.IsNullOrWhiteSpace(en.Freshness(now.AddMinutes(-2), now)),
             "Typed bilingual strings are populated.");
-
-        var unknownSlot = new Sub2ApiAccountAvailabilityEntry(1, default, null);
-        Check(zh.Sub2ApiAccountAvailabilityPercent(unknownSlot) == "未知"
-            && en.Sub2ApiAccountAvailabilityPercent(unknownSlot) == "Unknown",
-            "Unknown Sub2API slot renders bilingual Unknown text.");
 
         var dir = Path.Combine(Path.GetTempPath(), $"zgstokenbar-locale-contract-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
@@ -205,9 +193,6 @@ internal static class ContractBehaviorTests
         using var popover = new QuotaPopoverForm();
         Check(!popover.ShowInTaskbar && popover.TopMost,
             "QuotaPopoverForm stays topmost and hidden from the taskbar.");
-        using var accounts = new CodexAccountsPopoverForm();
-        Check(!accounts.ShowInTaskbar && accounts.TopMost,
-            "CodexAccountsPopoverForm inherits no-taskbar topmost chrome.");
         using var hint = new TaskbarHintPopoverForm();
         Check(!hint.ShowInTaskbar && hint.TopMost,
             "TaskbarHintPopoverForm inherits no-taskbar topmost chrome.");

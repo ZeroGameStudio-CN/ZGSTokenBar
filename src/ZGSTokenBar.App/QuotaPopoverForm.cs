@@ -10,7 +10,6 @@ internal sealed record QuotaPopoverContent(
     DateTimeOffset CapturedAt,
     QuotaPaceEstimate? Pace,
     bool Pinned,
-    AiGatewayUsageSummary? AiGatewayUsage = null,
     CodexQuotaTokenSummary? CodexQuotaTokens = null,
     CodexResetCards? ResetCards = null,
     bool CanOpenCodexStrategy = false,
@@ -31,13 +30,8 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
     internal const int LogicalBodyWidth = 240;
     internal const int LogicalBodyHeight = 144;
     internal const int LogicalQuotaBodyHeight = 124;
-    internal const int LogicalCodexTokenBodyHeight = 156;
     /// <summary>One card layout for every provider's quota ring (Codex, Claude, Grok, …).</summary>
     internal const int LogicalUnifiedQuotaBodyHeight = 184;
-    internal const int LogicalSub2ApiQuotaBodyHeight = 164;
-    internal const int LogicalSub2ApiAccountAvailabilityBodyHeight = 164;
-    private const int AccountAvailabilityFirstRowY = 76;
-    private const int AccountAvailabilityRowHeight = 18;
 
     private readonly Font _titleFont = new("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
     private readonly Font _subtitleFont = new("Segoe UI", 8f, FontStyle.Regular, GraphicsUnit.Pixel);
@@ -51,7 +45,6 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
     private readonly Font _cardRowFont = new("Segoe UI", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
     private readonly Font _cardRowStrongFont = new("Segoe UI Semibold", 10.5f, FontStyle.Regular, GraphicsUnit.Pixel);
     private readonly Font _cardSmallFont = new("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Pixel);
-    private readonly AlignedStringFormats _textFormats = new();
     private readonly System.Windows.Forms.Timer _clockTimer = new() { Interval = 30_000 };
     private QuotaPopoverContent? _content;
     private NativeText _text = NativeText.For("zh-CN");
@@ -75,40 +68,10 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
             ? _text.CodexQuotaTokenUsage(content.CodexQuotaTokens)
             : null;
 
-    private int ContentBodyHeight
-    {
-        get
-        {
-            if (_content is not { } content) return LogicalQuotaBodyHeight;
-            if (!content.Card.IsService) return UnifiedBodyHeight(content);
-            if (Sub2ApiServicePresentation.IsSub2ApiService(content.Card))
-            {
-                var presentation = Sub2ApiServicePresentation.Resolve(
-                    content.Card,
-                    _renderNow ?? content.CapturedAt);
-                return presentation.Kind switch
-                {
-                    Sub2ApiServicePresentationKind.CompleteAvailability
-                        when presentation.Availability is { Accounts: { } accounts } =>
-                        AccountAvailabilityBodyHeight(accounts.Count, includeProgressRail: true),
-                    Sub2ApiServicePresentationKind.PartialAvailability
-                        or Sub2ApiServicePresentationKind.KnownNoneAvailability
-                        when presentation.Availability is { Accounts: { } accounts } =>
-                        AccountAvailabilityBodyHeight(accounts.Count),
-                    Sub2ApiServicePresentationKind.LegacyAggregateQuota => LogicalSub2ApiQuotaBodyHeight,
-                    _ => LogicalBodyHeight,
-                };
-            }
-
-            return content.Card.Sub2ApiAccountAvailability is { } availability
-                && Sub2ApiAccountAvailabilityFormatting.IsRenderable(availability)
-                    ? AccountAvailabilityBodyHeight(availability.Accounts!.Count)
-                    : content.Card.Sub2ApiQuota is { } quota
-                    && Sub2ApiQuotaFormatting.PreferredWindow(quota) is not null
-                        ? LogicalSub2ApiQuotaBodyHeight
-                        : LogicalBodyHeight;
-        }
-    }
+    private int ContentBodyHeight =>
+        _content is not { } content ? LogicalQuotaBodyHeight
+        : !content.Card.IsService ? UnifiedBodyHeight(content)
+        : LogicalBodyHeight;
 
     private const int DetailRowHeight = 18;
     private const int ResetHistoryHeight = 18;
@@ -147,27 +110,6 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
         + (content.Card.Provider == ProviderKind.Codex && content.Card.Credits is not null ? 1 : 0)
         + (content.Card.Provider == ProviderKind.Codex && content.ResetCards is not null ? 1 : 0)
         + (content.Card.Subscription?.End is null ? 0 : 1);
-
-    internal static int AccountAvailabilityBodyHeight(
-        int accountCount,
-        bool includeProgressRail = false)
-    {
-        var count = Math.Clamp(accountCount, 1, 64);
-        var columns = AccountAvailabilityColumnCount(count);
-        var rows = (count + columns - 1) / columns;
-        var progressRailHeight = includeProgressRail ? 14 : 0;
-        return Math.Max(
-            LogicalSub2ApiAccountAvailabilityBodyHeight,
-            128 + rows * AccountAvailabilityRowHeight + progressRailHeight);
-    }
-
-    internal static int AccountAvailabilityColumnCount(int accountCount) => accountCount switch
-    {
-        <= 2 => 1,
-        <= 8 => 2,
-        <= 18 => 3,
-        _ => 4,
-    };
 
     public QuotaPopoverForm() : base(LogicalBodyWidth / 2f)
     {
@@ -403,7 +345,6 @@ internal sealed partial class QuotaPopoverForm : UiCardPopoverForm
             _cardRowFont.Dispose();
             _cardRowStrongFont.Dispose();
             _cardSmallFont.Dispose();
-            _textFormats.Dispose();
         }
         base.Dispose(disposing);
     }

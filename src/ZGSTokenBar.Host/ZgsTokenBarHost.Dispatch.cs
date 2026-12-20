@@ -34,7 +34,6 @@ public sealed partial class ZgsTokenBarHost
             var result = request.Method switch
             {
                 "host.describe" => ToElement(Describe(), ApiJsonContext.Default.HostDescription),
-                "profile.get" => ToElement(GetProfile(), ApiJsonContext.Default.EffectiveProfile),
                 "plugin.list" => ToElement(ListPlugins().ToArray(), ApiJsonContext.Default.PluginStatusArray),
                 "plugin.describe" => DescribePluginRequest(request.Params),
                 "plugin.data.get" => ReadPluginDataRequest(request.Params),

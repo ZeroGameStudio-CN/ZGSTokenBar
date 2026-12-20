@@ -393,47 +393,4 @@ internal static class QuotaHttp
             MaxResponseContentBufferSize = 256 * 1024,
         };
     }
-
-    public static HttpClient CreateAiGateway()
-    {
-        return new HttpClient(new HttpClientHandler
-        {
-            AllowAutoRedirect = false,
-            MaxConnectionsPerServer = 2,
-            Proxy = new PrivateObserverProxy(HttpClient.DefaultProxy),
-            UseProxy = true,
-        })
-        {
-            Timeout = TimeSpan.FromSeconds(5),
-            MaxResponseContentBufferSize = 32 * 1024,
-        };
-    }
-}
-
-internal sealed class PrivateObserverProxy(IWebProxy fallback) : IWebProxy
-{
-    private readonly IWebProxy _fallback = fallback ?? throw new ArgumentNullException(nameof(fallback));
-
-    public ICredentials? Credentials
-    {
-        get => _fallback.Credentials;
-        set => _fallback.Credentials = value;
-    }
-
-    public Uri GetProxy(Uri destination) =>
-        IsPrivateObserverEndpoint(destination) ? destination : _fallback.GetProxy(destination) ?? destination;
-
-    public bool IsBypassed(Uri host) =>
-        IsPrivateObserverEndpoint(host) || _fallback.IsBypassed(host);
-
-    internal static bool IsPrivateObserverEndpoint(Uri destination)
-    {
-        if (destination.IsLoopback
-            || destination.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        return false;
-    }
 }

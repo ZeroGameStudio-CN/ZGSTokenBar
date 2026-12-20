@@ -177,10 +177,9 @@ internal static class GlassDockOverflowTests
             var image = new Bitmap(plan.Width, plan.Height);
             using var graphics = Graphics.FromImage(image);
             graphics.Clear(Color.Black);
-            using var badge = new Font("Segoe UI", 8f, FontStyle.Bold, GraphicsUnit.Pixel);
             GlassDockPainter.Draw(graphics, new GlassDockScene(
                 false, plan.Width, 1f, plan, [], false, false, null, false,
-                12, 86, 64, 8, false, 390.9, false, false), badge);
+                12, 86, 64, 8, false, 390.9, false, false));
             if (directory is not null)
             {
                 Directory.CreateDirectory(directory);

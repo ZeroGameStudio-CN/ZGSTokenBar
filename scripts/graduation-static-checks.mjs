@@ -49,7 +49,6 @@ if (!/^pwsh\s+-NoProfile\b/.test(packageConfig.scripts.dist)) {
 for (const scriptPath of [
   'scripts/build-ai-gateway-observer-plugin.ps1',
   'scripts/build-native-portable.ps1',
-  'scripts/prepare-token-history.ps1',
   'scripts/cleanup-task.ps1',
 ]) {
   const source = fs.readFileSync(scriptPath, 'utf8');
@@ -70,7 +69,6 @@ const requiredPaths = [
   'tools/ZGSTokenBar.Cli/ZGSTokenBar.Cli.csproj',
   'schemas/plugin-manifest.v1.json',
   'schemas/local-api.v1.json',
-  'assets/zgs-tokenbar-icon-master.png',
 ];
 for (const requiredPath of requiredPaths) {
   if (!fs.existsSync(requiredPath)) fail(`missing ${requiredPath}`);
@@ -117,6 +115,7 @@ const activeFiles = [
   ...collectTextFiles('tests'),
   ...collectTextFiles('tools'),
   ...collectTextFiles('scripts'),
+  ...collectTextFiles('docs'),
   ...collectTextFiles('.github'),
   'package.json',
   'README.md',
@@ -131,6 +130,8 @@ const forbiddenText = [
   ['tail', '.', 'zerogamestudio', '.', 'com'].join(''),
   ['zgs', '-', 'worker'].join(''),
   ['personal', '-', 'codex', '-', 'skills'].join(''),
+  ['C:\\', 'Users\\', '2025'].join(''),
+  ['100.', '64.', '0.', '14'].join(''),
 ];
 for (const file of activeFiles) {
   const source = fs.readFileSync(file, 'utf8');

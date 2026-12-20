@@ -620,34 +620,4 @@ internal sealed partial class SystemUsagePopoverForm
         var local = since.ToLocalTime();
         return local.ToString(local.Year == now.ToLocalTime().Year ? "M/d HH:mm" : "yyyy/M/d HH:mm", System.Globalization.CultureInfo.InvariantCulture);
     }
-
-    /// <summary>Area curve of hourly tokens: shared accent, faint baseline, the current hour marked.</summary>
-    internal static void DrawHourlyCurve(Graphics graphics, RectangleF bounds, IReadOnlyList<long>? hourly)
-    {
-        using (var baseline = new Pen(UiPalette.Slate500.WithAlpha(60), 1))
-            graphics.DrawLine(baseline, bounds.Left, bounds.Bottom - .5f, bounds.Right, bounds.Bottom - .5f);
-        if (hourly is not { Count: > 1 }) return;
-        var peak = Math.Max(1, hourly.Max());
-        var step = bounds.Width / (hourly.Count - 1);
-        var points = hourly.Select((value, index) => new PointF(
-            bounds.Left + index * step,
-            bounds.Bottom - 1 - (float)(value / (double)peak) * (bounds.Height - 3))).ToArray();
-        var smoothing = graphics.SmoothingMode;
-        graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-        using (var area = new System.Drawing.Drawing2D.GraphicsPath())
-        {
-            area.AddLine(bounds.Left, bounds.Bottom, points[0].X, points[0].Y);
-            area.AddCurve(points, .35f);
-            area.AddLine(points[^1].X, points[^1].Y, bounds.Right, bounds.Bottom);
-            area.CloseFigure();
-            using var fill = new System.Drawing.Drawing2D.LinearGradientBrush(bounds, UiTokens.Accent.WithAlpha(90), UiTokens.Accent.WithAlpha(8),
-                System.Drawing.Drawing2D.LinearGradientMode.Vertical);
-            graphics.FillPath(fill, area);
-        }
-        using (var line = new Pen(UiTokens.Accent, 1.5f) { LineJoin = System.Drawing.Drawing2D.LineJoin.Round })
-            graphics.DrawCurve(line, points, .35f);
-        using (var dot = new SolidBrush(UiTokens.TextStrong))
-            graphics.FillEllipse(dot, points[^1].X - 2.5f, points[^1].Y - 2.5f, 5, 5);
-        graphics.SmoothingMode = smoothing;
-    }
 }

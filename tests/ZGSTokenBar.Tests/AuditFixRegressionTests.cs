@@ -25,7 +25,6 @@ internal static class AuditFixRegressionTests
         TestCodexLedgerBaselineChangeClearsPending();
         TestExternalLedgerFallbackAndCorruptionProtection();
         TestUsageLedgerMultilineJsonl();
-        TestObserverEndpointSchemes();
         TestGrokRefresherPerEntryRejectionAndUnixExpiry();
         TestPluginValidationAndProjections();
         TestRouterPluginTruncationAndOfflineQueue();
@@ -204,19 +203,6 @@ internal static class AuditFixRegressionTests
         var root = CreateTempDirectory("store-patch");
         try
         {
-            var store = new AppSettingsStore(root);
-            store.SetAiGatewayBalanceEnabled(true);
-            var loaded = store.Load();
-            Check(loaded.Locale == "zh-CN" && loaded.EnableAiGatewayBalance,
-                "Partial AI Gateway toggle on absent settings file keeps zh-CN default and avoids legacy flip.");
-
-            var subRoot = Path.Combine(root, "sub2api");
-            var subStore = new AppSettingsStore(subRoot);
-            subStore.SetSub2ApiPoolEnabled(true);
-            var subRaw = File.ReadAllText(subStore.SettingsPath);
-            Check(subRaw.Contains("\"locale\": \"zh-CN\"", StringComparison.Ordinal),
-                "Partial Sub2API toggle on absent settings file writes full normalized defaults.");
-
             // Future schema version is write-protected.
             var futureRoot = Path.Combine(root, "future");
             Directory.CreateDirectory(futureRoot);
@@ -411,14 +397,6 @@ internal static class AuditFixRegressionTests
             "UsageLedgerReader.Parse parses multi-line JSONL starting with '{'.");
     }
 
-    private static void TestObserverEndpointSchemes()
-    {
-        Check(!ObserverEndpoint.TryNormalize("file://localhost", out _), "file://localhost is rejected.");
-        Check(!ObserverEndpoint.TryNormalize("ftp://127.0.0.1:21", out _), "ftp://127.0.0.1 is rejected.");
-        Check(ObserverEndpoint.TryNormalize("http://127.0.0.1:8080", out _), "http loopback is accepted.");
-        Check(ObserverEndpoint.TryNormalize("https://observer.example.com", out _), "https remote is accepted.");
-    }
-
     private static void TestGrokRefresherPerEntryRejectionAndUnixExpiry()
     {
         var root = CreateTempDirectory("grok-refresher");
@@ -497,15 +475,12 @@ internal static class AuditFixRegressionTests
             "CorePluginProjection truncates long turn titles within 512 code points.");
 
         var windows = Enumerable.Range(0, 10).Select(i => new QuotaWindow($"w{i}", i * 5, now.AddHours(i + 1), TimeSpan.FromHours(5))).ToArray();
-        var bigCard = new QuotaCard("card1", ProviderKind.Codex, "Codex", "pro", "#fff", true, windows)
-        {
-            Balance = new AiGatewayBalance(AiGatewayBalanceStatus.Available, "USD", 12m, 10m, 2m, now),
-        };
+        var bigCard = new QuotaCard("card1", ProviderKind.Codex, "Codex", "pro", "#fff", true, windows);
         var providerResult = new ProviderResult(ProviderKind.Codex, [bigCard], new(ProviderKind.Codex, true, "ok", ProviderHealthCode.Current));
         var projected = CorePluginProjection.Provider(manifest.Id, "codex", "icon", "accent", providerResult);
         Check(PluginValidation.ValidateSnapshot(manifest, projected).Count == 0
             && projected.MiniCards[0].Summary.Count <= 8,
-            "CorePluginProjection keeps balance + window summary within 8 items.");
+            "CorePluginProjection keeps window summary within 8 items.");
     }
 
     private static void TestRouterPluginTruncationAndOfflineQueue()

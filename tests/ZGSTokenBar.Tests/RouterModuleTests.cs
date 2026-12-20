@@ -897,7 +897,7 @@ internal static partial class RouterModuleTests
         Check(BarForm.ShouldDismissPopover(true, false, true, false, null), "Outside click dismisses pin");
         Check(BarForm.ShouldDismissPopover(true, true, false, true, null), "Escape dismisses pin");
         Check(TaskbarMiniLayoutMath.MinimumAreaContentWidthFor(MiniAreaIds.Router) == 112, "Expanded Router summary has enough readable content width");
-        Check(TaskbarMiniLayoutMath.AreaWidth(RouterCardRenderer.Width, true, MiniAreaIds.Router) < TaskbarMiniLayoutMath.ServiceCardWidth, "Collapsed Router remains an icon module");
+        Check(TaskbarMiniLayoutMath.AreaWidth(132, true) < TaskbarMiniLayoutMath.ServiceCardWidth, "Collapsed Router remains an icon module");
 
         var settings = new AppSettings();
         settings.PluginEnabled[MiniAreaIds.SystemMetrics] = false;
@@ -1008,8 +1008,7 @@ internal static partial class RouterModuleTests
                 using var bitmap = new Bitmap((int)(34 * scale), (int)(36 * scale));
                 using var graphics = Graphics.FromImage(bitmap);
                 graphics.Clear(Color.FromArgb(17, 21, 29)); graphics.ScaleTransform(scale, scale);
-                using var font = new Font("Cascadia Mono", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-                RouterCardRenderer.Draw(graphics, new RectangleF(0, 0, 34, 36), Card("running", count), font);
+                RouterCardRenderer.Draw(graphics, new RectangleF(0, 0, 34, 36), Card("running", count));
                 using var stream = new MemoryStream(); bitmap.Save(stream, ImageFormat.Png); return stream.ToArray();
             }
             Check(!Render(10).SequenceEqual(Render(11)), $"Two-digit queue counts retain their final digit at {dpi} DPI");

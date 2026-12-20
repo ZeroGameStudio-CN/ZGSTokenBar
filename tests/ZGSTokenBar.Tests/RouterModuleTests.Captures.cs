@@ -576,8 +576,8 @@ internal static partial class RouterModuleTests
         using var caption = new Font("Segoe UI", 4.5f, FontStyle.Regular, GraphicsUnit.Pixel);
         for (var i = 0; i < states.Length; i++)
         {
-            RouterCardRenderer.Draw(g, new RectangleF(i * 30 + 2, 2, 26, 26), Card(states[i]), badge, collapsed: true);
-            RouterCardRenderer.Draw(g, new RectangleF(i * 30 + 2, 30, 26, 26), Card(states[i], i == 0 ? 1 : i * 7), badge, collapsed: true);
+            RouterCardRenderer.Draw(g, new RectangleF(i * 30 + 2, 2, 26, 26), Card(states[i]));
+            RouterCardRenderer.Draw(g, new RectangleF(i * 30 + 2, 30, 26, 26), Card(states[i], i == 0 ? 1 : i * 7));
             g.DrawString(states[i], caption, Brushes.LightSlateGray, i * 30 + 3, 57);
         }
         sheet.Save(Path.Combine(directory, "router-icon-closeup.png"), ImageFormat.Png);
@@ -597,7 +597,7 @@ internal static partial class RouterModuleTests
         {
             var bounds = new RectangleF(i * 76 + 4, 4, 48, 36);
             graphics.FillRoundedRectangle(cardFill, bounds, 7);
-            RouterCardRenderer.Draw(graphics, bounds, Card(states[i], new[] { 0, 1, 9, 10, 11, 99, 100 }[i]), font);
+            RouterCardRenderer.Draw(graphics, bounds, Card(states[i], new[] { 0, 1, 9, 10, 11, 99, 100 }[i]));
             graphics.DrawString(states[i], font, Brushes.LightSlateGray, i * 76 + 4, 48);
         }
         bitmap.Save(Path.Combine(directory, "router-bar-icons-144.png"), ImageFormat.Png);

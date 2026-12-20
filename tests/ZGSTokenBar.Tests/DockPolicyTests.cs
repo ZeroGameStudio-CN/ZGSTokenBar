@@ -229,9 +229,8 @@ internal static class DockPolicyTests
         var bmp = new Bitmap((int)Math.Ceiling(plan.Width * scale), (int)Math.Ceiling((GlassDockLayout.Height + 6) * scale));
         using var g = Graphics.FromImage(bmp);
         g.ScaleTransform(scale, scale);
-        using var font = new Font("Segoe UI", 9f, FontStyle.Bold, GraphicsUnit.Pixel);
         GlassDockPainter.Draw(g, new GlassDockScene(false, plan.Width, 1f / scale, plan, [new(ring, null, "Codex", false)],
-            false, false, null, false, null, null, null, null, false, null, false, false), font);
+            false, false, null, false, null, null, null, null, false, null, false, false));
         return bmp;
     }
 

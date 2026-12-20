@@ -38,7 +38,6 @@ internal sealed partial class BarForm
             if (onChip)
             {
                 UpdateSystemUsageHover(false);
-                UpdateCodexAccountsHover(null);
                 UpdateQuotaHover(null);
                 UpdatePluginHoverTarget(null);
                 _hoverTarget = HoverTarget.None;
@@ -48,31 +47,23 @@ internal sealed partial class BarForm
         }
 
         var systemUsageTarget = SystemUsageTargetAt(logical);
-        var codexAccountTarget = !systemUsageTarget
-            ? TaskbarCodexAccountTargetAt(logical)
-            : null;
-        var pluginTarget = codexAccountTarget is null
-            && !systemUsageTarget
+        var pluginTarget = !systemUsageTarget
             ? TaskbarPluginTargetAt(logical)
             : null;
         if (_dismissedHoverPlugin != pluginTarget?.Card.PluginId) _dismissedHoverPlugin = null;
         UpdatePluginHoverTarget(pluginTarget);
-        var quotaTarget = codexAccountTarget is null
-            && pluginTarget is null && !systemUsageTarget
+        var quotaTarget = pluginTarget is null && !systemUsageTarget
             ? TaskbarQuotaTargetAt(logical)
             : null;
         UpdateSystemUsageHover(systemUsageTarget);
-        UpdateCodexAccountsHover(codexAccountTarget);
         UpdateQuotaHover(quotaTarget);
-        var next = codexAccountTarget is not null
-                    ? HoverTarget.CodexAccounts
-                    : quotaTarget is not null
-                        ? HoverTarget.QuotaWindow
-                        : pluginTarget is not null
-                            ? HoverTarget.Plugin
-                            : systemUsageTarget
-                                ? HoverTarget.SystemUsage
-                                : HoverTarget.None;
+        var next = quotaTarget is not null
+                    ? HoverTarget.QuotaWindow
+                    : pluginTarget is not null
+                        ? HoverTarget.Plugin
+                        : systemUsageTarget
+                            ? HoverTarget.SystemUsage
+                            : HoverTarget.None;
         if (next != _hoverTarget)
         {
             _hoverTarget = next;
@@ -90,7 +81,6 @@ internal sealed partial class BarForm
         if (_taskbarDragging || _dockBlockDrag is not null) return;
         _dismissedHoverPlugin = null;
         UpdateSystemUsageHover(false);
-        UpdateCodexAccountsHover(null);
         UpdateQuotaHover(null);
         UpdatePluginHoverTarget(null);
         _hoverTarget = HoverTarget.None;
@@ -229,16 +219,6 @@ internal sealed partial class BarForm
         {
             if (target.Bounds.Contains(point)) return target;
         }
-        return null;
-    }
-
-    private (RectangleF Bounds, QuotaCard Card)? TaskbarCodexAccountTargetAt(PointF point)
-    {
-        foreach (var target in _taskbarCodexAccountBounds)
-        {
-            if (target.Bounds.Contains(point)) return target;
-        }
-
         return null;
     }
 

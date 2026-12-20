@@ -292,88 +292,6 @@ internal partial class Program
             "the isolated module automatically rejoins after a later successful paint");
     }
 
-    static void TestTaskbarCompactAiGatewayBalance()
-    {
-        var now = DateTimeOffset.UtcNow;
-        var loadingCard = AiGatewayBalanceService.UnavailableCard(now);
-        Equal(
-            ProviderKind.AiGateway,
-            loadingCard.Provider,
-            "AI Gateway loading fallback keeps the DeepSeek provider identity");
-        Equal(
-            AiGatewayBalanceStatus.Unavailable,
-            loadingCard.Balance?.Status,
-            "initial AI Gateway card is honestly unavailable until refresh completes");
-
-        var card = new QuotaCard(
-            "ai-gateway.balance",
-            ProviderKind.AiGateway,
-            "AI 网关",
-            null,
-            "#8b5cf6",
-            true,
-            [new QuotaWindow("AI", null, null, TimeSpan.Zero)])
-        {
-            CapturedAt = now,
-            IsService = true,
-            Balance = new AiGatewayBalance(
-                AiGatewayBalanceStatus.Available,
-                "CNY",
-                42.36m,
-                42.36m,
-                0m,
-                now),
-        };
-        Equal(TaskbarMiniLayoutMath.ServiceCardWidth, TaskbarMiniLayoutMath.CardWidthFor(card), "AI Gateway uses service width");
-        Equal("¥0", AiGatewayBalanceFormatting.CompactAmount(0m), "compact balance keeps a zero balance explicit");
-        Equal("¥9.9", AiGatewayBalanceFormatting.CompactAmount(9.94m), "compact balance retains a decimal below ten yuan");
-        Equal("¥42", AiGatewayBalanceFormatting.CompactAmount(42.36m), "compact balance rounds to a readable whole yuan");
-        Equal("¥1.2K", AiGatewayBalanceFormatting.CompactAmount(1_234m), "compact balance abbreviates thousands");
-        Equal("¥1.2M", AiGatewayBalanceFormatting.CompactAmount(1_234_000m), "compact balance abbreviates millions");
-        Equal("—", AiGatewayBalanceFormatting.CompactAmount(null), "compact balance keeps an unavailable value explicit");
-        Equal(
-            "¥42",
-            BarForm.CompactPluginValue(new ContributionValue("currency", Text: "CNY", Decimal: 42.36m)),
-            "collapsed generic balance cards retain their compact amount");
-        Equal(254, TaskbarMiniLayoutMath.ContentWidth([
-            TaskbarMiniLayoutMath.AreaWidth(TaskbarMiniLayoutMath.ServiceCardWidth, false),
-        ]), "service-only Mini includes its area handle");
-        Equal(
-            184,
-            TaskbarMiniLayoutMath.ContentWidth([
-                TaskbarMiniLayoutMath.AreaWidth(TaskbarMiniLayoutMath.ServiceCardWidth, true),
-            ]),
-            "collapsed service-only Mini saves the card width");
-
-        using var form = new BarForm(
-            new AppSettings(),
-            new QuotaSnapshot(
-                [card],
-                [new ProviderHealth(ProviderKind.AiGateway, true, "current", ProviderHealthCode.Current)],
-                now),
-            renderOnly: true,
-            renderDpi: 96,
-            activeProviders: new HashSet<ProviderKind> { ProviderKind.AiGateway });
-        Equal(true, form.ClientSize.Width <= GlassDockLayout.Width, "AI Gateway still uses the bounded glass dock");
-
-        using var collapsedForm = new BarForm(
-            new AppSettings
-            {
-                MiniAreaLayouts = new(StringComparer.Ordinal)
-                {
-                    [MiniAreaIds.AiGateway] = new(true),
-                },
-            },
-            new QuotaSnapshot(
-                [card],
-                [new ProviderHealth(ProviderKind.AiGateway, true, "current", ProviderHealthCode.Current)],
-                now),
-            renderOnly: true,
-            renderDpi: 96,
-            activeProviders: new HashSet<ProviderKind> { ProviderKind.AiGateway });
-        Equal(true, collapsedForm.ClientSize.Width <= GlassDockLayout.Width, "collapsed AI Gateway keeps the bounded dock width");
-    }
-
     static void TestTaskbarFullWidthPlacement()
     {
         // Same 4K/200% geometry as a bottom taskbar, including the entire button group.
@@ -866,8 +784,7 @@ internal partial class Program
             using var g = Graphics.FromImage(image);
             g.Clear(Color.Black);
             g.ScaleTransform(2, 2);
-            using var badge = new Font("Segoe UI", 8f, FontStyle.Bold, GraphicsUnit.Pixel);
-            RouterCardRenderer.Draw(g, new RectangleF(0, 0, 26, 26), RouterModuleTests.Card(state, queued), badge, collapsed: true);
+            RouterCardRenderer.Draw(g, new RectangleF(0, 0, 26, 26), RouterModuleTests.Card(state, queued));
             using var left = image.Clone(chipArea ? new Rectangle(0, 30, 52, 22) : new Rectangle(0, 0, 52, 22), image.PixelFormat);
             using var stream = new MemoryStream();
             left.Save(stream, ImageFormat.Png);

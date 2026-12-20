@@ -78,7 +78,6 @@ internal sealed partial class SettingsForm
                 out var aiGatewayToggle)
                 ? aiGatewayToggle.Checked
                 : _original.EnableAiGatewayBalance,
-            EnableSub2ApiPool = _codex.Checked && _sub2ApiPool.Checked,
             MiniAreaLayouts = AppSettings.CopyMiniAreaLayouts(_original.MiniAreaLayouts),
             MiniAreaOrder = AppSettings.CopyMiniAreaOrder(_original.MiniAreaOrder),
             DockBlockOrder = GlassDockBlockIds.Normalize(_original.DockBlockOrder),
@@ -145,7 +144,6 @@ internal sealed partial class SettingsForm
         && left.EnableAnimations == right.EnableAnimations
         && left.EmbedInTaskbar == right.EmbedInTaskbar
         && left.EnableAiGatewayBalance == right.EnableAiGatewayBalance
-        && left.EnableSub2ApiPool == right.EnableSub2ApiPool
         && left.IsPluginEnabled("zgstokenbar.metrics.system", true)
             == right.IsPluginEnabled("zgstokenbar.metrics.system", true)
         && left.IsPluginEnabled("zgstokenbar.usage.codex-local", left.IsEnabled(ProviderKind.Codex))
@@ -179,7 +177,6 @@ internal sealed partial class SettingsForm
             EmbedInTaskbar = settings.EmbedInTaskbar,
             GlassDockMaxRings = settings.GlassDockMaxRings,
             EnableAiGatewayBalance = settings.EnableAiGatewayBalance,
-            EnableSub2ApiPool = settings.EnableSub2ApiPool,
             MiniAreaLayouts = AppSettings.CopyMiniAreaLayouts(settings.MiniAreaLayouts),
             MiniAreaOrder = AppSettings.CopyMiniAreaOrder(settings.MiniAreaOrder),
             DockBlockOrder = GlassDockBlockIds.Normalize(settings.DockBlockOrder),

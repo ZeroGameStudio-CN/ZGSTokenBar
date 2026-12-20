@@ -35,23 +35,6 @@ public static class ProfileStateStore
         }
     }
 
-    public static EffectiveProfile? LoadLastKnownGood(string dataRoot)
-    {
-        try
-        {
-            var path = Path.Combine(Path.GetFullPath(dataRoot), FileName);
-            return File.Exists(path)
-                ? JsonSerializer.Deserialize(
-                    File.ReadAllBytes(path),
-                    ApiJsonContext.Default.EffectiveProfile)
-                : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
     private static IReadOnlyDictionary<string, JsonElement> RedactConfiguration(
         IReadOnlyDictionary<string, JsonElement> configuration) =>
         configuration

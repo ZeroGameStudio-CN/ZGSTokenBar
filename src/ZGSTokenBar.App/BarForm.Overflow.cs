@@ -147,7 +147,7 @@ internal sealed partial class BarForm
         var wasVisible = _overflowPopover.Visible;
         _overflowPopover.HidePopover(immediate);
         if (wasVisible && _quotaPopover?.Visible != true && _pluginPopover?.Visible != true
-            && _systemUsagePopover?.Visible != true && _codexAccountsPopover?.Visible != true)
+            && _systemUsagePopover?.Visible != true)
         {
             _popoverPinned = false;
             _popoverStateTimer.Stop();

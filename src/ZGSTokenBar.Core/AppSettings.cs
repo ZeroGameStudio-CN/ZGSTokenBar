@@ -33,7 +33,6 @@ public sealed class AppSettings
     /// <summary>Experimental: host the docked bar inside the Windows taskbar (falls back to the overlay).</summary>
     public bool EmbedInTaskbar { get; set; }
     public bool EnableAiGatewayBalance { get; set; }
-    public bool EnableSub2ApiPool { get; set; }
     public bool MiniProviderAreaCollapsed { get; set; }
     public Dictionary<string, MiniAreaLayout> MiniAreaLayouts { get; set; } = new(StringComparer.Ordinal);
     public string[] MiniAreaOrder { get; set; } = [];
@@ -246,10 +245,6 @@ public sealed class AppSettings
                 ? localUsage
                 : true);
         PluginEnabled["zgstokenbar.provider.ai-gateway"] = EnableAiGatewayBalance;
-        if (!PluginEnabled["zgstokenbar.provider.codex"])
-        {
-            EnableSub2ApiPool = false;
-        }
 
         RefreshMinutes = Math.Clamp(RefreshMinutes, 1, 60);
         var miniAreaLayouts = new Dictionary<string, MiniAreaLayout>(StringComparer.Ordinal);

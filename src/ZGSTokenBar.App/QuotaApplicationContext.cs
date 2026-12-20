@@ -102,7 +102,8 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         bool openSettingsOnStart = false,
         AppSettingsStore? store = null,
         bool allowGlobalStartupRegistration = true,
-        bool bundledPluginInstallFailed = false)
+        bool bundledPluginInstallFailed = false,
+        IReadOnlyList<IZgsPlugin>? preloadedPlugins = null)
     {
         _allowGlobalStartupRegistration = allowGlobalStartupRegistration;
         _store = store ?? new AppSettingsStore();
@@ -190,15 +191,23 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         {
             pluginEnabled[entry.Key] = entry.Value;
         }
-        var plugins = GeneratedBuiltinPluginRegistry.Create().ToList();
-        var processPlugins = new PluginPackageManager(_store.DataDirectory).LoadProcessPlugins(
-            _pluginCredentialStore);
-        var selection = PluginCatalogComposer.SelectOptional(plugins, processPlugins);
-        plugins.AddRange(selection.Accepted);
-        foreach (var plugin in selection.Rejected)
+        List<IZgsPlugin> plugins;
+        if (preloadedPlugins is not null)
         {
-            try { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
-            catch { }
+            plugins = [.. preloadedPlugins];
+        }
+        else
+        {
+            plugins = GeneratedBuiltinPluginRegistry.Create().ToList();
+            var processPlugins = new PluginPackageManager(_store.DataDirectory).LoadProcessPlugins(
+                _pluginCredentialStore);
+            var selection = PluginCatalogComposer.SelectOptional(plugins, processPlugins);
+            plugins.AddRange(selection.Accepted);
+            foreach (var plugin in selection.Rejected)
+            {
+                try { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+                catch { }
+            }
         }
         var profile = ProfileComposition.IncludePlugins(
             BuiltinProfiles.Desktop(pluginEnabled),
@@ -231,7 +240,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         _otherToolsModule.PublishInitial();
         ApplyGenericPluginCards();
 
-        var menu = new ContextMenuStrip();
+        var menu = new ContextMenuStrip { Renderer = new DarkContextMenuRenderer() };
         _refreshMenuItem = new ToolStripMenuItem(
             _text.RefreshNow,
             null,
@@ -430,6 +439,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _updateTimer.Stop();
             _clockTimer.Stop();
             _confirmationTimer.Stop();
+            _providerActivityTimer.Stop();
             _settingsDialog?.Dispose();
             _settingsDialog = null;
             if (!_bar.IsDisposed) _bar.Hide();

@@ -258,21 +258,6 @@ public interface ICommandContributor
         CancellationToken cancellationToken);
 }
 
-public interface IViewContributor
-{
-    PluginDataSnapshot Project(DateTimeOffset now);
-}
-
-public interface IHealthContributor
-{
-    PluginHealth GetHealth(DateTimeOffset now);
-}
-
-public interface ISettingsContributor
-{
-    IReadOnlyList<SettingsContribution> DescribeSettings();
-}
-
 public interface IPluginCredentialBroker
 {
     ValueTask<string?> ResolveAsync(

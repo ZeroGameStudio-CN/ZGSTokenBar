@@ -166,7 +166,6 @@ if (args.Length > 0 && args[0] == "--usage-clarity-review")
     if (args.Length == 2)
     {
         RenderTaskbarMiniCaptures(args[1]);
-        ConversationPresentationCacheTests.Benchmark(Path.Combine(args[1], "conversation-cache-benchmark.json"));
     }
     Console.WriteLine("PASS model-isolated rates, cached projections and scoped native presentation");
     return 0;
@@ -202,13 +201,6 @@ if (args.Length == 4 && args[0] == "--ledger-memory-probe")
 if (args.Length == 2 && args[0] == "--router-history-benchmark")
 {
     RouterModuleTests.Benchmark(args[1]);
-    return 0;
-}
-
-if (args.Length == 2 && args[0] == "--panel-captures")
-{
-    System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
-    PanelCaptures.Run(args[1]);
     return 0;
 }
 
@@ -395,7 +387,6 @@ if (args.Length == 1
     && string.Equals(args[0], "--ai-gateway-balance", StringComparison.OrdinalIgnoreCase))
 {
     TestAiGatewayObserverPlugin();
-    TestAiGatewayBalance();
     Console.WriteLine("PASS AI Gateway read-only balance");
     return 0;
 }
@@ -411,22 +402,6 @@ if (args.Length == 1
 {
     AuditFixRegressionTests.Run();
     Console.WriteLine("PASS Audit persistence, ledger, transport and host regressions");
-    return 0;
-}
-
-if (args.Length == 1
-    && string.Equals(args[0], "--sub2api-pool", StringComparison.OrdinalIgnoreCase))
-{
-    TestSub2ApiPool();
-    Console.WriteLine("PASS Sub2API aggregate proxy usage and pool");
-    return 0;
-}
-
-if (args.Length == 1
-    && string.Equals(args[0], "--sub2api-account-availability", StringComparison.OrdinalIgnoreCase))
-{
-    TestSub2ApiAccountAvailabilityContract();
-    Console.WriteLine("PASS Sub2API anonymous account availability contract");
     return 0;
 }
 
@@ -723,7 +698,6 @@ var tests = new (string Name, Action Run)[]
     ("Taskbar Codex area isolation", TestTaskbarCodexAreaIsolation),
     ("Taskbar Mini render fault isolation", TestTaskbarMiniRenderFaultIsolation),
     ("Retired delegation integration stays absent", TestRetiredDelegationIntegration),
-    ("Taskbar compact AI Gateway balance", TestTaskbarCompactAiGatewayBalance),
     ("Taskbar monitor selection", TestTaskbarMonitorSelection),
     ("Taskbar full-width placement avoids shell controls", TestTaskbarFullWidthPlacement),
     ("Taskbar DPI rescale without a restart", () => TaskbarDpiReconnectTests.Run()),
@@ -756,14 +730,8 @@ var tests = new (string Name, Action Run)[]
     ("Compact reset labels", TestCompactResetLabels),
     ("Quota milestone alerts", TestQuotaMilestoneAlerts),
     ("Cockpit API service card", TestCockpitApiServiceCard),
-    ("Build identity payload fixtures", TestBuildIdentityPayloadFixtures),
-    ("Sub2API aggregate proxy usage and pool", TestSub2ApiPool),
-    ("Sub2API anonymous account availability contract", TestSub2ApiAccountAvailabilityContract),
     ("Process plugin frame wire format", TestProcessFrameWireFormat),
     ("AI Gateway observer process plugin", TestAiGatewayObserverPlugin),
-    ("Observer credential v1 compatibility", TestObserverCredentialFormat),
-    ("AI Gateway read-only balance", TestAiGatewayBalance),
-    ("AI Gateway read-only usage", TestAiGatewayUsage),
     ("Audit persistence, ledger, transport and host regressions", AuditFixRegressionTests.Run),
 };
 

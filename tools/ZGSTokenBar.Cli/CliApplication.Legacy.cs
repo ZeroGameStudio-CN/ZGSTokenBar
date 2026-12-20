@@ -140,7 +140,6 @@ internal static partial class CliApplication
             "codex-usage export --output <new.csv> [--range retained|today|7d|30d] [--model <name>] [--project <name>] [--search <text>] [--sort <column>] [--ascending]",
             "watch [--include-values]",
             "acceptance run --isolated --artifacts <dir>",
-            "sub2api provision|configure|status|disconnect",
             "version",
             "help",
         };
@@ -195,26 +194,6 @@ internal static partial class CliApplication
             "runtime_sync_failed",
             "Configuration was saved, but the running app could not reload it. Retry or restart ZGSTokenBar.",
             true);
-    }
-
-    private static int WriteLegacySettingsSyncFailure(
-        string command,
-        bool asJson,
-        CliError error)
-    {
-        CliOutput.Legacy(
-            asJson,
-            new CliActionResult(
-                false,
-                null,
-                command,
-                null,
-                error.Code,
-                null,
-                error.Message),
-            error.Message,
-            CliJsonContext.Default.CliActionResult);
-        return 3;
     }
 
 }

@@ -464,30 +464,6 @@ internal partial class Program
         Equal("PLUS", PlanBadgePresentation.Label("plus"), "account list uses the shared Plus badge label");
         Equal(true, PlanBadgePresentation.TryGetStyle("PRO", out _), "Pro badge has a shared style");
         Equal(true, PlanBadgePresentation.TryGetStyle("PLUS", out _), "Plus badge has a shared style");
-
-        using var popover = new CodexAccountsPopoverForm();
-        using var bitmap = popover.RenderForTest(
-            accounts,
-            card,
-            zh,
-            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette),
-            96,
-            quotas);
-        Equal(
-            new Size(
-                popover.CurrentLogicalBodyWidth,
-                CodexAccountsPopoverForm.LogicalBodyHeightFor(accounts.Length) + 8),
-            bitmap.Size,
-            "account popover renders at its deterministic logical size");
-        Equal(
-            true,
-            popover.CurrentLogicalBodyWidth < CodexAccountsPopoverForm.LogicalBodyWidth,
-            "account popover contracts around its content");
-        Equal(
-            true,
-            Enumerable.Range(0, bitmap.Width)
-                .Any(x => Enumerable.Range(0, bitmap.Height).Any(y => bitmap.GetPixel(x, y).A > 0)),
-            "account popover produces visible pixels");
     }
 
     static void TestTaskbarHintPopoverPresentation()

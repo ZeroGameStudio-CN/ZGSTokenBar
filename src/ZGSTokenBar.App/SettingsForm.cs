@@ -49,7 +49,6 @@ internal sealed partial class SettingsForm : Form
     private readonly Dictionary<string, ToggleSwitch> _codexTierToggles = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ToggleSwitch> _antigravityTierToggles = new(StringComparer.Ordinal);
     private readonly ToggleSwitch _codexLocalUsage;
-    private readonly ToggleSwitch _sub2ApiPool;
     private readonly ToggleSwitch _openAtLogin;
     private readonly ToggleSwitch _usageAlerts;
     private readonly ToggleSwitch _animations;
@@ -70,7 +69,6 @@ internal sealed partial class SettingsForm : Form
     private Icon? _windowIcon;
     private string _backgroundPalette;
     private bool _codexLocalUsageBeforeDisable;
-    private bool _sub2ApiPoolBeforeDisable;
     private bool _lastCodexEnabled;
     private bool _updatingCodexDependency;
     private bool _allowClose;
@@ -247,10 +245,6 @@ internal sealed partial class SettingsForm : Form
             _text.CodexLocalUsageModule,
             _text.CodexLocalUsageModuleHint,
             settings.IsPluginEnabled("zgstokenbar.usage.codex-local", settings.IsEnabled(ProviderKind.Codex)));
-        _sub2ApiPool = CreateToggle(
-            _text.Sub2ApiPool,
-            _text.Sub2ApiModuleHint,
-            settings.EnableSub2ApiPool);
         _openAtLogin = CreateToggle(
             _text.StartWithWindows,
             _text.StartWithWindowsHint,
@@ -351,7 +345,6 @@ internal sealed partial class SettingsForm : Form
         root.Controls.Add(footer, 0, 1);
 
         _codexLocalUsageBeforeDisable = _codexLocalUsage.Checked;
-        _sub2ApiPoolBeforeDisable = _sub2ApiPool.Checked;
         _lastCodexEnabled = _codex.Checked;
         _systemMetrics.CheckedChanged += (_, _) => RefreshDirtyState();
         _claude.CheckedChanged += (_, _) => RefreshDirtyState();
@@ -367,14 +360,6 @@ internal sealed partial class SettingsForm : Form
             if (!_updatingCodexDependency && _codex.Checked)
             {
                 _codexLocalUsageBeforeDisable = _codexLocalUsage.Checked;
-            }
-            RefreshDirtyState();
-        };
-        _sub2ApiPool.CheckedChanged += (_, _) =>
-        {
-            if (!_updatingCodexDependency && _codex.Checked)
-            {
-                _sub2ApiPoolBeforeDisable = _sub2ApiPool.Checked;
             }
             RefreshDirtyState();
         };
@@ -657,7 +642,6 @@ internal sealed partial class SettingsForm : Form
                     if (!initializing)
                     {
                         _codexLocalUsage.Checked = _codexLocalUsageBeforeDisable;
-                        _sub2ApiPool.Checked = _sub2ApiPoolBeforeDisable;
                     }
                 }
                 else
@@ -665,15 +649,12 @@ internal sealed partial class SettingsForm : Form
                     if (!initializing)
                     {
                         _codexLocalUsageBeforeDisable = _codexLocalUsage.Checked;
-                        _sub2ApiPoolBeforeDisable = _sub2ApiPool.Checked;
                     }
                     _codexLocalUsage.Checked = false;
-                    _sub2ApiPool.Checked = false;
                 }
                 _lastCodexEnabled = _codex.Checked;
             }
             _codexLocalUsage.Enabled = _codex.Checked;
-            _sub2ApiPool.Enabled = _codex.Checked;
         }
         finally
         {

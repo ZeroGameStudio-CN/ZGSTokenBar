@@ -187,10 +187,7 @@ internal sealed partial class BarForm
             var window = selection.Primary;
             double? remaining = DockRingWindowPolicy.RemainingOf(window);
             double? secondaryRemaining = DockRingWindowPolicy.RemainingOf(selection.Secondary);
-            var balance = card.Balance is { TotalBalance: { } amount } money
-                ? UsageFormatting.Money(money.Currency, amount)
-                : null;
-            var knownAccount = card.HasAccountIdentity || remaining is not null || balance is not null || card.IsService && card.ServiceCount > 0;
+            var knownAccount = card.HasAccountIdentity || remaining is not null || card.IsService && card.ServiceCount > 0;
             if (!knownAccount) continue;
             window ??= card.Windows.FirstOrDefault() ?? UnknownDockWindow();
             var multi = card.Provider == ProviderKind.Codex && !card.IsService && codexCount > 1;
@@ -199,9 +196,8 @@ internal sealed partial class BarForm
             var activityId = card.Provider == ProviderKind.AiGateway ? UsageProviderIds.DeepSeek : providerId;
             var inUse = DockAccountInUse(activityId, card.Active,
                 card.Provider != ProviderKind.AiGateway && _activeProviders.Contains(card.Provider));
-            var needsAttention = remaining is < 20 || remaining is null && balance is null
+            var needsAttention = remaining is < 20 || remaining is null
                 || selection.WeeklyBlocked
-                || card.Balance?.TotalBalance is <= 0
                 || _snapshot.Health.Any(health => health.Provider == card.Provider && !health.Connected);
             var ring = new GlassDockRing(
                 providerId,
@@ -210,7 +206,7 @@ internal sealed partial class BarForm
                 ordinal,
                 remaining,
                 window?.ResetsAt,
-                remaining is null ? balance : null,
+                null,
                 string.IsNullOrWhiteSpace(card.Accent) ? "#10a37f" : card.Accent)
             {
                 ExpectedRemaining = RingPace(remaining, window),
@@ -356,7 +352,7 @@ internal sealed partial class BarForm
         var items = BuildGlassItems().Where(IsDockItemVisible).ToArray();
         var interacting = !_renderOnly && (_popoverPinned || _taskbarDragging || _dockBlockDrag is not null
             || _quotaPopover is { Visible: true } || _pluginPopover is { Visible: true }
-            || _systemUsagePopover is { Visible: true } || _codexAccountsPopover is { Visible: true }
+            || _systemUsagePopover is { Visible: true }
             || _overflowPopover is { Visible: true, IsClosing: false } || _glassMenu is { Visible: true }
             || IsHandleCreated && ClientRectangle.Contains(PointToClient(Cursor.Position)));
         var order = _glassAccountOrder.Update(items.Select(item => item.Ring).ToArray(), Environment.TickCount64, interacting);
@@ -532,7 +528,6 @@ internal sealed partial class BarForm
         _cardBounds.Clear();
         _taskbarWindowBounds.Clear();
         _taskbarPluginBounds.Clear();
-        _taskbarCodexAccountBounds.Clear();
         _glassChipBounds = RectangleF.Empty;
         var width = plan.Width;
         var deltaX = motion.Width - width;
@@ -640,7 +635,7 @@ internal sealed partial class BarForm
             BlockDropGuideX = _dockBlockDrag?.Drop?.GuideX,
         };
         _glassFailedThisPaint.Clear();
-        GlassDockPainter.Draw(graphics, scene, _badgeFont);
+        GlassDockPainter.Draw(graphics, scene);
         // A ring that painted cleanly this time rejoins (its earlier fault is forgotten).
         _taskbarRenderFailureAreaIds.RemoveWhere(id => id != "bar" && !_glassFailedThisPaint.Contains(id));
         if (animateDock && motion.Animating) EnsureAnimationTimer();
@@ -772,7 +767,7 @@ internal sealed partial class BarForm
 
     private void ShowGlassMenu(Point location)
     {
-        _glassMenu ??= new ContextMenuStrip();
+        _glassMenu ??= new ContextMenuStrip { Renderer = new DarkContextMenuRenderer() };
         UiPaint.ClearMenu(_glassMenu);
         AddDockBlockMoveItems(_glassMenu, ToLogical(location));
         _glassMenu.Items.Add(_text.IsChinese ? "刷新" : "Refresh", null, (_, _) => RefreshRequested?.Invoke(this, EventArgs.Empty));
@@ -811,7 +806,6 @@ internal sealed partial class BarForm
         _glassMenu.Items.Add(ringMenu);
         _glassMenu.Items.Add(_text.IsChinese ? "设置" : "Settings", null, (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty));
         _glassMenu.Items.Add(_text.IsChinese ? "用量面板" : "Usage panel", null, (_, _) => OverviewRequested?.Invoke(this, EventArgs.Empty));
-        _glassMenu.Items.Add(_text.IsChinese ? "显示/隐藏项目（设置）…" : "Show/hide items (Settings)…", null, (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty));
         _glassMenu.Show(this, location);
     }
 }

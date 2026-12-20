@@ -124,9 +124,6 @@ internal sealed record CliVersion(
     string ApplicationPath,
     string? BuildId);
 internal sealed record CliHelp(string Name, string[] Commands);
-internal sealed record AiGatewayCliStatus(string Name, bool Enabled, bool Configured, string? Endpoint);
-internal sealed record Sub2ApiPoolCliStatus(string Name, bool Enabled, bool Configured, string? Endpoint);
-internal sealed record Sub2ApiPoolProvisionResult(string Endpoint, string ObserverTokenSha256);
 internal sealed record PluginDoctorResult(
     bool Healthy,
     IReadOnlyList<string> CatalogErrors,
@@ -174,9 +171,6 @@ internal sealed record ProcessAcceptanceArtifact(
 [JsonSerializable(typeof(AppProcessStatus))]
 [JsonSerializable(typeof(CliVersion))]
 [JsonSerializable(typeof(CliHelp))]
-[JsonSerializable(typeof(AiGatewayCliStatus))]
-[JsonSerializable(typeof(Sub2ApiPoolCliStatus))]
-[JsonSerializable(typeof(Sub2ApiPoolProvisionResult))]
 [JsonSerializable(typeof(PluginDoctorResult))]
 [JsonSerializable(typeof(MigrationStatus))]
 [JsonSerializable(typeof(InstalledPluginStatus))]

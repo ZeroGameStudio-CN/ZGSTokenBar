@@ -143,9 +143,6 @@ internal static class LiveMetricTests
         links[1] = links[1] with { Sent = 2800 };
         Check(network.Observe(links, 11).UtilizationPercent == 100, "Link utilization is capped at 100 percent.");
         Check(NetworkUsageSampler.Compact(1024) == "1K" && NetworkUsageSampler.Compact(null) == "—", "Compact units retain unavailable state.");
-        Check(TaskbarMiniLayoutMath.AreaWidth(104, true, MiniAreaIds.LiveMetrics)
-                < TaskbarMiniLayoutMath.AreaWidth(104, false, MiniAreaIds.LiveMetrics) * .6,
-            "Collapsing rates saves meaningful width even when the expanded module is already compact.");
         var snapshot = new SystemUsageSnapshot(1, 2, 3, 5, 1, null, 0, 4, at.AddMinutes(-1))
         {
             NetworkReceiveBytesPerSecond = 100, NetworkUtilizationPercent = 68,
@@ -202,7 +199,9 @@ internal static class LiveMetricTests
             "Rate hover contains output/network metrics without CPU or process rows.");
 
         var today = new DateOnly(2026, 11, 13);
-        var activity = PanelCaptures.ActivityFixture(today, TokenActivityGrain.Daily);
+        var dailyTokens = Enumerable.Range(0, 84)
+            .ToDictionary(offset => today.AddDays(-offset), offset => 1_000_000L * ((offset % 7) + 1));
+        var activity = TokenActivityCalendar.FromDailyTotals(dailyTokens, today, allTimeTotal: 1_000_000_000L, grain: TokenActivityGrain.Daily);
         var capturedAt = snapshot.CapturedAt;
         var backfillTurns = new[]
         {
@@ -537,7 +536,7 @@ internal static class LiveMetricTests
             "Standard mouse wheel notch scrolls 3 rows down and updates visible session rows.");
 
         // Live 1s refresh preserves current scroll offset.
-        popover.UpdateContent(scrollableContent with { TodayTokens = (scrollableContent.TodayTokens ?? 0) + 1 }, text);
+        popover.UpdateContent(scrollableContent with { Snapshot = scrollableContent.Snapshot with { CpuPercent = 42 } }, text);
         Check(popover.SessionScrollIndexForAcceptance == 4,
             "Live content refresh preserves the user's current session scroll offset.");
 

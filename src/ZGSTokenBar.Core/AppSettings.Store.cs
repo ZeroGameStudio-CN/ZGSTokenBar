@@ -115,93 +115,6 @@ public sealed partial class AppSettingsStore
         }
     }
 
-    public void SetAiGatewayBalanceEnabled(bool enabled)
-    {
-        EnsureWritable(SettingsPath, "Settings file is busy. Please retry.");
-        CredentialSupport.AtomicUpdate(SettingsPath, existing =>
-        {
-            var settings = ParseOrInitializeSettingsObject(existing);
-            settings["schemaVersion"] = AppSettings.CurrentSchemaVersion;
-            settings["enableAiGatewayBalance"] = enabled;
-            var pluginEnabled = settings["pluginEnabled"] as JsonObject ?? new JsonObject();
-            pluginEnabled["zgstokenbar.provider.ai-gateway"] = enabled;
-            settings["pluginEnabled"] = pluginEnabled;
-            var decisions = settings["pluginEnablementDecisions"] as JsonArray ?? [];
-            if (!decisions.Any(value =>
-                    value is JsonValue jsonValue
-                    && jsonValue.TryGetValue<string>(out var item)
-                    && string.Equals(item, "zgstokenbar.provider.ai-gateway", StringComparison.Ordinal)))
-            {
-                decisions.Add(JsonSerializer.SerializeToNode(
-                    "zgstokenbar.provider.ai-gateway",
-                    SettingsJsonContext.String));
-            }
-            settings["pluginEnablementDecisions"] = decisions;
-            return (settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), true);
-        });
-    }
-
-    public void SetSub2ApiPoolEnabled(bool enabled)
-    {
-        EnsureWritable(SettingsPath, "Settings file is busy. Please retry.");
-        CredentialSupport.AtomicUpdate(SettingsPath, existing =>
-        {
-            var settings = ParseOrInitializeSettingsObject(existing);
-            settings["schemaVersion"] = AppSettings.CurrentSchemaVersion;
-            settings["enableSub2ApiPool"] = enabled;
-            return (settings.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), true);
-        });
-    }
-
-    private static JsonObject ParseOrInitializeSettingsObject(string? existing)
-    {
-        if (existing is not null)
-        {
-            try
-            {
-                return JsonNode.Parse(existing) as JsonObject
-                    ?? throw new JsonException("Settings root must be an object.");
-            }
-            catch (JsonException exception)
-            {
-                throw new IOException("Settings file is invalid. Please repair it before changing this setting.", exception);
-            }
-        }
-
-        var defaults = new AppSettings();
-        defaults.Normalize();
-        return JsonSerializer.SerializeToNode(defaults, SettingsJsonContext.AppSettings) as JsonObject
-            ?? new JsonObject();
-    }
-
-    public bool IsAiGatewayBalanceEnabled()
-    {
-        try
-        {
-            if (!File.Exists(SettingsPath)) return false;
-            var settings = JsonNode.Parse(File.ReadAllText(SettingsPath)) as JsonObject;
-            return settings?["enableAiGatewayBalance"]?.GetValue<bool>() == true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    public bool IsSub2ApiPoolEnabled()
-    {
-        try
-        {
-            if (!File.Exists(SettingsPath)) return false;
-            var settings = JsonNode.Parse(File.ReadAllText(SettingsPath)) as JsonObject;
-            return settings?["enableSub2ApiPool"]?.GetValue<bool>() == true;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     public QuotaSnapshot? LoadCache(DateTimeOffset now)
     {
         try
@@ -215,7 +128,6 @@ public sealed partial class AppSettingsStore
 
             var freshCards = snapshot.Cards
                 .Where(card => QuotaCoordinator.IsFresh(card.CapturedAt ?? snapshot.CapturedAt, now))
-                .Select(card => NormalizeCachedCard(card, now))
                 .ToArray();
             return snapshot with { Cards = freshCards };
         }
@@ -349,37 +261,6 @@ public sealed partial class AppSettingsStore
 
     private static bool HasUsableUsageData(UsageAccountSnapshot account) =>
         account.Windows.Any(window => window.UsedPercent is not null) || account.Credits is not null;
-
-    private static QuotaCard NormalizeCachedCard(QuotaCard card, DateTimeOffset now)
-    {
-        var normalized = card;
-        if (card.Balance is { } balance)
-        {
-            var status = AiGatewayBalancePolicy.EffectiveStatus(balance, now);
-            if (status != balance.Status) normalized = normalized with { Balance = balance with { Status = status } };
-        }
-        if (normalized.Sub2ApiPool is { } pool)
-        {
-            var status = Sub2ApiPoolPolicy.EffectiveStatus(pool, now);
-            if (status != pool.Status) normalized = normalized with { Sub2ApiPool = pool with { Status = status } };
-        }
-        if (normalized.Sub2ApiUsage is { } usage)
-        {
-            var status = Sub2ApiUsagePolicy.EffectiveStatus(usage, now);
-            if (status != usage.Status) normalized = normalized with { Sub2ApiUsage = usage with { Status = status } };
-        }
-        if (normalized.Sub2ApiQuota is { } quota)
-        {
-            var status = Sub2ApiQuotaPolicy.EffectiveStatus(quota, now);
-            if (status != quota.Status) normalized = normalized with { Sub2ApiQuota = quota with { Status = status } };
-        }
-        if (normalized.Sub2ApiAccountAvailability is { } availability)
-        {
-            var effective = Sub2ApiAccountAvailabilityPolicy.EffectiveAvailability(availability, now);
-            if (effective != availability) normalized = normalized with { Sub2ApiAccountAvailability = effective };
-        }
-        return normalized;
-    }
 
     public QuotaRateHistory LoadQuotaRateHistory(DateTimeOffset now)
     {

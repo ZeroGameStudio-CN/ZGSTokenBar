@@ -557,11 +557,6 @@ internal sealed partial class SystemUsagePopoverForm
     private static string FormatRateBreakdownTooltip(ProviderOutputRateShare share, int providerCount) =>
         $"{share.DisplayName} · {FormatSharePercent(share.SharePercent, providerCount)} · {share.Measured.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} tok/s";
 
-    private static string FormatCompactRate(double rate) =>
-        rate >= 100
-            ? rate.ToString("0", System.Globalization.CultureInfo.InvariantCulture)
-            : rate.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
-
     internal static IReadOnlyList<(ProviderOutputRateShare Share, RectangleF Rect)> LayoutRateBreakdownBar(
         RectangleF barBounds,
         IReadOnlyList<ProviderOutputRateShare> shares)

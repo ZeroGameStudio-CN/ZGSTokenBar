@@ -41,7 +41,6 @@ internal partial class Program
             now,
             pace,
             false,
-            null,
             new CodexQuotaTokenSummary(
                 card.Key,
                 "7d",
@@ -193,7 +192,7 @@ internal partial class Program
             graphics.DrawLine(guide, bounds.Left, bounds.Top + bounds.Height / 2, bounds.Right, bounds.Top + bounds.Height / 2);
             var card = new MiniCardContribution("card.router", MiniAreaIds.Router, "router", ContributionKind.Metric, 0, "Router", "router.icon", "accent.router",
                 [new("router.state", new("text", Text: states[index].State), states[index].State), new("router.queued", new("integer", Integer: states[index].Queued))]);
-            RouterCardRenderer.Draw(graphics, bounds, card, badgeFont, collapsed: true);
+            RouterCardRenderer.Draw(graphics, bounds, card);
         }
 
         var path = Path.Combine(outputDirectory, "router-glyph-states-4x.png");
@@ -427,368 +426,12 @@ internal partial class Program
         }
 
         var aiGatewayNow = DateTimeOffset.Parse("2026-08-14T15:00:00+08:00");
-        var aiGatewayCard = new QuotaCard(
-            "ai-gateway.balance",
-            ProviderKind.AiGateway,
-            "AI 网关",
-            null,
-            "#8b5cf6",
-            true,
-            [new QuotaWindow("AI", null, null, TimeSpan.Zero)])
-        {
-            CapturedAt = aiGatewayNow,
-            IsService = true,
-            Balance = new AiGatewayBalance(
-                AiGatewayBalanceStatus.Available,
-                "CNY",
-                42.36m,
-                42.36m,
-                0m,
-                aiGatewayNow),
-        };
-        var aiGatewayUsage = new AiGatewayUsageSummary(
-            "CNY",
-            AiGatewayBalanceStatus.Available,
-            new AiGatewayUsagePeriod(8, 7_000, 1_500, 8_500, 5_600, 1_400, 0, 80m, 0.0043m),
-            new AiGatewayUsagePeriod(91, 120_000, 24_000, 144_000, 98_000, 20_000, 2_000, 83.05m, 0.0723m),
-            aiGatewayNow);
-        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
-        {
-            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
-            {
-                foreach (var collapsed in smoke ? new[] { false } : new[] { false, true })
-                {
-                    var settings = new AppSettings
-                    {
-                        Locale = locale,
-                        UseTaskbarRings = true,
-                        EnableAnimations = false,
-                        MiniAreaLayouts = collapsed
-                            ? new(StringComparer.Ordinal) { [MiniAreaIds.AiGateway] = new(true) }
-                            : new(StringComparer.Ordinal),
-                    };
-                    using var form = new BarForm(
-                        settings,
-                        new QuotaSnapshot(
-                            [aiGatewayCard],
-                            [new ProviderHealth(ProviderKind.AiGateway, true, "current", ProviderHealthCode.Current)],
-                            aiGatewayNow),
-                        renderOnly: true,
-                        renderDpi: dpi,
-                        activeProviders: new HashSet<ProviderKind> { ProviderKind.AiGateway });
-                    form.CreateControl();
-                    using var bitmap = new Bitmap(
-                        form.ClientSize.Width,
-                        form.ClientSize.Height,
-                        PixelFormat.Format32bppPArgb);
-                    form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
-                    var collapseSuffix = collapsed ? "-collapsed" : string.Empty;
-                    var path = Path.GetFullPath(Path.Combine(
-                        outputDirectory,
-                        $"taskbar-mini-ai-gateway-{locale}{collapseSuffix}-{dpi}dpi.png"));
-                    bitmap.Save(path, ImageFormat.Png);
-                    Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height} service=ai-gateway collapsed={collapsed}");
-                }
-            }
-        }
-
-        var sub2ApiCard = new QuotaCard(
-            "codex.sub2api",
-            ProviderKind.Codex,
-            "API · 5",
-            "API key",
-            "#10a37f",
-            true,
-            [new QuotaWindow("API", null, null, TimeSpan.Zero)])
-        {
-            CapturedAt = aiGatewayNow,
-            IsService = true,
-            ServiceCount = 5,
-            ServiceDisplayName = "sub2api",
-            Sub2ApiPool = new Sub2ApiPoolAvailability(
-                Sub2ApiPoolStatus.Available,
-                4,
-                12,
-                0,
-                0,
-                4,
-                4,
-                aiGatewayNow),
-            Sub2ApiUsage = new Sub2ApiUsageSummary(
-                Sub2ApiUsageStatus.Available,
-                19,
-                1200,
-                340,
-                0,
-                80,
-                1540,
-                2430,
-                120000,
-                34000,
-                0,
-                8000,
-                154000,
-                aiGatewayNow),
-            Sub2ApiQuota = new Sub2ApiQuotaSummary(
-                Sub2ApiQuotaStatus.Available,
-                5,
-                null,
-                null,
-                null,
-                5,
-                60,
-                3,
-                aiGatewayNow),
-            Sub2ApiAccountAvailability = new Sub2ApiAccountAvailabilitySummary(
-                Sub2ApiQuotaStatus.Available,
-                Sub2ApiAccountAvailabilityCoverage.Complete,
-                5,
-                5,
-                64,
-                3.2,
-                [
-                    new Sub2ApiAccountAvailabilityEntry(1, Sub2ApiAccountAvailabilityState.Available, 92),
-                    new Sub2ApiAccountAvailabilityEntry(2, Sub2ApiAccountAvailabilityState.Available, 77),
-                    new Sub2ApiAccountAvailabilityEntry(3, Sub2ApiAccountAvailabilityState.Available, 64),
-                    new Sub2ApiAccountAvailabilityEntry(4, Sub2ApiAccountAvailabilityState.Available, 51),
-                    new Sub2ApiAccountAvailabilityEntry(5, Sub2ApiAccountAvailabilityState.Available, 36),
-                ],
-                aiGatewayNow),
-        };
-        var partialSub2ApiCard = sub2ApiCard with
-        {
-            Sub2ApiAccountAvailability = new Sub2ApiAccountAvailabilitySummary(
-                Sub2ApiQuotaStatus.Available,
-                Sub2ApiAccountAvailabilityCoverage.Partial,
-                5,
-                4,
-                null,
-                null,
-                [
-                    new Sub2ApiAccountAvailabilityEntry(1, Sub2ApiAccountAvailabilityState.Available, 92),
-                    new Sub2ApiAccountAvailabilityEntry(2, Sub2ApiAccountAvailabilityState.Available, 77),
-                    new Sub2ApiAccountAvailabilityEntry(3, Sub2ApiAccountAvailabilityState.Available, 64),
-                    new Sub2ApiAccountAvailabilityEntry(4, Sub2ApiAccountAvailabilityState.Available, 51),
-                    new Sub2ApiAccountAvailabilityEntry(5, Sub2ApiAccountAvailabilityState.Unavailable, null),
-                ],
-                aiGatewayNow),
-        };
-        var knownNoneSub2ApiCard = sub2ApiCard with
-        {
-            Sub2ApiAccountAvailability = new Sub2ApiAccountAvailabilitySummary(
-                Sub2ApiQuotaStatus.Available,
-                Sub2ApiAccountAvailabilityCoverage.None,
-                5,
-                0,
-                null,
-                null,
-                [
-                    new Sub2ApiAccountAvailabilityEntry(1, Sub2ApiAccountAvailabilityState.Unavailable, null),
-                    new Sub2ApiAccountAvailabilityEntry(2, Sub2ApiAccountAvailabilityState.Unavailable, null),
-                    new Sub2ApiAccountAvailabilityEntry(3, Sub2ApiAccountAvailabilityState.Unavailable, null),
-                    new Sub2ApiAccountAvailabilityEntry(4, Sub2ApiAccountAvailabilityState.Unavailable, null),
-                    new Sub2ApiAccountAvailabilityEntry(5, Sub2ApiAccountAvailabilityState.Unavailable, null),
-                ],
-                aiGatewayNow),
-        };
-        var unavailableSub2ApiCard = sub2ApiCard with
-        {
-            Sub2ApiAccountAvailability = new Sub2ApiAccountAvailabilitySummary(
-                Sub2ApiQuotaStatus.Unavailable,
-                Sub2ApiAccountAvailabilityCoverage.None,
-                null,
-                null,
-                null,
-                null,
-                null,
-                null),
-            Sub2ApiQuota = null,
-            Sub2ApiUsage = null,
-            Sub2ApiPool = null,
-        };
-        var legacySub2ApiCard = sub2ApiCard with { Sub2ApiAccountAvailability = null };
-        var genericApiCard = new QuotaCard(
-            "codex.generic-api",
-            ProviderKind.Codex,
-            "API · 1",
-            "API key",
-            "#10a37f",
-            true,
-            [new QuotaWindow("API", null, null, TimeSpan.Zero)])
-        {
-            CapturedAt = aiGatewayNow,
-            IsService = true,
-            ServiceCount = 1,
-            ServiceDisplayName = "other-api",
-        };
-        void RenderSub2ApiMiniScenarios()
-        {
-            var scenarios = new[]
-            {
-                (Name: "complete", Card: sub2ApiCard),
-                (Name: "partial", Card: partialSub2ApiCard),
-                (Name: "known-none", Card: knownNoneSub2ApiCard),
-                (Name: "unavailable", Card: unavailableSub2ApiCard),
-                (Name: "legacy-complete", Card: legacySub2ApiCard),
-                (Name: "generic-api", Card: genericApiCard),
-            };
-            foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
-            {
-                foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 144, 192 })
-                {
-                    foreach (var scenario in smoke ? scenarios.Take(1) : scenarios)
-                    {
-                        using var form = new BarForm(
-                            new AppSettings
-                            {
-                                Locale = locale,
-                                EnableAnimations = false,
-                            },
-                            new QuotaSnapshot(
-                                [scenario.Card],
-                                [new ProviderHealth(ProviderKind.Codex, true, "synthetic", ProviderHealthCode.Current)],
-                                aiGatewayNow),
-                            renderOnly: true,
-                            renderDpi: dpi,
-                            activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex });
-                        form.CreateControl();
-                        using var bitmap = new Bitmap(
-                            form.ClientSize.Width,
-                            form.ClientSize.Height,
-                            PixelFormat.Format32bppPArgb);
-                        form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
-                        var path = Path.GetFullPath(Path.Combine(
-                            outputDirectory,
-                            $"taskbar-mini-sub2api-{scenario.Name}-{locale}-{dpi}dpi.png"));
-                        bitmap.Save(path, ImageFormat.Png);
-                        Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height} service={scenario.Name}");
-                    }
-                }
-            }
-        }
-        RenderSub2ApiMiniScenarios();
-        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
-        {
-            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
-            {
-                using var form = new BarForm(
-                    new AppSettings
-                    {
-                        Locale = locale,
-                        EnableAnimations = false,
-                    },
-                    new QuotaSnapshot(
-                        [sub2ApiCard],
-                        [new ProviderHealth(ProviderKind.Codex, false, "API service", ProviderHealthCode.Unavailable)],
-                        aiGatewayNow),
-                    renderOnly: true,
-                    renderDpi: dpi,
-                    activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex });
-                form.CreateControl();
-                using var bitmap = new Bitmap(
-                    form.ClientSize.Width,
-                    form.ClientSize.Height,
-                    PixelFormat.Format32bppPArgb);
-                form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
-                var path = Path.GetFullPath(Path.Combine(
-                    outputDirectory,
-                    $"taskbar-mini-sub2api-{locale}-{dpi}dpi.png"));
-                bitmap.Save(path, ImageFormat.Png);
-                Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height} service=sub2api availability=64 pool=4/12");
-            }
-        }
-
-        var stackedSub2ApiSnapshot = new QuotaSnapshot(
-            [
-                new QuotaCard(
-                    "codex.plus",
-                    ProviderKind.Codex,
-                    "Codex · 1",
-                    "plus",
-                    "#10a37f",
-                    true,
-                    [new QuotaWindow("7d", 31, aiGatewayNow.AddDays(4), TimeSpan.FromDays(7))]),
-                sub2ApiCard,
-            ],
-            [new ProviderHealth(ProviderKind.Codex, true, "current", ProviderHealthCode.Current)],
-            aiGatewayNow);
-        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
-        {
-            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
-            {
-                using var form = new BarForm(
-                    new AppSettings
-                    {
-                        Locale = locale,
-                        EnableAnimations = false,
-                    },
-                    stackedSub2ApiSnapshot,
-                    renderOnly: true,
-                    renderDpi: dpi,
-                    activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex });
-                form.CreateControl();
-                using var bitmap = new Bitmap(
-                    form.ClientSize.Width,
-                    form.ClientSize.Height,
-                    PixelFormat.Format32bppPArgb);
-                form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
-                var path = Path.GetFullPath(Path.Combine(
-                    outputDirectory,
-                    $"taskbar-mini-sub2api-stacked-{locale}-{dpi}dpi.png"));
-                bitmap.Save(path, ImageFormat.Png);
-                Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height} service=sub2api-stacked availability=64 pool=4/12");
-            }
-        }
-
-        using (var sub2ApiLogo = LoadNativeAsset("ZGSTokenBar.App.Assets.openai-official-ios-icon.png"))
-        using (var sub2ApiResetClock = LoadNativeAsset("ZGSTokenBar.App.Assets.fluent-clock-20-regular.png"))
-        {
-            var popoverScenarios = new[]
-            {
-                (Name: "complete", Card: sub2ApiCard),
-                (Name: "partial", Card: partialSub2ApiCard),
-                (Name: "known-none", Card: knownNoneSub2ApiCard),
-                (Name: "unavailable", Card: unavailableSub2ApiCard),
-                (Name: "legacy-complete", Card: legacySub2ApiCard),
-                (Name: "generic-api", Card: genericApiCard),
-            };
-            foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
-            {
-                foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 144, 192 })
-                {
-                    foreach (var scenario in smoke ? popoverScenarios.Take(1) : popoverScenarios)
-                    {
-                        using var popover = new QuotaPopoverForm();
-                        using var bitmap = popover.RenderForTest(
-                            new QuotaPopoverContent(
-                                scenario.Card,
-                                scenario.Card.Windows.Single(),
-                                null,
-                                aiGatewayNow,
-                                null,
-                                false),
-                            NativeText.For(locale),
-                            sub2ApiLogo,
-                            sub2ApiResetClock,
-                            dpi,
-                            aiGatewayNow);
-                        var path = Path.GetFullPath(Path.Combine(
-                            outputDirectory,
-                            $"taskbar-mini-sub2api-popover-{scenario.Name}-{locale}-{dpi}dpi.png"));
-                        bitmap.Save(path, ImageFormat.Png);
-                        Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height} service={scenario.Name}");
-                    }
-                }
-            }
-        }
-
         var collapsedProvidersSnapshot = TaskbarMiniCaptureSnapshot(includeClaude: true);
         var allCollapsedProvidersSnapshot = new QuotaSnapshot(
-            collapsedProvidersSnapshot.Cards.Append(aiGatewayCard).ToArray(),
+            collapsedProvidersSnapshot.Cards,
             [
                 new ProviderHealth(ProviderKind.Claude, true, "current", ProviderHealthCode.Current),
                 new ProviderHealth(ProviderKind.Codex, true, "current", ProviderHealthCode.Current),
-                new ProviderHealth(ProviderKind.AiGateway, true, "current", ProviderHealthCode.Current),
             ],
             aiGatewayNow);
         foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
@@ -925,78 +568,6 @@ internal partial class Program
             }
         }
 
-        using (var aiGatewayLogo = LoadNativeAsset("ZGSTokenBar.App.Assets.deepseek-whale-icon.png"))
-        using (var aiGatewayResetClock = LoadNativeAsset("ZGSTokenBar.App.Assets.fluent-clock-20-regular.png"))
-        {
-            foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
-            {
-                using var popover = new QuotaPopoverForm();
-                using var bitmap = popover.RenderForTest(
-                    new QuotaPopoverContent(
-                        aiGatewayCard,
-                        aiGatewayCard.Windows.Single(),
-                        null,
-                        aiGatewayNow,
-                        null,
-                        false,
-                        aiGatewayUsage),
-                    NativeText.For(locale),
-                    aiGatewayLogo,
-                    aiGatewayResetClock,
-                    96,
-                    aiGatewayNow);
-                var path = Path.GetFullPath(Path.Combine(
-                    outputDirectory,
-                    $"taskbar-mini-ai-gateway-popover-{locale}-96dpi.png"));
-                bitmap.Save(path, ImageFormat.Png);
-                Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height} service=ai-gateway-popover");
-            }
-        }
-
-        var accountCard = TaskbarMiniCaptureSnapshot(false).Cards[0] with
-        {
-            AccountHint = "c***t@example.test",
-        };
-        var quotas = new[]
-        {
-            new CodexAccountQuota(
-                "account-current",
-                [
-                    new QuotaWindow("5h", 12, DateTimeOffset.UtcNow.AddHours(2), TimeSpan.FromHours(5)),
-                    new QuotaWindow("7d", 70, DateTimeOffset.UtcNow.AddDays(4), TimeSpan.FromDays(7)),
-                ]),
-            new CodexAccountQuota(
-                "account-second",
-                [new QuotaWindow("5h", 45, DateTimeOffset.UtcNow.AddHours(2), TimeSpan.FromHours(5))]),
-            new CodexAccountQuota(
-                "account-plus",
-                [new QuotaWindow("7d", 2, DateTimeOffset.UtcNow.AddDays(4), TimeSpan.FromDays(7))]),
-            new CodexAccountQuota(
-                "account-plus-second",
-                [new QuotaWindow("7d", 81, DateTimeOffset.UtcNow.AddDays(4), TimeSpan.FromDays(7))]),
-            new CodexAccountQuota(
-                "account-free",
-                [new QuotaWindow("30d", 0, DateTimeOffset.UtcNow.AddDays(20), TimeSpan.FromDays(30))]),
-        };
-        foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
-        {
-            foreach (var dpi in smoke ? new[] { 192 } : new[] { 96, 192 })
-            {
-                using var accountPopover = new CodexAccountsPopoverForm();
-                using var accountBitmap = accountPopover.RenderForTest(
-                    codexAccounts,
-                    accountCard,
-                    NativeText.For(locale),
-                    QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette),
-                    dpi,
-                    quotas);
-                var accountPath = Path.GetFullPath(Path.Combine(
-                    outputDirectory,
-                    $"taskbar-mini-codex-accounts-popover-{locale}-{dpi}dpi.png"));
-                accountBitmap.Save(accountPath, ImageFormat.Png);
-                Console.WriteLine($"{accountPath} {accountBitmap.Width}x{accountBitmap.Height}");
-            }
-        }
 
         foreach (var locale in smoke ? new[] { "zh-CN" } : new[] { "en", "zh-CN" })
         {
@@ -1130,7 +701,6 @@ internal partial class Program
                 now,
                 stablePace,
                 false,
-                null,
                 new CodexQuotaTokenSummary(
                     card.Key,
                     "7d",
@@ -1151,7 +721,6 @@ internal partial class Program
                 now,
                 midCyclePace,
                 false,
-                null,
                 new CodexQuotaTokenSummary(
                     midCycleCard.Key,
                     "7d",
@@ -1232,33 +801,6 @@ internal partial class Program
                     Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height}");
                 }
 
-                var tokenUsage = new CodexTokenUsageSummary(
-                    12_345_678,
-                    172_600_000_000,
-                    2_179,
-                    now,
-                    337_671_064,
-                    332_691_712,
-                    12_000_000,
-                    11_400_000,
-                    TodaySpend: new CodexSpendPeriod(
-                        12_000_000,
-                        11_400_000,
-                        345_678,
-                        0,
-                        0,
-                        12_345_678,
-                        0,
-                        11.48m),
-                    Last30DaysSpend: new CodexSpendPeriod(
-                        168_000_000_000,
-                        164_000_000_000,
-                        4_600_000_000,
-                        0,
-                        0,
-                        172_500_000_000,
-                        100_000_000,
-                        152.73m));
                 using var systemPopover = new SystemUsagePopoverForm();
                 using var systemBitmap = systemPopover.RenderForTest(
                     new SystemUsagePopoverContent(systemUsage, false),

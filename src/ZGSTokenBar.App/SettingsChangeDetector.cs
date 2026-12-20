@@ -27,7 +27,6 @@ internal static class SettingsChangeDetector
             && previous.EnableAnimations == next.EnableAnimations
             && previous.EmbedInTaskbar == next.EmbedInTaskbar
             && previous.EnableAiGatewayBalance == next.EnableAiGatewayBalance
-            && previous.EnableSub2ApiPool == next.EnableSub2ApiPool
             && PluginEnabledEqual(previous.PluginEnabled, next.PluginEnabled)
             && MiniAreaLayoutsEqual(previous.MiniAreaLayouts, next.MiniAreaLayouts)
             && previous.MiniAreaOrder.SequenceEqual(next.MiniAreaOrder, StringComparer.Ordinal)

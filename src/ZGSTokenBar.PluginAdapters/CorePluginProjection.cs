@@ -17,29 +17,18 @@ public static class CorePluginProjection
     {
         var cards = result.Cards.Take(64).Select((card, index) =>
         {
-            var windowLimit = card.Balance is null ? 8 : 7;
             var summary = card.Windows
-                .Take(windowLimit)
+                .Take(8)
                 .Select(window => new ContributionSummaryItem(
                     StableKey(window.Label, "quota.window"),
                     new ContributionValue("percent", Number: window.UsedPercent),
                     window.ResetsAt is null ? null : "resets"))
                 .ToList();
-            if (card.Balance is { } balance)
-            {
-                summary.Insert(0, new(
-                    "balance.total",
-                    new ContributionValue(
-                        "currency",
-                        Text: TruncateDisplayText(balance.Currency),
-                        Decimal: balance.TotalBalance),
-                    balance.Status.ToString().ToLowerInvariant()));
-            }
             return new MiniCardContribution(
                 $"card.{StableToken(card.Key, index)}",
                 pluginId,
                 groupId,
-                card.Balance is null ? ContributionKind.Quota : ContributionKind.Balance,
+                ContributionKind.Quota,
                 index,
                 StableKey(card.Label, "provider.title"),
                 iconKey,

@@ -383,12 +383,15 @@ internal sealed class UsageBoardForm : Form, IPluginPopoverContent
         BackColor = Palette.For(_theme.Light).Canvas;
     }
 
-    private static void DrawLabel(Graphics graphics, string value, Font font, Brush brush, float x, float y, float width, float height) =>
-        graphics.DrawString(value, font, brush, new RectangleF(x, y, width, height), new StringFormat
+    private static void DrawLabel(Graphics graphics, string value, Font font, Brush brush, float x, float y, float width, float height)
+    {
+        using var format = new StringFormat
         {
             Trimming = StringTrimming.EllipsisCharacter,
             FormatFlags = StringFormatFlags.NoWrap,
-        });
+        };
+        graphics.DrawString(value, font, brush, new RectangleF(x, y, width, height), format);
+    }
 
     private void ApplySize()
     {

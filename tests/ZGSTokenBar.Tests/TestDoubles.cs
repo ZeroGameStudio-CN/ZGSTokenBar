@@ -6,32 +6,22 @@ using System.Text.Json;
 using ZGSTokenBar.Core;
 using ZGSTokenBar.PluginSdk;
 
-sealed class MemoryAiGatewayConnectionStore : IAiGatewayConnectionStore
-{
-    private AiGatewayConnection? _connection;
-
-    public MemoryAiGatewayConnectionStore(AiGatewayConnection? connection) => _connection = connection;
-    public AiGatewayConnection? Read() => _connection;
-    public void Write(AiGatewayConnection connection) => _connection = connection;
-    public void Delete() => _connection = null;
-}
-
-sealed class MemorySub2ApiPoolConnectionStore : ISub2ApiPoolConnectionStore
-{
-    private Sub2ApiPoolConnection? _connection;
-
-    public MemorySub2ApiPoolConnectionStore(Sub2ApiPoolConnection? connection) => _connection = connection;
-    public Sub2ApiPoolConnection? Read() => _connection;
-    public void Write(Sub2ApiPoolConnection connection) => _connection = connection;
-    public void Delete() => _connection = null;
-}
-
 sealed class RecordingHandler(Func<HttpRequestMessage, HttpResponseMessage> responseFactory) : HttpMessageHandler
 {
     protected override Task<HttpResponseMessage> SendAsync(
         HttpRequestMessage request,
         CancellationToken cancellationToken) =>
         Task.FromResult(responseFactory(request));
+}
+
+sealed class GrokRefreshTransport(string? responseBody, int statusCode = 200) : IUsageTransport
+{
+    public List<UsageHttpRequest> Requests { get; } = [];
+    public Task<UsageHttpResult> SendAsync(UsageHttpRequest request, CancellationToken cancellationToken)
+    {
+        Requests.Add(request);
+        return Task.FromResult(new UsageHttpResult(statusCode, responseBody, null));
+    }
 }
 
 sealed class AsyncRecordingHandler(

@@ -7,16 +7,6 @@ namespace ZGSTokenBar.App;
 
 internal sealed partial class BarForm : Form
 {
-    private const float TaskbarControlIconSize = 12f;
-    private const float MiniResetGlyphSize = 9f;
-    private const double SnapshotPulseAnimationMs = 560;
-    private const float HoverAnimationStep = .32f;
-    private static readonly HoverTarget[] AnimatedHoverTargets =
-        [
-            HoverTarget.QuotaWindow,
-            HoverTarget.SystemUsage,
-            HoverTarget.CodexAccounts,
-        ];
     private const int VkEscape = 0x001B;
     private const int ToolWindowStyle = 0x00000080;
     private const int NoActivateStyle = 0x08000000;
@@ -29,24 +19,6 @@ internal sealed partial class BarForm : Form
     private const uint WinEventSkipOwnProcess = 0x0002;
     private static readonly int TaskbarCreatedMessage =
         unchecked((int)RegisterWindowMessage("TaskbarCreated"));
-    private readonly Font _titleFont = new("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font _subtitleFont = new("Segoe UI", 9f, FontStyle.Regular, GraphicsUnit.Pixel);
-    private readonly Font _cardTitleFont = new("Segoe UI", 10.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font _badgeFont = new("Cascadia Mono", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font _rowFont = new("Cascadia Mono", 9f, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font _resetFont = new("Cascadia Mono", 8f, FontStyle.Regular, GraphicsUnit.Pixel);
-    private readonly Font _overflowFont = new("Segoe UI", 9f, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font _accountOrdinalFont = new("Cascadia Mono", 8f, FontStyle.Bold, GraphicsUnit.Pixel);
-    private readonly Font _systemIconFont = CreateSystemIconFont();
-    private readonly Font _miniSystemIconFont = CreateSystemIconFont(MiniResetGlyphSize);
-    private readonly Font _taskbarControlIconFont = CreateSystemIconFont(TaskbarControlIconSize);
-    private readonly AlignedStringFormats _textFormats = new();
-    private readonly StringFormat _systemIconFormat = new()
-    {
-        Alignment = StringAlignment.Center,
-        LineAlignment = StringAlignment.Center,
-        FormatFlags = StringFormatFlags.NoWrap,
-    };
     private readonly Image _claudeLogo = LoadEmbeddedImage("ZGSTokenBar.App.Assets.claude-icon-rounded.png");
     private readonly Image _openAiLogo = LoadEmbeddedImage("ZGSTokenBar.App.Assets.openai-official-ios-icon.png");
     private readonly Image _deepSeekLogo = LoadEmbeddedImage("ZGSTokenBar.App.Assets.deepseek-whale-icon.png");
@@ -59,10 +31,7 @@ internal sealed partial class BarForm : Form
     private readonly List<(RectangleF Bounds, QuotaCard Card)> _cardBounds = [];
     private readonly List<MiniQuotaTarget> _taskbarWindowBounds = [];
     private readonly List<(RectangleF Bounds, PluginMiniCardView Card)> _taskbarPluginBounds = [];
-    private readonly List<(RectangleF Bounds, QuotaCard Card)> _taskbarCodexAccountBounds = [];
     private readonly HashSet<string> _taskbarRenderFailureAreaIds = new(StringComparer.Ordinal);
-    private readonly Dictionary<HoverTarget, float> _hoverProgress = [];
-    private HashSet<string> _animatedWindowKeys = new(StringComparer.Ordinal);
     private QuotaSnapshot _snapshot;
     private HashSet<ProviderKind> _activeProviders;
     private PluginMiniCardView[] _pluginMiniCards = [];
@@ -91,7 +60,6 @@ internal sealed partial class BarForm : Form
     private RectangleF SystemUsageAnchorBounds => _systemAnchorIsLive ? _liveMetricsBounds : _systemUsageBounds;
     private HoverTarget _hoverTarget;
     private bool _refreshing;
-    private bool _snapshotAnimating;
     private bool _taskbarDocked;
     internal event EventHandler? OverviewRequested;
     private bool _animationsEnabled;
@@ -102,8 +70,6 @@ internal sealed partial class BarForm : Form
     private readonly Func<string, Exception?>? _renderFaultForAcceptance;
     private readonly object _topologyCaptureSync = new();
     private float _scale = 1;
-    private float _refreshRotation;
-    private DateTime _snapshotAnimationStarted;
     private DateTime _lastDragClickAt;
     private DateTime _suppressClickUntil;
     private Point _lastDragClickPosition;
@@ -135,12 +101,10 @@ internal sealed partial class BarForm : Form
     private bool _popoverEscapeWasDown;
     private DateTime? _popoverLeaveStarted;
     private MiniQuotaTarget? _hoverQuotaTarget;
-    private (RectangleF Bounds, QuotaCard Card)? _hoverCodexAccountTarget;
     private (RectangleF Bounds, PluginMiniCardView Card)? _hoverPluginTarget;
     private bool _hoverSystemUsage;
     private string? _popoverTargetId;
     private QuotaPopoverForm? _quotaPopover;
-    private CodexAccountsPopoverForm? _codexAccountsPopover;
     private TaskbarHintPopoverForm? _hintPopover;
     private SystemUsagePopoverForm? _systemUsagePopover;
     private IReadOnlyDictionary<string, QuotaPaceEstimate> _quotaPaceEstimates =
@@ -148,7 +112,6 @@ internal sealed partial class BarForm : Form
     private IReadOnlyDictionary<string, CodexQuotaTokenSummary> _codexQuotaTokenSummaries =
         new Dictionary<string, CodexQuotaTokenSummary>(StringComparer.Ordinal);
     private CodexTokenUsageSummary? _codexTokenUsage;
-    private AiGatewayUsageSummary? _aiGatewayUsage;
     private ExternalProviderTokenSummary? _externalProviderTokens;
     private IReadOnlyList<CodexConversationTurn> _externalConversations = [];
     private SystemUsageSnapshot _systemUsage = new(
@@ -322,17 +285,33 @@ internal sealed partial class BarForm : Form
         QuotaSnapshot snapshot,
         IReadOnlyDictionary<string, QuotaPaceEstimate>? quotaPaceEstimates = null)
     {
-        var previous = _snapshot;
         _snapshot = snapshot;
         if (quotaPaceEstimates is not null) _quotaPaceEstimates = quotaPaceEstimates;
-        StartSnapshotAnimation(previous, snapshot);
         ApplySnapshotLayout();
         RefreshQuotaPopover();
-        RefreshCodexAccountsPopover();
         RefreshPluginHintContent();
         RefreshCodexStrategy();
         Invalidate();
     }
+
+    private void AdvanceAnimation()
+    {
+        Invalidate();
+        if (_pendingCollapseLayout && !_glassMotion.IsAnimating)
+        {
+            _pendingCollapseLayout = false;
+            ApplySnapshotLayout();
+            Invalidate();
+        }
+        if (!_glassMotion.IsAnimating) _animationTimer.Stop();
+    }
+
+    private void EnsureAnimationTimer()
+    {
+        if (_animationsEnabled && !_animationTimer.Enabled) _animationTimer.Start();
+    }
+
+    private static string WindowKey(string cardKey, string windowLabel) => $"{cardKey}\0{windowLabel}";
 
     public void SetActiveProviders(IReadOnlySet<ProviderKind> providers)
     {
@@ -348,7 +327,6 @@ internal sealed partial class BarForm : Form
     {
         _codexAccounts = accounts.ToArray();
         ApplySnapshotLayout();
-        RefreshCodexAccountsPopover();
         RefreshCodexStrategy();
         Invalidate();
     }
@@ -480,12 +458,6 @@ internal sealed partial class BarForm : Form
     internal string? DisplayedRouterState => _pluginMiniCards.FirstOrDefault(card => card.PluginId == MiniAreaIds.Router)
         ?.Card.Summary.FirstOrDefault(item => item.LabelKey == "router.state")?.Status;
 
-    public void SetAiGatewayUsage(AiGatewayUsageSummary? summary)
-    {
-        _aiGatewayUsage = summary;
-        Invalidate();
-    }
-
     public void SetLiveOutputRate(LiveOutputRate rate)
     {
         var first = _systemUsage.OutputRateCapturedAt is null;
@@ -507,8 +479,6 @@ internal sealed partial class BarForm : Form
         return new(snapshot, pinned, _systemAnchorIsLive)
         {
             Conversations = _systemAnchorIsLive ? LiveConversationRows(snapshot) : null,
-            TodayTokens = aggregated?.TodayTokens,
-            HourlyTokens = _systemAnchorIsLive ? HourlyTokens(now) : null,
             Cache = cache,
             Activity = aggregated?.Activity,
             ProviderBreakdown = aggregated?.Breakdown is { HasAnyTokens: true } breakdown ? breakdown : null,
@@ -533,22 +503,6 @@ internal sealed partial class BarForm : Form
         return result;
     }
 
-    private (DateTimeOffset Hour, CodexTokenUsageSummary? Usage, long[] Buckets)? _hourlyTokensCache;
-
-    /// <summary>
-    /// Tokens per local hour for the last 24 hours from the retained Codex turns (input + output),
-    /// oldest first. Cached per hour and turn count, so hover refreshes cost nothing.
-    /// </summary>
-    private long[] HourlyTokens(DateTimeOffset now)
-    {
-        var hour = new DateTimeOffset(now.Year, now.Month, now.Day, now.Hour, 0, 0, now.Offset);
-        if (_hourlyTokensCache is { } cached && cached.Hour == hour && ReferenceEquals(cached.Usage, _codexTokenUsage))
-            return cached.Buckets;
-        var buckets = BucketHourlyTokens(_codexTokenUsage?.ConversationTurns ?? [], hour);
-        _hourlyTokensCache = (hour, _codexTokenUsage, buckets);
-        return buckets;
-    }
-
     /// <summary>Today's prompt-cache read/write (ledger read, retained turns' writes) and hit rates.</summary>
     internal static TokenCacheStats CacheStats(CodexTokenUsageSummary usage, DateTimeOffset now)
     {
@@ -560,20 +514,6 @@ internal sealed partial class BarForm : Form
             write = (write ?? 0) + Math.Max(0, tokens);
         }
         return new TokenCacheStats(usage.TodayCachedInputTokens, write, usage.TodayCacheHitPercent, usage.TotalCacheHitPercent);
-    }
-
-    internal static long[] BucketHourlyTokens(IReadOnlyList<CodexConversationTurn> turns, DateTimeOffset currentHour)
-    {
-        var buckets = new long[24];
-        var start = currentHour.AddHours(-23);
-        foreach (var turn in turns)
-        {
-            if (turn.ObservedAt < start || turn.ObservedAt >= currentHour.AddHours(1)) continue;
-            var index = (int)Math.Floor((turn.ObservedAt - start).TotalHours);
-            if (index is < 0 or > 23) continue;
-            buckets[index] += Math.Max(0, turn.OutputTokens) + Math.Max(0, turn.InputTokens ?? 0);
-        }
-        return buckets;
     }
 
     /// <summary>Codex and external tool conversations joined with live output rates and taskbar quota identity.</summary>
@@ -672,12 +612,6 @@ internal sealed partial class BarForm : Form
     {
         if (_refreshing == refreshing) return;
         _refreshing = refreshing;
-        if (refreshing && _animationsEnabled) EnsureAnimationTimer();
-        else if (!refreshing)
-        {
-            _refreshRotation = 0;
-            if (!_snapshotAnimating && !_glassMotion.IsAnimating) _animationTimer.Stop();
-        }
         Invalidate();
     }
 
@@ -739,13 +673,9 @@ internal sealed partial class BarForm : Form
         _animationsEnabled = settings.EnableAnimations && SystemInformation.IsMenuAnimationEnabled;
         if (!_animationsEnabled)
         {
-            _snapshotAnimating = false;
-            _animatedWindowKeys.Clear();
-            _hoverProgress.Clear();
             _glassMotion.Reset();
             _pendingCollapseLayout = false;
             _animationTimer.Stop();
-            _refreshRotation = 0;
         }
         ApplySnapshotLayout();
         RepositionPopovers();
@@ -825,7 +755,6 @@ internal sealed partial class BarForm : Form
             _hoverCaptureTimer?.Dispose();
             _hoverCaptureTimer = null;
             _quotaPopover?.Dispose();
-            _codexAccountsPopover?.Dispose();
             _codexStrategyPopover?.Dispose();
             _hintPopover?.Dispose();
             _systemUsagePopover?.Dispose();
@@ -834,19 +763,6 @@ internal sealed partial class BarForm : Form
             _glassBitmap?.Dispose();
             _glassBitmap = null;
             foreach (var icon in _glassIcons.Values) icon?.Dispose();
-            _titleFont.Dispose();
-            _subtitleFont.Dispose();
-            _cardTitleFont.Dispose();
-            _badgeFont.Dispose();
-            _rowFont.Dispose();
-            _resetFont.Dispose();
-            _overflowFont.Dispose();
-            _accountOrdinalFont.Dispose();
-            _systemIconFont.Dispose();
-            _miniSystemIconFont.Dispose();
-            _taskbarControlIconFont.Dispose();
-            _textFormats.Dispose();
-            _systemIconFormat.Dispose();
             _claudeLogo.Dispose();
             _openAiLogo.Dispose();
             _deepSeekLogo.Dispose();
@@ -898,12 +814,6 @@ internal sealed partial class BarForm : Form
 
     private sealed record MiniAreaDefinition(string AreaId, string Title, int DefaultWidth);
 
-    private readonly record struct TaskbarHitTargetCounts(
-        int Cards,
-        int Windows,
-        int Plugins,
-        int CodexAccounts);
-
     private sealed record TaskbarMiniAreaContent(
         string AreaId,
         string Title,
@@ -922,7 +832,7 @@ internal sealed partial class BarForm : Form
         public static TaskbarMiniAreaContent ForPlugin(PluginMiniCardView plugin) => new(
             plugin.PluginId,
             plugin.Title,
-            plugin.PluginId == MiniAreaIds.Router ? RouterCardRenderer.Width : plugin.Card.Kind is ContributionKind.Balance or ContributionKind.Metric
+            plugin.PluginId == MiniAreaIds.Router ? 132 : plugin.Card.Kind is ContributionKind.Balance or ContributionKind.Metric
                 ? TaskbarMiniLayoutMath.ServiceCardWidth
                 : TaskbarMiniLayoutMath.CardWidth,
             null,
@@ -945,7 +855,6 @@ internal sealed partial class BarForm : Form
         None,
         Plugin,
         QuotaWindow,
-        CodexAccounts,
         SystemUsage,
     }
 }

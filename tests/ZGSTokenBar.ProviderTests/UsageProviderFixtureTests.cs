@@ -19,39 +19,12 @@ public static class UsageProviderFixtureTests
         VerifyUsageBoardCache();
         VerifyTransientRefreshRetention();
         ReviewFixTests.Run();
-        VerifyProjectionAndSvg();
+        VerifyProjection();
         VerifyGlassDock();
         VerifyRegistry().GetAwaiter().GetResult();
-        if (args is { Length: 1 }) WriteGallery(args[0]);
         Console.WriteLine("PASS usage provider fixtures");
         return 0;
     }
-
-    public static void WriteGallery(string directory)
-    {
-        Directory.CreateDirectory(directory);
-        File.WriteAllText(Path.Combine(directory, "usage-before.svg"), UsageBoardSvg.Before(true));
-        var board = SampleBoard();
-        File.WriteAllText(Path.Combine(directory, "usage-after-dark.svg"), UsageBoardSvg.Render(board, UsageThemes.Dark, false, true));
-        File.WriteAllText(Path.Combine(directory, "usage-after-light.svg"), UsageBoardSvg.Render(board, UsageThemes.Light, false, true));
-        File.WriteAllText(Path.Combine(directory, "usage-after-compact.svg"), UsageBoardSvg.Render(board, UsageThemes.Dark, true, true));
-        File.WriteAllText(Path.Combine(directory, "usage-taskbar-dark.svg"), UsageBoardSvg.Taskbar(board, UsageThemes.Dark, true));
-        File.WriteAllText(Path.Combine(directory, "usage-taskbar-light.svg"), UsageBoardSvg.Taskbar(board, UsageThemes.Light, true));
-        var dock = GlassDockLayout.Plan(GalleryRings());
-        File.WriteAllText(Path.Combine(directory, "glass-dock-dark.svg"), GlassDockSvg.Pill(dock, false, 85, true));
-        File.WriteAllText(Path.Combine(directory, "glass-dock-light.svg"), GlassDockSvg.Pill(dock, true, 85, false));
-        File.WriteAllText(Path.Combine(directory, "glass-dock-flyout.svg"), GlassDockSvg.Flyout(GlassDockComposer.Groups(GalleryRings(), DateTimeOffset.Parse("2026-11-10T12:00:00Z"), true), false, null));
-    }
-
-    private static GlassDockRing[] GalleryRings() =>
-    [
-        new(UsageProviderIds.Codex, "Codex", "账号1", 1, 16, DateTimeOffset.Parse("2026-11-10T14:14:00Z"), null, "#10a37f"),
-        new(UsageProviderIds.Codex, "Codex", "账号2", 2, 7, DateTimeOffset.Parse("2026-11-10T14:14:00Z"), null, "#10a37f"),
-        new(UsageProviderIds.Codex, "Codex", "账号3", 3, 5, DateTimeOffset.Parse("2026-11-10T14:14:00Z"), null, "#10a37f"),
-        new(UsageProviderIds.Claude, "Claude", "Claude", 0, 72, DateTimeOffset.Parse("2026-11-16T00:00:00Z"), null, "#d97757"),
-        new(UsageProviderIds.Grok, "Grok", "Grok", 0, 40, DateTimeOffset.Parse("2026-11-10T23:20:00Z"), null, "#111113"),
-        new("deepseek", "DeepSeek", "DeepSeek", 0, null, null, "¥23.5", "#1aa89a"),
-    ];
 
     private static void VerifyParsers()
     {
@@ -404,8 +377,6 @@ public static class UsageProviderFixtureTests
                 transport,
                 new MapUsageEnvironment(new Dictionary<string, string>()),
                 true), CancellationToken.None);
-            var rendered = UsageBoardSvg.Render(board, UsageThemes.Dark, false, true);
-            Check(!rendered.Contains(Secret, StringComparison.Ordinal), "svg omits the credential");
             Check(!Describe(board).Contains(Secret, StringComparison.Ordinal), "snapshot omits the credential");
             Check(board.Providers.Single(provider => provider.ProviderId == UsageProviderIds.Grok).Accounts[0].Windows[0].UsedPercent == 42, "engine parses grok");
             Check(transport.Calls.All(call => call.Method == "GET" && !call.Url.Contains(Secret, StringComparison.Ordinal)), "token stays out of the URL");
@@ -422,7 +393,7 @@ public static class UsageProviderFixtureTests
         }
     }
 
-    private static void VerifyProjectionAndSvg()
+    private static void VerifyProjection()
     {
         var now = DateTimeOffset.Parse("2026-11-10T00:00:00Z");
         var snapshot = new QuotaSnapshot(
@@ -444,9 +415,6 @@ public static class UsageProviderFixtureTests
         Check(projected.Any(provider => provider.ProviderId == UsageProviderIds.Claude), "claude projects onto the board");
         var merged = UsageProviderEngine.Merge(UsageBoard.Empty, projected);
         Check(merged.Providers[0].ProviderId == UsageProviderIds.Claude, "catalog order is stable");
-        var svg = UsageBoardSvg.Render(SampleBoard(), UsageThemes.Light, false, true);
-        Check(svg.Contains("Grok", StringComparison.Ordinal) && svg.Contains("58%", StringComparison.Ordinal), "mockup shows the reading");
-        Check(svg.Contains("#F4F6FB", StringComparison.Ordinal), "light canvas");
         Check(UsageBoardLayout.PreferCompact(SampleBoard()) == false, "small boards stay expanded");
         Check(UsageBoardLayout.Height(SampleBoard(), true) < UsageBoardLayout.Height(SampleBoard(), false), "compact is shorter");
         Check(ProviderCatalog.PersistentMiniIds.Contains(UsageProviderIds.Grok), "grok remains a persistent mini card");
@@ -486,10 +454,12 @@ public static class UsageProviderFixtureTests
 
     private static void VerifyGlassDock()
     {
-        var board = SampleBoard();
-        var rings = GlassDockComposer.FromBoard(board);
-        Check(rings.Count == 3, "board rings include every account");
-        Check(rings.Count(ring => ring.AccountNumber > 0) == 2, "multi-account provider badges each account");
+        GlassDockRing[] rings =
+        [
+            new(UsageProviderIds.Grok, "Grok", "ada@example.com", 1, 58, null, null, "#111113") { ProviderOrder = 30, StableId = "grok:ada" },
+            new(UsageProviderIds.Grok, "Grok", "work@example.com", 2, 30, null, null, "#111113") { ProviderOrder = 30, StableId = "grok:work" },
+            new(UsageProviderIds.Cursor, "Cursor", "Cursor", 0, 85, null, null, "#6366f1") { ProviderOrder = 50, StableId = "cursor:default" },
+        ];
         var plan = GlassDockLayout.Plan(rings);
         Check(plan.Width == GlassDockLayout.WidthFor(3, false) && plan.Width < GlassDockLayout.Width && plan.Height == GlassDockLayout.Height, "dock fits its rings");
         Check(GlassDockLayout.Plan(rings.Select(ring => ring with { RemainingPercent = 100 - ring.RemainingPercent }).Reverse().ToArray())
@@ -589,20 +559,6 @@ public static class UsageProviderFixtureTests
         Check(GlassDockLayout.RingSweep(4) >= 22f && GlassDockLayout.RingSweep(0) == 0f && GlassDockLayout.RingSweep(null) == 0f && GlassDockLayout.PercentText(4.4) == "4%", "small remaining stays legible");
         Check(GlassDockLayout.RingStart(100) == -90f && Math.Abs(GlassDockLayout.RingStart(50) - 90f) < .01f && Math.Abs(GlassDockLayout.RingStart(75)) < .01f, "remaining starts after clockwise use from 12 o'clock");
         Check(GlassDockLayout.Band(19) == "red" && GlassDockLayout.Band(20) == "amber" && GlassDockLayout.Band(50) == "amber" && GlassDockLayout.Band(51) == "green", "quota bands");
-        var quota = GlassDockComposer.FromQuota(
-            [
-                new QuotaCard("claude", ProviderKind.Claude, "Claude", null, "#d97757", true, [new QuotaWindow("5h", 28, null, TimeSpan.FromHours(5))]),
-            ],
-            [
-                new CodexAccountQuota("one", [new QuotaWindow("5h", 84, null, TimeSpan.FromHours(5))]),
-                new CodexAccountQuota("two", [new QuotaWindow("5h", 95, null, TimeSpan.FromHours(5))]),
-            ]);
-        var codexPlan = GlassDockLayout.Plan(quota);
-        Check(codexPlan.Visible.Where(ring => ring.ProviderId == UsageProviderIds.Codex).Select(ring => ring.RemainingPercent)
-            .OrderBy(value => value).SequenceEqual(new double?[] { 5, 16 }), "codex accounts retain separate quota rings without quota-based sorting");
-        Check(codexPlan.Visible.Count(ring => ring.AccountNumber > 0) == 2, "both codex accounts keep a badge");
-        var groups = GlassDockComposer.Groups(rings, DateTimeOffset.Parse("2026-11-10T12:00:00Z"), true);
-        Check(groups[0].Title == "Grok" && groups[0].Accounts.Count == 2 && groups[0].Accounts[0].Label == "账号1", "flyout keeps provider groups");
     }
 
     private static void VerifyEndpoints()

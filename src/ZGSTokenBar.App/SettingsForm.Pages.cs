@@ -76,12 +76,6 @@ internal sealed partial class SettingsForm
             _text.CodexLocalUsageModuleHint,
             _theme,
             _scale));
-        providers.Add(new ToggleSettingRow(
-            _sub2ApiPool,
-            _text.Sub2ApiPool,
-            _text.Sub2ApiModuleHint,
-            _theme,
-            _scale));
         foreach (var plugin in _plugins
                      .Where(plugin => _externalPluginToggles.ContainsKey(plugin.Manifest.Id))
                      .OrderBy(plugin => plugin.Manifest.Order)

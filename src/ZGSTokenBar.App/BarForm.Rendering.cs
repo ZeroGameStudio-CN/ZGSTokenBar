@@ -91,7 +91,7 @@ internal sealed partial class BarForm
         value.Kind == "currency"
             && value.Decimal is { } currency
             && string.Equals(value.Text, "CNY", StringComparison.OrdinalIgnoreCase)
-            ? AiGatewayBalanceFormatting.CompactAmount(currency)
+            ? $"¥{currency.ToString(currency >= 100m ? "0" : "0.##", System.Globalization.CultureInfo.InvariantCulture)}"
             : PluginValue(value);
 
     private Image ProviderLogo(ProviderKind provider) => provider switch
@@ -100,14 +100,4 @@ internal sealed partial class BarForm
         ProviderKind.AiGateway => _deepSeekLogo,
         _ => _openAiLogo,
     };
-
-    private static Font CreateSystemIconFont(float size = 14f)
-    {
-        const string fluent = "Segoe Fluent Icons";
-        var familyName = FontFamily.Families.Any(family =>
-            string.Equals(family.Name, fluent, StringComparison.OrdinalIgnoreCase))
-            ? fluent
-            : "Segoe MDL2 Assets";
-        return new Font(familyName, size, FontStyle.Regular, GraphicsUnit.Pixel);
-    }
 }

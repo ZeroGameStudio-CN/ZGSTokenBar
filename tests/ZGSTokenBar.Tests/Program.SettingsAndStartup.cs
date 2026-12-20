@@ -47,11 +47,9 @@ internal partial class Program
         var codexDependencies = new AppSettings
         {
             EnabledProviders = ["claude"],
-            EnableSub2ApiPool = true,
             PluginEnabled = new(StringComparer.Ordinal) { ["zgstokenbar.usage.codex-local"] = true },
         };
         codexDependencies.Normalize();
-        Equal(false, codexDependencies.EnableSub2ApiPool, "Sub2API is disabled when Codex is disabled");
         Equal(false, codexDependencies.PluginEnabled["zgstokenbar.usage.codex-local"], "local Codex usage is disabled when Codex is disabled");
 
         var palette = new AppSettings { BackgroundPalette = " NAVY " };
@@ -924,10 +922,6 @@ internal partial class Program
 
     static void TestAdaptiveSizing()
     {
-        Equal(383, BarLayoutMath.ContentWidth(1, 1), "single card width");
-        Equal(590, BarLayoutMath.ContentWidth(2, 2), "two-card width");
-        Equal(828, BarLayoutMath.ContentWidth(3, 2, true), "overflow width");
-        Equal(840, BarLayoutMath.ContentWidth(4, 2), "maximum width");
         Equal(44, TaskbarMiniLayoutMath.Height, "Mini shell leaves a centered taskbar edge clearance");
         Equal(
             125,
@@ -935,22 +929,6 @@ internal partial class Program
                 + TaskbarMiniLayoutMath.ControlGap
                 + TaskbarMiniLayoutMath.ControlsWidth,
             "Mini system area and controls keep a compact right lane");
-        Equal(450, TaskbarMiniLayoutMath.ContentWidth(2), "two-card Mini includes provider and system handles");
         Equal(104, TaskbarMiniLayoutMath.ServiceCardWidth, "service card uses compact width");
-        Equal(
-            410,
-            TaskbarMiniLayoutMath.ContentWidth([
-                TaskbarMiniLayoutMath.AreaWidth(TaskbarMiniLayoutMath.CardWidth, false),
-                TaskbarMiniLayoutMath.AreaWidth(TaskbarMiniLayoutMath.ServiceCardWidth, false),
-            ]),
-            "mixed quota and service areas include independent handles");
-        Equal(
-            451,
-            TaskbarMiniLayoutMath.ModuleContentWidth([
-                TaskbarMiniLayoutMath.AreaWidth(TaskbarMiniLayoutMath.CardWidth, false),
-                TaskbarMiniLayoutMath.AreaWidth(TaskbarMiniLayoutMath.CardWidth, false),
-                TaskbarMiniLayoutMath.AreaWidth(TaskbarMiniLayoutMath.SystemUsageContentWidth, false),
-            ]),
-            "all Mini modules use one readable visual gap");
     }
 }

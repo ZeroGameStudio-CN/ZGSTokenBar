@@ -176,7 +176,6 @@ internal partial class Program
             {
                 Locale = "en",
                 EnabledProviders = ["claude", "codex"],
-                EnableSub2ApiPool = true,
                 PluginEnabled = new(StringComparer.Ordinal)
                 {
                     ["zgstokenbar.metrics.system"] = true,
@@ -255,17 +254,12 @@ internal partial class Program
         var codex = controls.OfType<System.Windows.Forms.CheckBox>().Single(toggle => toggle.AccessibleName == "Codex");
         var codexLocal = controls.OfType<System.Windows.Forms.CheckBox>()
             .Single(toggle => toggle.AccessibleName == "Codex local usage");
-        var sub2Api = controls.OfType<System.Windows.Forms.CheckBox>()
-            .Single(toggle => toggle.AccessibleName == "Sub2API pool");
         PerformClick(codex);
         Equal(false, codex.Checked, "Codex can be disabled when Claude is already off");
         Equal(false, codexLocal.Checked, "disabling Codex clears local usage in the draft");
-        Equal(false, sub2Api.Checked, "disabling Codex clears Sub2API in the draft");
         Equal(false, codexLocal.Enabled, "local usage is unavailable while Codex is off");
-        Equal(false, sub2Api.Enabled, "Sub2API is unavailable while Codex is off");
         PerformClick(codex);
         Equal(true, codexLocal.Checked, "re-enabling Codex restores local usage draft state");
-        Equal(true, sub2Api.Checked, "re-enabling Codex restores Sub2API draft state");
         PerformClick(claude);
         Equal(false, save.Enabled, "restoring provider and dependency choices clears dirty state");
 

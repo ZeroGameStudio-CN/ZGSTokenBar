@@ -61,7 +61,7 @@ internal static class GlassDockPainter
     internal const float DefaultIconRingSize = 25f;
     internal const float DefaultLabelSize = 11f;
 
-    public static void Draw(Graphics graphics, GlassDockScene scene, Font badgeFont)
+    public static void Draw(Graphics graphics, GlassDockScene scene)
     {
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
         graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
@@ -182,7 +182,7 @@ internal static class GlassDockPainter
                 DrawMonitorHover(graphics, routerBounds, routerHover, scene.Light);
                 // Share the quota ring badge size and baseline with the Router queue count.
                 var chip = new RouterQueueChip(DefaultLabelSize, (GlassDockLayout.Height + DefaultIconRingSize) / 2f + 2.5f, scene.Light);
-                RouterCardRenderer.Draw(graphics, routerBounds, router, badgeFont, collapsed: true, queueChip: chip);
+                RouterCardRenderer.Draw(graphics, routerBounds, router, queueChip: chip);
             }
 
             var barsBounds = scene.Plan.BlockBounds(GlassDockBlockIds.System, deltaX);
@@ -549,14 +549,9 @@ internal static class GlassDockPainter
         var bounds = new RectangleF(core.X + (core.Width - side) / 2f, core.Y + (core.Height - side) / 2f, side, side);
         if (item.Icon is { } original)
         {
-            // Watermarks use the icon's mark only (its plate removed and tinted to the theme ink) so
-            // dark-plated marks such as Grok stay visible; the full-colour icon is kept for opaque use.
-            var icon = opacity >= .99f ? original : WatermarkGlyph(original, light);
-            // Source icons are up to 1280px; resampling them every frame dominated idle render cost.
-            // The circular, opacity-applied icon is baked once per device size and blitted 1:1.
             var target = RectangleF.Inflate(bounds, .5f, .5f);
             var deviceScale = DeviceScale(graphics);
-            var baked = BakedIcon(icon, Math.Max(1, (int)MathF.Round(target.Width * deviceScale)), .5f * deviceScale, opacity);
+            var baked = BakedIcon(original, Math.Max(1, (int)MathF.Round(target.Width * deviceScale)), .5f * deviceScale, opacity);
             var interpolation = graphics.InterpolationMode;
             graphics.InterpolationMode = InterpolationMode.HighQualityBilinear;
             graphics.DrawImage(baked, target);
@@ -629,70 +624,6 @@ internal static class GlassDockPainter
             }
             cache[key] = baked;
             return baked;
-        }
-    }
-
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Image, Bitmap[]> Glyphs = new();
-
-    /// <summary>
-    /// Separates a provider mark from its icon plate: the dominant colour on the plate's rim is
-    /// treated as background and every pixel's distance from it becomes the glyph alpha, tinted
-    /// white on dark themes and slate on light themes.
-    /// </summary>
-    private static Bitmap WatermarkGlyph(Image icon, bool light)
-    {
-        var pair = Glyphs.GetValue(icon, _ => new Bitmap[2]);
-        var slot = light ? 1 : 0;
-        lock (pair)
-        {
-            if (pair[slot] is { } cached) return cached;
-            using var source = new Bitmap(icon);
-            var width = source.Width;
-            var height = source.Height;
-            var counts = new Dictionary<int, int>();
-            for (var step = 0; step < 72; step++)
-            {
-                var angle = step * Math.PI * 2 / 72;
-                var x = (int)Math.Clamp(width / 2d + Math.Cos(angle) * width * .42, 0, width - 1);
-                var y = (int)Math.Clamp(height / 2d + Math.Sin(angle) * height * .42, 0, height - 1);
-                var pixel = source.GetPixel(x, y);
-                if (pixel.A < 128) continue;
-                var key = (pixel.R / 16 << 8) | (pixel.G / 16 << 4) | pixel.B / 16;
-                counts[key] = counts.GetValueOrDefault(key) + 1;
-            }
-
-            Color? plate = null;
-            if (counts.Count > 0)
-            {
-                var key = counts.MaxBy(entry => entry.Value).Key;
-                plate = Color.FromArgb(((key >> 8) & 15) * 16 + 8, ((key >> 4) & 15) * 16 + 8, (key & 15) * 16 + 8);
-            }
-
-            var ink = light ? UiPalette.Slate900 : Color.White;
-            var glyph = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-            for (var y = 0; y < height; y++)
-            {
-                for (var x = 0; x < width; x++)
-                {
-                    var pixel = source.GetPixel(x, y);
-                    double strength;
-                    if (plate is { } background)
-                    {
-                        var distance = Math.Sqrt(
-                            Math.Pow(pixel.R - background.R, 2) + Math.Pow(pixel.G - background.G, 2) + Math.Pow(pixel.B - background.B, 2));
-                        strength = Math.Clamp((distance - 24) / 110d, 0, 1) * pixel.A / 255d;
-                    }
-                    else
-                    {
-                        strength = pixel.A / 255d;
-                    }
-
-                    glyph.SetPixel(x, y, Color.FromArgb((int)(strength * 255), ink));
-                }
-            }
-
-            pair[slot] = glyph;
-            return glyph;
         }
     }
 

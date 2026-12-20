@@ -19,7 +19,6 @@ internal static class ConversationQueryTests
 
     internal static void Run()
     {
-        ConversationPresentationCacheTests.Run();
         var zone = TimeZoneInfo.CreateCustomTimeZone("fixture +08", TimeSpan.FromHours(8), "fixture", "fixture");
         var today = Turn("today", new(2026, 10, 28, 16, 0, 0, TimeSpan.Zero), 100, 10);
         var yesterday = Turn("yesterday", today.StartedAt.AddSeconds(-1), 900, 30) with { Model = "model-b", ProjectName = "Beta" };
