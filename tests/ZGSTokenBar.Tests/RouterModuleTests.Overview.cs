@@ -3,7 +3,6 @@ using System.Drawing;
 using System.Text.Json;
 using ZGSTokenBar.App;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
 using ZGSTokenBar.Plugin.Router;
 using ZGSTokenBar.PluginSdk;
 
@@ -198,51 +197,29 @@ internal static partial class RouterModuleTests
             if (captureDirectory is not null) hint.Save(Path.Combine(captureDirectory, "router-slot-hint-144.png"));
         }
 
-        // Plugin mini-card publishes verify summary fields within the 8-item Host contract and promotes idle blocked state to attention.
-        var plugin = new RouterPlugin(new RouterMonitorClient(handler));
-        try
+        // Router observer publishes verify summary fields (<= 8 items) and promotes idle blocked state to attention.
+        using (var plugin = new RouterPlugin(new RouterMonitorClient(handler)))
         {
-            var runningCard = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            Check(PluginValidation.ValidateSnapshot(plugin.Manifest, runningCard).Count == 0
-                && runningCard.MiniCards.Single().Summary.Count == 8,
-                "RouterPlugin verify pool card satisfies PluginValidation summary-item limit (<= 8)");
-            var runningSummary = runningCard.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
+            var runningReading = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+            Check(runningReading.Connected && runningReading.Card is { Summary.Count: 8 },
+                "RouterPlugin verify pool card satisfies summary-item limit (<= 8)");
+            var runningSummary = runningReading.Card!.Summary.ToDictionary(item => item.LabelKey);
             Check(runningSummary["router.verify.slots"].Value.Text == "1/3 就绪 · 1 验证 · 1 待清"
                 && runningSummary["router.verify.queued"].Value.Integer == 2
                 && runningSummary["router.verify.queued"].Status == "running",
                 "RouterPlugin attaches verify pool summary metrics when available");
 
-            var hostRoot = Path.Combine(Path.GetTempPath(), "router-verify-host-" + Guid.NewGuid().ToString("N"));
-            var hostPlugin = new RouterPlugin(new RouterMonitorClient(handler));
-            var verifyHost = new ZgsTokenBarHost([hostPlugin], new EffectiveProfile(1, "test", [],
-                [new ProfilePlugin(RouterPlugin.Id, "1.0.0", true, 0, new Dictionary<string, JsonElement>())]),
-                "test", hostRoot, persistProfileState: false);
-            try
-            {
-                verifyHost.StartAsync(default).AsTask().GetAwaiter().GetResult();
-                verifyHost.Publish(runningCard);
-                var published = verifyHost.Snapshot(true).Plugins.Single();
-                Check(published.Health.Code == PluginHealthCode.Current && published.Cards is { Count: 1 },
-                    "ZgsTokenBarHost accepts RouterPlugin verify pool snapshot without InvalidContribution");
-            }
-            finally
-            {
-                verifyHost.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                if (Directory.Exists(hostRoot)) Directory.Delete(hostRoot, recursive: true);
-            }
-
             handler.Empty = true;
             handler.VerifyOverviewPayload = SampleVerifyOverview(blocked: 1, queued: 0, active: 0);
-            var blockedCard = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            Check(PluginValidation.ValidateSnapshot(plugin.Manifest, blockedCard).Count == 0,
-                "Blocked verify pool card passes PluginValidation cleanly");
-            var blockedSummary = blockedCard.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
+            var blockedReading = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+            Check(blockedReading.Connected && blockedReading.Card is not null,
+                "Blocked verify pool card refreshes cleanly");
+            var blockedSummary = blockedReading.Card!.Summary.ToDictionary(item => item.LabelKey);
             Check(blockedSummary["router.state"].Status == "attention"
                 && blockedSummary["router.phase"].Value.Text == "验证阻塞 1"
                 && blockedSummary["router.verify.queued"].Status == "attention",
                 "Idle Router card surfaces verify pool blocked items as attention");
         }
-        finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
 
         handler.Empty = false;
         var slot02Key = new string('e', 64);

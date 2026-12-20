@@ -66,8 +66,11 @@ jobs:
           }
           $acceptDir = Join-Path $env:RUNNER_TEMP "signed-acceptance-$([Guid]::NewGuid().ToString('N'))"
           try {
-            & (Join-Path $packageDir 'ZGSTokenBar.Cli.exe') --json acceptance run --isolated --artifacts $acceptDir
-            if ($LASTEXITCODE -ne 0) { throw "Signed package isolated acceptance failed: $LASTEXITCODE" }
+            $cli = Join-Path $packageDir 'ZGSTokenBar.Cli.exe'
+            foreach ($script in @('retired-commands-acceptance.mjs', 'codex-accounts-acceptance.mjs', 'config-prefs-acceptance.mjs')) {
+              & node "scripts/$script" $cli (Join-Path $acceptDir $script)
+              if ($LASTEXITCODE -ne 0) { throw "Signed package acceptance failed ($script): $LASTEXITCODE" }
+            }
           } finally {
             if (Test-Path -LiteralPath $acceptDir) { Remove-Item -LiteralPath $acceptDir -Recurse -Force }
           }

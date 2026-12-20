@@ -3,6 +3,55 @@ using System.Text.Json.Serialization;
 
 namespace ZGSTokenBar.PluginSdk;
 
+public static class ZgsHostApi
+{
+    public const int SchemaVersion = 1;
+    public const int MajorVersion = 1;
+    public const int MinorVersion = 0;
+    public const int MaximumFrameBytes = 1024 * 1024;
+    public const int MaximumDisplayCodePoints = 512;
+}
+
+public enum ContributionKind
+{
+    Quota,
+    Balance,
+    Usage,
+    Metric,
+    Status,
+}
+
+public sealed record ContributionValue(
+    string Kind,
+    string? Text = null,
+    double? Number = null,
+    long? Integer = null,
+    decimal? Decimal = null,
+    bool? Boolean = null,
+    DateTimeOffset? Timestamp = null);
+
+public sealed record ContributionSummaryItem(
+    string LabelKey,
+    ContributionValue Value,
+    string? Status = null);
+
+public sealed record MiniCardContribution(
+    string Id,
+    string PluginId,
+    string GroupId,
+    ContributionKind Kind,
+    int Order,
+    string TitleKey,
+    string IconKey,
+    string AccentToken,
+    IReadOnlyList<ContributionSummaryItem> Summary);
+
+public sealed record PluginError(
+    string Code,
+    string Message,
+    bool Retryable = false,
+    IReadOnlyDictionary<string, string>? Details = null);
+
 public sealed record ApiRequestEnvelope(
     int SchemaVersion,
     string RequestId,
@@ -19,8 +68,7 @@ public sealed record ApiResponseEnvelope(
 public sealed record HostRevisions(
     long Revision,
     long ConfigRevision,
-    long UiRevision,
-    IReadOnlyDictionary<string, long> DataRevisions);
+    long UiRevision);
 
 public sealed record HostDescription(
     int ApiMajor,
@@ -31,26 +79,12 @@ public sealed record HostDescription(
     IReadOnlyList<string> Capabilities,
     HostRevisions Revisions);
 
-public sealed record PluginStatus(
-    PluginManifest Manifest,
-    bool Enabled,
-    long DataRevision,
-    PluginHealth Health,
-    IReadOnlyList<CommandDescriptor> Commands,
-    IReadOnlyList<SettingsContribution> Settings);
-
-public sealed record ProfilePlugin(
+public sealed record ModuleStatus(
     string Id,
-    string Version,
+    string DisplayName,
     bool Enabled,
-    int Order,
-    IReadOnlyDictionary<string, JsonElement> Configuration);
-
-public sealed record EffectiveProfile(
-    int SchemaVersion,
-    string Name,
-    IReadOnlyList<string> Bundles,
-    IReadOnlyList<ProfilePlugin> Plugins);
+    bool DefaultEnabled,
+    bool Required = false);
 
 public sealed record UiBounds(int X, int Y, int Width, int Height);
 
@@ -174,29 +208,12 @@ public sealed record WindowInspection(
     public string? RouterHistoryScope { get; init; }
 }
 
-public sealed record SnapshotSummary(
-    HostRevisions Revisions,
-    IReadOnlyList<PluginSnapshotSummary> Plugins);
-
 public sealed record CodexHistoryExportRequest(string Period = "retained", string? Model = null,
     string? Project = null, string Search = "", int SortColumn = -1, bool Descending = true,
     int Offset = 0, string? Snapshot = null);
 
 public sealed record CodexHistoryExportChunk(string Snapshot, int NextOffset, int TotalBytes, byte[] Data,
     int TurnCount, int ObservedCount, DateTimeOffset CapturedAt, int PendingCount);
-
-public sealed record PluginSnapshotSummary(
-    string PluginId,
-    bool Enabled,
-    PluginHealth Health,
-    long DataRevision,
-    IReadOnlyList<MiniCardContribution>? Cards);
-
-public sealed record PagedPluginData(
-    string PluginId,
-    long DataRevision,
-    IReadOnlyList<JsonElement> Items,
-    string? NextCursor);
 
 public sealed record CodexAccountsRequest(string Action, string[]? Files = null, string[]? Ids = null, bool All = false, int Offset = 0);
 public sealed record CodexResetReading(double RemainingPercent, DateTimeOffset CapturedAt);
@@ -210,6 +227,7 @@ public sealed record CodexAccountRow(string Id, string Label, bool Imported, boo
     string? Status = null, DateTimeOffset? CapturedAt = null, CodexAccountWindow[]? Windows = null, string? Source = null);
 public sealed record CodexAccountsResult(CodexAccountRow[] Accounts, int Total, int? NextOffset = null,
     int Skipped = 0, int Changed = 0, bool RefreshRequested = false);
+
 public sealed record CockpitAccountsRequest(string Action, string? Platform = null, int Offset = 0);
 public sealed record CockpitPlatformAccounts(string Platform, int Total, int QuotaAvailable);
 public sealed record CockpitQuotaWindow(string Label, double? RemainingPercent, DateTimeOffset? ResetsAt, bool Unlimited);
@@ -230,12 +248,6 @@ public sealed record DockAccountDisplay(string[] VisibleTiers, string OverflowMo
     public string? Provider { get; init; }
 }
 
-public sealed record HostEvent(
-    string EventId,
-    long Revision,
-    string Type,
-    JsonElement Payload);
-
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     WriteIndented = false,
@@ -245,9 +257,8 @@ public sealed record HostEvent(
 [JsonSerializable(typeof(ApiResponseEnvelope))]
 [JsonSerializable(typeof(HostDescription))]
 [JsonSerializable(typeof(HostRevisions))]
-[JsonSerializable(typeof(PluginStatus))]
-[JsonSerializable(typeof(PluginStatus[]))]
-[JsonSerializable(typeof(EffectiveProfile))]
+[JsonSerializable(typeof(ModuleStatus))]
+[JsonSerializable(typeof(ModuleStatus[]))]
 [JsonSerializable(typeof(MiniAreaState))]
 [JsonSerializable(typeof(MiniAreaState[]))]
 [JsonSerializable(typeof(MiniState))]
@@ -261,10 +272,7 @@ public sealed record HostEvent(
 [JsonSerializable(typeof(DockAccountDisplay))]
 [JsonSerializable(typeof(CodexHistoryExportRequest))]
 [JsonSerializable(typeof(CodexHistoryExportChunk))]
-[JsonSerializable(typeof(SnapshotSummary))]
-[JsonSerializable(typeof(PagedPluginData))]
-[JsonSerializable(typeof(HostEvent))]
-[JsonSerializable(typeof(HostEvent[]))]
+[JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(Dictionary<string, JsonElement>))]
 [JsonSerializable(typeof(JsonElement))]
 public partial class ApiJsonContext : JsonSerializerContext;

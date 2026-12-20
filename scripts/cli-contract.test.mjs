@@ -19,9 +19,3 @@ test('graduation verifies removed CLI routes stay unavailable', () => {
   assert.match(graduationGate, /'scripts\/retired-commands-acceptance\.mjs', join\(cliOutput, 'ZGSTokenBar\.Cli\.exe'\), retiredCommandsOutput/);
   assert.match(graduationGate, /const retiredCommandsOutput = join\(artifactsPath, 'retired-commands'\)/);
 });
-
-test('portable UI rebuilds can reuse the verified bundled provider bytes', () => {
-  assert.match(packaging, /BundledPluginPackagePath/);
-  assert.match(packaging, /Test-Path -LiteralPath \$resolvedBundledPluginPackage -PathType Leaf/);
-  assert.match(packaging, /Copy-Item -LiteralPath \$resolvedBundledPluginPackage -Destination \$bundledPluginPackage/);
-});

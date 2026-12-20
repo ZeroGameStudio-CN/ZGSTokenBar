@@ -1,11 +1,7 @@
-using System.Diagnostics;
-using System.Globalization;
 using System.Reflection;
-using System.Runtime.InteropServices;
-using ZGSTokenBar.Builtins;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
-using ZGSTokenBar.PluginAdapters;
+using ZGSTokenBar.Plugin.AiGatewayObserver;
+using ZGSTokenBar.Plugin.Router;
 using ZGSTokenBar.PluginSdk;
 using ZGSTokenBar.Transport.NamedPipe;
 
@@ -13,15 +9,7 @@ namespace ZGSTokenBar.App;
 
 internal sealed partial class QuotaApplicationContext : ApplicationContext, IDesktopControl
 {
-    private static readonly HashSet<string> LegacyRenderedPluginIds =
-    [
-        "zgstokenbar.metrics.system",
-        "zgstokenbar.provider.claude",
-        "zgstokenbar.provider.codex",
-        "zgstokenbar.usage.codex-local",
-    ];
     private readonly AppSettingsStore _store;
-    private readonly PluginCredentialStore _pluginCredentialStore = new();
     private readonly QuotaCoordinator _coordinator;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private readonly SemaphoreSlim _codexTokenUsageGate = new(1, 1);
@@ -43,6 +31,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
     private readonly NetworkTrafficLedger _networkTraffic;
     private readonly ObservedOutputRate _observedOutput = new();
     private readonly ReleaseUpdateChecker _updateChecker = new();
+    private readonly AiGatewayObserverClient _deepSeekClient = new();
     private readonly BarForm _bar;
     private readonly NotifyIcon _tray;
     private readonly ToolStripMenuItem _refreshMenuItem;
@@ -54,20 +43,17 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
     private readonly System.Windows.Forms.Timer _clockTimer;
     private readonly bool _allowGlobalStartupRegistration;
     private readonly System.Windows.Forms.Timer _confirmationTimer;
-    /// <summary>Drives the quota, usage-provider and Router refreshes from one timer.</summary>
+    /// <summary>Drives quota, usage-provider, Router, activity, and release-update refreshes from one timer.</summary>
     private readonly RefreshScheduler _refreshScheduler = new();
     internal const string QuotaRefreshSource = "quota-limits";
     private int _appliedRefreshMinutes;
-    private readonly System.Windows.Forms.Timer _providerActivityTimer;
-    private readonly System.Windows.Forms.Timer _updateTimer;
     private readonly RegisteredWaitHandle _activationWait;
-    private readonly ZgsTokenBarHost _pluginHost;
+    private readonly DesktopRpcDispatcher _rpcDispatcher;
     private readonly RouterModule _routerModule;
     private readonly OtherToolsModule _otherToolsModule;
     private readonly ZgsNamedPipeServer _apiServer;
-    private readonly ZgsTokenBarHost.Subscription _pluginSubscription;
-    private readonly Task _pluginEventTask;
-    private readonly Dictionary<(string PluginId, string Locale), PluginAssets> _pluginAssets = [];
+    private MiniCardContribution? _deepSeekCard;
+    private byte[]? _deepSeekIconBytes;
     private AppSettings _settings;
     private NativeText _text;
     private QuotaSnapshot _snapshot;
@@ -87,13 +73,11 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
     private string? _rolloutImportSignature;
     private (QuotaSnapshot Snapshot, DateTimeOffset ObservedAt, string Signature)? _pendingRolloutImport;
     private long _uiRevision;
-    private int _genericCardsUpdateQueued;
-    private bool _pluginRuntimeDisposed;
+    private bool _apiServerDisposed;
     private readonly object _stateSaveSync = new();
     private Task _stateSaveTail = Task.CompletedTask;
     private long _planHistorySavedAt;
     private bool _planHistoryDirty;
-    private string? _syncingPluginIdFromSettings;
     private const long PlanHistoryHeartbeatSaveMs = 10 * 60 * 1000;
     private long _lastClockInvalidateMinute = -1;
 
@@ -101,9 +85,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         EventWaitHandle activationEvent,
         bool openSettingsOnStart = false,
         AppSettingsStore? store = null,
-        bool allowGlobalStartupRegistration = true,
-        bool bundledPluginInstallFailed = false,
-        IReadOnlyList<IZgsPlugin>? preloadedPlugins = null)
+        bool allowGlobalStartupRegistration = true)
     {
         _allowGlobalStartupRegistration = allowGlobalStartupRegistration;
         _store = store ?? new AppSettingsStore();
@@ -179,66 +161,10 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         _bar.FormClosing += BarFormClosing;
         _bar.FormClosed += (_, _) => Quit();
 
-        var pluginEnabled = new Dictionary<string, bool>(StringComparer.Ordinal)
-        {
-            ["zgstokenbar.metrics.system"] = _settings.IsPluginEnabled("zgstokenbar.metrics.system", true),
-            ["zgstokenbar.provider.claude"] = _settings.IsEnabled(ProviderKind.Claude),
-            ["zgstokenbar.provider.codex"] = _settings.IsEnabled(ProviderKind.Codex),
-            ["zgstokenbar.usage.codex-local"] = _settings.IsEnabled(ProviderKind.Codex),
-            ["zgstokenbar.provider.ai-gateway"] = _settings.IsEnabled(ProviderKind.AiGateway),
-        };
-        foreach (var entry in _settings.PluginEnabled)
-        {
-            pluginEnabled[entry.Key] = entry.Value;
-        }
-        List<IZgsPlugin> plugins;
-        if (preloadedPlugins is not null)
-        {
-            plugins = [.. preloadedPlugins];
-        }
-        else
-        {
-            plugins = GeneratedBuiltinPluginRegistry.Create().ToList();
-            var processPlugins = new PluginPackageManager(_store.DataDirectory).LoadProcessPlugins(
-                _pluginCredentialStore);
-            var selection = PluginCatalogComposer.SelectOptional(plugins, processPlugins);
-            plugins.AddRange(selection.Accepted);
-            foreach (var plugin in selection.Rejected)
-            {
-                try { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
-                catch { }
-            }
-        }
-        var profile = ProfileComposition.IncludePlugins(
-            BuiltinProfiles.Desktop(pluginEnabled),
-            plugins.Select(plugin => plugin.Manifest),
-            pluginEnabled);
-        _pluginHost = new(
-            plugins,
-            profile,
-            ProductVersion(),
-            _store.DataDirectory,
-            this);
-        // Process plugins perform asynchronous pipe handshakes before the WinForms
-        // message loop starts, so they must not capture the UI synchronization context.
-        Task.Run(() => _pluginHost.StartAsync(_shutdown.Token).AsTask())
-            .GetAwaiter()
-            .GetResult();
-        PublishQuotaPlugins(_snapshot);
-        if (_activeProviders.Contains(ProviderKind.Codex))
-        {
-            _pluginHost.Publish(CorePluginProjection.CodexUsage(
-                "zgstokenbar.usage.codex-local",
-                _cachedCodexTokenUsage,
-                now,
-                cached: _cachedCodexTokenUsage is not null));
-        }
-        _apiServer = new ZgsNamedPipeServer(_pluginHost);
-        _pluginSubscription = _pluginHost.Subscribe(includeValues: true);
-        // The group change publishes cards. The plugin host has to exist first.
+        _rpcDispatcher = new DesktopRpcDispatcher(this, ProductVersion());
+        _apiServer = new ZgsNamedPipeServer(_rpcDispatcher);
         _otherToolsModule.SetAntigravityPrimaryGroup(_settings.AntigravityPrimaryGroup);
         _otherToolsModule.PublishInitial();
-        ApplyGenericPluginCards();
 
         var menu = new ContextMenuStrip { Renderer = new DarkContextMenuRenderer() };
         _refreshMenuItem = new ToolStripMenuItem(
@@ -291,7 +217,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             {
                 _ = RefreshSystemUsageAsync(_bar.WantsSystemUsageDetails);
                 if (!_bar.EmbeddedPlacementHasWatchdog) _bar.SyncTaskbarPlacement();
-                if (_settings.IsPluginEnabled("zgstokenbar.metrics.system", true))
+                if (_settings.IsPluginEnabled(ModuleCatalog.SystemMetricsId, true))
                 {
                     if (_activeProviders.Contains(ProviderKind.Codex))
                         _ = RefreshCodexConversationsAsync();
@@ -316,40 +242,36 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _confirmationTimer.Stop();
             _ = RefreshAsync(forceProviderRefresh: true);
         };
-        _providerActivityTimer = new System.Windows.Forms.Timer { Interval = 5_000 };
-        _providerActivityTimer.Tick += (_, _) =>
+        _refreshScheduler.Add("provider-activity", () => TimeSpan.FromSeconds(5), async () =>
         {
-            _ = UpdateProviderActivityAsync(requestRefresh: true);
+            await UpdateProviderActivityAsync(requestRefresh: true).ConfigureAwait(true);
             if (_cachedCodexTokenUsage?.PendingConversationCount > 0
                 && _activeProviders.Contains(ProviderKind.Codex))
                 _ = RefreshCodexConversationsAsync();
-        };
-        _updateTimer = new System.Windows.Forms.Timer { Interval = 6 * 60 * 60 * 1000 };
-        _updateTimer.Tick += (_, _) => _ = CheckForUpdatesAsync();
-        _updateTimer.Start();
+            return true;
+        });
+        _refreshScheduler.Add("release-update", () => TimeSpan.FromHours(6), async () =>
+        {
+            await CheckForUpdatesAsync().ConfigureAwait(true);
+            return true;
+        });
         ApplyRefreshInterval();
-        _providerActivityTimer.Start();
         SubscribePowerEvents();
         ApplyClockInterval();
 
         _bar.Show();
-        if (bundledPluginInstallFailed)
-        {
-            _tray.ShowBalloonTip(
-                8_000,
-                _text.PluginBundleTrustFailedTitle,
-                _text.PluginBundleTrustFailedBody,
-                ToolTipIcon.Warning);
-        }
         _bar.SyncTaskbarPlacement();
-        _routerModule = new(_bar, _pluginHost,
-            () => _settings.IsPluginEnabled(ZGSTokenBar.Plugin.Router.RouterPlugin.Id, false), _shutdown.Token,
+        _routerModule = new(
+            _bar,
+            ApplyGenericPluginCards,
+            () => _settings.IsPluginEnabled(RouterPlugin.Id, false),
+            _shutdown.Token,
             _refreshScheduler);
         _routerModule.ApplyHistoryScopePreference(_settings.RouterHistoryScope);
         _routerModule.HistoryScopeChanged += (_, scope) => SaveRouterHistoryScope(scope);
+        ApplyGenericPluginCards();
         RegisterRuntimeHealthCheck();
         _apiServer.Start();
-        _pluginEventTask = WatchPluginEventsAsync();
 
         _activationWait = ThreadPool.RegisterWaitForSingleObject(
             activationEvent,
@@ -436,10 +358,8 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _shutdown.Cancel();
             UnsubscribePowerEvents();
             _refreshScheduler.Dispose();
-            _updateTimer.Stop();
             _clockTimer.Stop();
             _confirmationTimer.Stop();
-            _providerActivityTimer.Stop();
             _settingsDialog?.Dispose();
             _settingsDialog = null;
             if (!_bar.IsDisposed) _bar.Hide();
@@ -473,7 +393,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             await WaitForStateSavesAsync();
             _activationWait.Unregister(null);
             _tray.Visible = false;
-            await DisposePluginRuntimeAsync();
+            await DisposeApiServerAsync();
             ExitThread();
         }
         catch (Exception error)
@@ -483,15 +403,11 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         }
     }
 
-    private async ValueTask DisposePluginRuntimeAsync()
+    private async ValueTask DisposeApiServerAsync()
     {
-        if (_pluginRuntimeDisposed) return;
-        _pluginRuntimeDisposed = true;
-        _pluginHost.Unsubscribe(_pluginSubscription);
-        try { await _pluginEventTask; }
-        catch { }
+        if (_apiServerDisposed) return;
+        _apiServerDisposed = true;
         await _apiServer.DisposeAsync();
-        await _pluginHost.DisposeAsync();
     }
 
     protected override void Dispose(bool disposing)
@@ -503,8 +419,6 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _shutdown.Cancel();
             UnsubscribePowerEvents();
             _refreshScheduler.Dispose();
-            _providerActivityTimer.Dispose();
-            _updateTimer.Dispose();
             _clockTimer.Dispose();
             _confirmationTimer.Dispose();
             _activationWait.Unregister(null);
@@ -512,6 +426,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _tray.Dispose();
             _bar.Dispose();
             _coordinator.Dispose();
+            _deepSeekClient.Dispose();
             _refreshGate.Dispose();
             _codexTokenUsageGate.Dispose();
             _externalTokenUsageGate.Dispose();
@@ -521,7 +436,7 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _updateGate.Dispose();
             _systemUsageSampler.Dispose();
             _updateChecker.Dispose();
-            DisposePluginRuntimeAsync().AsTask().GetAwaiter().GetResult();
+            DisposeApiServerAsync().AsTask().GetAwaiter().GetResult();
             _shutdown.Dispose();
         }
         base.Dispose(disposing);

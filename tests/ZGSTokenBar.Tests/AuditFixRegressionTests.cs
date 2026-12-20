@@ -6,10 +6,8 @@ using System.Text;
 using System.Text.Json;
 using ZGSTokenBar.App;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
 using ZGSTokenBar.Plugin.AiGatewayObserver;
 using ZGSTokenBar.Plugin.Router;
-using ZGSTokenBar.PluginAdapters;
 using ZGSTokenBar.PluginSdk;
 using ZGSTokenBar.Transport.NamedPipe;
 
@@ -26,10 +24,8 @@ internal static class AuditFixRegressionTests
         TestExternalLedgerFallbackAndCorruptionProtection();
         TestUsageLedgerMultilineJsonl();
         TestGrokRefresherPerEntryRejectionAndUnixExpiry();
-        TestPluginValidationAndProjections();
         TestRouterPluginTruncationAndOfflineQueue();
-        TestPipeProtocolEofAndWatchTimeout();
-        TestHostRevisionSanitizationAndTrustPreservation();
+        TestPipeProtocolAndDesktopRpcServer();
         TestAiGatewayYamlSectionTermination();
         TestRouterCatalogRejectsAllKey();
     }
@@ -444,45 +440,6 @@ internal static class AuditFixRegressionTests
         finally { DeleteDir(root); }
     }
 
-    private static void TestPluginValidationAndProjections()
-    {
-        var manifest = new PluginManifest(1, "test.validation", "1.0.0", 1, 0, PluginRuntime.Builtin,
-            false, "testval", ["quota"], false, 10, []);
-        var nullHealthSnapshot = new PluginDataSnapshot("test.validation", DateTimeOffset.UtcNow, null!, [], []);
-        var errors = PluginValidation.ValidateSnapshot(manifest, nullHealthSnapshot);
-        Check(errors.Contains("missing_health"), "ValidateSnapshot catches null Health instead of accepting it.");
-
-        var nullCardsSnapshot = new PluginDataSnapshot("test.validation", DateTimeOffset.UtcNow,
-            new(PluginHealthCode.Current, true, false, DateTimeOffset.UtcNow, "ok"), [null!], [null!]);
-        var nullErrors = PluginValidation.ValidateSnapshot(manifest, nullCardsSnapshot);
-        Check(nullErrors.Contains("null_mini_card") && nullErrors.Contains("null_detail"),
-            "ValidateSnapshot catches null elements without throwing NullReferenceException.");
-
-        // CorePluginProjection truncates 4096-char titles and caps >8 windows with balance.
-        var now = DateTimeOffset.UtcNow;
-        var longTitle = new string('A', 2000);
-        var turn = new CodexConversationTurn("sess-1", "turn-1", "gpt-5.4", "high",
-            now.AddMinutes(-1), now, 100, 10, true, true)
-        {
-            ProjectName = "proj",
-            Title = longTitle,
-        };
-        var codexSummary = new CodexTokenUsageSummary(100, 1000, 1, now) { RecentTurns = [turn] };
-        var codexManifest = new PluginManifest(1, "zgstokenbar.usage.codex-local", "1.0.0", 1, 0, PluginRuntime.Builtin,
-            false, "codex-local", ["usage"], false, 10, []);
-        var codexSnapshot = CorePluginProjection.CodexUsage(codexManifest.Id, codexSummary, now);
-        Check(PluginValidation.ValidateSnapshot(codexManifest, codexSnapshot).Count == 0,
-            "CorePluginProjection truncates long turn titles within 512 code points.");
-
-        var windows = Enumerable.Range(0, 10).Select(i => new QuotaWindow($"w{i}", i * 5, now.AddHours(i + 1), TimeSpan.FromHours(5))).ToArray();
-        var bigCard = new QuotaCard("card1", ProviderKind.Codex, "Codex", "pro", "#fff", true, windows);
-        var providerResult = new ProviderResult(ProviderKind.Codex, [bigCard], new(ProviderKind.Codex, true, "ok", ProviderHealthCode.Current));
-        var projected = CorePluginProjection.Provider(manifest.Id, "codex", "icon", "accent", providerResult);
-        Check(PluginValidation.ValidateSnapshot(manifest, projected).Count == 0
-            && projected.MiniCards[0].Summary.Count <= 8,
-            "CorePluginProjection keeps window summary within 8 items.");
-    }
-
     private static void TestRouterPluginTruncationAndOfflineQueue()
     {
         var staleObserved = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds();
@@ -497,21 +454,22 @@ internal static class AuditFixRegressionTests
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
         using var client = new RouterMonitorClient(handler);
-        var plugin = new RouterPlugin(client);
-        var snap = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), CancellationToken.None).AsTask().GetAwaiter().GetResult();
-        Check(PluginValidation.ValidateSnapshot(plugin.Manifest, snap).Count == 0,
-            "RouterPlugin truncates >512-char task text so ValidateSnapshot succeeds.");
-        var queued = snap.MiniCards[0].Summary.Single(item => item.LabelKey == "router.queued").Value.Integer;
-        Check(queued == 0, "Stale/offline Router snapshot does not leak stale queuedCount.");
+        using var plugin = new RouterPlugin(client);
+        var reading = plugin.RefreshAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+        var taskText = reading.Card!.Summary.Single(item => item.LabelKey == "router.task").Value.Text!;
+        Check(taskText.EnumerateRunes().Count() <= ZgsHostApi.MaximumDisplayCodePoints,
+            "RouterPlugin truncates >512-char task text within display code-point cap.");
+        var queued = reading.Card.Summary.Single(item => item.LabelKey == "router.queued").Value.Integer;
+        Check(queued == 0 && !reading.Connected, "Stale/offline Router snapshot does not leak stale queuedCount.");
 
         var ioHandler = new StubHttpHandler(_ => throw new IOException("connection reset"));
         using var ioClient = new RouterMonitorClient(ioHandler);
-        var ioPlugin = new RouterPlugin(ioClient);
-        var ioSnap = ioPlugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), CancellationToken.None).AsTask().GetAwaiter().GetResult();
-        Check(ioSnap.Health.Code == PluginHealthCode.Unavailable, "RouterPlugin handles IOException gracefully.");
+        using var ioPlugin = new RouterPlugin(ioClient);
+        var ioReading = ioPlugin.RefreshAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+        Check(!ioReading.Connected, "RouterPlugin handles IOException gracefully.");
     }
 
-    private static void TestPipeProtocolEofAndWatchTimeout()
+    private static void TestPipeProtocolAndDesktopRpcServer()
     {
         // Clean 0-byte EOF returns default (null) rather than throwing InvalidDataException.
         using (var empty = new MemoryStream())
@@ -546,73 +504,50 @@ internal static class AuditFixRegressionTests
             Check(threwEof, "PipeProtocol throws EndOfStreamException when payload is missing after header.");
         }
 
-        // WatchAsync returns app_not_running quickly when pipe does not exist.
+        // Missing pipe returns app_not_running quickly.
         var missingPipe = new ZgsNamedPipeClient($"ZGSTokenBar.MissingTest.{Guid.NewGuid():N}");
-        var watchRequest = new ApiRequestEnvelope(1, "req-watch-1", "events.watch", null);
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        object? first = null;
-        var watchTask = Task.Run(async () =>
-        {
-            await foreach (var item in missingPipe.WatchAsync(watchRequest, CancellationToken.None, TimeSpan.FromMilliseconds(250)))
-            {
-                first = item;
-                break;
-            }
-        });
-        Check(watchTask.Wait(TimeSpan.FromSeconds(5)) && sw.Elapsed < TimeSpan.FromSeconds(4),
-            "WatchAsync honors connectTimeout instead of hanging indefinitely on missing Windows pipe.");
-        Check(first is ApiResponseEnvelope { Ok: false, Error.Code: "app_not_running" },
-            "WatchAsync yields app_not_running when host pipe is absent.");
-    }
+        var missing = missingPipe.InvokeAsync(new ApiRequestEnvelope(1, "req-miss-1", "host.describe", null), TimeSpan.FromMilliseconds(250))
+            .AsTask().GetAwaiter().GetResult();
+        Check(!missing.Ok && missing.Error?.Code == "app_not_running", "Missing pipe returns app_not_running.");
 
-    private static void TestHostRevisionSanitizationAndTrustPreservation()
-    {
-        var root = CreateTempDirectory("host-audit");
-        try
-        {
-            var badPlugin = new InvalidSnapshotPlugin();
-            var trustFailPlugin = new TrustFailStartPlugin();
-            var profile = new EffectiveProfile(
-                1,
-                "desktop",
-                [],
-                [
-                    new(badPlugin.Manifest.Id, badPlugin.Manifest.Version, true, 10, new Dictionary<string, JsonElement>()),
-                    new(trustFailPlugin.Manifest.Id, trustFailPlugin.Manifest.Version, true, 11, new Dictionary<string, JsonElement>()),
-                ]);
-            var desktop = new OutOfOrderMiniDesktop();
-            using var hostWrapper = new AsyncDisposeGuard<ZgsTokenBarHost>(
-                new ZgsTokenBarHost([badPlugin, trustFailPlugin], profile, "1.0.0", root, desktop, persistProfileState: false));
-            var host = hostWrapper.Value;
-            host.StartAsync().AsTask().GetAwaiter().GetResult();
+        // Real NamedPipeServer + DesktopRpcDispatcher roundtrip.
+        var desktop = new FakeDesktopControl();
+        var dispatcher = new DesktopRpcDispatcher(desktop, "3.0.0-test");
+        var pipeName = $"ZGSTokenBar.RpcTest.{Guid.NewGuid():N}";
+        using var serverGuard = new AsyncDisposeGuard<ZgsNamedPipeServer>(new ZgsNamedPipeServer(dispatcher, pipeName));
+        serverGuard.Value.Start();
+        var pipeClient = new ZgsNamedPipeClient(pipeName);
 
-            // 1. RefreshPluginAsync returns sanitized InvalidContribution snapshot instead of raw invalid snapshot.
-            var refreshed = host.RefreshPluginAsync(badPlugin.Manifest.Id, "test", CancellationToken.None).AsTask().GetAwaiter().GetResult();
-            Check(refreshed.Health.Code == PluginHealthCode.InvalidContribution && refreshed.MiniCards.Count == 0,
-                "RefreshPluginAsync returns sanitized InvalidContribution snapshot.");
+        var described = pipeClient.InvokeAsync(new ApiRequestEnvelope(1, "req-desc", "host.describe", null), TimeSpan.FromSeconds(5))
+            .AsTask().GetAwaiter().GetResult();
+        Check(described.Ok && described.Result?.Deserialize(ApiJsonContext.Default.HostDescription)?.ProductVersion == "3.0.0-test",
+            "host.describe succeeds over named pipe.");
 
-            // 2. Startup TrustFailed is preserved across RefreshPluginAsync instead of overwritten with Unavailable.
-            var threwTrust = false;
-            try
-            {
-                _ = host.RefreshPluginAsync(trustFailPlugin.Manifest.Id, "test", CancellationToken.None).AsTask().GetAwaiter().GetResult();
-            }
-            catch (HostCommandException ex) when (ex.Code == "trust_failed") { threwTrust = true; }
-            Check(threwTrust && host.DescribePlugin(trustFailPlugin.Manifest.Id)?.Health.Code == PluginHealthCode.TrustFailed,
-                "Startup TrustFailed remains TrustFailed after refresh.");
+        var listed = pipeClient.InvokeAsync(new ApiRequestEnvelope(1, "req-list", "plugin.list", null), TimeSpan.FromSeconds(5))
+            .AsTask().GetAwaiter().GetResult();
+        Check(listed.Ok && (listed.Result?.Deserialize(ApiJsonContext.Default.ModuleStatusArray)?.Length ?? 0) == ModuleCatalog.All.Length,
+            "plugin.list returns built-in modules.");
 
-            // 3. RecordMiniMutation never regresses _uiRevision backwards.
-            desktop.NextUiRevision = 5;
-            var r5 = host.DispatchAsync(new ApiRequestEnvelope(1, "req-mini-1", "ui.mini.setCollapsed",
-                JsonDocument.Parse("""{"collapsed":true,"expectedUiRevision":0}""").RootElement.Clone()), CancellationToken.None).AsTask().GetAwaiter().GetResult();
-            Check(r5.Ok && host.Describe().Revisions.UiRevision == 5, "UI revision advances to 5.");
+        var toggled = pipeClient.InvokeAsync(new ApiRequestEnvelope(1, "req-en", "plugin.setEnabled",
+            JsonDocument.Parse("""{"pluginId":"zgstokenbar.monitor.router","enabled":true}""").RootElement.Clone()), TimeSpan.FromSeconds(5))
+            .AsTask().GetAwaiter().GetResult();
+        Check(toggled.Ok && toggled.Result?.Deserialize(ApiJsonContext.Default.ModuleStatus)?.Enabled == true,
+            "plugin.setEnabled updates module state and increments revisions.");
 
-            desktop.NextUiRevision = 3;
-            var r3 = host.DispatchAsync(new ApiRequestEnvelope(1, "req-mini-2", "ui.mini.setCollapsed",
-                JsonDocument.Parse("""{"collapsed":false,"expectedUiRevision":5}""").RootElement.Clone()), CancellationToken.None).AsTask().GetAwaiter().GetResult();
-            Check(r3.Ok && host.Describe().Revisions.UiRevision == 5, "Lower returned UiRevision does not regress host _uiRevision.");
-        }
-        finally { DeleteDir(root); }
+        var conflict = pipeClient.InvokeAsync(new ApiRequestEnvelope(1, "req-mini-bad", "ui.mini.setCollapsed",
+            JsonDocument.Parse("""{"collapsed":true,"expectedUiRevision":99}""").RootElement.Clone()), TimeSpan.FromSeconds(5))
+            .AsTask().GetAwaiter().GetResult();
+        Check(!conflict.Ok && conflict.Error?.Code == "state_conflict", "ui.mini.setCollapsed enforces expectedUiRevision.");
+
+        var miniOk = pipeClient.InvokeAsync(new ApiRequestEnvelope(1, "req-mini-ok", "ui.mini.setCollapsed",
+            JsonDocument.Parse("""{"collapsed":true,"expectedUiRevision":0}""").RootElement.Clone()), TimeSpan.FromSeconds(5))
+            .AsTask().GetAwaiter().GetResult();
+        Check(miniOk.Ok && miniOk.Result?.Deserialize(ApiJsonContext.Default.MiniMutationResult)?.UiRevision == 1,
+            "ui.mini.setCollapsed succeeds with matching UiRevision.");
+
+        var unknown = pipeClient.InvokeAsync(new ApiRequestEnvelope(1, "req-unk", "no.such.method", null), TimeSpan.FromSeconds(5))
+            .AsTask().GetAwaiter().GetResult();
+        Check(!unknown.Ok && unknown.Error?.Code == "unknown_method", "Unknown RPC method fails closed.");
     }
 
     private static void TestAiGatewayYamlSectionTermination()
@@ -712,56 +647,37 @@ internal static class AuditFixRegressionTests
             Task.FromResult(handler(request));
     }
 
-    private sealed class InvalidSnapshotPlugin : BuiltinPluginBase, IDataSource
+    private sealed class FakeDesktopControl : IDesktopControl
     {
-        public override PluginManifest Manifest { get; } = new(1, "test.audit.invalid", "1.0.0", 1, 0,
-            PluginRuntime.Builtin, false, "auditinvalid", ["quota"], false, 10, []);
+        private readonly AppSettings _settings = new();
+        private long _uiRevision;
 
-        public ValueTask<PluginDataSnapshot> RefreshAsync(PluginRefreshContext context, CancellationToken cancellationToken)
+        public ValueTask<IReadOnlyList<ModuleStatus>> ListModulesAsync(CancellationToken cancellationToken) =>
+            ValueTask.FromResult<IReadOnlyList<ModuleStatus>>(ModuleCatalog.ListFor(_settings));
+        public ValueTask<ModuleStatus> SetModuleEnabledAsync(string moduleId, bool enabled, CancellationToken cancellationToken)
         {
-            var tooLong = new string('Z', 600);
-            var card = new MiniCardContribution("card.bad", Manifest.Id, "grp", ContributionKind.Metric, 0,
-                "title", "icon", "accent", [new("lbl", new("text", Text: tooLong))]);
-            return ValueTask.FromResult(new PluginDataSnapshot(
-                Manifest.Id, context.Now, new(PluginHealthCode.Current, true, false, context.Now, "ok"), [card], []));
+            if (!ModuleCatalog.TryFind(moduleId, out var entry))
+                throw new HostCommandException("plugin_not_found", "Module was not found.");
+            _settings.SetPluginEnabled(moduleId, enabled);
+            return ValueTask.FromResult(new ModuleStatus(entry.Id, entry.DisplayName, enabled, entry.DefaultEnabled, entry.Required));
         }
-    }
-
-    private sealed class TrustFailStartPlugin : BuiltinPluginBase, IDataSource
-    {
-        public override PluginManifest Manifest { get; } = new(1, "test.audit.trustfail", "1.0.0", 1, 0,
-            PluginRuntime.Builtin, false, "audittrust", ["quota"], false, 11, []);
-
-        public override ValueTask StartAsync(PluginStartContext context, CancellationToken cancellationToken) =>
-            throw new HostCommandException("trust_failed", "Simulated trust failure.");
-
-        public ValueTask<PluginDataSnapshot> RefreshAsync(PluginRefreshContext context, CancellationToken cancellationToken) =>
-            throw new HostCommandException("plugin_disabled", "Not started.");
-    }
-
-    private sealed class OutOfOrderMiniDesktop : IDesktopControl
-    {
-        public long NextUiRevision { get; set; }
         public ValueTask<MiniState> GetMiniStateAsync(CancellationToken cancellationToken) =>
-            ValueTask.FromResult(new MiniState(true, false, new(0, 0, 100, 40), "docked", NextUiRevision, []));
-        public ValueTask<MiniMutationResult> SetMiniCollapsedAsync(bool collapsed, long expectedUiRevision, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(new MiniMutationResult(NextUiRevision, NextUiRevision, collapsed, new(0, 0, 100, 40), new(0, 0, 100, 40), true, true, null, null, []));
+            ValueTask.FromResult(new MiniState(true, false, new(0, 0, 100, 40), "docked", _uiRevision, []));
+        public ValueTask<MiniMutationResult> SetMiniCollapsedAsync(bool collapsed, long expectedUiRevision, CancellationToken cancellationToken)
+        {
+            if (expectedUiRevision != _uiRevision) throw HostCommandException.Conflict("ui", _uiRevision);
+            _uiRevision++;
+            return ValueTask.FromResult(new MiniMutationResult(_uiRevision, _uiRevision, collapsed, new(0, 0, 100, 40), new(0, 0, 100, 40), true, true, null, null, []));
+        }
         public ValueTask<MiniMutationResult> SetMiniAreaAsync(string areaId, bool? collapsed, int? width, long expectedUiRevision, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
         public ValueTask<MiniMutationResult> MoveMiniAreaAsync(string areaId, string? beforeAreaId, long expectedUiRevision, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
         public ValueTask<WindowInspection> InspectWindowAsync(CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
+            ValueTask.FromResult(new WindowInspection(true, Environment.ProcessId, null, true, new(0, 0, 100, 40), true, 96));
         public ValueTask RequestRefreshAsync(bool reloadSettings, CancellationToken cancellationToken) => ValueTask.CompletedTask;
         public ValueTask OpenSettingsAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
         public ValueTask RequestExitAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
-        public ValueTask PersistPluginEnabledAsync(string pluginId, bool enabled, CancellationToken cancellationToken) => ValueTask.CompletedTask;
-        public ValueTask SetRouterVisibleAsync(bool visible, CancellationToken cancellationToken, bool history = false, string? projectKey = null, bool details = false) => ValueTask.CompletedTask;
-        public ValueTask<CodexHistoryExportChunk> ReadCodexHistoryAsync(CodexHistoryExportRequest request, CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
-        public ValueTask OpenCodexImportsAsync(CancellationToken cancellationToken) => ValueTask.CompletedTask;
-        public ValueTask<DockAccountDisplay> ConfigureAccountDisplayAsync(DockAccountDisplayRequest request, CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
     }
 
     private sealed class AsyncDisposeGuard<T>(T value) : IDisposable where T : IAsyncDisposable

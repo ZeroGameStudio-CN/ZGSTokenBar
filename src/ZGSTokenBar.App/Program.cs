@@ -1,8 +1,5 @@
 using System.Threading;
-using ZGSTokenBar.Builtins;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
-using ZGSTokenBar.PluginSdk;
 
 namespace ZGSTokenBar.App;
 
@@ -11,7 +8,6 @@ internal static class Program
     internal const string MutexName = @"Local\ZGSTokenBar.App.SingleInstance";
     internal const string DataDirectoryArgument = "--data-directory";
     private const string ActivationEventName = @"Local\ZGSTokenBar.App.Activate";
-    private static readonly TimeSpan ProviderDiscoveryBudget = TimeSpan.FromSeconds(20);
 
     [STAThread]
     private static void Main(string[] args)
@@ -59,47 +55,14 @@ internal static class Program
         {
             BarForm.PendingHoverCaptureDirectory = captureDirectory;
         }
-        var bundledPluginInstallFailed = BundledPluginWarning.ShouldWarn(
-            store.DataDirectory,
-            BundledPluginInstaller.EnsureInstalled(store.DataDirectory),
-            settingsAvailable ? settings : null);
-        var preloadedPlugins = settingsAvailable ? LoadAndDiscoverPlugins(store, settings) : null;
 
         ApplicationConfiguration.Initialize();
         var context = new QuotaApplicationContext(
             activationEvent,
             openSettingsOnStart,
             store,
-            allowGlobalStartupRegistration,
-            bundledPluginInstallFailed,
-            preloadedPlugins);
+            allowGlobalStartupRegistration);
         Application.Run(context);
-    }
-
-    private static IReadOnlyList<IZgsPlugin> LoadAndDiscoverPlugins(AppSettingsStore store, AppSettings settings)
-    {
-        var plugins = GeneratedBuiltinPluginRegistry.Create().ToList();
-        var processPlugins = new PluginPackageManager(store.DataDirectory).LoadProcessPlugins(
-            new PluginCredentialStore());
-        var selection = PluginCatalogComposer.SelectOptional(plugins, processPlugins);
-        plugins.AddRange(selection.Accepted);
-        foreach (var plugin in selection.Rejected)
-        {
-            try { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
-            catch { }
-        }
-        using var budget = new CancellationTokenSource(ProviderDiscoveryBudget);
-        try
-        {
-            PluginAutoDiscovery.ApplyAsync(store, settings, plugins, budget.Token)
-                .GetAwaiter()
-                .GetResult();
-        }
-        catch (OperationCanceledException) when (budget.IsCancellationRequested)
-        {
-            // A slow optional Provider must not prevent the desktop shell from appearing.
-        }
-        return plugins;
     }
 
     internal static string? ResolveDataDirectoryArgument(IReadOnlyList<string> args)

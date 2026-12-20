@@ -47,7 +47,6 @@ if (!/^pwsh\s+-NoProfile\b/.test(packageConfig.scripts.dist)) {
   fail('dist script must invoke PowerShell 7 through pwsh');
 }
 for (const scriptPath of [
-  'scripts/build-ai-gateway-observer-plugin.ps1',
   'scripts/build-native-portable.ps1',
   'scripts/cleanup-task.ps1',
 ]) {
@@ -62,13 +61,8 @@ const requiredPaths = [
   'global.json',
   'src/ZGSTokenBar.App/ZGSTokenBar.App.csproj',
   'src/ZGSTokenBar.Core/ZGSTokenBar.Core.csproj',
-  'src/ZGSTokenBar.PluginSdk/ZGSTokenBar.PluginSdk.csproj',
-  'src/ZGSTokenBar.Host/ZGSTokenBar.Host.csproj',
-  'src/ZGSTokenBar.Transport.NamedPipe/ZGSTokenBar.Transport.NamedPipe.csproj',
   'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
   'tools/ZGSTokenBar.Cli/ZGSTokenBar.Cli.csproj',
-  'schemas/plugin-manifest.v1.json',
-  'schemas/local-api.v1.json',
 ];
 for (const requiredPath of requiredPaths) {
   if (!fs.existsSync(requiredPath)) fail(`missing ${requiredPath}`);

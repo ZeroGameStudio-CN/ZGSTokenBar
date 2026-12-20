@@ -15,11 +15,6 @@
     <StripSymbols>true</StripSymbols>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\..\src\Shared\AcceptanceDirectory.cs" Link="AcceptanceDirectory.cs" />
     <ProjectReference Include="..\..\src\ZGSTokenBar.Core\ZGSTokenBar.Core.csproj" />
-    <ProjectReference Include="..\..\src\ZGSTokenBar.PluginSdk\ZGSTokenBar.PluginSdk.csproj" />
-    <ProjectReference Include="..\..\src\ZGSTokenBar.Builtins\ZGSTokenBar.Builtins.csproj" />
-    <ProjectReference Include="..\..\src\ZGSTokenBar.Host\ZGSTokenBar.Host.csproj" />
-    <ProjectReference Include="..\..\src\ZGSTokenBar.Transport.NamedPipe\ZGSTokenBar.Transport.NamedPipe.csproj" />
   </ItemGroup>
 </Project>

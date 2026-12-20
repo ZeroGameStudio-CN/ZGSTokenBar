@@ -2122,7 +2122,7 @@ internal partial class Program
             1,
             now.AddMinutes(-20));
         var calls = new List<string>();
-        PluginDataSnapshot? published = null;
+        bool? publishedCached = null;
 
         var refreshRequested = QuotaApplicationContext.ApplyCodexUsageActivityTransition(
             wasActive: false,
@@ -2130,14 +2130,10 @@ internal partial class Program
             cached,
             requestRefresh: true,
             summary => calls.Add(summary is null ? "clear" : "set"),
-            (summary, isCached) =>
+            (_, isCached) =>
             {
                 calls.Add("publish");
-                published = ZGSTokenBar.PluginAdapters.CorePluginProjection.CodexUsage(
-                    "zgstokenbar.usage.codex-local",
-                    summary,
-                    now,
-                    isCached);
+                publishedCached = isCached;
             },
             () => calls.Add("refresh"));
 
@@ -2146,14 +2142,7 @@ internal partial class Program
             "set,publish,refresh",
             string.Join(',', calls),
             "delayed Codex activation restores UI and publishes cache before background refresh");
-        Equal(
-            PluginHealthCode.Cached,
-            published!.Health.Code,
-            "delayed activation publishes persisted usage with cached health");
-        Equal(
-            cached.CapturedAt,
-            published.Health.SampledAt,
-            "cached plugin health retains the persisted observation time");
+        Equal(true, publishedCached, "delayed activation reports cached startup state");
 
         calls.Clear();
         refreshRequested = QuotaApplicationContext.ApplyCodexUsageActivityTransition(
@@ -2181,16 +2170,6 @@ internal partial class Program
             "clear,refresh",
             string.Join(',', calls),
             "deactivation clears visible usage without republishing cached data");
-
-        var current = cached with { CapturedAt = now };
-        var refreshed = ZGSTokenBar.PluginAdapters.CorePluginProjection.CodexUsage(
-            "zgstokenbar.usage.codex-local",
-            current,
-            now);
-        Equal(
-            PluginHealthCode.Current,
-            refreshed.Health.Code,
-            "successful background refresh replaces cached health with current health");
     }
 
     static void TestCodexRolloutFixtureCli()

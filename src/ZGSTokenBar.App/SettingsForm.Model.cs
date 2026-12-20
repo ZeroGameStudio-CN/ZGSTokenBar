@@ -42,7 +42,7 @@ internal sealed partial class SettingsForm
         Check("zgstokenbar.usage.codex-local", _codex.Checked && _codexLocalUsage.Checked, _original.IsEnabled(ProviderKind.Codex));
         foreach (var pair in _externalPluginToggles)
         {
-            var fallback = _plugins.FirstOrDefault(plugin => plugin.Manifest.Id == pair.Key)?.Manifest.DefaultEnabled == true;
+            var fallback = _plugins.FirstOrDefault(plugin => plugin.Id == pair.Key)?.DefaultEnabled == true;
             Check(pair.Key, pair.Value.Checked, fallback);
         }
         return edited;
@@ -117,7 +117,7 @@ internal sealed partial class SettingsForm
                 settings,
                 pair.Key,
                 pair.Value.Checked,
-                _plugins.FirstOrDefault(plugin => plugin.Manifest.Id == pair.Key)?.Manifest.DefaultEnabled == true);
+                _plugins.FirstOrDefault(plugin => plugin.Id == pair.Key)?.DefaultEnabled == true);
         }
         settings.CopyUsagePreferencesFrom(_original);
         settings.CopyPlacementStateFrom(_original);
@@ -199,12 +199,12 @@ internal sealed partial class SettingsForm
         return copy;
     }
 
-    private string PluginTitle(PluginManifest manifest) => manifest.DisplayName ?? manifest.Id;
+    private string PluginTitle(ModuleStatus module) => module.DisplayName;
 
-    private string PluginDescription(PluginManifest manifest) =>
+    private string PluginDescription(ModuleStatus module) =>
         string.Equals(_original.Locale, "zh-CN", StringComparison.OrdinalIgnoreCase)
-            ? $"本地插件 · {manifest.Id} · v{manifest.Version}"
-            : $"Local plugin · {manifest.Id} · v{manifest.Version}";
+            ? $"内置模块 · {module.Id}"
+            : $"Built-in module · {module.Id}";
 
     private static bool DictionaryEqual(
         IReadOnlyDictionary<string, bool> left,

@@ -1,211 +1,138 @@
-using System.Diagnostics;
-using System.Globalization;
 using System.Reflection;
-using System.Runtime.InteropServices;
-using ZGSTokenBar.Builtins;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
-using ZGSTokenBar.PluginAdapters;
+using ZGSTokenBar.Plugin.Router;
 using ZGSTokenBar.PluginSdk;
-using ZGSTokenBar.Transport.NamedPipe;
 
 namespace ZGSTokenBar.App;
 
-/// <summary>Plugin runtime: quota/provider plugin publishing, generic plugin cards and assets.</summary>
+/// <summary>Built-in module cards (Router, DeepSeek Harness, Usage Providers) and module enablement control.</summary>
 internal sealed partial class QuotaApplicationContext
 {
-    private void PublishQuotaPlugins(QuotaSnapshot snapshot)
+    private async Task RefreshDeepSeekHarnessAsync()
     {
-        PublishProviderPlugin(
-            snapshot,
-            ProviderKind.Claude,
-            "zgstokenbar.provider.claude",
-            "claude",
-            "provider.claude.icon",
-            "accent.claude");
-        PublishProviderPlugin(
-            snapshot,
-            ProviderKind.Codex,
-            "zgstokenbar.provider.codex",
-            "codex",
-            "provider.codex.icon",
-            "accent.codex");
-    }
-
-    private async Task RefreshGenericPluginsAsync()
-    {
-        foreach (var plugin in _pluginHost.ListPlugins().Where(plugin =>
-                     plugin.Enabled && !LegacyRenderedPluginIds.Contains(plugin.Manifest.Id)))
+        if (!_settings.IsPluginEnabled(ModuleCatalog.DeepSeekHarnessId, false))
         {
-            try
-            {
-                await _pluginHost.RefreshPluginAsync(
-                    plugin.Manifest.Id,
-                    "scheduler",
-                    _shutdown.Token);
-            }
-            catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
-            {
-                return;
-            }
-            catch
-            {
-                // Process plugin failures are isolated by the Host.
-            }
+            if (Interlocked.Exchange(ref _deepSeekCard, null) is not null && !_bar.IsDisposed)
+                ApplyGenericPluginCards();
+            return;
         }
-    }
-
-    private Task WatchPluginEventsAsync() => PluginCardEventWatcher.RunAsync(
-        _pluginHost, _pluginSubscription,
-        hostEvent => !_bar.IsDisposed && (hostEvent is not null && !IsGenericPluginEvent(hostEvent)
-            || QueueGenericPluginCardsUpdate()), _shutdown.Token);
-
-    private bool QueueGenericPluginCardsUpdate()
-    {
-        if (Interlocked.Exchange(ref _genericCardsUpdateQueued, 1) != 0) return true;
         try
         {
-            _bar.BeginInvoke(() =>
+            var result = await Task.Run(() => _deepSeekClient.FetchAsync(_shutdown.Token).AsTask(), _shutdown.Token);
+            if (_shutdown.IsCancellationRequested || _bar.IsDisposed) return;
+            if (result.Snapshot is not { } snapshot)
             {
-                Interlocked.Exchange(ref _genericCardsUpdateQueued, 0);
-                ApplyGenericPluginCards();
-            });
-            return true;
+                if (Interlocked.Exchange(ref _deepSeekCard, null) is not null) ApplyGenericPluginCards();
+                return;
+            }
+            var valueStatus = result.IsCached
+                ? "cached"
+                : snapshot.IsAvailable ? "available" : "unavailable";
+            var card = new MiniCardContribution(
+                "ai-gateway-balance",
+                ModuleCatalog.DeepSeekHarnessId,
+                "services",
+                ContributionKind.Balance,
+                400,
+                "DeepSeek Harness",
+                "deepseek.icon",
+                "teal",
+                [
+                    new ContributionSummaryItem(
+                        "deepseek.balance.total",
+                        new ContributionValue("currency", Text: snapshot.Currency, Decimal: snapshot.TotalBalance),
+                        valueStatus),
+                ]);
+            Volatile.Write(ref _deepSeekCard, card);
+            ApplyGenericPluginCards();
         }
-        catch (InvalidOperationException)
-        {
-            Interlocked.Exchange(ref _genericCardsUpdateQueued, 0);
-            return false;
-        }
-    }
-
-    private static bool IsGenericPluginEvent(HostEvent hostEvent)
-    {
-        if (hostEvent.Type is not ("plugin.data.changed" or "plugin.config.changed")) return false;
-        return hostEvent.Payload.TryGetProperty("value", out var value)
-            && value.ValueKind == System.Text.Json.JsonValueKind.String
-            && value.GetString() is { } pluginId
-            && !LegacyRenderedPluginIds.Contains(pluginId);
+        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
+        catch { }
     }
 
     private void ApplyGenericPluginCards()
     {
         if (_bar.IsDisposed) return;
-        var genericPlugins = _pluginHost.ListPlugins()
-            .Where(plugin => plugin.Enabled && !LegacyRenderedPluginIds.Contains(plugin.Manifest.Id))
-            .ToDictionary(plugin => plugin.Manifest.Id, StringComparer.Ordinal);
-        var assets = genericPlugins.ToDictionary(
-            pair => pair.Key,
-            pair => PluginAssetsFor(pair.Key),
-            StringComparer.Ordinal);
-        var cards = _pluginHost.Snapshot(includeValues: true).Plugins
-            .Where(plugin => genericPlugins.ContainsKey(plugin.PluginId))
-            .SelectMany(plugin =>
-                (plugin.Cards ?? []).Select(card => new PluginMiniCardView(
-                    plugin.PluginId,
-                    assets[plugin.PluginId].Text.TryGetValue(card.TitleKey, out var title)
-                        ? title
-                        : genericPlugins[plugin.PluginId].Manifest.DisplayName ?? plugin.PluginId,
-                    card,
-                    assets[plugin.PluginId].Text,
-                    assets[plugin.PluginId].Icon)))
-            .ToList();
-        cards.AddRange(_otherToolsModule.Cards(
-            _settings.Locale == "zh-CN",
-            id => _settings.IsPluginEnabled(id, true)));
+        var zh = _settings.Locale == "zh-CN";
+        var cards = new List<PluginMiniCardView>();
+        if (_routerModule?.CurrentCard is { } routerCard)
+        {
+            var labels = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["Router"] = "Router",
+                ["router.state"] = zh ? "状态" : "State",
+                ["router.task"] = zh ? "任务" : "Task",
+                ["router.queued"] = zh ? "排队（全部项目）" : "Queued (all projects)",
+                ["router.project"] = zh ? "项目" : "Project",
+                ["router.phase"] = zh ? "阶段" : "Phase",
+                ["router.elapsed"] = zh ? "已运行" : "Elapsed",
+            };
+            cards.Add(new PluginMiniCardView(RouterPlugin.Id, "Router", routerCard, labels, null));
+        }
+        if (_settings.IsPluginEnabled(ModuleCatalog.DeepSeekHarnessId, false)
+            && Volatile.Read(ref _deepSeekCard) is { } deepSeekCard)
+        {
+            var labels = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["DeepSeek Harness"] = "DeepSeek Harness",
+                ["deepseek.balance.total"] = zh ? "余额" : "Balance",
+            };
+            cards.Add(new PluginMiniCardView(
+                ModuleCatalog.DeepSeekHarnessId,
+                "DeepSeek Harness",
+                deepSeekCard,
+                labels,
+                LoadDeepSeekIconBytes()));
+        }
+        cards.AddRange(_otherToolsModule.Cards(zh, id => _settings.IsPluginEnabled(id, true)));
         _bar.SetPluginMiniCards(cards);
     }
 
-    private PluginAssets PluginAssetsFor(string pluginId)
+    private byte[]? LoadDeepSeekIconBytes()
     {
-        var key = (pluginId, _settings.Locale);
-        if (_pluginAssets.TryGetValue(key, out var assets)) return assets;
-        if (pluginId == ZGSTokenBar.Plugin.Router.RouterPlugin.Id)
-        {
-            assets = new PluginAssets(null, new Dictionary<string, string>
-            {
-                ["Router"] = "Router",
-                ["router.state"] = _settings.Locale == "zh-CN" ? "状态" : "State",
-                ["router.task"] = _settings.Locale == "zh-CN" ? "任务" : "Task",
-                ["router.queued"] = _settings.Locale == "zh-CN" ? "排队（全部项目）" : "Queued (all projects)",
-                ["router.project"] = _settings.Locale == "zh-CN" ? "项目" : "Project",
-                ["router.phase"] = _settings.Locale == "zh-CN" ? "阶段" : "Phase",
-                ["router.elapsed"] = _settings.Locale == "zh-CN" ? "已运行" : "Elapsed",
-            });
-            _pluginAssets[key] = assets;
-            return assets;
-        }
-        try
-        {
-            assets = new PluginAssets(
-                _pluginHost.GetPluginIconPng(pluginId),
-                _pluginHost.GetPluginLocalization(pluginId, _settings.Locale));
-        }
-        catch (HostCommandException)
-        {
-            assets = new PluginAssets(
-                null,
-                new Dictionary<string, string>(StringComparer.Ordinal));
-        }
-        _pluginAssets[key] = assets;
-        return assets;
+        if (_deepSeekIconBytes is not null) return _deepSeekIconBytes;
+        using var stream = Assembly.GetExecutingAssembly()
+            .GetManifestResourceStream("ZGSTokenBar.App.Assets.deepseek-whale-icon.png");
+        if (stream is null) return null;
+        using var memory = new MemoryStream();
+        stream.CopyTo(memory);
+        return _deepSeekIconBytes = memory.ToArray();
     }
 
-    private void PublishProviderPlugin(
-        QuotaSnapshot snapshot,
-        ProviderKind provider,
-        string pluginId,
-        string groupId,
-        string iconKey,
-        string accentToken)
-    {
-        if (!HasPlugin(pluginId)) return;
+    public ValueTask<IReadOnlyList<ModuleStatus>> ListModulesAsync(CancellationToken cancellationToken) =>
+        new(InvokeOnUiAsync<IReadOnlyList<ModuleStatus>>(
+            () => ModuleCatalog.ListFor(_settings),
+            cancellationToken));
 
-        var health = snapshot.Health.FirstOrDefault(item => item.Provider == provider);
-        if (health is null) return;
-        var result = new ProviderResult(
-            provider,
-            snapshot.Cards.Where(card => card.Provider == provider).ToArray(),
-            health)
-        {
-            CodexAccounts = provider == ProviderKind.Codex ? snapshot.CodexAccounts : [],
-        };
-        _pluginHost.Publish(CorePluginProjection.Provider(
-            pluginId,
-            groupId,
-            iconKey,
-            accentToken,
-            result));
-    }
-
-    private bool HasPlugin(string pluginId) => _pluginHost.DescribePlugin(pluginId) is not null;
-
-    public ValueTask PersistPluginEnabledAsync(
-        string pluginId,
+    public ValueTask<ModuleStatus> SetModuleEnabledAsync(
+        string moduleId,
         bool enabled,
         CancellationToken cancellationToken) =>
         new(InvokeOnUiAsync(
             () =>
             {
-                if (string.Equals(Volatile.Read(ref _syncingPluginIdFromSettings), pluginId, StringComparison.Ordinal))
-                    return true;
-                var previous = _settings.IsPluginEnabled(pluginId,
-                    _pluginHost.DescribePlugin(pluginId)?.Manifest.DefaultEnabled == true);
-                _settings.SetPluginEnabled(pluginId, enabled);
+                if (!ModuleCatalog.TryFind(moduleId, out var entry))
+                    throw new HostCommandException("plugin_not_found", "Module was not found.");
+                if (!enabled && entry.Required)
+                    throw new HostCommandException("plugin_required", "Required module cannot be disabled.");
+                var previous = _settings.IsPluginEnabled(moduleId, entry.DefaultEnabled);
+                _settings.SetPluginEnabled(moduleId, enabled);
                 if (!TrySaveSettings(_settings))
                 {
-                    _settings.SetPluginEnabled(pluginId, previous);
-                    throw new IOException("Plugin setting could not be saved.");
+                    _settings.SetPluginEnabled(moduleId, previous);
+                    throw new IOException("Module setting could not be saved.");
                 }
                 _activeProviders = ActiveProviders(_settings);
                 _bar.ApplySettings(_settings);
                 _bar.SetActiveProviders(_activeProviders);
+                ApplyGenericPluginCards();
                 _ = RefreshAsync(userInitiated: true);
-                return true;
+                return new ModuleStatus(
+                    entry.Id,
+                    entry.DisplayName,
+                    ModuleCatalog.IsEnabled(_settings, entry.Id, entry.DefaultEnabled),
+                    entry.DefaultEnabled,
+                    entry.Required);
             },
             cancellationToken));
-
-    private sealed record PluginAssets(
-        byte[]? Icon,
-        IReadOnlyDictionary<string, string> Text);
 }

@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
 
 namespace ZGSTokenBar.Cli;
 
@@ -22,7 +21,6 @@ internal static partial class CliApplication
         {
             "help" or "--help" or "-h" or "h" or "?" => PrintConfigHelp(options.Json),
             "prefs" or "preferences" => await ConfigPrefsCommandAsync(commandArgs[1..], options),
-            "migration" => ConfigMigrationCommand(commandArgs[1..], options),
             _ => CliOutput.Unknown($"config {subcommand}", options.Json),
         };
     }
@@ -33,36 +31,12 @@ internal static partial class CliApplication
         [
             "config prefs                                 Read persisted UI and behavior preferences",
             ConfigPrefsUsage,
-            "config migration status|restore-v1 --yes     Inspect or restore schema v1 backup",
         ];
         return CliOutput.Result(
             asJson,
             "config help",
             JsonSerializer.SerializeToElement(new CliHelp("ZGSTokenBar Config", lines), CliJsonContext.Default.CliHelp),
             string.Join(Environment.NewLine, lines));
-    }
-
-    private static int ConfigMigrationCommand(string[] commandArgs, CliArguments options)
-    {
-        var nested = commandArgs.Length > 0 ? commandArgs[0].ToLowerInvariant() : "status";
-        var store = new AppSettingsStore();
-        var migration = new SettingsMigrationManager(store.DataDirectory);
-        return nested switch
-        {
-            "status" => CliOutput.Result(
-                options.Json,
-                "config migration status",
-                JsonSerializer.SerializeToElement(
-                    migration.Status(),
-                    CliJsonContext.Default.MigrationStatus)),
-            "restore-v1" when commandArgs.Contains("--yes", StringComparer.OrdinalIgnoreCase) =>
-                RestoreV1(options.Json, migration),
-            "restore-v1" => CliOutput.Invalid(
-                options.Json,
-                "config migration restore-v1",
-                "restore-v1 requires --yes."),
-            _ => CliOutput.Unknown($"config migration {nested}", options.Json),
-        };
     }
 
     private static async Task<int> ConfigPrefsCommandAsync(string[] args, CliArguments options)

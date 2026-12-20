@@ -1,14 +1,14 @@
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
-using ZGSTokenBar.PluginSdk;
 using ZGSTokenBar.Plugin.Router;
+using ZGSTokenBar.PluginSdk;
 
 namespace ZGSTokenBar.App;
 
 internal sealed class RouterModule : IDisposable
 {
     private readonly BarForm _bar;
-    private readonly ZgsTokenBarHost _host;
+    private readonly RouterPlugin _observer;
+    private readonly Action _onCardChanged;
     private readonly Func<bool> _enabled;
     private readonly CancellationToken _shutdown;
     internal const string RefreshSource = "router-monitor";
@@ -19,8 +19,10 @@ internal sealed class RouterModule : IDisposable
     private RouterMonitorForm? _window;
     private string _historyScopePreference = UsagePopoverPreferences.DefaultRouterHistoryScope;
     private bool _disposed;
+    private MiniCardContribution? _currentCard;
     public event EventHandler<string>? HistoryScopeChanged;
     internal string HistoryScopePreference => _historyScopePreference;
+    internal MiniCardContribution? CurrentCard => _enabled() ? Volatile.Read(ref _currentCard) : null;
     public bool Visible => _window is { Visible: true, IsDisposed: false };
     internal string? TimingSummary => Visible ? _window!.TimingSummary : null;
     internal string? SelectedSlot => Visible ? _window!.SelectedSlot : null;
@@ -35,9 +37,9 @@ internal sealed class RouterModule : IDisposable
     internal (bool? Healthy, long Version) MonitorHealth => _enabled() ? _monitorHealth : default;
     private (bool? Healthy, long Version) _monitorHealth;
 
-    public RouterModule(BarForm bar, ZgsTokenBarHost host, Func<bool> enabled, CancellationToken shutdown, RefreshScheduler scheduler)
+    public RouterModule(BarForm bar, Action onCardChanged, Func<bool> enabled, CancellationToken shutdown, RefreshScheduler scheduler, RouterPlugin? observer = null)
     {
-        (_bar, _host, _enabled, _shutdown, _scheduler) = (bar, host, enabled, shutdown, scheduler);
+        (_bar, _onCardChanged, _enabled, _shutdown, _scheduler, _observer) = (bar, onCardChanged, enabled, shutdown, scheduler, observer ?? new RouterPlugin());
         _bar.PluginPopoverRequested += Requested;
         _scheduler.Add(RefreshSource, () => RefreshInterval, RefreshMonitorAsync, maxBackoff: MaxRefreshBackoff);
         // Use the first free message-loop turn instead of racing the user's first click.
@@ -58,17 +60,26 @@ internal sealed class RouterModule : IDisposable
     private async Task<bool> RefreshMonitorAsync()
     {
         if (_disposed || _shutdown.IsCancellationRequested) return true;
-        if (!_enabled()) { _monitorHealth = default; _bar.HidePluginPopover(RouterPlugin.Id); _window?.Close(); return true; }
+        if (!_enabled())
+        {
+            _monitorHealth = default;
+            if (Interlocked.Exchange(ref _currentCard, null) is not null) NotifyCardChanged();
+            _bar.HidePluginPopover(RouterPlugin.Id);
+            _window?.Close();
+            return true;
+        }
         try
         {
-            var snapshot = await _host.RefreshPluginAsync(RouterPlugin.Id, "monitor", _shutdown);
-            _monitorHealth = (snapshot.Health.Connected, Environment.TickCount64);
-            if (snapshot.Health.Connected && _window is { IsDisposed: false, Visible: false } && !_bar.IsDisposed && _bar.IsHandleCreated)
+            var reading = await _observer.RefreshAsync(_shutdown);
+            _monitorHealth = (reading.Connected, Environment.TickCount64);
+            Volatile.Write(ref _currentCard, reading.Card);
+            NotifyCardChanged();
+            if (reading.Connected && _window is { IsDisposed: false, Visible: false } && !_bar.IsDisposed && _bar.IsHandleCreated)
             {
                 try { _bar.BeginInvoke(() => { if (_window is { IsDisposed: false, Visible: false } window) _ = window.WarmInBackgroundAsync(); }); }
                 catch (InvalidOperationException) { }
             }
-            return snapshot.Health.Connected;
+            return reading.Connected;
         }
         catch (OperationCanceledException) { return true; }
         catch (Exception e) when (e is HostCommandException or InvalidOperationException)
@@ -76,6 +87,17 @@ internal sealed class RouterModule : IDisposable
             _monitorHealth = (false, Environment.TickCount64);
             return false;
         }
+    }
+
+    private void NotifyCardChanged()
+    {
+        if (_disposed || _bar.IsDisposed) return;
+        try
+        {
+            if (_bar.InvokeRequired) _bar.BeginInvoke(_onCardChanged);
+            else _onCardChanged();
+        }
+        catch (InvalidOperationException) { }
     }
 
     private void Requested(object? sender, PluginPopoverRequest request)
@@ -89,6 +111,7 @@ internal sealed class RouterModule : IDisposable
             window.ShowFor(_bar, request.Anchor, request.Pinned, request.Scale, request.Theme, request.Animate, request.Immediate);
         request.Popup = window;
     }
+
     public void ApplyHistoryScopePreference(string? scopeName)
     {
         var normalized = UsagePopoverPreferences.NormalizeRouterHistoryScope(scopeName);
@@ -132,6 +155,7 @@ internal sealed class RouterModule : IDisposable
         else if (history) await window.OpenAllHistoryAsync();
         else await window.ShowOverviewAsync();
     }
+
     public void Dispose()
     {
         _bar.PluginPopoverRequested -= Requested;
@@ -139,6 +163,7 @@ internal sealed class RouterModule : IDisposable
         _scheduler.Remove(RefreshSource);
         Application.Idle -= WarmOnIdle;
         _window?.Dispose();
+        _observer.Dispose();
         // The monitor and all Editor jobs have their own lifetime and ownership.
     }
 }

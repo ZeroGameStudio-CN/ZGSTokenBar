@@ -285,14 +285,15 @@ export function acquireCacheLock(cacheDir, {
   });
 }
 
-export function secondarySuites({ runTests, runPackage, smokeCaptures }, captureOutput, pluginPackage) {
+export function secondarySuites({ runTests, smokeCaptures }, captureOutput) {
   const suites = [];
-  if (runTests) suites.push(['--settings-layout-regressions'], ['--native-window-lifecycle']);
-  if (runPackage) {
-    const digest = createHash('sha256').update(readFileSync(pluginPackage)).digest('hex');
-    suites.push(['--ai-gateway-plugin-package', pluginPackage, digest]);
+  if (runTests) {
+    suites.push(
+      ['--settings-layout-regressions'],
+      ['--native-window-lifecycle'],
+      ['--taskbar-mini-captures', captureOutput, ...(smokeCaptures ? ['--smoke'] : [])],
+    );
   }
-  if (runTests) suites.push(['--taskbar-mini-captures', captureOutput, ...(smokeCaptures ? ['--smoke'] : [])]);
   return suites;
 }
 
@@ -333,13 +334,10 @@ async function runGate() {
       process.exit(2);
     }
   }
-  const providerArtifactsPath = join(buildArtifactsPath, 'provider-tests');
   const portableOutput = join(artifactsPath, 'portable-release');
   const cliOutput = join(portableOutput, `ZGSTokenBar-v${productVersion}`);
-  const acceptanceOutput = join(artifactsPath, 'plugin-acceptance');
   const retiredCommandsOutput = join(artifactsPath, 'retired-commands');
   const captureOutput = join(artifactsPath, 'mini-captures');
-  const pluginPackage = join(artifactsPath, 'ZGSTokenBar.Plugin.AiGatewayObserver.zgsplugin');
   let artifactsRemoved = false;
 
   function removeArtifacts() {
@@ -425,47 +423,27 @@ async function runGate() {
   const gateStartedAt = Date.now();
   let failureCode = 0;
   try {
-    // Phase 0: instant fail-fast on static checks, plugin registry, and fast Node contract tests.
+    // Phase 0: instant fail-fast on static checks and fast Node contract tests.
     failureCode = await runParallel([
       () => runCommand('node', ['scripts/graduation-static-checks.mjs'], { buffered: true }),
-      () => runCommand('node', ['scripts/generate-builtin-plugin-registry.mjs', '--check'], { buffered: true }),
       () => runCommand('node', ['--test', ...fastTestFiles], { buffered: true }),
     ]);
 
     const runCleanupTests = () => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true });
-    // ProviderTests owns the portable fixtures. Run them once alongside the Windows test build.
-    // Keep independent output paths to prevent concurrent writes to shared Core artifacts.
     if (failureCode === 0) {
-      const phase1Tasks = [
-        () => runCommand('dotnet', [
+      const phase1Tasks = [];
+      if (runTests) {
+        phase1Tasks.push(() => runCommand('dotnet', [
           'build',
           'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
           '-c', 'Release',
           '--artifacts-path', buildArtifactsPath,
           '--output', testsOutput,
-          '-p:PackageProtocolOnly=' + (mode === 'package'),
-          '--disable-build-servers',
-        ], { buffered: true }),
-      ];
-      if (runTests) {
-        phase1Tasks.push(() => runCommand('dotnet', [
-          'run',
-          '--project', 'tests/ZGSTokenBar.ProviderTests/ZGSTokenBar.ProviderTests.csproj',
-          '-c', 'Release',
-          '--artifacts-path', providerArtifactsPath,
           '--disable-build-servers',
         ], { buffered: true }));
       }
-      if (runPackage) {
-        phase1Tasks.push(() => runCommand('pwsh', [
-          '-NoProfile',
-          '-File', 'scripts/build-ai-gateway-observer-plugin.ps1',
-          '-OutputPath', pluginPackage,
-        ], { buffered: true }));
-      }
-      // Without a packaging phase, overlap the isolated cleanup fixtures with compilation.
       if (mode === 'tests' && cleanupTestFiles.length > 0) phase1Tasks.push(runCleanupTests);
-      failureCode = await runParallel(phase1Tasks);
+      if (phase1Tasks.length > 0) failureCode = await runParallel(phase1Tasks);
     }
 
     // Phase 2: run the default .NET suite solo so allocation and timing assertions see minimal background load.
@@ -480,15 +458,14 @@ async function runGate() {
         phase3Tasks.push(() => runCommand('pwsh', [
           '-NoProfile',
           '-File', 'scripts/build-native-portable.ps1',
-          '-BundledPluginPackagePath', pluginPackage,
           '-ReleaseDirectory', portableOutput,
         ], { buffered: true }));
       }
-      const suites = secondarySuites(options, captureOutput, pluginPackage)
+      const suites = secondarySuites(options, captureOutput)
         .map(args => [testsExe, args]);
-      phase3Tasks.push(() => runChain(suites, { buffered: true }));
+      if (suites.length > 0) phase3Tasks.push(() => runChain(suites, { buffered: true }));
       if (mode === 'all' && cleanupTestFiles.length > 0) phase3Tasks.push(runCleanupTests);
-      failureCode = await runParallel(phase3Tasks);
+      if (phase3Tasks.length > 0) failureCode = await runParallel(phase3Tasks);
     }
 
     // Verify the single-file portable package produced by build-native-portable.ps1 before running CLI acceptance against it.
@@ -510,9 +487,6 @@ async function runGate() {
     // Phase 4: run acceptance against the complete portable package.
     if (failureCode === 0 && runPackage) {
       const phase4Tasks = [
-        () => runCommand(join(cliOutput, 'ZGSTokenBar.Cli.exe'), [
-          '--json', 'acceptance', 'run', '--isolated', '--artifacts', acceptanceOutput,
-        ], { buffered: true }),
         () => runCommand('node', [
           'scripts/retired-commands-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), retiredCommandsOutput,
         ], { buffered: true }),

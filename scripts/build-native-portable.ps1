@@ -1,9 +1,7 @@
 #Requires -Version 7.0
 
 param(
-  [string] $BundledPluginPackagePath,
-  [string] $ReleaseDirectory,
-  [switch] $ReuseCachedPlugin
+  [string] $ReleaseDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,16 +17,10 @@ $cliProjectPath = Join-Path $root 'tools\ZGSTokenBar.Cli\ZGSTokenBar.Cli.csproj'
 $buildPropsPath = Join-Path $root 'Directory.Build.props'
 $licensePath = Join-Path $root 'LICENSE'
 $thirdPartyNoticesPath = Join-Path $root 'src\ZGSTokenBar.App\Assets\THIRD_PARTY_NOTICES.md'
-$pluginIdentityPath = Join-Path $root 'src\ProcessPlugins\ZGSTokenBar.Plugin.AiGatewayObserver\Program.cs'
 [xml] $buildProps = Get-Content -LiteralPath $buildPropsPath
 $version = @($buildProps.Project.PropertyGroup | ForEach-Object { $_.ZGSTokenBarVersion } | Where-Object { $_ })[0].Trim()
 if ([string]::IsNullOrWhiteSpace($version)) { throw 'Directory.Build.props does not define ZGSTokenBarVersion.' }
-$pluginIdentitySource = Get-Content -Raw -LiteralPath $pluginIdentityPath
-$pluginVersion = [regex]::Match($pluginIdentitySource, 'public\s+const\s+string\s+Version\s*=\s*"([^"]+)"').Groups[1].Value
-$parsedPluginVersion = $null
-if ([string]::IsNullOrWhiteSpace($pluginVersion) -or -not [Version]::TryParse($pluginVersion, [ref]$parsedPluginVersion)) {
-  throw 'Process plugin source does not define a valid PluginIdentity.Version.'
-}
+
 $output = [System.IO.Path]::GetFullPath((Join-Path $release "ZGSTokenBar-v$version"))
 $zip = [System.IO.Path]::GetFullPath((Join-Path $release "ZGSTokenBar-Portable-v$version.zip"))
 $checksums = [System.IO.Path]::GetFullPath((Join-Path $release "ZGSTokenBar-v$version-SHA256.txt"))
@@ -40,8 +32,6 @@ $checksumsStage = Join-Path $stagingRoot "ZGSTokenBar-v$version-SHA256.txt"
 $cliOutputStage = Join-Path $stagingRoot ".zgstokenbar-cli-v$version"
 $artifactsPath = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) "zgstokenbar-dist-$([Guid]::NewGuid().ToString('N'))"))
 $cliArtifactsPath = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) "zgstokenbar-dist-cli-$([Guid]::NewGuid().ToString('N'))"))
-$bundledPluginPackage = Join-Path $artifactsPath "ZGSTokenBar.Plugin.AiGatewayObserver-v$pluginVersion.zgsplugin"
-$reuseCachedPluginEnabled = $ReuseCachedPlugin.IsPresent -or [string]::Equals($env:ZTB_REUSE_PLUGIN_CACHE, '1', [System.StringComparison]::Ordinal)
 $releasePrefix = $release.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
 $requireSignature = [string]::Equals($env:ZTB_REQUIRE_SIGNATURE, '1', [System.StringComparison]::Ordinal)
 
@@ -146,56 +136,9 @@ function Recover-StaleBackups {
   }
 }
 
-if (-not $output.StartsWith($releasePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-  throw "Output path escaped the release directory: $output"
-}
-if (-not $zip.StartsWith($releasePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-  throw "ZIP path escaped the release directory: $zip"
-}
-if (-not $checksums.StartsWith($releasePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-  throw "Checksum path escaped the release directory: $checksums"
-}
-if (-not $cliOutput.StartsWith($releasePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-  throw "CLI output path escaped the release directory: $cliOutput"
-}
-if (-not $stagingRoot.StartsWith($releasePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-  throw "Staging path escaped the release directory: $stagingRoot"
-}
-
-function Get-PluginSourceFingerprint([string] $RepoRoot) {
-  $roots = @(
-    (Join-Path $RepoRoot 'src\ProcessPlugins\ZGSTokenBar.Plugin.AiGatewayObserver'),
-    (Join-Path $RepoRoot 'src\ZGSTokenBar.PluginSdk')
-  )
-  $files = [System.Collections.Generic.List[string]]::new()
-  foreach ($dir in $roots) {
-    foreach ($file in @(Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/](bin|obj)[\\/]' })) {
-      $files.Add($file.FullName)
-    }
-  }
-  foreach ($extra in @(
-    (Join-Path $RepoRoot 'Directory.Build.props'),
-    (Join-Path $RepoRoot 'global.json'),
-    (Join-Path $RepoRoot 'scripts\build-ai-gateway-observer-plugin.ps1'),
-    (Join-Path $RepoRoot 'src\Shared\ProcessFrameProtocol.cs'),
-    (Join-Path $RepoRoot 'src\ZGSTokenBar.App\Assets\deepseek-whale-icon.png')
-  )) {
-    if (Test-Path -LiteralPath $extra -PathType Leaf) { $files.Add($extra) }
-  }
-  $sorted = $files | Sort-Object -Unique
-  $sha = [System.Security.Cryptography.SHA256]::Create()
-  try {
-    foreach ($filePath in $sorted) {
-      $rel = [System.IO.Path]::GetRelativePath($RepoRoot, $filePath).Replace('\', '/')
-      $header = [System.Text.Encoding]::UTF8.GetBytes("$rel`n")
-      $null = $sha.TransformBlock($header, 0, $header.Length, $null, 0)
-      $bytes = [System.IO.File]::ReadAllBytes($filePath)
-      $null = $sha.TransformBlock($bytes, 0, $bytes.Length, $null, 0)
-    }
-    $null = $sha.TransformFinalBlock([byte[]]::new(0), 0, 0)
-    return ([System.BitConverter]::ToString($sha.Hash)).Replace('-', '').ToLowerInvariant().Substring(0, 16)
-  } finally {
-    $sha.Dispose()
+foreach ($checkPath in @($output, $zip, $checksums, $cliOutput, $stagingRoot)) {
+  if (-not $checkPath.StartsWith($releasePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Path escaped the release directory: $checkPath"
   }
 }
 
@@ -206,211 +149,145 @@ New-Item -ItemType Directory -Path $artifactsPath | Out-Null
 New-Item -ItemType Directory -Path $cliArtifactsPath | Out-Null
 $cliJob = $null
 try {
-# Only the App embeds the observer. Start the independent CLI while the plugin is prepared.
-$cliJob = Start-ThreadJob -ArgumentList $root, $cliProjectPath, $cliArtifactsPath, $cliOutputStage -ScriptBlock {
-  param($repo, $cliProjectPath, $cliArtifactsPath, $cliOutputStage)
-  Set-Location -LiteralPath $repo
-  $log = & dotnet publish $cliProjectPath -c Release -r win-x64 --disable-build-servers `
-    --artifacts-path $cliArtifactsPath -o $cliOutputStage 2>&1
-  [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($log -join [Environment]::NewLine) }
-}
-
-if ([string]::IsNullOrWhiteSpace($BundledPluginPackagePath)) {
-  $cachedPackagePath = $null
-  $cachedShaPath = $null
-  if ($reuseCachedPluginEnabled -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-    $fingerprint = Get-PluginSourceFingerprint $root
-    $cacheDir = Join-Path $env:LOCALAPPDATA 'ZGSTokenBar-build-cache'
-    $cachedPackagePath = Join-Path $cacheDir "ZGSTokenBar.Plugin.AiGatewayObserver-v$pluginVersion-$fingerprint.zgsplugin"
-    $cachedShaPath = "$cachedPackagePath.sha256"
+  $cliJob = Start-ThreadJob -ArgumentList $root, $cliProjectPath, $cliArtifactsPath, $cliOutputStage -ScriptBlock {
+    param($repo, $cliProjectPath, $cliArtifactsPath, $cliOutputStage)
+    Set-Location -LiteralPath $repo
+    $log = & dotnet publish $cliProjectPath -c Release -r win-x64 --disable-build-servers `
+      --artifacts-path $cliArtifactsPath -o $cliOutputStage 2>&1
+    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($log -join [Environment]::NewLine) }
   }
-  if ($cachedPackagePath -and (Test-Path -LiteralPath $cachedPackagePath -PathType Leaf) -and (Test-Path -LiteralPath $cachedShaPath -PathType Leaf)) {
-    try {
-      $expectedCachedSha = (Get-Content -Raw -LiteralPath $cachedShaPath).Trim()
-      if ([string]::Equals((Get-Sha256 $cachedPackagePath), $expectedCachedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
-        Copy-Item -LiteralPath $cachedPackagePath -Destination $bundledPluginPackage -Force
-        if (-not [string]::Equals((Get-Sha256 $bundledPluginPackage), $expectedCachedSha, [System.StringComparison]::OrdinalIgnoreCase)) {
-          Remove-Item -LiteralPath $bundledPluginPackage -Force -ErrorAction SilentlyContinue
-          $cachedPackagePath = $null
-        }
-      } else {
-        $cachedPackagePath = $null
+
+  & dotnet publish $projectPath -c Release -r win-x64 --disable-build-servers `
+    --artifacts-path $artifactsPath -o $outputStage
+  $appExit = $LASTEXITCODE
+  $cliResult = Receive-Job -Job $cliJob -Wait -ErrorAction Stop
+  if ($cliJob.State -ne 'Completed' -or $null -eq $cliResult.ExitCode) {
+    throw 'Native CLI publication did not return a result.'
+  }
+  Write-Output $cliResult.Output
+  if ($appExit -ne 0) { exit $appExit }
+  if ($cliResult.ExitCode -ne 0) { exit $cliResult.ExitCode }
+
+  $publishedFiles = @(Get-ChildItem -LiteralPath $outputStage -File)
+  if ($publishedFiles.Count -ne 1 -or $publishedFiles[0].Name -ne 'ZGSTokenBar.exe') {
+    throw "Expected a single portable executable, found: $($publishedFiles.Name -join ', ')"
+  }
+  $executable = $publishedFiles[0]
+
+  $cliFiles = @(Get-ChildItem -LiteralPath $cliOutputStage -File)
+  if ($cliFiles.Count -ne 1 -or $cliFiles[0].Name -ne 'ZGSTokenBar.Cli.exe') {
+    throw "Expected one native CLI executable, found: $($cliFiles.Name -join ', ')"
+  }
+  $cliExecutable = Join-Path $outputStage 'ZGSTokenBar.Cli.exe'
+  Copy-Item -LiteralPath $cliFiles[0].FullName -Destination $cliExecutable
+
+  foreach ($notice in @(
+    @{ Source = $licensePath; Destination = (Join-Path $outputStage 'LICENSE') },
+    @{ Source = $thirdPartyNoticesPath; Destination = (Join-Path $outputStage 'THIRD_PARTY_NOTICES.md') }
+  )) {
+    if (-not (Test-Path -LiteralPath $notice.Source -PathType Leaf)) {
+      throw "Required release notice is missing: $($notice.Source)"
+    }
+    Copy-Item -LiteralPath $notice.Source -Destination $notice.Destination
+  }
+
+  $signature = Sign-And-Verify $executable.FullName
+  $cliSignature = Sign-And-Verify $cliExecutable
+  $packageFiles = @(Get-ChildItem -LiteralPath $outputStage -File | Sort-Object Name)
+  $expectedPackageFiles = @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'ZGSTokenBar.Cli.exe', 'ZGSTokenBar.exe')
+  if (($packageFiles.Count -ne $expectedPackageFiles.Count) -or (Compare-Object $expectedPackageFiles $packageFiles.Name)) {
+    throw "Unexpected native package contents: $($packageFiles.Name -join ', ')"
+  }
+
+  Compress-Archive -LiteralPath $packageFiles.FullName -DestinationPath $zipStage -CompressionLevel Optimal
+
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $archive = [System.IO.Compression.ZipFile]::OpenRead($zipStage)
+  try {
+    $entries = @($archive.Entries)
+    if (($entries.Count -ne $expectedPackageFiles.Count) -or (Compare-Object $expectedPackageFiles ($entries.FullName | Sort-Object))) {
+      throw "Unexpected ZIP entries: $($entries.FullName -join ', ')"
+    }
+    $executableEntry = @($entries | Where-Object FullName -eq 'ZGSTokenBar.exe')[0]
+    if ($executableEntry.Length -ne $executable.Length) {
+      throw "ZIP entry length does not match the published executable."
+    }
+    $cliEntry = @($entries | Where-Object FullName -eq 'ZGSTokenBar.Cli.exe')[0]
+    if ($cliEntry.Length -ne (Get-Item -LiteralPath $cliExecutable).Length) {
+      throw "ZIP entry length does not match the published CLI."
+    }
+  } finally {
+    $archive.Dispose()
+  }
+
+  $executableHash = Get-Sha256 $executable.FullName
+  $cliHash = Get-Sha256 $cliExecutable
+  $zipHash = Get-Sha256 $zipStage
+  [System.IO.File]::WriteAllLines(
+    $checksumsStage,
+    @(
+      "$executableHash *ZGSTokenBar.exe",
+      "$cliHash *ZGSTokenBar.Cli.exe",
+      "$zipHash *$([System.IO.Path]::GetFileName($zip))"
+    ),
+    [System.Text.UTF8Encoding]::new($false))
+  Assert-Sha256 $executable.FullName $executableHash
+  Assert-Sha256 $cliExecutable $cliHash
+  Assert-Sha256 $zipStage $zipHash
+
+  $backupRoot = Join-Path $release ".backup-zgstokenbar-v$version-$([Guid]::NewGuid().ToString('N'))"
+  $commitItems = @(
+    @{ Stage = $outputStage; Final = $output; Name = 'output' },
+    @{ Stage = $zipStage; Final = $zip; Name = 'zip' },
+    @{ Stage = $checksumsStage; Final = $checksums; Name = 'checksums' }
+  )
+  $backedUp = @()
+  $moved = @()
+  $committed = $false
+  try {
+    New-Item -ItemType Directory -Path $backupRoot | Out-Null
+    foreach ($item in $commitItems) {
+      if (Test-Path -LiteralPath $item.Final) {
+        $backup = Join-Path $backupRoot $item.Name
+        Move-Item -LiteralPath $item.Final -Destination $backup
+        $backedUp += @{ Item = $item; Path = $backup }
       }
-    } catch {
-      Remove-Item -LiteralPath $bundledPluginPackage -Force -ErrorAction SilentlyContinue
-      $cachedPackagePath = $null
     }
+    foreach ($item in $commitItems) {
+      Move-Item -LiteralPath $item.Stage -Destination $item.Final
+      $moved += $item
+    }
+    $committed = $true
   }
-  if (-not (Test-Path -LiteralPath $bundledPluginPackage -PathType Leaf)) {
-    & (Join-Path $root 'scripts\build-ai-gateway-observer-plugin.ps1') -OutputPath $bundledPluginPackage
-    if ($LASTEXITCODE -ne 0) {
-      exit $LASTEXITCODE
-    }
-    if ($cachedPackagePath) {
-      $tempCacheCopy = "$cachedPackagePath.$([Guid]::NewGuid().ToString('N')).tmp"
-      $tempShaCopy = "$cachedShaPath.$([Guid]::NewGuid().ToString('N')).tmp"
-      try {
-        New-Item -ItemType Directory -Path (Split-Path $cachedPackagePath) -Force | Out-Null
-        $builtSha = Get-Sha256 $bundledPluginPackage
-        Copy-Item -LiteralPath $bundledPluginPackage -Destination $tempCacheCopy -Force
-        [System.IO.File]::WriteAllText($tempShaCopy, $builtSha, [System.Text.UTF8Encoding]::new($false))
-        Move-Item -LiteralPath $tempCacheCopy -Destination $cachedPackagePath -Force
-        Move-Item -LiteralPath $tempShaCopy -Destination $cachedShaPath -Force
-      } catch {
-        # Cache population is best-effort; ignore contention with concurrent local builds.
-      } finally {
-        Remove-Item -LiteralPath $tempCacheCopy, $tempShaCopy -Force -ErrorAction SilentlyContinue
+  catch {
+    foreach ($item in @($moved | Sort-Object Name -Descending)) {
+      if (Test-Path -LiteralPath $item.Final) {
+        Move-Item -LiteralPath $item.Final -Destination $item.Stage
       }
     }
-  }
-} else {
-  $resolvedBundledPluginPackage = [System.IO.Path]::GetFullPath($BundledPluginPackagePath)
-  if (-not (Test-Path -LiteralPath $resolvedBundledPluginPackage -PathType Leaf)) {
-    throw "Bundled plugin package was not found: $resolvedBundledPluginPackage"
-  }
-  Copy-Item -LiteralPath $resolvedBundledPluginPackage -Destination $bundledPluginPackage
-}
-
-& dotnet publish $projectPath -c Release -r win-x64 --disable-build-servers `
-  --artifacts-path $artifactsPath "-p:BundledPluginPackage=$bundledPluginPackage" -o $outputStage
-$appExit = $LASTEXITCODE
-$cliResult = Receive-Job -Job $cliJob -Wait -ErrorAction Stop
-if ($cliJob.State -ne 'Completed' -or $null -eq $cliResult.ExitCode) {
-  throw 'Native CLI publication did not return a result.'
-}
-Write-Output $cliResult.Output
-if ($appExit -ne 0) { exit $appExit }
-if ($cliResult.ExitCode -ne 0) { exit $cliResult.ExitCode }
-
-$publishedFiles = @(Get-ChildItem -LiteralPath $outputStage -File)
-if ($publishedFiles.Count -ne 1 -or $publishedFiles[0].Name -ne 'ZGSTokenBar.exe') {
-  throw "Expected a single portable executable, found: $($publishedFiles.Name -join ', ')"
-}
-$executable = $publishedFiles[0]
-
-$cliFiles = @(Get-ChildItem -LiteralPath $cliOutputStage -File)
-if ($cliFiles.Count -ne 1 -or $cliFiles[0].Name -ne 'ZGSTokenBar.Cli.exe') {
-  throw "Expected one native CLI executable, found: $($cliFiles.Name -join ', ')"
-}
-$cliExecutable = Join-Path $outputStage 'ZGSTokenBar.Cli.exe'
-Copy-Item -LiteralPath $cliFiles[0].FullName -Destination $cliExecutable
-
-foreach ($notice in @(
-  @{ Source = $licensePath; Destination = (Join-Path $outputStage 'LICENSE') },
-  @{ Source = $thirdPartyNoticesPath; Destination = (Join-Path $outputStage 'THIRD_PARTY_NOTICES.md') }
-)) {
-  if (-not (Test-Path -LiteralPath $notice.Source -PathType Leaf)) {
-    throw "Required release notice is missing: $($notice.Source)"
-  }
-  Copy-Item -LiteralPath $notice.Source -Destination $notice.Destination
-}
-
-$signature = Sign-And-Verify $executable.FullName
-$cliSignature = Sign-And-Verify $cliExecutable
-$packageFiles = @(Get-ChildItem -LiteralPath $outputStage -File | Sort-Object Name)
-$expectedPackageFiles = @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'ZGSTokenBar.Cli.exe', 'ZGSTokenBar.exe')
-if (($packageFiles.Count -ne $expectedPackageFiles.Count) -or (Compare-Object $expectedPackageFiles $packageFiles.Name)) {
-  throw "Unexpected native package contents: $($packageFiles.Name -join ', ')"
-}
-
-Compress-Archive -LiteralPath $packageFiles.FullName -DestinationPath $zipStage -CompressionLevel Optimal
-
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$archive = [System.IO.Compression.ZipFile]::OpenRead($zipStage)
-try {
-  $entries = @($archive.Entries)
-  if (($entries.Count -ne $expectedPackageFiles.Count) -or (Compare-Object $expectedPackageFiles ($entries.FullName | Sort-Object))) {
-    throw "Unexpected ZIP entries: $($entries.FullName -join ', ')"
-  }
-  $executableEntry = @($entries | Where-Object FullName -eq 'ZGSTokenBar.exe')[0]
-  if ($executableEntry.Length -ne $executable.Length) {
-    throw "ZIP entry length does not match the published executable."
-  }
-  $cliEntry = @($entries | Where-Object FullName -eq 'ZGSTokenBar.Cli.exe')[0]
-  if ($cliEntry.Length -ne (Get-Item -LiteralPath $cliExecutable).Length) {
-    throw "ZIP entry length does not match the published CLI."
-  }
-} finally {
-  $archive.Dispose()
-}
-
-$executableHash = Get-Sha256 $executable.FullName
-$cliHash = Get-Sha256 $cliExecutable
-$zipHash = Get-Sha256 $zipStage
-[System.IO.File]::WriteAllLines(
-  $checksumsStage,
-  @(
-    "$executableHash *ZGSTokenBar.exe",
-    "$cliHash *ZGSTokenBar.Cli.exe",
-    "$zipHash *$([System.IO.Path]::GetFileName($zip))"
-  ),
-  [System.Text.UTF8Encoding]::new($false))
-Assert-Sha256 $executable.FullName $executableHash
-Assert-Sha256 $cliExecutable $cliHash
-Assert-Sha256 $zipStage $zipHash
-
-# Commit only after every build, signature, archive and checksum check passed.
-# Existing release artifacts stay available if any earlier step fails.
-$backupRoot = Join-Path $release ".backup-zgstokenbar-v$version-$([Guid]::NewGuid().ToString('N'))"
-$commitItems = @(
-  @{ Stage = $outputStage; Final = $output; Name = 'output' },
-  @{ Stage = $zipStage; Final = $zip; Name = 'zip' },
-  @{ Stage = $checksumsStage; Final = $checksums; Name = 'checksums' }
-)
-$backedUp = @()
-$moved = @()
-$committed = $false
-try {
-  New-Item -ItemType Directory -Path $backupRoot | Out-Null
-  foreach ($item in $commitItems) {
-    if (Test-Path -LiteralPath $item.Final) {
-      $backup = Join-Path $backupRoot $item.Name
-      Move-Item -LiteralPath $item.Final -Destination $backup
-      $backedUp += @{ Item = $item; Path = $backup }
+    foreach ($entry in @($backedUp | Sort-Object { $_.Item.Name } -Descending)) {
+      if (Test-Path -LiteralPath $entry.Path) {
+        Move-Item -LiteralPath $entry.Path -Destination $entry.Item.Final
+      }
     }
+    throw
   }
-  foreach ($item in $commitItems) {
-    Move-Item -LiteralPath $item.Stage -Destination $item.Final
-    $moved += $item
-  }
-  $committed = $true
-}
-catch {
-  foreach ($item in @($moved | Sort-Object Name -Descending)) {
-    if (Test-Path -LiteralPath $item.Final) {
-      Move-Item -LiteralPath $item.Final -Destination $item.Stage
-    }
-  }
-  foreach ($entry in @($backedUp | Sort-Object { $_.Item.Name } -Descending)) {
-    if (Test-Path -LiteralPath $entry.Path) {
-      Move-Item -LiteralPath $entry.Path -Destination $entry.Item.Final
-    }
-  }
-  throw
-}
-finally {
-  if ($committed) {
-    if (Test-Path -LiteralPath $backupRoot) {
+  finally {
+    if ($committed -and (Test-Path -LiteralPath $backupRoot)) {
       Remove-Item -LiteralPath $backupRoot -Recurse -Force
     }
   }
-}
-$executable = Get-Item -LiteralPath (Join-Path $output 'ZGSTokenBar.exe')
-$cliExecutable = Join-Path $output 'ZGSTokenBar.Cli.exe'
+  $executable = Get-Item -LiteralPath (Join-Path $output 'ZGSTokenBar.exe')
+  $cliExecutable = Join-Path $output 'ZGSTokenBar.Cli.exe'
 } finally {
-  # A failed plugin build can exit before the App build. Join before removing any staging files.
   if ($null -ne $cliJob) {
     Wait-Job -Job $cliJob | Out-Null
     Remove-Job -Job $cliJob
   }
-  if (Test-Path -LiteralPath $artifactsPath) {
-    Remove-Item -LiteralPath $artifactsPath -Recurse -Force
-  }
-  if (Test-Path -LiteralPath $cliArtifactsPath) {
-    Remove-Item -LiteralPath $cliArtifactsPath -Recurse -Force
-  }
-  if (Test-Path -LiteralPath $stagingRoot) {
-    Remove-Item -LiteralPath $stagingRoot -Recurse -Force
+  foreach ($tempDir in @($artifactsPath, $cliArtifactsPath, $stagingRoot)) {
+    if (Test-Path -LiteralPath $tempDir) {
+      Remove-Item -LiteralPath $tempDir -Recurse -Force
+    }
   }
 }
 

@@ -7,7 +7,6 @@ using System.Text;
 using System.Text.Json;
 using ZGSTokenBar.Core;
 using ZGSTokenBar.App;
-using ZGSTokenBar.Host;
 using ZGSTokenBar.PluginSdk;
 using ZGSTokenBar.Plugin.AiGatewayObserver;
 
@@ -35,26 +34,6 @@ internal partial class Program
         Equal(DateTimeOffset.Parse("2026-07-15T12:00:00Z"), usage.FiveHourResetsAt, "five-hour reset");
         Equal(38, usage.FableWeekUsedPercent, "Fable weekly utilization");
         Equal(DateTimeOffset.Parse("2026-07-20T00:01:00Z"), usage.FableWeekResetsAt, "Fable weekly reset");
-    }
-
-    static void TestProcessFrameWireFormat()
-    {
-        var protocol = new ZGSTokenBar.Transport.ProcessFrameProtocol("invalid length", "frame too large");
-        var strings = (System.Text.Json.Serialization.Metadata.JsonTypeInfo<string>)JsonSerializerOptions.Default.GetTypeInfo(typeof(string));
-        using var wire = new MemoryStream();
-        protocol.WriteAsync(wire, "x", strings, CancellationToken.None).AsTask().GetAwaiter().GetResult();
-        Check(wire.ToArray().SequenceEqual(new byte[] { 3, 0, 0, 0, 34, 120, 34 }), "Wire uses a little-endian byte count and UTF-8 JSON.");
-        wire.Position = 0;
-        Equal("x", protocol.ReadElementAsync(wire, CancellationToken.None).AsTask().GetAwaiter().GetResult().GetString(), "Captured wire payload");
-        foreach (var bytes in new byte[][] { [], [3, 0], [3, 0, 0, 0, 34] })
-        {
-            using var truncated = new MemoryStream(bytes);
-            Throws<EndOfStreamException>(() => protocol.ReadAsync(truncated, strings, CancellationToken.None).AsTask().GetAwaiter().GetResult(),
-                "A truncated process frame retains its EOF contract.");
-        }
-        using var invalid = new MemoryStream(new byte[] { 255, 255, 255, 127 });
-        Throws<InvalidDataException>(() => protocol.ReadElementAsync(invalid, CancellationToken.None).AsTask().GetAwaiter().GetResult(),
-            "An oversized frame is rejected before the payload is read.");
     }
 
     static void TestAiGatewayObserverPlugin()
@@ -129,34 +108,19 @@ internal partial class Program
                 TimeSpan.FromSeconds(1),
                 harnessHome,
                 cachePath);
-            using var plugin = new AiGatewayObserverPlugin(client);
             var credentialFingerprint = AiGatewayObserverClient.CredentialFingerprint(key);
 
-            var description = plugin.Describe();
-            Equal(0, description.Settings.Count, "DeepSeek Harness plugin describes no host settings");
-            Equal(
-                false,
-                typeof(AiGatewayObserverPlugin).GetMethods(
-                        System.Reflection.BindingFlags.Instance
-                        | System.Reflection.BindingFlags.Public
-                        | System.Reflection.BindingFlags.NonPublic)
-                    .SelectMany(method => method.GetParameters())
-                    .Any(parameter => parameter.ParameterType == typeof(Func<CancellationToken, ValueTask<string?>>)),
-                "DeepSeek Harness plugin exposes no host credential resolver seam");
             Equal(true, AiGatewayObserverClient.HasLocalCredentials(harnessHome), "local probe finds Harness credentials without a provider request");
-            Equal(true, plugin.HasLocalCredentials(), "plugin exposes the local-only credential probe");
             Equal(0, requests, "credential probing performs no network request");
 
-            var snapshot = plugin.RefreshAsync(now, CancellationToken.None)
+            var fetched = client.FetchAsync(CancellationToken.None)
                 .GetAwaiter()
                 .GetResult();
             Equal(1, requests, "DeepSeek Harness fetches one official balance snapshot");
-            Equal(PluginHealthCode.Current, snapshot.Health.Code, "fresh official balance is current");
-            Equal(1, snapshot.MiniCards.Count, "official balance creates one generic balance card");
-            Equal(ContributionKind.Balance, snapshot.MiniCards.Single().Kind, "card uses the generic balance contribution");
-            Equal(42.50m, snapshot.MiniCards.Single().Summary[0].Value.Decimal, "CNY is preferred from a multi-currency response");
-            Equal("CNY", snapshot.MiniCards.Single().Summary[0].Value.Text, "card identifies the selected currency");
-            Equal(1, snapshot.Details.Count, "provider balance details stay inside the plugin contribution");
+            Equal(ObserverFailureKind.None, fetched.Failure, "fresh official balance succeeds");
+            Equal(false, fetched.IsCached, "fresh official balance is current");
+            Equal(42.50m, fetched.Snapshot?.TotalBalance, "CNY is preferred from a multi-currency response");
+            Equal("CNY", fetched.Snapshot?.Currency, "snapshot identifies the selected currency");
             Equal(true, File.Exists(cachePath), "a successful provider response creates the local balance cache");
             var cachedPayload = File.ReadAllText(cachePath, Encoding.UTF8);
             Equal(false, cachedPayload.Contains(key, StringComparison.Ordinal), "balance cache never contains the Harness credential");
@@ -168,11 +132,6 @@ internal partial class Program
             Equal(401, rejected.HttpStatus, "provider authentication failure preserves the safe HTTP status");
             Equal(true, rejected.IsCached, "provider failure falls back to the sanitized cache");
             Equal(42.50m, rejected.Snapshot?.TotalBalance, "provider failure preserves the last successful amount");
-            var cachedSnapshot = plugin.RefreshAsync(now.AddMinutes(1), CancellationToken.None)
-                .GetAwaiter()
-                .GetResult();
-            Equal(PluginHealthCode.Cached, cachedSnapshot.Health.Code, "failed refresh reports cached health");
-            Equal(42.50m, cachedSnapshot.MiniCards.Single().Summary[0].Value.Decimal, "failed refresh keeps the cached amount visible");
 
             responseMode = "unavailable";
             var unavailable = client.FetchAsync(CancellationToken.None).GetAwaiter().GetResult();

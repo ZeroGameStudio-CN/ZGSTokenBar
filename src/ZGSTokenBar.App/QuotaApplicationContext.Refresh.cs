@@ -1,13 +1,4 @@
-using System.Diagnostics;
-using System.Globalization;
-using System.Reflection;
-using System.Runtime.InteropServices;
-using ZGSTokenBar.Builtins;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
-using ZGSTokenBar.PluginAdapters;
-using ZGSTokenBar.PluginSdk;
-using ZGSTokenBar.Transport.NamedPipe;
 
 namespace ZGSTokenBar.App;
 
@@ -27,7 +18,6 @@ internal sealed partial class QuotaApplicationContext
             {
                 if (!_store.TryLoad(out var restored)) return;
                 ApplySettingsSnapshot(restored);
-                await SyncPluginEnablementAsync(suppressErrors: false, _shutdown.Token);
             }
             await UpdateProviderActivityAsync(requestRefresh: false);
             if (_shutdown.IsCancellationRequested || _bar.IsDisposed) return;
@@ -102,8 +92,7 @@ internal sealed partial class QuotaApplicationContext
                 // the lifetime counter itself did not advance.
                 _bar.SetCodexQuotaTokenSummaries(CodexQuotaTokenSummaries(observedAt));
             }
-            PublishQuotaPlugins(next);
-            _ = RefreshGenericPluginsAsync();
+            _ = RefreshDeepSeekHarnessAsync();
             if (_activeProviders.Contains(ProviderKind.Codex))
             {
                 _ = RefreshCodexTokenUsageAsync(observedAt);
@@ -278,11 +267,7 @@ internal sealed partial class QuotaApplicationContext
             _cachedCodexTokenUsage,
             requestRefresh,
             _bar.SetCodexTokenUsage,
-            (summary, cached) => _pluginHost.Publish(CorePluginProjection.CodexUsage(
-                "zgstokenbar.usage.codex-local",
-                summary,
-                DateTimeOffset.UtcNow,
-                cached)),
+            static (_, _) => { },
             () => _ = RefreshAsync(forceProviderRefresh: true));
         if (requestRefresh && !refreshRequested)
         {

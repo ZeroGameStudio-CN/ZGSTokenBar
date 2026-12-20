@@ -2,17 +2,18 @@ using ZGSTokenBar.PluginSdk;
 
 namespace ZGSTokenBar.Plugin.Router;
 
-public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
+public sealed record RouterCardReading(bool Connected, MiniCardContribution? Card);
+
+public sealed class RouterPlugin : IDisposable
 {
     public const string Id = "zgstokenbar.monitor.router";
     private readonly RouterMonitorClient _client;
     private bool _seen;
+
     public RouterPlugin() : this(new RouterMonitorClient()) { }
     public RouterPlugin(RouterMonitorClient client) => _client = client;
-    public override PluginManifest Manifest => new(1, Id, "1.0.0", 1, 0, PluginRuntime.Builtin,
-        false, "router", ["router-monitor", "details"], false, 50, []) { DisplayName = "Router" };
 
-    public async ValueTask<PluginDataSnapshot> RefreshAsync(PluginRefreshContext context, CancellationToken cancellationToken)
+    public async ValueTask<RouterCardReading> RefreshAsync(CancellationToken cancellationToken)
     {
         string state, detail;
         string iconState = "offline";
@@ -126,10 +127,10 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
             new("router.elapsed", new("text", Text: TruncateDisplay(elapsed))),
             .. verifyItems,
         ];
-        return new(Id, context.Now, new(connected ? PluginHealthCode.Current : PluginHealthCode.Unavailable,
-            connected, true, context.Now, connected ? "router.current" : "router.unavailable"),
-            _seen ? [new("card.router", Id, "router", ContributionKind.Metric, 0, "Router", "router.icon", "accent.router", summary)] : [],
-            []);
+        var card = _seen
+            ? new MiniCardContribution("card.router", Id, "router", ContributionKind.Metric, 0, "Router", "router.icon", "accent.router", summary)
+            : null;
+        return new(connected, card);
     }
 
     private static string TruncateDisplay(string value)
@@ -140,7 +141,7 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
         var enumerator = value.EnumerateRunes();
         while (enumerator.MoveNext())
         {
-            if (count == PluginValidation.MaximumDisplayCodePoints - 1)
+            if (count == ZgsHostApi.MaximumDisplayCodePoints - 1)
             {
                 if (enumerator.MoveNext()) return value[..cutIndex] + "…";
                 return value;
@@ -151,5 +152,5 @@ public sealed class RouterPlugin : BuiltinPluginBase, IDataSource
         return value;
     }
 
-    public override async ValueTask DisposeAsync() { _client.Dispose(); await base.DisposeAsync(); }
+    public void Dispose() => _client.Dispose();
 }

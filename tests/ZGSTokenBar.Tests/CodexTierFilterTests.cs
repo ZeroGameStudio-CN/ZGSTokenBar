@@ -5,7 +5,6 @@ using System.Text.Json;
 using System.Windows.Forms;
 using ZGSTokenBar.App;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.PluginAdapters;
 
 internal static class CodexTierFilterTests
 {
@@ -53,12 +52,7 @@ internal static class CodexTierFilterTests
         QuotaCard[] cards = [Card("free", "free"), Card("plus", "plus"), Card("pro", "pro"), Card("unknown", null)];
         var health = new ProviderHealth(ProviderKind.Codex, true, "fixture", ProviderHealthCode.Current);
         var snapshot = new QuotaSnapshot(cards, [health], now);
-        string Projection()
-        {
-            var data = CorePluginProjection.Provider(UsageProviderIds.Codex, "codex", "icon", "accent",
-                new ProviderResult(ProviderKind.Codex, snapshot.Cards, health));
-            return JsonSerializer.Serialize(new { snapshot, data.MiniCards, data.Details });
-        }
+        string Projection() => JsonSerializer.Serialize(snapshot);
         var before = Projection();
         using var bar = new BarForm(new AppSettings { EnableAnimations = false }, snapshot, renderOnly: true, renderDpi: dpi,
             activeProviders: new HashSet<ProviderKind> { ProviderKind.Codex });

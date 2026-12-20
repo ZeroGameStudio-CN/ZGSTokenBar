@@ -1,13 +1,6 @@
-using System.Diagnostics;
-using System.Globalization;
-using System.Reflection;
-using System.Runtime.InteropServices;
-using ZGSTokenBar.Builtins;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
-using ZGSTokenBar.PluginAdapters;
+using ZGSTokenBar.Plugin.Router;
 using ZGSTokenBar.PluginSdk;
-using ZGSTokenBar.Transport.NamedPipe;
 
 namespace ZGSTokenBar.App;
 
@@ -44,7 +37,7 @@ internal sealed partial class QuotaApplicationContext
                 if (_bar.GetMiniAreaStates().All(area => area.Collapsed == collapsed))
                 {
                     return new MiniMutationResult(
-                        _pluginHost.Describe().Revisions.Revision,
+                        _rpcDispatcher.Describe().Revisions.Revision,
                         _uiRevision,
                         collapsed,
                         ToUiBounds(before),
@@ -66,7 +59,7 @@ internal sealed partial class QuotaApplicationContext
                 _uiRevision++;
                 var after = _bar.Bounds;
                 return new MiniMutationResult(
-                    _pluginHost.Describe().Revisions.Revision + 1,
+                    _rpcDispatcher.Describe().Revisions.Revision + 1,
                     _uiRevision,
                     collapsed,
                     ToUiBounds(before),
@@ -107,7 +100,7 @@ internal sealed partial class QuotaApplicationContext
                 if (currentArea.Collapsed == desiredCollapsed && currentArea.Width == desiredWidth)
                 {
                     return new MiniMutationResult(
-                        _pluginHost.Describe().Revisions.Revision,
+                        _rpcDispatcher.Describe().Revisions.Revision,
                         _uiRevision,
                         _bar.AreAllMiniAreasCollapsed,
                         ToUiBounds(before),
@@ -134,7 +127,7 @@ internal sealed partial class QuotaApplicationContext
                 var area = _bar.GetMiniAreaStates().First(item =>
                     string.Equals(item.AreaId, areaId, StringComparison.Ordinal));
                 return new MiniMutationResult(
-                    _pluginHost.Describe().Revisions.Revision + 1,
+                    _rpcDispatcher.Describe().Revisions.Revision + 1,
                     _uiRevision,
                     _bar.AreAllMiniAreasCollapsed,
                     ToUiBounds(before),
@@ -180,7 +173,7 @@ internal sealed partial class QuotaApplicationContext
                     var current = _bar.GetMiniAreaStates().First(area =>
                         string.Equals(area.AreaId, areaId, StringComparison.Ordinal));
                     return new MiniMutationResult(
-                        _pluginHost.Describe().Revisions.Revision,
+                        _rpcDispatcher.Describe().Revisions.Revision,
                         _uiRevision,
                         _bar.AreAllMiniAreasCollapsed,
                         ToUiBounds(before),
@@ -205,7 +198,7 @@ internal sealed partial class QuotaApplicationContext
                 var area = _bar.GetMiniAreaStates().First(item =>
                     string.Equals(item.AreaId, areaId, StringComparison.Ordinal));
                 return new MiniMutationResult(
-                    _pluginHost.Describe().Revisions.Revision + 1,
+                    _rpcDispatcher.Describe().Revisions.Revision + 1,
                     _uiRevision,
                     _bar.AreAllMiniAreasCollapsed,
                     ToUiBounds(before),
@@ -247,7 +240,7 @@ internal sealed partial class QuotaApplicationContext
         }
 
         var after = _bar.Bounds;
-        return new MiniMutationResult(_pluginHost.Describe().Revisions.Revision + (changed ? 1 : 0),
+        return new MiniMutationResult(_rpcDispatcher.Describe().Revisions.Revision + (changed ? 1 : 0),
             _uiRevision, _bar.AreAllMiniAreasCollapsed, ToUiBounds(before), ToUiBounds(after),
             before.Location == after.Location, true, blockId, blocks[index].Bounds.Width, _bar.GetMiniAreaStates())
         {
@@ -385,9 +378,6 @@ internal sealed partial class QuotaApplicationContext
                     ApplySettingsSnapshot(reloaded);
                     return true;
                 },
-                cancellationToken);
-            await SyncPluginEnablementAsync(
-                suppressErrors: false,
                 cancellationToken);
         }
 

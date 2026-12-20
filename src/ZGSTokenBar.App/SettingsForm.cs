@@ -61,7 +61,7 @@ internal sealed partial class SettingsForm : Form
     private readonly PaletteGrid _paletteGrid;
     private readonly Dictionary<string, PaletteChoiceButton> _backgroundPaletteButtons = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ToggleSwitch> _externalPluginToggles = new(StringComparer.Ordinal);
-    private readonly IReadOnlyList<PluginStatus> _plugins;
+    private readonly IReadOnlyList<ModuleStatus> _plugins;
     private readonly Func<ValueTask<CockpitAccountsResult>>? _syncCockpitAccounts;
     private readonly RoundedButton _save;
     private readonly Label _dirtyLabel;
@@ -82,7 +82,7 @@ internal sealed partial class SettingsForm : Form
         int targetDpi,
         bool renderOnly = false,
         Rectangle? renderWorkingArea = null,
-        IReadOnlyList<PluginStatus>? plugins = null,
+        IReadOnlyList<ModuleStatus>? plugins = null,
         IReadOnlyList<DockVisibilityEntry>? dockItems = null,
         IReadOnlyList<string>? antigravityGroups = null,
         Func<ValueTask<CockpitAccountsResult>>? syncCockpitAccounts = null)
@@ -95,9 +95,9 @@ internal sealed partial class SettingsForm : Form
         _original = Copy(settings);
         _plugins = plugins ?? [];
         _syncCockpitAccounts = syncCockpitAccounts;
-        foreach (var plugin in _plugins.Where(plugin => !BuiltinPluginIds.Contains(plugin.Manifest.Id)))
+        foreach (var plugin in _plugins.Where(plugin => !BuiltinPluginIds.Contains(plugin.Id)))
         {
-            _original.SetPluginEnabled(plugin.Manifest.Id, plugin.Enabled, explicitChoice: false);
+            _original.SetPluginEnabled(plugin.Id, plugin.Enabled, explicitChoice: false);
         }
         _text = NativeText.For(settings.Locale);
         _theme = SettingsTheme.Create();
@@ -254,16 +254,15 @@ internal sealed partial class SettingsForm : Form
         _embedTaskbar = CreateToggle(_text.EmbedTaskbarTitle, _text.EmbedTaskbarHint, settings.EmbedInTaskbar);
         _refreshClaudeOAuth = CreateToggle(_text.AllowClaudeRefresh, _text.ClaudeRefreshHint, settings.AutoRefreshClaudeOAuth);
         foreach (var plugin in _plugins
-                     .Where(plugin => !BuiltinPluginIds.Contains(plugin.Manifest.Id))
-                     .OrderBy(plugin => plugin.Manifest.Order)
-                     .ThenBy(plugin => plugin.Manifest.Id, StringComparer.Ordinal))
+                     .Where(plugin => !BuiltinPluginIds.Contains(plugin.Id))
+                     .OrderBy(plugin => plugin.Id, StringComparer.Ordinal))
         {
             var toggle = CreateToggle(
-                PluginTitle(plugin.Manifest),
-                PluginDescription(plugin.Manifest),
+                PluginTitle(plugin),
+                PluginDescription(plugin),
                 plugin.Enabled);
-            toggle.Enabled = !plugin.Manifest.Required;
-            _externalPluginToggles.Add(plugin.Manifest.Id, toggle);
+            toggle.Enabled = !plugin.Required;
+            _externalPluginToggles.Add(plugin.Id, toggle);
         }
 
         _paletteGrid = new PaletteGrid(_scale);

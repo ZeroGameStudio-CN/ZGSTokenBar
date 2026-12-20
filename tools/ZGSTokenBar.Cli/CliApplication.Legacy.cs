@@ -122,11 +122,8 @@ internal static partial class CliApplication
         {
             "app status|settings|refresh|quit",
             "api describe",
-            "profile list|show|dump|validate",
             "config prefs [options] (see config help)",
-            "config migration status|restore-v1",
-            "plugin list|describe|data|enable|disable|refresh|doctor|install|remove",
-            "snapshot [--plugin <id>] [--include-values]",
+            "plugin list|enable <id>|disable <id>",
             "mini status|collapse|expand|toggle [area-id]",
             "mini overflow status|expand|collapse",
             MiniTiersUsage + " (see mini tiers help)",
@@ -138,8 +135,6 @@ internal static partial class CliApplication
             "codex-accounts list|preview|sync|import|remove|quota|tiers|open (see codex-accounts help)",
             "cockpit-accounts sync|list (see cockpit-accounts help)",
             "codex-usage export --output <new.csv> [--range retained|today|7d|30d] [--model <name>] [--project <name>] [--search <text>] [--sort <column>] [--ascending]",
-            "watch [--include-values]",
-            "acceptance run --isolated --artifacts <dir>",
             "version",
             "help",
         };

@@ -76,8 +76,12 @@ const resetProvider = invoke(['--profile', 'headless', 'config', 'prefs', '--pro
 assert.equal(resetProvider.result.usageSelectedProvider, '');
 assert.deepEqual(resetProvider.result.usageBoardCollapsedLedgers, []);
 
-const doctor = invoke(['--profile', 'headless', 'plugin', 'doctor']);
-assert.equal(doctor.result.healthy, true);
+const modules = invoke(['--profile', 'headless', 'plugin', 'list']);
+assert.ok(Array.isArray(modules.result) && modules.result.some(m => m.id === 'zgstokenbar.monitor.router'));
+const enabledRouter = invoke(['--profile', 'headless', 'plugin', 'enable', 'zgstokenbar.monitor.router']);
+assert.equal(enabledRouter.result.enabled, true);
+const disabledRouter = invoke(['--profile', 'headless', 'plugin', 'disable', 'zgstokenbar.monitor.router']);
+assert.equal(disabledRouter.result.enabled, false);
 
 const futureData = path.join(fixture, 'future-schema-data');
 fs.mkdirSync(futureData, { recursive: true });

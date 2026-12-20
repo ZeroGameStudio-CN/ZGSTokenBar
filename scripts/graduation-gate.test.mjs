@@ -65,30 +65,22 @@ test('parseGateOptions enforces strict capture flag precedence and valid mode co
   assert.equal(packageAndFull.exitCode, 2);
 });
 
-test('combined and split gates cover the same secondary suites once, with full captures for signing', () => {
-  const fixture = 'package.json';
-  const jobs = mode => secondarySuites(parseGateOptions(['--mode=' + mode], {}), 'captures', fixture);
+test('combined and split gates cover the secondary UI suites once, with full captures for signing', () => {
+  const jobs = mode => secondarySuites(parseGateOptions(['--mode=' + mode], {}), 'captures');
   const combined = jobs('all');
   assert.deepEqual(combined.map(([flag]) => flag), [
-    '--settings-layout-regressions', '--native-window-lifecycle', '--ai-gateway-plugin-package', '--taskbar-mini-captures',
+    '--settings-layout-regressions', '--native-window-lifecycle', '--taskbar-mini-captures',
   ]);
-  assert.deepEqual(jobs('tests'), combined.filter(([flag]) => flag !== '--ai-gateway-plugin-package'));
-  assert.deepEqual(jobs('package'), [combined[2]]);
-  assert.match(combined[2][2], /^[a-f0-9]{64}$/);
+  assert.deepEqual(jobs('tests'), combined);
+  assert.deepEqual(jobs('package'), []);
   assert.deepEqual(combined.at(-1).slice(1), ['captures', '--smoke']);
   const signed = parseGateOptions([], { ZTB_REQUIRE_SIGNATURE: '1' });
-  assert.deepEqual(secondarySuites(signed, 'captures', fixture).at(-1), ['--taskbar-mini-captures', 'captures']);
+  assert.deepEqual(secondarySuites(signed, 'captures').at(-1), ['--taskbar-mini-captures', 'captures']);
 });
 
-test('the portable provider fixtures belong to one required test runner', () => {
-  const read = file => fs.readFileSync(file, 'utf8');
-  const scripts = JSON.parse(read('package.json')).scripts;
-  const project = 'tests/ZGSTokenBar.ProviderTests/ZGSTokenBar.ProviderTests.csproj';
-  for (const command of [scripts.test, scripts['test:fast'], read('scripts/graduation-gate.mjs')]) {
-    assert.equal(command.split(project).length - 1, 1);
-  }
-  assert.match(read('tests/ZGSTokenBar.ProviderTests/Program.cs'), /UsageProviderFixtureTests\.Run\(/);
-  assert.doesNotMatch(read('tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj'), /UsageProviderFixtureTests|ReviewFixTests/);
+test('the solution stays consolidated to 4 csproj files with provider fixtures in Tests', () => {
+  assert.match(fs.readFileSync('tests/ZGSTokenBar.Tests/Program.cs', 'utf8'), /UsageProviderFixtureTests\.Run\(/);
+  assert.equal(fs.existsSync('tests/ZGSTokenBar.ProviderTests'), false);
 });
 
 test('graduation-gate CLI fails closed with exit code 2 on conflicting capture flags', () => {

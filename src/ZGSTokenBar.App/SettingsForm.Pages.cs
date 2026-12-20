@@ -3,7 +3,6 @@ using System.Reflection;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
 using ZGSTokenBar.PluginSdk;
 
 namespace ZGSTokenBar.App;
@@ -77,14 +76,13 @@ internal sealed partial class SettingsForm
             _theme,
             _scale));
         foreach (var plugin in _plugins
-                     .Where(plugin => _externalPluginToggles.ContainsKey(plugin.Manifest.Id))
-                     .OrderBy(plugin => plugin.Manifest.Order)
-                     .ThenBy(plugin => plugin.Manifest.Id, StringComparer.Ordinal))
+                     .Where(plugin => _externalPluginToggles.ContainsKey(plugin.Id))
+                     .OrderBy(plugin => plugin.Id, StringComparer.Ordinal))
         {
             providers.Add(new ToggleSettingRow(
-                _externalPluginToggles[plugin.Manifest.Id],
-                PluginTitle(plugin.Manifest),
-                PluginDescription(plugin.Manifest),
+                _externalPluginToggles[plugin.Id],
+                PluginTitle(plugin),
+                PluginDescription(plugin),
                 _theme,
                 _scale));
         }

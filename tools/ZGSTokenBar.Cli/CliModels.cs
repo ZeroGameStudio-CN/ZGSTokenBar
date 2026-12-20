@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using ZGSTokenBar.Host;
 
 namespace ZGSTokenBar.Cli;
 
@@ -79,13 +78,6 @@ internal sealed record CliError(
     bool Retryable = false,
     IReadOnlyDictionary<string, string>? Details = null);
 
-internal sealed record CliEventEnvelope(
-    int SchemaVersion,
-    string EventId,
-    long Revision,
-    string Type,
-    JsonElement Payload);
-
 internal sealed record CliActionResult(
     bool Ok,
     string? Action,
@@ -124,10 +116,6 @@ internal sealed record CliVersion(
     string ApplicationPath,
     string? BuildId);
 internal sealed record CliHelp(string Name, string[] Commands);
-internal sealed record PluginDoctorResult(
-    bool Healthy,
-    IReadOnlyList<string> CatalogErrors,
-    IReadOnlyList<InstalledPluginStatus> Installed);
 internal sealed record CliPreferencesSnapshot(
     string UsageBreakdownPeriod,
     string UsageActivityGrain,
@@ -148,34 +136,17 @@ internal sealed record CliPreferencesSnapshot(
     bool EmbedInTaskbar,
     string[] HiddenDockItems);
 
-internal sealed record ProcessAcceptanceArtifact(
-    string PluginId,
-    bool Discovered,
-    bool Handshake,
-    bool Refresh,
-    bool CredentialBridge,
-    bool ErrorIsolation,
-    bool CancellationIsolation,
-    bool TimeoutIsolation,
-    bool DigestDriftDetected);
-
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     WriteIndented = false,
     UseStringEnumConverter = true)]
 [JsonSerializable(typeof(CliEnvelope))]
 [JsonSerializable(typeof(CliError))]
-[JsonSerializable(typeof(CliEventEnvelope))]
 [JsonSerializable(typeof(CliActionResult))]
 [JsonSerializable(typeof(CliStatus))]
 [JsonSerializable(typeof(AppProcessStatus))]
 [JsonSerializable(typeof(CliVersion))]
 [JsonSerializable(typeof(CliHelp))]
-[JsonSerializable(typeof(PluginDoctorResult))]
-[JsonSerializable(typeof(MigrationStatus))]
-[JsonSerializable(typeof(InstalledPluginStatus))]
-[JsonSerializable(typeof(AcceptanceResult))]
 [JsonSerializable(typeof(CliPreferencesSnapshot))]
-[JsonSerializable(typeof(ProcessAcceptanceArtifact))]
 [JsonSerializable(typeof(string[]))]
 internal partial class CliJsonContext : JsonSerializerContext;

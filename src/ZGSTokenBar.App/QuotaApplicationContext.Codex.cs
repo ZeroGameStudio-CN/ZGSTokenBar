@@ -1,13 +1,5 @@
-using System.Diagnostics;
 using System.Globalization;
-using System.Reflection;
-using System.Runtime.InteropServices;
-using ZGSTokenBar.Builtins;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
-using ZGSTokenBar.PluginAdapters;
-using ZGSTokenBar.PluginSdk;
-using ZGSTokenBar.Transport.NamedPipe;
 
 namespace ZGSTokenBar.App;
 
@@ -133,10 +125,6 @@ internal sealed partial class QuotaApplicationContext
                 }
                 _bar.SetCodexTokenUsage(summary);
                 PublishCombinedLiveOutputRate(DateTimeOffset.UtcNow);
-                _pluginHost.Publish(CorePluginProjection.CodexUsage(
-                    "zgstokenbar.usage.codex-local",
-                    summary,
-                    observedAt));
             }
         }
         catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
@@ -170,8 +158,6 @@ internal sealed partial class QuotaApplicationContext
             _cachedCodexTokenUsage = summary;
             _bar.SetCodexTokenUsage(summary);
             PublishCombinedLiveOutputRate(now);
-            _pluginHost.Publish(CorePluginProjection.CodexUsage(
-                "zgstokenbar.usage.codex-local", summary, now));
         }
         catch (OperationCanceledException) when (_shutdown.IsCancellationRequested) { }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }

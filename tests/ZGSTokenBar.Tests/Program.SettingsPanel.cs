@@ -308,39 +308,8 @@ internal partial class Program
         Equal(.4, draft.ResultSettings?.TaskbarPosition, "Save preserves taskbar position");
     }
 
-    static PluginStatus AiGatewayTestPluginStatus(bool enabled)
-    {
-        var manifest = new PluginManifest(
-            1,
-            PluginIdentity.Id,
-            PluginIdentity.Version,
-            1,
-            0,
-            PluginRuntime.Process,
-            false,
-            "ai-gateway",
-            ["balance"],
-            false,
-            400,
-            [])
-        {
-            DisplayName = "DeepSeek Harness",
-            CredentialSlots = [],
-        };
-        using var plugin = new AiGatewayObserverPlugin();
-        return new PluginStatus(
-            manifest,
-            enabled,
-            0,
-            new PluginHealth(
-                PluginHealthCode.Unavailable,
-                false,
-                false,
-                DateTimeOffset.UtcNow,
-                "zgstokenbar.provider.ai-gateway.health.unavailable"),
-            [],
-            plugin.Describe().Settings);
-    }
+    static ModuleStatus AiGatewayTestPluginStatus(bool enabled) =>
+        new(ModuleCatalog.DeepSeekHarnessId, "DeepSeek Harness", enabled, false);
 
     static void LayoutControlTree(System.Windows.Forms.Control control)
     {

@@ -9,7 +9,6 @@ using ZGSTokenBar.App;
 using ZGSTokenBar.Plugin.Router;
 using ZGSTokenBar.PluginSdk;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
 
 internal static partial class RouterModuleTests
 {
@@ -42,7 +41,6 @@ internal static partial class RouterModuleTests
         LocalQueueUnavailable();
         TimeoutStaysVisibleAndDistinctFromDisconnect();
         QueueBadgeDigits();
-        QueueRefreshRecovery();
         OwnedFontScaling();
         DailyThroughputSummary();
         CrossProjectSlotOverlap();
@@ -361,28 +359,24 @@ internal static partial class RouterModuleTests
     private static void ExpandedSummary()
     {
         using var handler = new Fixture();
-        var plugin = new RouterPlugin(new RouterMonitorClient(handler));
-        try
-        {
-            var snapshot = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            string Value(string key) => snapshot.MiniCards.Single().Summary.Single(item => item.LabelKey == key).Value.Text ?? "";
-            Check(Value("router.project") == "POB" && Value("router.phase") == "清理" && Value("router.elapsed") == "1:25",
-                "Expanded bar reads the public project, phase and elapsed metadata");
-            handler.NativeError = true;
-            snapshot = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            Check(Value("router.phase") == "有错误" && snapshot.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.state").Status == "attention",
-                "A native error observation has an attention icon even while the original operation continues");
-            handler.NativeError = false;
-            handler.Empty = true;
-            snapshot = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            Check(Value("router.phase") == "空闲" && Value("router.elapsed") == "", "Idle expanded cards do not retain a running duration");
-            handler.Stale = true;
-            snapshot = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            Check(Value("router.phase") == "状态未确认" && Value("router.elapsed") == "", "Stale expanded data is explicitly unconfirmed");
-            Check(handler.Posts == 0 && handler.Routes.All(uri => uri.AbsolutePath is "/health" or "/api/projects" or "/api/view"),
-                "Expanded presentation needs no additional endpoints or execution controls");
-        }
-        finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        using var plugin = new RouterPlugin(new RouterMonitorClient(handler));
+        var reading = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        string Value(string key) => reading.Card!.Summary.Single(item => item.LabelKey == key).Value.Text ?? "";
+        Check(Value("router.project") == "POB" && Value("router.phase") == "清理" && Value("router.elapsed") == "1:25",
+            "Expanded bar reads the public project, phase and elapsed metadata");
+        handler.NativeError = true;
+        reading = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        Check(Value("router.phase") == "有错误" && reading.Card!.Summary.Single(item => item.LabelKey == "router.state").Status == "attention",
+            "A native error observation has an attention icon even while the original operation continues");
+        handler.NativeError = false;
+        handler.Empty = true;
+        reading = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        Check(Value("router.phase") == "空闲" && Value("router.elapsed") == "", "Idle expanded cards do not retain a running duration");
+        handler.Stale = true;
+        reading = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        Check(Value("router.phase") == "状态未确认" && Value("router.elapsed") == "", "Stale expanded data is explicitly unconfirmed");
+        Check(handler.Posts == 0 && handler.Routes.All(uri => uri.AbsolutePath is "/health" or "/api/projects" or "/api/view"),
+            "Expanded presentation needs no additional endpoints or execution controls");
     }
 
     private static void MultiProjectQueueSummary()
@@ -410,88 +404,76 @@ internal static partial class RouterModuleTests
         handler.ProjectViews[first] = View(first, 0, "running");
         handler.ProjectViews[queued] = View(queued, 9);
         handler.ProjectViews[blocked] = View(blocked, 3, "blocked");
-        var plugin = new RouterPlugin(new RouterMonitorClient(handler));
-        try
-        {
-            PluginDataSnapshot Refresh() => plugin.RefreshAsync(new(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            long? Count(PluginDataSnapshot data) => data.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.queued").Value.Integer;
-            var data = Refresh();
-            Check(Count(data) == 12, "An executing first project with no queue cannot hide other projects' waiting requests");
-            Check(data.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.project").Value.Text == "P5"
-                && data.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.state").Status == "running",
-                "The global queue badge preserves the selected project's execution metadata");
-            Check(handler.Routes.Count(route => route.AbsolutePath == "/api/view") == 3
-                && !handler.Routes.Any(route => route.Query.Contains(idle)) && handler.Posts == 0,
-                "Queue totals reuse the selected view, skip idle projects and send no controls");
-            handler.ProjectViews[queued] = View(queued, 4);
-            handler.ProjectViews[blocked] = View(blocked, 0, "blocked");
-            Check(Count(Refresh()) == 4, "A refresh replaces the global total without retaining old counts or counting blocked work");
-            handler.ProjectViews[queued] = View(queued, 0);
-            Check(Count(Refresh()) == 0, "Running and blocked requests do not keep a queue badge after every queue drains");
-            handler.ProjectViews[queued] = View(queued, 9, stale: true);
-            Check(Refresh().Health.Code == PluginHealthCode.Unavailable, "A stale secondary project cannot produce a current aggregate");
-            handler.ProjectViews[queued] = View(queued, 9);
-            handler.UnavailableProject = queued;
-            data = Refresh();
-            Check(data.Health.Code == PluginHealthCode.Unavailable && Count(data) == 0
-                && data.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.state").Status == "unknown",
-                "A failed secondary project marks the aggregate unavailable instead of publishing a partial total");
-            handler.UnavailableProject = null;
-            handler.ProjectViews[queued] = View(first, 9);
-            Check(Refresh().Health.Code == PluginHealthCode.Unavailable, "Secondary observations retain exact project binding");
-            handler.Routes.Clear();
-            using var client = new RouterMonitorClient(handler);
-            var selected = client.SnapshotAsync(first).GetAwaiter().GetResult();
-            Check(selected.ProjectKey == first && handler.Routes.Count(route => route.AbsolutePath == "/api/view") == 1,
-                "Popup snapshots stay scoped to the selected project without aggregate reads");
-        }
-        finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        using var plugin = new RouterPlugin(new RouterMonitorClient(handler));
+        RouterCardReading Refresh() => plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        long? Count(RouterCardReading data) => data.Card!.Summary.Single(item => item.LabelKey == "router.queued").Value.Integer;
+        var data = Refresh();
+        Check(Count(data) == 12, "An executing first project with no queue cannot hide other projects' waiting requests");
+        Check(data.Card!.Summary.Single(item => item.LabelKey == "router.project").Value.Text == "P5"
+            && data.Card.Summary.Single(item => item.LabelKey == "router.state").Status == "running",
+            "The global queue badge preserves the selected project's execution metadata");
+        Check(handler.Routes.Count(route => route.AbsolutePath == "/api/view") == 3
+            && !handler.Routes.Any(route => route.Query.Contains(idle)) && handler.Posts == 0,
+            "Queue totals reuse the selected view, skip idle projects and send no controls");
+        handler.ProjectViews[queued] = View(queued, 4);
+        handler.ProjectViews[blocked] = View(blocked, 0, "blocked");
+        Check(Count(Refresh()) == 4, "A refresh replaces the global total without retaining old counts or counting blocked work");
+        handler.ProjectViews[queued] = View(queued, 0);
+        Check(Count(Refresh()) == 0, "Running and blocked requests do not keep a queue badge after every queue drains");
+        handler.ProjectViews[queued] = View(queued, 9, stale: true);
+        Check(!Refresh().Connected, "A stale secondary project cannot produce a current aggregate");
+        handler.ProjectViews[queued] = View(queued, 9);
+        handler.UnavailableProject = queued;
+        data = Refresh();
+        Check(!data.Connected && Count(data) == 0
+            && data.Card!.Summary.Single(item => item.LabelKey == "router.state").Status == "unknown",
+            "A failed secondary project marks the aggregate unavailable instead of publishing a partial total");
+        handler.UnavailableProject = null;
+        handler.ProjectViews[queued] = View(first, 9);
+        Check(!Refresh().Connected, "Secondary observations retain exact project binding");
+        handler.Routes.Clear();
+        using var client = new RouterMonitorClient(handler);
+        var selected = client.SnapshotAsync(first).GetAwaiter().GetResult();
+        Check(selected.ProjectKey == first && handler.Routes.Count(route => route.AbsolutePath == "/api/view") == 1,
+            "Popup snapshots stay scoped to the selected project without aggregate reads");
     }
 
     private static void LocalQueueUnavailable()
     {
         using var handler = new Fixture { LocalQueueUnavailable = true };
-        var plugin = new RouterPlugin(new RouterMonitorClient(handler));
-        try
-        {
-            var first = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            Check(first.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.state").Value.Text == "队列暂不可用",
-                "A monitor-online local queue outage remains visible in the Router card");
-            handler.LocalQueueUnavailable = false;
-            plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            handler.LocalQueueUnavailable = true;
-            var snapshot = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            var state = snapshot.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.state");
-            Check(state.Value.Text == "队列暂不可用" && state.Status == "unknown" && snapshot.Health.Code == PluginHealthCode.Unavailable,
-                "HTTP 503 local queue failures are distinct from transport disconnects");
-            Check(snapshot.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.task").Value.Text!.Contains("监视进程在线"),
-                "Local queue outage keeps the monitor-online explanation");
-        }
-        finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+        using var plugin = new RouterPlugin(new RouterMonitorClient(handler));
+        var first = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        Check(first.Card!.Summary.Single(item => item.LabelKey == "router.state").Value.Text == "队列暂不可用",
+            "A monitor-online local queue outage remains visible in the Router card");
+        handler.LocalQueueUnavailable = false;
+        plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        handler.LocalQueueUnavailable = true;
+        var reading = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        var state = reading.Card!.Summary.Single(item => item.LabelKey == "router.state");
+        Check(state.Value.Text == "队列暂不可用" && state.Status == "unknown" && !reading.Connected,
+            "HTTP 503 local queue failures are distinct from transport disconnects");
+        Check(reading.Card.Summary.Single(item => item.LabelKey == "router.task").Value.Text!.Contains("监视进程在线"),
+            "Local queue outage keeps the monitor-online explanation");
     }
 
     private static void TimeoutStaysVisibleAndDistinctFromDisconnect()
     {
-        using var timeoutHandler = new Fixture { SimulateProjectsTimeout = true };
-        var plugin = new RouterPlugin(new RouterMonitorClient(timeoutHandler));
-        try
+        using (var timeoutHandler = new Fixture { SimulateProjectsTimeout = true })
+        using (var plugin = new RouterPlugin(new RouterMonitorClient(timeoutHandler)))
         {
-            var timedOut = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            var state = timedOut.MiniCards.Single().Summary.Single(item => item.LabelKey == "router.state");
-            Check(state.Value.Text == "响应超时" && state.Status == "unknown" && timedOut.Health.Code == PluginHealthCode.Unavailable,
+            var timedOut = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+            var state = timedOut.Card!.Summary.Single(item => item.LabelKey == "router.state");
+            Check(state.Value.Text == "响应超时" && state.Status == "unknown" && !timedOut.Connected,
                 "First-poll timeout keeps the Router card visible with an explicit timeout status");
         }
-        finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
 
-        using var refusedHandler = new Fixture { SimulateConnectionRefused = true };
-        var unseenPlugin = new RouterPlugin(new RouterMonitorClient(refusedHandler));
-        try
+        using (var refusedHandler = new Fixture { SimulateConnectionRefused = true })
+        using (var unseenPlugin = new RouterPlugin(new RouterMonitorClient(refusedHandler)))
         {
-            var refused = unseenPlugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            Check(refused.MiniCards.Count == 0 && refused.Health.Code == PluginHealthCode.Unavailable,
+            var refused = unseenPlugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+            Check(refused.Card is null && !refused.Connected,
                 "First-poll connection refused keeps the Router card hidden when no monitor has ever been observed");
         }
-        finally { unseenPlugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
 
         using var form = new RouterMonitorForm(new RouterMonitorClient(new Fixture()), observe: false, initialProject: Fixture.Project)
         { ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
@@ -938,64 +920,6 @@ internal static partial class RouterModuleTests
             "A changed count is displayed without closing a pinned popup");
         bar.HidePluginPopover();
         Check(!popup.Visible, "Presentation hide never sends Router controls");
-    }
-
-    private static void QueueRefreshRecovery()
-    {
-        using var handler = new Fixture();
-        var plugin = new RouterPlugin(new RouterMonitorClient(handler));
-        var root = Path.Combine(Path.GetTempPath(), "router-card-events-" + Guid.NewGuid().ToString("N"));
-        var host = new ZgsTokenBarHost([plugin], new EffectiveProfile(1, "test", [],
-            [new ProfilePlugin(RouterPlugin.Id, "1.0.0", true, 0, new Dictionary<string, JsonElement>())]),
-            "test", root, persistProfileState: false);
-        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        using var bar = new BarForm(new AppSettings(), QuotaSnapshot.Empty(DateTimeOffset.UtcNow), renderOnly: true);
-        bar.Show();
-        Task? watching = null;
-        try
-        {
-            host.StartAsync(stop.Token).AsTask().GetAwaiter().GetResult();
-            var subscription = host.Subscribe(includeValues: true);
-            void Publish(long count) => host.Publish(new(RouterPlugin.Id, DateTimeOffset.UtcNow,
-                new(PluginHealthCode.Current, true, true, DateTimeOffset.UtcNow, "router.current"), [Card("running", count)], []));
-            // Overflow the real bounded Host channel before the consumer starts.
-            for (var i = 0; i < 100; i++) Publish(i);
-            var recoveries = 0;
-            watching = PluginCardEventWatcher.RunAsync(host, subscription, item =>
-            {
-                if (item is null) Interlocked.Increment(ref recoveries);
-                bar.BeginInvoke(() => bar.SetPluginMiniCards(host.Snapshot(true).Plugins.Single().Cards!
-                    .Select(card => new PluginMiniCardView(RouterPlugin.Id, "Router", card,
-                        new Dictionary<string, string>(), null)).ToArray()));
-                return true;
-            }, stop.Token);
-            void Until(Func<bool> condition)
-            {
-                while (!condition())
-                {
-                    stop.Token.ThrowIfCancellationRequested();
-                    System.Windows.Forms.Application.DoEvents();
-                    Thread.Sleep(1);
-                }
-            }
-            Until(() => Volatile.Read(ref recoveries) == 1 && bar.DisplayedRouterQueuedCount == 99);
-            foreach (var count in new long[] { 1, 11, 0, 3 })
-            {
-                Publish(count);
-                Until(() => bar.DisplayedRouterQueuedCount == count);
-                Check(!watching.IsCompleted, "Queue card continues refreshing after subscriber recovery");
-            }
-            stop.Cancel();
-            Pump(watching);
-            Check(watching.IsCompletedSuccessfully, "Recovered card watcher shuts down without a dangling subscription");
-        }
-        finally
-        {
-            stop.Cancel();
-            if (watching is not null) Pump(watching);
-            host.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
-        }
     }
 
     private static void QueueBadgeDigits()
@@ -1857,16 +1781,12 @@ internal static partial class RouterModuleTests
         using var pluginHandler = new Fixture { SimulateConnectionRefused = true };
         using var panelHandler = new Fixture { EmptyQueue = true };
         var plugin = new RouterPlugin(new RouterMonitorClient(pluginHandler));
-        var root = Path.Combine(Path.GetTempPath(), "router-module-warm-" + Guid.NewGuid().ToString("N"));
-        var host = new ZgsTokenBarHost([plugin], new EffectiveProfile(1, "test", [],
-            [new ProfilePlugin(RouterPlugin.Id, "1.0.0", true, 0, new Dictionary<string, JsonElement>())]),
-            "test", root, persistProfileState: false);
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var scheduler = new RefreshScheduler();
         using var bar = new BarForm(new AppSettings(), QuotaSnapshot.Empty(DateTimeOffset.UtcNow), renderOnly: true)
             { Location = new(-30000, -30000), Opacity = 0 };
         bar.Show();
-        using var module = new RouterModule(bar, host, () => true, stop.Token, scheduler);
+        using var module = new RouterModule(bar, static () => { }, () => true, stop.Token, scheduler, plugin);
         using var hiddenPanel = new RouterMonitorForm(new RouterMonitorClient(panelHandler), observe: false, initialProject: Fixture.Project)
             { ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
@@ -1874,7 +1794,6 @@ internal static partial class RouterModuleTests
         var refreshMethod = typeof(RouterModule).GetMethod("RefreshMonitorAsync", flags)!;
         try
         {
-            host.StartAsync(stop.Token).AsTask().GetAwaiter().GetResult();
             var disconnectedTask = (Task<bool>)refreshMethod.Invoke(module, [])!;
             Pump(disconnectedTask);
             var disconnectedOk = disconnectedTask.GetAwaiter().GetResult();
@@ -1899,8 +1818,6 @@ internal static partial class RouterModuleTests
         {
             stop.Cancel();
             module.Dispose();
-            host.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
         }
     }
 
@@ -2018,12 +1935,11 @@ internal static partial class RouterModuleTests
         });
         handler.ProjectViews[Fixture.Project] = WindowView("running", "外部窗口运行中", "warning");
 
-        var plugin = new RouterPlugin(new RouterMonitorClient(handler));
-        try
+        using (var plugin = new RouterPlugin(new RouterMonitorClient(handler)))
         {
-            var running = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            var runningSummary = running.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
-            Check(running.Health.Code == PluginHealthCode.Current
+            var running = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+            var runningSummary = running.Card!.Summary.ToDictionary(item => item.LabelKey);
+            Check(running.Connected
                 && runningSummary["router.project"].Value.Text == "POB"
                 && runningSummary["router.state"].Status == "running"
                 && runningSummary["router.phase"].Value.Text == "外部窗口"
@@ -2031,13 +1947,12 @@ internal static partial class RouterModuleTests
                 "Taskbar card selects and displays an active external window even with zero pending jobs");
 
             handler.ProjectViews[Fixture.Project] = WindowView("blocked", "外部窗口待处理", "negative", "Packages/manifest.json 未恢复");
-            var blocked = plugin.RefreshAsync(new PluginRefreshContext(DateTimeOffset.UtcNow, "test", 0), default).AsTask().GetAwaiter().GetResult();
-            var blockedSummary = blocked.MiniCards.Single().Summary.ToDictionary(item => item.LabelKey);
+            var blocked = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+            var blockedSummary = blocked.Card!.Summary.ToDictionary(item => item.LabelKey);
             Check(blockedSummary["router.state"].Status == "attention"
                 && blockedSummary["router.phase"].Value.Text == "窗口待处理",
                 "Blocked external window surfaces attention icon and status on the taskbar card");
         }
-        finally { plugin.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
 
         using var client = new RouterMonitorClient(handler);
         var all = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();

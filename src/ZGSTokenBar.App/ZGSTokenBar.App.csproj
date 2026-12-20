@@ -32,11 +32,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\ZGSTokenBar.Core\ZGSTokenBar.Core.csproj" />
-    <ProjectReference Include="..\ZGSTokenBar.PluginAdapters\ZGSTokenBar.PluginAdapters.csproj" />
-    <ProjectReference Include="..\ZGSTokenBar.PluginSdk\ZGSTokenBar.PluginSdk.csproj" />
-    <ProjectReference Include="..\ZGSTokenBar.Builtins\ZGSTokenBar.Builtins.csproj" />
-    <ProjectReference Include="..\ZGSTokenBar.Host\ZGSTokenBar.Host.csproj" />
-    <ProjectReference Include="..\ZGSTokenBar.Transport.NamedPipe\ZGSTokenBar.Transport.NamedPipe.csproj" />
     <InternalsVisibleTo Include="ZGSTokenBar.Tests" />
   </ItemGroup>
   <ItemGroup>
@@ -50,9 +45,5 @@
     <EmbeddedResource Include="Assets\openrouter-official-icon.png" LogicalName="ZGSTokenBar.App.Assets.openrouter-official-icon.png" />
     <EmbeddedResource Include="Assets\xai-official-icon.png" LogicalName="ZGSTokenBar.App.Assets.xai-official-icon.png" />
     <EmbeddedResource Include="Assets\grok-official-icon.png" LogicalName="ZGSTokenBar.App.Assets.grok-official-icon.png" />
-  </ItemGroup>
-  <ItemGroup Condition="'$(BundledPluginPackage)' != ''">
-    <EmbeddedResource Include="$(BundledPluginPackage)"
-                      LogicalName="ZGSTokenBar.App.BundledPlugins.DeepSeekHarness.zgsplugin" />
   </ItemGroup>
 </Project>

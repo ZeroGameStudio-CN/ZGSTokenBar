@@ -3,9 +3,7 @@ using System.Globalization;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
-using ZGSTokenBar.Builtins;
 using ZGSTokenBar.Core;
-using ZGSTokenBar.Host;
 using ZGSTokenBar.Plugin.Router;
 using ZGSTokenBar.PluginSdk;
 using ZGSTokenBar.Transport.NamedPipe;
@@ -55,19 +53,15 @@ internal static partial class CliApplication
         {
             "app" => await AppCommandAsync(commandArgs, commandLine),
             "api" => await ApiCommandAsync(commandArgs, commandLine),
-            "profile" => ProfileCommand(commandArgs, commandLine),
             "config" => await ConfigCommandAsync(commandArgs, commandLine),
             "plugin" => await PluginCommandAsync(commandArgs, commandLine),
-            "snapshot" => await SnapshotCommandAsync(commandArgs, commandLine),
             "mini" => await MiniCommandAsync(commandArgs, commandLine),
             "window" => await WindowCommandAsync(commandArgs, commandLine),
             "router" => await RouterCommandAsync(commandArgs, commandLine),
             "codex-usage" => await CodexHistoryCommandAsync(commandArgs, commandLine),
             "codex-accounts" => await CodexAccountsCommandAsync(commandArgs, commandLine),
             "cockpit-accounts" => await CockpitAccountsCommandAsync(commandArgs, commandLine),
-            "watch" => await WatchCommandAsync(commandArgs, commandLine),
-            "acceptance" => await AcceptanceCommandAsync(commandArgs, commandLine),
-            _ => await PluginNamespaceCommandAsync(commandLine),
+            _ => CliOutput.Unknown(commandLine.CommandText, commandLine.Json),
         };
     }
 
@@ -288,114 +282,59 @@ internal static partial class CliApplication
             : CliOutput.Unknown($"api {subcommand}", options.Json);
     }
 
-    private static int ProfileCommand(string[] commandArgs, CliArguments options)
+    private static async Task<int> PluginCommandAsync(string[] commandArgs, CliArguments options)
     {
-        var subcommand = Subcommand(commandArgs, "show");
-        var profile = EffectiveProfileFor(options.Profile);
-        return subcommand switch
+        var subcommand = Subcommand(commandArgs, "list");
+        if (subcommand == "list")
         {
-            "list" => CliOutput.Result(
-                options.Json,
-                "profile list",
-                JsonSerializer.SerializeToElement(
-                    new[] { "desktop", "headless" },
-                    CliJsonContext.Default.StringArray),
-                "desktop\nheadless"),
-            "show" => CliOutput.Result(
-                options.Json,
-                "profile show",
-                JsonSerializer.SerializeToElement(profile, ApiJsonContext.Default.EffectiveProfile)),
-            "dump" => CliOutput.Result(
-                options.Json,
-                "profile dump",
-                JsonSerializer.SerializeToElement(profile, ApiJsonContext.Default.EffectiveProfile)),
-            "validate" => ValidateProfile(options.Json, profile),
-            _ => CliOutput.Unknown($"profile {subcommand}", options.Json),
-        };
-    }
-
-    private static int ValidateProfile(bool asJson, EffectiveProfile profile)
-    {
-        var store = new AppSettingsStore();
-        var plugins = LoadPlugins(store);
-        ZgsTokenBarHost? host = null;
-        try
-        {
-            var errors = PluginValidation.ValidateCatalog(plugins.Select(plugin => plugin.Manifest).ToArray());
-            if (errors.Count > 0)
+            if (options.Profile == "desktop")
             {
-                CliOutput.Write(asJson, "profile validate", null,
-                    new(
-                        "invalid_profile",
-                        "Profile validation failed.",
-                        false,
-                        errors.ToDictionary(value => value, _ => "true", StringComparer.Ordinal)));
-                return 2;
+                var live = await InvokeApiAsync("plugin.list", null, options);
+                if (live.Ok) return CliOutput.Result(options.Json, "plugin list", live.Result ?? CliOutput.EmptyObject());
+                if (live.Error?.Code != "app_not_running") return WriteApiFailure("plugin list", options.Json, live);
             }
-            host = new(
-                plugins,
-                profile,
-                ProductVersion(),
-                store.DataDirectory,
-                persistProfileState: false);
-            return CliOutput.Result(
-                asJson,
-                "profile validate",
-                CliOutput.ObjectElement(("valid", true), ("profile", profile.Name)),
-                $"Profile {profile.Name} is valid.");
+            var modules = ModuleCatalog.ListFor(new AppSettingsStore().Load());
+            return CliOutput.Result(options.Json, "plugin list",
+                JsonSerializer.SerializeToElement(modules, ApiJsonContext.Default.ModuleStatusArray));
         }
-        finally
+        if (subcommand is "enable" or "disable")
         {
-            if (host is not null) host.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            else
+            var moduleId = Positional(commandArgs, 1);
+            if (moduleId is null) return CliOutput.Invalid(options.Json, $"plugin {subcommand}", "Module ID is required.");
+            var enabled = subcommand == "enable";
+            if (options.Profile == "headless")
             {
-                foreach (var plugin in plugins)
+                if (ProcessStatus().Running)
                 {
-                    plugin.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                    CliOutput.Write(options.Json, $"plugin {subcommand}", null,
+                        new("app_running", "Stop ZGSTokenBar before changing headless configuration."));
+                    return 4;
                 }
+                if (!ModuleCatalog.TryFind(moduleId, out var entry))
+                {
+                    CliOutput.Write(options.Json, $"plugin {subcommand}", null, new("plugin_not_found", "Module was not found."));
+                    return 4;
+                }
+                if (!enabled && entry.Required)
+                {
+                    CliOutput.Write(options.Json, "plugin disable", null, new("plugin_required", "Required module cannot be disabled."));
+                    return 4;
+                }
+                var store = new AppSettingsStore();
+                var settings = store.Load();
+                settings.SetPluginEnabled(moduleId, enabled);
+                store.Save(settings);
+                return CliOutput.Result(options.Json, $"plugin {subcommand}",
+                    CliOutput.ObjectElement(("pluginId", moduleId), ("enabled", enabled)));
             }
+            return await UnaryAsync(
+                $"plugin {subcommand}",
+                "plugin.setEnabled",
+                CliOutput.ObjectElement(("pluginId", moduleId), ("enabled", enabled)),
+                options);
         }
+        return CliOutput.Unknown($"plugin {subcommand}", options.Json);
     }
-
-    private static int RestoreV1(bool asJson, SettingsMigrationManager migration)
-    {
-        if (ProcessStatus().Running)
-        {
-            CliOutput.Write(asJson, "config migration restore-v1", null,
-                new("app_running", "Stop ZGSTokenBar before restoring configuration."));
-            return 4;
-        }
-        try
-        {
-            var status = migration.RestoreV1();
-            return CliOutput.Result(
-                asJson,
-                "config migration restore-v1",
-                JsonSerializer.SerializeToElement(status, CliJsonContext.Default.MigrationStatus),
-                "Version 1 settings restored.");
-        }
-        catch (InvalidDataException)
-        {
-            CliOutput.Write(asJson, "config migration restore-v1", null,
-                new("invalid_request", "The v1 backup is missing or invalid."));
-            return 4;
-        }
-        catch (IOException)
-        {
-            CliOutput.Write(asJson, "config migration restore-v1", null,
-                new("internal", "Settings restore could not be completed."));
-            return 4;
-        }
-    }
-
-    private static Task<int> SnapshotCommandAsync(string[] commandArgs, CliArguments options) =>
-        UnaryAsync(
-            "snapshot",
-            "snapshot.get",
-            CliOutput.ObjectElement(
-                ("pluginId", Option(commandArgs, "--plugin")),
-                ("includeValues", commandArgs.Contains("--include-values", StringComparer.OrdinalIgnoreCase))),
-            options);
 
     private static async Task<int> MiniCommandAsync(string[] commandArgs, CliArguments options)
     {
@@ -522,102 +461,13 @@ internal static partial class CliApplication
             : CliOutput.Unknown($"window {subcommand}", options.Json);
     }
 
-    private static async Task<int> WatchCommandAsync(string[] commandArgs, CliArguments options)
-    {
-        if (options.Profile == "headless")
-        {
-            CliOutput.Write(
-                options.Json,
-                "watch",
-                null,
-                new("command_requires_desktop", "Event watch requires the desktop profile."));
-            return 4;
-        }
-        var request = Request(
-            "events.watch",
-            CliOutput.ObjectElement(
-                ("includeValues", commandArgs.Contains("--include-values", StringComparer.OrdinalIgnoreCase))));
-        using var cancellation = ConsoleCancellation();
-        try
-        {
-            await foreach (var item in new ZgsNamedPipeClient().WatchAsync(
-                               request,
-                               cancellation.Token,
-                               connectTimeout: options.Timeout))
-            {
-                switch (item)
-                {
-                    case ApiResponseEnvelope response when !response.Ok:
-                        return WriteApiFailure("watch", options.Json, response);
-                    case ApiResponseEnvelope response:
-                        if (options.Json) CliOutput.Write(true, "watch", response.Result, null);
-                        else Console.WriteLine("Watching ZGSTokenBar events. Press Ctrl+C to stop.");
-                        break;
-                    case HostEvent hostEvent:
-                        if (options.Json)
-                        {
-                            Console.WriteLine(JsonSerializer.Serialize(
-                                new CliEventEnvelope(
-                                    1,
-                                    hostEvent.EventId,
-                                    hostEvent.Revision,
-                                    hostEvent.Type,
-                                    hostEvent.Payload),
-                                CliJsonContext.Default.CliEventEnvelope));
-                        }
-                        else
-                        {
-                            Console.WriteLine($"{hostEvent.Revision} {hostEvent.Type}");
-                        }
-                        break;
-                }
-            }
-        }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-        {
-            return 0;
-        }
-        return 0;
-    }
-
-    private static async Task<int> AcceptanceCommandAsync(string[] commandArgs, CliArguments options)
-    {
-        var subcommand = Subcommand(commandArgs, "run");
-        if (subcommand != "run"
-            || !commandArgs.Contains("--isolated", StringComparer.OrdinalIgnoreCase))
-        {
-            return CliOutput.Invalid(
-                options.Json,
-                "acceptance",
-                "Use acceptance run --isolated --artifacts <directory>.");
-        }
-        var artifacts = Option(commandArgs, "--artifacts");
-        if (string.IsNullOrWhiteSpace(artifacts))
-        {
-            return CliOutput.Invalid(options.Json, "acceptance", "--artifacts is required.");
-        }
-        var result = await IsolatedAcceptance.RunAsync(artifacts, CancellationToken.None);
-        var value = JsonSerializer.SerializeToElement(result, CliJsonContext.Default.AcceptanceResult);
-        if (result.Passed) return CliOutput.Result(
-            options.Json,
-            "acceptance run",
-            value,
-            "Isolated acceptance passed.");
-        CliOutput.Write(options.Json, "acceptance run", value,
-            new("internal", "Isolated acceptance failed."));
-        return 4;
-    }
-
     private static async Task<int> UnaryAsync(
         string command,
         string method,
         JsonElement? parameters,
         CliArguments options)
     {
-        if (options.Profile == "headless"
-            && (method.StartsWith("ui.", StringComparison.Ordinal)
-                || method.StartsWith("window.", StringComparison.Ordinal)
-                || method.StartsWith("app.", StringComparison.Ordinal)))
+        if (options.Profile == "headless")
         {
             CliOutput.Write(options.Json, command, null,
                 new("command_requires_desktop", "Command requires the desktop profile."));
@@ -628,95 +478,14 @@ internal static partial class CliApplication
         return CliOutput.Result(options.Json, command, response.Result ?? CliOutput.EmptyObject());
     }
 
-    private static async ValueTask<ApiResponseEnvelope> InvokeApiAsync(
+    private static ValueTask<ApiResponseEnvelope> InvokeApiAsync(
         string method,
         JsonElement? parameters,
-        CliArguments options)
-    {
-        if (options.Profile == "headless")
-        {
-            return await InvokeHeadlessAsync(method, parameters, options.Timeout);
-        }
-        return await new ZgsNamedPipeClient().InvokeAsync(
+        CliArguments options) =>
+        new ZgsNamedPipeClient().InvokeAsync(
             Request(method, parameters),
             options.Timeout,
             CancellationToken.None);
-    }
-
-    private static async ValueTask<ApiResponseEnvelope> InvokeHeadlessAsync(
-        string method,
-        JsonElement? parameters,
-        TimeSpan timeout)
-    {
-        var request = Request(method, parameters);
-        using var deadline = new CancellationTokenSource(timeout);
-        var store = new AppSettingsStore();
-        var settings = store.Load();
-        var plugins = LoadSelectedPlugins(store);
-        ZgsTokenBarHost? host = null;
-        try
-        {
-            var profile = ComposeProfile("headless", settings, plugins);
-            host = new(
-                plugins,
-                profile,
-                ProductVersion(),
-                store.DataDirectory,
-                persistProfileState: false);
-            await host.StartAsync(deadline.Token);
-            if (method == "plugin.data.get"
-                && parameters is JsonElement dataParameters
-                && dataParameters.TryGetProperty("pluginId", out var pluginIdValue)
-                && pluginIdValue.ValueKind == JsonValueKind.String
-                && pluginIdValue.GetString() is { } pluginId)
-            {
-                await host.RefreshPluginAsync(pluginId, "headless", deadline.Token);
-            }
-            else if (method == "snapshot.get")
-            {
-                var selected = parameters is JsonElement snapshotParameters
-                    && snapshotParameters.TryGetProperty("pluginId", out var selectedValue)
-                    && selectedValue.ValueKind == JsonValueKind.String
-                        ? selectedValue.GetString()
-                        : null;
-                var targets = host.ListPlugins().Where(plugin =>
-                    plugin.Enabled && (selected is null || plugin.Manifest.Id == selected));
-                foreach (var plugin in targets)
-                {
-                    try
-                    {
-                        await host.RefreshPluginAsync(plugin.Manifest.Id, "headless", deadline.Token);
-                    }
-                    catch (HostCommandException)
-                    {
-                        // A snapshot retains failed plugin health and continues other refreshes.
-                    }
-                }
-            }
-            return await host.DispatchAsync(request, deadline.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            return new(1, request.RequestId, false, null, new("timeout", "Headless command timed out.", true));
-        }
-        catch (HostCommandException exception)
-        {
-            return new(1, request.RequestId, false, null,
-                new(exception.Code, exception.SafeMessage, exception.Retryable, exception.Details));
-        }
-        catch
-        {
-            return new(1, request.RequestId, false, null, new("internal", "Headless command failed."));
-        }
-        finally
-        {
-            if (host is not null) await host.DisposeAsync();
-            else
-            {
-                foreach (var plugin in plugins) await plugin.DisposeAsync();
-            }
-        }
-    }
 
     private static ApiRequestEnvelope Request(string method, JsonElement? parameters) =>
         new(1, Guid.NewGuid().ToString("N"), method, parameters);
@@ -741,64 +510,6 @@ internal static partial class CliApplication
             _ => 4,
         };
     }
-
-    private static EffectiveProfile EffectiveProfileFor(string profile)
-    {
-        var store = new AppSettingsStore();
-        var settings = store.Load();
-        var plugins = LoadPlugins(store);
-        try
-        {
-            return ComposeProfile(profile, settings, plugins);
-        }
-        finally
-        {
-            foreach (var plugin in plugins)
-            {
-                plugin.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            }
-        }
-    }
-
-    private static List<IZgsPlugin> LoadSelectedPlugins(
-        AppSettingsStore store,
-        bool withCredentials = true)
-    {
-        var builtins = GeneratedBuiltinPluginRegistry.Create().ToList();
-        var processPlugins = withCredentials
-            ? new PluginPackageManager(store.DataDirectory).LoadProcessPlugins(new PluginCredentialStore())
-            : new PluginPackageManager(store.DataDirectory).LoadProcessPlugins();
-        var selection = PluginCatalogComposer.SelectOptional(builtins, processPlugins);
-        builtins.AddRange(selection.Accepted);
-        foreach (var rejected in selection.Rejected)
-        {
-            try { rejected.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
-            catch { }
-        }
-        return builtins;
-    }
-
-    private static List<IZgsPlugin> LoadPlugins(
-        AppSettingsStore store,
-        bool withCredentials = true)
-    {
-        var plugins = GeneratedBuiltinPluginRegistry.Create().ToList();
-        plugins.AddRange(withCredentials
-            ? new PluginPackageManager(store.DataDirectory).LoadProcessPlugins(new PluginCredentialStore())
-            : new PluginPackageManager(store.DataDirectory).LoadProcessPlugins());
-        return plugins;
-    }
-
-    private static EffectiveProfile ComposeProfile(
-        string profile,
-        AppSettings settings,
-        IReadOnlyList<IZgsPlugin> plugins) =>
-        ProfileComposition.IncludePlugins(
-            profile == "headless"
-                ? BuiltinProfiles.Headless(settings.PluginEnabled)
-                : BuiltinProfiles.Desktop(settings.PluginEnabled),
-            plugins.Select(plugin => plugin.Manifest),
-            settings.PluginEnabled);
 
     private static CliStatus ProcessStatus()
     {

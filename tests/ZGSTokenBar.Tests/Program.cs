@@ -12,8 +12,6 @@ using System.Text.Json.Nodes;
 using ZGSTokenBar.Core;
 using ZGSTokenBar.Tests;
 using ZGSTokenBar.App;
-using ZGSTokenBar.Builtins;
-using ZGSTokenBar.Host;
 using ZGSTokenBar.PluginSdk;
 using ZGSTokenBar.Plugin.AiGatewayObserver;
 
@@ -293,9 +291,7 @@ if (args.Length == 1 && args[0] == "--persistence-regressions")
     PersistenceRegressionTests.LedgerSaveRetry();
     PersistenceRegressionTests.ConversationHistoryPersistence();
     ConversationHistoryRefreshTests.Run();
-    PersistenceRegressionTests.BuiltinDataRootIsolation();
-    PluginLifecycleRegressionTests.Run();
-    Console.WriteLine("PASS persistence and plugin lifecycle regressions");
+    Console.WriteLine("PASS persistence regressions");
     return 0;
 }
 
@@ -389,12 +385,6 @@ if (args.Length == 1
     TestAiGatewayObserverPlugin();
     Console.WriteLine("PASS AI Gateway read-only balance");
     return 0;
-}
-
-if (args.Length == 3
-    && string.Equals(args[0], "--ai-gateway-plugin-package", StringComparison.OrdinalIgnoreCase))
-{
-    return RunPluginPackage(args);
 }
 
 if (args.Length == 1
@@ -609,8 +599,10 @@ var tests = new (string Name, Action Run)[]
     ("Conversation byte checkpoints survive restart without duplicate accounting", ConversationCheckpointTests.Run),
     ("Retained conversation query and export", ConversationQueryTests.Run),
     ("Unchanged conversation refresh allocation and persistence", ConversationHistoryRefreshTests.Run),
-    ("Built-in plugin host data-root isolation", PersistenceRegressionTests.BuiltinDataRootIsolation),
-    ("Plugin refresh and disable lifecycle", PluginLifecycleRegressionTests.Run),
+    ("Usage provider fixtures and review regressions", () =>
+    {
+        if (UsageProviderFixtureTests.Run([]) != 0) throw new InvalidOperationException("UsageProviderFixtureTests failed.");
+    }),
     ("Claude usage parser", TestClaudeParser),
     ("AGY quota uses the existing headless session and recovers after unavailability", AntigravityLocalQuotaTests.Run),
     ("Claude Retry-After backoff", TestClaudeRetryAfterBackoff),
@@ -669,17 +661,7 @@ var tests = new (string Name, Action Run)[]
     ("Host job lifetime isolation policy", TestHostJobLifetimeIsolationPolicy),
     ("Host job exit survival and diagnostics", HostJobLifetimeFixture.Test),
     ("Release update discovery", TestReleaseUpdateDiscovery),
-    ("Settings v2 plugin migration", TestSettingsV2PluginMigration),
     ("Native Router module", RouterModuleTests.Run),
-    ("Provider local credential auto-discovery", TestProviderLocalCredentialAutoDiscovery),
-    ("Bundled plugin extraction closes package file", TestBundledPluginExtraction),
-    ("Plugin profile state redaction", TestPluginProfileStateRedaction),
-    ("Plugin package malformed manifest rejection", TestPluginMalformedManifestRejection),
-    ("Plugin filesystem fault isolation", TestPluginFilesystemFaultIsolation),
-    ("Optional plugin catalog isolation", TestOptionalPluginCatalogIsolation),
-    ("Optional plugin runtime catalog isolation", TestOptionalPluginRuntimeCatalogIsolation),
-    ("Plugin host catalog and revisions", TestPluginHostCatalog),
-    ("Plugin request ID validation", TestPluginRequestIdValidation),
     ("Window and taskbar position persistence", TestPositionPersistence),
     ("Display topology identity", TestDisplayTopologyIdentity),
     ("Topology-aware placement isolation", TestTopologyPlacementIsolation),
@@ -730,9 +712,8 @@ var tests = new (string Name, Action Run)[]
     ("Compact reset labels", TestCompactResetLabels),
     ("Quota milestone alerts", TestQuotaMilestoneAlerts),
     ("Cockpit API service card", TestCockpitApiServiceCard),
-    ("Process plugin frame wire format", TestProcessFrameWireFormat),
-    ("AI Gateway observer process plugin", TestAiGatewayObserverPlugin),
-    ("Audit persistence, ledger, transport and host regressions", AuditFixRegressionTests.Run),
+    ("AI Gateway observer client", TestAiGatewayObserverPlugin),
+    ("Audit persistence, ledger, transport and IPC regressions", AuditFixRegressionTests.Run),
 };
 
 var slowWinFormsTests = new HashSet<string>(StringComparer.Ordinal)
