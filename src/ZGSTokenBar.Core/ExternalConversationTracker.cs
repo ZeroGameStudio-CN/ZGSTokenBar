@@ -33,12 +33,9 @@ public sealed class ExternalConversationTracker : IDisposable
     private readonly IUsageEnvironment _environment;
     private readonly object _sync = new();
     private readonly Dictionary<string, CachedEntry> _cache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ClaudeSessionCatalog _claudeCatalog = new();
-    internal bool UsingClaudeCatalog => _claudeCatalog.Ready;
-    internal int ClaudeCatalogFileQueries => _claudeCatalog.FileQueries;
-    internal int ClaudeCatalogDirectoriesVisited => _claudeCatalog.DirectoriesVisited;
     private string? _claudeProjectsDirectory;
     private int _claudeMetadataPartition;
+    private readonly record struct ClaudeLogFile(string Path, long Length, long WriteTicks, ulong Id = 0, long Revision = 0);
 
     public ExternalConversationTracker()
         : this(UsagePaths.Current(), ProcessUsageEnvironment.Instance)
@@ -81,10 +78,7 @@ public sealed class ExternalConversationTracker : IDisposable
         }
     }
 
-    public void Dispose()
-    {
-        lock (_sync) _claudeCatalog.Dispose();
-    }
+    public void Dispose() { }
 
     private void CollectAgy(
         DateTimeOffset now,
@@ -242,12 +236,10 @@ public sealed class ExternalConversationTracker : IDisposable
         if (!Directory.Exists(projectsDir))
         {
             _claudeProjectsDirectory = null;
-            _claudeCatalog.Dispose();
             return;
         }
 
-        var candidates = _claudeCatalog.Read(projectsDir, MaxCandidatesPerProvider, cancellationToken)
-            ?? FindClaudeCandidates(projectsDir, hardCutoffUtc, cancellationToken);
+        var candidates = FindClaudeCandidates(projectsDir, hardCutoffUtc, cancellationToken);
         foreach (var candidate in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();

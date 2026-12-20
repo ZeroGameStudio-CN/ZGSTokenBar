@@ -225,7 +225,26 @@ internal static class CredentialSupport
     /// large buffer, so multi-MB JSON never materializes as one LOH array (which forces blocking
     /// gen2 collections in this non-concurrent-GC process and stalls the UI thread).
     /// </summary>
-    internal static void AtomicWriteLockedStream(string path, Action<Stream> write)
+    internal static void AtomicWriteLockedStream(string path, Action<Stream> write) =>
+        _ = AtomicWriteLockedCore(path, 64 * 1024, FileOptions.SequentialScan, write);
+
+    internal static void AtomicWriteLockedBytes(string path, byte[] contents) =>
+        _ = AtomicWriteLockedCore(path, 4096, FileOptions.WriteThrough, stream => stream.Write(contents));
+
+    private static bool AtomicWriteLocked(string path, string contents, string? expectedContents = null) =>
+        AtomicWriteLockedCore(path, 4096, FileOptions.WriteThrough, stream =>
+        {
+            using var writer = new StreamWriter(stream, new UTF8Encoding(false), 1024, true);
+            writer.Write(contents);
+            writer.Flush();
+        }, expectedContents);
+
+    private static bool AtomicWriteLockedCore(
+        string path,
+        int bufferSize,
+        FileOptions options,
+        Action<Stream> write,
+        string? expectedContents = null)
     {
         var directory = Path.GetDirectoryName(path)!;
         var temporaryPath = Path.Combine(
@@ -233,107 +252,20 @@ internal static class CredentialSupport
             $".{Path.GetFileName(path)}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
         try
         {
-            using (var stream = new FileStream(
-                temporaryPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                64 * 1024,
-                FileOptions.SequentialScan))
+            using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize, options))
             {
                 write(stream);
                 stream.Flush(true);
             }
-
             if (!OperatingSystem.IsWindows())
-            {
                 File.SetUnixFileMode(temporaryPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
-
-            MoveWithRetry(temporaryPath, path);
-        }
-        finally
-        {
-            try { File.Delete(temporaryPath); } catch { }
-        }
-    }
-
-    internal static void AtomicWriteLockedBytes(string path, byte[] contents)
-    {
-        var directory = Path.GetDirectoryName(path)!;
-        var temporaryPath = Path.Combine(
-            directory,
-            $".{Path.GetFileName(path)}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            using (var stream = new FileStream(
-                temporaryPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                4096,
-                FileOptions.WriteThrough))
-            {
-                stream.Write(contents);
-                stream.Flush(true);
-            }
-
-            if (!OperatingSystem.IsWindows())
-            {
-                File.SetUnixFileMode(temporaryPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
-
-            MoveWithRetry(temporaryPath, path);
-        }
-        finally
-        {
-            try { File.Delete(temporaryPath); } catch { }
-        }
-    }
-
-    private static bool AtomicWriteLocked(string path, string contents, string? expectedContents = null)
-    {
-        var directory = Path.GetDirectoryName(path)!;
-        var temporaryPath = Path.Combine(
-            directory,
-            $".{Path.GetFileName(path)}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            using (var stream = new FileStream(
-                temporaryPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                4096,
-                FileOptions.WriteThrough))
-            {
-                using (var writer = new StreamWriter(stream, new UTF8Encoding(false), 1024, true))
-                {
-                    writer.Write(contents);
-                    writer.Flush();
-                }
-                stream.Flush(true);
-            }
-
-            if (!OperatingSystem.IsWindows())
-            {
-                File.SetUnixFileMode(temporaryPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
-            }
-
             if (expectedContents is not null)
             {
                 string currentContents;
-                try
-                {
-                    currentContents = File.ReadAllText(path, Encoding.UTF8);
-                }
-                catch (IOException)
-                {
-                    return false;
-                }
+                try { currentContents = File.ReadAllText(path, Encoding.UTF8); }
+                catch (IOException) { return false; }
                 if (!string.Equals(currentContents, expectedContents, StringComparison.Ordinal)) return false;
             }
-
             MoveWithRetry(temporaryPath, path);
             return true;
         }

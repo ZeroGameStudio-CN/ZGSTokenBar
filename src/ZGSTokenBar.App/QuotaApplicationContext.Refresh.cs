@@ -102,11 +102,6 @@ internal sealed partial class QuotaApplicationContext
                 _ = RefreshExternalProviderTokensAsync();
                 _ = RefreshExternalConversationsAsync();
             }
-            if (!stabilization.ConfirmationRequired
-                && _activeProviders.Contains(ProviderKind.Codex))
-            {
-                ScheduleCodexRolloutImport(next, observedAt);
-            }
             if (_settings.EnableAlerts) ShowMilestoneAlerts(alerts);
             EnqueueStateSave("quota-cache", () => _store.SaveCache(next));
             if (paceChanged)

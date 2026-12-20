@@ -147,15 +147,6 @@ internal partial class Program
                 ]);
             Equal(1, apiDefault.Count, "API-key default is not inferred from an unmatched desktop root");
             Equal(true, apiDefault.Contains("managed-plus"), "managed account remains active when API default is present");
-
-            var rolloutSources = CockpitCodexInstanceActivity.ReadRolloutSources(directory);
-            Equal(1, rolloutSources.Count, "managed Cockpit rollout directory is discovered");
-            Equal(
-                CodexQuotaService.StableCardKey("cockpit:managed-plus"),
-                rolloutSources[0].CardKey,
-                "instance account maps to the same stable quota card key");
-            Equal("managed-plus", rolloutSources[0].AccountId, "rollout source keeps its Cockpit account binding");
-            Equal(Path.GetFullPath(managedData), rolloutSources[0].CodexHome, "rollout source keeps the account-scoped directory");
         }
         finally
         {
@@ -192,7 +183,6 @@ internal partial class Program
             var discovered = CockpitCodexInstanceActivity.ReadTokenUsageHomes(cockpitHome);
             Equal(3, discovered.Count, "all distinct registered homes including same-account, stopped and unbound instances");
             Equal(false, discovered.Contains(defaultHome), "registry cannot escape managed roots");
-            Equal(2, CockpitCodexInstanceActivity.ReadRolloutSources(cockpitHome).Count, "quota source grouping still follows account identity");
             void WriteSession(string home, string name, long tokens) => File.WriteAllText(
                 Path.Combine(home, "sessions", name),
                 TokenSessionMetaJsonLine(now.AddHours(-1)) + "\n" + TokenUsageJsonLine(now, tokens, tokens, tokens / 2) + "\n");

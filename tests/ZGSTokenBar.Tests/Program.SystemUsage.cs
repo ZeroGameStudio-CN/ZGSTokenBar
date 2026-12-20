@@ -423,45 +423,6 @@ internal partial class Program
             ],
         };
 
-    static void RenderSystemUsagePolishCaptures(string outputDirectory)
-    {
-        Directory.CreateDirectory(outputDirectory);
-        var populated = SystemUsagePresentationFixture() with
-        {
-            CapturedAt = DateTimeOffset.UtcNow,
-            NetworkReceiveBytesPerSecond = 12.5 * 1024 * 1024,
-            NetworkSendBytesPerSecond = 128 * 1024,
-            NetworkInterfaces = 1,
-            ObservedOutputTokensPerSecond = 53.2,
-            OutputRateCapturedAt = DateTimeOffset.UtcNow,
-            TopProcesses =
-            [
-                new("Memory Compression", 1, 0, 15_800_000_000, 0),
-                new("Unity", 10, 3, 15_100_000_000, 0),
-                new("dotnet", 13, 0, 4_800_000_000, 0),
-                new("ChatGPT", 27, 0, 3_300_000_000, .5),
-                new("dwm", 1, .5, 64 * 1_048_576, 3),
-            ],
-        };
-        var unavailable = new SystemUsageSnapshot(null, null, null, null, null, null, 0, 32, populated.CapturedAt);
-        var longNames = populated with
-        {
-            GpuEngine = "Video Processing",
-            TopProcesses = [new("VeryLongProcessNameThatMustBeTruncated", 1234, 100, 999_999_999_999, 100)],
-        };
-        foreach (var locale in new[] { "zh-CN", "en" })
-        foreach (var dpi in new[] { 96, 144, 192 })
-        foreach (var (name, snapshot) in new[] { ("populated", populated), ("unavailable", unavailable), ("long-names", longNames) })
-        {
-            using var form = new SystemUsagePopoverForm();
-            using var bitmap = form.RenderForTest(new(snapshot, name == "long-names"), NativeText.For(locale),
-                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), dpi);
-            var path = Path.GetFullPath(Path.Combine(outputDirectory, $"system-usage-{locale}-{dpi}dpi-{name}.png"));
-            bitmap.Save(path, ImageFormat.Png);
-            Console.WriteLine(path);
-        }
-    }
-
     static void TestSystemUsageSamplingAllocation()
     {
         using var sampler = new SystemUsageSampler();

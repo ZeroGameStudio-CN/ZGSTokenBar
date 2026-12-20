@@ -69,9 +69,6 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
     private ReleaseUpdateInfo? _availableUpdate;
     private Version? _notifiedUpdateVersion;
     private bool _quitting;
-    private bool _rolloutImportRunning;
-    private string? _rolloutImportSignature;
-    private (QuotaSnapshot Snapshot, DateTimeOffset ObservedAt, string Signature)? _pendingRolloutImport;
     private long _uiRevision;
     private bool _apiServerDisposed;
     private readonly object _stateSaveSync = new();

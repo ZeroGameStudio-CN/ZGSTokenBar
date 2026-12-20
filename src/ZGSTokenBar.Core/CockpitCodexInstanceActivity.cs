@@ -66,21 +66,6 @@ internal static class CockpitCodexInstanceActivity
         }
     }
 
-    internal static IReadOnlyList<CockpitCodexRolloutSource> ReadRolloutSources() =>
-        ReadRolloutSources(Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            ".antigravity_cockpit"));
-
-    internal static IReadOnlyList<CockpitCodexRolloutSource> ReadRolloutSources(string home) =>
-        ReadInstanceDirectories(home)
-            .Where(source => !string.IsNullOrWhiteSpace(source.AccountId))
-            .Select(source => new CockpitCodexRolloutSource(source.AccountId!,
-                CodexQuotaService.StableCardKey($"cockpit:{source.AccountId}"), source.CodexHome))
-            .GroupBy(source => source.CardKey, StringComparer.Ordinal)
-            .Select(group => group.First())
-            .OrderBy(source => source.CardKey, StringComparer.Ordinal)
-            .ToArray();
-
     internal static IReadOnlyList<string> ReadTokenUsageHomes(string? home = null) =>
         ReadInstanceDirectories(home ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".antigravity_cockpit"))
@@ -575,8 +560,3 @@ internal static class CockpitCodexInstanceActivity
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(nint handle);
 }
-
-internal sealed record CockpitCodexRolloutSource(
-    string AccountId,
-    string CardKey,
-    string CodexHome);
