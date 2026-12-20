@@ -130,36 +130,6 @@ internal sealed partial class QuotaApplicationContext
         }
     }
 
-    /// <summary>
-    /// Perf/stability probe. First: open the real dialog and press Save without edits. Second:
-    /// save a layout-changing edit (hide the first dock item), then restore the original settings.
-    /// </summary>
-    private void ProbeSettingsSave(bool layoutChange)
-    {
-        if (!layoutChange)
-        {
-            OpenSettings();
-            if (_settingsDialog is not { IsDisposed: false } dialog) return;
-            PerfTrace.Note($"probe.settings-open location={dialog.Location} size={dialog.Size} loaded={dialog.LoadedBoundsForProbe}");
-            dialog.SaveForProbe();
-            return;
-        }
-        if (!_store.TryLoad(out var original) || !_store.TryLoad(out var edited)) return;
-        var first = _bar.ProbeFirstDockItemId;
-        if (first is null) return;
-        edited.HiddenDockItems = [.. AppSettings.CopyHiddenDockItems(edited.HiddenDockItems), first];
-        PerfTrace.Note($"probe.settings-edit hide={first}");
-        ApplySavedSettings(edited);
-        var restore = new System.Windows.Forms.Timer { Interval = 2100 };
-        restore.Tick += (_, _) =>
-        {
-            restore.Stop(); restore.Dispose();
-            ApplySavedSettings(original);
-            PerfTrace.Note("probe.settings-restored");
-        };
-        restore.Start();
-    }
-
     private void SettingsDialogClosed(object? sender, FormClosedEventArgs eventArgs)
     {
         if (sender is not SettingsForm dialog) return;
@@ -281,22 +251,6 @@ internal sealed partial class QuotaApplicationContext
             v => _settings.UsageSelectedProvider = v,
             StringComparer.Ordinal.Equals,
             () => _bar.ApplySettings(_settings));
-
-    private void SaveUsageBoardLightTheme(bool light) =>
-        SavePreference(
-            light,
-            () => _settings.UsageBoardLightTheme,
-            v => _settings.UsageBoardLightTheme = v,
-            (a, b) => a == b,
-            () => _otherToolsModule.ApplyPreferences(_settings.UsageBoardLightTheme, _settings.UsageBoardCollapsedLedgers));
-
-    private void SaveUsageBoardCollapsedLedgers(string[] ledgers) =>
-        SavePreference(
-            UsagePopoverPreferences.CopyCollapsedLedgers(ledgers),
-            () => UsagePopoverPreferences.CopyCollapsedLedgers(_settings.UsageBoardCollapsedLedgers),
-            v => _settings.UsageBoardCollapsedLedgers = v,
-            (a, b) => a.SequenceEqual(b, StringComparer.Ordinal),
-            () => _otherToolsModule.ApplyPreferences(_settings.UsageBoardLightTheme, _settings.UsageBoardCollapsedLedgers));
 
     private void SaveRouterHistoryScope(string scope) =>
         SavePreference(

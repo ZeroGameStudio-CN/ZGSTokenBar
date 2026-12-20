@@ -8,7 +8,7 @@ internal sealed class CodexStrategyPopoverForm : UiCardPopoverForm
 {
     private const int LogicalWidth = 640;
     private const int LogicalRowHeight = 24;
-    private readonly VScrollBar _scrollbar = new() { Visible = false, TabStop = false };
+    private readonly UiScrollBar _scrollbar = new() { Visible = false, TabStop = false };
     private readonly UiHints _detailsTip;
     private string? _hoverDetails;
     private readonly Font _headingFont = new("Segoe UI", 18, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -96,7 +96,7 @@ internal sealed class CodexStrategyPopoverForm : UiCardPopoverForm
     {
         base.OnMouseWheel(e);
         _scrollbar.Value = Math.Clamp(_scrollbar.Value - e.Delta * Scale(LogicalRowHeight) / 40,
-            0, Math.Max(0, _scrollbar.Maximum - _scrollbar.LargeChange + 1));
+            0, _scrollbar.Maximum);
         Invalidate();
         if (IsOpen) UpdateRowTip(PointToClient(Cursor.Position));
     }
@@ -144,14 +144,12 @@ internal sealed class CodexStrategyPopoverForm : UiCardPopoverForm
         var body = BodyBounds();
         var viewportHeight = Math.Max(1, Scale((int)body.Height) - Scale(14));
         var contentHeight = Scale(ContentHeight - 14);
-        _scrollbar.Maximum = Math.Max(0, contentHeight - 1);
-        _scrollbar.LargeChange = viewportHeight;
-        _scrollbar.SmallChange = Scale(LogicalRowHeight);
-        _scrollbar.Value = Math.Clamp(_scrollbar.Value, 0, Math.Max(0, contentHeight - viewportHeight));
+        _scrollbar.SetStyle(BackColor, UiScale);
+        _scrollbar.SetRange(Math.Max(0, contentHeight - viewportHeight), viewportHeight, contentHeight);
         _scrollbar.Bounds = new Rectangle(
             Scale((int)body.Right) - Scale(20), Scale((int)body.Top) + Scale(8),
             Scale(12), Math.Max(1, Scale((int)body.Height) - Scale(16)));
-        _scrollbar.Visible = contentHeight > viewportHeight;
+        _scrollbar.Visible = _scrollbar.Maximum > 0;
     }
 
     internal bool ContainsScreenPoint(Point point)
@@ -178,7 +176,7 @@ internal sealed class CodexStrategyPopoverForm : UiCardPopoverForm
         graphics.DrawLines(border, tail);
         graphics.SetClip(RectangleF.Inflate(body, -1, -1));
         graphics.TranslateTransform(body.Left, body.Top - _scrollbar.Value / UiScale);
-        var contentWidth = Math.Max(1, body.Width - 32 - (_scrollbar.Maximum >= _scrollbar.LargeChange ? 16 : 0));
+        var contentWidth = Math.Max(1, body.Width - 32 - (_scrollbar.Maximum > 0 ? 16 : 0));
         DrawAccountSurfaces(graphics, contentWidth);
         var y = 8f;
         foreach (var row in _rows)

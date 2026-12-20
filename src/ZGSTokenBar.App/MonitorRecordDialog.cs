@@ -16,6 +16,7 @@ internal sealed class MonitorRecordDialog : Form
         MaximizeBox = false;
         BackColor = UiTokens.CardSurface;
         ForeColor = UiTokens.Text;
+        UiDarkWindow.EnableDarkTitleBar(this);
 
         var body = new RichTextBox
         {

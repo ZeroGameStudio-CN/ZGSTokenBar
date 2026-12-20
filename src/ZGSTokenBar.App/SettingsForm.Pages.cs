@@ -188,7 +188,7 @@ internal sealed partial class SettingsForm
     private sealed class SettingsPage : Panel
     {
         private readonly FlowLayoutPanel _stack;
-        private readonly SettingsScrollBar _scrollBar;
+        private readonly UiScrollBar _scrollBar;
         private readonly float _scale;
         private int _wheelRemainder;
         private bool _layingOut;
@@ -214,7 +214,7 @@ internal sealed partial class SettingsForm
                 Padding = Padding.Empty,
                 TabStop = false,
             };
-            _scrollBar = new SettingsScrollBar(theme, scale)
+            _scrollBar = new UiScrollBar(theme.Content, theme.ScrollTrack, theme.ScrollThumb, theme.Muted, theme.Accent, scale)
             {
                 Visible = false,
                 Tag = "settings.scrollbar",
@@ -394,171 +394,6 @@ internal sealed partial class SettingsForm
             {
                 ScrollTo(_scrollBar.Value + bounds.Bottom - ClientSize.Height + margin);
             }
-        }
-
-        private int Scale(int value) => Math.Max(1, (int)Math.Round(value * _scale));
-    }
-
-    private sealed class SettingsScrollBar : Control
-    {
-        private readonly SettingsTheme _theme;
-        private readonly float _scale;
-        private int _value;
-        private int _viewportHeight;
-        private int _contentHeight;
-        private int _dragOffset;
-        private bool _dragging;
-        private bool _hover;
-
-        public SettingsScrollBar(SettingsTheme theme, float scale)
-        {
-            _theme = theme;
-            _scale = scale;
-            BackColor = theme.Content;
-            Cursor = Cursors.Hand;
-            TabStop = false;
-            SetStyle(
-                ControlStyles.AllPaintingInWmPaint
-                | ControlStyles.OptimizedDoubleBuffer
-                | ControlStyles.ResizeRedraw
-                | ControlStyles.UserPaint,
-                true);
-        }
-
-        public event EventHandler? ValueChanged;
-
-        public int Maximum { get; private set; }
-
-        [DefaultValue(0)]
-        public int Value
-        {
-            get => _value;
-            set
-            {
-                var next = Math.Clamp(value, 0, Maximum);
-                if (next == _value) return;
-                _value = next;
-                Invalidate();
-                ValueChanged?.Invoke(this, EventArgs.Empty);
-            }
-        }
-
-        public void SetRange(int maximum, int viewportHeight, int contentHeight)
-        {
-            Maximum = Math.Max(0, maximum);
-            _viewportHeight = Math.Max(0, viewportHeight);
-            _contentHeight = Math.Max(0, contentHeight);
-            Value = Math.Min(Value, Maximum);
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs eventArgs)
-        {
-            eventArgs.Graphics.Clear(_theme.Content);
-            if (Maximum <= 0) return;
-            eventArgs.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            var track = TrackBounds();
-            var thumb = ThumbBounds(track);
-            using var trackPath = RoundedRectangle(track, Math.Max(1, track.Width / 2));
-            using var trackBrush = new SolidBrush(_theme.ScrollTrack);
-            eventArgs.Graphics.FillPath(trackBrush, trackPath);
-            using var thumbPath = RoundedRectangle(thumb, Math.Max(1, thumb.Width / 2));
-            using var thumbBrush = new SolidBrush(
-                _dragging ? _theme.Accent : _hover ? _theme.Muted : _theme.ScrollThumb);
-            eventArgs.Graphics.FillPath(thumbBrush, thumbPath);
-        }
-
-        protected override void OnMouseEnter(EventArgs eventArgs)
-        {
-            _hover = true;
-            Invalidate();
-            base.OnMouseEnter(eventArgs);
-        }
-
-        protected override void OnMouseLeave(EventArgs eventArgs)
-        {
-            _hover = false;
-            if (!_dragging) Invalidate();
-            base.OnMouseLeave(eventArgs);
-        }
-
-        protected override void OnMouseDown(MouseEventArgs eventArgs)
-        {
-            base.OnMouseDown(eventArgs);
-            if (eventArgs.Button != MouseButtons.Left || Maximum <= 0) return;
-            var track = TrackBounds();
-            var thumb = ThumbBounds(track);
-            if (thumb.Contains(eventArgs.Location))
-            {
-                _dragging = true;
-                _dragOffset = eventArgs.Y - thumb.Top;
-                Capture = true;
-                Invalidate();
-                return;
-            }
-
-            var page = Math.Max(Scale(64), _viewportHeight - Scale(48));
-            Value += eventArgs.Y < thumb.Top ? -page : page;
-        }
-
-        protected override void OnMouseMove(MouseEventArgs eventArgs)
-        {
-            base.OnMouseMove(eventArgs);
-            if (!_dragging || Maximum <= 0) return;
-            var track = TrackBounds();
-            var thumb = ThumbBounds(track);
-            var travel = Math.Max(1, track.Height - thumb.Height);
-            var thumbTop = Math.Clamp(eventArgs.Y - _dragOffset, track.Top, track.Bottom - thumb.Height);
-            Value = (int)Math.Round((thumbTop - track.Top) * (double)Maximum / travel);
-        }
-
-        protected override void OnMouseUp(MouseEventArgs eventArgs)
-        {
-            if (eventArgs.Button == MouseButtons.Left) EndDrag();
-            base.OnMouseUp(eventArgs);
-        }
-
-        protected override void OnMouseCaptureChanged(EventArgs eventArgs)
-        {
-            if (!Capture) EndDrag();
-            base.OnMouseCaptureChanged(eventArgs);
-        }
-
-        private void EndDrag()
-        {
-            if (!_dragging) return;
-            _dragging = false;
-            Capture = false;
-            Invalidate();
-        }
-
-        private Rectangle TrackBounds()
-        {
-            var width = Math.Min(Width, Scale(4));
-            var top = Scale(4);
-            return new Rectangle(
-                Math.Max(0, (Width - width) / 2),
-                top,
-                Math.Max(1, width),
-                Math.Max(1, Height - top * 2));
-        }
-
-        private Rectangle ThumbBounds(Rectangle track)
-        {
-            var width = Math.Min(Width, Scale(7));
-            var proportionalHeight = _contentHeight <= 0
-                ? track.Height
-                : (int)Math.Round(track.Height * Math.Min(1d, _viewportHeight / (double)_contentHeight));
-            var height = Math.Clamp(proportionalHeight, Math.Min(track.Height, Scale(32)), track.Height);
-            var travel = Math.Max(0, track.Height - height);
-            var top = Maximum <= 0
-                ? track.Top
-                : track.Top + (int)Math.Round(travel * (_value / (double)Maximum));
-            return new Rectangle(
-                Math.Max(0, (Width - width) / 2),
-                top,
-                Math.Max(1, width),
-                Math.Max(1, height));
         }
 
         private int Scale(int value) => Math.Max(1, (int)Math.Round(value * _scale));

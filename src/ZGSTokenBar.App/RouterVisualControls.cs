@@ -159,7 +159,7 @@ internal sealed class MonitorBrandMark : Control
         var tone = State is "cleanup" ? "warning" : State is "attention" ? "failed" : State is "idle" or "offline" or "unknown" ? "idle" : State;
         var icon = RectangleF.Inflate(tile, -3 * s, -3 * s);
         RouterCardRenderer.DrawRouterGlyph(g, icon, State, UiTokens.State(tone));
-        using var title = new Font("Segoe UI", UiTokens.FontTitle * s, FontStyle.Bold, GraphicsUnit.Pixel);
+        var title = UiFonts.Pixel("Segoe UI", UiTokens.FontTitle * s, FontStyle.Bold);
         using var brush = new SolidBrush(UiTokens.TextStrong);
         UiPaint.Text(g, Text, title, brush, new RectangleF(tile.Right + 8 * s, 0, Width - tile.Right - 8 * s, Height), StringAlignment.Near);
     }

@@ -22,17 +22,13 @@ internal sealed class OtherToolsModule : IDisposable
     private UsageBoard _board = UsageBoard.Empty;
     private UsageBoard _fetched = UsageBoard.Empty;
     private IReadOnlyList<UsageProviderSnapshot> _external = [];
-    private UsageBoardForm? _popup;
     private Func<string, bool> _enabled;
     private string? _antigravityAccountHash;
-    private bool _chinese;
     private bool _light;
     private string[] _collapsedLedgers = [];
     private bool _refreshing;
     private bool _disposed;
 
-    public event EventHandler<bool>? ThemeChanged;
-    public event EventHandler<string[]>? CollapsedLedgersChanged;
     internal bool LightTheme => _light;
     internal string[] CollapsedLedgers => UsagePopoverPreferences.CopyCollapsedLedgers(_collapsedLedgers);
 
@@ -40,8 +36,6 @@ internal sealed class OtherToolsModule : IDisposable
     {
         _light = light;
         _collapsedLedgers = UsagePopoverPreferences.CopyCollapsedLedgers(collapsedLedgers);
-        if (_popup is { IsDisposed: false } popup)
-            popup.ApplyPreferences(_light, _collapsedLedgers);
     }
 
     public OtherToolsModule(
@@ -59,7 +53,6 @@ internal sealed class OtherToolsModule : IDisposable
         _cockpitAccounts = cockpitAccounts;
         _enabled = enabled;
         _paths = UsagePaths.Current() with { CacheDirectory = store.DataDirectory };
-        _bar.PluginPopoverRequested += OnPopoverRequested;
 
         var agyHash = AppSettingsStore.HashUsageIdentity(UsageAccountDirectory.AntigravitySignedInAccount(_paths));
         if (_store.LoadUsageBoardCache(DateTimeOffset.UtcNow, agyHash) is { } cachedBoard)
@@ -90,7 +83,6 @@ internal sealed class OtherToolsModule : IDisposable
 
     public IReadOnlyList<PluginMiniCardView> Cards(bool chinese, Func<string, bool> enabled)
     {
-        _chinese = chinese;
         _enabled = enabled;
         UsageBoard board;
         lock (_gate) board = _board;
@@ -370,118 +362,12 @@ internal sealed class OtherToolsModule : IDisposable
                 lock (_gate) latest = _board;
                 _changed();
                 _bar.SetUsageBoard(latest);
-                if (_popup is { IsDisposed: false } popup) popup.ShowBoard(latest);
             });
             return;
         }
 
         _changed();
         _bar.SetUsageBoard(merged);
-        if (_popup is { IsDisposed: false } currentPopup) currentPopup.ShowBoard(merged);
-    }
-
-    public void ShowOverview()
-    {
-        if (_disposed || _bar.IsDisposed) return;
-        if (_popup is { IsDisposed: false, Visible: true })
-        {
-            DisposeCurrentPopup();
-            return;
-        }
-        DisposeCurrentPopup();
-        var popup = CreatePopup(Math.Max(1, _bar.DeviceDpi / 96f));
-        _popup = popup;
-        UsageBoard board;
-        lock (_gate) board = _board;
-        popup.ShowBoard(board);
-        var anchor = _bar.RectangleToScreen(_bar.ClientRectangle);
-        var screen = Screen.FromRectangle(anchor).WorkingArea;
-        var x = Math.Clamp(anchor.Left, screen.Left, Math.Max(screen.Left, screen.Right - popup.Width));
-        var y = anchor.Top - popup.Height >= screen.Top
-            ? anchor.Top - popup.Height
-            : anchor.Bottom;
-        popup.Location = new Point(x, y);
-        popup.Deactivate += (_, _) =>
-        {
-            if (!popup.IsDisposed) popup.Close();
-        };
-        popup.ShowPopover(BarForm.PopoverOwnerFor(_bar));
-    }
-
-    private void OnPopoverRequested(object? sender, PluginPopoverRequest request)
-    {
-        if (!ProviderCatalog.StartsCollapsed(request.PluginId)) return;
-        DisposeCurrentPopup();
-        var popup = CreatePopup(request.Scale);
-        _popup = popup;
-        UsageBoard board;
-        lock (_gate) board = _board;
-        popup.ShowBoard(board);
-        var screen = Screen.FromRectangle(request.Anchor).WorkingArea;
-        var x = Math.Clamp(request.Anchor.Left, screen.Left, Math.Max(screen.Left, screen.Right - popup.Width));
-        var y = request.Anchor.Top - popup.Height >= screen.Top
-            ? request.Anchor.Top - popup.Height
-            : request.Anchor.Bottom;
-        popup.Location = new Point(x, y);
-        popup.ShowPopover(BarForm.PopoverOwnerFor(_bar));
-        request.Popup = popup;
-    }
-
-    private UsageBoardForm CreatePopup(float scale)
-    {
-        UsageBoardForm? popup = null;
-        popup = new UsageBoardForm(
-            scale,
-            _chinese,
-            _light,
-            RequestRefresh,
-            () => _bar.RequestUsageSettings(),
-            _collapsedLedgers,
-            onThemeChanged: light =>
-            {
-                if (_light == light) return;
-                _light = light;
-                ThemeChanged?.Invoke(this, light);
-            },
-            onCollapsedLedgersChanged: ledgers =>
-            {
-                var normalized = UsagePopoverPreferences.CopyCollapsedLedgers(ledgers);
-                if (_collapsedLedgers.SequenceEqual(normalized, StringComparer.Ordinal)) return;
-                _collapsedLedgers = normalized;
-                CollapsedLedgersChanged?.Invoke(this, normalized);
-            });
-        popup.FormClosed += (_, _) =>
-        {
-            SyncPopupPreferences(popup);
-            if (ReferenceEquals(_popup, popup)) _popup = null;
-        };
-        return popup;
-    }
-
-    private void SyncPopupPreferences(UsageBoardForm popup)
-    {
-        if (popup.IsDisposed) return;
-        if (_light != popup.Light)
-        {
-            _light = popup.Light;
-            ThemeChanged?.Invoke(this, _light);
-        }
-        var ledgers = popup.CollapsedLedgers;
-        if (!_collapsedLedgers.SequenceEqual(ledgers, StringComparer.Ordinal))
-        {
-            _collapsedLedgers = ledgers;
-            CollapsedLedgersChanged?.Invoke(this, ledgers);
-        }
-    }
-
-    private void DisposeCurrentPopup()
-    {
-        var popup = _popup;
-        _popup = null;
-        if (popup is null || popup.IsDisposed) return;
-        SyncPopupPreferences(popup);
-        popup.Close();
-        if (!popup.IsDisposed) popup.Dispose();
     }
 
     public void Dispose()
@@ -489,7 +375,5 @@ internal sealed class OtherToolsModule : IDisposable
         _disposed = true;
         _scheduler.Remove(RefreshSource);
         _http.Dispose();
-        _bar.PluginPopoverRequested -= OnPopoverRequested;
-        _popup?.Dispose();
     }
 }

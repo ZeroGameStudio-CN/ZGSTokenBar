@@ -127,8 +127,6 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
             _cockpitAccounts,
             id => _settings.IsPluginEnabled(id, true));
         _otherToolsModule.ApplyPreferences(_settings.UsageBoardLightTheme, _settings.UsageBoardCollapsedLedgers);
-        _otherToolsModule.ThemeChanged += (_, light) => SaveUsageBoardLightTheme(light);
-        _otherToolsModule.CollapsedLedgersChanged += (_, ledgers) => SaveUsageBoardCollapsedLedgers(ledgers);
         _bar.SetQuotaPaceEstimates(QuotaPaceEstimates(_snapshot, now));
         _bar.SetCodexQuotaTokenSummaries(CodexQuotaTokenSummaries(now));
         _bar.SetCodexTokenUsage(_activeProviders.Contains(ProviderKind.Codex)
@@ -137,8 +135,6 @@ internal sealed partial class QuotaApplicationContext : ApplicationContext, IDes
         _bar.SetExternalProviderTokens(_externalProviderTokenLedger.Snapshot());
         _bar.RefreshRequested += (_, _) => _ = RefreshAsync(userInitiated: true);
         _bar.SettingsRequested += (_, _) => OpenSettings();
-        _bar.ProbeSettingsSaveRequested += (_, layoutChange) => ProbeSettingsSave(layoutChange);
-        _bar.OverviewRequested += (_, _) => _otherToolsModule.ShowOverview();
         _bar.PlacementCommitted += (_, commit) => SavePlacement(commit);
         _bar.SystemUsageDetailsRequested += (_, _) =>
         {

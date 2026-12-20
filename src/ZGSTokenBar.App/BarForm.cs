@@ -61,7 +61,6 @@ internal sealed partial class BarForm : Form
     private HoverTarget _hoverTarget;
     private bool _refreshing;
     private bool _taskbarDocked;
-    internal event EventHandler? OverviewRequested;
     private bool _animationsEnabled;
     private readonly bool _renderOnly;
     private readonly int? _renderDpi;
@@ -691,8 +690,6 @@ internal sealed partial class BarForm : Form
         ScheduleEmbedHealthCheck("settings");
     }
 
-    internal string? ProbeFirstDockItemId => BuildGlassItems().Select(item => item.Id).FirstOrDefault(id => !_hiddenDockItems.Contains(id));
-
     private System.Windows.Forms.Timer? _embedHealthTimer;
 
     /// <summary>
@@ -751,9 +748,6 @@ internal sealed partial class BarForm : Form
             _embedHealthTimer?.Stop();
             _embedHealthTimer?.Dispose();
             _embedHealthTimer = null;
-            _hoverCaptureTimer?.Stop();
-            _hoverCaptureTimer?.Dispose();
-            _hoverCaptureTimer = null;
             _quotaPopover?.Dispose();
             _codexStrategyPopover?.Dispose();
             _hintPopover?.Dispose();

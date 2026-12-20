@@ -160,7 +160,7 @@ internal sealed record RouterVerifyOverviewModel(
     }
 
     internal static bool IsStandby(RouterVerifySlotView slot) =>
-        slot.State == "clean" && slot.EditorMode == "on_demand_gui" && slot.EditorPid is null;
+        VerifyQueue.IsStandbySlot(slot.State, slot.EditorMode, slot.EditorPid);
 
     internal static string ShortSlotName(string slotId)
     {

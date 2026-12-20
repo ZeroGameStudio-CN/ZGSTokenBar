@@ -178,18 +178,10 @@ internal static class AuditFixRegressionTests
         Check(reportedPeriod is null && reportedGrain is null && reportedProvider == "unset",
             "Programmatic setters and fallback rendering do not emit spurious user-change events.");
 
-        // UsageBoardForm retains initial preferences and supports ApplyPreferences.
-        using var board = new UsageBoardForm(1f, true, true, null, null, ["grok", "codex"]);
-        Check(board.Light && board.CollapsedLedgers.SequenceEqual(["codex", "grok"], StringComparer.Ordinal),
-            "UsageBoardForm initializes light theme and collapsed ledgers.");
-        board.ApplyPreferences(false, ["claude"]);
-        Check(!board.Light && board.CollapsedLedgers.SequenceEqual(["claude"], StringComparer.Ordinal),
-            "UsageBoardForm ApplyPreferences updates state cleanly.");
-
         // SettingsForm preserves non-preset RefreshMinutes (e.g. 17) instead of silently resetting to 5.
         var customRefresh = new AppSettings { RefreshMinutes = 17, Locale = "zh-CN" };
         using var settingsForm = new SettingsForm(customRefresh, 96, renderOnly: true);
-        settingsForm.SaveForProbe();
+        settingsForm.SaveForTest();
         Check(settingsForm.ResultSettings?.RefreshMinutes == 17,
             "SettingsForm preserves custom RefreshMinutes without clobbering to 5.");
     }

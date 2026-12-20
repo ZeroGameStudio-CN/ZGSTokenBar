@@ -559,58 +559,6 @@ internal sealed partial class SystemUsagePopoverForm
 
     internal static IReadOnlyList<(ProviderOutputRateShare Share, RectangleF Rect)> LayoutRateBreakdownBar(
         RectangleF barBounds,
-        IReadOnlyList<ProviderOutputRateShare> shares)
-    {
-        var count = Math.Min(4, shares.Count);
-        if (count == 0 || barBounds.Width <= 0 || barBounds.Height <= 0) return [];
-
-        double total = 0;
-        for (var i = 0; i < count; i++)
-            total += Math.Max(0d, shares[i].Measured);
-        if (total <= 0) return [];
-
-        var gap = count > 1 ? 1.5f : 0f;
-        var usable = Math.Max(1f, barBounds.Width - (count - 1) * gap);
-        var minWidth = count > 1 ? Math.Min(5f, usable / count) : usable;
-
-        var widths = new float[count];
-        var deficit = 0f;
-        var spareCapacity = 0f;
-        for (var i = 0; i < count; i++)
-        {
-            var raw = (float)(usable * (Math.Max(0d, shares[i].Measured) / total));
-            if (raw < minWidth)
-            {
-                deficit += minWidth - raw;
-                widths[i] = minWidth;
-            }
-            else
-            {
-                spareCapacity += raw - minWidth;
-                widths[i] = raw;
-            }
-        }
-
-        if (deficit > 0 && spareCapacity > 0)
-        {
-            for (var i = 0; i < count; i++)
-            {
-                if (widths[i] <= minWidth) continue;
-                var spare = widths[i] - minWidth;
-                widths[i] -= deficit * (spare / spareCapacity);
-            }
-        }
-
-        var result = new (ProviderOutputRateShare, RectangleF)[count];
-        var x = barBounds.X;
-        for (var i = 0; i < count; i++)
-        {
-            var width = i == count - 1
-                ? Math.Max(1f, barBounds.Right - x)
-                : Math.Max(1f, widths[i]);
-            result[i] = (shares[i], new RectangleF(x, barBounds.Y, width, barBounds.Height));
-            x += width + gap;
-        }
-        return result;
-    }
+        IReadOnlyList<ProviderOutputRateShare> shares) =>
+        LayoutProportionalSegments(barBounds, shares, static s => s.Measured, minSegmentWidth: 5f, maxCount: 4);
 }

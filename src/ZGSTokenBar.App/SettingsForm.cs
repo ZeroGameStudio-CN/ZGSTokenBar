@@ -388,7 +388,8 @@ internal sealed partial class SettingsForm : Form
 
         Resize += (_, _) => ApplyResponsiveLayout();
         // Size and centre the window before it is first shown, so it opens at its final position.
-        Load += (_, _) => { ApplyProductionWorkingArea(); LoadedBoundsForProbe = Bounds; };
+        Load += (_, _) => ApplyProductionWorkingArea();
+        UiDarkWindow.EnableDarkTitleBar(this);
         FormClosing += OnFormClosing;
         CaptureDesignFonts(this);
     }
@@ -682,9 +683,7 @@ internal sealed partial class SettingsForm : Form
 
     private bool IsDirty => !EditableEquals(_original, BuildSettings());
 
-    internal Rectangle LoadedBoundsForProbe { get; private set; }
-
-    internal void SaveForProbe() => Save();
+    internal void SaveForTest() => Save();
 
     private void Save()
     {

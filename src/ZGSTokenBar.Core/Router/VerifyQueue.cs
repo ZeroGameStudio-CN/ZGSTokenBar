@@ -9,6 +9,11 @@ public static class VerifyQueue
 {
     public sealed record Row(string Id, string Target, string Task, string Priority, string Wait, string Reason);
     public static bool IsPoolRow(JsonElement row) => RouterJson.Text(row, "queueKind") == "verify";
+    public static bool IsStandbySlot(string state, string editorMode, int? editorPid) =>
+        state == "clean" && editorMode == "on_demand_gui" && editorPid is null;
+    public static bool IsStandbySlot(JsonElement slot) =>
+        IsStandbySlot(RouterJson.Text(slot, "state"), RouterJson.Text(slot, "editorMode"),
+            RouterJson.Number(slot, "editorPid") is { } pid ? (int)pid : null);
 
     public static bool Available(JsonElement? payload, DateTimeOffset now) =>
         payload is { ValueKind: JsonValueKind.Object } root && RouterJson.Boolean(root, "available")

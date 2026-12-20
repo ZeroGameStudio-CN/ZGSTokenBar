@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using ZGSTokenBar.Core;
 
 namespace ZGSTokenBar.App;
@@ -810,5 +812,203 @@ internal static class UiIcons
             new PointF(bounds.Left + 4, bounds.Top + 1),
         ]);
         g.DrawLine(pen, bounds.Left + 4, bounds.Top + 8, bounds.Left + 1, bounds.Bottom - 1);
+    }
+}
+
+internal static class UiDarkWindow
+{
+    private const int DwmwaUseImmersiveDarkMode = 20;
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(nint hwnd, int attribute, ref int value, int size);
+
+    internal static void EnableDarkTitleBar(Form form)
+    {
+        if (form.IsHandleCreated) Apply(form.Handle);
+        form.HandleCreated += (_, _) => Apply(form.Handle);
+    }
+
+    private static void Apply(nint handle)
+    {
+        if (handle == 0) return;
+        var dark = 1;
+        _ = DwmSetWindowAttribute(handle, DwmwaUseImmersiveDarkMode, ref dark, sizeof(int));
+    }
+}
+
+internal sealed class UiScrollBar : Control
+{
+    private Color _surface;
+    private Color _track;
+    private Color _thumb;
+    private Color _hoverColor;
+    private Color _activeColor;
+    private float _scale;
+    private int _value;
+    private int _viewportHeight;
+    private int _contentHeight;
+    private int _dragOffset;
+    private bool _dragging;
+    private bool _hover;
+
+    internal UiScrollBar(
+        Color surface,
+        Color track,
+        Color thumb,
+        Color hoverColor,
+        Color activeColor,
+        float scale = 1f)
+    {
+        _surface = surface;
+        _track = track;
+        _thumb = thumb;
+        _hoverColor = hoverColor;
+        _activeColor = activeColor;
+        _scale = Math.Max(1f, scale);
+        BackColor = surface;
+        Cursor = Cursors.Hand;
+        TabStop = false;
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint
+            | ControlStyles.OptimizedDoubleBuffer
+            | ControlStyles.ResizeRedraw
+            | ControlStyles.UserPaint,
+            true);
+    }
+
+    internal UiScrollBar(float scale = 1f)
+        : this(
+            UiTokens.CardSurface,
+            UiTokens.Border(UiTokens.CardSurface),
+            UiTokens.WindowScrollThumb,
+            UiTokens.Muted,
+            UiTokens.AccentFill,
+            scale)
+    {
+    }
+
+    public event EventHandler? ValueChanged;
+    public int Maximum { get; private set; }
+
+    [DefaultValue(0)]
+    public int Value
+    {
+        get => _value;
+        set
+        {
+            var next = Math.Clamp(value, 0, Maximum);
+            if (next == _value) return;
+            _value = next;
+            Invalidate();
+            ValueChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    internal void SetStyle(Color surface, float scale)
+    {
+        _surface = surface;
+        _track = UiTokens.Border(surface);
+        _scale = Math.Max(1f, scale);
+        BackColor = surface;
+        Invalidate();
+    }
+
+    public void SetRange(int maximum, int viewportHeight, int contentHeight)
+    {
+        Maximum = Math.Max(0, maximum);
+        _viewportHeight = Math.Max(0, viewportHeight);
+        _contentHeight = Math.Max(0, contentHeight);
+        Value = Math.Min(Value, Maximum);
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs eventArgs)
+    {
+        eventArgs.Graphics.Clear(_surface);
+        if (Maximum <= 0) return;
+        eventArgs.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        var track = TrackBounds();
+        var thumb = ThumbBounds(track);
+        using var trackPath = UiPaint.RoundedPath(track, Math.Max(1, track.Width / 2f));
+        using var trackBrush = new SolidBrush(_track);
+        eventArgs.Graphics.FillPath(trackBrush, trackPath);
+        using var thumbPath = UiPaint.RoundedPath(thumb, Math.Max(1, thumb.Width / 2f));
+        using var thumbBrush = new SolidBrush(_dragging ? _activeColor : _hover ? _hoverColor : _thumb);
+        eventArgs.Graphics.FillPath(thumbBrush, thumbPath);
+    }
+
+    protected override void OnMouseEnter(EventArgs eventArgs) { _hover = true; Invalidate(); base.OnMouseEnter(eventArgs); }
+    protected override void OnMouseLeave(EventArgs eventArgs) { _hover = false; if (!_dragging) Invalidate(); base.OnMouseLeave(eventArgs); }
+
+    protected override void OnMouseDown(MouseEventArgs eventArgs)
+    {
+        base.OnMouseDown(eventArgs);
+        if (eventArgs.Button != MouseButtons.Left || Maximum <= 0) return;
+        var track = TrackBounds();
+        var thumb = ThumbBounds(track);
+        if (thumb.Contains(eventArgs.Location))
+        {
+            _dragging = true;
+            _dragOffset = eventArgs.Y - thumb.Top;
+            Capture = true;
+            Invalidate();
+            return;
+        }
+        var page = Math.Max(Scale(64), _viewportHeight - Scale(48));
+        Value += eventArgs.Y < thumb.Top ? -page : page;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs eventArgs)
+    {
+        base.OnMouseMove(eventArgs);
+        if (!_dragging || Maximum <= 0) return;
+        var track = TrackBounds();
+        var thumb = ThumbBounds(track);
+        var travel = Math.Max(1, track.Height - thumb.Height);
+        var thumbTop = Math.Clamp(eventArgs.Y - _dragOffset, track.Top, track.Bottom - thumb.Height);
+        Value = (int)Math.Round((thumbTop - track.Top) * (double)Maximum / travel);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs eventArgs) { if (eventArgs.Button == MouseButtons.Left) EndDrag(); base.OnMouseUp(eventArgs); }
+    protected override void OnMouseCaptureChanged(EventArgs eventArgs) { if (!Capture) EndDrag(); base.OnMouseCaptureChanged(eventArgs); }
+
+    private void EndDrag()
+    {
+        if (!_dragging) return;
+        _dragging = false;
+        Capture = false;
+        Invalidate();
+    }
+
+    private Rectangle TrackBounds()
+    {
+        var width = Math.Min(Width, Scale(4));
+        var top = Scale(4);
+        return new Rectangle(Math.Max(0, (Width - width) / 2), top, Math.Max(1, width), Math.Max(1, Height - top * 2));
+    }
+
+    private Rectangle ThumbBounds(Rectangle track)
+    {
+        var width = Math.Min(Width, Scale(7));
+        var proportionalHeight = _contentHeight <= 0
+            ? track.Height
+            : (int)Math.Round(track.Height * Math.Min(1d, _viewportHeight / (double)_contentHeight));
+        var height = Math.Clamp(proportionalHeight, Math.Min(track.Height, Scale(32)), track.Height);
+        var travel = Math.Max(0, track.Height - height);
+        var top = Maximum <= 0 ? track.Top : track.Top + (int)Math.Round(travel * (_value / (double)Maximum));
+        return new Rectangle(Math.Max(0, (Width - width) / 2), top, Math.Max(1, width), Math.Max(1, height));
+    }
+
+    private int Scale(int value) => Math.Max(1, (int)Math.Round(value * _scale));
+}
+
+internal static class UiFonts
+{
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Family, int SizeQuarterPx, FontStyle Style), Font> Cache = new();
+
+    internal static Font Pixel(string family, float pixelSize, FontStyle style = FontStyle.Regular)
+    {
+        var key = (family, Math.Max(4, (int)Math.Round(pixelSize * 4f)), style);
+        return Cache.GetOrAdd(key, static k => new Font(k.Family, k.SizeQuarterPx / 4f, k.Style, GraphicsUnit.Pixel));
     }
 }

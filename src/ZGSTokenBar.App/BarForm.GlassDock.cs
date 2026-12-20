@@ -805,7 +805,6 @@ internal sealed partial class BarForm
         }
         _glassMenu.Items.Add(ringMenu);
         _glassMenu.Items.Add(_text.IsChinese ? "设置" : "Settings", null, (_, _) => SettingsRequested?.Invoke(this, EventArgs.Empty));
-        _glassMenu.Items.Add(_text.IsChinese ? "用量面板" : "Usage panel", null, (_, _) => OverviewRequested?.Invoke(this, EventArgs.Empty));
         _glassMenu.Show(this, location);
     }
 }

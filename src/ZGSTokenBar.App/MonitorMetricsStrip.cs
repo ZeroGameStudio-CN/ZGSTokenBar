@@ -359,9 +359,10 @@ internal sealed class RouterHistoryMetricsStrip : Control
         var padX = (_preview || _data.HasDurations ? 2f : 10f) * s;
         var left = padX;
         var right = Width - padX;
-        using var labelFont = new Font(Font.FontFamily, 10f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-        using var valueFont = new Font(Font.FontFamily, 10.5f * s, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var captionFont = new Font(Font.FontFamily, 9.8f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+        var family = Font.FontFamily.Name;
+        var labelFont = UiFonts.Pixel(family, 10f * s, FontStyle.Regular);
+        var valueFont = UiFonts.Pixel(family, 10.5f * s, FontStyle.Bold);
+        var captionFont = UiFonts.Pixel(family, 9.8f * s, FontStyle.Regular);
 
         var isSingleDay = _data.RangeKind != RouterHistoryRangeKind.All;
         var dayLabel = _data.RangeKind == RouterHistoryRangeKind.Today

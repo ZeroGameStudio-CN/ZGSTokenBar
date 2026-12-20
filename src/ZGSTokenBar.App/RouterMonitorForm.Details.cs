@@ -507,8 +507,7 @@ internal sealed partial class RouterMonitorForm
                     .FirstOrDefault(sl => string.Equals(sl.SlotId, name, StringComparison.OrdinalIgnoreCase))?.ShortLabel;
                 var caption = !string.IsNullOrWhiteSpace(slotLabel)
                     ? slotLabel
-                    : name.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase)
-                        ? $"验证 {RouterVerifyOverviewModel.ShortSlotName(name)}" : name;
+                    : RouterTaskPresentation.ProjectCaption(name);
                 var item = MenuItem(caption.Replace("&", "&&", StringComparison.Ordinal), () => ToggleProjectAsync(key));
                 item.Checked = key == _project;
                 item.Tag = key;

@@ -377,60 +377,56 @@ internal sealed partial class SystemUsagePopoverForm
         }
     }
 
-    internal static IReadOnlyList<(Color Color, RectangleF Rect)> LayoutProportionalBar(
+    internal static IReadOnlyList<(T Item, RectangleF Rect)> LayoutProportionalSegments<T>(
         RectangleF barBounds,
-        IReadOnlyList<(long Value, Color Color)> segments)
+        IReadOnlyList<T> items,
+        Func<T, double> weight,
+        float minSegmentWidth,
+        int maxCount = int.MaxValue)
     {
-        if (segments.Count == 0 || barBounds.Width <= 0 || barBounds.Height <= 0) return [];
+        var count = Math.Min(maxCount, items.Count);
+        if (count == 0 || barBounds.Width <= 0 || barBounds.Height <= 0) return [];
         double total = 0;
-        for (var i = 0; i < segments.Count; i++)
-            total += Math.Max(0d, segments[i].Value);
+        for (var i = 0; i < count; i++) total += Math.Max(0d, weight(items[i]));
         if (total <= 0) return [];
 
-        var count = segments.Count;
         var gap = count > 1 ? 1.5f : 0f;
         var usable = Math.Max(1f, barBounds.Width - (count - 1) * gap);
-        var minWidth = count > 1 ? Math.Min(3f, usable / count) : usable;
-
+        var minWidth = count > 1 ? Math.Min(minSegmentWidth, usable / count) : usable;
         var widths = new float[count];
         var deficit = 0f;
         var spareCapacity = 0f;
         for (var i = 0; i < count; i++)
         {
-            var raw = (float)(usable * (Math.Max(0d, segments[i].Value) / total));
-            if (raw < minWidth)
-            {
-                deficit += minWidth - raw;
-                widths[i] = minWidth;
-            }
-            else
-            {
-                spareCapacity += raw - minWidth;
-                widths[i] = raw;
-            }
+            var raw = (float)(usable * (Math.Max(0d, weight(items[i])) / total));
+            if (raw < minWidth) { deficit += minWidth - raw; widths[i] = minWidth; }
+            else { spareCapacity += raw - minWidth; widths[i] = raw; }
         }
         if (deficit > 0 && spareCapacity > 0)
         {
             for (var i = 0; i < count; i++)
             {
                 if (widths[i] <= minWidth) continue;
-                var spare = widths[i] - minWidth;
-                widths[i] -= deficit * (spare / spareCapacity);
+                widths[i] -= deficit * ((widths[i] - minWidth) / spareCapacity);
             }
         }
-
-        var result = new (Color, RectangleF)[count];
+        var result = new (T, RectangleF)[count];
         var x = barBounds.X;
         for (var i = 0; i < count; i++)
         {
-            var width = i == count - 1
-                ? Math.Max(1f, barBounds.Right - x)
-                : Math.Max(1f, widths[i]);
-            result[i] = (segments[i].Color, new RectangleF(x, barBounds.Y, width, barBounds.Height));
+            var width = i == count - 1 ? Math.Max(1f, barBounds.Right - x) : Math.Max(1f, widths[i]);
+            result[i] = (items[i], new RectangleF(x, barBounds.Y, width, barBounds.Height));
             x += width + gap;
         }
         return result;
     }
+
+    internal static IReadOnlyList<(Color Color, RectangleF Rect)> LayoutProportionalBar(
+        RectangleF barBounds,
+        IReadOnlyList<(long Value, Color Color)> segments) =>
+        LayoutProportionalSegments(barBounds, segments, static s => s.Value, minSegmentWidth: 3f)
+            .Select(static s => (s.Item.Color, s.Rect))
+            .ToArray();
 
     internal static string FormatCompactSharePercent(double sharePercent, int providerCount)
     {

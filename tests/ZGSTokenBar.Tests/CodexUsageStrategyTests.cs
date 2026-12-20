@@ -125,10 +125,10 @@ internal static class CodexUsageStrategyTests
             scaled.Save(Path.ChangeExtension(capture, ".192dpi.png"), System.Drawing.Imaging.ImageFormat.Png);
         var flags = BindingFlags.Instance | BindingFlags.NonPublic;
         form.ClientSize = new Size(640, 180);
-        var scrollbar = form.Controls.OfType<VScrollBar>().Single();
+        var scrollbar = form.Controls.OfType<UiScrollBar>().Single();
         Check(form.Region!.IsVisible(scrollbar.Left + scrollbar.Width / 2, scrollbar.Top + 8)
-            && scrollbar.Maximum >= scrollbar.LargeChange,
-            "A height-limited page keeps its scrollbar inside the rounded surface.");
+            && scrollbar.Maximum > 0,
+            "A height-limited page keeps its dark themed scrollbar inside the rounded surface.");
         typeof(CodexStrategyPopoverForm).GetMethod("OnMouseWheel", flags)!.Invoke(form,
             [new MouseEventArgs(MouseButtons.None, 0, 100, 100, -120)]);
         Check(scrollbar.Value > 0, "The complete hover page can scroll through all account rows.");

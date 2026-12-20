@@ -63,12 +63,8 @@ public sealed class RouterPlugin : IDisposable
                 && VerifyQueue.Available(verify, DateTimeOffset.UtcNow))
             {
                 var slots = RouterJson.Rows(verify, "slots").ToArray();
-                static bool IsStandbySlot(System.Text.Json.JsonElement slot) =>
-                    RouterJson.Text(slot, "state") == "clean"
-                    && RouterJson.Text(slot, "editorMode") == "on_demand_gui"
-                    && RouterJson.Number(slot, "editorPid") is null;
-                var standbyCount = slots.Count(IsStandbySlot);
-                var cleanCount = slots.Count(slot => RouterJson.Text(slot, "state") == "clean" && !IsStandbySlot(slot));
+                var standbyCount = slots.Count(VerifyQueue.IsStandbySlot);
+                var cleanCount = slots.Count(slot => RouterJson.Text(slot, "state") == "clean" && !VerifyQueue.IsStandbySlot(slot));
                 var leasedCount = slots.Count(slot => RouterJson.Text(slot, "state") is "leased" or "reclaiming");
                 var dirtyCount = slots.Count(slot => RouterJson.Text(slot, "state") == "dirty_blocked");
                 var counts = RouterJson.Field(verify, "counts");

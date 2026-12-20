@@ -128,52 +128,6 @@ internal partial class Program
         Console.WriteLine($"{path} {bitmap.Width}x{bitmap.Height}");
     }
 
-    static void RenderUsageBoardCapture(string outputDirectory)
-    {
-        var reset = DateTimeOffset.Now.AddDays(2).AddHours(5);
-        UsageAccountSnapshot Account(string label, double used, string plan, UsageLedger? ledger = null) => new(
-            label, label, plan, "sample",
-            [new UsageWindow("weekly", "每周", used, reset, TimeSpan.FromDays(7))],
-            null, ledger, [], UsageFreshness.Current, DateTimeOffset.Now, null);
-        var ledger = new UsageLedger(new UsageLedgerPeriod(1_240_000, 0.42m), new UsageLedgerPeriod(8_400_000, 2.1m), new UsageLedgerPeriod(24_000_000, 6.4m));
-        UsageProviderSnapshot Provider(string id, params UsageAccountSnapshot[] accounts)
-        {
-            var definition = ProviderCatalog.Find(id)!;
-            return new UsageProviderSnapshot(definition.Id, definition.DisplayName, definition.Accent, definition.Order, accounts);
-        }
-        var board = new UsageBoard(
-        [
-            Provider(UsageProviderIds.Grok, Account("ada@example.com", 18, "SuperGrok", ledger), Account("work@example.com", 62, "SuperGrok")),
-            Provider(UsageProviderIds.Cursor, Account("Cursor", 91, "Pro")),
-            Provider(UsageProviderIds.Antigravity, Account("Antigravity", 40, "Free")),
-        ]);
-        const float scale = 2f;
-        var images = new List<Bitmap>();
-        foreach (var light in new[] { false, true })
-        {
-            using var form = new UsageBoardForm(scale, true, light, null, null);
-            form.ShowBoard(board);
-            var bitmap = new Bitmap(form.ClientSize.Width, form.ClientSize.Height);
-            form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, form.ClientSize));
-            images.Add(bitmap);
-        }
-        using var sheet = new Bitmap(images.Sum(image => image.Width) + 60, images.Max(image => image.Height) + 40);
-        using (var graphics = Graphics.FromImage(sheet))
-        {
-            graphics.Clear(Color.FromArgb(52, 56, 64));
-            var x = 20;
-            foreach (var image in images)
-            {
-                graphics.DrawImage(image, x, 20);
-                x += image.Width + 20;
-            }
-        }
-        foreach (var image in images) image.Dispose();
-        var path = Path.Combine(outputDirectory, "usage-board-192dpi.png");
-        sheet.Save(path, System.Drawing.Imaging.ImageFormat.Png);
-        Console.WriteLine($"{path} {sheet.Width}x{sheet.Height}");
-    }
-
     static void RenderRouterGlyphCaptures(string outputDirectory)
     {
         (string State, long Queued)[] states = [("unknown", 0), ("unknown", 2), ("waiting", 0), ("attention", 0), ("running", 0), ("running", 1), ("idle", 0), ("offline", 0)];
@@ -244,7 +198,6 @@ internal partial class Program
         RenderRouterGlyphCaptures(outputDirectory);
         RenderGrokHoverCapture(outputDirectory);
         RenderRateSessionsCapture(outputDirectory);
-        RenderUsageBoardCapture(outputDirectory);
         var overflowAccounts = Enumerable.Range(1, 4)
             .Select(index => new CodexAccountInfo($"account-{index}", $"user{index}@example.test", "pro", index == 1))
             .ToArray();

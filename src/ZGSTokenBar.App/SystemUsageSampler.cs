@@ -803,11 +803,48 @@ internal sealed class SystemUsageSampler : IDisposable
         public readonly nuint WorkingSetSize;
     }
 
+    private static class PdhNative
+    {
+        internal const uint FormatDouble = 0x00000200;
+        internal const uint MoreData = 0x800007D2;
+        internal const uint ValidData = 0x00000000;
+        internal const uint NewData = 0x00000001;
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
+        internal static extern uint PdhOpenQuery(string? dataSource, nint userData, out nint query);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode, EntryPoint = "PdhAddEnglishCounterW")]
+        internal static extern uint PdhAddEnglishCounter(nint query, string counterPath, nint userData, out nint counter);
+
+        [DllImport("pdh.dll")]
+        internal static extern uint PdhCollectQueryData(nint query);
+
+        [DllImport("pdh.dll")]
+        internal static extern uint PdhGetFormattedCounterValue(nint counter, uint format, out uint counterType, out FormattedCounterValue value);
+
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode, EntryPoint = "PdhGetFormattedCounterArrayW")]
+        internal static extern uint PdhGetFormattedCounterArray(nint counter, uint format, ref uint bufferSize, ref uint itemCount, nint itemBuffer);
+
+        [DllImport("pdh.dll")]
+        internal static extern uint PdhCloseQuery(nint query);
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal readonly struct FormattedCounterValue
+        {
+            public readonly uint Status;
+            public readonly double DoubleValue;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal readonly struct FormattedCounterValueItem
+        {
+            public readonly nint Name;
+            public readonly FormattedCounterValue Value;
+        }
+    }
+
     private sealed class DiskUsageCounter : IDisposable
     {
-        private const uint PdhFormatDouble = 0x00000200;
-        private const uint PdhValidData = 0x00000000;
-        private const uint PdhNewData = 0x00000001;
         private nint _query;
         private nint _activeCounter;
         private nint _readCounter;
@@ -823,12 +860,12 @@ internal sealed class SystemUsageSampler : IDisposable
             _activeCounter = activeCounter;
             _readCounter = readCounter;
             _writeCounter = writeCounter;
-            _ = PdhCollectQueryData(_query);
+            _ = PdhNative.PdhCollectQueryData(_query);
         }
 
         public static DiskUsageCounter? TryCreate()
         {
-            if (PdhOpenQuery(null, 0, out var query) != 0) return null;
+            if (PdhNative.PdhOpenQuery(null, 0, out var query) != 0) return null;
 
             var activeCounter = AddCounter(query, @"\PhysicalDisk(_Total)\% Disk Time");
             var readCounter = AddCounter(query, @"\PhysicalDisk(_Total)\Disk Read Bytes/sec");
@@ -838,13 +875,13 @@ internal sealed class SystemUsageSampler : IDisposable
                 return new DiskUsageCounter(query, activeCounter, readCounter, writeCounter);
             }
 
-            _ = PdhCloseQuery(query);
+            _ = PdhNative.PdhCloseQuery(query);
             return null;
         }
 
         public DiskUsage Read()
         {
-            if (_query == 0 || PdhCollectQueryData(_query) != 0)
+            if (_query == 0 || PdhNative.PdhCollectQueryData(_query) != 0)
             {
                 return new DiskUsage(null, null, null);
             }
@@ -856,17 +893,17 @@ internal sealed class SystemUsageSampler : IDisposable
         }
 
         private static nint AddCounter(nint query, string path) =>
-            PdhAddEnglishCounter(query, path, 0, out var counter) == 0 ? counter : 0;
+            PdhNative.PdhAddEnglishCounter(query, path, 0, out var counter) == 0 ? counter : 0;
 
         private static double? ReadValue(nint counter, double minimum, double maximum)
         {
             if (counter == 0
-                || PdhGetFormattedCounterValue(
+                || PdhNative.PdhGetFormattedCounterValue(
                     counter,
-                    PdhFormatDouble,
+                    PdhNative.FormatDouble,
                     out _,
                     out var value) != 0
-                || value.Status is not (PdhValidData or PdhNewData)
+                || value.Status is not (PdhNative.ValidData or PdhNative.NewData)
                 || !double.IsFinite(value.DoubleValue)
                 || value.DoubleValue < minimum)
             {
@@ -879,50 +916,16 @@ internal sealed class SystemUsageSampler : IDisposable
         public void Dispose()
         {
             if (_query == 0) return;
-            _ = PdhCloseQuery(_query);
+            _ = PdhNative.PdhCloseQuery(_query);
             _query = 0;
             _activeCounter = 0;
             _readCounter = 0;
             _writeCounter = 0;
         }
-
-        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
-        private static extern uint PdhOpenQuery(string? dataSource, nint userData, out nint query);
-
-        [DllImport("pdh.dll", CharSet = CharSet.Unicode, EntryPoint = "PdhAddEnglishCounterW")]
-        private static extern uint PdhAddEnglishCounter(
-            nint query,
-            string counterPath,
-            nint userData,
-            out nint counter);
-
-        [DllImport("pdh.dll")]
-        private static extern uint PdhCollectQueryData(nint query);
-
-        [DllImport("pdh.dll")]
-        private static extern uint PdhGetFormattedCounterValue(
-            nint counter,
-            uint format,
-            out uint counterType,
-            out PdhFormattedCounterValue value);
-
-        [DllImport("pdh.dll")]
-        private static extern uint PdhCloseQuery(nint query);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private readonly struct PdhFormattedCounterValue
-        {
-            public readonly uint Status;
-            public readonly double DoubleValue;
-        }
     }
 
     private sealed class GpuUsageCounter : IDisposable
     {
-        private const uint PdhFormatDouble = 0x00000200;
-        private const uint PdhMoreData = 0x800007D2;
-        private const uint PdhValidData = 0x00000000;
-        private const uint PdhNewData = 0x00000001;
         private const uint MaximumBufferBytes = 16 * 1024 * 1024;
         private readonly Dictionary<GpuEngineKey, EngineTotal> _engines = [];
         private readonly HashSet<int> _activeProcesses = [];
@@ -936,13 +939,13 @@ internal sealed class SystemUsageSampler : IDisposable
         {
             _query = query;
             _counter = counter;
-            _ = PdhCollectQueryData(_query);
+            _ = PdhNative.PdhCollectQueryData(_query);
         }
 
         public static GpuUsageCounter? TryCreate()
         {
-            if (PdhOpenQuery(null, 0, out var query) != 0) return null;
-            if (PdhAddEnglishCounter(
+            if (PdhNative.PdhOpenQuery(null, 0, out var query) != 0) return null;
+            if (PdhNative.PdhAddEnglishCounter(
                     query,
                     @"\GPU Engine(*)\Utilization Percentage",
                     0,
@@ -951,7 +954,7 @@ internal sealed class SystemUsageSampler : IDisposable
                 return new GpuUsageCounter(query, counter);
             }
 
-            _ = PdhCloseQuery(query);
+            _ = PdhNative.PdhCloseQuery(query);
             return null;
         }
 
@@ -962,18 +965,18 @@ internal sealed class SystemUsageSampler : IDisposable
             _processEngines.Clear();
             if (_query == 0
                 || _counter == 0
-                || PdhCollectQueryData(_query) != 0
+                || PdhNative.PdhCollectQueryData(_query) != 0
                 || !TryGetFormattedArray(out var itemCount))
             {
                 return new GpuUsage(null, null, 0);
             }
 
-            var items = (PdhFormattedCounterValueItem*)_buffer;
+            var items = (PdhNative.FormattedCounterValueItem*)_buffer;
             for (var index = 0; index < itemCount; index++)
             {
                 var item = items[index];
                 if (item.Name == 0
-                    || item.Value.Status is not (PdhValidData or PdhNewData)
+                    || item.Value.Status is not (PdhNative.ValidData or PdhNative.NewData)
                     || !double.IsFinite(item.Value.DoubleValue)
                     || item.Value.DoubleValue < 0)
                 {
@@ -1024,14 +1027,14 @@ internal sealed class SystemUsageSampler : IDisposable
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 var bufferSize = (uint)_bufferCapacity;
-                var status = PdhGetFormattedCounterArray(
+                var status = PdhNative.PdhGetFormattedCounterArray(
                     _counter,
-                    PdhFormatDouble,
+                    PdhNative.FormatDouble,
                     ref bufferSize,
                     ref itemCount,
                     _buffer);
                 if (status == 0) return itemCount == 0 || _buffer != 0;
-                if (status != PdhMoreData
+                if (status != PdhNative.MoreData
                     || bufferSize == 0
                     || bufferSize > MaximumBufferBytes
                     || !EnsureBuffer(bufferSize))
@@ -1076,49 +1079,11 @@ internal sealed class SystemUsageSampler : IDisposable
                 _bufferCapacity = 0;
             }
             if (_query == 0) return;
-            _ = PdhCloseQuery(_query);
+            _ = PdhNative.PdhCloseQuery(_query);
             _query = 0;
             _counter = 0;
         }
 
-        [DllImport("pdh.dll", CharSet = CharSet.Unicode)]
-        private static extern uint PdhOpenQuery(string? dataSource, nint userData, out nint query);
-
-        [DllImport("pdh.dll", CharSet = CharSet.Unicode, EntryPoint = "PdhAddEnglishCounterW")]
-        private static extern uint PdhAddEnglishCounter(
-            nint query,
-            string counterPath,
-            nint userData,
-            out nint counter);
-
-        [DllImport("pdh.dll")]
-        private static extern uint PdhCollectQueryData(nint query);
-
-        [DllImport("pdh.dll", CharSet = CharSet.Unicode, EntryPoint = "PdhGetFormattedCounterArrayW")]
-        private static extern uint PdhGetFormattedCounterArray(
-            nint counter,
-            uint format,
-            ref uint bufferSize,
-            ref uint itemCount,
-            nint itemBuffer);
-
-        [DllImport("pdh.dll")]
-        private static extern uint PdhCloseQuery(nint query);
-
         private readonly record struct EngineTotal(double Percent, GpuEngineKind Kind);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private readonly struct PdhFormattedCounterValue
-        {
-            public readonly uint Status;
-            public readonly double DoubleValue;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private readonly struct PdhFormattedCounterValueItem
-        {
-            public readonly nint Name;
-            public readonly PdhFormattedCounterValue Value;
-        }
     }
 }

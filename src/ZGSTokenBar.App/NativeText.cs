@@ -102,12 +102,6 @@ internal sealed class NativeText
     public string SettingsSaveFailed => T(
         "ZGSTokenBar 无法保存设置。请检查 App 数据目录权限后重试。",
         "ZGSTokenBar could not save settings. Check access to the app data folder and try again.");
-    public string PluginBundleTrustFailedTitle => T(
-        "Provider 信任校验失败",
-        "Provider trust validation failed");
-    public string PluginBundleTrustFailedBody => T(
-        "DeepSeek Provider 未加载；请运行 ZGSTokenBar.Cli.exe plugin doctor 查看安全诊断。",
-        "DeepSeek Provider was not loaded. Run ZGSTokenBar.Cli.exe plugin doctor for the safe diagnostic.");
     public string Quota => T("配额", "Quota");
     public string Refreshing => T("刷新中", "refreshing");
     public string LiveLimits => T("实时限制", "live limits");

@@ -8,11 +8,15 @@ internal sealed class CodexImportDialog : Form
 {
     private readonly CockpitAccountImport _draft;
     private readonly bool _chinese;
-    private readonly CheckedListBox _accounts = new() { Dock = DockStyle.Fill, CheckOnClick = true, IntegralHeight = false };
-    private readonly Label _status = new() { AutoSize = true, Dock = DockStyle.Fill };
-    private readonly Button _files = new() { AutoSize = true };
-    private readonly Button _save = new() { AutoSize = true };
-    private readonly Button _cancel = new() { AutoSize = true, DialogResult = DialogResult.Cancel };
+    private readonly CheckedListBox _accounts = new()
+    {
+        Dock = DockStyle.Fill, CheckOnClick = true, IntegralHeight = false,
+        BackColor = UiTokens.WindowSurface, ForeColor = UiTokens.Text, BorderStyle = BorderStyle.FixedSingle,
+    };
+    private readonly Label _status = new() { AutoSize = true, Dock = DockStyle.Fill, ForeColor = UiTokens.Muted };
+    private readonly RouterButton _files = new() { AutoSize = true };
+    private readonly RouterButton _save = new() { AutoSize = true, Kind = RouterButtonKind.Primary };
+    private readonly RouterButton _cancel = new() { AutoSize = true, DialogResult = DialogResult.Cancel };
     private bool _busy;
 
     internal CodexImportDialog(CockpitAccountImport draft, bool chinese)
@@ -24,6 +28,9 @@ internal sealed class CodexImportDialog : Form
         ShowInTaskbar = false;
         MinimizeBox = MaximizeBox = false;
         AutoScaleMode = AutoScaleMode.Font;
+        BackColor = UiTokens.WindowContent;
+        ForeColor = UiTokens.Text;
+        UiDarkWindow.EnableDarkTitleBar(this);
         ClientSize = new Size(500, 370);
         MinimumSize = new Size(400, 330);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(14) };
