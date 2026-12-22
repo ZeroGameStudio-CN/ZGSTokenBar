@@ -28,6 +28,7 @@ public static class VerifyQueue
         previous.InstanceId == next.InstanceId && ReferenceEquals(previous.ProjectViews, next.ProjectViews)
         && previous.IsFresh(now) && next.IsFresh(now)
         && previous.SupportsVerifyOverview == next.SupportsVerifyOverview
+        && previous.SupportsVerifyHistory == next.SupportsVerifyHistory
         && SamePayload(previous.VerifyOverview, next.VerifyOverview)
         && (previous.VerifyOverview is null || Available(next.VerifyOverview, now)
             && Available(previous.VerifyOverview, previous.ReceivedAt));

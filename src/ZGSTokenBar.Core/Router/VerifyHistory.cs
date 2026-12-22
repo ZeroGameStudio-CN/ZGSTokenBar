@@ -8,6 +8,12 @@ public readonly record struct VerifyHistoryScope(string? SlotId, string? Primary
 {
     public static readonly VerifyHistoryScope All = new(null, null, null);
     public bool IsAll => SlotId is null && PrimaryProjectPath is null && ProjectName is null;
+
+    public string ToQueryValue() => IsAll ? "all"
+        : SlotId is { Length: > 0 } slot ? "slot:" + slot
+        : PrimaryProjectPath is { Length: > 0 } path ? "primary:" + path
+        : ProjectName is { Length: > 0 } name ? "project:" + name
+        : "";
 }
 
 /// <summary>Projects bounded recent Verify Router v5 terminal submissions into standard history pages.</summary>
@@ -337,6 +343,155 @@ public static class VerifyHistory
         return document.RootElement.Clone();
     }
 
+    internal static int CompareJsonRows(JsonElement a, JsonElement b)
+    {
+        var cmp = ParseTimestamp(b).CompareTo(ParseTimestamp(a));
+        return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(RouterJson.Text(a, "id"), RouterJson.Text(b, "id"));
+    }
+
+    internal static JsonElement MergeServerPages(
+        JsonElement directPage,
+        JsonElement verifyPage,
+        int offset,
+        int limit,
+        IReadOnlyList<JsonElement> pageItems)
+    {
+        if (RouterJson.Field(directPage, "items").ValueKind != JsonValueKind.Array
+            || RouterJson.Number(directPage, "total") is not >= 0)
+            throw new InvalidDataException("Invalid Editor history page.");
+        if (RouterJson.Field(verifyPage, "items").ValueKind != JsonValueKind.Array
+            || RouterJson.Number(verifyPage, "total") is not >= 0)
+            throw new InvalidDataException("Invalid Verify history page.");
+
+        var directTotal = RouterJson.Integer(directPage, "total");
+        var verifyTotal = RouterJson.Integer(verifyPage, "total");
+        var combinedTotal = checked(directTotal + verifyTotal);
+
+        using var buffer = new MemoryStream(16384);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+
+            writer.WriteStartArray("items");
+            foreach (var item in pageItems) item.WriteTo(writer);
+            writer.WriteEndArray();
+
+            writer.WriteNumber("total", combinedTotal);
+            writer.WriteNumber("offset", offset);
+            writer.WriteNumber("limit", limit);
+
+            var directCounts = RouterJson.Field(directPage, "counts");
+            var verifyCounts = RouterJson.Field(verifyPage, "counts");
+            if ((directTotal == 0 || directCounts.ValueKind == JsonValueKind.Object)
+                && (verifyTotal == 0 || verifyCounts.ValueKind == JsonValueKind.Object))
+            {
+                writer.WriteStartObject("counts");
+                writer.WriteNumber("completed", RouterJson.Integer(directCounts, "completed") + RouterJson.Integer(verifyCounts, "completed"));
+                writer.WriteNumber("failed", RouterJson.Integer(directCounts, "failed") + RouterJson.Integer(verifyCounts, "failed"));
+                writer.WriteNumber("cancelled", RouterJson.Integer(directCounts, "cancelled") + RouterJson.Integer(verifyCounts, "cancelled"));
+                writer.WriteEndObject();
+            }
+
+            var directDays = RouterJson.Field(directPage, "days");
+            var verifyDays = RouterJson.Field(verifyPage, "days");
+            if (directDays.ValueKind == JsonValueKind.Array || directTotal == 0)
+            {
+                WriteMergedDayArrays(writer,
+                    directDays.ValueKind == JsonValueKind.Array ? directDays : default,
+                    verifyDays.ValueKind == JsonValueKind.Array ? verifyDays : default);
+            }
+
+            var slotDetails = RouterJson.Field(directPage, "slotDetails");
+            if (slotDetails.ValueKind == JsonValueKind.Object)
+            {
+                writer.WritePropertyName("slotDetails");
+                slotDetails.WriteTo(writer);
+            }
+
+            var groups = RouterJson.Field(directPage, "groups");
+            writer.WriteStartArray("groups");
+            if (groups.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var group in groups.EnumerateArray()) group.WriteTo(writer);
+            }
+            writer.WriteEndArray();
+
+            writer.WriteEndObject();
+        }
+
+        using var document = JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length));
+        return document.RootElement.Clone();
+    }
+
+    private static void WriteMergedDayArrays(Utf8JsonWriter writer, JsonElement directDays, JsonElement verifyDays)
+    {
+        var directByDate = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (directDays.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in directDays.EnumerateArray())
+            {
+                var date = RouterJson.Text(entry, "date");
+                if (date.Length > 0) directByDate[date] = entry;
+            }
+        }
+        var verifyByDate = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (verifyDays.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in verifyDays.EnumerateArray())
+            {
+                var date = RouterJson.Text(entry, "date");
+                if (date.Length > 0) verifyByDate[date] = entry;
+            }
+        }
+        var allDates = directByDate.Keys.Union(verifyByDate.Keys, StringComparer.Ordinal)
+            .OrderByDescending(date => date, StringComparer.Ordinal);
+
+        writer.WriteStartArray("days");
+        foreach (var date in allDates)
+        {
+            var hasDirect = directByDate.TryGetValue(date, out var directRow);
+            var hasVerify = verifyByDate.TryGetValue(date, out var verifyRow);
+            if (!hasVerify)
+            {
+                directRow.WriteTo(writer);
+                continue;
+            }
+            if (!hasDirect)
+            {
+                verifyRow.WriteTo(writer);
+                continue;
+            }
+
+            writer.WriteStartObject();
+            writer.WriteString("date", date);
+            var directDayTotal = RouterJson.Integer(directRow, "total");
+            var verifyDayTotal = RouterJson.Integer(verifyRow, "total");
+            writer.WriteNumber("total", directDayTotal + verifyDayTotal);
+
+            var directCounts = RouterJson.Field(directRow, "counts");
+            var verifyCounts = RouterJson.Field(verifyRow, "counts");
+            if ((directDayTotal == 0 || directCounts.ValueKind == JsonValueKind.Object)
+                && (verifyDayTotal == 0 || verifyCounts.ValueKind == JsonValueKind.Object))
+            {
+                writer.WriteStartObject("counts");
+                writer.WriteNumber("completed", RouterJson.Integer(directCounts, "completed") + RouterJson.Integer(verifyCounts, "completed"));
+                writer.WriteNumber("failed", RouterJson.Integer(directCounts, "failed") + RouterJson.Integer(verifyCounts, "failed"));
+                writer.WriteNumber("cancelled", RouterJson.Integer(directCounts, "cancelled") + RouterJson.Integer(verifyCounts, "cancelled"));
+                writer.WriteNumber("pending", RouterJson.Integer(directCounts, "pending") + RouterJson.Integer(verifyCounts, "pending"));
+                writer.WriteEndObject();
+            }
+
+            var directDurations = RouterJson.Field(directRow, "durations");
+            if (directDurations.ValueKind == JsonValueKind.Object)
+            {
+                writer.WritePropertyName("durations");
+                directDurations.WriteTo(writer);
+            }
+            writer.WriteEndObject();
+        }
+        writer.WriteEndArray();
+    }
+
     private readonly record struct MergedEntry(Row? Verify, JsonElement Direct, DateTimeOffset Timestamp, string Id);
 
     private static int CompareRows(Row a, Row b)
@@ -576,6 +731,45 @@ public static class VerifyHistory
 
 public sealed partial class RouterMonitorClient
 {
+    private async Task<JsonElement?> TryReadVerifyHistoryAsync(
+        VerifyHistoryScope scope,
+        string kind,
+        string outcome,
+        string day,
+        string query,
+        int offset,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        var scopeVal = scope.ToQueryValue();
+        if (scopeVal.Length == 0) return null;
+        try
+        {
+            var trimmed = query.Length > 160 ? query[..160] : query;
+            var payload = await ReadAsync(
+                $"api/verify/history?scope={Escape(scopeVal)}&category={Escape(kind)}&outcome={Escape(outcome)}"
+                + $"&day={Escape(day)}&query={Escape(trimmed)}&offset={Math.Max(0, offset)}&limit={PageLimit(limit)}",
+                cancellationToken).ConfigureAwait(false);
+            return payload.ValueKind == JsonValueKind.Object && RouterJson.Boolean(payload, "available")
+                ? payload
+                : null;
+        }
+        catch (Exception error) when (!cancellationToken.IsCancellationRequested
+            && error is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException or IOException)
+        {
+            return null;
+        }
+    }
+
+    private static List<JsonElement> MergeTwoSorted(IEnumerable<JsonElement> first, IEnumerable<JsonElement> second, int skip, int take)
+    {
+        var combined = new List<JsonElement>();
+        combined.AddRange(first);
+        combined.AddRange(second);
+        combined.Sort(VerifyHistory.CompareJsonRows);
+        return combined.Skip(Math.Max(0, skip)).Take(take).ToList();
+    }
+
     public async Task<JsonElement> HistoryPageAsync(
         RouterSnapshot snapshot,
         string kind,
@@ -588,8 +782,14 @@ public sealed partial class RouterMonitorClient
     {
         offset = Math.Max(0, offset);
         limit = PageLimit(limit);
-        var now = DateTimeOffset.UtcNow;
         var scope = VerifyHistory.ResolveScope(snapshot, snapshot.ProjectKey);
+        if (snapshot.SupportsVerifyHistory && scope.ToQueryValue().Length > 0)
+        {
+            var serverMerged = await TryServerVerifyHistoryPageAsync(snapshot.ProjectKey, scope, kind, outcome, day, query, offset, limit, cancellationToken).ConfigureAwait(false);
+            if (serverMerged is { } page) return page;
+        }
+
+        var now = DateTimeOffset.UtcNow;
         var allDayVerify = VerifyHistory.Read(
             snapshot.VerifyOverview, now, scope, kind, outcome, "all", query, includeSlotPrefix: scope.SlotId is null);
         if (allDayVerify.Count == 0)
@@ -625,6 +825,104 @@ public sealed partial class RouterMonitorClient
         return VerifyHistory.MergePage(firstDirect, filteredVerify, allDayVerify, offset, limit, directRows, directStart);
     }
 
+    private async Task<JsonElement?> TryServerVerifyHistoryPageAsync(
+        string projectKey,
+        VerifyHistoryScope scope,
+        string kind,
+        string outcome,
+        string day,
+        string query,
+        int offset,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        if (offset == 0)
+        {
+            var directTask = HistoryAsync(projectKey, kind, outcome, day, query, 0, cancellationToken, limit);
+            var verifyTask = TryReadVerifyHistoryAsync(scope, kind, outcome, day, query, 0, limit, cancellationToken);
+            await Task.WhenAll(directTask, verifyTask).ConfigureAwait(false);
+            var directPage = await directTask.ConfigureAwait(false);
+            var verifyOpt = await verifyTask.ConfigureAwait(false);
+            if (verifyOpt is not { } verifyPage) return null;
+            if (RouterJson.Integer(verifyPage, "total") == 0 && !RouterJson.Rows(verifyPage, "days").Any())
+                return directPage;
+            var mergedItems = MergeTwoSorted(RouterJson.Rows(verifyPage, "items"), RouterJson.Rows(directPage, "items"), 0, limit);
+            return VerifyHistory.MergeServerPages(directPage, verifyPage, 0, limit, mergedItems);
+        }
+
+        var verifyOffsetTask = TryReadVerifyHistoryAsync(scope, kind, outcome, day, query, offset, limit, cancellationToken);
+        var directHeadTask = HistoryAsync(projectKey, kind, outcome, day, query, 0, cancellationToken, 1);
+        await Task.WhenAll(verifyOffsetTask, directHeadTask).ConfigureAwait(false);
+        var verifyAtOffsetOpt = await verifyOffsetTask.ConfigureAwait(false);
+        var directHead = await directHeadTask.ConfigureAwait(false);
+        if (verifyAtOffsetOpt is not { } verifyAtOffset) return null;
+
+        var verifyTotal = RouterJson.Integer(verifyAtOffset, "total");
+        var directTotal = RouterJson.Integer(directHead, "total");
+        var combinedTotal = checked(verifyTotal + directTotal);
+        if (verifyTotal == 0)
+        {
+            var directPage = await HistoryAsync(projectKey, kind, outcome, day, query, offset, cancellationToken, limit).ConfigureAwait(false);
+            if (!RouterJson.Rows(verifyAtOffset, "days").Any()) return directPage;
+            return VerifyHistory.MergeServerPages(directPage, verifyAtOffset, offset, limit, RouterJson.Rows(directPage, "items").ToArray());
+        }
+        if (directTotal == 0)
+        {
+            var items = RouterJson.Rows(verifyAtOffset, "items").Take(limit).ToArray();
+            return VerifyHistory.MergeServerPages(directHead, verifyAtOffset, offset, limit, items);
+        }
+        if (offset >= combinedTotal)
+            return VerifyHistory.MergeServerPages(directHead, verifyAtOffset, offset, limit, []);
+
+        var directFirst = RouterJson.Rows(directHead, "items").FirstOrDefault();
+        var verifyLastOpt = await TryReadVerifyHistoryAsync(scope, kind, outcome, day, query, verifyTotal - 1, 1, cancellationToken).ConfigureAwait(false);
+        var verifyLast = verifyLastOpt is { } vl ? RouterJson.Rows(vl, "items").FirstOrDefault() : default;
+        if (directFirst.ValueKind == JsonValueKind.Object && verifyLast.ValueKind == JsonValueKind.Object
+            && VerifyHistory.CompareJsonRows(verifyLast, directFirst) <= 0)
+        {
+            var pageItems = new List<JsonElement>(limit);
+            if (offset < verifyTotal)
+                pageItems.AddRange(RouterJson.Rows(verifyAtOffset, "items").Take(limit));
+            var remaining = limit - pageItems.Count;
+            if (remaining > 0)
+            {
+                var directOff = Math.Max(0, offset - verifyTotal);
+                if (directOff < directTotal)
+                {
+                    var directSlice = await HistoryAsync(projectKey, kind, outcome, day, query, directOff, cancellationToken, remaining).ConfigureAwait(false);
+                    if (RouterJson.Integer(directSlice, "offset") == directOff)
+                        pageItems.AddRange(RouterJson.Rows(directSlice, "items").Take(remaining));
+                }
+            }
+            return VerifyHistory.MergeServerPages(directHead, verifyAtOffset, offset, limit, pageItems);
+        }
+
+        // Interleaved timestamps across both engines: gather bounded prefixes up to offset + limit.
+        var target = checked(offset + limit);
+        var verifyPrefix = new List<JsonElement>(Math.Min(target, verifyTotal));
+        while (verifyPrefix.Count < target && verifyPrefix.Count < verifyTotal)
+        {
+            var chunkSize = Math.Min(100, target - verifyPrefix.Count);
+            var chunkOpt = await TryReadVerifyHistoryAsync(scope, kind, outcome, day, query, verifyPrefix.Count, chunkSize, cancellationToken).ConfigureAwait(false);
+            if (chunkOpt is not { } chunk) return null;
+            var rows = RouterJson.Rows(chunk, "items").ToArray();
+            if (rows.Length == 0) break;
+            verifyPrefix.AddRange(rows);
+        }
+        var directPrefix = new List<JsonElement>(Math.Min(target, directTotal));
+        while (directPrefix.Count < target && directPrefix.Count < directTotal)
+        {
+            var chunkSize = Math.Min(100, target - directPrefix.Count);
+            var chunk = await HistoryAsync(projectKey, kind, outcome, day, query, directPrefix.Count, cancellationToken, chunkSize).ConfigureAwait(false);
+            if (RouterJson.Integer(chunk, "offset") != directPrefix.Count) break;
+            var rows = RouterJson.Rows(chunk, "items").ToArray();
+            if (rows.Length == 0) break;
+            directPrefix.AddRange(rows);
+        }
+        var interleaved = MergeTwoSorted(verifyPrefix, directPrefix, offset, limit);
+        return VerifyHistory.MergeServerPages(directHead, verifyAtOffset, offset, limit, interleaved);
+    }
+
     public async Task<(JsonElement Page, JsonElement? ProjectHistory)> OverviewHistoryPageAsync(
         RouterSnapshot snapshot,
         string primaryProject,
@@ -636,6 +934,35 @@ public sealed partial class RouterMonitorClient
         CancellationToken cancellationToken = default)
     {
         limit = PageLimit(limit);
+        if (snapshot.SupportsVerifyHistory)
+        {
+            var primaryScope = VerifyHistory.ResolveScope(snapshot, primaryProject);
+            var overviewTask = OverviewHistoryAsync(primaryProject, kind, outcome, day, query, limit, cancellationToken);
+            var allVerifyTask = TryReadVerifyHistoryAsync(VerifyHistoryScope.All, kind, outcome, day, query, 0, limit, cancellationToken);
+            var primaryVerifyTask = primaryScope.ToQueryValue().Length > 0
+                ? TryReadVerifyHistoryAsync(primaryScope, kind, outcome, day, query, 0, limit, cancellationToken)
+                : Task.FromResult<JsonElement?>(null);
+            await Task.WhenAll(overviewTask, allVerifyTask, primaryVerifyTask).ConfigureAwait(false);
+            var (allPageSrv, primaryHistorySrv) = await overviewTask.ConfigureAwait(false);
+            var allVerifyOpt = await allVerifyTask.ConfigureAwait(false);
+            var primaryVerifyOpt = await primaryVerifyTask.ConfigureAwait(false);
+            if (allVerifyOpt is { } allVerify)
+            {
+                if (RouterJson.Integer(allVerify, "total") > 0 || RouterJson.Rows(allVerify, "days").Any())
+                {
+                    var mergedAllItems = MergeTwoSorted(RouterJson.Rows(allVerify, "items"), RouterJson.Rows(allPageSrv, "items"), 0, limit);
+                    allPageSrv = VerifyHistory.MergeServerPages(allPageSrv, allVerify, 0, limit, mergedAllItems);
+                }
+                if (primaryHistorySrv is { } primaryPageSrv && primaryVerifyOpt is { } primaryVerify
+                    && (RouterJson.Integer(primaryVerify, "total") > 0 || RouterJson.Rows(primaryVerify, "days").Any()))
+                {
+                    var mergedPrimaryItems = MergeTwoSorted(RouterJson.Rows(primaryVerify, "items"), RouterJson.Rows(primaryPageSrv, "items"), 0, limit);
+                    primaryHistorySrv = VerifyHistory.MergeServerPages(primaryPageSrv, primaryVerify, 0, limit, mergedPrimaryItems);
+                }
+                return (allPageSrv, primaryHistorySrv);
+            }
+        }
+
         var (allPage, primaryHistory) = await OverviewHistoryAsync(primaryProject, kind, outcome, day, query, limit, cancellationToken).ConfigureAwait(false);
         var now = DateTimeOffset.UtcNow;
         if (!VerifyQueue.Available(snapshot.VerifyOverview, now))

@@ -960,7 +960,8 @@ internal static partial class RouterModuleTests
         internal string? UnavailableProject, FirstSource;
         internal string Elapsed = "1:25";
         internal bool FailQueue, FailHistory, EmptyQueue, QueuePriorities, RespectDayFilter;
-        internal bool AdvertiseVerifyOverview;
+        internal bool AdvertiseVerifyOverview, AdvertiseVerifyHistory;
+        internal Func<string, JsonElement>? VerifyHistoryResponder;
         internal string[]? HistoryTaskSamples, QueueTaskSamples;
         internal string[]? HistorySourceSamples;
         internal JsonElement? VerifyOverviewPayload;
@@ -988,13 +989,21 @@ internal static partial class RouterModuleTests
             {
                 if (Oversized) return new(HttpStatusCode.OK) { Content = new StringContent(new string('x', 1024 * 1024 + 1)) };
                 if (AdvertiseVerifyOverview)
-                    return Json(new { apiVersion = OldApi ? 0 : 1, instanceId = new string('d', 32), capabilities = new[] { "verify-overview" } });
+                {
+                    var caps = AdvertiseVerifyHistory ? new[] { "verify-overview", "verify-history" } : new[] { "verify-overview" };
+                    return Json(new { apiVersion = OldApi ? 0 : 1, instanceId = new string('d', 32), capabilities = caps });
+                }
                 return Json(new { apiVersion = OldApi ? 0 : 1, instanceId = new string('d', 32) });
             }
             if (route == "/api/verify/overview")
             {
                 if (VerifyOverviewPayload is { } verifyPayload) return Json(verifyPayload);
                 return Json(SampleVerifyOverview());
+            }
+            if (route == "/api/verify/history")
+            {
+                if (VerifyHistoryResponder is { } responder) return Json(responder(request.RequestUri.Query));
+                return Json(new { available = false, total = 0, offset = 0, limit = 50, items = Array.Empty<object>(), counts = new { completed = 0, failed = 0, cancelled = 0 }, days = Array.Empty<object>(), groups = Array.Empty<object>() });
             }
             if (LocalQueueUnavailable && route is "/api/projects" or "/api/view")
                 return new(HttpStatusCode.ServiceUnavailable)

@@ -69,12 +69,13 @@ public sealed partial class RouterMonitorClient : IDisposable
         if (RouterJson.Integer(health, "apiVersion") != 1 || RouterJson.Text(health, "instanceId").Length != 32)
             throw new RouterCompatibilityException();
         var supportsVerify = HasCapability(health, "verify-overview");
+        var supportsVerifyHistory = HasCapability(health, "verify-history");
         var projects = await ReadAsync("api/projects", cancellationToken).ConfigureAwait(false);
         if (projects.ValueKind != JsonValueKind.Array || projects.GetArrayLength() > 128)
             throw new InvalidDataException("Invalid project catalog.");
         _allCatalog = new(projects, DateTimeOffset.UtcNow);
         if (projectKey == AllProjects)
-            return await AllSnapshotAsync(RouterJson.Text(health, "instanceId"), projects, supportsVerify, cancellationToken, includeProjectKey).ConfigureAwait(false);
+            return await AllSnapshotAsync(RouterJson.Text(health, "instanceId"), projects, supportsVerify, supportsVerifyHistory, cancellationToken, includeProjectKey).ConfigureAwait(false);
         var selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Text(row, "key") == projectKey);
         if (selected.ValueKind == JsonValueKind.Undefined)
             selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Integer(row, "pending") > 0);
@@ -102,6 +103,7 @@ public sealed partial class RouterMonitorClient : IDisposable
         var snapshot = new RouterSnapshot(RouterJson.Text(health, "instanceId"), key, projects, view, DateTimeOffset.UtcNow)
         {
             SupportsVerifyOverview = supportsVerify,
+            SupportsVerifyHistory = supportsVerifyHistory,
             VerifyOverview = verify,
         };
         if (!aggregateQueuedCount) return snapshot;
@@ -282,6 +284,7 @@ public sealed record RouterSnapshot(string InstanceId, string ProjectKey, JsonEl
     public double? QueueObservedAt { get; init; }
     public IReadOnlyList<RouterActiveProject> ActiveProjects { get; init; } = [];
     public bool SupportsVerifyOverview { get; init; }
+    public bool SupportsVerifyHistory { get; init; }
     public JsonElement? VerifyOverview { get; init; }
     public bool IsFresh(DateTimeOffset now) => now >= ReceivedAt && now - ReceivedAt < TimeSpan.FromSeconds(10)
         && (QueueObservedAt ?? RouterJson.Number(View, "observedAt")) is { } observed

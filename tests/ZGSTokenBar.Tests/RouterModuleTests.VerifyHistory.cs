@@ -325,5 +325,127 @@ internal static partial class RouterModuleTests
             && RouterJson.Text((JsonElement)historyGrid.Rows[0].Tag!, "id") == "verify:a0000000000000000000000000000009",
             "New finished Verify Router submission immediately appears at top of History grid");
         form.Close();
+
+        // 7. Full server-backed /api/verify/history supports >30 items/day, multi-day totals, and seamless paging into Direct Core.
+        var todayTotal = 45;
+        var yesterdayTotal = 35;
+        var allServerVerify = new List<JsonElement>(todayTotal + yesterdayTotal);
+        for (var i = 0; i < todayTotal; i++)
+        {
+            var ts = todayBaseUnix + 10_000 - i * 10;
+            var dt = DateTimeOffset.FromUnixTimeSeconds(ts).ToLocalTime();
+            allServerVerify.Add(JsonSerializer.SerializeToElement(new
+            {
+                historyKind = "verify",
+                id = $"verify:t{i:000}",
+                task = $"POB 无头01 · today-run-{i}",
+                displayName = $"today-run-{i}",
+                slotId = "POB_Headless",
+                slotLabel = "POB 无头01",
+                outcome = i % 5 == 0 ? "failed" : "completed",
+                cleanupVerified = true,
+                createdAt = (double)ts,
+                createdLocal = dt.ToString("O", CultureInfo.InvariantCulture),
+                executionSeconds = 60.0,
+                occupiedSeconds = 60.0,
+                dayKey = todayKey,
+            }));
+        }
+        for (var i = 0; i < yesterdayTotal; i++)
+        {
+            var ts = yesterdayUnix - i * 10;
+            var dt = DateTimeOffset.FromUnixTimeSeconds(ts).ToLocalTime();
+            allServerVerify.Add(JsonSerializer.SerializeToElement(new
+            {
+                historyKind = "verify",
+                id = $"verify:y{i:000}",
+                task = $"POB 无头01 · yday-run-{i}",
+                displayName = $"yday-run-{i}",
+                slotId = "POB_Headless",
+                slotLabel = "POB 无头01",
+                outcome = "completed",
+                cleanupVerified = true,
+                createdAt = (double)ts,
+                createdLocal = dt.ToString("O", CultureInfo.InvariantCulture),
+                executionSeconds = 45.0,
+                occupiedSeconds = 45.0,
+                dayKey = yesterdayKey,
+            }));
+        }
+        var twoDaysAgo = todayLocal.AddDays(-2);
+        var twoDaysAgoKey = twoDaysAgo.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        var twoDaysAgoUnix = new DateTimeOffset(twoDaysAgo.ToDateTime(new TimeOnly(12, 0)), TimeZoneInfo.Local.GetUtcOffset(DateTime.Now)).ToUnixTimeSeconds();
+        using var serverHandler = new Fixture
+        {
+            Empty = true,
+            EmptyQueue = true,
+            RespectDayFilter = true,
+            AdvertiseVerifyOverview = true,
+            AdvertiseVerifyHistory = true,
+            VerifyOverviewPayload = BuildOverview(nowUnix, completed: 71, failed: 9, cancelled: 0, running: 0, recent: initialRecent),
+            ProjectCatalog = JsonSerializer.SerializeToElement(new[]
+            {
+                new { key = Fixture.Project, name = "POB", projectPath = pobPath, mode = "direct", pending = 0, running = false, recorded = 10, legacyTasks = 0 },
+            }),
+            HistoryItems = Enumerable.Range(0, 10).Select(i => JsonSerializer.SerializeToElement(new
+            {
+                id = $"direct-{i:00}",
+                task = $"Direct Legacy {i}",
+                outcome = "completed",
+                createdAt = (double)(twoDaysAgoUnix - i * 60),
+            })).ToArray(),
+            VerifyHistoryResponder = queryStr =>
+            {
+                var q = System.Web.HttpUtility.ParseQueryString(queryStr);
+                var dayArg = q["day"] ?? "all";
+                var off = int.Parse(q["offset"] ?? "0", CultureInfo.InvariantCulture);
+                var lim = int.Parse(q["limit"] ?? "50", CultureInfo.InvariantCulture);
+                var matched = dayArg == "all" ? allServerVerify : allServerVerify.Where(e => RouterJson.Text(e, "dayKey") == dayArg).ToList();
+                var days = new object[]
+                {
+                    new { date = todayKey, total = todayTotal, counts = new { completed = 36, failed = 9, cancelled = 0, pending = 0 } },
+                    new { date = yesterdayKey, total = yesterdayTotal, counts = new { completed = yesterdayTotal, failed = 0, cancelled = 0, pending = 0 } },
+                };
+                return JsonSerializer.SerializeToElement(new
+                {
+                    available = true,
+                    total = matched.Count,
+                    offset = off,
+                    limit = lim,
+                    items = matched.Skip(off).Take(lim).ToArray(),
+                    counts = new
+                    {
+                        completed = matched.Count(e => RouterJson.Text(e, "outcome") == "completed"),
+                        failed = matched.Count(e => RouterJson.Text(e, "outcome") == "failed"),
+                        cancelled = 0,
+                    },
+                    days,
+                    groups = Array.Empty<object>(),
+                });
+            },
+        };
+        using var serverClient = new RouterMonitorClient(serverHandler);
+        var serverAll = serverClient.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        Check(serverAll.SupportsVerifyHistory, "Snapshot detects verify-history capability");
+
+        // Today returns all 45 runs (not capped at 30) and pages cleanly to offset=40
+        var srvToday0 = serverClient.HistoryPageAsync(serverAll, "all", "finished", todayKey, "", 0, limit: 20).GetAwaiter().GetResult();
+        var srvToday40 = serverClient.HistoryPageAsync(serverAll, "all", "finished", todayKey, "", 40, limit: 20).GetAwaiter().GetResult();
+        Check(RouterJson.Integer(srvToday0, "total") == 55 // 45 verify + 10 fixture direct rows (Fixture.HistoryItems ignores day)
+            && RouterJson.Rows(srvToday0, "items").Count() == 20
+            && RouterJson.Text(RouterJson.Rows(srvToday0, "items").First(), "id") == "verify:t000"
+            && RouterJson.Rows(srvToday40, "items").Count() == 15
+            && RouterJson.Text(RouterJson.Rows(srvToday40, "items").First(), "id") == "verify:t040"
+            && RouterJson.Text(RouterJson.Rows(srvToday40, "items").ElementAt(5), "id") == "direct-00"
+            && RouterJson.Rows(srvToday0, "days").Any(d => RouterJson.Text(d, "date") == todayKey && RouterJson.Integer(d, "total") == 45)
+            && RouterJson.Rows(srvToday0, "days").Any(d => RouterJson.Text(d, "date") == yesterdayKey && RouterJson.Integer(d, "total") == 35),
+            "Server-backed /api/verify/history returns full >30 daily totals, multi-day breakdown, and seamless Verify->Direct boundary paging");
+
+        // All dates combines 80 Verify + 10 Direct = 90 and straddles boundary cleanly at offset=75
+        var srvBoundary = serverClient.HistoryPageAsync(serverAll, "all", "finished", "all", "", 75, limit: 10).GetAwaiter().GetResult();
+        var boundaryIds = RouterJson.Rows(srvBoundary, "items").Select(e => RouterJson.Text(e, "id")).ToArray();
+        Check(RouterJson.Integer(srvBoundary, "total") == 90 && boundaryIds.Length == 10
+            && boundaryIds[0] == "verify:y030" && boundaryIds[4] == "verify:y034" && boundaryIds[5] == "direct-00" && boundaryIds[9] == "direct-04",
+            "All-dates pagination seamlessly straddles Verify->Direct boundary at offset=75 without skips or duplicates");
     }
 }

@@ -28,7 +28,7 @@ public sealed partial class RouterMonitorClient
         RouterJson.Number(row, "recorded") is null or > 0
         || RouterJson.Number(row, "pending") is null or > 0;
 
-    private async Task<RouterSnapshot> AllSnapshotAsync(string instance, JsonElement projects, bool supportsVerify, CancellationToken token, string? includeProjectKey)
+    private async Task<RouterSnapshot> AllSnapshotAsync(string instance, JsonElement projects, bool supportsVerify, bool supportsVerifyHistory, CancellationToken token, string? includeProjectKey)
     {
         // This poll's project catalog already covers idle direct queues. Keep
         // individual reads for work, handoff, active external windows, and incomplete catalog metadata.
@@ -81,7 +81,7 @@ public sealed partial class RouterMonitorClient
         return new(instance, AllProjects, projects, view, DateTimeOffset.UtcNow)
         {
             QueuedCount = queued, ProjectViews = observedViews, QueueObservedAt = observed, ActiveProjects = active,
-            SupportsVerifyOverview = supportsVerify, VerifyOverview = verify,
+            SupportsVerifyOverview = supportsVerify, SupportsVerifyHistory = supportsVerifyHistory, VerifyOverview = verify,
         };
     }
 
