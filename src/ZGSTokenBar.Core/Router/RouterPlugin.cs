@@ -62,7 +62,9 @@ public sealed class RouterPlugin : IDisposable
             if (connected && snapshot.VerifyOverview is { ValueKind: System.Text.Json.JsonValueKind.Object } verify
                 && VerifyQueue.Available(verify, DateTimeOffset.UtcNow))
             {
-                var slots = RouterJson.Rows(verify, "slots").ToArray();
+                var slots = RouterJson.Rows(verify, "slots")
+                    .Where(slot => !string.Equals(RouterJson.Text(slot, "state"), "offline", StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
                 var standbyCount = slots.Count(VerifyQueue.IsStandbySlot);
                 var cleanCount = slots.Count(slot => RouterJson.Text(slot, "state") == "clean" && !VerifyQueue.IsStandbySlot(slot));
                 var leasedCount = slots.Count(slot => RouterJson.Text(slot, "state") is "leased" or "reclaiming");
@@ -89,6 +91,12 @@ public sealed class RouterPlugin : IDisposable
                     iconState = "attention";
                     phaseLabel = $"验证阻塞 {vBlocked}";
                     state = phaseLabel;
+                }
+                else if (vActive > 0 && iconState == "idle")
+                {
+                    iconState = "running";
+                    phaseLabel = "验证中";
+                    state = vActive > 1 ? $"验证中 ({vActive})" : "验证中";
                 }
                 else if (vQueued > 0 && iconState == "idle")
                 {

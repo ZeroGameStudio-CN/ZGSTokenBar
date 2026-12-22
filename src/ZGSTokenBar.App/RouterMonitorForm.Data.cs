@@ -47,11 +47,11 @@ internal sealed partial class RouterMonitorForm
     {
         if (!_sharedWorkspace || query.Project != RouterMonitorClient.AllProjects || offset != 0
             || !RouterJson.IsHex(_primaryProjectKey, 64))
-            return await _client.HistoryAsync(query.Project, query.Kind, query.Outcome, query.Day, query.Search, offset, token, limit);
+            return await _client.HistoryPageAsync(snapshot, query.Kind, query.Outcome, query.Day, query.Search, offset, token, limit);
 
         var primary = _primaryProjectKey;
         var generation = _generation;
-        var (page, projectHistory) = await _client.OverviewHistoryAsync(primary, query.Kind,
+        var (page, projectHistory) = await _client.OverviewHistoryPageAsync(snapshot, primary, query.Kind,
             query.Outcome, query.Day, query.Search, limit, token);
         token.ThrowIfCancellationRequested();
         if (projectHistory is { } history && !IsDisposed && generation == _generation)
@@ -427,7 +427,8 @@ internal sealed partial class RouterMonitorForm
             recorded += RouterJson.Integer(row, "recorded");
             pending += RouterJson.Integer(row, "pending");
         }
-        return $"{snapshot.InstanceId}|{project}|{recorded}|{pending}|{RouterJson.Text(view, "requestId")}";
+        var verifySignature = VerifyHistory.Signature(snapshot.VerifyOverview, DateTimeOffset.UtcNow);
+        return $"{snapshot.InstanceId}|{project}|{recorded}|{pending}|{RouterJson.Text(view, "requestId")}|{verifySignature}";
     }
 
     internal async Task RefreshViewAsync(bool forceHistory = false, bool backgroundWarm = false)
@@ -865,7 +866,7 @@ internal sealed partial class RouterMonitorForm
 
         CancelPrefetch();
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-        var load = _client.HistoryAsync(project, kind, outcome, siblingDay, query, 0, cts.Token, RouterHistoryBuffer.Capacity);
+        var load = _client.HistoryPageAsync(snapshot, kind, outcome, siblingDay, query, 0, cts.Token, RouterHistoryBuffer.Capacity);
         _prefetchRequest = cts;
         _prefetchLoad = load;
         _prefetchKey = siblingKey;

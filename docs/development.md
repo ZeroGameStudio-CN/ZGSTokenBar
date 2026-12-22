@@ -213,8 +213,9 @@ Selecting a slot filters the first group by branch and capability. These jobs ha
 slot yet. Their order reflects priority and enqueue order, and the scheduler can alternate
 tasks within a priority. Only Editor rows support Editor controls. The badge counts both
 queues and excludes running jobs and historical blocks. Editor windows are counted separately.
-`ZGSTokenBar.Cli router verify` lists waiting jobs and slot availability. Its `--json` form
-preserves the monitor payload, including `queued`, `counts` and `slots`.
+`ZGSTokenBar.Cli router verify` lists waiting jobs, slot availability and recent terminal results. Its `--json` form
+preserves the monitor payload, including `queued`, `counts`, `slots` and `recent`. The History table merges recent
+Verify Router terminal runs alongside Editor history for all-project, primary-project and slot scopes.
 Details keeps the workspace and column headings visible, uses the same time
 shares and project abbreviations, and adds source, priority and paging controls.
 Filters replace the timing row in place. Long titles stay on one line, with

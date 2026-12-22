@@ -1,0 +1,666 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace ZGSTokenBar.Plugin.Router;
+
+public readonly record struct VerifyHistoryScope(string? SlotId, string? PrimaryProjectPath, string? ProjectName)
+{
+    public static readonly VerifyHistoryScope All = new(null, null, null);
+    public bool IsAll => SlotId is null && PrimaryProjectPath is null && ProjectName is null;
+}
+
+/// <summary>Projects bounded recent Verify Router v5 terminal submissions into standard history pages.</summary>
+public static class VerifyHistory
+{
+    private const double MaxUnixSeconds = 253402300800d;
+
+    public sealed record Row(
+        string Id,
+        string SubmissionId,
+        string DisplayName,
+        string Task,
+        string SlotId,
+        string SlotLabel,
+        string Source,
+        string Kind,
+        string VerifyKind,
+        string Capability,
+        string Phase,
+        string Outcome,
+        string FailureClass,
+        string ReasonCode,
+        string Error,
+        bool VerifyOnly,
+        bool CleanupVerified,
+        int FileCount,
+        int? BaseChangeset,
+        int? LandedChangeset,
+        double SubmittedUnix,
+        DateTimeOffset SubmittedLocal,
+        string CreatedLocal,
+        string DayKey,
+        double? QueueSeconds,
+        double? ExecutionSeconds,
+        double? GateWaitSeconds,
+        string RepoBranchKey,
+        string PrimaryProjectPath,
+        string SourceTaskId,
+        JsonElement Owner);
+
+    public static bool IsPoolRow(JsonElement row) => RouterJson.Text(row, "historyKind") == "verify";
+
+    public static string Signature(JsonElement? payload, DateTimeOffset now)
+    {
+        if (!VerifyQueue.Available(payload, now) || payload is not { } root) return "";
+        var counts = RouterJson.Field(root, "counts");
+        var completed = RouterJson.Integer(counts, "completed");
+        var failed = RouterJson.Integer(counts, "failed");
+        var cancelled = RouterJson.Integer(counts, "cancelled");
+        var recentCount = 0;
+        var latestId = "";
+        var latestStamp = "";
+        foreach (var item in RouterJson.Rows(root, "recent"))
+        {
+            if (recentCount == 0)
+            {
+                latestId = RouterJson.Text(item, "id");
+                var stamp = RouterJson.Number(item, "finishedAt") ?? RouterJson.Number(item, "updatedAt");
+                if (stamp is { } ts) latestStamp = ts.ToString("R", CultureInfo.InvariantCulture);
+            }
+            recentCount++;
+        }
+        return string.Create(CultureInfo.InvariantCulture, $"v:{completed}:{failed}:{cancelled}:{recentCount}:{latestId}:{latestStamp}");
+    }
+
+    internal static VerifyHistoryScope ResolveScope(RouterSnapshot snapshot, string projectKey)
+    {
+        if (projectKey == RouterMonitorClient.AllProjects) return VerifyHistoryScope.All;
+        if (snapshot.Projects.ValueKind != JsonValueKind.Array) return new("", "", "");
+        var project = snapshot.Projects.EnumerateArray()
+            .FirstOrDefault(r => RouterJson.Text(r, "key") == projectKey);
+        if (project.ValueKind != JsonValueKind.Object) return new("", "", "");
+        var projectName = RouterJson.Text(project, "name");
+        var projectPath = NormalizePath(RouterJson.Text(project, "projectPath"));
+        if (snapshot.VerifyOverview is { } overview)
+        {
+            var slot = RouterJson.Rows(overview, "slots").FirstOrDefault(s =>
+                projectPath.Length > 0
+                    ? string.Equals(projectPath, NormalizePath(RouterJson.Text(s, "projectPath")), StringComparison.OrdinalIgnoreCase)
+                    : string.Equals(projectName, RouterJson.Text(s, "slotId"), StringComparison.OrdinalIgnoreCase));
+            var slotId = RouterJson.Text(slot, "slotId");
+            if (slotId.Length > 0) return new VerifyHistoryScope(slotId, null, null);
+        }
+        return new VerifyHistoryScope(null, projectPath, projectName);
+    }
+
+    public static IReadOnlyList<Row> Read(
+        JsonElement? payload,
+        DateTimeOffset now,
+        VerifyHistoryScope? scope = null,
+        string kind = "all",
+        string outcome = "finished",
+        string day = "all",
+        string query = "",
+        bool includeSlotPrefix = true)
+    {
+        if (!VerifyQueue.Available(payload, now) || payload is not { } root) return [];
+        var effectiveScope = scope ?? VerifyHistoryScope.All;
+        var slotLabels = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var slot in RouterJson.Rows(root, "slots"))
+        {
+            var slotId = RouterJson.Text(slot, "slotId");
+            if (slotId.Length == 0) continue;
+            var label = RouterJson.Text(slot, "displayLabel");
+            slotLabels[slotId] = label.Length > 0 ? label : slotId;
+        }
+
+        var rows = new List<Row>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var trimmedQuery = query.Trim();
+
+        foreach (var item in RouterJson.Rows(root, "recent"))
+        {
+            var submissionId = RouterJson.Text(item, "id");
+            if (submissionId.Length == 0 || !seen.Add(submissionId)) continue;
+
+            var phase = RouterJson.Text(item, "phase");
+            var normalizedOutcome = NormalizeOutcome(RouterJson.Text(item, "outcome"), phase);
+            if (normalizedOutcome.Length == 0) continue;
+
+            var createdAt = RouterJson.Number(item, "createdAt");
+            var startedAt = RouterJson.Number(item, "startedAt");
+            var finishedAt = RouterJson.Number(item, "finishedAt") ?? RouterJson.Number(item, "updatedAt");
+            var submittedUnix = createdAt ?? startedAt ?? finishedAt;
+            if (submittedUnix is not { } unix || unix <= 0 || unix >= MaxUnixSeconds) continue;
+
+            var slotId = RouterJson.Text(item, "slotId");
+            var repoBranchKey = RouterJson.Text(item, "repoBranchKey");
+            var primaryProjectPath = NormalizePath(RouterJson.Text(item, "primaryProjectPath"));
+            if (!MatchesScope(effectiveScope, slotId, primaryProjectPath, repoBranchKey)) continue;
+
+            var verifyKind = RouterJson.Text(item, "verifyKind");
+            var capability = RouterJson.Text(item, "capability");
+            if (!MatchesKind(kind, verifyKind, capability)) continue;
+            if (!MatchesOutcome(outcome, normalizedOutcome)) continue;
+
+            var submittedLocal = DateTimeOffset.FromUnixTimeMilliseconds((long)(unix * 1000d)).ToLocalTime();
+            var dayKey = submittedLocal.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (!MatchesDay(day, dayKey)) continue;
+
+            var slotLabel = ResolveSlotLabel(slotId, repoBranchKey, capability, slotLabels);
+            var displayName = RouterJson.Text(item, "displayName").Trim();
+            if (displayName.Length == 0)
+                displayName = submissionId.Length > 8 ? submissionId[..8] : submissionId;
+
+            var task = includeSlotPrefix && slotLabel.Length > 0 ? $"{slotLabel} · {displayName}" : displayName;
+            var verifyOnly = RouterJson.Boolean(item, "verifyOnly");
+            var landedChangeset = RouterJson.Number(item, "landedChangeset") is { } lcs ? (int)lcs : (int?)null;
+            var baseChangeset = RouterJson.Number(item, "baseChangeset") is { } bcs ? (int)bcs : (int?)null;
+            var owner = RouterJson.Field(item, "owner");
+            var source = BuildSource(owner, verifyOnly, landedChangeset);
+            var reasonCode = RouterJson.Text(item, "reasonCode", RouterJson.Text(item, "errorCode"));
+            var error = RouterJson.Text(item, "error");
+            var failureClass = normalizedOutcome == "failed" ? MapFailureClass(reasonCode) : "";
+            var sourceTaskId = RouterJson.Text(item, "sourceTaskId");
+            var cleanupRecovery = RouterJson.Text(item, "cleanupRecovery");
+            var cleanupVerified = phase is "completed" or "failed_reclaimed" or "cancelled"
+                && !string.Equals(cleanupRecovery, "waiting", StringComparison.OrdinalIgnoreCase);
+
+            var queueSeconds = createdAt is > 0 && startedAt is > 0 && startedAt >= createdAt
+                ? Math.Round(startedAt.Value - createdAt.Value, 3) : (double?)null;
+            var executionSeconds = startedAt is > 0 && finishedAt is > 0 && finishedAt >= startedAt
+                ? Math.Round(finishedAt.Value - startedAt.Value, 3) : (double?)null;
+            var gateWaitSeconds = RouterJson.Number(item, "gateWaitSeconds") is >= 0 and var gw
+                ? Math.Round(gw, 3) : (double?)null;
+
+            var row = new Row(
+                Id: "verify:" + submissionId,
+                SubmissionId: submissionId,
+                DisplayName: displayName,
+                Task: task,
+                SlotId: slotId,
+                SlotLabel: slotLabel,
+                Source: source,
+                Kind: NormalizeRowKind(verifyKind, capability),
+                VerifyKind: verifyKind,
+                Capability: capability,
+                Phase: phase,
+                Outcome: normalizedOutcome,
+                FailureClass: failureClass,
+                ReasonCode: reasonCode,
+                Error: error,
+                VerifyOnly: verifyOnly,
+                CleanupVerified: cleanupVerified,
+                FileCount: RouterJson.Integer(item, "fileCount"),
+                BaseChangeset: baseChangeset,
+                LandedChangeset: landedChangeset,
+                SubmittedUnix: unix,
+                SubmittedLocal: submittedLocal,
+                CreatedLocal: submittedLocal.ToString("O", CultureInfo.InvariantCulture),
+                DayKey: dayKey,
+                QueueSeconds: queueSeconds,
+                ExecutionSeconds: executionSeconds,
+                GateWaitSeconds: gateWaitSeconds,
+                RepoBranchKey: repoBranchKey,
+                PrimaryProjectPath: primaryProjectPath,
+                SourceTaskId: sourceTaskId,
+                Owner: owner);
+
+            if (trimmedQuery.Length > 0 && !MatchesQuery(row, trimmedQuery)) continue;
+            rows.Add(row);
+        }
+
+        rows.Sort(CompareRows);
+        return rows;
+    }
+
+    public static IReadOnlyList<Row> FilterDay(IReadOnlyList<Row> rows, string day)
+    {
+        if (string.IsNullOrWhiteSpace(day) || string.Equals(day, "all", StringComparison.OrdinalIgnoreCase))
+            return rows;
+        return rows.Where(row => string.Equals(row.DayKey, day, StringComparison.Ordinal)).ToArray();
+    }
+
+    internal static JsonElement MergePage(
+        JsonElement directPage,
+        IReadOnlyList<Row> filteredVerify,
+        IReadOnlyList<Row> allDayVerify,
+        int offset,
+        int limit,
+        IReadOnlyList<JsonElement>? directWindow = null,
+        int directStart = 0)
+    {
+        if (filteredVerify.Count == 0 && allDayVerify.Count == 0)
+            return directPage;
+
+        if (RouterJson.Field(directPage, "items").ValueKind != JsonValueKind.Array
+            || RouterJson.Number(directPage, "total") is not >= 0)
+            throw new InvalidDataException("Invalid Editor history page.");
+
+        var directTotal = RouterJson.Integer(directPage, "total");
+        var combinedTotal = checked(directTotal + filteredVerify.Count);
+        var directRows = directWindow ?? RouterJson.Rows(directPage, "items").ToArray();
+
+        List<MergedEntry> pageItems;
+        if (filteredVerify.Count == 0)
+        {
+            pageItems = directRows.Select(row => new MergedEntry(null, row, ParseTimestamp(row), RouterJson.Text(row, "id"))).ToList();
+        }
+        else if (offset >= combinedTotal)
+        {
+            pageItems = [];
+        }
+        else if (directStart == 0)
+        {
+            var merged = new List<MergedEntry>(filteredVerify.Count + directRows.Count);
+            foreach (var v in filteredVerify) merged.Add(new MergedEntry(v, default, v.SubmittedLocal, v.Id));
+            foreach (var d in directRows) merged.Add(new MergedEntry(null, d, ParseTimestamp(d), RouterJson.Text(d, "id")));
+            merged.Sort(CompareMergedEntries);
+            pageItems = merged.Skip(offset).Take(limit).ToList();
+        }
+        else if (directRows.Count > 0)
+        {
+            var anchor = new MergedEntry(null, directRows[0], ParseTimestamp(directRows[0]), RouterJson.Text(directRows[0], "id"));
+            var beforeCount = 0;
+            var merged = new List<MergedEntry>(filteredVerify.Count + directRows.Count);
+            foreach (var v in filteredVerify)
+            {
+                var entry = new MergedEntry(v, default, v.SubmittedLocal, v.Id);
+                if (CompareMergedEntries(entry, anchor) < 0) beforeCount++;
+                else merged.Add(entry);
+            }
+            foreach (var d in directRows) merged.Add(new MergedEntry(null, d, ParseTimestamp(d), RouterJson.Text(d, "id")));
+            merged.Sort(CompareMergedEntries);
+            var skip = Math.Max(0, offset - (directStart + beforeCount));
+            pageItems = merged.Skip(skip).Take(limit).ToList();
+        }
+        else
+        {
+            var skip = Math.Max(0, offset - directTotal);
+            pageItems = filteredVerify.Skip(skip).Take(limit)
+                .Select(v => new MergedEntry(v, default, v.SubmittedLocal, v.Id)).ToList();
+        }
+
+        using var buffer = new MemoryStream(16384);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+
+            writer.WriteStartArray("items");
+            foreach (var entry in pageItems)
+            {
+                if (entry.Verify is { } verifyRow) WriteVerifyRow(writer, verifyRow);
+                else entry.Direct.WriteTo(writer);
+            }
+            writer.WriteEndArray();
+
+            writer.WriteNumber("total", combinedTotal);
+            writer.WriteNumber("offset", offset);
+            writer.WriteNumber("limit", limit);
+
+            var directCounts = RouterJson.Field(directPage, "counts");
+            if (directTotal == 0 || directCounts.ValueKind == JsonValueKind.Object)
+            {
+                writer.WriteStartObject("counts");
+                writer.WriteNumber("completed", RouterJson.Integer(directCounts, "completed") + filteredVerify.Count(r => r.Outcome == "completed"));
+                writer.WriteNumber("failed", RouterJson.Integer(directCounts, "failed") + filteredVerify.Count(r => r.Outcome == "failed"));
+                writer.WriteNumber("cancelled", RouterJson.Integer(directCounts, "cancelled") + filteredVerify.Count(r => r.Outcome == "cancelled"));
+                writer.WriteEndObject();
+            }
+
+            var directDays = RouterJson.Field(directPage, "days");
+            if (directDays.ValueKind == JsonValueKind.Array || directTotal == 0)
+            {
+                WriteMergedDays(writer, directDays.ValueKind == JsonValueKind.Array ? directDays : default, allDayVerify);
+            }
+
+            var slotDetails = RouterJson.Field(directPage, "slotDetails");
+            if (slotDetails.ValueKind == JsonValueKind.Object)
+            {
+                writer.WritePropertyName("slotDetails");
+                slotDetails.WriteTo(writer);
+            }
+
+            var groups = RouterJson.Field(directPage, "groups");
+            writer.WriteStartArray("groups");
+            if (groups.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var group in groups.EnumerateArray()) group.WriteTo(writer);
+            }
+            writer.WriteEndArray();
+
+            writer.WriteEndObject();
+        }
+
+        using var document = JsonDocument.Parse(buffer.GetBuffer().AsMemory(0, (int)buffer.Length));
+        return document.RootElement.Clone();
+    }
+
+    private readonly record struct MergedEntry(Row? Verify, JsonElement Direct, DateTimeOffset Timestamp, string Id);
+
+    private static int CompareRows(Row a, Row b)
+    {
+        var cmp = b.SubmittedLocal.CompareTo(a.SubmittedLocal);
+        return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Id, b.Id);
+    }
+
+    private static int CompareMergedEntries(MergedEntry a, MergedEntry b)
+    {
+        var cmp = b.Timestamp.CompareTo(a.Timestamp);
+        return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Id, b.Id);
+    }
+
+    private static DateTimeOffset ParseTimestamp(JsonElement row) =>
+        DateTimeOffset.TryParse(RouterJson.HistoryCreatedLocal(row), CultureInfo.InvariantCulture, DateTimeStyles.None, out var at)
+            ? at
+            : DateTimeOffset.MinValue;
+
+    private static void WriteVerifyRow(Utf8JsonWriter writer, Row row)
+    {
+        writer.WriteStartObject();
+        writer.WriteString("historyKind", "verify");
+        writer.WriteString("id", row.Id);
+        writer.WriteString("submissionId", row.SubmissionId);
+        writer.WriteString("kind", row.Kind);
+        writer.WriteString("verifyKind", row.VerifyKind);
+        writer.WriteString("capability", row.Capability);
+        writer.WriteString("task", row.Task);
+        writer.WriteString("displayName", row.DisplayName);
+        if (row.SlotId.Length > 0) writer.WriteString("slotId", row.SlotId);
+        if (row.SlotLabel.Length > 0)
+        {
+            writer.WriteString("slotLabel", row.SlotLabel);
+            writer.WriteString("projectName", row.SlotLabel);
+        }
+        writer.WriteString("source", row.Source);
+        writer.WriteString("phase", row.Phase);
+        writer.WriteString("outcome", row.Outcome);
+        if (row.FailureClass.Length > 0) writer.WriteString("failureClass", row.FailureClass);
+        if (row.ReasonCode.Length > 0) writer.WriteString("reasonCode", row.ReasonCode);
+        if (row.Error.Length > 0) writer.WriteString("error", row.Error);
+        writer.WriteBoolean("verifyOnly", row.VerifyOnly);
+        writer.WriteBoolean("cleanupVerified", row.CleanupVerified);
+        if (row.FileCount > 0) writer.WriteNumber("fileCount", row.FileCount);
+        if (row.BaseChangeset is { } bcs) writer.WriteNumber("baseChangeset", bcs);
+        if (row.LandedChangeset is { } lcs) writer.WriteNumber("landedChangeset", lcs);
+        writer.WriteNumber("createdAt", row.SubmittedUnix);
+        writer.WriteString("createdLocal", row.CreatedLocal);
+        if (row.QueueSeconds is { } q) writer.WriteNumber("queueSeconds", q);
+        if (row.ExecutionSeconds is { } exec)
+        {
+            writer.WriteNumber("executionSeconds", exec);
+            writer.WriteNumber("occupiedSeconds", exec);
+        }
+        if (row.GateWaitSeconds is { } gw) writer.WriteNumber("gateWaitSeconds", gw);
+        if (row.RepoBranchKey.Length > 0) writer.WriteString("repoBranchKey", row.RepoBranchKey);
+        if (row.SourceTaskId.Length > 0) writer.WriteString("sourceTaskId", row.SourceTaskId);
+        if (row.Owner.ValueKind == JsonValueKind.Object)
+        {
+            writer.WritePropertyName("owner");
+            row.Owner.WriteTo(writer);
+        }
+        writer.WriteEndObject();
+    }
+
+    private static void WriteMergedDays(Utf8JsonWriter writer, JsonElement directDays, IReadOnlyList<Row> allDayVerify)
+    {
+        var directByDate = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        if (directDays.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var entry in directDays.EnumerateArray())
+            {
+                var date = RouterJson.Text(entry, "date");
+                if (date.Length > 0) directByDate[date] = entry;
+            }
+        }
+        var verifyByDate = allDayVerify
+            .GroupBy(row => row.DayKey, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+        var allDates = directByDate.Keys.Union(verifyByDate.Keys, StringComparer.Ordinal)
+            .OrderByDescending(date => date, StringComparer.Ordinal);
+
+        writer.WriteStartArray("days");
+        foreach (var date in allDates)
+        {
+            var hasDirect = directByDate.TryGetValue(date, out var directRow);
+            var hasVerify = verifyByDate.TryGetValue(date, out var verifyRows);
+            if (!hasVerify)
+            {
+                directRow.WriteTo(writer);
+                continue;
+            }
+
+            writer.WriteStartObject();
+            writer.WriteString("date", date);
+            var directDayTotal = hasDirect ? RouterJson.Integer(directRow, "total") : 0;
+            writer.WriteNumber("total", directDayTotal + verifyRows!.Length);
+
+            var directCounts = hasDirect ? RouterJson.Field(directRow, "counts") : default;
+            if (!hasDirect || directDayTotal == 0 || directCounts.ValueKind == JsonValueKind.Object)
+            {
+                writer.WriteStartObject("counts");
+                writer.WriteNumber("completed", RouterJson.Integer(directCounts, "completed") + verifyRows.Count(r => r.Outcome == "completed"));
+                writer.WriteNumber("failed", RouterJson.Integer(directCounts, "failed") + verifyRows.Count(r => r.Outcome == "failed"));
+                writer.WriteNumber("cancelled", RouterJson.Integer(directCounts, "cancelled") + verifyRows.Count(r => r.Outcome == "cancelled"));
+                writer.WriteNumber("pending", RouterJson.Integer(directCounts, "pending"));
+                writer.WriteEndObject();
+            }
+
+            var directDurations = hasDirect ? RouterJson.Field(directRow, "durations") : default;
+            if (directDurations.ValueKind == JsonValueKind.Object)
+            {
+                writer.WritePropertyName("durations");
+                directDurations.WriteTo(writer);
+            }
+            writer.WriteEndObject();
+        }
+        writer.WriteEndArray();
+    }
+
+    private static string NormalizeOutcome(string outcome, string phase)
+    {
+        if (outcome is "completed" or "failed" or "cancelled") return outcome;
+        return phase switch
+        {
+            "completed" => "completed",
+            "cancelled" => "cancelled",
+            "failed" or "failed_reclaimed" => "failed",
+            _ => "",
+        };
+    }
+
+    private static bool MatchesScope(VerifyHistoryScope scope, string slotId, string primaryProjectPath, string repoBranchKey)
+    {
+        if (scope.IsAll) return true;
+        if (scope.SlotId is { Length: > 0 } targetSlot)
+            return string.Equals(slotId, targetSlot, StringComparison.OrdinalIgnoreCase);
+        if (scope.PrimaryProjectPath is { Length: > 0 } targetPath && primaryProjectPath.Length > 0)
+            return string.Equals(primaryProjectPath, targetPath, StringComparison.OrdinalIgnoreCase);
+        if (primaryProjectPath.Length == 0 && scope.ProjectName is { Length: > 0 } targetName && repoBranchKey.Length > 0)
+        {
+            var branchProject = repoBranchKey.Split(':', 2)[0];
+            return string.Equals(branchProject, targetName, StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
+
+    private static bool MatchesKind(string kind, string verifyKind, string capability) => kind switch
+    {
+        "" or "all" => true,
+        "script_no_cli" => false,
+        "compile" => string.Equals(verifyKind, "compile", StringComparison.OrdinalIgnoreCase),
+        "editmode" => string.Equals(verifyKind, "editmode", StringComparison.OrdinalIgnoreCase)
+            || ((string.Equals(verifyKind, "test", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(verifyKind, "stages", StringComparison.OrdinalIgnoreCase))
+                && !string.Equals(capability, "gui", StringComparison.OrdinalIgnoreCase)),
+        "playmode" => string.Equals(verifyKind, "playmode", StringComparison.OrdinalIgnoreCase)
+            || ((string.Equals(verifyKind, "test", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(verifyKind, "stages", StringComparison.OrdinalIgnoreCase))
+                && string.Equals(capability, "gui", StringComparison.OrdinalIgnoreCase)),
+        "script" => string.Equals(verifyKind, "script", StringComparison.OrdinalIgnoreCase),
+        _ => false,
+    };
+
+    private static bool MatchesOutcome(string filter, string normalizedOutcome) => filter switch
+    {
+        "" or "all" or "finished" => true,
+        _ => string.Equals(filter, normalizedOutcome, StringComparison.OrdinalIgnoreCase),
+    };
+
+    private static bool MatchesDay(string filter, string dayKey) =>
+        string.IsNullOrWhiteSpace(filter) || string.Equals(filter, "all", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(filter, dayKey, StringComparison.Ordinal);
+
+    private static bool MatchesQuery(Row row, string query) =>
+        row.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || row.Task.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || row.SubmissionId.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || row.SlotId.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || row.SlotLabel.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || row.Source.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || row.SourceTaskId.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || row.Error.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || row.ReasonCode.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || row.VerifyKind.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || (row.LandedChangeset is { } lcs && string.Create(CultureInfo.InvariantCulture, $"cs:{lcs}").Contains(query, StringComparison.OrdinalIgnoreCase))
+        || (row.BaseChangeset is { } bcs && string.Create(CultureInfo.InvariantCulture, $"cs:{bcs}").Contains(query, StringComparison.OrdinalIgnoreCase));
+
+    private static string ResolveSlotLabel(string slotId, string repoBranchKey, string capability, Dictionary<string, string> slotLabels)
+    {
+        if (slotId.Length > 0 && slotLabels.TryGetValue(slotId, out var label)) return label;
+        if (slotId.Length > 0) return slotId;
+        var project = repoBranchKey.Split(':', 2)[0];
+        if (project == "ZGSProject_5") project = "P5";
+        var role = capability switch { "gui" => "GUI", "headless" => "无头", _ => "验证池" };
+        return (project + " " + role).Trim();
+    }
+
+    private static string BuildSource(JsonElement owner, bool verifyOnly, int? landedChangeset)
+    {
+        var agent = RouterJson.Text(owner, "agent").Trim();
+        var title = RouterJson.Text(owner, "title").Trim();
+        if (agent.Length > 0 && title.Length > 0) return $"{agent} · {title}";
+        if (agent.Length > 0) return agent;
+        if (title.Length > 0) return $"验证池 · {title}";
+        if (verifyOnly) return "验证池 · 仅验";
+        if (landedChangeset is { } cs) return string.Create(CultureInfo.InvariantCulture, $"验证池 · cs:{cs}");
+        return "验证池";
+    }
+
+    private static string NormalizeRowKind(string verifyKind, string capability) => verifyKind.ToLowerInvariant() switch
+    {
+        "compile" => "compile",
+        "editmode" => "editmode",
+        "playmode" => "playmode",
+        "script" => "script",
+        "test" or "stages" => string.Equals(capability, "gui", StringComparison.OrdinalIgnoreCase) ? "playmode" : "editmode",
+        _ => "verify",
+    };
+
+    private static string MapFailureClass(string reasonCode) => reasonCode.ToLowerInvariant() switch
+    {
+        "compile_failed" => "compile_failed",
+        "verification_failed" => "verification_failed",
+        "candidate_base_drift" => "candidate_base_drift",
+        "preflight_failed" => "preflight_failed",
+        "slot_dirty" or "dirty_blocked" => "slot_dirty",
+        "slot_reclaim_failed" => "slot_reclaim_failed",
+        "execution_timeout" or "timeout" => "execution_timeout",
+        _ => "",
+    };
+
+    private static string NormalizePath(string path) =>
+        string.IsNullOrWhiteSpace(path) ? "" : path.Trim().Replace('\\', '/').TrimEnd('/');
+}
+
+public sealed partial class RouterMonitorClient
+{
+    public async Task<JsonElement> HistoryPageAsync(
+        RouterSnapshot snapshot,
+        string kind,
+        string outcome,
+        string day,
+        string query,
+        int offset,
+        CancellationToken cancellationToken = default,
+        int limit = 25)
+    {
+        offset = Math.Max(0, offset);
+        limit = PageLimit(limit);
+        var now = DateTimeOffset.UtcNow;
+        var scope = VerifyHistory.ResolveScope(snapshot, snapshot.ProjectKey);
+        var allDayVerify = VerifyHistory.Read(
+            snapshot.VerifyOverview, now, scope, kind, outcome, "all", query, includeSlotPrefix: scope.SlotId is null);
+        if (allDayVerify.Count == 0)
+            return await HistoryAsync(snapshot.ProjectKey, kind, outcome, day, query, offset, cancellationToken, limit).ConfigureAwait(false);
+
+        var filteredVerify = VerifyHistory.FilterDay(allDayVerify, day);
+        if (filteredVerify.Count == 0)
+        {
+            var directOnly = await HistoryAsync(snapshot.ProjectKey, kind, outcome, day, query, offset, cancellationToken, limit).ConfigureAwait(false);
+            return VerifyHistory.MergePage(directOnly, filteredVerify, allDayVerify, offset, limit);
+        }
+
+        var directStart = Math.Max(0, offset - filteredVerify.Count);
+        var needed = (offset - directStart) + limit;
+        var firstSize = Math.Min(100, needed);
+        var firstDirect = await HistoryAsync(snapshot.ProjectKey, kind, outcome, day, query, directStart, cancellationToken, firstSize).ConfigureAwait(false);
+        var directTotal = RouterJson.Integer(firstDirect, "total");
+        var directRows = new List<JsonElement>(Math.Min(needed, Math.Max(0, directTotal - directStart)));
+        if (directStart < directTotal && RouterJson.Integer(firstDirect, "offset") == directStart)
+        {
+            directRows.AddRange(RouterJson.Rows(firstDirect, "items"));
+            while (directRows.Count < needed && directStart + directRows.Count < directTotal)
+            {
+                var nextOffset = directStart + directRows.Count;
+                var nextSize = Math.Min(100, needed - directRows.Count);
+                var chunk = await HistoryAsync(snapshot.ProjectKey, kind, outcome, day, query, nextOffset, cancellationToken, nextSize).ConfigureAwait(false);
+                if (RouterJson.Integer(chunk, "offset") != nextOffset) break;
+                var rows = RouterJson.Rows(chunk, "items").ToArray();
+                if (rows.Length == 0) break;
+                directRows.AddRange(rows);
+            }
+        }
+        return VerifyHistory.MergePage(firstDirect, filteredVerify, allDayVerify, offset, limit, directRows, directStart);
+    }
+
+    public async Task<(JsonElement Page, JsonElement? ProjectHistory)> OverviewHistoryPageAsync(
+        RouterSnapshot snapshot,
+        string primaryProject,
+        string kind,
+        string outcome,
+        string day,
+        string query,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        limit = PageLimit(limit);
+        var (allPage, primaryHistory) = await OverviewHistoryAsync(primaryProject, kind, outcome, day, query, limit, cancellationToken).ConfigureAwait(false);
+        var now = DateTimeOffset.UtcNow;
+        if (!VerifyQueue.Available(snapshot.VerifyOverview, now))
+            return (allPage, primaryHistory);
+
+        var allVerifyAllDays = VerifyHistory.Read(
+            snapshot.VerifyOverview, now, VerifyHistoryScope.All, kind, outcome, "all", query, includeSlotPrefix: true);
+        if (allVerifyAllDays.Count > 0)
+        {
+            var allVerifyFiltered = VerifyHistory.FilterDay(allVerifyAllDays, day);
+            allPage = VerifyHistory.MergePage(allPage, allVerifyFiltered, allVerifyAllDays, offset: 0, limit: limit);
+        }
+
+        if (primaryHistory is { } primaryPage)
+        {
+            var primaryScope = VerifyHistory.ResolveScope(snapshot, primaryProject);
+            var primaryVerifyAllDays = VerifyHistory.Read(
+                snapshot.VerifyOverview, now, primaryScope, kind, outcome, "all", query, includeSlotPrefix: primaryScope.SlotId is null);
+            if (primaryVerifyAllDays.Count > 0)
+            {
+                var primaryVerifyFiltered = VerifyHistory.FilterDay(primaryVerifyAllDays, day);
+                primaryHistory = VerifyHistory.MergePage(primaryPage, primaryVerifyFiltered, primaryVerifyAllDays, offset: 0, limit: limit);
+            }
+        }
+
+        return (allPage, primaryHistory);
+    }
+}

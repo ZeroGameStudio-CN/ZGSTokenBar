@@ -169,7 +169,7 @@ internal static partial class CliApplication
             var lines = new List<string>
             {
                 $"Verify/Submit Router: available (daemonPid={daemonPid})",
-                $"Queue: queued={RouterJson.Integer(counts, "queued")} active={pool.Running} blocked={pool.BlockedSlots} completed={RouterJson.Integer(counts, "completed")} failed={RouterJson.Integer(counts, "failed")}",
+                $"Queue: queued={RouterJson.Integer(counts, "queued")} active={pool.Running} blocked={pool.BlockedSlots} completed={RouterJson.Integer(counts, "completed")} failed={RouterJson.Integer(counts, "failed")} cancelled={RouterJson.Integer(counts, "cancelled")}",
             };
             if (pool.Limit > 0)
                 lines.Add($"Dispatch: limit={pool.Limit} testLimit={pool.TestLimit} pressure={pool.Pressure} gateWaiting={pool.GateWaiting} cleanupWaiting={pool.CleanupWaiting}");
@@ -187,6 +187,20 @@ internal static partial class CliApplication
             }
             foreach (var item in VerifyQueue.Read(payload, now))
                 lines.Add($"  [{item.Priority}] {item.Target} · {item.Task} · {item.Reason} · 已等 {item.Wait}");
+            var recent = VerifyHistory.Read(payload, now);
+            if (recent.Count > 0)
+            {
+                lines.Add($"Recent ({recent.Count}):");
+                foreach (var item in recent.Take(5))
+                {
+                    var dur = item.ExecutionSeconds is { } sec ? $"{sec:0.#}s" : "—";
+                    var extra = item.LandedChangeset is { } cs ? $"cs:{cs}"
+                        : item.ReasonCode.Length > 0 ? item.ReasonCode
+                        : item.VerifyOnly ? "verify-only" : "";
+                    var suffix = extra.Length > 0 ? $" ({extra})" : "";
+                    lines.Add($"  {item.SubmittedLocal:MM-dd HH:mm} [{item.Outcome}] {item.Task} · {dur}{suffix}");
+                }
+            }
             return CliOutput.Result(options.Json, "router verify", payload, string.Join(Environment.NewLine, lines));
         }
         catch (RouterMonitorHttpException error)

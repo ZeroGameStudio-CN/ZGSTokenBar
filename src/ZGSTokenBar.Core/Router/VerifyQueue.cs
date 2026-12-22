@@ -78,7 +78,8 @@ public static class VerifyQueue
         var mode = RouterJson.Text(slot, "editorMode");
         return capability switch
         {
-            "headless" => mode == "batchmode",
+            "headless" => mode is "batchmode" or "on_demand_gui"
+                || RouterJson.Rows(slot, "capabilities").Any(c => c.ValueKind == JsonValueKind.String && c.GetString() == "headless"),
             "gui" => mode is "gui" or "on_demand_gui" || RouterJson.Rows(slot, "capabilities")
                 .Any(c => c.ValueKind == JsonValueKind.String && c.GetString() is "gui" or "recorder"),
             _ => false,

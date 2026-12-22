@@ -759,13 +759,42 @@ internal sealed partial class RouterMonitorForm
         var rawSource = RouterJson.Text(row, "source", RouterJson.Text(row, "threadId"));
         var source = rawSource.Length > 0 ? RouterTaskPresentation.Source(rawSource) : "";
         var provenance = FormatSourceProvenance(row);
+        var verifySlot = "";
+        var verifyMode = "";
+        var verifyFiles = "";
+        var verifyReason = "";
+        var verifyError = "";
+        if (VerifyHistory.IsPoolRow(row))
+        {
+            var slotLabel = RouterJson.Text(row, "slotLabel");
+            var slotId = RouterJson.Text(row, "slotId");
+            verifySlot = slotLabel.Length > 0 && slotId.Length > 0 && !string.Equals(slotLabel, slotId, StringComparison.OrdinalIgnoreCase)
+                ? $"槽位  {slotLabel} ({slotId})"
+                : (slotLabel.Length > 0 ? "槽位  " + slotLabel : slotId.Length > 0 ? "槽位  " + slotId : "");
+            var verifyOnly = RouterJson.Boolean(row, "verifyOnly");
+            var landed = RouterJson.Number(row, "landedChangeset") is { } lcs ? (int)lcs : (int?)null;
+            var baseCs = RouterJson.Number(row, "baseChangeset") is { } bcs ? (int)bcs : (int?)null;
+            var modeText = verifyOnly ? "仅验" : landed is { } cs ? $"签入 cs:{cs}" : "验证提交";
+            verifyMode = baseCs is { } b ? $"模式  {modeText} · 基线 cs:{b}" : $"模式  {modeText}";
+            var fileCount = RouterJson.Integer(row, "fileCount");
+            if (fileCount > 0) verifyFiles = $"改动  {fileCount} 个文件";
+            var reasonCode = RouterJson.Text(row, "reasonCode");
+            if (reasonCode.Length > 0) verifyReason = "原因码  " + reasonCode;
+            var error = RouterJson.Text(row, "error");
+            if (error.Length > 0) verifyError = "错误  " + error;
+        }
         var basic = JoinDetails(
             "── 基本信息",
             $"结果  {ResultName(row)}",
             $"提交  {submitted}",
             $"资源释放  {released}",
+            verifySlot,
+            verifyMode,
+            verifyFiles,
             source.Length > 0 ? "来源  " + source : "",
-            provenance.Length > 0 ? "来源标识  " + provenance : "");
+            provenance.Length > 0 ? "来源标识  " + provenance : "",
+            verifyReason,
+            verifyError);
         var summary = basic + Environment.NewLine + Environment.NewLine + TimingDetails(row, includeSectionHeaders: true);
         return new("任务记录", task.Length > 0 ? task : "任务记录", summary, row.GetRawText());
     }
@@ -792,6 +821,11 @@ internal sealed partial class RouterMonitorForm
         "input_changed_before_dispatch" => "输入变化 · 未执行",
         "compile_failed" => "编译失败",
         "validation_failed" => "测试失败",
+        "verification_failed" => "验证失败",
+        "candidate_base_drift" => "基线漂移",
+        "preflight_failed" => "预检失败",
+        "slot_dirty" => "槽位待清",
+        "slot_reclaim_failed" => "回收失败",
         "queue_timeout" => "排队超时",
         "execution_timeout" => "执行超时",
         "cleanup_unconfirmed" => "清理待确认",
@@ -823,6 +857,15 @@ internal sealed partial class RouterMonitorForm
             foreach (var (key, title) in new[] { ("queueSeconds", "排队"), ("executionSeconds", "执行"), ("cleanupSeconds", "清理") })
                 if (RouterJson.Number(row, key) is double seconds) parts.Add(title + " " + RouterTaskPresentation.FormatDuration(seconds));
             return parts.Count > 1 ? string.Join("  ·  ", parts) : "";
+        }
+        if (VerifyHistory.IsPoolRow(row))
+        {
+            var verifyLines = new List<string> { "── 阶段耗时" };
+            verifyLines.Add($"排队 {Seconds(row, "queueSeconds")}");
+            verifyLines.Add($"验证执行 {Seconds(row, "executionSeconds")}");
+            if (RouterJson.Number(row, "gateWaitSeconds") is not null)
+                verifyLines.Add($"签入等锁 {Seconds(row, "gateWaitSeconds")}");
+            return string.Join(Environment.NewLine, verifyLines);
         }
         var lines = new List<string> { "── 阶段耗时" };
         lines.Add($"排队 {Seconds(row, "queueSeconds")}");

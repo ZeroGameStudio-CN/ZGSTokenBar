@@ -19,6 +19,7 @@ internal static partial class RouterModuleTests
         if (captureDirectory is not null) Directory.CreateDirectory(captureDirectory);
         ProjectOrdering();
         VerifyWaitingChecks();
+        VerifyHistoryChecks();
         PopoverInteraction();
         TaskHeading();
         HistoryBuffer();
