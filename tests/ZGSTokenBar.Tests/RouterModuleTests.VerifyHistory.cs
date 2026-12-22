@@ -403,8 +403,44 @@ internal static partial class RouterModuleTests
                 var matched = dayArg == "all" ? allServerVerify : allServerVerify.Where(e => RouterJson.Text(e, "dayKey") == dayArg).ToList();
                 var days = new object[]
                 {
-                    new { date = todayKey, total = todayTotal, counts = new { completed = 36, failed = 9, cancelled = 0, pending = 0 } },
-                    new { date = yesterdayKey, total = yesterdayTotal, counts = new { completed = yesterdayTotal, failed = 0, cancelled = 0, pending = 0 } },
+                    new
+                    {
+                        date = todayKey,
+                        total = todayTotal,
+                        counts = new { completed = 36, failed = 9, cancelled = 0, pending = 0 },
+                        durations = new
+                        {
+                            dispatchedCount = todayTotal,
+                            measuredCount = todayTotal,
+                            occupiedSeconds = todayTotal * 60.0,
+                            executionSeconds = todayTotal * 60.0,
+                            cleanupSeconds = 0.0,
+                            editorActiveSeconds = todayTotal * 45.0,
+                            routerOverheadSeconds = todayTotal * 15.0,
+                            nonEditorScriptSeconds = 0.0,
+                            unmeasuredSeconds = 0.0,
+                            zeroEditorScriptCount = 0,
+                        },
+                    },
+                    new
+                    {
+                        date = yesterdayKey,
+                        total = yesterdayTotal,
+                        counts = new { completed = yesterdayTotal, failed = 0, cancelled = 0, pending = 0 },
+                        durations = new
+                        {
+                            dispatchedCount = yesterdayTotal,
+                            measuredCount = 0,
+                            occupiedSeconds = yesterdayTotal * 45.0,
+                            executionSeconds = yesterdayTotal * 45.0,
+                            cleanupSeconds = 0.0,
+                            editorActiveSeconds = 0.0,
+                            routerOverheadSeconds = 0.0,
+                            nonEditorScriptSeconds = 0.0,
+                            unmeasuredSeconds = yesterdayTotal * 45.0,
+                            zeroEditorScriptCount = 0,
+                        },
+                    },
                 };
                 return JsonSerializer.SerializeToElement(new
                 {
@@ -447,5 +483,33 @@ internal static partial class RouterModuleTests
         Check(RouterJson.Integer(srvBoundary, "total") == 90 && boundaryIds.Length == 10
             && boundaryIds[0] == "verify:y030" && boundaryIds[4] == "verify:y034" && boundaryIds[5] == "direct-00" && boundaryIds[9] == "direct-04",
             "All-dates pagination seamlessly straddles Verify->Direct boundary at offset=75 without skips or duplicates");
+
+        // 8. Merged per-day Verify durations power daily throughput + compact overview exposes 今日/全部日期 directly.
+        var mergedTodaySummary = RouterTaskPresentation.SummarizeDailyThroughput(RouterJson.Rows(srvToday0, "days"), todayLocal, todayKey);
+        Check(mergedTodaySummary.HasDurations
+            && Math.Abs(mergedTodaySummary.TodayOccupiedSeconds - todayTotal * 60.0) < 0.01
+            && mergedTodaySummary.TodayTotal == todayTotal,
+            "Verify per-day durations flow through MergeServerPages into Today throughput metrics");
+
+        using var compactForm = new RouterMonitorForm(new RouterMonitorClient(serverHandler), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new(-30000, -30000) };
+        compactForm.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), true, 1f,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+        compactForm.Show();
+        Pump(compactForm.RefreshViewAsync());
+        var compactControls = AllControls(compactForm).ToArray();
+        var compactToday = compactControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 今日");
+        var compactAll = compactControls.OfType<RouterButton>().Single(b => b.AccessibleName == "历史范围 全部");
+        var compactStrip = compactControls.OfType<RouterHistoryMetricsStrip>().Single();
+        Check(!compactForm.DetailsVisible
+            && compactToday.Visible && compactAll.Visible && compactToday.Selected && !compactAll.Selected
+            && compactStrip.Visible && compactStrip.TimingSummary.Contains("总占用"),
+            "Compact overview keeps 今日/全部日期 visible and displays Verify daily duration breakdown on 今日");
+        compactAll.PerformClick();
+        Pump(Task.Delay(80));
+        Check(!compactForm.DetailsVisible && compactForm.HistoryScope == RouterHistoryRangeKind.All
+            && compactAll.Selected && !compactToday.Selected,
+            "Clicking 全部日期 directly in compact overview switches scope without requiring 明细");
+        compactForm.Close();
     }
 }

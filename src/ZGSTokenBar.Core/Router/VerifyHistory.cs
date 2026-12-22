@@ -482,10 +482,35 @@ public static class VerifyHistory
             }
 
             var directDurations = RouterJson.Field(directRow, "durations");
-            if (directDurations.ValueKind == JsonValueKind.Object)
+            var verifyDurations = RouterJson.Field(verifyRow, "durations");
+            var hasDirectDur = directDurations.ValueKind == JsonValueKind.Object;
+            var hasVerifyDur = verifyDurations.ValueKind == JsonValueKind.Object;
+            if (hasDirectDur && !hasVerifyDur)
             {
                 writer.WritePropertyName("durations");
                 directDurations.WriteTo(writer);
+            }
+            else if (!hasDirectDur && hasVerifyDur)
+            {
+                writer.WritePropertyName("durations");
+                verifyDurations.WriteTo(writer);
+            }
+            else if (hasDirectDur && hasVerifyDur)
+            {
+                writer.WriteStartObject("durations");
+                writer.WriteNumber("dispatchedCount", RouterJson.Integer(directDurations, "dispatchedCount") + RouterJson.Integer(verifyDurations, "dispatchedCount"));
+                writer.WriteNumber("measuredCount", RouterJson.Integer(directDurations, "measuredCount") + RouterJson.Integer(verifyDurations, "measuredCount"));
+                writer.WriteNumber("occupiedSeconds", Math.Round((RouterJson.Number(directDurations, "occupiedSeconds") ?? 0d) + (RouterJson.Number(verifyDurations, "occupiedSeconds") ?? 0d), 3));
+                writer.WriteNumber("executionSeconds", Math.Round((RouterJson.Number(directDurations, "executionSeconds") ?? 0d) + (RouterJson.Number(verifyDurations, "executionSeconds") ?? 0d), 3));
+                writer.WriteNumber("cleanupSeconds", Math.Round((RouterJson.Number(directDurations, "cleanupSeconds") ?? 0d) + (RouterJson.Number(verifyDurations, "cleanupSeconds") ?? 0d), 3));
+                writer.WriteNumber("editorActiveSeconds", Math.Round((RouterJson.Number(directDurations, "editorActiveSeconds") ?? 0d) + (RouterJson.Number(verifyDurations, "editorActiveSeconds") ?? 0d), 3));
+                writer.WriteNumber("routerOverheadSeconds", Math.Round((RouterJson.Number(directDurations, "routerOverheadSeconds") ?? 0d) + (RouterJson.Number(verifyDurations, "routerOverheadSeconds") ?? 0d), 3));
+                writer.WriteNumber("nonEditorScriptSeconds", Math.Round((RouterJson.Number(directDurations, "nonEditorScriptSeconds") ?? 0d) + (RouterJson.Number(verifyDurations, "nonEditorScriptSeconds") ?? 0d), 3));
+                writer.WriteNumber("unmeasuredSeconds", Math.Round((RouterJson.Number(directDurations, "unmeasuredSeconds") ?? 0d) + (RouterJson.Number(verifyDurations, "unmeasuredSeconds") ?? 0d), 3));
+                writer.WriteNumber("zeroEditorScriptCount", RouterJson.Integer(directDurations, "zeroEditorScriptCount") + RouterJson.Integer(verifyDurations, "zeroEditorScriptCount"));
+                writer.WriteNumber("readyToDispatchSeconds", Math.Round((RouterJson.Number(directDurations, "readyToDispatchSeconds") ?? 0d) + (RouterJson.Number(verifyDurations, "readyToDispatchSeconds") ?? 0d), 3));
+                writer.WriteNumber("readyToDispatchSamples", RouterJson.Integer(directDurations, "readyToDispatchSamples") + RouterJson.Integer(verifyDurations, "readyToDispatchSamples"));
+                writer.WriteEndObject();
             }
             writer.WriteEndObject();
         }

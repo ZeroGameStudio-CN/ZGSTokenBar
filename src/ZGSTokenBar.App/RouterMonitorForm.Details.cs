@@ -243,11 +243,12 @@ internal sealed partial class RouterMonitorForm
     private void ApplyDensity()
     {
         _detailsToggle.Text = _details ? "收起" : "明细";
-        _scopeFlow.Visible = _queueActions.Visible = _details;
+        _scopeFlow.Visible = true;
+        _queueActions.Visible = _details;
         _freshness.Visible = _details || !_available || _snapshot?.IsFresh(DateTimeOffset.UtcNow) != true;
         _filters.Visible = _details && _filtersVisible;
         _historySummary.Visible = true;
-        _historySummary.Margin = new Padding((int)Math.Round((_details ? 0 : 10) * _popoverScale), 0, 0, 0);
+        _historySummary.Margin = Padding.Empty;
         _historyActions.Visible = _details;
         _timingSummary.Visible = !_details;
         _queue.Columns["priority"]!.Visible = _queue.Columns["source"]!.Visible = _details;
@@ -362,12 +363,9 @@ internal sealed partial class RouterMonitorForm
             if (disconnected) queue = 0;
             _historyLogicalHeight = available - queue;
             _history.ColumnHeadersVisible = _details;
-            _historyHeading.Text = _details ? "历史" : _historyScope switch
-            {
-                RouterHistoryRangeKind.Today => "今日记录",
-                RouterHistoryRangeKind.Day => _customHistoryDay,
-                _ => "最近记录",
-            };
+            _historyHeading.Text = !_details && _historyScope == RouterHistoryRangeKind.Day
+                ? _customHistoryDay
+                : "历史";
             _primarySection.Visible = !single;
             if (_direct is { } direct)
             {
