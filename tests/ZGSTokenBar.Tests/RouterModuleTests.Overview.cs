@@ -392,15 +392,19 @@ internal static partial class RouterModuleTests
             Check(!form.DetailsVisible, "A new hover is compact");
             form.Show();
             form.ApplyUnavailable("当前状态读取超时");
-            Check(!board.Model.Available && board.DesiredLogicalHeight < 80
-                && !board.Visible && form.RecentCount == 0,
-                $"Unavailable state resets Verify Board to compact offline indicator cleanly (scale={scale})");
+            Check(form.VerifySupport == VerifySupportState.Supported
+                && form.VerifyObservation == VerifyObservationState.Unavailable
+                && board.Visible && board.Model.Slots.Count == 4
+                && form.VerifyQueueCount is null && form.RecentCount == 0
+                && form.FreshnessText == "响应超时 · 状态未确认",
+                $"Unavailable state retains confirmed v5 Verify Board layout as read-only without flashing back to Legacy (scale={scale})");
             form.Close();
         }
 
         handler.ProjectViews[slot02Key] = SecondActiveProject("0:42");
         CheckShortOverview(handler, fourProjects: false);
         CheckAdditionalOverviewStates(captureDirectory);
+        CheckVerifyStateMachineStability();
     }
 
     private static void CheckDetailGeometry(RouterMonitorForm form, System.Windows.Forms.Control[] controls,
@@ -590,9 +594,654 @@ internal static partial class RouterModuleTests
         Pump(form.RefreshViewAsync());
         Check(form.Bounds == quiet, "Repeated snapshots keep the panel in place");
         form.ApplyUnavailable("当前状态读取失败");
-        Check(form.Height < quiet.Height && form.Bottom == quiet.Bottom && form.VerifyQueueCount is null
-            && form.WorkspaceStatus == "状态未确认" && form.RecentCount == 0, "Offline is compact, anchored and never reported as idle");
+        Check(form.Height == quiet.Height && form.Bottom == quiet.Bottom
+            && board.Visible && form.VerifySupport == VerifySupportState.Supported
+            && form.VerifyObservation == VerifyObservationState.Unavailable
+            && form.VerifyQueueCount is null
+            && form.WorkspaceStatus == "状态未确认" && form.RecentCount == 0,
+            "Confirmed v5 panel keeps its verified layout anchored during transient outage and never reports idle");
         if (directory is not null) Save(form, Path.Combine(directory, "router-offline.png"));
+
+        // Cold-start disconnect (before any v5 observation) still uses the compact offline banner.
+        using var coldOffline = new RouterMonitorForm(new RouterMonitorClient(new Fixture { SimulateConnectionRefused = true }), observe: false) { Opacity = 0 };
+        coldOffline.ConfigureFor(new Rectangle(area.X + 500, area.Bottom, 48, 44), false, 1,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+        coldOffline.Show();
+        coldOffline.ApplyUnavailable("当前状态读取失败");
+        Check(coldOffline.Height < quiet.Height && coldOffline.VerifyQueueCount is null && coldOffline.WorkspaceStatus == "状态未确认",
+            "Cold-start disconnect with no prior confirmed v5 observation remains compact and never reports idle");
+        coldOffline.Close();
+    }
+
+    private static void CheckVerifyStateMachineStability()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var nowUnix = now.ToUnixTimeSeconds();
+        var pobKey = Fixture.Project;
+        var guiKey = new string('1', 64);
+        var headlessKey = new string('2', 64);
+        var headless02Key = new string('3', 64);
+        var ze01Key = new string('4', 64);
+        var ze02Key = new string('5', 64);
+        var unknownKey = new string('6', 64);
+
+        const string pobPath = @"D:\unity\projects\POB";
+        const string guiPath = @"D:\unity\projects\_workspaces\POB_GUI";
+        const string headlessPath = @"D:\unity\projects\_workspaces\POB_Headless";
+        const string headless02Path = @"D:\unity\projects\_workspaces\POB_Headless_02";
+        const string ze01Path = @"D:\unity\projects\_workspaces\ZE_Host_01";
+        const string ze02Path = @"D:\unity\projects\_workspaces\ZE_Host_02";
+
+        JsonElement BuildV5Overview(double? updatedAt, double? daemonHeartbeatAt = null) => JsonSerializer.SerializeToElement(new
+        {
+            available = true,
+            updatedAt,
+            daemonHeartbeatAt,
+            daemonPid = 7001,
+            historyRevision = 12L,
+            counts = new { queued = 1, running = 1, blockedSlots = 0, completed = 9, failed = 0, cancelled = 0 },
+            slots = new object[]
+            {
+                new { slotId = "POB_GUI", displayLabel = "POB GUI", projectPath = guiPath, editorMode = "on_demand_gui", state = "clean", repoBranchKey = "POB:/main", loadedChangeset = 21000 },
+                new { slotId = "POB_Headless", displayLabel = "POB 无头01", projectPath = headlessPath, editorMode = "batchmode", editorModeActive = "batchmode", state = "leased", repoBranchKey = "POB:/main", loadedChangeset = 21000 },
+                new { slotId = "POB_Headless_02", displayLabel = "POB 无头02", projectPath = headless02Path, editorMode = "batchmode", state = "offline", repoBranchKey = "POB:/main", loadedChangeset = 21000 },
+                new { slotId = "ZE_Host_01", displayLabel = "ZE 01", projectPath = ze01Path, editorMode = "batchmode", editorModeActive = "batchmode", state = "clean", repoBranchKey = "ZE:/main", loadedChangeset = 500 },
+                new { slotId = "ZE_Host_02", displayLabel = "ZE 02", projectPath = ze02Path, editorMode = "batchmode", state = "offline", repoBranchKey = "ZE:/main", loadedChangeset = 500 },
+            },
+            active = new object[] { new { id = "act1", displayName = "战斗回归", phase = "verifying", slotId = "POB_Headless", fileCount = 2, startedAt = (double)(nowUnix - 30) } },
+            queued = new object[] { new { id = "q1", displayName = "菜单校验", phase = "queued", slotId = "", capability = "headless", repoBranchKey = "POB:/main", priority = "normal", createdAt = (double)(nowUnix - 15), queueOrder = 1 } },
+            recent = Array.Empty<object>(),
+        });
+
+        // 1. Freshness evaluation distinguishes Fresh / Delayed (60-120s) / Stale (>120s or future skew < -30s or daemonHeartbeatAt stale).
+        Check(VerifyQueue.EvaluateObservation(BuildV5Overview(nowUnix - 10, nowUnix - 10), now) == VerifyObservationState.Fresh
+            && VerifyQueue.EvaluateObservation(BuildV5Overview(nowUnix - 90, nowUnix - 90), now) == VerifyObservationState.Delayed
+            && VerifyQueue.EvaluateObservation(BuildV5Overview(nowUnix - 180, nowUnix - 180), now) == VerifyObservationState.Stale
+            && VerifyQueue.EvaluateObservation(BuildV5Overview(nowUnix - 5, nowUnix - 150), now) == VerifyObservationState.Stale
+            && VerifyQueue.EvaluateObservation(BuildV5Overview(nowUnix + 60, nowUnix), now) == VerifyObservationState.Stale
+            && VerifyQueue.EvaluateObservation(JsonSerializer.SerializeToElement(new { available = true, updatedAt = "corrupt", slots = Array.Empty<object>(), counts = new { queued = 0 } }), now) == VerifyObservationState.Stale
+            && VerifyQueue.EvaluateObservation(SampleVerifyOverview(), now) == VerifyObservationState.Fresh
+            // F07: Bare { "available": true } or malformed slots/body types are structurally invalid and never Fresh.
+            && !VerifyQueue.HasValidStructure(JsonSerializer.SerializeToElement(new { available = true }))
+            && !VerifyQueue.HasValidStructure(JsonSerializer.SerializeToElement(new { available = true, slots = 1, counts = new { queued = 0 } }))
+            && !VerifyQueue.HasValidStructure(JsonSerializer.SerializeToElement(new { available = true, slots = Array.Empty<object>() }))
+            && !VerifyQueue.HasValidStructure(JsonSerializer.SerializeToElement(new { available = true, slots = Array.Empty<object>(), queued = "not-array" }))
+            && VerifyQueue.HasValidStructure(JsonSerializer.SerializeToElement(new { available = true, slots = Array.Empty<object>(), counts = new { queued = 0 } })),
+            "VerifyQueue freshness & structure checks cleanly separate Fresh, Delayed, Stale, malformed payloads, and legacy no-timestamp fixtures");
+
+        // 2. Confirmed v5 -> Stale (>120s), transient timeouts, 503, bad JSON, unavailable, and monitor disconnect:
+        //    0 legacy fallbacks, 0 Verify slot leaks into primary workspace, controls strictly disabled while stale/unavailable.
+        using var handler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = pobKey, name = "POB", projectPath = pobPath, mode = "direct", pending = 1, running = true, recorded = 100, legacyTasks = 0 },
+                new { key = guiKey, name = "POB_GUI", projectPath = guiPath, mode = "direct", pending = 1, running = true, recorded = 10, legacyTasks = 0 },
+                new { key = headlessKey, name = "POB_Headless", projectPath = headlessPath, mode = "direct", pending = 1, running = true, recorded = 20, legacyTasks = 0 },
+                new { key = headless02Key, name = "POB_Headless_02", projectPath = headless02Path, mode = "direct", pending = 1, running = true, recorded = 5, legacyTasks = 0 },
+                new { key = ze01Key, name = "ZE_Host_01", projectPath = ze01Path, mode = "direct", pending = 1, running = true, recorded = 8, legacyTasks = 0 },
+                new { key = ze02Key, name = "ZE_Host_02", projectPath = ze02Path, mode = "direct", pending = 1, running = true, recorded = 4, legacyTasks = 0 },
+            }),
+            VerifyOverviewPayload = BuildV5Overview(nowUnix - 5, nowUnix - 5),
+        };
+        // Give each slot view its exact projectKey so ProjectViewAsync passes validation.
+        JsonElement ActiveSlotView(string key) => JsonSerializer.SerializeToElement(new
+        {
+            projectKey = key,
+            requestId = new string('a', 32),
+            observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+            headline = "执行中",
+            tone = "running",
+            task = "Slot Work",
+            queuedCount = 1,
+            elapsed = "0:40",
+            resourceRecovery = new { primary = new { action = "stop", label = "停止并收尾" } },
+        });
+        foreach (var slotKey in new[] { guiKey, headlessKey, headless02Key, ze01Key, ze02Key })
+            handler.ProjectViews[slotKey] = ActiveSlotView(slotKey);
+
+        using var form = new RouterMonitorForm(new RouterMonitorClient(handler), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        var area = new Rectangle(-30000, -30000, 1920, 1080);
+        form.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), true, 1f,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+        form.Show();
+        Pump(form.SetDetailsAsync(true));
+        Pump(form.RefreshViewAsync());
+
+        var controls = AllControls(form).ToArray();
+        var board = controls.OfType<RouterVerifyBoard>().Single();
+        var activeGrid = controls.OfType<RouterGrid>().Single(g => g.AccessibleName == "当前项目任务");
+        var overviewMenuBtn = controls.OfType<RouterButton>().Single(b => b.AccessibleName == "主工作区操作");
+        var legacyFallbacks = 0;
+        var slotLeaks = 0;
+
+        void AssertZeroLeakAndV5Intact(string stage)
+        {
+            if (form.VerifySupport != VerifySupportState.Supported || !board.Visible)
+                legacyFallbacks++;
+            if (activeGrid.Visible)
+            {
+                var leaked = activeGrid.Rows.Cast<System.Windows.Forms.DataGridViewRow>()
+                    .Any(r => r.Cells[0].Tag is string k && (k == guiKey || k == headlessKey || k == headless02Key || k == ze01Key || k == ze02Key));
+                if (leaked) slotLeaks++;
+            }
+            if (form.PrimaryProjectKey is var pk && (pk == guiKey || pk == headlessKey || pk == headless02Key || pk == ze01Key || pk == ze02Key))
+                slotLeaks++;
+            Check(legacyFallbacks == 0 && slotLeaks == 0,
+                $"Stage [{stage}]: expected 0 legacy fallbacks ({legacyFallbacks}) and 0 Verify slot leaks ({slotLeaks}), support={form.VerifySupport}, boardVisible={board.Visible}");
+        }
+
+        AssertZeroLeakAndV5Intact("initial-fresh");
+        Check(form.VerifyObservation == VerifyObservationState.Fresh && overviewMenuBtn.Enabled,
+            "Fresh confirmed v5 enables primary workspace actions when pinned in details");
+
+        // Stale overview (>120s): keep v5 board, 0 leaks, show stale banner, disable controls.
+        handler.VerifyOverviewPayload = BuildV5Overview(nowUnix - 180, nowUnix - 180);
+        Pump(form.RefreshViewAsync());
+        AssertZeroLeakAndV5Intact("stale-180s");
+        Check(form.VerifyObservation == VerifyObservationState.Stale
+            && board.Model.Slots.Count == 3
+            && form.FreshnessText.Contains("过期")
+            && form.VerifyQueueCount is null
+            && !overviewMenuBtn.Enabled,
+            "Stale overview (>120s) keeps v5 board and slot ownership, displays stale indicator, and disables controls");
+
+        // Delayed overview (90s): keep v5 board, show delayed indicator.
+        handler.VerifyOverviewPayload = BuildV5Overview(nowUnix - 90, nowUnix - 90);
+        Pump(form.RefreshViewAsync());
+        AssertZeroLeakAndV5Intact("delayed-90s");
+        Check(form.VerifyObservation == VerifyObservationState.Delayed && form.FreshnessText.Contains("延迟"),
+            "Delayed overview (60-120s) keeps v5 board and displays delayed indicator");
+
+        // Transient Verify overview failures: timeout, 503, corrupt JSON, available=false, bare {available:true}, slots:1, and full disconnect -> 0 legacy fallbacks, 0 leaks.
+        foreach (var mode in new[] { "timeout", "503", "bad_json", "unavailable", "bare_available", "bad_slots_type" })
+        {
+            handler.VerifyOverviewFailureMode = mode;
+            Pump(form.RefreshViewAsync());
+            AssertZeroLeakAndV5Intact("verify-" + mode);
+            Check(form.VerifyObservation == VerifyObservationState.Unavailable
+                && !overviewMenuBtn.Enabled
+                && board.Model.Slots.Count == 3,
+                $"Verify failure [{mode}] preserves last-good v5 board and disables controls without unlocking or clearing");
+        }
+        handler.VerifyOverviewFailureMode = "none";
+
+        handler.SimulateConnectionRefused = true;
+        Pump(form.RefreshViewAsync());
+        AssertZeroLeakAndV5Intact("monitor-disconnect");
+        Check(form.VerifyObservation == VerifyObservationState.Unavailable && !overviewMenuBtn.Enabled,
+            "Transient monitor disconnect preserves confirmed v5 panel without flashing back to Legacy");
+
+        // Recover to Fresh, then make Direct snapshot stale (>10s) while Verify stays Fresh: Verify panel must NOT be cleared.
+        handler.SimulateConnectionRefused = false;
+        handler.VerifyOverviewPayload = BuildV5Overview(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        Pump(form.RefreshViewAsync());
+        AssertZeroLeakAndV5Intact("recovered");
+        Check(form.VerifyObservation == VerifyObservationState.Fresh, "Verify recovers cleanly after transient failures");
+
+        handler.Stale = true;
+        Pump(form.RefreshViewAsync());
+        AssertZeroLeakAndV5Intact("direct-stale-verify-fresh");
+        Check(!form.Snapshot!.IsFresh(DateTimeOffset.UtcNow)
+            && form.VerifyObservation == VerifyObservationState.Fresh
+            && board.Visible && board.Model.Available && board.Model.Slots.Count == 3
+            && !overviewMenuBtn.Enabled,
+            "Stale Direct snapshot (>10s) never clears a fresh Verify panel while still gating Direct controls");
+        handler.Stale = false;
+
+        // Monitor instance change: locks controls immediately, switches atomically to new v5 instance,
+        // and only a new instance without verify-overview enters Legacy.
+        handler.HealthInstanceId = new string('8', 32);
+        form.ApplySnapshot(form.Snapshot! with { InstanceId = handler.HealthInstanceId });
+        Check(form.VerifySupport == VerifySupportState.Supported && !overviewMenuBtn.Enabled,
+            "Monitor instance change immediately disables prior controls until the new instance's data is committed");
+        Pump(form.RefreshViewAsync());
+        AssertZeroLeakAndV5Intact("new-v5-instance-committed");
+        Check(form.VerifySupport == VerifySupportState.Supported && overviewMenuBtn.Enabled,
+            "Atomic switch to a new v5 monitor instance restores controls once new data is ready");
+
+        handler.HealthInstanceId = new string('9', 32);
+        handler.AdvertiseVerifyOverview = false;
+        Pump(form.RefreshViewAsync());
+        Check(form.VerifySupport == VerifySupportState.Legacy && !board.Visible,
+            "Explicit health without verify-overview on a new monitor instance is the only path to Legacy layout");
+        form.Close();
+
+        // Single-project mode hides the overview section visually without destroying retained Verify observations/slot registry.
+        using var singleModeHandler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            HealthInstanceId = new string('7', 32),
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = pobKey, name = "POB", projectPath = pobPath, mode = "direct", pending = 1, running = true, recorded = 100, legacyTasks = 0 },
+                new { key = guiKey, name = "POB_GUI", projectPath = guiPath, mode = "direct", pending = 0, running = false, recorded = 10, legacyTasks = 0 },
+            }),
+            VerifyOverviewPayload = BuildV5Overview(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+        };
+        using var singleModeForm = new RouterMonitorForm(new RouterMonitorClient(singleModeHandler), observe: false, initialProject: pobKey)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        singleModeForm.Show();
+        Pump(singleModeForm.RefreshViewAsync());
+        Check(singleModeForm.VerifySupport == VerifySupportState.Supported
+            && singleModeForm.VerifyObservation == VerifyObservationState.Fresh
+            && !singleModeForm.SlotRegistry.IsEmpty
+            && singleModeForm.SlotRegistry.ResolveSlotIdForProjectKey(singleModeForm.Snapshot!.Projects, guiKey) == "POB_GUI",
+            "Single-project mode preserves global Verify capability and slot registry without destroying observations");
+        singleModeForm.Close();
+
+        // 3. Explicit /api/projects workspaceRole="verify" / verifySlotId / workspaceRole="unknown" before first overview arrives:
+        //    0 Verify slots or unknown projects leak into primary workspace.
+        using var explicitRoleHandler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            VerifyOverviewFailureMode = "503",
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = pobKey, name = "POB", projectPath = pobPath, mode = "direct", pending = 0, running = false, recorded = 10, legacyTasks = 0, workspaceRole = "workspace", summaryObservedAt = (double)nowUnix, summaryStale = false },
+                new { key = guiKey, name = "POB_GUI", projectPath = guiPath, mode = "direct", pending = 1, running = true, recorded = 10, legacyTasks = 0, workspaceRole = "verify", verifySlotId = "POB_GUI", summaryObservedAt = (double)nowUnix, summaryStale = false },
+                new { key = ze01Key, name = "ZE_Host_01", projectPath = ze01Path, mode = "direct", pending = 1, running = true, recorded = 10, legacyTasks = 0, workspaceRole = "verify", verifySlotId = "ZE_Host_01", summaryObservedAt = (double)nowUnix, summaryStale = false },
+                new { key = unknownKey, name = "Unclassified_Slot", projectPath = @"D:\unity\projects\_workspaces\Unclassified_Slot", mode = "direct", pending = 1, running = true, recorded = 10, legacyTasks = 0, workspaceRole = "unknown", summaryObservedAt = (double)nowUnix, summaryStale = true },
+            }),
+        };
+        explicitRoleHandler.ProjectViews[guiKey] = ActiveSlotView(guiKey);
+        explicitRoleHandler.ProjectViews[ze01Key] = ActiveSlotView(ze01Key);
+        explicitRoleHandler.ProjectViews[unknownKey] = ActiveSlotView(unknownKey);
+
+        using var explicitForm = new RouterMonitorForm(new RouterMonitorClient(explicitRoleHandler), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        explicitForm.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), true, 1f,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+        explicitForm.Show();
+        Pump(explicitForm.RefreshViewAsync());
+        var explicitActiveGrid = AllControls(explicitForm).OfType<RouterGrid>().Single(g => g.AccessibleName == "当前项目任务");
+        var explicitBoard = AllControls(explicitForm).OfType<RouterVerifyBoard>().Single();
+        Check(explicitForm.VerifySupport == VerifySupportState.Supported
+            && explicitBoard.Visible
+            && explicitForm.PrimaryProjectKey == pobKey
+            && !explicitActiveGrid.Visible
+            && explicitForm.SlotRegistry.ResolveSlotIdForProjectKey(explicitForm.Snapshot!.Projects, guiKey) == "POB_GUI"
+            && explicitForm.SlotRegistry.ResolveSlotIdForProjectKey(explicitForm.Snapshot!.Projects, ze01Key) == "ZE_Host_01",
+            "Explicit workspaceRole=verify/verifySlotId prevents Verify slots from leaking into primary workspace even before first overview arrives");
+        var resolvedScopeWithoutOverview = VerifyHistory.ResolveScope(explicitForm.Snapshot!, guiKey, explicitForm.SlotRegistry);
+        Check(resolvedScopeWithoutOverview.SlotId == "POB_GUI" && resolvedScopeWithoutOverview.ToQueryValue() == "slot:POB_GUI",
+            "Explicit verifySlotId resolves Verify history slot scope even when VerifyOverview is temporarily absent");
+        explicitForm.Close();
+
+        // 4. Missing POB: primary project stays stable across dynamic recorded/pending ordering changes.
+        var alphaKey = new string('a', 64);
+        var betaKey = new string('b', 64);
+        using var stablePrimaryHandler = new Fixture
+        {
+            Empty = true,
+            EmptyQueue = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = alphaKey, name = "Alpha", projectPath = @"D:\unity\projects\Alpha", mode = "direct", pending = 0, running = false, recorded = 100, legacyTasks = 0 },
+                new { key = betaKey, name = "Beta", projectPath = @"D:\unity\projects\Beta", mode = "direct", pending = 0, running = false, recorded = 50, legacyTasks = 0 },
+            }),
+        };
+        using var stableForm = new RouterMonitorForm(new RouterMonitorClient(stablePrimaryHandler), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) };
+        stableForm.Show();
+        Pump(stableForm.RefreshViewAsync());
+        Check(stableForm.PrimaryProjectKey == alphaKey, "Initial primary project without POB picks Alpha");
+        stablePrimaryHandler.ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+        {
+            new { key = alphaKey, name = "Alpha", projectPath = @"D:\unity\projects\Alpha", mode = "direct", pending = 0, running = false, recorded = 100, legacyTasks = 0 },
+            new { key = betaKey, name = "Beta", projectPath = @"D:\unity\projects\Beta", mode = "direct", pending = 5, running = false, recorded = 250, legacyTasks = 0 },
+        });
+        Pump(stableForm.RefreshViewAsync());
+        Check(stableForm.PrimaryProjectKey == alphaKey, "Primary project stays stable without jitter when another non-POB project overtakes recorded/pending counts");
+        stableForm.Close();
+
+        // 5. RouterPlugin bounded retention (1-2 transient failures within 60s retain verify summary with delayed indicator, 3rd degrades).
+        using var pluginHandler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            VerifyOverviewPayload = BuildV5Overview(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+        };
+        using var plugin = new RouterPlugin(new RouterMonitorClient(pluginHandler));
+        var okReading = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        var okSlots = okReading.Card!.Summary.Single(i => i.LabelKey == "router.verify.slots").Value.Text!;
+        Check(okReading.Connected && okSlots.Contains("就绪"), "Initial RouterPlugin Verify summary populates slots text");
+
+        pluginHandler.VerifyOverviewFailureMode = "503";
+        var fail1 = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        var fail1Slots = fail1.Card!.Summary.Single(i => i.LabelKey == "router.verify.slots").Value.Text!;
+        var fail2 = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        var fail2Slots = fail2.Card!.Summary.Single(i => i.LabelKey == "router.verify.slots").Value.Text!;
+        var fail3 = plugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+        var fail3Slots = fail3.Card!.Summary.Single(i => i.LabelKey == "router.verify.slots").Value.Text!;
+        Check(fail1Slots.StartsWith(okSlots, StringComparison.Ordinal) && fail1Slots.Contains("延迟")
+            && fail2Slots.StartsWith(okSlots, StringComparison.Ordinal) && fail2Slots.Contains("延迟")
+            && fail3Slots == "验证池 · 待确认",
+            "RouterPlugin retains last-good Verify summary with delayed marker for 1-2 transient failures and degrades cleanly on the 3rd");
+
+        // 6. SnapshotAsync starts /api/verify/overview immediately after /health without waiting serially on /api/projects.
+        using var parallelHandler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            HoldProjects = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            VerifyOverviewRequested = new(TaskCreationOptions.RunContinuationsAsynchronously),
+        };
+        using var parallelClient = new RouterMonitorClient(parallelHandler);
+        var snapTask = parallelClient.SnapshotAsync(RouterMonitorClient.AllProjects);
+        var overviewStartedWhileProjectsBlocked = parallelHandler.VerifyOverviewRequested.Task.Wait(TimeSpan.FromSeconds(2));
+        parallelHandler.HoldProjects.SetResult();
+        Pump(snapTask);
+        var parallelSnap = snapTask.GetAwaiter().GetResult();
+        Check(overviewStartedWhileProjectsBlocked && parallelSnap.VerifyFetchOutcome == VerifyFetchOutcome.Ok,
+            "SnapshotAsync starts /api/verify/overview in parallel with /api/projects immediately after /health negotiation");
+
+        // 7. F05: Control confirmation post-dialog re-verification (Verify 503, Verify >120s stale, and instance change during modal -> POST = 0).
+        using (var ctrlHandler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = pobKey, name = "POB", projectPath = pobPath, mode = "direct", pending = 1, running = true, recorded = 100, legacyTasks = 0 },
+            }),
+            VerifyOverviewPayload = BuildV5Overview(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+        })
+        using (var ctrlForm = new RouterMonitorForm(new RouterMonitorClient(ctrlHandler), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) })
+        {
+            var ctrlClock = DateTimeOffset.UtcNow;
+            ctrlForm.NowUtc = () => ctrlClock;
+            ctrlForm.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), true, 1f,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+            ctrlForm.Show();
+            Pump(ctrlForm.SetDetailsAsync(true));
+            Pump(ctrlForm.RefreshViewAsync());
+
+            // 7a. Verify turns 503 while confirmation dialog is open -> POST = 0.
+            var promptEntered = false;
+            ctrlClock = ctrlForm.Snapshot!.ReceivedAt.AddMilliseconds(50);
+            ctrlForm.ConfirmControlPrompt = _ =>
+            {
+                promptEntered = true;
+                ctrlHandler.VerifyOverviewFailureMode = "503";
+                Pump(ctrlForm.RefreshViewAsync());
+                return true;
+            };
+            Pump(ctrlForm.PrimaryControlAsync("cancel"));
+            Check(promptEntered && ctrlHandler.Posts == 0, "F05a: Verify 503 during control confirmation aborts control with 0 HTTP POSTs");
+
+            // Recover to fresh (115s old Verify -> Delayed, valid before modal).
+            ctrlHandler.VerifyOverviewFailureMode = "none";
+            var baseNow = DateTimeOffset.UtcNow;
+            ctrlHandler.VerifyOverviewPayload = BuildV5Overview(baseNow.ToUnixTimeSeconds() - 115, baseNow.ToUnixTimeSeconds() - 115);
+            ctrlClock = baseNow.AddMilliseconds(200);
+            Pump(ctrlForm.RefreshViewAsync());
+            ctrlClock = ctrlForm.Snapshot!.ReceivedAt.AddMilliseconds(50);
+
+            // 7b. Verify crosses 120s staleness threshold during confirmation while Direct snapshot stays <10s fresh -> POST = 0.
+            promptEntered = false;
+            ctrlForm.ConfirmControlPrompt = _ =>
+            {
+                promptEntered = true;
+                ctrlClock = ctrlClock.AddSeconds(7); // Verify age becomes ~122s (>120s), Direct age is ~7s (<10s)
+                return true;
+            };
+            Pump(ctrlForm.PrimaryControlAsync("cancel"));
+            Check(promptEntered && ctrlHandler.Posts == 0 && ctrlForm.VerifyObservation == VerifyObservationState.Stale,
+                "F05b: Crossing 120s Verify staleness during confirmation aborts control with 0 HTTP POSTs");
+
+            // Recover to fresh.
+            baseNow = DateTimeOffset.UtcNow;
+            ctrlHandler.VerifyOverviewPayload = BuildV5Overview(baseNow.ToUnixTimeSeconds(), baseNow.ToUnixTimeSeconds());
+            ctrlClock = baseNow.AddMilliseconds(200);
+            Pump(ctrlForm.RefreshViewAsync());
+            ctrlClock = ctrlForm.Snapshot!.ReceivedAt.AddMilliseconds(50);
+
+            // 7c. Monitor instance changes during confirmation -> POST = 0.
+            promptEntered = false;
+            ctrlForm.ConfirmControlPrompt = _ =>
+            {
+                promptEntered = true;
+                ctrlHandler.HealthInstanceId = new string('6', 32);
+                ctrlForm.ApplySnapshot(ctrlForm.Snapshot! with { InstanceId = ctrlHandler.HealthInstanceId });
+                return true;
+            };
+            Pump(ctrlForm.PrimaryControlAsync("cancel"));
+            Check(promptEntered && ctrlHandler.Posts == 0, "F05c: Monitor instance change during confirmation aborts control with 0 HTTP POSTs");
+
+            // 7d. Control succeeds when still fresh & bound after confirmation -> POST = 1.
+            baseNow = DateTimeOffset.UtcNow;
+            ctrlHandler.VerifyOverviewPayload = BuildV5Overview(baseNow.ToUnixTimeSeconds(), baseNow.ToUnixTimeSeconds());
+            ctrlClock = baseNow.AddMilliseconds(200);
+            Pump(ctrlForm.RefreshViewAsync());
+            ctrlClock = ctrlForm.Snapshot!.ReceivedAt.AddMilliseconds(50);
+            promptEntered = false;
+            ctrlForm.ConfirmControlPrompt = _ => { promptEntered = true; return true; };
+            Pump(ctrlForm.PrimaryControlAsync("cancel"));
+            Check(promptEntered && ctrlHandler.Posts == 1, "F05d: Fresh and unchanged state after confirmation dispatches control exactly once");
+            ctrlForm.Close();
+        }
+
+        // 8. F06: Direct-only unconfigured Verify vs confirmed v5 monotonic lock on configured=false.
+        Fixture CreateDirectOnlyFixture() => new()
+        {
+            AdvertiseVerifyOverview = true,
+            AdvertiseVerifyHistory = true,
+            VerifyOverviewFailureMode = "not_configured",
+            VerifyHistoryFailureMode = "not_configured",
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = pobKey, name = "POB", projectPath = pobPath, mode = "direct", pending = 1, running = true, recorded = 10, legacyTasks = 0, workspaceRole = "workspace" },
+                new { key = new string('f', 64), name = "POB_Manual", projectPath = @"D:\unity\projects\POB_Manual", mode = "direct", pending = 0, running = false, recorded = 5, legacyTasks = 0, workspaceRole = "workspace" },
+            }),
+        };
+
+        using (var directOnlyForm = new RouterMonitorForm(new RouterMonitorClient(CreateDirectOnlyFixture()), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) })
+        {
+            directOnlyForm.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), true, 1f,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+            directOnlyForm.Show();
+            Pump(directOnlyForm.SetDetailsAsync(true));
+            Pump(directOnlyForm.RefreshViewAsync());
+            var doControls = AllControls(directOnlyForm).ToArray();
+            var doBoard = doControls.OfType<RouterVerifyBoard>().Single();
+            var doMenu = doControls.OfType<RouterButton>().Single(b => b.AccessibleName == "主工作区操作");
+            Check(directOnlyForm.VerifySupport == VerifySupportState.Legacy
+                && !doBoard.Visible
+                && directOnlyForm.PrimaryProjectKey == pobKey
+                && doMenu.Enabled
+                && directOnlyForm.RecentCount > 0,
+                "F06a: Direct-only host with configured=false keeps primary workspace, Direct controls, and Direct history working");
+            Pump(directOnlyForm.SelectProjectAsync(pobKey));
+            Check(directOnlyForm.Snapshot?.ProjectKey == pobKey,
+                "F06b: Project switching succeeds on Direct-only host when Verify returns configured=false");
+            directOnlyForm.Close();
+        }
+
+        using (var directOnlyPlugin = new RouterPlugin(new RouterMonitorClient(CreateDirectOnlyFixture())))
+        {
+            var reading = directOnlyPlugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+            Check(reading.Connected && !reading.Card!.Summary.Any(s => s.LabelKey.StartsWith("router.verify.", StringComparison.Ordinal)),
+                "F06c: RouterPlugin omits Verify summary cleanly on Direct-only unconfigured hosts");
+        }
+
+        // Once configured v5 is confirmed on an instance, sudden configured=false MUST NOT downgrade to Legacy.
+        var lockedHandler = CreateDirectOnlyFixture();
+        lockedHandler.VerifyOverviewFailureMode = "none";
+        lockedHandler.VerifyHistoryFailureMode = "none";
+        lockedHandler.VerifyOverviewPayload = BuildV5Overview(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        lockedHandler.VerifyHistoryResponder = _ => JsonSerializer.SerializeToElement(new
+        {
+            available = true, total = 0, offset = 0, limit = 20, items = Array.Empty<object>(),
+            counts = new { completed = 0, failed = 0, cancelled = 0 }, days = Array.Empty<object>(), groups = Array.Empty<object>(),
+        });
+        using (var lockedForm = new RouterMonitorForm(new RouterMonitorClient(lockedHandler), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) })
+        {
+            lockedForm.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), true, 1f,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+            lockedForm.Show();
+            Pump(lockedForm.SetDetailsAsync(true));
+            Pump(lockedForm.RefreshViewAsync());
+            var lockedBoard = AllControls(lockedForm).OfType<RouterVerifyBoard>().Single();
+            var lockedMenu = AllControls(lockedForm).OfType<RouterButton>().Single(b => b.AccessibleName == "主工作区操作");
+            Check(lockedForm.VerifySupport == VerifySupportState.Supported && lockedBoard.Visible && lockedMenu.Enabled,
+                "Confirmed v5 establishes monotonic configured lock");
+
+            lockedHandler.VerifyOverviewFailureMode = "not_configured";
+            lockedHandler.VerifyHistoryFailureMode = "not_configured";
+            Pump(lockedForm.RefreshViewAsync(forceHistory: true));
+            var lockedHistSummary = AllControls(lockedForm).OfType<System.Windows.Forms.Label>().Single(l => l.AccessibleDescription?.Contains("记录快照") == true);
+            Check(lockedForm.VerifySupport == VerifySupportState.Supported
+                && lockedForm.VerifyObservation == VerifyObservationState.Unavailable
+                && lockedBoard.Visible && lockedBoard.Model.Slots.Count == 3
+                && !lockedMenu.Enabled
+                && lockedHistSummary.Text.Contains("暂不可用"),
+                "F06d: Confirmed v5 never downgrades on sudden configured=false; retains board/slots, locks controls, and rejects verify-history downgrade");
+            lockedForm.Close();
+        }
+
+        // 9. F08: Catalog summaryStale=true or summaryObservedAt=null triggers bounded direct view/queue/history reads
+        //    and never fabricates a fresh UtcNow aggregate observedAt if direct read fails.
+        var staleProjKey = new string('a', 64);
+        var nullObsKey = new string('b', 64);
+        var cleanIdleKey = new string('c', 63) + "1";
+        using (var staleCatHandler = new Fixture
+        {
+            Empty = true,
+            EmptyQueue = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = staleProjKey, name = "StaleProj", projectPath = @"D:\unity\projects\StaleProj", mode = "direct", pending = 0, running = false, recorded = 0, legacyTasks = 0, summaryObservedAt = (double)(nowUnix - 60), summaryStale = true },
+                new { key = nullObsKey, name = "ColdProj", projectPath = @"D:\unity\projects\ColdProj", mode = "direct", pending = 0, running = false, recorded = 0, legacyTasks = 0, summaryObservedAt = (double?)null, summaryStale = false },
+                new { key = cleanIdleKey, name = "CleanIdle", projectPath = @"D:\unity\projects\CleanIdle", mode = "direct", pending = 0, running = false, recorded = 0, legacyTasks = 0, summaryObservedAt = (double)nowUnix, summaryStale = false },
+            }),
+        })
+        {
+            staleCatHandler.ProjectViews[staleProjKey] = JsonSerializer.SerializeToElement(new
+            {
+                projectKey = staleProjKey, requestId = "", observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+                headline = "等待调度", tone = "waiting", task = "—", queuedCount = 3,
+            });
+            staleCatHandler.ProjectViews[nullObsKey] = JsonSerializer.SerializeToElement(new
+            {
+                projectKey = nullObsKey, requestId = "", observedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000d,
+                headline = "等待调度", tone = "waiting", task = "—", queuedCount = 2,
+            });
+            using var staleCatClient = new RouterMonitorClient(staleCatHandler);
+            var catSnap = staleCatClient.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+            var viewQueries = staleCatHandler.Routes.Where(r => r.AbsolutePath == "/api/view").Select(r => r.Query).ToArray();
+            Check(catSnap.QueuedCount == 5
+                && viewQueries.Any(q => q.Contains(staleProjKey))
+                && viewQueries.Any(q => q.Contains(nullObsKey))
+                && !viewQueries.Any(q => q.Contains(cleanIdleKey)),
+                "F08a: summaryStale=true and summaryObservedAt=null force direct view reads while confirmed idle rows stay skipped");
+
+            staleCatHandler.Routes.Clear();
+            _ = staleCatClient.QueueAsync(RouterMonitorClient.AllProjects, 0, limit: 10).GetAwaiter().GetResult();
+            var qQueries = staleCatHandler.Routes.Where(r => r.AbsolutePath == "/api/queue").Select(r => r.Query).ToArray();
+            Check(qQueries.Any(q => q.Contains(staleProjKey)) && qQueries.Any(q => q.Contains(nullObsKey))
+                && !qQueries.Any(q => q.Contains(cleanIdleKey)),
+                "F08b: All-project queue includes summaryStale/unobserved rows instead of trusting default pending=0");
+
+            staleCatHandler.Routes.Clear();
+            _ = staleCatClient.HistoryAsync(RouterMonitorClient.AllProjects, "all", "finished", "all", "", 0, limit: 10).GetAwaiter().GetResult();
+            var hQueries = staleCatHandler.Routes.Where(r => r.AbsolutePath == "/api/history").Select(r => r.Query).ToArray();
+            Check(hQueries.Any(q => q.Contains(staleProjKey)) && hQueries.Any(q => q.Contains(nullObsKey))
+                && !hQueries.Any(q => q.Contains(cleanIdleKey)),
+                "F08c: All-project history includes summaryStale/unobserved rows instead of trusting default recorded=0");
+
+            // If direct read for a summaryStale row also fails, aggregate must NOT fabricate a fresh UtcNow observedAt.
+            staleCatHandler.UnavailableProject = staleProjKey;
+            var incompleteSnap = staleCatClient.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+            Check(incompleteSnap.HasIncompleteCatalog && !incompleteSnap.IsFresh(DateTimeOffset.UtcNow)
+                && incompleteSnap.QueueObservedAt == 0 && incompleteSnap.QueuedCount == 2,
+                "F08d: Failed direct read on summaryStale row preserves healthy peers and marks aggregate unconfirmed instead of fabricating fresh UtcNow");
+        }
+
+        // 10. F12: Hidden project reset (_snapshot = null) MUST NOT bypass instance-switch detection,
+        //     and switching to a new v5 instance whose first overview fails must not leak prior instance's board model.
+        using (var hideSwitchHandler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            HealthInstanceId = new string('1', 32),
+            ProjectCatalog = JsonSerializer.SerializeToElement(new object[]
+            {
+                new { key = pobKey, name = "POB", projectPath = pobPath, mode = "direct", pending = 1, running = true, recorded = 50, legacyTasks = 0 },
+                new { key = guiKey, name = "POB_GUI", projectPath = guiPath, mode = "direct", pending = 0, running = false, recorded = 10, legacyTasks = 0 },
+            }),
+            VerifyOverviewPayload = BuildV5Overview(DateTimeOffset.UtcNow.ToUnixTimeSeconds(), DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+        })
+        using (var hideSwitchForm = new RouterMonitorForm(new RouterMonitorClient(hideSwitchHandler), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new(-30000, -30000) })
+        {
+            hideSwitchForm.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), true, 1f,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+            hideSwitchForm.Show();
+            Pump(hideSwitchForm.RefreshViewAsync());
+            Pump(hideSwitchForm.SelectProjectAsync(pobKey));
+            // Invalidate overview reuse by advancing snapshot age before hiding and calling PrepareOverview -> ResetObservedProject (_snapshot = null).
+            hideSwitchForm.ApplySnapshot(hideSwitchForm.Snapshot! with { ReceivedAt = DateTimeOffset.UtcNow.AddSeconds(-30) });
+            hideSwitchForm.Hide();
+            hideSwitchForm.PrepareOverview();
+            Check(hideSwitchForm.Snapshot is null, "PrepareOverview reset cleared _snapshot to null after un-reusable filtered state");
+
+            // Connect to a NEW v5 instance whose first overview fails -> must NOT display prior instance's slots/tasks.
+            hideSwitchHandler.HealthInstanceId = new string('2', 32);
+            hideSwitchHandler.VerifyOverviewFailureMode = "503";
+            hideSwitchForm.Show();
+            Pump(hideSwitchForm.RefreshViewAsync());
+            var hsBoard = AllControls(hideSwitchForm).OfType<RouterVerifyBoard>().Single();
+            Check(hideSwitchForm.VerifySupport == VerifySupportState.Supported
+                && hideSwitchForm.VerifyObservation == VerifyObservationState.Unavailable
+                && hsBoard.Model.Slots.Count == 0 && hideSwitchForm.SlotRegistry.IsEmpty,
+                "F12a: Switching to a new v5 instance after hidden reset does not leak prior instance's board model or slots on initial 503");
+
+            // Reset again and switch to a Legacy instance -> must cleanly leave Supported and enter Legacy.
+            hideSwitchHandler.VerifyOverviewFailureMode = "none";
+            Pump(hideSwitchForm.RefreshViewAsync());
+            Pump(hideSwitchForm.SelectProjectAsync(pobKey));
+            hideSwitchForm.ApplySnapshot(hideSwitchForm.Snapshot! with { ReceivedAt = DateTimeOffset.UtcNow.AddSeconds(-30) });
+            hideSwitchForm.Hide();
+            hideSwitchForm.PrepareOverview();
+            hideSwitchHandler.HealthInstanceId = new string('3', 32);
+            hideSwitchHandler.AdvertiseVerifyOverview = false;
+            hideSwitchForm.Show();
+            Pump(hideSwitchForm.RefreshViewAsync());
+            Check(hideSwitchForm.VerifySupport == VerifySupportState.Legacy && !hsBoard.Visible && hideSwitchForm.SlotRegistry.IsEmpty,
+                "F12b: Hidden reset (_snapshot=null) still detects switch from v5 instance A to Legacy instance B and clears A's state");
+            hideSwitchForm.Close();
+        }
+
+        // 11. F22: RouterPlugin slow failing request that starts at 59s and finishes at 62s MUST NOT retain old Verify summary.
+        var pluginBase = DateTimeOffset.UtcNow;
+        var pluginClock = pluginBase.AddMilliseconds(500);
+        using (var slowFailHandler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            VerifyOverviewPayload = BuildV5Overview(pluginBase.ToUnixTimeSeconds(), pluginBase.ToUnixTimeSeconds()),
+        })
+        using (var timedPlugin = new RouterPlugin(new RouterMonitorClient(slowFailHandler), () => pluginClock))
+        {
+            var initialCard = timedPlugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+            Check(initialCard.Connected && initialCard.Card!.Summary.Single(s => s.LabelKey == "router.verify.slots").Value.Text!.Contains("就绪"),
+                "F22 setup: initial Verify summary recorded at t=0s");
+
+            // Advance to t=59s before starting request; request hangs 3s and fails at t=62s (> 60s hold window).
+            pluginClock = pluginClock.AddSeconds(59);
+            slowFailHandler.SimulateProjectsTimeout = true;
+            slowFailHandler.OnRequest = uri =>
+            {
+                if (uri.AbsolutePath == "/api/projects") pluginClock = pluginClock.AddSeconds(3);
+            };
+            var expiredReading = timedPlugin.RefreshAsync(default).AsTask().GetAwaiter().GetResult();
+            var slotsAfterExpiry = expiredReading.Card!.Summary.Single(s => s.LabelKey == "router.verify.slots").Value.Text!;
+            Check(!expiredReading.Connected
+                && slotsAfterExpiry == "验证池 · 待确认"
+                && !expiredReading.Card.Summary.Any(s => s.LabelKey == "router.verify.queued"),
+                "F22: Slow failure initiated at 59s and completed at 62s evaluates hold window at failure completion time and drops stale retained counts");
+        }
     }
 
     private static Fixture CreateFourPrimaryProjectsVerifyFixture()

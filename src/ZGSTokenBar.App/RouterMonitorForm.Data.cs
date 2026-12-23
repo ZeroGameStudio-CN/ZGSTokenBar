@@ -47,18 +47,23 @@ internal sealed partial class RouterMonitorForm
     {
         if (!_sharedWorkspace || query.Project != RouterMonitorClient.AllProjects || offset != 0
             || !RouterJson.IsHex(_primaryProjectKey, 64))
-            return await _client.HistoryPageAsync(snapshot, query.Kind, query.Outcome, query.Day, query.Search, offset, token, limit);
+            return await _client.HistoryPageAsync(snapshot, query.Kind, query.Outcome, query.Day, query.Search, offset, token, limit, _lastGoodSlotRegistry, _verifyConfiguredConfirmed);
 
         var primary = _primaryProjectKey;
         var generation = _generation;
         var (page, projectHistory) = await _client.OverviewHistoryPageAsync(snapshot, primary, query.Kind,
-            query.Outcome, query.Day, query.Search, limit, token);
+            query.Outcome, query.Day, query.Search, limit, token, _lastGoodSlotRegistry, _verifyConfiguredConfirmed);
         token.ThrowIfCancellationRequested();
-        if (projectHistory is { } history && !IsDisposed && generation == _generation)
+        if (projectHistory is { } history && !IsDisposed && generation == _generation
+            && _snapshot?.InstanceId == snapshot.InstanceId)
         {
-            var key = HistoryKey(snapshot, primary, query.Kind, query.Outcome, query.Day, query.Search);
-            _historyBuffer.Store(key, history, limit, ComputeHistorySignature(snapshot, primary),
-                HistoryKey(snapshot, primary, query.Kind, query.Outcome, "", query.Search));
+            var actualPrimarySig = ComputeReturnedHistorySignature(snapshot, history, primary, out var primaryLagging);
+            if (!primaryLagging)
+            {
+                var key = HistoryKey(snapshot, primary, query.Kind, query.Outcome, query.Day, query.Search);
+                _historyBuffer.Store(key, history, limit, actualPrimarySig,
+                    HistoryKey(snapshot, primary, query.Kind, query.Outcome, "", query.Search));
+            }
         }
         return page;
     }
@@ -67,19 +72,212 @@ internal sealed partial class RouterMonitorForm
     private bool _presentWarmHistory;
     private string _viewFailureNotice = "";
     private string _historySignature = "";
+    private string _historySnapshotVersion = "";
+    private bool _historyLagging;
     private RouterDailyThroughput? _committedHistoryMetrics;
     private string _committedHistoryMetricsTooltip = "";
     private RouterHistoryRangeKind _historyScope = RouterHistoryRangeKind.Today;
     private string _customHistoryDay = "all";
     private string _project;
 
+    // Independent Verify state machine: capability, configured lock, observation freshness, and slot identity are decoupled.
+    // _negotiatedInstanceId persists across hidden project resets so instance switches are never bypassed.
+    private string _negotiatedInstanceId = "";
+    private bool _verifyConfiguredConfirmed;
+    private VerifySupportState _verifySupport = VerifySupportState.Unknown;
+    private VerifyObservationState _verifyObservation = VerifyObservationState.Loading;
+    private string _verifyInstanceId = "";
+    private JsonElement? _lastGoodVerifyOverview;
+    private RouterVerifyOverviewModel? _lastGoodVerifyModel;
+    private VerifySlotRegistry _lastGoodSlotRegistry = VerifySlotRegistry.Empty;
+    private DateTimeOffset? _lastSuccessfulVerifyAt;
+    private (string InstanceId, string ProjectKey, JsonElement Page, JsonElement[] Items, int Limit, bool HasVerifyPrefix)? _lastGoodQueuePage;
+    private bool _queueVerifyStale;
+    private bool _instanceSyncPending;
+    private string _stablePrimaryProjectKey = "";
+
+    private RouterVerifyOverviewModel ResolveVerifyBoardModel()
+    {
+        if (_verifySupport != VerifySupportState.Supported)
+            return RouterVerifyOverviewModel.Empty;
+        if (_lastGoodVerifyModel is { } retained)
+            return retained with { ObservationState = _verifyObservation };
+        return RouterVerifyOverviewModel.Placeholder(_verifyObservation);
+    }
+
+    private void UpdateVerifyState(RouterSnapshot snapshot, DateTimeOffset now, bool instanceChanged)
+    {
+        if (instanceChanged)
+        {
+            _negotiatedInstanceId = snapshot.InstanceId;
+            _verifyInstanceId = snapshot.InstanceId;
+            _verifyConfiguredConfirmed = false;
+            _instanceSyncPending = true;
+            _lastGoodQueuePage = null;
+            _queueVerifyStale = false;
+            _historyLagging = false;
+            _historySnapshotVersion = "";
+            _stablePrimaryProjectKey = "";
+            // Never carry prior instance's overview payload, board model, or slot registry across monitor instances.
+            _lastGoodVerifyOverview = null;
+            _lastGoodVerifyModel = null;
+            _lastGoodSlotRegistry = VerifySlotRegistry.Empty;
+            _lastSuccessfulVerifyAt = null;
+
+            if (!snapshot.SupportsVerifyOverview)
+            {
+                _verifySupport = VerifySupportState.Legacy;
+                _verifyObservation = VerifyObservationState.Unavailable;
+                return;
+            }
+
+            var newOutcome = snapshot.EffectiveVerifyOutcome;
+            if (newOutcome == VerifyFetchOutcome.NotConfigured)
+            {
+                // Direct-only host on new instance: operate cleanly without blocking Direct UI or controls.
+                _verifySupport = VerifySupportState.Legacy;
+                _verifyObservation = VerifyObservationState.Unavailable;
+                return;
+            }
+
+            _verifySupport = VerifySupportState.Supported;
+            if (newOutcome == VerifyFetchOutcome.Ok && snapshot.VerifyOverview is { } freshOverview)
+            {
+                _verifyConfiguredConfirmed = true;
+                var obs = VerifyQueue.EvaluateObservation(freshOverview, now);
+                _lastGoodVerifyOverview = freshOverview;
+                _lastGoodSlotRegistry = VerifySlotRegistry.Merge(VerifySlotRegistry.Empty, freshOverview, snapshot.Projects);
+                _lastGoodVerifyModel = RouterVerifyOverviewModel.Parse(freshOverview, now, allowStale: true);
+                _verifyObservation = obs;
+                _lastSuccessfulVerifyAt = obs is VerifyObservationState.Fresh or VerifyObservationState.Delayed ? now : null;
+            }
+            else
+            {
+                if (VerifyQueue.IsExplicitlyConfigured(snapshot.VerifyOverview))
+                    _verifyConfiguredConfirmed = true;
+                _lastGoodSlotRegistry = VerifySlotRegistry.Merge(VerifySlotRegistry.Empty, null, snapshot.Projects);
+                _verifyObservation = VerifyObservationState.Unavailable;
+            }
+            return;
+        }
+
+        if (_negotiatedInstanceId.Length == 0) _negotiatedInstanceId = snapshot.InstanceId;
+        if (_verifyInstanceId.Length == 0) _verifyInstanceId = snapshot.InstanceId;
+
+        var outcome = snapshot.EffectiveVerifyOutcome;
+        if (outcome == VerifyFetchOutcome.Ok || VerifyQueue.IsExplicitlyConfigured(snapshot.VerifyOverview))
+            _verifyConfiguredConfirmed = true;
+
+        // Capability negotiation is strictly monotonic once configured v5 is confirmed on this monitor instance.
+        if (snapshot.SupportsVerifyOverview)
+        {
+            if (outcome == VerifyFetchOutcome.NotConfigured && !_verifyConfiguredConfirmed)
+            {
+                _verifySupport = VerifySupportState.Legacy;
+                _verifyObservation = VerifyObservationState.Unavailable;
+                _lastGoodVerifyOverview = null;
+                _lastGoodVerifyModel = null;
+                _lastGoodSlotRegistry = VerifySlotRegistry.Empty;
+                return;
+            }
+            _verifySupport = VerifySupportState.Supported;
+        }
+        else if (_verifySupport != VerifySupportState.Supported)
+        {
+            _verifySupport = VerifySupportState.Legacy;
+        }
+
+        if (_verifySupport != VerifySupportState.Supported)
+        {
+            _verifyObservation = VerifyObservationState.Unavailable;
+            _lastGoodVerifyOverview = null;
+            _lastGoodVerifyModel = null;
+            _lastGoodSlotRegistry = VerifySlotRegistry.Empty;
+            return;
+        }
+
+        // Always absorb explicit project-catalog slot identities even while overview is temporarily unavailable.
+        _lastGoodSlotRegistry = VerifySlotRegistry.Merge(_lastGoodSlotRegistry, null, snapshot.Projects);
+
+        if (outcome == VerifyFetchOutcome.Ok && snapshot.VerifyOverview is { } overview)
+        {
+            var obs = VerifyQueue.EvaluateObservation(overview, now);
+            _lastGoodVerifyOverview = overview;
+            _lastGoodSlotRegistry = VerifySlotRegistry.Merge(_lastGoodSlotRegistry, overview, snapshot.Projects);
+            _lastGoodVerifyModel = RouterVerifyOverviewModel.Parse(overview, now, allowStale: true);
+            _verifyObservation = obs;
+            if (obs is VerifyObservationState.Fresh or VerifyObservationState.Delayed)
+                _lastSuccessfulVerifyAt = now;
+        }
+        else if (_lastGoodVerifyModel is not null)
+        {
+            // Configured v5 encountering transient failure, corrupt/incomplete structure, or sudden configured=false:
+            // retain last confirmed board and slot ownership in read-only unavailable state.
+            _verifyObservation = VerifyObservationState.Unavailable;
+        }
+        else
+        {
+            _verifyObservation = snapshot.VerifyOverview is null
+                ? VerifyObservationState.Loading
+                : VerifyObservationState.Unavailable;
+        }
+    }
+
+    private void PrepareInstanceSwitch()
+    {
+        CancelPageReads();
+        _queueReady = false;
+        _queueOffset = _historyOffset = _queueTotal = _historyTotal = 0;
+        _queueHeading.Text = "排队";
+        _historySummary.Text = "";
+        _historySummary.Visible = true;
+        _queuePage.Text = _historyPage.Text = "";
+        _queue.EmptyTitle = "正在同步新实例队列…";
+        _history.EmptyTitle = "正在同步新实例历史…";
+        _queue.Rows.Clear();
+        _history.Rows.Clear();
+        ClearHistoryMetrics();
+        _displayedHistoryKey = null;
+        _historyReadAt = _historyAttemptAt = default;
+        _historySignature = "";
+        _historySnapshotVersion = "";
+        _historyLagging = false;
+        _historyBuffer.Clear();
+        _overviewQueue = null;
+        if (_historyScope == RouterHistoryRangeKind.Day)
+        {
+            _historyScope = RouterHistoryRangeKind.Today;
+            _customHistoryDay = "all";
+            SyncHistoryScopeButtons();
+        }
+        RemoveDynamicMissingCliFilter();
+        SyncBodyLayout();
+    }
+
+    private void RemoveDynamicMissingCliFilter()
+    {
+        for (var i = _kind.Items.Count - 1; i >= 0; i--)
+        {
+            if (_kind.Items[i] is Choice choice && choice.Key == "script_no_cli")
+            {
+                var wasSelected = Equals(_kind.SelectedItem, choice);
+                _kind.Items.RemoveAt(i);
+                if (wasSelected && _kind.Items.Count > 0) _kind.SelectedIndex = 0;
+            }
+        }
+    }
+
     internal void ApplySnapshot(RouterSnapshot snapshot)
     {
-        if (_snapshot is { } previous && previous.InstanceId != snapshot.InstanceId) ResetPages(clearHistoryCache: true);
-        var now = DateTimeOffset.UtcNow;
+        // Compare against the persistent negotiated instance ID so hidden project resets (_snapshot = null)
+        // can never bypass instance-switch detection and leak prior v5 state into a new/Legacy monitor.
+        var instanceChanged = _negotiatedInstanceId.Length > 0
+            && !string.Equals(_negotiatedInstanceId, snapshot.InstanceId, StringComparison.Ordinal);
+        if (instanceChanged) PrepareInstanceSwitch();
+        var now = NowUtc();
         if (_overviewQueue is { } queue && !VerifyQueue.CanReuse(queue.Snapshot, snapshot, now))
             _overviewQueue = null;
-        var sameObservation = _sharedWorkspace && _available && _snapshot is { } shown
+        var sameObservation = !instanceChanged && _sharedWorkspace && _available && _snapshot is { } shown
             && shown.InstanceId == snapshot.InstanceId && shown.ReceivedAt == snapshot.ReceivedAt
             && VerifyQueue.CanReuse(shown, snapshot, now) && shown.ProjectKey != snapshot.ProjectKey;
         _snapshot = snapshot;
@@ -88,20 +286,25 @@ internal sealed partial class RouterMonitorForm
         if (_notice.Text == _viewFailureNotice) _notice.Text = "";
         _viewFailureNotice = "";
 
-        var fresh = snapshot.IsFresh(DateTimeOffset.UtcNow);
-        if (sameObservation && fresh)
+        UpdateVerifyState(snapshot, now, instanceChanged);
+
+        var directFresh = snapshot.IsFresh(now);
+        if (sameObservation && directFresh)
         {
             SyncProjectSelection(snapshot);
             SyncBodyLayout();
-            ShowFreshness(snapshot, fresh);
+            ShowFreshness(snapshot, directFresh);
+            UpdateControls();
             return;
         }
-        var tone = fresh ? RouterJson.Text(snapshot.View, "tone") : "warning";
 
-        var verifyModel = RouterVerifyOverviewModel.Parse(fresh ? snapshot.VerifyOverview : null);
-        var brandTone = fresh && snapshot.ForProject(RouterMonitorClient.AllProjects) is { } overview
+        // Verify observation freshness is completely independent of Direct Core's 10s snapshot window.
+        var verifyModel = ResolveVerifyBoardModel();
+        var tone = directFresh ? RouterJson.Text(snapshot.View, "tone") : "warning";
+        var brandTone = directFresh && snapshot.ForProject(RouterMonitorClient.AllProjects) is { } overview
             ? RouterJson.Text(overview.View, "tone") : tone;
-        if (fresh && brandTone is "" or "idle" && verifyModel.Available)
+        if (directFresh && brandTone is "" or "idle" && verifyModel.Available
+            && _verifyObservation is VerifyObservationState.Fresh or VerifyObservationState.Delayed)
         {
             if (verifyModel.Blocked > 0 || verifyModel.Slots.Any(s => s.State == "dirty_blocked"))
                 brandTone = "negative";
@@ -119,29 +322,67 @@ internal sealed partial class RouterMonitorForm
             _ => "idle",
         };
 
-        if (!_sharedWorkspace) ApplyDetailsCurrentTask(snapshot, fresh);
+        if (!_sharedWorkspace) ApplyDetailsCurrentTask(snapshot, directFresh);
         if (_sharedWorkspace || snapshot.ProjectKey == RouterMonitorClient.AllProjects)
         {
-            ApplyOverviewSections(snapshot.ForProject(RouterMonitorClient.AllProjects) ?? snapshot, fresh, verifyModel);
+            ApplyOverviewSections(snapshot.ForProject(RouterMonitorClient.AllProjects) ?? snapshot, directFresh, verifyModel);
         }
         else
         {
+            // Single-project mode hides the overview section visually without destroying retained Verify observations.
             _primaryProjectKey = "";
             _primaryView = default;
-            _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
+            _verifyBoard.Update(verifyModel);
             SyncProjectPicker(snapshot);
         }
 
         SyncBodyLayout();
-        ShowFreshness(snapshot, fresh);
+        ShowFreshness(snapshot, directFresh);
         UpdateControls();
     }
 
-    private void ShowFreshness(RouterSnapshot snapshot, bool fresh)
+    private void ShowFreshness(RouterSnapshot snapshot, bool directFresh)
     {
-        _freshness.Visible = _details || !fresh;
-        _freshness.Text = fresh ? "更新于 " + snapshot.ReceivedAt.ToLocalTime().ToString("HH:mm:ss") : "数据过期 · 状态未确认";
-        _freshness.ForeColor = fresh ? UiTokens.Muted : UiTokens.Negative;
+        var verifyDegraded = _verifySupport == VerifySupportState.Supported
+            && _verifyObservation != VerifyObservationState.Fresh;
+        _freshness.Visible = _details || !directFresh || verifyDegraded || _instanceSyncPending;
+
+        if (_instanceSyncPending)
+        {
+            _freshness.Text = "实例切换 · 同步中";
+            _freshness.ForeColor = UiTokens.Warning;
+            return;
+        }
+        if (!directFresh)
+        {
+            _freshness.Text = "数据过期 · 状态未确认";
+            _freshness.ForeColor = UiTokens.Negative;
+            return;
+        }
+        if (_verifySupport == VerifySupportState.Supported)
+        {
+            switch (_verifyObservation)
+            {
+                case VerifyObservationState.Stale:
+                    _freshness.Text = "验证池过期 · 只读";
+                    _freshness.ForeColor = UiTokens.Negative;
+                    return;
+                case VerifyObservationState.Unavailable:
+                    _freshness.Text = "验证池暂不可用 · 保留上次状态";
+                    _freshness.ForeColor = UiTokens.Warning;
+                    return;
+                case VerifyObservationState.Delayed:
+                    _freshness.Text = "验证池更新延迟";
+                    _freshness.ForeColor = UiTokens.Warning;
+                    return;
+                case VerifyObservationState.Loading:
+                    _freshness.Text = "验证池同步中…";
+                    _freshness.ForeColor = UiTokens.Muted;
+                    return;
+            }
+        }
+        _freshness.Text = "更新于 " + snapshot.ReceivedAt.ToLocalTime().ToString("HH:mm:ss");
+        _freshness.ForeColor = UiTokens.Muted;
     }
 
     internal void ApplyUnavailable(string message)
@@ -156,19 +397,35 @@ internal sealed partial class RouterMonitorForm
         _freshness.ForeColor = localQueueUnavailable || timedOut ? UiTokens.Warning : UiTokens.Negative;
         _primaryHeadline.Text = "状态未确认"; _primaryHeadline.Accent = RouterVisualPalette.State("warning");
         if (_snapshot is { } snapshot) ApplyDetailsCurrentTask(snapshot, fresh: false);
-        _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
-        if (!_queueReady)
+        if (HasRetainedVerifyView)
         {
-            _queue.EmptyTitle = "等待连接";
-            _queue.Invalidate();
+            // Keep the last confirmed v5 layout and slot ownership intact as read-only during transient outages.
+            _verifyObservation = VerifyObservationState.Unavailable;
+            _verifyBoard.Update(ResolveVerifyBoardModel());
+            if (_queueReady && _queue.RowCount > 0)
+            {
+                _queueVerifyStale = true;
+                if (!_queueHeading.Text.Contains("状态未确认", StringComparison.Ordinal)
+                    && !_queueHeading.Text.Contains("已过期", StringComparison.Ordinal))
+                    _queueHeading.Text += " · 状态未确认";
+            }
         }
-        if (_historyReadAt == default)
+        else
         {
-            _history.EmptyTitle = "等待连接";
-            _history.Invalidate();
+            _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
+            if (!_queueReady)
+            {
+                _queue.EmptyTitle = "等待连接";
+                _queue.Invalidate();
+            }
+            if (_historyReadAt == default)
+            {
+                _history.EmptyTitle = "等待连接";
+                _history.Invalidate();
+            }
+            _active.Visible = _primarySingle.Visible = _primaryDetail.Visible = false;
+            _primaryLogicalHeight = 56;
         }
-        _active.Visible = _primarySingle.Visible = _primaryDetail.Visible = false;
-        _primaryLogicalHeight = 56;
         _notice.Text = _viewFailureNotice = message;
         SyncBodyLayout();
         FitPanel();
@@ -196,7 +453,7 @@ internal sealed partial class RouterMonitorForm
         request.Cancel();
         if (!IsDisposed && !Disposing)
         {
-            if (_snapshot is { } current) ShowFreshness(current, _available && current.IsFresh(DateTimeOffset.UtcNow));
+            if (_snapshot is { } current) ShowFreshness(current, _available && current.IsFresh(NowUtc()));
             UpdateControls();
         }
     }
@@ -282,7 +539,7 @@ internal sealed partial class RouterMonitorForm
 
     private async Task<ProjectPage> LoadProjectAsync(string key, CancellationToken token)
     {
-        var now = DateTimeOffset.UtcNow;
+        var now = NowUtc();
         var next = _sharedWorkspace && _available && _snapshot is { } last && last.IsFresh(now)
             && now - last.ReceivedAt < TimeSpan.FromMilliseconds(_timer.Interval) ? last.ForProject(key) : null;
         next ??= await ReadSnapshotAsync(key, token);
@@ -291,9 +548,13 @@ internal sealed partial class RouterMonitorForm
 
         var query = CurrentHistoryQuery(next);
         var limit = _inlineQueue && next.QueuedCount > 0 ? QueuePreviewRows : PageRows(_queue);
+        var fallbackVerify = _verifySupport == VerifySupportState.Supported && next.InstanceId == _verifyInstanceId
+            ? _lastGoodVerifyOverview
+            : null;
         var queue = key == RouterMonitorClient.AllProjects && _overviewQueue is { } cached && cached.Limit == limit
-            && VerifyQueue.CanReuse(cached.Snapshot, next, DateTimeOffset.UtcNow)
-            ? Task.FromResult(cached.Page) : _client.WaitingPageAsync(next, 0, token, limit);
+            && VerifyQueue.CanReuse(cached.Snapshot, next, NowUtc())
+            ? Task.FromResult(cached.Page)
+            : _client.WaitingPageAsync(next, 0, token, limit, _lastGoodSlotRegistry, fallbackVerify);
         var signature = ComputeHistorySignature(next);
         var hasSlice = TryFirstHistory(query, signature, out var history);
         var window = _details ? RouterHistoryBuffer.Capacity : MaxPageRows;
@@ -301,29 +562,36 @@ internal sealed partial class RouterMonitorForm
         if (read is not null) await Task.WhenAll(queue, read);
         var page = await queue;
         token.ThrowIfCancellationRequested();
-        // History can finish after the Verify snapshot expired. Re-read the
-        // Editor slice without the stale prefix before changing projects.
-        if (RouterJson.Integer(page, "verifyWaiting") > 0 && !VerifyQueue.Available(next.VerifyOverview, DateTimeOffset.UtcNow))
-            page = await _client.WaitingPageAsync(next, 0, token, limit);
         var items = QueueItems(page, limit);
         if (read is not null)
         {
-            _historyBuffer.Store(query.Key, await read, window, signature, query.DaysKey);
+            var loadedHistory = await read;
+            var actualSig = ComputeReturnedHistorySignature(next, loadedHistory, out _);
+            _historyBuffer.Store(query.Key, loadedHistory, window, actualSig, query.DaysKey);
             if (!_historyBuffer.TryRead(query.Key, 0, MaxPageRows, out history))
                 throw new InvalidDataException("Missing first page.");
         }
         return new(next, query, page, items, limit, history!);
     }
 
-    private bool TryFirstHistory(HistoryQuery query, string signature, out RouterHistorySlice? history) =>
-        _historyBuffer.TryRead(query.Key, 0, MaxPageRows, out history) && history is not null
-        && DateTimeOffset.UtcNow - history.CapturedAt < HistoryRefreshInterval && history.Signature == signature;
+    private bool TryFirstHistory(HistoryQuery query, string signature, out RouterHistorySlice? history)
+    {
+        if (!_historyBuffer.TryRead(query.Key, 0, MaxPageRows, out history) || history is null
+            || NowUtc() - history.CapturedAt >= HistoryRefreshInterval
+            || history.VerifyStale)
+            return false;
+        if (_historySnapshotVersion.Length > 0 && history.VerifySnapshotVersion.Length > 0
+            && !string.Equals(history.VerifySnapshotVersion, _historySnapshotVersion, StringComparison.Ordinal))
+            return false;
+        return history.Signature == signature
+            || (_historySnapshotVersion.Length > 0 && history.Signature == $"{signature}|snap:{_historySnapshotVersion}");
+    }
 
     private bool TryRestoreOverview()
     {
         if (!_sharedWorkspace || !_available || !_queueReady || _historyDeferredWhileHidden
             || _overviewQueue is not { } cached || _snapshot is null
-            || !VerifyQueue.CanReuse(cached.Snapshot, _snapshot, DateTimeOffset.UtcNow)) return false;
+            || !VerifyQueue.CanReuse(cached.Snapshot, _snapshot, NowUtc())) return false;
         var query = CurrentHistoryQuery(cached.Snapshot);
         if (!TryFirstHistory(query, ComputeHistorySignature(cached.Snapshot), out var history)) return false;
         ApplyProject(new(cached.Snapshot, query, cached.Page, QueueItems(cached.Page, cached.Limit), cached.Limit, history!));
@@ -340,7 +608,7 @@ internal sealed partial class RouterMonitorForm
         _queueTotal = RouterJson.Integer(page.Queue, "total");
         _queueReady = true;
         _historyDeferredWhileHidden = false;
-        _historyAttemptAt = DateTimeOffset.UtcNow;
+        _historyAttemptAt = NowUtc();
         ApplySnapshot(next);
         ApplyQueuePage(page.Queue, page.Items, "");
         _historyPageSize = MaxPageRows;
@@ -399,25 +667,19 @@ internal sealed partial class RouterMonitorForm
         SyncBodyLayout();
         _displayedHistoryKey = null;
         _historyReadAt = _historyAttemptAt = default; _historySignature = "";
+        _historySnapshotVersion = "";
+        _historyLagging = false;
         if (clearHistoryCache)
         {
             _historyBuffer.Clear();
             _overviewQueue = null;
-            for (var i = _kind.Items.Count - 1; i >= 0; i--)
-            {
-                if (_kind.Items[i] is Choice choice && choice.Key == "script_no_cli")
-                {
-                    var wasSelected = Equals(_kind.SelectedItem, choice);
-                    _kind.Items.RemoveAt(i);
-                    if (wasSelected && _kind.Items.Count > 0) _kind.SelectedIndex = 0;
-                }
-            }
+            _lastGoodQueuePage = null;
+            RemoveDynamicMissingCliFilter();
         }
     }
 
-    private static string ComputeHistorySignature(RouterSnapshot snapshot, string? projectKey = null)
+    private string ComputeHistorySignaturePrefix(RouterSnapshot snapshot, string project, out JsonElement? verifyOverview)
     {
-        var project = projectKey ?? snapshot.ProjectKey;
         var view = project == snapshot.ProjectKey ? snapshot.View : snapshot.ProjectViews.GetValueOrDefault(project);
         var recorded = 0;
         var pending = 0;
@@ -427,8 +689,52 @@ internal sealed partial class RouterMonitorForm
             recorded += RouterJson.Integer(row, "recorded");
             pending += RouterJson.Integer(row, "pending");
         }
-        var verifySignature = VerifyHistory.Signature(snapshot.VerifyOverview, DateTimeOffset.UtcNow);
-        return $"{snapshot.InstanceId}|{project}|{recorded}|{pending}|{RouterJson.Text(view, "requestId")}|{verifySignature}";
+        verifyOverview = VerifyQueue.HasValidStructure(snapshot.VerifyOverview)
+            ? snapshot.VerifyOverview
+            : (snapshot.InstanceId == _verifyInstanceId ? _lastGoodVerifyOverview : null);
+        var effectiveDirectOnly = _verifySupport == VerifySupportState.Legacy
+            && !_verifyConfiguredConfirmed
+            && snapshot.EffectiveVerifyOutcome == VerifyFetchOutcome.NotConfigured;
+        var sourceKind = effectiveDirectOnly ? "d"
+            : snapshot.SupportsVerifyHistory ? "vh"
+            : snapshot.SupportsVerifyOverview ? "vo"
+            : "d";
+        var scope = VerifyHistory.ResolveScope(snapshot, project, _lastGoodSlotRegistry).ToQueryValue();
+        return $"{snapshot.InstanceId}|{project}|{sourceKind}|{scope}|{recorded}|{pending}|{RouterJson.Text(view, "requestId")}|";
+    }
+
+    private string ComputeHistorySignature(RouterSnapshot snapshot, string? projectKey = null)
+    {
+        var project = projectKey ?? snapshot.ProjectKey;
+        var prefix = ComputeHistorySignaturePrefix(snapshot, project, out var verifyOverview);
+        var verifySignature = VerifyHistory.Signature(verifyOverview, NowUtc());
+        return prefix + verifySignature;
+    }
+
+    // Bind cached history entries to the actual returned Verify response revision/stale status
+    // rather than stamping them with the request-time overview historyRevision.
+    private string ComputeReturnedHistorySignature(RouterSnapshot snapshot, JsonElement page, out bool lagging) =>
+        ComputeReturnedHistorySignature(snapshot, page, projectKey: null, out lagging);
+
+    private string ComputeReturnedHistorySignature(RouterSnapshot snapshot, JsonElement page, string? projectKey, out bool lagging)
+    {
+        var project = projectKey ?? snapshot.ProjectKey;
+        var prefix = ComputeHistorySignaturePrefix(snapshot, project, out var verifyOverview);
+        var overviewRev = verifyOverview is { ValueKind: JsonValueKind.Object } ov
+            ? VerifyHistory.ReadRevision(ov, "historyRevision")
+            : "";
+        var actualRev = RouterJson.Text(page, "verifyRevision");
+        var actualSnap = RouterJson.Text(page, "verifySnapshotVersion");
+        var actualStale = RouterJson.Boolean(page, "verifyStale");
+        lagging = actualStale
+            || (overviewRev.Length > 0 && actualRev.Length > 0 && !string.Equals(actualRev, overviewRev, StringComparison.Ordinal));
+
+        var verifySegment = actualRev.Length > 0
+            ? "rev:" + actualRev
+            : VerifyHistory.Signature(verifyOverview, NowUtc());
+        if (actualSnap.Length > 0) verifySegment += "|snap:" + actualSnap;
+        if (actualStale) verifySegment += "|stale";
+        return prefix + verifySegment;
     }
 
     internal async Task RefreshViewAsync(bool forceHistory = false, bool backgroundWarm = false)
@@ -480,16 +786,20 @@ internal sealed partial class RouterMonitorForm
         }
         if (!_available || _snapshot is null) return;
 
-        var now = DateTimeOffset.UtcNow;
+        var now = NowUtc();
         var historyIdle = _historyLoad is not { IsCompleted: false };
-        var signatureChanged = _historySignature != ComputeHistorySignature(_snapshot);
+        var expectedSignature = ComputeHistorySignature(_snapshot);
+        var signatureChanged = _historySignature != expectedSignature
+            && !(_historySnapshotVersion.Length > 0 && _historySignature == $"{expectedSignature}|snap:{_historySnapshotVersion}");
         if (backgroundWarm && _historyReadAt != default && signatureChanged)
             _historyDeferredWhileHidden = true;
 
+        var lagRetryDue = _historyLagging && now - _historyAttemptAt >= HistoryLagRetryInterval;
         var historyDue = backgroundWarm
             ? historyIdle && _historyOffset == 0 && _historyReadAt == default
             : historyIdle && _historyOffset == 0 && (_historyReadAt == default
                 || !InteractionOpen && ((_historyDeferredWhileHidden && signatureChanged)
+                    || lagRetryDue
                     || (now - _historyAttemptAt >= HistoryRetryInterval
                         && (now - _historyReadAt >= HistoryRefreshInterval || signatureChanged))));
         if (!backgroundWarm && historyDue) _historyDeferredWhileHidden = false;
@@ -547,9 +857,25 @@ internal sealed partial class RouterMonitorForm
         {
             SyncBodyLayout();
             _queuePageSize = _inlineQueue ? QueuePreviewRows : PageRows(_queue);
+            var verifyUnconfirmed = _verifySupport == VerifySupportState.Supported
+                && _verifyObservation is VerifyObservationState.Stale or VerifyObservationState.Unavailable;
+            if (verifyUnconfirmed && !userInitiated && _queueReady
+                && _lastGoodQueuePage is { } retained
+                && retained.InstanceId == sourceSnapshot.InstanceId
+                && retained.ProjectKey == project
+                && retained.HasVerifyPrefix)
+            {
+                // Preserve the last complete merged queue page and mark it stale instead of overwriting with a Direct-only slice.
+                MarkRetainedQueueStale();
+                return;
+            }
+
             for (var attempt = 0; attempt < 3; attempt++)
             {
-                var load = _client.WaitingPageAsync(sourceSnapshot, _queueOffset, token, _queuePageSize);
+                var fallbackVerify = _verifySupport == VerifySupportState.Supported && sourceSnapshot.InstanceId == _verifyInstanceId
+                    ? _lastGoodVerifyOverview
+                    : null;
+                var load = _client.WaitingPageAsync(sourceSnapshot, _queueOffset, token, _queuePageSize, _lastGoodSlotRegistry, fallbackVerify);
                 if (!load.IsCompleted && _pinned && _details && project != RouterMonitorClient.AllProjects
                     && _queue.SelectedRows.Count > 0 && (userInitiated || await StillReadingAsync(load, token))
                     && !IsDisposed && queueGeneration == _queueGeneration)
@@ -558,21 +884,47 @@ internal sealed partial class RouterMonitorForm
                 if (generation != _generation || queueGeneration != _queueGeneration || IsDisposed) return;
                 if (_queueOffset > 0 && _queueOffset >= RouterJson.Integer(page, "total"))
                 {
-                    page = await _client.WaitingPageAsync(sourceSnapshot, 0, token, _queuePageSize);
+                    page = await _client.WaitingPageAsync(sourceSnapshot, 0, token, _queuePageSize, _lastGoodSlotRegistry, fallbackVerify);
                     if (generation != _generation || queueGeneration != _queueGeneration || IsDisposed) return;
                 }
                 if (!_available || _snapshot is null || _snapshot.ProjectKey != project) return;
-                if (!VerifyQueue.SamePayload(sourceSnapshot.VerifyOverview, _snapshot.VerifyOverview)
-                    || (RouterJson.Integer(page, "verifyWaiting") > 0
-                        && !VerifyQueue.Available(_snapshot.VerifyOverview, DateTimeOffset.UtcNow)))
+
+                if (_verifySupport == VerifySupportState.Supported)
                 {
-                    sourceSnapshot = _snapshot;
-                    continue;
+                    var currentVerifyState = _verifyObservation;
+                    if (currentVerifyState is VerifyObservationState.Stale or VerifyObservationState.Unavailable)
+                    {
+                        if (_lastGoodQueuePage is { } prev
+                            && prev.InstanceId == _snapshot.InstanceId
+                            && prev.ProjectKey == project
+                            && prev.HasVerifyPrefix
+                            && RouterJson.Integer(page, "verifyWaiting") == 0)
+                        {
+                            // Never overwrite a complete merged Verify queue page with a Direct-only slice when Verify becomes unavailable.
+                            MarkRetainedQueueStale();
+                            return;
+                        }
+                        ApplyQueuePage(page, QueueItems(page, _queuePageSize), Selected(_queue), forceVerifyStale: true);
+                        return;
+                    }
+
+                    if (!VerifyQueue.SamePayload(sourceSnapshot.VerifyOverview, _snapshot.VerifyOverview, NowUtc()))
+                    {
+                        sourceSnapshot = _snapshot;
+                        continue;
+                    }
                 }
                 ApplyQueuePage(page, QueueItems(page, _queuePageSize), Selected(_queue));
                 return;
             }
-            InvalidateWaitingPage();
+            if (_queueReady && _queue.RowCount > 0)
+            {
+                _queueHeading.Text = "排队 · 更新中";
+            }
+            else
+            {
+                InvalidateWaitingPage();
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception e) when (Expected(e))
@@ -589,6 +941,18 @@ internal sealed partial class RouterMonitorForm
         finally { if (queueGeneration == _queueGeneration) { _queueLoading = false; if (!IsDisposed) UpdateControls(); } }
     }
 
+    private void MarkRetainedQueueStale()
+    {
+        _queueVerifyStale = true;
+        var suffix = _verifyObservation == VerifyObservationState.Stale ? " · 已过期" : " · 状态未确认";
+        if (!_queueHeading.Text.Contains("已过期", StringComparison.Ordinal)
+            && !_queueHeading.Text.Contains("状态未确认", StringComparison.Ordinal))
+        {
+            _queueHeading.Text += suffix;
+        }
+        UpdateControls();
+    }
+
     private static JsonElement[] QueueItems(JsonElement page, int limit)
     {
         var items = RouterJson.Rows(page, "items").ToArray();
@@ -601,6 +965,7 @@ internal sealed partial class RouterMonitorForm
     {
         _overviewQueue = null;
         _queueReady = false;
+        _queueVerifyStale = false;
         _queueTotal = 0;
         _queueHeading.Text = "排队 · 待刷新";
         _queuePage.Text = "";
@@ -614,15 +979,13 @@ internal sealed partial class RouterMonitorForm
         UpdateControls();
     }
 
-    private void ApplyQueuePage(JsonElement page, JsonElement[] items, string selected)
+    private void ApplyQueuePage(JsonElement page, JsonElement[] items, string selected, bool forceVerifyStale = false)
     {
-        if (RouterJson.Integer(page, "verifyWaiting") > 0 &&
-            !VerifyQueue.Available(_snapshot?.VerifyOverview, DateTimeOffset.UtcNow))
-        {
-            InvalidateWaitingPage();
-            if (!_queueLoading && _available && !Switching) _ = RefreshQueueAsync();
-            return;
-        }
+        var verifyStale = forceVerifyStale
+            || RouterJson.Boolean(page, "verifyStale")
+            || (_verifySupport == VerifySupportState.Supported
+                && _verifyObservation is VerifyObservationState.Stale or VerifyObservationState.Unavailable);
+
         _applyingQueue = true;
         try
         {
@@ -641,18 +1004,33 @@ internal sealed partial class RouterMonitorForm
             });
         }
         finally { _applyingQueue = false; }
+
         _queueOffset = RouterJson.Integer(page, "offset");
-        if (_queueOffset == 0 && _snapshot is { ProjectKey: RouterMonitorClient.AllProjects } overview)
-            _overviewQueue = (overview, page, _queuePageSize);
         _queueTotal = RouterJson.Integer(page, "total");
         _queueReady = true;
+        _queueVerifyStale = verifyStale;
+        if (_instanceSyncPending && _snapshot is not null && _snapshot.InstanceId == _verifyInstanceId)
+            _instanceSyncPending = false;
+
         var waiting = RouterJson.Integer(page, "verifyWaiting");
+        if (!verifyStale && _snapshot is { } currentSnapshot)
+        {
+            _lastGoodQueuePage = (currentSnapshot.InstanceId, currentSnapshot.ProjectKey, page, items, _queuePageSize, waiting > 0);
+            if (_queueOffset == 0 && currentSnapshot.ProjectKey == RouterMonitorClient.AllProjects)
+                _overviewQueue = (currentSnapshot, page, _queuePageSize);
+        }
+
         _queue.Columns["source"]!.HeaderText = waiting == 0 ? "来源" : waiting == _queueTotal ? "等待原因" : "来源 / 等待原因";
-        _queueHeading.Text = waiting > 0 && waiting == _queueTotal ? $"等待分槽  ·  {waiting:N0}"
+        var baseHeading = waiting > 0 && waiting == _queueTotal ? $"等待分槽  ·  {waiting:N0}"
             : waiting > 0 ? $"排队 {_queueTotal:N0} · 待分槽 {waiting:N0}"
             : _queueTotal == 0 ? "排队" : $"排队  ·  {_queueTotal:N0}";
-        var emptyText = _snapshot is { SupportsVerifyOverview: true } current
-            && !VerifyQueue.Available(current.VerifyOverview, DateTimeOffset.UtcNow) ? "验证池状态未确认" : "暂无排队任务";
+        _queueHeading.Text = verifyStale
+            ? baseHeading + (_verifyObservation == VerifyObservationState.Stale ? " · 已过期" : " · 状态未确认")
+            : baseHeading;
+        var emptyText = _verifySupport == VerifySupportState.Supported
+            && _verifyObservation is VerifyObservationState.Stale or VerifyObservationState.Unavailable or VerifyObservationState.Loading
+            ? "验证池状态未确认"
+            : "暂无排队任务";
         _queueEmpty.Text = emptyText;
         if (_queue.EmptyTitle != emptyText)
         {
@@ -661,6 +1039,7 @@ internal sealed partial class RouterMonitorForm
         }
         SyncBodyLayout();
         _queuePage.Text = PageLabel(_queueOffset, _queueTotal, _queuePageSize);
+        UpdateControls();
     }
 
     internal async Task HistoryAsync(bool forceRefresh = false, bool backgroundWarm = false)
@@ -675,7 +1054,12 @@ internal sealed partial class RouterMonitorForm
         {
             SyncBodyLayout();
             _historyPageSize = PageRows(_history);
-            if (forceRefresh || !_historyBuffer.TryRead(key, offset, _historyPageSize, out _))
+            var hasCached = !forceRefresh && _historyBuffer.TryRead(key, offset, _historyPageSize, out var cachedSlice)
+                && cachedSlice is not null
+                && !cachedSlice.VerifyStale
+                && (_historySnapshotVersion.Length == 0 || cachedSlice.VerifySnapshotVersion.Length == 0
+                    || string.Equals(cachedSlice.VerifySnapshotVersion, _historySnapshotVersion, StringComparison.Ordinal));
+            if (!hasCached)
             {
                 if (!forceRefresh && _historyBuffer.TryReadDays(daysScopeKey, out var cachedDays))
                 {
@@ -713,7 +1097,7 @@ internal sealed partial class RouterMonitorForm
                         _historyLoadKey = key; _historyLoadOffset = 0;
                         _historyLoadLimit = RouterHistoryBuffer.Capacity;
                         _prefetchKey = "";
-                        _historyAttemptAt = DateTimeOffset.UtcNow;
+                        _historyAttemptAt = NowUtc();
                     }
                     else
                     {
@@ -723,13 +1107,18 @@ internal sealed partial class RouterMonitorForm
                         _historyLoadKey = key; _historyLoadOffset = offset;
                         _historyLoadLimit = backgroundWarm && project == RouterMonitorClient.AllProjects
                             ? Math.Max(MaxPageRows, 2 * _historyPageSize) : RouterHistoryBuffer.Capacity;
-                        _historyAttemptAt = DateTimeOffset.UtcNow;
+                        _historyAttemptAt = NowUtc();
                         _historyLoad = ReadHistoryWindowAsync(snapshot, request, offset, _historyLoadLimit, _historyRequest.Token);
                     }
                 }
                 var page = await _historyLoad;
                 if (generation != _generation || historyGeneration != _historyGeneration || IsDisposed) return;
-                _historyBuffer.Store(key, page, _historyLoadLimit, ComputeHistorySignature(snapshot), daysScopeKey);
+                var actualSignature = ComputeReturnedHistorySignature(snapshot, page, out _);
+                var returnedSnap = RouterJson.Text(page, "verifySnapshotVersion");
+                if (returnedSnap.Length > 0 && _historySnapshotVersion.Length > 0
+                    && !string.Equals(returnedSnap, _historySnapshotVersion, StringComparison.Ordinal))
+                    _historyBuffer.Clear();
+                _historyBuffer.Store(key, page, _historyLoadLimit, actualSignature, daysScopeKey);
                 offset = Math.Max(RouterJson.Integer(page, "offset"), Math.Min(offset, RouterJson.Integer(page, "total")));
             }
             if (generation != _generation || historyGeneration != _historyGeneration || IsDisposed) return;
@@ -779,9 +1168,12 @@ internal sealed partial class RouterMonitorForm
     private void ApplyHistorySlice(RouterSnapshot snapshot, HistoryQuery request, RouterHistorySlice slice, string selectedHistory)
     {
         var (project, kind, outcome, day, query, today, key, _) = request;
-        _historySignature = slice.Signature;
         var metadata = slice.Metadata; var total = slice.Total; _historyOffset = slice.Offset;
         _historyTotal = total;
+        var actualSignature = ComputeReturnedHistorySignature(snapshot, metadata, out var historyLagging);
+        _historySignature = actualSignature;
+        _historySnapshotVersion = slice.VerifySnapshotVersion;
+        _historyLagging = historyLagging;
         var dayChoices = new List<(string Key, string Text)> { ("all", "全部日期") };
         var seenDays = new HashSet<string>(StringComparer.Ordinal);
         foreach (var d in RouterJson.Rows(metadata, "days"))
@@ -806,8 +1198,10 @@ internal sealed partial class RouterMonitorForm
             : "Router 未提供结果分项统计";
         if (groupLines.Length > 0) statistics += Environment.NewLine + groupLines;
         _historySummary.Visible = true;
-        _historySummary.ForeColor = UiTokens.Muted;
-        _historySummary.Text = outcome != "failed" && failed > 0 ? $"{total:N0} 条  ·  {failed:N0} 失败" : $"{total:N0} 条";
+        var historyStale = _historyLagging || RouterJson.Boolean(metadata, "verifyStale");
+        _historySummary.ForeColor = historyStale ? UiTokens.Warning : UiTokens.Muted;
+        var summaryBase = outcome != "failed" && failed > 0 ? $"{total:N0} 条  ·  {failed:N0} 失败" : $"{total:N0} 条";
+        _historySummary.Text = historyStale ? summaryBase + " · 延迟" : summaryBase;
         var throughput = RouterTaskPresentation.ReconcileScopedTotal(
             RouterTaskPresentation.SummarizeDailyThroughput(
                 RouterJson.Rows(metadata, "days"),
@@ -866,21 +1260,26 @@ internal sealed partial class RouterMonitorForm
 
         CancelPrefetch();
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-        var load = _client.HistoryPageAsync(snapshot, kind, outcome, siblingDay, query, 0, cts.Token, RouterHistoryBuffer.Capacity);
+        var expectedSignature = ComputeHistorySignature(snapshot);
+        var load = _client.HistoryPageAsync(snapshot, kind, outcome, siblingDay, query, 0, cts.Token, RouterHistoryBuffer.Capacity, _lastGoodSlotRegistry, _verifyConfiguredConfirmed);
         _prefetchRequest = cts;
         _prefetchLoad = load;
         _prefetchKey = siblingKey;
-        _ = CompletePrefetchAsync(load, cts, snapshot, siblingKey, daysScopeKey, _generation);
+        _ = CompletePrefetchAsync(load, cts, snapshot.InstanceId, expectedSignature, siblingKey, daysScopeKey, _generation);
     }
 
-    private async Task CompletePrefetchAsync(Task<JsonElement> load, CancellationTokenSource cts, RouterSnapshot snapshot, string siblingKey, string daysScopeKey, int generation)
+    private async Task CompletePrefetchAsync(Task<JsonElement> load, CancellationTokenSource cts, string expectedInstanceId, string expectedSignature, string siblingKey, string daysScopeKey, int generation)
     {
         try
         {
             var page = await load;
-            if (!IsDisposed && generation == _generation && ReferenceEquals(_prefetchLoad, load))
+            if (!IsDisposed && generation == _generation && ReferenceEquals(_prefetchLoad, load)
+                && _snapshot is { } current && current.InstanceId == expectedInstanceId
+                && ComputeHistorySignature(current) == expectedSignature)
             {
-                _historyBuffer.Store(siblingKey, page, signature: ComputeHistorySignature(snapshot), daysKey: daysScopeKey);
+                var actualSignature = ComputeReturnedHistorySignature(current, page, out var lagging);
+                if (!lagging)
+                    _historyBuffer.Store(siblingKey, page, signature: actualSignature, daysKey: daysScopeKey);
             }
         }
         catch (OperationCanceledException) { }
@@ -900,17 +1299,18 @@ internal sealed partial class RouterMonitorForm
         }
     }
 
-    private async Task PrimaryControlAsync(string action)
+    internal async Task PrimaryControlAsync(string action)
     {
         if (_snapshot is null || !RouterJson.IsHex(_primaryProjectKey, 64) || _primaryView.ValueKind != JsonValueKind.Object) return;
         var primaryRecovery = RouterJson.Field(RouterJson.Field(_primaryView, "resourceRecovery"), "primary");
         var targetSnapshot = _snapshot with { ProjectKey = _primaryProjectKey, View = _primaryView };
         await ControlAsync(targetSnapshot, RouterJson.Text(_primaryView, "requestId"),
             action == "stop" ? RouterJson.Text(primaryRecovery, "action") : action,
-            nativeStop: action == "stop" ? RouterJson.Text(primaryRecovery, "nativeStop", "") : null);
+            nativeStop: action == "stop" ? RouterJson.Text(primaryRecovery, "nativeStop", "") : null,
+            isPrimaryOverviewControl: true);
     }
 
-    private async Task CurrentControlAsync(string action)
+    internal async Task CurrentControlAsync(string action)
     {
         if (_snapshot is null) return;
         var primary = RouterJson.Field(RouterJson.Field(_snapshot.View, "resourceRecovery"), "primary");
@@ -919,27 +1319,108 @@ internal sealed partial class RouterMonitorForm
             nativeStop: action == "stop" ? RouterJson.Text(primary, "nativeStop", "") : null);
     }
 
-    private Task QueueControlAsync(string action, int? direction)
+    internal Task QueueControlAsync(string action, int? direction)
     {
-        if (Switching || _queueLoading || _snapshot is null || !_queueReady || _queue.SelectedRows.Count == 0 || _queue.SelectedRows[0].Tag is not JsonElement row) return Task.CompletedTask;
+        if (Switching || _queueLoading || _queueVerifyStale || _instanceSyncPending || IsVerifyObservationStaleOrBlocked
+            || _snapshot is null || !_queueReady || _queue.SelectedRows.Count == 0 || _queue.SelectedRows[0].Tag is not JsonElement row)
+            return Task.CompletedTask;
         if (_project == RouterMonitorClient.AllProjects || VerifyQueue.IsPoolRow(row)) return Task.CompletedTask;
         var rank = RouterJson.Integer(row, "rank");
         return ControlAsync(_snapshot, RouterJson.Text(row, "id"), action, RouterJson.Text(row, "version"),
-            direction == 1 ? 1 : direction == -1 ? rank - 1 : direction == 0 ? rank + 1 : null, queuedOnly: action == "cancel");
+            direction == 1 ? 1 : direction == -1 ? rank - 1 : direction == 0 ? rank + 1 : null,
+            queuedOnly: action == "cancel", isQueueControl: true);
     }
 
-    private async Task ControlAsync(RouterSnapshot snapshot, string requestId, string action, string? version = null, int? position = null, string? nativeStop = null, bool queuedOnly = false)
+    private bool CanExecuteControl(
+        RouterSnapshot targetSnapshot,
+        string requestId,
+        bool isPrimaryOverviewControl,
+        bool isQueueControl,
+        DateTimeOffset now,
+        string? expectedQueueVersion = null)
     {
-        if (!_available || _controlling || Switching || !snapshot.IsFresh(DateTimeOffset.UtcNow)) return;
+        if (!_available || _controlling || Switching || _instanceSyncPending) return false;
+        if (_snapshot is not { } current) return false;
+        if (!string.Equals(current.InstanceId, targetSnapshot.InstanceId, StringComparison.Ordinal)
+            || !string.Equals(_negotiatedInstanceId, targetSnapshot.InstanceId, StringComparison.Ordinal))
+            return false;
+        if (!targetSnapshot.IsFresh(now) || !current.IsFresh(now)) return false;
+
+        if (_verifySupport == VerifySupportState.Supported)
+        {
+            if (_verifyObservation is VerifyObservationState.Stale or VerifyObservationState.Unavailable or VerifyObservationState.Loading)
+                return false;
+            if (_lastGoodVerifyOverview is not null)
+            {
+                var liveVerify = VerifyQueue.EvaluateObservation(_lastGoodVerifyOverview, now);
+                if (liveVerify is not (VerifyObservationState.Fresh or VerifyObservationState.Delayed))
+                {
+                    _verifyObservation = liveVerify;
+                    return false;
+                }
+            }
+        }
+
+        if (isPrimaryOverviewControl)
+        {
+            return current.ProjectKey == RouterMonitorClient.AllProjects
+                && string.Equals(_primaryProjectKey, targetSnapshot.ProjectKey, StringComparison.Ordinal)
+                && _primaryView.ValueKind == JsonValueKind.Object
+                && string.Equals(RouterJson.Text(_primaryView, "requestId"), requestId, StringComparison.Ordinal);
+        }
+
+        if (!string.Equals(current.ProjectKey, targetSnapshot.ProjectKey, StringComparison.Ordinal))
+            return false;
+
+        if (isQueueControl)
+        {
+            if (!_queueReady || _queueLoading || _queueVerifyStale
+                || current.ProjectKey == RouterMonitorClient.AllProjects
+                || _queue.SelectedRows.Count == 0
+                || _queue.SelectedRows[0].Tag is not JsonElement selectedRow
+                || VerifyQueue.IsPoolRow(selectedRow))
+                return false;
+            if (!string.Equals(RouterJson.Text(selectedRow, "id"), requestId, StringComparison.Ordinal))
+                return false;
+            var currentVersion = RouterJson.Text(selectedRow, "version");
+            if (!string.IsNullOrEmpty(expectedQueueVersion) && !string.Equals(currentVersion, expectedQueueVersion, StringComparison.Ordinal))
+                return false;
+            return true;
+        }
+
+        return string.Equals(RouterJson.Text(current.View, "requestId"), requestId, StringComparison.Ordinal);
+    }
+
+    private async Task ControlAsync(RouterSnapshot snapshot, string requestId, string action, string? version = null,
+        int? position = null, string? nativeStop = null, bool queuedOnly = false,
+        bool isPrimaryOverviewControl = false, bool isQueueControl = false)
+    {
+        if (!CanExecuteControl(snapshot, requestId, isPrimaryOverviewControl, isQueueControl, NowUtc(), version)) return;
         if (action != "move" && action != "release")
         {
             _modal = true;
             try
             {
-                if (MessageBox.Show(this, "只处理所选原请求；停止或取消回执不等于资源已释放。\n" + requestId,
-                    "确认操作", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK) return;
+                var confirmed = ConfirmControlPrompt is { } prompt
+                    ? prompt(requestId)
+                    : MessageBox.Show(this, "只处理所选原请求；停止或取消回执不等于资源已释放。\n" + requestId,
+                        "确认操作", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK;
+                if (!confirmed) return;
             }
             finally { _modal = false; }
+        }
+        // Re-verify live availability, instance/project/request/queue-version binding, and Verify freshness AFTER confirmation.
+        var postConfirmNow = NowUtc();
+        if (IsDisposed || !CanExecuteControl(snapshot, requestId, isPrimaryOverviewControl, isQueueControl, postConfirmNow, version))
+        {
+            if (!IsDisposed)
+            {
+                _notice.Text = "状态已变化或观测已过期，操作已取消；请刷新原请求。";
+                if (_verifySupport == VerifySupportState.Supported) _verifyBoard.Update(ResolveVerifyBoardModel());
+                if (_snapshot is { } current) ShowFreshness(current, current.IsFresh(postConfirmNow));
+                UpdateControls();
+            }
+            return;
         }
         _controlling = true; UpdateControls();
         try
@@ -968,33 +1449,8 @@ internal sealed partial class RouterMonitorForm
         .ThenBy(row => RouterJson.Text(row, "name"), StringComparer.OrdinalIgnoreCase)
         .ThenBy(row => RouterJson.Text(row, "key"), StringComparer.Ordinal).ToArray();
 
-    private static string NormalizePath(string? path) =>
-        string.IsNullOrWhiteSpace(path)
-            ? ""
-            : path.Trim().Replace('/', '\\').TrimEnd('\\');
-
-    private static string ResolveProjectKey(RouterSnapshot snapshot, string projectPath, string slotId)
-    {
-        if (snapshot.Projects.ValueKind != JsonValueKind.Array) return "";
-        var normTarget = NormalizePath(projectPath);
-        var fallbackByName = "";
-        var matches = 0;
-        foreach (var row in snapshot.Projects.EnumerateArray())
-        {
-            var key = RouterJson.Text(row, "key");
-            if (key.Length == 0) continue;
-            var rowPath = NormalizePath(RouterJson.Text(row, "projectPath"));
-            if (normTarget.Length > 0 && string.Equals(rowPath, normTarget, StringComparison.OrdinalIgnoreCase))
-                return key;
-            if ((normTarget.Length == 0 || rowPath.Length == 0)
-                && string.Equals(RouterJson.Text(row, "name"), slotId, StringComparison.OrdinalIgnoreCase))
-            {
-                matches++;
-                fallbackByName = key;
-            }
-        }
-        return matches == 1 ? fallbackByName : "";
-    }
+    private string ResolveProjectKey(RouterSnapshot snapshot, string projectPath, string slotId) =>
+        _lastGoodSlotRegistry.ResolveProjectKeyForSlot(snapshot.Projects, slotId, projectPath);
 
     private static bool Expected(Exception e) => e is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException or IOException or InvalidOperationException or RouterCompatibilityException;
 

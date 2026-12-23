@@ -7,12 +7,14 @@ public sealed record VerifyPoolStatus(
     int Running, int BlockedSlots, int GateWaiting, int CleanupWaiting,
     int Limit, int TestLimit, string Pressure, double? CpuPercent, int? AvailableMb)
 {
-    public static VerifyPoolStatus Read(JsonElement root)
+    public static VerifyPoolStatus Read(JsonElement root) => Read(root, DateTimeOffset.UtcNow);
+
+    public static VerifyPoolStatus Read(JsonElement root, DateTimeOffset now)
     {
         var counts = RouterJson.Field(root, "counts");
         var policy = RouterJson.Field(root, "admission");
         var stamp = RouterJson.Number(policy, "sampledAt");
-        var age = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - stamp;
+        var age = now.ToUnixTimeSeconds() - stamp;
         var limit = RouterJson.Integer(policy, "limit");
         var tests = RouterJson.Integer(policy, "testLimit");
         var current = age is >= -5 and <= 90 && limit is >= 1 and <= 4 && tests >= 1 && tests <= limit

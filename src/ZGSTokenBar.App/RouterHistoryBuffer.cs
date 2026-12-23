@@ -3,7 +3,18 @@ using ZGSTokenBar.Plugin.Router;
 
 namespace ZGSTokenBar.App;
 
-internal sealed record RouterHistorySlice(JsonElement Metadata, IReadOnlyList<JsonElement> Items, int Offset, int Total, DateTimeOffset CapturedAt, string Signature);
+internal sealed record RouterHistorySlice(
+    JsonElement Metadata,
+    IReadOnlyList<JsonElement> Items,
+    int Offset,
+    int Total,
+    DateTimeOffset CapturedAt,
+    string Signature)
+{
+    internal string VerifySnapshotVersion => RouterJson.Text(Metadata, "verifySnapshotVersion");
+    internal string VerifyRevision => RouterJson.Text(Metadata, "verifyRevision");
+    internal bool VerifyStale => RouterJson.Boolean(Metadata, "verifyStale");
+}
 
 /// <summary>Bounded LRU read-only history cache across recent filter keys. Never an execution or release authority.</summary>
 internal sealed class RouterHistoryBuffer

@@ -154,7 +154,7 @@ internal abstract partial class MonitorPanelForm : Form, IPluginPopoverContent
     internal static float LayoutScale(float requested, Rectangle area)
     {
         var available = AvailableArea(area);
-        var ceiling = Math.Min(available.Width / 704f, available.Height / 518f);
+        var ceiling = Math.Min(available.Width / 704f, available.Height / 540f);
         return Math.Max(1, requested <= ceiling ? requested : MathF.Floor(ceiling * 4) / 4);
     }
 

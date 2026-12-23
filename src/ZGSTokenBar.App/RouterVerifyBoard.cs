@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using ZGSTokenBar.Plugin.Router;
 
 namespace ZGSTokenBar.App;
 
@@ -84,10 +85,13 @@ internal sealed class RouterVerifyBoard : Control
         var previous = Model;
         Model = model;
         _focus = Math.Clamp(_focus, 0, Math.Max(0, model.Slots.Count - 1));
-        AccessibleDescription = model.Available ? model.AccessibleSummary() : "验证池未连接";
+        AccessibleDescription = model.Available
+            ? model.AccessibleSummary()
+            : model.ObservationState == VerifyObservationState.Loading ? "验证池同步中" : "验证池暂不可用";
         if (IsHandleCreated && Visible && ClientRectangle.Contains(PointToClient(Cursor.Position)))
             Track(PointToClient(Cursor.Position), refreshed: true);
-        if (previous.Available != model.Available || previous.Slots.Count != model.Slots.Count
+        if (previous.Available != model.Available || previous.ObservationState != model.ObservationState
+            || previous.Slots.Count != model.Slots.Count
             || previous.Queued != model.Queued || previous.Blocked != model.Blocked
             || previous.Pool?.Limit != model.Pool?.Limit || previous.Pool?.Pressure != model.Pool?.Pressure)
         {
@@ -188,13 +192,30 @@ internal sealed class RouterVerifyBoard : Control
         g.Clear(Parent?.BackColor ?? _palette.Surface);
         UiPaint.PrepareQuality(g);
         var flags = MonitorStripPaint.DrawFlags | TextFormatFlags.EndEllipsis;
-        var headingHeight = Model.Pool is { Limit: > 0 } ? Height / 2 : Height;
+        var degraded = Model.ObservationState is VerifyObservationState.Stale or VerifyObservationState.Delayed or VerifyObservationState.Unavailable;
+        var headingHeight = Model.Pool is { Limit: > 0 } && !degraded ? Height / 2 : Height;
         TextRenderer.DrawText(g, "验证池", Face(11.5f, FontStyle.Bold),
             new Rectangle(0, 0, (int)(62 * s), headingHeight), UiTokens.TextStrong, flags);
-        if (Model.Pool is { Limit: > 0 } policy)
+        if (Model.Pool is { Limit: > 0 } policy && !degraded)
             TextRenderer.DrawText(g, $"上限 {policy.Limit}", Face(10.5f),
                 new Rectangle(0, headingHeight, (int)(62 * s), Height - headingHeight),
                 policy.Pressure is "cpu" or "memory" ? UiTokens.Warning : UiTokens.TextSecondary, flags);
+
+        if (!Model.Available && Model.Slots.Count == 0)
+        {
+            var placeholderText = Model.ObservationState == VerifyObservationState.Loading
+                ? "正在同步槽位状态…"
+                : "验证池暂不可用 · 等待重新同步";
+            var placeholderColor = Model.ObservationState == VerifyObservationState.Loading
+                ? UiTokens.Muted
+                : UiTokens.Warning;
+            TextRenderer.DrawText(g, placeholderText, Face(11f),
+                new Rectangle((int)(62 * s), 0, Math.Max(1, Width - (int)(62 * s)), Height),
+                placeholderColor, flags);
+            base.OnPaint(e);
+            return;
+        }
+
         for (var i = 0; i < Model.Slots.Count; i++)
         {
             var slot = Model.Slots[i];
@@ -208,13 +229,36 @@ internal sealed class RouterVerifyBoard : Control
             using var dot = new SolidBrush(accent);
             g.FillEllipse(dot, rect.Left + 8 * s, cy - 3 * s, 6 * s, 6 * s);
             var text = RouterVerifyOverviewModel.PillLabel(slot);
-            var elapsed = RouterVerifyOverviewModel.FormatElapsed(slot.ActiveSubmission?.StartedAt, DateTimeOffset.UtcNow);
+            var elapsed = Model.ObservationState is VerifyObservationState.Fresh or VerifyObservationState.Delayed
+                ? RouterVerifyOverviewModel.FormatElapsed(slot.ActiveSubmission?.StartedAt, DateTimeOffset.UtcNow)
+                : "";
             if (elapsed.Length > 0) text += "  " + elapsed;
             var important = slot.State is "dirty_blocked" or "offline" or "leased" or "reclaiming";
             var box = Rectangle.Round(RectangleF.FromLTRB(rect.Left + 19 * s, rect.Top, rect.Right - 2 * s, rect.Bottom));
             TextRenderer.DrawText(g, text, Face(11.5f, important ? FontStyle.Bold : FontStyle.Regular), box,
                 important ? accent : UiTokens.TextSecondary, flags);
         }
+
+        var side = (int)(70 * s);
+        if (degraded)
+        {
+            var badge = Model.ObservationState switch
+            {
+                VerifyObservationState.Stale => "数据过期",
+                VerifyObservationState.Delayed => "更新延迟",
+                _ => "暂不可用",
+            };
+            var badgeColor = Model.ObservationState == VerifyObservationState.Stale ? UiTokens.Negative : UiTokens.Warning;
+            var sub = Model.Queued > 0 ? $"上次排队 {Model.Queued}" : "只读保留";
+            var half = Height / 2;
+            TextRenderer.DrawText(g, badge, Face(10.5f, FontStyle.Bold), new Rectangle(Width - side, 0, side, half),
+                badgeColor, flags | TextFormatFlags.Right);
+            TextRenderer.DrawText(g, sub, Face(10f), new Rectangle(Width - side, Height - half, side, half),
+                UiTokens.Muted, flags | TextFormatFlags.Right);
+            base.OnPaint(e);
+            return;
+        }
+
         var standby = Model.Slots.Count(RouterVerifyOverviewModel.IsStandby);
         var ready = Model.Slots.Count(slot => slot.State == "clean" && !RouterVerifyOverviewModel.IsStandby(slot));
         var availability = Model.Slots.Count > standby ? $"就绪 {ready}/{Model.Slots.Count - standby}" : "";
@@ -222,7 +266,6 @@ internal sealed class RouterVerifyBoard : Control
         var status = Model.Queued > 0 ? $"等候 {Model.Queued}" : Model.Blocked > 0 ? $"阻塞 {Model.Blocked}"
             : Model.Slots.Count == 0 ? "暂无槽位" : "";
         var line = status.Length > 0 && availability.Length > 0 ? Height / 2 : Height;
-        var side = (int)(70 * s);
         if (availability.Length > 0)
             TextRenderer.DrawText(g, availability, Face(10.5f), new Rectangle(Width - side, 0, side, line),
                 Model.Blocked > 0 && Model.Queued > 0 ? UiTokens.Negative : UiTokens.TextSecondary, flags | TextFormatFlags.Right);

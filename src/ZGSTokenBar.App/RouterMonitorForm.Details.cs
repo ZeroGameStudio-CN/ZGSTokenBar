@@ -245,7 +245,9 @@ internal sealed partial class RouterMonitorForm
         _detailsToggle.Text = _details ? "收起" : "明细";
         _scopeFlow.Visible = true;
         _queueActions.Visible = _details;
-        _freshness.Visible = _details || !_available || _snapshot?.IsFresh(DateTimeOffset.UtcNow) != true;
+        var verifyDegraded = _verifySupport == VerifySupportState.Supported
+            && _verifyObservation != VerifyObservationState.Fresh;
+        _freshness.Visible = _details || !_available || _snapshot?.IsFresh(NowUtc()) != true || verifyDegraded || _instanceSyncPending;
         _filters.Visible = _details && _filtersVisible;
         _historySummary.Visible = true;
         _historySummary.Margin = Padding.Empty;
@@ -327,9 +329,11 @@ internal sealed partial class RouterMonitorForm
     private void SyncBodyLayout()
     {
         if (_layingOutBody || IsDisposed || Disposing || _historySection is null || _historySection.IsDisposed) return;
+        var showVerifySection = _verifySupport == VerifySupportState.Supported;
+        var collapseForDisconnect = !_available && _viewFailureNotice.Length > 0 && !HasRetainedVerifyView;
         var layout = new BodyLayout(_body.ClientSize, _popoverScale, _project != RouterMonitorClient.AllProjects,
-            !_available && _viewFailureNotice.Length > 0, _primaryLogicalHeight,
-            _verifyBoard.Model.Available ? _verifyBoard.DesiredLogicalHeight : 0,
+            collapseForDisconnect, _primaryLogicalHeight,
+            showVerifySection ? _verifyBoard.DesiredLogicalHeight : 0,
             _queueReady && _queueTotal == 0 && _snapshot?.QueuedCount == 0,
             _direct is { } task && (task.Headline.Accent == UiTokens.Warning || task.Headline.Accent == UiTokens.Negative),
             _details, _filtersVisible, _historyScope, _customHistoryDay);
@@ -500,9 +504,8 @@ internal sealed partial class RouterMonitorForm
                 var key = RouterJson.Text(row, "key");
                 var name = RouterJson.Text(row, "name");
                 if (!RouterJson.IsHex(key, 64) || name.Length == 0) continue;
-                var allSlots = _verifyBoard.Model.AllSlots.Count > 0 ? _verifyBoard.Model.AllSlots : _verifyBoard.Model.Slots;
-                var slotLabel = allSlots
-                    .FirstOrDefault(sl => string.Equals(sl.SlotId, name, StringComparison.OrdinalIgnoreCase))?.ShortLabel;
+                var slotId = _lastGoodSlotRegistry.ResolveSlotIdForProject(row);
+                var slotLabel = slotId is not null ? _lastGoodSlotRegistry.ResolveDisplayLabel(slotId) : null;
                 var caption = !string.IsNullOrWhiteSpace(slotLabel)
                     ? slotLabel
                     : RouterTaskPresentation.ProjectCaption(name);

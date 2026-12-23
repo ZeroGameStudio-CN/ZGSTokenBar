@@ -56,12 +56,23 @@ internal sealed record RouterVerifyOverviewModel(
     internal VerifyPoolStatus? Pool { get; init; }
     internal IReadOnlyList<RouterVerifySlotView> AllSlots { get; init; } = [];
     internal int OfflineStandbyCount { get; init; }
+    internal VerifyObservationState ObservationState { get; init; } = VerifyObservationState.Unavailable;
+    internal DateTimeOffset? ObservedAtUtc { get; init; }
     internal static readonly RouterVerifyOverviewModel Empty =
         new(false, null, 0, 0, 0, 0, 0, 0, [], [], [], []);
 
-    internal static RouterVerifyOverviewModel Parse(JsonElement? payload)
+    internal static RouterVerifyOverviewModel Placeholder(VerifyObservationState state) =>
+        Empty with { ObservationState = state };
+
+    internal static RouterVerifyOverviewModel Parse(JsonElement? payload) =>
+        Parse(payload, DateTimeOffset.UtcNow, allowStale: false);
+
+    internal static RouterVerifyOverviewModel Parse(JsonElement? payload, DateTimeOffset now, bool allowStale)
     {
-        if (payload is not { ValueKind: JsonValueKind.Object } root || !VerifyQueue.Available(root, DateTimeOffset.UtcNow))
+        if (payload is not { ValueKind: JsonValueKind.Object } root || !VerifyQueue.HasValidStructure(root))
+            return Empty;
+        var evaluation = VerifyQueue.EvaluateFreshness(root, now);
+        if (!allowStale && evaluation.State is VerifyObservationState.Stale or VerifyObservationState.Unavailable)
             return Empty;
 
         var daemonPid = RouterJson.Number(root, "daemonPid") is { } dp ? (int)dp : (int?)null;
@@ -156,7 +167,14 @@ internal sealed record RouterVerifyOverviewModel(
             Slots: visibleSlots,
             ActiveSubmissions: activeSubs,
             QueuedSubmissions: queuedSubs,
-            RecentSubmissions: recentSubs) { Pool = pool, AllSlots = slots, OfflineStandbyCount = offlineCount };
+            RecentSubmissions: recentSubs)
+        {
+            Pool = pool,
+            AllSlots = slots,
+            OfflineStandbyCount = offlineCount,
+            ObservationState = evaluation.State,
+            ObservedAtUtc = evaluation.ObservedAtUtc,
+        };
     }
 
     internal static bool IsStandby(RouterVerifySlotView slot) =>
@@ -272,8 +290,21 @@ internal sealed record RouterVerifyOverviewModel(
 
     internal string SummaryTooltip()
     {
+        if (!Available)
+        {
+            return ObservationState == VerifyObservationState.Loading
+                ? "验证池正在同步槽位状态…"
+                : "验证池状态暂不可用，等待重新同步";
+        }
         var cold = OfflineStandbyCount > 0 ? $" · 冷备 {OfflineStandbyCount}" : "";
-        var lines = new List<string> { $"排队 {Queued} · 执行 {Active} · 阻塞 {Blocked} · 完成 {Completed} · 失败 {Failed}{cold}" };
+        var statusPrefix = ObservationState switch
+        {
+            VerifyObservationState.Stale => "[数据已过期 · 只读] ",
+            VerifyObservationState.Unavailable => "[暂不可用 · 保留上次状态] ",
+            VerifyObservationState.Delayed => "[更新延迟] ",
+            _ => "",
+        };
+        var lines = new List<string> { $"{statusPrefix}排队 {Queued} · 执行 {Active} · 阻塞 {Blocked} · 完成 {Completed} · 失败 {Failed}{cold}" };
         if (Pool is { Limit: > 0 } pool)
         {
             var cpu = pool.CpuPercent is { } load ? $" · CPU {load:0}%" : "";
@@ -294,7 +325,12 @@ internal sealed record RouterVerifyOverviewModel(
 
     internal string AccessibleSummary()
     {
-        if (!Available) return "";
+        if (!Available)
+        {
+            return ObservationState == VerifyObservationState.Loading
+                ? "验证池 · 正在同步"
+                : "验证池 · 暂不可用";
+        }
         var ready = Slots.Count(slot => slot.State == "clean" && !IsStandby(slot));
         var standby = Slots.Count(IsStandby);
         var leased = Slots.Count(slot => slot.State is "leased" or "reclaiming");
@@ -303,7 +339,14 @@ internal sealed record RouterVerifyOverviewModel(
         var standbyPart = standby > 0 ? $" · {standby} 待机" : "";
         var offlinePart = OfflineStandbyCount > 0 ? $" · {OfflineStandbyCount} 冷备" : "";
         var limits = Pool is { Limit: > 0 } pool ? $" · 上限 {pool.Limit} · {pool.PressureLabel} · 待签 {pool.GateWaiting} · 等清场 {pool.CleanupWaiting}" : "";
-        return $"验证池 {ready}/{hotTotal} 就绪{standbyPart}{offlinePart} · {leased} 验证 · {dirty} 待清 · 排队 {Queued} · 阻塞 {Blocked} · 完成 {Completed}{limits}";
+        var stateSuffix = ObservationState switch
+        {
+            VerifyObservationState.Stale => " · 数据已过期",
+            VerifyObservationState.Delayed => " · 更新延迟",
+            VerifyObservationState.Unavailable => " · 暂不可用",
+            _ => "",
+        };
+        return $"验证池 {ready}/{hotTotal} 就绪{standbyPart}{offlinePart} · {leased} 验证 · {dirty} 待清 · 排队 {Queued} · 阻塞 {Blocked} · 完成 {Completed}{limits}{stateSuffix}";
     }
 
     private static RouterVerifySubmissionView ParseSubmission(JsonElement item)

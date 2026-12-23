@@ -511,5 +511,446 @@ internal static partial class RouterModuleTests
             && compactAll.Selected && !compactToday.Selected,
             "Clicking 全部日期 directly in compact overview switches scope without requiring 明细");
         compactForm.Close();
+
+        // 9. Single authoritative source: when SupportsVerifyHistory == true, /api/verify/history failure/timeout/warming
+        //    MUST NOT fall back to 30-item overview.recent, and UI preserves last committed rows.
+        foreach (var failureMode in new[] { "503", "timeout", "warming", "unavailable" })
+        {
+            serverHandler.VerifyHistoryFailureMode = failureMode;
+            Throws<Exception>(() => serverClient.HistoryPageAsync(serverAll, "all", "finished", todayKey, "", 0, limit: 20).GetAwaiter().GetResult());
+        }
+        serverHandler.VerifyHistoryFailureMode = "none";
+
+        using var authForm = new RouterMonitorForm(new RouterMonitorClient(serverHandler), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new(-30000, -30000) };
+        authForm.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), true, 1f,
+            QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+        authForm.Show();
+        Pump(authForm.SetDetailsAsync(true));
+        Pump(authForm.RefreshViewAsync());
+        var authGrid = AllControls(authForm).OfType<RouterGrid>().Single(g => g.ColumnCount == 6);
+        var authSummary = AllControls(authForm).OfType<Label>().Single(l => l.AccessibleDescription?.Contains("记录快照") == true);
+        var initialTopId = RouterJson.Text((JsonElement)authGrid.Rows[0].Tag!, "id");
+        Check(initialTopId == "verify:t000" && authSummary.Text.StartsWith("55 条", StringComparison.Ordinal),
+            "Server-backed Verify history loads full 55 rows before injecting outage");
+
+        serverHandler.VerifyHistoryFailureMode = "503";
+        Pump(authForm.RefreshViewAsync(forceHistory: true));
+        Check(authGrid.RowCount > 0
+            && RouterJson.Text((JsonElement)authGrid.Rows[0].Tag!, "id") == initialTopId
+            && authSummary.Text.Contains("暂不可用") && authSummary.Text.Contains("上次记录"),
+            "Verify history 503 preserves last committed server rows and never falls back to 30-item overview.recent");
+
+        serverHandler.VerifyHistoryFailureMode = "timeout";
+        Pump(authForm.RefreshViewAsync(forceHistory: true));
+        Check(authGrid.RowCount > 0
+            && RouterJson.Text((JsonElement)authGrid.Rows[0].Tag!, "id") == initialTopId
+            && authSummary.Text.Contains("超时") && authSummary.Text.Contains("上次记录"),
+            "Verify history timeout preserves last committed server rows and displays timeout indicator");
+        serverHandler.VerifyHistoryFailureMode = "none";
+        authForm.Close();
+
+        // 10. OverviewHistoryPageAsync partial-success protection: if allVerify succeeds but primaryVerify fails,
+        //     ProjectHistory must be null so Direct-only rows never pollute the primary project cache.
+        var previousResponder = serverHandler.VerifyHistoryResponder;
+        serverHandler.VerifyHistoryRawResponder = queryStr =>
+        {
+            var q = System.Web.HttpUtility.ParseQueryString(queryStr);
+            if (!string.Equals(q["scope"], "all", StringComparison.Ordinal))
+                return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.ServiceUnavailable)
+                { Content = new System.Net.Http.StringContent("{\"error\":\"Primary scope failed\"}", System.Text.Encoding.UTF8, "application/json") };
+            return new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            { Content = new System.Net.Http.StringContent(JsonSerializer.Serialize(previousResponder!(queryStr)), System.Text.Encoding.UTF8, "application/json") };
+        };
+        var (overviewPagePartial, primaryHistoryPartial) = serverClient.OverviewHistoryPageAsync(
+            serverAll, Fixture.Project, "all", "finished", todayKey, "", 20).GetAwaiter().GetResult();
+        Check(RouterJson.Integer(overviewPagePartial, "total") == 55 && primaryHistoryPartial is null,
+            "OverviewHistoryPageAsync returns null ProjectHistory when primary Verify history fails, preventing Direct-only cache pollution");
+        serverHandler.VerifyHistoryRawResponder = null;
+
+        // 11. VerifyHistory.Signature prefers historyRevision (long or string) and stays stable even if overview crosses 120s staleness.
+        var staleWithRevLong = JsonSerializer.SerializeToElement(new { available = true, updatedAt = nowUnix - 300, historyRevision = 42L, slots = Array.Empty<object>(), counts = new { completed = 1 } });
+        var freshWithSameRevLong = JsonSerializer.SerializeToElement(new { available = true, updatedAt = nowUnix, historyRevision = 42L, slots = Array.Empty<object>(), counts = new { completed = 99 } });
+        var withNextRevString = JsonSerializer.SerializeToElement(new { available = true, updatedAt = nowUnix, historyRevision = "rev-43", slots = Array.Empty<object>(), counts = new { completed = 99 } });
+        Check(VerifyHistory.Signature(staleWithRevLong, now) == "rev:42"
+            && VerifyHistory.Signature(freshWithSameRevLong, now) == "rev:42"
+            && VerifyHistory.Signature(withNextRevString, now) == "rev:rev-43",
+            "VerifyHistory.Signature prioritizes historyRevision and does not collapse to empty string when overview turns stale");
+
+        // 12. RouterMonitorClient treats api/verify/history as a history route (12s timeout + 2 MiB response limit).
+        Check(RouterMonitorClient.IsHistoryRoute("api/history")
+            && RouterMonitorClient.IsHistoryRoute("api/history?project=abc")
+            && RouterMonitorClient.IsHistoryRoute("api/verify/history")
+            && RouterMonitorClient.IsHistoryRoute("api/verify/history?scope=all")
+            && !RouterMonitorClient.IsHistoryRoute("api/verify/overview")
+            && RouterMonitorClient.RouteTimeout("api/verify/history?scope=all") == TimeSpan.FromSeconds(12)
+            && RouterMonitorClient.RouteMaxBytes("api/verify/history?scope=all") == 2 * 1024 * 1024,
+            "RouterMonitorClient classifies api/verify/history as a history route with 12s timeout and 2 MiB limit");
+
+        var payload15MiB = "{\"available\":true,\"total\":0,\"offset\":0,\"limit\":20,\"items\":[],\"padding\":\"" + new string('a', 1536 * 1024) + "\"}";
+        serverHandler.VerifyHistoryRawResponder = _ => new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        { Content = new System.Net.Http.StringContent(payload15MiB, System.Text.Encoding.UTF8, "application/json") };
+        var largeVerifyHistory = serverClient.ReadAsync("api/verify/history?scope=all").GetAwaiter().GetResult();
+        Check(RouterJson.Boolean(largeVerifyHistory, "available"),
+            "api/verify/history accepts payloads between 1 MiB and 2 MiB");
+
+        var payloadOver2MiB = "{\"available\":true,\"padding\":\"" + new string('a', 2 * 1024 * 1024 + 64) + "\"}";
+        serverHandler.VerifyHistoryRawResponder = _ => new System.Net.Http.HttpResponseMessage(System.Net.HttpStatusCode.OK)
+        { Content = new System.Net.Http.StringContent(payloadOver2MiB, System.Text.Encoding.UTF8, "application/json") };
+        Throws<InvalidDataException>(() => serverClient.ReadAsync("api/verify/history?scope=all").GetAwaiter().GetResult());
+        serverHandler.VerifyHistoryRawResponder = null;
+
+        // 13. Pagination chunk revision consistency check rejects mid-pagination revision drift.
+        var driftCalls = 0;
+        var interleavedHandler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            AdvertiseVerifyHistory = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new[]
+            {
+                new { key = Fixture.Project, name = "POB", projectPath = pobPath, mode = "direct", pending = 0, running = false, recorded = 5, legacyTasks = 0 },
+            }),
+            HistoryItems = Enumerable.Range(0, 5).Select(i => JsonSerializer.SerializeToElement(new
+            {
+                id = $"d-{i}",
+                task = $"Direct {i}",
+                outcome = "completed",
+                createdAt = (double)(todayBaseUnix + 5000 - i * 100),
+            })).ToArray(),
+            VerifyHistoryResponder = queryStr =>
+            {
+                driftCalls++;
+                var q = System.Web.HttpUtility.ParseQueryString(queryStr);
+                var off = int.Parse(q["offset"] ?? "0", CultureInfo.InvariantCulture);
+                var lim = int.Parse(q["limit"] ?? "20", CultureInfo.InvariantCulture);
+                return JsonSerializer.SerializeToElement(new
+                {
+                    available = true,
+                    revision = driftCalls, // changes on every chunk read
+                    total = 10,
+                    offset = off,
+                    limit = lim,
+                    items = new[]
+                    {
+                        new
+                        {
+                            historyKind = "verify",
+                            id = $"verify:drift-{off}",
+                            task = "Drift",
+                            outcome = "completed",
+                            createdAt = (double)(todayBaseUnix + 4950 - off * 100),
+                            createdLocal = DateTimeOffset.FromUnixTimeSeconds(todayBaseUnix + 4950 - off * 100).ToLocalTime().ToString("O", CultureInfo.InvariantCulture),
+                        },
+                    },
+                    counts = new { completed = 10, failed = 0, cancelled = 0 },
+                    days = Array.Empty<object>(),
+                    groups = Array.Empty<object>(),
+                });
+            },
+        };
+        using var driftClient = new RouterMonitorClient(interleavedHandler);
+        var driftSnap = driftClient.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        Throws<InvalidDataException>(() => driftClient.HistoryPageAsync(driftSnap, "all", "finished", "all", "", 3, limit: 2).GetAwaiter().GetResult());
+
+        // 14. F11: Unavailable overview with empty slots:[] on legacy monitor (no workspaceRole) MUST NOT wipe retained VerifySlotRegistry or history slot scope.
+        var zeSlotKey = new string('7', 64);
+        const string zeSlotPath = @"D:\unity\projects\_workspaces\ZE_Host_01";
+        var legacyNoRoleCatalog = JsonSerializer.SerializeToElement(new[]
+        {
+            new { key = Fixture.Project, name = "POB", projectPath = pobPath, mode = "direct", pending = 0, running = false, recorded = 0, legacyTasks = 0 },
+            new { key = headlessKey, name = "POB_Headless", projectPath = headlessPath, mode = "direct", pending = 0, running = false, recorded = 0, legacyTasks = 0 },
+            new { key = zeSlotKey, name = "ZE_Host_01", projectPath = zeSlotPath, mode = "direct", pending = 0, running = false, recorded = 0, legacyTasks = 0 },
+        });
+        var validZeOverview = JsonSerializer.SerializeToElement(new
+        {
+            available = true,
+            updatedAt = nowUnix,
+            counts = new { queued = 0 },
+            slots = new object[]
+            {
+                new { slotId = "POB_Headless", displayLabel = "POB 无头", projectPath = headlessPath, editorMode = "batchmode", state = "clean" },
+                new { slotId = "ZE_Host_01", displayLabel = "ZE 01", projectPath = zeSlotPath, editorMode = "batchmode", state = "clean" },
+            },
+        });
+        var goodRegistry = VerifySlotRegistry.Merge(VerifySlotRegistry.Empty, validZeOverview, legacyNoRoleCatalog);
+        var emptyUnavailableOverview = JsonSerializer.SerializeToElement(new { available = false, slots = Array.Empty<object>() });
+        var badTypeOverview = JsonSerializer.SerializeToElement(new { available = true, slots = 1, counts = new { queued = 0 } });
+        var preserved1 = VerifySlotRegistry.Merge(goodRegistry, emptyUnavailableOverview, legacyNoRoleCatalog);
+        var preserved2 = VerifySlotRegistry.Merge(goodRegistry, badTypeOverview, legacyNoRoleCatalog);
+        var unavailableSnap = serverAll with { Projects = legacyNoRoleCatalog, VerifyOverview = emptyUnavailableOverview, VerifyFetchOutcome = VerifyFetchOutcome.TransientFailure };
+        var scopeZe = VerifyHistory.ResolveScope(unavailableSnap, zeSlotKey, preserved1);
+        var scopeHeadless = VerifyHistory.ResolveScope(unavailableSnap, headlessKey, preserved2);
+        Check(preserved1.Slots.Count == 2 && preserved2.Slots.Count == 2
+            && scopeZe.ToQueryValue() == "slot:ZE_Host_01"
+            && scopeHeadless.ToQueryValue() == "slot:POB_Headless",
+            "F11: Invalid/unavailable overview containing slots:[] never wipes retained VerifySlotRegistry or degrades slot history scope");
+
+        // 15. F13: snapshotVersion drift with identical revision and total MUST fail chunk consistency check.
+        var snapVerCalls = 0;
+        using var snapVerHandler = new Fixture
+        {
+            AdvertiseVerifyOverview = true,
+            AdvertiseVerifyHistory = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new[]
+            {
+                new { key = Fixture.Project, name = "POB", projectPath = pobPath, mode = "direct", pending = 0, running = false, recorded = 5, legacyTasks = 0 },
+            }),
+            HistoryItems = Enumerable.Range(0, 5).Select(i => JsonSerializer.SerializeToElement(new
+            {
+                id = $"sv-d-{i}",
+                task = $"Direct {i}",
+                outcome = "completed",
+                createdAt = (double)(todayBaseUnix + 5000 - i * 100),
+            })).ToArray(),
+            VerifyHistoryResponder = queryStr =>
+            {
+                snapVerCalls++;
+                var q = System.Web.HttpUtility.ParseQueryString(queryStr);
+                var off = int.Parse(q["offset"] ?? "0", CultureInfo.InvariantCulture);
+                var lim = int.Parse(q["limit"] ?? "20", CultureInfo.InvariantCulture);
+                return JsonSerializer.SerializeToElement(new
+                {
+                    available = true,
+                    revision = 4, // constant business revision
+                    snapshotVersion = snapVerCalls % 2 == 0 ? "sv-reprojected-b" : "sv-reprojected-a",
+                    total = 10,
+                    offset = off,
+                    limit = lim,
+                    items = new[]
+                    {
+                        new
+                        {
+                            historyKind = "verify",
+                            id = $"verify:sv-{off}",
+                            task = "Alpha",
+                            outcome = "completed",
+                            createdAt = (double)(todayBaseUnix + 4950 - off * 100),
+                            createdLocal = DateTimeOffset.FromUnixTimeSeconds(todayBaseUnix + 4950 - off * 100).ToLocalTime().ToString("O", CultureInfo.InvariantCulture),
+                        },
+                    },
+                    counts = new { completed = 10, failed = 0, cancelled = 0 },
+                    days = Array.Empty<object>(),
+                    groups = Array.Empty<object>(),
+                });
+            },
+        };
+        using var snapVerClient = new RouterMonitorClient(snapVerHandler);
+        var snapVerSnap = snapVerClient.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        Throws<InvalidDataException>(() => snapVerClient.HistoryPageAsync(snapVerSnap, "all", "finished", "all", "", 3, limit: 2).GetAwaiter().GetResult());
+
+        // 16. F14: Bare { available: true } rejected; empty total=0 preserves metadata; OverviewHistoryPageAsync rejects mismatched all/primary versions;
+        //     RouterMonitorForm binds cache signature to actual returned revision and schedules short lag retry (< 60s).
+        serverHandler.VerifyHistoryFailureMode = "bare_available";
+        Throws<InvalidDataException>(() => serverClient.HistoryPageAsync(serverAll, "all", "finished", todayKey, "", 0, limit: 20).GetAwaiter().GetResult());
+        serverHandler.VerifyHistoryFailureMode = "none";
+
+        var savedVerifyResp = serverHandler.VerifyHistoryResponder;
+        serverHandler.VerifyHistoryResponder = _ => JsonSerializer.SerializeToElement(new
+        {
+            available = true,
+            revision = 10L,
+            snapshotVersion = "sv-empty-10",
+            asOf = (double)nowUnix,
+            stale = true,
+            total = 0,
+            offset = 0,
+            limit = 20,
+            items = Array.Empty<object>(),
+            counts = new { completed = 0, failed = 0, cancelled = 0 },
+            days = Array.Empty<object>(),
+            groups = Array.Empty<object>(),
+        });
+        var emptyWithMeta = serverClient.HistoryPageAsync(serverAll, "all", "finished", todayKey, "", 0, limit: 20).GetAwaiter().GetResult();
+        Check(RouterJson.Text(emptyWithMeta, "verifySnapshotVersion") == "sv-empty-10"
+            && RouterJson.Text(emptyWithMeta, "verifyRevision") == "10"
+            && RouterJson.Boolean(emptyWithMeta, "verifyStale"),
+            "F14a: Empty total=0 Verify history preserves verifySnapshotVersion, verifyRevision, and verifyStale metadata");
+
+        // Mismatched snapshotVersion between all and primary must drop primaryHistory from cache.
+        serverHandler.VerifyHistoryResponder = queryStr =>
+        {
+            var q = System.Web.HttpUtility.ParseQueryString(queryStr);
+            var isAll = string.Equals(q["scope"], "all", StringComparison.Ordinal);
+            return JsonSerializer.SerializeToElement(new
+            {
+                available = true,
+                revision = isAll ? 11L : 10L,
+                snapshotVersion = isAll ? "sv-11" : "sv-10",
+                stale = false,
+                total = 0,
+                offset = 0,
+                limit = 20,
+                items = Array.Empty<object>(),
+                counts = new { completed = 0, failed = 0, cancelled = 0 },
+                days = Array.Empty<object>(),
+                groups = Array.Empty<object>(),
+            });
+        };
+        var (allVerPage, mismatchedPrimary) = serverClient.OverviewHistoryPageAsync(serverAll, Fixture.Project, "all", "finished", todayKey, "", 20).GetAwaiter().GetResult();
+        Check(RouterJson.Text(allVerPage, "verifySnapshotVersion") == "sv-11" && mismatchedPrimary is null,
+            "F14b: OverviewHistoryPageAsync drops primaryHistory when all and primary snapshotVersion/revision diverge");
+        serverHandler.VerifyHistoryResponder = savedVerifyResp;
+
+        // Cache signature binds to actual returned revision (10) rather than overview historyRevision (11), and retries after 2s lag window.
+        var lagClock = DateTimeOffset.UtcNow;
+        var backendHistoryRev = 10L;
+        using var lagHistHandler = new Fixture
+        {
+            Empty = true,
+            EmptyQueue = true,
+            AdvertiseVerifyOverview = true,
+            AdvertiseVerifyHistory = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new[]
+            {
+                new { key = Fixture.Project, name = "POB", projectPath = pobPath, mode = "direct", pending = 0, running = false, recorded = 0, legacyTasks = 0 },
+            }),
+            VerifyOverviewPayload = JsonSerializer.SerializeToElement(new
+            {
+                available = true,
+                updatedAt = lagClock.ToUnixTimeSeconds(),
+                daemonHeartbeatAt = lagClock.ToUnixTimeSeconds(),
+                historyRevision = 11L,
+                counts = new { queued = 0, running = 0, blockedSlots = 0, completed = 11, failed = 0, cancelled = 0 },
+                slots = new object[] { new { slotId = "POB_Headless", displayLabel = "POB 无头", projectPath = headlessPath, editorMode = "batchmode", state = "clean" } },
+                active = Array.Empty<object>(),
+                queued = Array.Empty<object>(),
+                recent = Array.Empty<object>(),
+            }),
+            VerifyHistoryResponder = _ => JsonSerializer.SerializeToElement(new
+            {
+                available = true,
+                revision = backendHistoryRev,
+                snapshotVersion = $"sv-{backendHistoryRev}",
+                stale = false,
+                total = 1,
+                offset = 0,
+                limit = 20,
+                items = new[]
+                {
+                    new
+                    {
+                        historyKind = "verify",
+                        id = $"verify:rev-{backendHistoryRev}",
+                        task = $"POB 无头 · run-rev-{backendHistoryRev}",
+                        outcome = "completed",
+                        cleanupVerified = true,
+                        createdAt = (double)(todayBaseUnix + 500 + backendHistoryRev),
+                        createdLocal = DateTimeOffset.FromUnixTimeSeconds(todayBaseUnix + 500 + backendHistoryRev).ToLocalTime().ToString("O", CultureInfo.InvariantCulture),
+                    },
+                },
+                counts = new { completed = 1, failed = 0, cancelled = 0 },
+                days = new[] { new { date = todayKey, total = 1, counts = new { completed = 1, failed = 0, cancelled = 0, pending = 0 } } },
+                groups = Array.Empty<object>(),
+            }),
+        };
+        using (var lagHistForm = new RouterMonitorForm(new RouterMonitorClient(lagHistHandler), observe: false)
+        { Opacity = 0, ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new(-30000, -30000) })
+        {
+            lagHistForm.NowUtc = () => lagClock;
+            lagHistForm.ConfigureFor(new Rectangle(area.X + 400, area.Bottom, 48, 44), true, 1f,
+                QuotaBackgroundPalette.Resolve(AppSettings.DefaultBackgroundPalette), area);
+            lagHistForm.Show();
+            Pump(lagHistForm.SetDetailsAsync(true));
+            Pump(lagHistForm.RefreshViewAsync());
+            var lagSummaryLabel = AllControls(lagHistForm).OfType<Label>().Single(l => l.AccessibleDescription?.Contains("记录快照") == true);
+            Check(lagHistForm.IsHistoryLagging
+                && lagHistForm.LastHistorySignature.EndsWith("|rev:10|snap:sv-10", StringComparison.Ordinal)
+                && lagHistForm.LastHistorySnapshotVersion == "sv-10"
+                && lagSummaryLabel.Text.Contains("延迟"),
+                "F14c: History cache binds actual returned revision (10) and snapshotVersion (sv-10) instead of request-time overview revision (11)");
+
+            // Advance only 3s (well under 10s retry and 60s refresh) after watcher catches up to rev 11.
+            backendHistoryRev = 11L;
+            lagClock = lagClock.AddSeconds(3);
+            Pump(lagHistForm.RefreshViewAsync());
+            Check(!lagHistForm.IsHistoryLagging
+                && lagHistForm.LastHistorySignature.EndsWith("|rev:11|snap:sv-11", StringComparison.Ordinal)
+                && lagHistForm.LastHistorySnapshotVersion == "sv-11"
+                && !lagSummaryLabel.Text.Contains("延迟"),
+                "F14d: Lagging history triggers short-interval retry (3s) and converges immediately to revision 11 without waiting 60s");
+            lagHistForm.Close();
+        }
+
+        // 17. F18: Interleaved mixed-history deep pagination is linear O(N) (not O(N^2)) and stops immediately on cancellation.
+        const int deepCount = 500;
+        var deepDirectRows = Enumerable.Range(0, deepCount).Select(i => JsonSerializer.SerializeToElement(new
+        {
+            id = $"dd-{i:0000}",
+            task = $"Direct Deep {i}",
+            outcome = "completed",
+            createdAt = (double)(todayBaseUnix + 100_000 - i * 20), // even timestamps: 100000, 99980, ...
+        })).ToArray();
+        var deepVerifyRows = Enumerable.Range(0, deepCount).Select(i => JsonSerializer.SerializeToElement(new
+        {
+            historyKind = "verify",
+            id = $"verify:dv-{i:0000}",
+            task = $"Verify Deep {i}",
+            outcome = "completed",
+            cleanupVerified = true,
+            createdAt = (double)(todayBaseUnix + 99_990 - i * 20), // interleaved odd timestamps: 99990, 99970, ...
+            createdLocal = DateTimeOffset.FromUnixTimeSeconds(todayBaseUnix + 99_990 - i * 20).ToLocalTime().ToString("O", CultureInfo.InvariantCulture),
+        })).ToArray();
+        using var deepHandler = new Fixture
+        {
+            Empty = true,
+            EmptyQueue = true,
+            AdvertiseVerifyOverview = true,
+            AdvertiseVerifyHistory = true,
+            ProjectCatalog = JsonSerializer.SerializeToElement(new[]
+            {
+                new { key = Fixture.Project, name = "POB", projectPath = pobPath, mode = "direct", pending = 0, running = false, recorded = deepCount, legacyTasks = 0 },
+            }),
+            HistoryItems = deepDirectRows,
+            VerifyHistoryResponder = queryStr =>
+            {
+                var q = System.Web.HttpUtility.ParseQueryString(queryStr);
+                var off = int.Parse(q["offset"] ?? "0", CultureInfo.InvariantCulture);
+                var lim = int.Parse(q["limit"] ?? "20", CultureInfo.InvariantCulture);
+                return JsonSerializer.SerializeToElement(new
+                {
+                    available = true,
+                    revision = 99L,
+                    snapshotVersion = "sv-deep-99",
+                    total = deepVerifyRows.Length,
+                    offset = off,
+                    limit = lim,
+                    items = deepVerifyRows.Skip(off).Take(lim).ToArray(),
+                    counts = new { completed = deepVerifyRows.Length, failed = 0, cancelled = 0 },
+                    days = Array.Empty<object>(),
+                    groups = Array.Empty<object>(),
+                });
+            },
+        };
+        using var deepClient = new RouterMonitorClient(deepHandler);
+        var deepSnap = deepClient.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
+        deepHandler.Routes.Clear();
+        var deepPage = deepClient.HistoryPageAsync(deepSnap, "all", "finished", "all", "", offset: 400, limit: 20).GetAwaiter().GetResult();
+        var deepDirectCalls = deepHandler.Routes.Count(r => r.AbsolutePath == "/api/history");
+        var deepItems = RouterJson.Rows(deepPage, "items").Select(r => RouterJson.Text(r, "id")).ToArray();
+        // With target = 420: linear prefix reads directHead (1) + ceil(420/100) = 5 chunks = 6 total /api/history requests (O(N), vs 16+ O(N^2)).
+        // Global interleaved index 400 = direct index 200 (dd-0200), index 401 = verify index 200 (verify:dv-0200), ...
+        Check(RouterJson.Integer(deepPage, "total") == 1000
+            && deepItems.Length == 20
+            && deepItems[0] == "dd-0200" && deepItems[1] == "verify:dv-0200" && deepItems[19] == "verify:dv-0209"
+            && deepDirectCalls <= 7,
+            $"F18a: Deep interleaved pagination uses linear O(N) Direct reads (actual /api/history calls={deepDirectCalls}) and preserves exact order");
+
+        // Cancellation stops deep pagination with zero subsequent requests.
+        using var cancelCts = new CancellationTokenSource();
+        var callsAfterCancel = 0;
+        var canceled = false;
+        deepHandler.OnRequest = uri =>
+        {
+            if (canceled) callsAfterCancel++;
+            else if (uri.AbsolutePath == "/api/verify/history" && deepHandler.Routes.Count >= 3)
+            {
+                canceled = true;
+                cancelCts.Cancel();
+            }
+        };
+        deepHandler.Routes.Clear();
+        Throws<OperationCanceledException>(() => deepClient.HistoryPageAsync(deepSnap, "all", "finished", "all", "", offset: 400, cancellationToken: cancelCts.Token, limit: 20).GetAwaiter().GetResult());
+        deepHandler.OnRequest = null;
+        Check(callsAfterCancel == 0, $"F18b: Canceled deep pagination issues zero follow-up requests (afterCancel={callsAfterCancel})");
     }
 }

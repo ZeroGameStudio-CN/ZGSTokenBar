@@ -950,7 +950,7 @@ internal static partial class RouterModuleTests
         internal const string Project = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         internal readonly List<Uri> Routes = [];
         internal int Posts, ReadsCanceled, HistoryTotal = 76;
-        internal TaskCompletionSource? HoldHistory, HoldQueue, HoldHealth;
+        internal TaskCompletionSource? HoldHistory, HoldQueue, HoldHealth, HoldProjects, VerifyOverviewRequested;
         internal JsonElement? LastControl;
         internal JsonElement? ProjectCatalog;
         internal JsonElement[]? HistoryItems;
@@ -958,10 +958,15 @@ internal static partial class RouterModuleTests
         internal readonly Dictionary<string, JsonElement> HistorySlotDetails = new(StringComparer.Ordinal);
         internal readonly Dictionary<string, JsonElement> ProjectViews = new(StringComparer.Ordinal);
         internal string? UnavailableProject, FirstSource;
+        internal string HealthInstanceId = new('d', 32);
         internal string Elapsed = "1:25";
         internal bool FailQueue, FailHistory, EmptyQueue, QueuePriorities, RespectDayFilter;
         internal bool AdvertiseVerifyOverview, AdvertiseVerifyHistory;
         internal Func<string, JsonElement>? VerifyHistoryResponder;
+        internal Func<string, HttpResponseMessage>? VerifyHistoryRawResponder;
+        internal Action<Uri>? OnRequest;
+        internal string VerifyOverviewFailureMode = "none";
+        internal string VerifyHistoryFailureMode = "none";
         internal string[]? HistoryTaskSamples, QueueTaskSamples;
         internal string[]? HistorySourceSamples;
         internal JsonElement? VerifyOverviewPayload;
@@ -969,6 +974,7 @@ internal static partial class RouterModuleTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Routes.Add(request.RequestUri!);
+            OnRequest?.Invoke(request.RequestUri!);
             if (SimulateConnectionRefused) throw new HttpRequestException("Synthetic connection refused");
             if (request.Method == HttpMethod.Post)
             {
@@ -979,10 +985,11 @@ internal static partial class RouterModuleTests
                 return Json(new { ok = true, requestId = new string('a', 32), notice = "取消已请求 · 等待清理", result = new { cleanupVerified = false } });
             }
             var route = request.RequestUri!.AbsolutePath;
-            var gate = route switch { "/api/history" => HoldHistory, "/api/queue" => HoldQueue, "/health" => HoldHealth, _ => null };
+            if (route == "/api/verify/overview") VerifyOverviewRequested?.TrySetResult();
+            var gate = route switch { "/api/history" => HoldHistory, "/api/queue" => HoldQueue, "/health" => HoldHealth, "/api/projects" => HoldProjects, _ => null };
             if (gate is not null)
             {
-                try { await gate.Task.WaitAsync(cancellationToken); }
+                try { await gate.Task.WaitAsync(cancellationToken).ConfigureAwait(false); }
                 catch (OperationCanceledException) { ReadsCanceled++; throw; }
             }
             if (route == "/health")
@@ -991,17 +998,42 @@ internal static partial class RouterModuleTests
                 if (AdvertiseVerifyOverview)
                 {
                     var caps = AdvertiseVerifyHistory ? new[] { "verify-overview", "verify-history" } : new[] { "verify-overview" };
-                    return Json(new { apiVersion = OldApi ? 0 : 1, instanceId = new string('d', 32), capabilities = caps });
+                    return Json(new { apiVersion = OldApi ? 0 : 1, instanceId = HealthInstanceId, capabilities = caps });
                 }
-                return Json(new { apiVersion = OldApi ? 0 : 1, instanceId = new string('d', 32) });
+                return Json(new { apiVersion = OldApi ? 0 : 1, instanceId = HealthInstanceId });
             }
             if (route == "/api/verify/overview")
             {
+                if (VerifyOverviewFailureMode == "timeout") throw new TaskCanceledException("Synthetic verify overview timeout");
+                if (VerifyOverviewFailureMode == "503")
+                    return new(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{\"error\":\"Verify overview unavailable\"}", Encoding.UTF8, "application/json") };
+                if (VerifyOverviewFailureMode == "bad_json")
+                    return new(HttpStatusCode.OK) { Content = new StringContent("{invalid-json", Encoding.UTF8, "application/json") };
+                if (VerifyOverviewFailureMode == "unavailable")
+                    return Json(new { available = false, configured = true, error = "overview file missing" });
+                if (VerifyOverviewFailureMode == "not_configured")
+                    return Json(new { available = false, configured = false, reason = "not_configured" });
+                if (VerifyOverviewFailureMode == "bare_available")
+                    return Json(new { available = true });
+                if (VerifyOverviewFailureMode == "bad_slots_type")
+                    return Json(new { available = true, slots = 1, counts = new { queued = 0 } });
                 if (VerifyOverviewPayload is { } verifyPayload) return Json(verifyPayload);
                 return Json(SampleVerifyOverview());
             }
             if (route == "/api/verify/history")
             {
+                if (VerifyHistoryFailureMode == "timeout") throw new TaskCanceledException("Synthetic verify history timeout");
+                if (VerifyHistoryFailureMode == "503")
+                    return new(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{\"error\":\"Verify history unavailable\"}", Encoding.UTF8, "application/json") };
+                if (VerifyHistoryFailureMode == "warming")
+                    return Json(new { available = false, warming = true, total = 0, offset = 0, limit = 50, items = Array.Empty<object>(), counts = new { completed = 0, failed = 0, cancelled = 0 }, days = Array.Empty<object>(), groups = Array.Empty<object>() });
+                if (VerifyHistoryFailureMode == "unavailable")
+                    return Json(new { available = false, configured = true, total = 0, offset = 0, limit = 50, items = Array.Empty<object>(), counts = new { completed = 0, failed = 0, cancelled = 0 }, days = Array.Empty<object>(), groups = Array.Empty<object>() });
+                if (VerifyHistoryFailureMode == "not_configured")
+                    return Json(new { available = false, configured = false, reason = "not_configured", total = 0, offset = 0, limit = 50, items = Array.Empty<object>(), counts = new { completed = 0, failed = 0, cancelled = 0 }, days = Array.Empty<object>(), groups = Array.Empty<object>() });
+                if (VerifyHistoryFailureMode == "bare_available")
+                    return Json(new { available = true });
+                if (VerifyHistoryRawResponder is { } rawResponder) return rawResponder(request.RequestUri.Query);
                 if (VerifyHistoryResponder is { } responder) return Json(responder(request.RequestUri.Query));
                 return Json(new { available = false, total = 0, offset = 0, limit = 50, items = Array.Empty<object>(), counts = new { completed = 0, failed = 0, cancelled = 0 }, days = Array.Empty<object>(), groups = Array.Empty<object>() });
             }

@@ -16,12 +16,22 @@ public sealed partial class RouterMonitorClient : IDisposable
         { BaseAddress = Address, Timeout = TimeSpan.FromSeconds(15) };
     }
 
-    private static readonly TimeSpan VerifyOverviewTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan VerifyOverviewTimeout = TimeSpan.FromSeconds(5);
+
+    internal static bool IsHistoryRoute(string route) =>
+        route == "api/history"
+        || route.StartsWith("api/history?", StringComparison.Ordinal)
+        || route == "api/verify/history"
+        || route.StartsWith("api/verify/history?", StringComparison.Ordinal);
+
+    internal static TimeSpan RouteTimeout(string route) => TimeSpan.FromSeconds(IsHistoryRoute(route) ? 12 : 8);
+
+    internal static int RouteMaxBytes(string route) => (IsHistoryRoute(route) ? 2 : 1) * 1024 * 1024;
 
     public Task<JsonElement> ReadAsync(string route, CancellationToken cancellationToken = default)
     {
-        var history = route == "api/history" || route.StartsWith("api/history?", StringComparison.Ordinal);
-        return ReadAsync(route, TimeSpan.FromSeconds(history ? 12 : 8), history, cancellationToken);
+        var history = IsHistoryRoute(route);
+        return ReadAsync(route, RouteTimeout(route), history, cancellationToken);
     }
 
     private async Task<JsonElement> ReadAsync(string route, TimeSpan timeout, bool history, CancellationToken cancellationToken)
@@ -48,18 +58,30 @@ public sealed partial class RouterMonitorClient : IDisposable
     public Task<JsonElement> ReadVerifyOverviewAsync(CancellationToken cancellationToken = default) =>
         ReadAsync("api/verify/overview", cancellationToken);
 
-    public async Task<JsonElement?> TryReadVerifyOverviewAsync(CancellationToken cancellationToken = default)
+    public async Task<(VerifyFetchOutcome Outcome, JsonElement? Payload)> TryReadVerifyOverviewResultAsync(CancellationToken cancellationToken = default)
     {
         try
         {
             var payload = await ReadAsync("api/verify/overview", VerifyOverviewTimeout, history: false, cancellationToken).ConfigureAwait(false);
-            return payload.ValueKind == JsonValueKind.Object ? payload : null;
+            if (payload.ValueKind != JsonValueKind.Object)
+                return (VerifyFetchOutcome.TransientFailure, null);
+            if (VerifyQueue.IsExplicitlyNotConfigured(payload))
+                return (VerifyFetchOutcome.NotConfigured, payload);
+            return VerifyQueue.HasValidStructure(payload)
+                ? (VerifyFetchOutcome.Ok, payload)
+                : (VerifyFetchOutcome.TransientFailure, payload);
         }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested
             && error is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException or IOException)
         {
-            return null;
+            return (VerifyFetchOutcome.TransientFailure, null);
         }
+    }
+
+    public async Task<JsonElement?> TryReadVerifyOverviewAsync(CancellationToken cancellationToken = default)
+    {
+        var (_, payload) = await TryReadVerifyOverviewResultAsync(cancellationToken).ConfigureAwait(false);
+        return payload;
     }
 
     public async Task<RouterSnapshot> SnapshotAsync(string? projectKey = null, CancellationToken cancellationToken = default,
@@ -68,29 +90,21 @@ public sealed partial class RouterMonitorClient : IDisposable
         var health = await ReadAsync("health", cancellationToken).ConfigureAwait(false);
         if (RouterJson.Integer(health, "apiVersion") != 1 || RouterJson.Text(health, "instanceId").Length != 32)
             throw new RouterCompatibilityException();
+        var instanceId = RouterJson.Text(health, "instanceId");
         var supportsVerify = HasCapability(health, "verify-overview");
         var supportsVerifyHistory = HasCapability(health, "verify-history");
-        var projects = await ReadAsync("api/projects", cancellationToken).ConfigureAwait(false);
-        if (projects.ValueKind != JsonValueKind.Array || projects.GetArrayLength() > 128)
-            throw new InvalidDataException("Invalid project catalog.");
-        _allCatalog = new(projects, DateTimeOffset.UtcNow);
-        if (projectKey == AllProjects)
-            return await AllSnapshotAsync(RouterJson.Text(health, "instanceId"), projects, supportsVerify, supportsVerifyHistory, cancellationToken, includeProjectKey).ConfigureAwait(false);
-        var selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Text(row, "key") == projectKey);
-        if (selected.ValueKind == JsonValueKind.Undefined)
-            selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Integer(row, "pending") > 0);
-        if (selected.ValueKind == JsonValueKind.Undefined)
-            selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Text(row, "windowPhase").Length > 0);
-        if (selected.ValueKind == JsonValueKind.Undefined) selected = projects.EnumerateArray().FirstOrDefault();
-        if (selected.ValueKind == JsonValueKind.Undefined) throw new InvalidDataException("No registered projects.");
-        var key = RouterJson.Text(selected, "key");
+
         using var verifyCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var viewTask = ProjectViewAsync(key, cancellationToken);
-        var verifyTask = supportsVerify ? TryReadVerifyOverviewAsync(verifyCts.Token) : Task.FromResult<JsonElement?>(null);
-        JsonElement view;
+        var verifyTask = supportsVerify
+            ? TryReadVerifyOverviewResultAsync(verifyCts.Token)
+            : Task.FromResult((VerifyFetchOutcome.NotSupported, (JsonElement?)null));
+
+        JsonElement projects;
         try
         {
-            view = await viewTask.ConfigureAwait(false);
+            projects = await ReadAsync("api/projects", cancellationToken).ConfigureAwait(false);
+            if (projects.ValueKind != JsonValueKind.Array || projects.GetArrayLength() > 128)
+                throw new InvalidDataException("Invalid project catalog.");
         }
         catch
         {
@@ -99,12 +113,44 @@ public sealed partial class RouterMonitorClient : IDisposable
             catch (OperationCanceledException) { }
             throw;
         }
-        var verify = await verifyTask.ConfigureAwait(false);
-        var snapshot = new RouterSnapshot(RouterJson.Text(health, "instanceId"), key, projects, view, DateTimeOffset.UtcNow)
+
+        _allCatalog = new(projects, DateTimeOffset.UtcNow);
+        if (projectKey == AllProjects)
+            return await AllSnapshotAsync(instanceId, projects, supportsVerify, supportsVerifyHistory, verifyTask, verifyCts, cancellationToken, includeProjectKey).ConfigureAwait(false);
+
+        var selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Text(row, "key") == projectKey);
+        if (selected.ValueKind == JsonValueKind.Undefined)
+            selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Integer(row, "pending") > 0);
+        if (selected.ValueKind == JsonValueKind.Undefined)
+            selected = projects.EnumerateArray().FirstOrDefault(row => RouterJson.Text(row, "windowPhase").Length > 0);
+        if (selected.ValueKind == JsonValueKind.Undefined) selected = projects.EnumerateArray().FirstOrDefault();
+        if (selected.ValueKind == JsonValueKind.Undefined)
+        {
+            verifyCts.Cancel();
+            try { await verifyTask.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            throw new InvalidDataException("No registered projects.");
+        }
+        var key = RouterJson.Text(selected, "key");
+        JsonElement view;
+        try
+        {
+            view = await ProjectViewAsync(key, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            verifyCts.Cancel();
+            try { await verifyTask.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            throw;
+        }
+        var (verifyOutcome, verifyPayload) = await verifyTask.ConfigureAwait(false);
+        var snapshot = new RouterSnapshot(instanceId, key, projects, view, DateTimeOffset.UtcNow)
         {
             SupportsVerifyOverview = supportsVerify,
             SupportsVerifyHistory = supportsVerifyHistory,
-            VerifyOverview = verify,
+            VerifyFetchOutcome = verifyOutcome,
+            VerifyOverview = verifyPayload,
         };
         if (!aggregateQueuedCount) return snapshot;
         // Pending includes running/blocked work; only each public view's queuedCount is a queue total.
@@ -285,8 +331,23 @@ public sealed record RouterSnapshot(string InstanceId, string ProjectKey, JsonEl
     public IReadOnlyList<RouterActiveProject> ActiveProjects { get; init; } = [];
     public bool SupportsVerifyOverview { get; init; }
     public bool SupportsVerifyHistory { get; init; }
+    public VerifyFetchOutcome VerifyFetchOutcome { get; init; } = VerifyFetchOutcome.NotSupported;
     public JsonElement? VerifyOverview { get; init; }
-    public bool IsFresh(DateTimeOffset now) => now >= ReceivedAt && now - ReceivedAt < TimeSpan.FromSeconds(10)
+    public bool HasIncompleteCatalog { get; init; }
+    public VerifyFetchOutcome EffectiveVerifyOutcome =>
+        !SupportsVerifyOverview
+            ? VerifyFetchOutcome.NotSupported
+            : VerifyFetchOutcome == VerifyFetchOutcome.NotConfigured
+                ? VerifyFetchOutcome.NotConfigured
+                : VerifyFetchOutcome == VerifyFetchOutcome.TransientFailure
+                    ? VerifyFetchOutcome.TransientFailure
+                    : VerifyQueue.IsExplicitlyNotConfigured(VerifyOverview)
+                        ? VerifyFetchOutcome.NotConfigured
+                        : VerifyQueue.HasValidStructure(VerifyOverview)
+                            ? VerifyFetchOutcome.Ok
+                            : VerifyFetchOutcome.TransientFailure;
+    public bool IsFresh(DateTimeOffset now) => !HasIncompleteCatalog
+        && now >= ReceivedAt && now - ReceivedAt < TimeSpan.FromSeconds(10)
         && (QueueObservedAt ?? RouterJson.Number(View, "observedAt")) is { } observed
         && now.ToUnixTimeMilliseconds() / 1000d - observed is >= -5 and < 10;
 }

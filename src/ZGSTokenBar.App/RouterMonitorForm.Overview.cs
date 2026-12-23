@@ -145,35 +145,31 @@ internal sealed partial class RouterMonitorForm
 
     private void ApplyOverviewSections(RouterSnapshot snapshot, bool fresh, RouterVerifyOverviewModel? parsed = null)
     {
-        _verifyBoard.Update(parsed ?? RouterVerifyOverviewModel.Parse(fresh ? snapshot.VerifyOverview : null));
+        _verifyBoard.Update(parsed ?? ResolveVerifyBoardModel());
         var verifyModel = _verifyBoard.Model;
 
-        // Primary Workspace card (filters out POB_Verify_* and all Verify slots, including offline standby)
-        var allVerifySlots = verifyModel.AllSlots.Count > 0 ? verifyModel.AllSlots : verifyModel.Slots;
-        var verifyPaths = new HashSet<string>(
-            allVerifySlots.Select(s => NormalizePath(s.ProjectPath)).Where(p => p.Length > 0),
-            StringComparer.OrdinalIgnoreCase);
-        var verifyNames = new HashSet<string>(
-            allVerifySlots.Select(s => s.SlotId),
-            StringComparer.OrdinalIgnoreCase);
-
-        bool IsVerifySlotProject(string name, string path) =>
-            name.StartsWith("POB_Verify_", StringComparison.OrdinalIgnoreCase)
-            || verifyNames.Contains(name)
-            || (path.Length > 0 && verifyPaths.Contains(NormalizePath(path)));
-
+        // Primary Workspace classification uses the independent LastGoodSlotRegistry (never visible board cards).
         var catalogRows = snapshot.Projects.ValueKind == JsonValueKind.Array
             ? OrderedProjects(snapshot.Projects)
             : [];
+        var deferUnknown = _verifySupport == VerifySupportState.Supported && _lastGoodVerifyOverview is null;
         var nonVerifyCatalog = catalogRows
-            .Where(r => !IsVerifySlotProject(RouterJson.Text(r, "name"), RouterJson.Text(r, "projectPath")))
+            .Where(r =>
+            {
+                var role = _lastGoodSlotRegistry.ClassifyProject(r, out _);
+                if (role == ProjectWorkspaceRole.Verify) return false;
+                if (role == ProjectWorkspaceRole.Unknown && deferUnknown) return false;
+                return true;
+            })
             .ToArray();
         var primaryRow = nonVerifyCatalog.FirstOrDefault(r => string.Equals(RouterJson.Text(r, "name"), "POB", StringComparison.OrdinalIgnoreCase));
+        if (primaryRow.ValueKind == JsonValueKind.Undefined && _stablePrimaryProjectKey.Length > 0)
+            primaryRow = nonVerifyCatalog.FirstOrDefault(r => RouterJson.Text(r, "key") == _stablePrimaryProjectKey);
         if (primaryRow.ValueKind == JsonValueKind.Undefined && nonVerifyCatalog.Length > 0) primaryRow = nonVerifyCatalog[0];
-
 
         var primaryName = primaryRow.ValueKind == JsonValueKind.Object ? RouterJson.Text(primaryRow, "name") : "";
         var primaryKey = primaryRow.ValueKind == JsonValueKind.Object ? RouterJson.Text(primaryRow, "key") : "";
+        if (primaryKey.Length > 0) _stablePrimaryProjectKey = primaryKey;
         // Catalog pending also includes running/blocked work. Use only the observed waiting count.
         var primaryWaiting = snapshot.WaitingFor(primaryKey);
         var activeByKey = new Dictionary<string, RouterActiveProject>(StringComparer.Ordinal);
@@ -324,7 +320,7 @@ internal sealed partial class RouterMonitorForm
             }
         }
         var slotId = _project == RouterMonitorClient.AllProjects ? null
-            : _verifyBoard.Model.Slots.FirstOrDefault(slot => ResolveProjectKey(snapshot, slot.ProjectPath, slot.SlotId) == _project)?.SlotId;
+            : _lastGoodSlotRegistry.ResolveSlotIdForProjectKey(snapshot.Projects, _project);
         _verifyBoard.SelectedSlotId = slotId;
         SyncProjectPicker(snapshot);
     }

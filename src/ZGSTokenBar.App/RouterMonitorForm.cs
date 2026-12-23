@@ -11,6 +11,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     private static readonly TimeSpan HistoryRefreshInterval = TimeSpan.FromMinutes(1);
     private const int MaxPageRows = 20;
     private static readonly TimeSpan HistoryRetryInterval = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan HistoryLagRetryInterval = TimeSpan.FromSeconds(2);
     private const string PickDateKey = "pick-date";
 
     private readonly RouterMonitorClient _client;
@@ -47,7 +48,40 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
     internal event EventHandler<string>? HistoryScopeChanged;
     internal bool HistoryFocused => _details && (ActiveControl == _history || _history.ContainsFocus);
     internal int RecentCount => _available ? _history.RowCount : 0;
-    internal int? VerifyQueueCount => _verifyBoard.Model.Available ? _verifyBoard.Model.Queued : null;
+    internal int? VerifyQueueCount =>
+        _available && _verifySupport == VerifySupportState.Supported
+        && _verifyObservation is VerifyObservationState.Fresh or VerifyObservationState.Delayed
+        && _verifyBoard.Model.Available
+            ? _verifyBoard.Model.Queued
+            : null;
+    internal VerifySupportState VerifySupport => _verifySupport;
+    internal VerifyObservationState VerifyObservation => _verifyObservation;
+    internal VerifySlotRegistry SlotRegistry => _lastGoodSlotRegistry;
+    internal string PrimaryProjectKey => _primaryProjectKey;
+    internal bool IsQueueVerifyStale => _queueVerifyStale;
+    internal bool IsHistoryLagging => _historyLagging;
+    internal string LastHistorySignature => _historySignature;
+    internal string LastHistorySnapshotVersion => _historySnapshotVersion;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<DateTimeOffset> NowUtc { get; set; } = static () => DateTimeOffset.UtcNow;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<string, bool>? ConfirmControlPrompt { get; set; }
+    private bool HasRetainedVerifyView => _verifySupport == VerifySupportState.Supported
+        && (_lastGoodVerifyModel is not null || _snapshot is not null);
+    private bool IsVerifyObservationStaleOrBlocked => IsVerifyObservationStaleOrBlockedAt(NowUtc());
+    private bool IsVerifyObservationStaleOrBlockedAt(DateTimeOffset now)
+    {
+        if (_verifySupport != VerifySupportState.Supported) return false;
+        if (_verifyObservation is VerifyObservationState.Stale or VerifyObservationState.Unavailable or VerifyObservationState.Loading)
+            return true;
+        if (_lastGoodVerifyOverview is not null)
+        {
+            var live = VerifyQueue.EvaluateObservation(_lastGoodVerifyOverview, now);
+            if (live is not (VerifyObservationState.Fresh or VerifyObservationState.Delayed))
+                return true;
+        }
+        return false;
+    }
     internal string WorkspaceStatus => _direct is not null && _project != RouterMonitorClient.AllProjects ? _direct.Headline.Text : _primaryHeadline.Text;
     private const int QueuePreviewRows = 3, HistoryPreviewRows = 4;
     private static readonly Size GlanceSize = new(680, 600);
@@ -57,7 +91,7 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         get
         {
             if (_pinnedSize is { } pinned) return pinned;
-            if (!_available && _viewFailureNotice.Length > 0) return new(GlanceSize.Width, 158);
+            if (!_available && _viewFailureNotice.Length > 0 && !HasRetainedVerifyView) return new(GlanceSize.Width, 158);
             if (_details) return PreferredBodySize;
             if (_snapshot is not null && _primaryLogicalHeight <= 56
                 && _snapshot.QueuedCount == 0 && _verifyBoard.Model is { Active: 0, Queued: 0, Blocked: 0 }
@@ -302,7 +336,10 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
             _freshness.ForeColor = UiTokens.Muted;
             _primaryProjectTag.Text = "";
             _primarySingle.Visible = _primaryDetail.Visible = _active.Visible = false;
-            _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
+            if (_verifySupport == VerifySupportState.Supported)
+                _verifyBoard.Update(ResolveVerifyBoardModel());
+            else
+                _verifyBoard.Update(RouterVerifyOverviewModel.Empty);
             _freshness.Visible = true;
             _freshness.Text = "连接中";
         }
@@ -349,7 +386,10 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
 
     private void UpdateControls()
     {
-        var snapshotFresh = _pinned && _available && !_controlling && !Switching && _snapshot?.IsFresh(DateTimeOffset.UtcNow) == true;
+        var now = NowUtc();
+        var snapshotFresh = _pinned && _available && !_controlling && !Switching && !_instanceSyncPending
+            && _snapshot?.IsFresh(now) == true
+            && !IsVerifyObservationStaleOrBlockedAt(now);
         var fresh = snapshotFresh && _snapshot?.ProjectKey != RouterMonitorClient.AllProjects;
         var current = fresh && RouterJson.IsHex(RouterJson.Text(_snapshot!.View, "requestId"), 32);
         _currentMenuButton.Enabled = current;
@@ -374,7 +414,8 @@ internal sealed partial class RouterMonitorForm : MonitorPanelForm
         _overviewStop.Text = RouterJson.Text(overviewRecovery, "label", "停止并收尾");
 
         var row = _queue.SelectedRows.Count == 0 ? default : _queue.SelectedRows[0].Tag is JsonElement element ? element : default;
-        _queueCancel.Enabled = _details && fresh && _queueReady && !_queueLoading && row.ValueKind == JsonValueKind.Object
+        _queueCancel.Enabled = _details && fresh && _queueReady && !_queueLoading && !_queueVerifyStale
+            && row.ValueKind == JsonValueKind.Object
             && _project != RouterMonitorClient.AllProjects && !VerifyQueue.IsPoolRow(row);
         _top.Enabled = _up.Enabled = _queueCancel.Enabled && RouterJson.Integer(row, "rank") > 1;
         _down.Enabled = _queueCancel.Enabled && !RouterJson.Boolean(row, "last");

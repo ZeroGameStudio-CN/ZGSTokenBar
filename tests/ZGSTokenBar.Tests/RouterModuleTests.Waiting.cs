@@ -46,10 +46,10 @@ internal static partial class RouterModuleTests
         var all = client.SnapshotAsync(RouterMonitorClient.AllProjects).GetAwaiter().GetResult();
         var captured = DateTimeOffset.FromUnixTimeSeconds(now);
         var boundary = all with { ReceivedAt = captured, QueueObservedAt = now,
-            VerifyOverview = JsonSerializer.SerializeToElement(new { available = true, updatedAt = now - 115 }) };
+            VerifyOverview = JsonSerializer.SerializeToElement(new { available = true, updatedAt = now - 115, slots = Array.Empty<object>(), counts = new { queued = 0 } }) };
         Check(VerifyQueue.CanReuse(boundary, boundary, captured.AddSeconds(4))
             && VerifyQueue.CanReuse(boundary, boundary with { VerifyOverview = JsonSerializer.SerializeToElement(
-                new { available = true, updatedAt = now - 115 }) }, captured.AddSeconds(4))
+                new { available = true, updatedAt = now - 115, slots = Array.Empty<object>(), counts = new { queued = 0 } }) }, captured.AddSeconds(4))
             && !VerifyQueue.CanReuse(boundary, boundary, captured.AddSeconds(6))
             && !VerifyQueue.CanReuse(boundary, boundary with { VerifyOverview = null }, captured)
             && !VerifyQueue.CanReuse(boundary, boundary with { VerifyOverview = overview }, captured),
@@ -109,14 +109,106 @@ internal static partial class RouterModuleTests
         next.PerformClick();
         var pageTwoId = RouterJson.Text((JsonElement)grid.Rows[0].Tag!, "id");
         Check(pageTwoId != firstId, "The second slot queue page is visible");
+        // 20s heartbeat advancing updatedAt/daemonHeartbeatAt and admission sampling noise must NOT invalidate queue reuse or flicker rows.
+        var heartbeatNow = DateTimeOffset.FromUnixTimeSeconds(now);
+        var heartbeatSnap = all with
+        {
+            ReceivedAt = heartbeatNow,
+            QueueObservedAt = now,
+            VerifyOverview = JsonSerializer.SerializeToElement(new
+            {
+                available = true,
+                updatedAt = now - 20,
+                daemonHeartbeatAt = now - 20,
+                daemonPid = 4242,
+                admission = new { sampledAt = now - 20, pid = 4242, limit = 2, testLimit = 1, pressure = "normal", cpuPercent = 22.0, availableMb = 32768 },
+                counts = new { running = 1, blockedSlots = 1, active = 11, blocked = 10, queued = 9, completed = 5 },
+                slots = new object[] {
+                    new { slotId = "POB_Verify_01", displayLabel = "POB 无头", projectPath = head, editorMode = "batchmode",
+                        state = "leased", loadedChangeset = 20367, repoBranchKey = "POB:/main", editorRamMb = 1200.0 },
+                    new { slotId = "POB_Verify_03", displayLabel = "POB GUI", projectPath = gui, editorMode = "gui",
+                        state = "dirty_blocked", pendingCount = 22, loadedChangeset = 20367, repoBranchKey = "POB:/main", editorRamMb = 1400.0 },
+                },
+                queued = new[] {
+                    Wait(1, "房间光照绑定"), Wait(2, "存档兼容性回归"), Wait(3, "战斗提示录屏", "gui"),
+                },
+                recent = new object[] { new { id = "r1", displayName = "old" } },
+            }),
+        };
+        var heartbeatNextOverview = JsonSerializer.SerializeToElement(new
+        {
+            available = true,
+            updatedAt = now,
+            daemonHeartbeatAt = now,
+            daemonPid = 4242,
+            admission = new { sampledAt = now, pid = 4242, limit = 2, testLimit = 1, pressure = "normal", cpuPercent = 48.5, availableMb = 29000 },
+            counts = new { running = 1, blockedSlots = 1, active = 11, blocked = 10, queued = 9, completed = 6 },
+            slots = new object[] {
+                new { slotId = "POB_Verify_01", displayLabel = "POB 无头", projectPath = head, editorMode = "batchmode",
+                    state = "leased", loadedChangeset = 20367, repoBranchKey = "POB:/main", editorRamMb = 1520.0 },
+                new { slotId = "POB_Verify_03", displayLabel = "POB GUI", projectPath = gui, editorMode = "gui",
+                    state = "dirty_blocked", pendingCount = 22, loadedChangeset = 20367, repoBranchKey = "POB:/main", editorRamMb = 1620.0 },
+            },
+            queued = new[] {
+                Wait(1, "房间光照绑定"), Wait(2, "存档兼容性回归"), Wait(3, "战斗提示录屏", "gui"),
+            },
+            recent = new object[] { new { id = "r2", displayName = "new" }, new { id = "r1", displayName = "old" } },
+        });
+        var changedQueueOverview = JsonSerializer.SerializeToElement(new
+        {
+            available = true,
+            updatedAt = now,
+            daemonHeartbeatAt = now,
+            daemonPid = 4242,
+            admission = new { sampledAt = now, pid = 4242, limit = 2, testLimit = 1, pressure = "normal" },
+            slots = new object[] {
+                new { slotId = "POB_Verify_01", displayLabel = "POB 无头", projectPath = head, editorMode = "batchmode",
+                    state = "leased", loadedChangeset = 20367, repoBranchKey = "POB:/main" },
+                new { slotId = "POB_Verify_03", displayLabel = "POB GUI", projectPath = gui, editorMode = "gui",
+                    state = "dirty_blocked", pendingCount = 22, loadedChangeset = 20367, repoBranchKey = "POB:/main" },
+            },
+            queued = new[] {
+                Wait(1, "房间光照绑定"), Wait(3, "战斗提示录屏", "gui"),
+            },
+        });
+        Check(VerifyQueue.SamePayload(heartbeatSnap.VerifyOverview, heartbeatNextOverview)
+            && VerifyQueue.CanReuse(heartbeatSnap, heartbeatSnap with { VerifyOverview = heartbeatNextOverview }, heartbeatNow)
+            && !VerifyQueue.SamePayload(heartbeatSnap.VerifyOverview, changedQueueOverview)
+            && !VerifyQueue.CanReuse(heartbeatSnap, heartbeatSnap with { VerifyOverview = changedQueueOverview }, heartbeatNow),
+            "20s heartbeat updates to updatedAt/daemonHeartbeatAt/RAM keep SamePayload and CanReuse true, while substantive queue changes invalidate");
+
+        var queueCleared = false;
+        grid.RowsRemoved += (_, _) => queueCleared |= grid.RowCount == 0;
         handler.HoldQueue = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var pending = form.RefreshQueueAsync();
         using var cloned = JsonDocument.Parse(overview.GetRawText());
-        form.ApplySnapshot(form.Snapshot! with { VerifyOverview = cloned.RootElement.Clone() });
+        var heartbeatOverview = JsonSerializer.SerializeToElement(new
+        {
+            available = true,
+            updatedAt = now + 20,
+            daemonHeartbeatAt = now + 20,
+            counts = new { running = 1, blockedSlots = 1, active = 11, blocked = 10, queued = 9 },
+            slots = new object[] {
+                new { slotId = "POB_Verify_01", displayLabel = "POB 无头", projectPath = head, editorMode = "batchmode",
+                    state = "leased", loadedChangeset = 20367, repoBranchKey = "POB:/main" },
+                new { slotId = "POB_Verify_03", displayLabel = "POB GUI", projectPath = gui, editorMode = "gui",
+                    state = "dirty_blocked", pendingCount = 22, loadedChangeset = 20367, repoBranchKey = "POB:/main",
+                    dirtySummary = new { unexpected = new[] { new { relativePath = "Assets/Test.mat" } } } },
+            },
+            queued = new[] {
+                Wait(1, "房间光照绑定"), Wait(2, "存档兼容性回归"), Wait(3, "战斗提示录屏", "gui"),
+                Wait(4, "输入设置"), Wait(5, "本地化"), Wait(6, "主菜单"),
+                Wait(7, "房间切换"), Wait(8, "角色动效", "gui"), Wait(9, "反馈入口"),
+                Wait(9, "重复"), Wait(10, "已分配", slotId: "POB_Verify_01"), Wait(11, "已取消", phase: "cancelled"),
+            },
+        });
+        form.ApplySnapshot(form.Snapshot! with { VerifyOverview = heartbeatOverview });
         handler.HoldQueue.SetResult();
         Pump(pending);
-        Check(grid.RowCount > 0 && RouterJson.Text((JsonElement)grid.Rows[0].Tag!, "id") == pageTwoId,
-            "An equivalent poll during the queue read preserves page two");
+        Check(grid.RowCount > 0 && !queueCleared && RouterJson.Text((JsonElement)grid.Rows[0].Tag!, "id") == pageTwoId,
+            "A 20s heartbeat advancing updatedAt/daemonHeartbeatAt during queue read preserves page two with zero flicker or clear");
+
+        // Verify transient disconnect/staleness must preserve the last complete merged queue page and mark it stale instead of overwriting with Direct-only rows.
         handler.Empty = handler.EmptyQueue = false;
         handler.HoldQueue = new(TaskCreationOptions.RunContinuationsAsynchronously);
         pending = form.RefreshQueueAsync();
@@ -124,9 +216,49 @@ internal static partial class RouterModuleTests
         handler.HoldQueue.SetResult();
         Pump(pending);
         handler.HoldQueue = null;
-        Check(grid.RowCount > 0 && grid.Columns["source"]!.HeaderText == "来源"
-            && grid.Rows.Cast<DataGridViewRow>().All(r => !VerifyQueue.IsPoolRow((JsonElement)r.Tag!))
-            && RouterJson.Integer((JsonElement)grid.Rows[0].Tag!, "rank") > 1,
-            "Pool disconnect during a read restores the same Editor page without a stale Verify prefix");
+        var queueHeading = controls.OfType<Label>().First(l => l.Text.StartsWith("等待分槽") || l.Text.StartsWith("排队"));
+        Check(grid.RowCount > 0 && form.IsQueueVerifyStale
+            && grid.Rows.Cast<DataGridViewRow>().All(r => VerifyQueue.IsPoolRow((JsonElement)r.Tag!))
+            && RouterJson.Text((JsonElement)grid.Rows[0].Tag!, "id") == pageTwoId
+            && (queueHeading.Text.Contains("状态未确认") || queueHeading.Text.Contains("已过期"))
+            && !cancel.Enabled,
+            "Transient Verify disconnect during a queue read preserves the last complete merged page and marks it stale without overwriting with Direct-only rows");
+
+        // Follow-up routine queue poll while Verify remains stale/unavailable must keep the retained merged page intact.
+        Pump(form.RefreshQueueAsync());
+        Check(grid.RowCount > 0 && form.IsQueueVerifyStale
+            && grid.Rows.Cast<DataGridViewRow>().All(r => VerifyQueue.IsPoolRow((JsonElement)r.Tag!))
+            && RouterJson.Text((JsonElement)grid.Rows[0].Tag!, "id") == pageTwoId,
+            "Subsequent routine queue refresh while Verify is unavailable does not silently drop Verify prefix or jump pages");
+
+        // F23: QueueFingerprint shares VerifyPoolStatus.Read admission validity rules (sampledAt window and limit/testLimit bounds).
+        JsonElement BuildAdmissionOverview(long sampledAt, int limitVal, int testLimitVal, string pressure, double cpu) =>
+            JsonSerializer.SerializeToElement(new
+            {
+                available = true,
+                updatedAt = now,
+                daemonHeartbeatAt = now,
+                daemonPid = 4242,
+                admission = new { sampledAt, pid = 4242, limit = limitVal, testLimit = testLimitVal, pressure, cpuPercent = cpu, availableMb = 16384 },
+                counts = new { queued = 1 },
+                slots = new object[]
+                {
+                    new { slotId = "POB_Verify_01", displayLabel = "POB 无头", projectPath = head, editorMode = "batchmode", state = "clean", repoBranchKey = "POB:/main" },
+                },
+                queued = new[] { Wait(1, "压力校验") },
+            });
+
+        var admNow = DateTimeOffset.FromUnixTimeSeconds(now);
+        var admValidA = BuildAdmissionOverview(now - 5, 2, 1, "cpu", 92.0);
+        var admValidNoise = BuildAdmissionOverview(now - 25, 2, 1, "cpu", 95.5);
+        var admStaleSample = BuildAdmissionOverview(now - 100, 2, 1, "cpu", 92.0);
+        var admInvalidLimit = BuildAdmissionOverview(now - 5, 0, 0, "cpu", 92.0);
+        var reasonValid = VerifyQueue.Read(admValidA, admNow).Single().Reason;
+        var reasonStale = VerifyQueue.Read(admStaleSample, admNow).Single().Reason;
+        Check(reasonValid == "CPU 繁忙" && reasonStale == "等待分槽"
+            && VerifyQueue.SamePayload(admValidA, admValidNoise, admNow)
+            && !VerifyQueue.SamePayload(admValidA, admStaleSample, admNow)
+            && !VerifyQueue.SamePayload(admValidA, admInvalidLimit, admNow),
+            "F23: QueueFingerprint matches WaitingReason admission validity (invalidates on sampledAt expiry or invalid limits while ignoring valid sampling noise)");
     }
 }

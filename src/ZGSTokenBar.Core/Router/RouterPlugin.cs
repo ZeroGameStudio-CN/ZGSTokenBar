@@ -7,11 +7,31 @@ public sealed record RouterCardReading(bool Connected, MiniCardContribution? Car
 public sealed class RouterPlugin : IDisposable
 {
     public const string Id = "zgstokenbar.monitor.router";
-    private readonly RouterMonitorClient _client;
-    private bool _seen;
+    private static readonly TimeSpan VerifyHoldWindow = TimeSpan.FromSeconds(60);
+    private const int MaxVerifyTransientFailures = 2;
 
-    public RouterPlugin() : this(new RouterMonitorClient()) { }
-    public RouterPlugin(RouterMonitorClient client) => _client = client;
+    private sealed record RetainedVerifySummary(
+        string InstanceId,
+        DateTimeOffset CapturedAt,
+        string SlotsText,
+        string SlotsStatus,
+        int Queued,
+        string? QueuedStatus,
+        int Active,
+        int Blocked);
+
+    private readonly RouterMonitorClient _client;
+    private readonly Func<DateTimeOffset> _clock;
+    private bool _seen;
+    private RetainedVerifySummary? _lastVerify;
+    private int _verifyFailures;
+
+    public RouterPlugin() : this(new RouterMonitorClient(), null) { }
+    public RouterPlugin(RouterMonitorClient client, Func<DateTimeOffset>? clock = null)
+    {
+        _client = client;
+        _clock = clock ?? (static () => DateTimeOffset.UtcNow);
+    }
 
     public async ValueTask<RouterCardReading> RefreshAsync(CancellationToken cancellationToken)
     {
@@ -24,8 +44,14 @@ public sealed class RouterPlugin : IDisposable
         try
         {
             var snapshot = await _client.SnapshotAsync(cancellationToken: cancellationToken, aggregateQueuedCount: true);
+            var now = _clock();
             _seen = true;
-            connected = snapshot.IsFresh(DateTimeOffset.UtcNow);
+            if (_lastVerify is not null && (_lastVerify.InstanceId != snapshot.InstanceId || !snapshot.SupportsVerifyOverview))
+            {
+                _lastVerify = null;
+                _verifyFailures = 0;
+            }
+            connected = snapshot.IsFresh(now);
             state = connected ? RouterJson.Text(snapshot.View, "headline") : "数据过期";
             detail = RouterJson.Text(snapshot.View, "task");
             waiting = connected ? snapshot.QueuedCount : 0;
@@ -59,50 +85,81 @@ public sealed class RouterPlugin : IDisposable
                 };
             if (connected && (RouterJson.Field(snapshot.View, "currentExecution").ValueKind == System.Text.Json.JsonValueKind.Object || hasWindow))
                 elapsed = RouterJson.Text(snapshot.View, "elapsed");
-            if (connected && snapshot.VerifyOverview is { ValueKind: System.Text.Json.JsonValueKind.Object } verify
-                && VerifyQueue.Available(verify, DateTimeOffset.UtcNow))
+
+            if (snapshot.SupportsVerifyOverview)
             {
-                var slots = RouterJson.Rows(verify, "slots")
-                    .Where(slot => !string.Equals(RouterJson.Text(slot, "state"), "offline", StringComparison.OrdinalIgnoreCase))
-                    .ToArray();
-                var standbyCount = slots.Count(VerifyQueue.IsStandbySlot);
-                var cleanCount = slots.Count(slot => RouterJson.Text(slot, "state") == "clean" && !VerifyQueue.IsStandbySlot(slot));
-                var leasedCount = slots.Count(slot => RouterJson.Text(slot, "state") is "leased" or "reclaiming");
-                var dirtyCount = slots.Count(slot => RouterJson.Text(slot, "state") == "dirty_blocked");
-                var counts = RouterJson.Field(verify, "counts");
-                var vQueued = RouterJson.Integer(counts, "queued");
-                waiting += vQueued;
-                var pool = VerifyPoolStatus.Read(verify);
-                var vActive = pool.Running;
-                var vBlocked = pool.BlockedSlots;
-                var hotTotal = Math.Max(cleanCount, slots.Length - standbyCount);
-                var parts = new List<string>(4) { $"{cleanCount}/{hotTotal} 就绪" };
-                if (leasedCount > 0) parts.Add($"{leasedCount} 验证");
-                if (dirtyCount > 0) parts.Add($"{dirtyCount} 待清");
-                if (pool.Limit > 0) parts.Add($"上限 {pool.Limit}");
-                if (standbyCount > 0 && leasedCount == 0 && dirtyCount == 0) parts.Add($"{standbyCount} 待机");
-                verifyItems =
-                [
-                    new("router.verify.slots", new("text", Text: string.Join(" · ", parts)), vBlocked > 0 ? "attention" : leasedCount > 0 ? "running" : cleanCount > 0 ? "idle" : "cleanup"),
-                    new("router.verify.queued", new("integer", Integer: vQueued), vBlocked > 0 ? "attention" : vActive > 0 ? "running" : null),
-                ];
-                if (vBlocked > 0 && iconState == "idle")
+                var outcome = snapshot.EffectiveVerifyOutcome;
+                if (outcome == VerifyFetchOutcome.NotConfigured && _lastVerify is null)
                 {
-                    iconState = "attention";
-                    phaseLabel = $"验证阻塞 {vBlocked}";
-                    state = phaseLabel;
+                    // Direct-only host without Verify configured yet: omit Verify summary cleanly.
                 }
-                else if (vActive > 0 && iconState == "idle")
+                else
                 {
-                    iconState = "running";
-                    phaseLabel = "验证中";
-                    state = vActive > 1 ? $"验证中 ({vActive})" : "验证中";
-                }
-                else if (vQueued > 0 && iconState == "idle")
-                {
-                    iconState = "waiting";
-                    phaseLabel = "等待分槽";
-                    state = "等待分槽";
+                    var verifyState = outcome == VerifyFetchOutcome.Ok
+                        ? VerifyQueue.EvaluateObservation(snapshot.VerifyOverview, now)
+                        : VerifyObservationState.Unavailable;
+                    if (verifyState is VerifyObservationState.Fresh or VerifyObservationState.Delayed
+                        && snapshot.VerifyOverview is { ValueKind: System.Text.Json.JsonValueKind.Object } verify)
+                    {
+                        var slots = RouterJson.Rows(verify, "slots")
+                            .Where(slot => !string.Equals(RouterJson.Text(slot, "state"), "offline", StringComparison.OrdinalIgnoreCase))
+                            .ToArray();
+                        var standbyCount = slots.Count(VerifyQueue.IsStandbySlot);
+                        var cleanCount = slots.Count(slot => RouterJson.Text(slot, "state") == "clean" && !VerifyQueue.IsStandbySlot(slot));
+                        var leasedCount = slots.Count(slot => RouterJson.Text(slot, "state") is "leased" or "reclaiming");
+                        var dirtyCount = slots.Count(slot => RouterJson.Text(slot, "state") == "dirty_blocked");
+                        var counts = RouterJson.Field(verify, "counts");
+                        var vQueued = RouterJson.Integer(counts, "queued");
+                        var pool = VerifyPoolStatus.Read(verify, now);
+                        var vActive = pool.Running;
+                        var vBlocked = pool.BlockedSlots;
+                        var hotTotal = Math.Max(cleanCount, slots.Length - standbyCount);
+                        var parts = new List<string>(5) { $"{cleanCount}/{hotTotal} 就绪" };
+                        if (leasedCount > 0) parts.Add($"{leasedCount} 验证");
+                        if (dirtyCount > 0) parts.Add($"{dirtyCount} 待清");
+                        if (pool.Limit > 0) parts.Add($"上限 {pool.Limit}");
+                        if (standbyCount > 0 && leasedCount == 0 && dirtyCount == 0) parts.Add($"{standbyCount} 待机");
+                        var baseText = string.Join(" · ", parts);
+                        var displayText = verifyState == VerifyObservationState.Delayed ? baseText + " · 延迟" : baseText;
+                        var slotsStatus = vBlocked > 0 ? "attention" : leasedCount > 0 ? "running" : cleanCount > 0 ? "idle" : "cleanup";
+                        var queuedStatus = vBlocked > 0 ? "attention" : vActive > 0 ? "running" : null;
+                        _lastVerify = new(snapshot.InstanceId, now, baseText, slotsStatus, vQueued, queuedStatus, vActive, vBlocked);
+                        _verifyFailures = 0;
+
+                        verifyItems =
+                        [
+                            new("router.verify.slots", new("text", Text: TruncateDisplay(displayText)),
+                                verifyState == VerifyObservationState.Delayed ? "unknown" : slotsStatus),
+                            new("router.verify.queued", new("integer", Integer: vQueued), queuedStatus),
+                        ];
+                        if (connected)
+                        {
+                            waiting += vQueued;
+                            if (vBlocked > 0 && iconState == "idle")
+                            {
+                                iconState = "attention";
+                                phaseLabel = $"验证阻塞 {vBlocked}";
+                                state = phaseLabel;
+                            }
+                            else if (vActive > 0 && iconState == "idle")
+                            {
+                                iconState = "running";
+                                phaseLabel = "验证中";
+                                state = vActive > 1 ? $"验证中 ({vActive})" : "验证中";
+                            }
+                            else if (vQueued > 0 && iconState == "idle")
+                            {
+                                iconState = "waiting";
+                                phaseLabel = "等待分槽";
+                                state = "等待分槽";
+                            }
+                        }
+                    }
+                    else
+                    {
+                        _verifyFailures++;
+                        verifyItems = RetainedVerifyItems(snapshot.InstanceId, now, stale: verifyState == VerifyObservationState.Stale);
+                    }
                 }
             }
             if (waiting > 0) state += $" · 等待 {waiting}";
@@ -114,13 +171,32 @@ public sealed class RouterPlugin : IDisposable
             detail = error.UserMessage;
             iconState = "unknown";
             phaseLabel = "状态未确认";
+            verifyItems = RetainedVerifyItemsOnPollFailure(_clock());
         }
-        catch (RouterCompatibilityException error) { _seen = true; state = "接口待更新"; detail = error.Message; }
+        catch (RouterCompatibilityException error)
+        {
+            _seen = true;
+            _lastVerify = null;
+            _verifyFailures = 0;
+            state = "接口待更新";
+            detail = error.Message;
+        }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        { _seen = true; state = "响应超时"; detail = "监视响应超时，原任务继续运行。"; iconState = "unknown"; phaseLabel = "状态未确认"; }
+        {
+            _seen = true;
+            state = "响应超时";
+            detail = "监视响应超时，原任务继续运行。";
+            iconState = "unknown";
+            phaseLabel = "状态未确认";
+            verifyItems = RetainedVerifyItemsOnPollFailure(_clock());
+        }
         catch (Exception error) when (!cancellationToken.IsCancellationRequested
             && error is HttpRequestException or IOException or System.Text.Json.JsonException or InvalidDataException)
-        { state = "连接中断"; detail = "状态未确认，原任务继续运行。"; }
+        {
+            state = "连接中断";
+            detail = "状态未确认，原任务继续运行。";
+            verifyItems = RetainedVerifyItemsOnPollFailure(_clock());
+        }
         ContributionSummaryItem[] summary =
         [
             new("router.state", new("text", Text: TruncateDisplay(state)), iconState),
@@ -135,6 +211,38 @@ public sealed class RouterPlugin : IDisposable
             ? new MiniCardContribution("card.router", Id, "router", ContributionKind.Metric, 0, "Router", "router.icon", "accent.router", summary)
             : null;
         return new(connected, card);
+    }
+
+    private ContributionSummaryItem[] RetainedVerifyItemsOnPollFailure(DateTimeOffset now)
+    {
+        if (_lastVerify is null) return [];
+        _verifyFailures++;
+        return RetainedVerifyItems(_lastVerify.InstanceId, now, stale: false);
+    }
+
+    private ContributionSummaryItem[] RetainedVerifyItems(string instanceId, DateTimeOffset now, bool stale)
+    {
+        if (_lastVerify is { } retained
+            && retained.InstanceId == instanceId
+            && now >= retained.CapturedAt
+            && now - retained.CapturedAt <= VerifyHoldWindow
+            && _verifyFailures <= MaxVerifyTransientFailures)
+        {
+            var suffix = stale ? " · 过期" : " · 延迟";
+            return
+            [
+                new("router.verify.slots", new("text", Text: TruncateDisplay(retained.SlotsText + suffix)), "unknown"),
+                new("router.verify.queued", new("integer", Integer: retained.Queued), "unknown"),
+            ];
+        }
+        if (_lastVerify is not null && _lastVerify.InstanceId == instanceId)
+        {
+            return
+            [
+                new("router.verify.slots", new("text", Text: stale ? "验证池 · 过期" : "验证池 · 待确认"), "unknown"),
+            ];
+        }
+        return [];
     }
 
     private static string TruncateDisplay(string value)
