@@ -15,13 +15,14 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GA_PARENT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST, IsHungAppWindow, IsIconic, IsWindow,
-    IsWindowVisible, SM_REMOTESESSION, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
-    SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_NULL, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_NOPARENTNOTIFY, WS_EX_TOPMOST, WS_POPUP,
+    FindWindowExW, FindWindowW, GA_PARENT, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST,
+    IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, SM_REMOTESESSION, SMTO_ABORTIFHUNG,
+    SMTO_ERRORONEXIT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetParent, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WM_NULL, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOPARENTNOTIFY, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 use zgs_core::ipc::UiBounds;
@@ -76,6 +77,12 @@ impl Default for TaskbarHostState {
             last_bounds: UiBounds::default(),
             occupancy_cache: None,
         }
+    }
+}
+
+impl TaskbarHostState {
+    pub fn invalidate_cache(&mut self) {
+        self.occupancy_cache = None;
     }
 }
 
@@ -542,7 +549,12 @@ pub fn sync_dock_window(
     skip_responsive_probe: bool,
     is_dragging: bool,
 ) {
+    let prev_remote = state.remote_session;
     state.remote_session = is_remote_session();
+    let remote_changed = prev_remote != state.remote_session;
+    if remote_changed {
+        state.occupancy_cache = None;
+    }
 
     if !taskbar_docked {
         let x = window_x.unwrap_or(120);
@@ -560,6 +572,7 @@ pub fn sync_dock_window(
             width: phys_w,
             height: phys_h,
         };
+        let was_embedded = state.embedded;
         if state.embedded {
             detach_child(dock_hwnd, state);
         }
@@ -577,7 +590,13 @@ pub fn sync_dock_window(
         }
         let was_hidden = state.fullscreen_hidden;
         state.fullscreen_hidden = false;
-        if was_hidden || bounds_changed(state.last_bounds, bounds) {
+        if was_hidden
+            || was_embedded
+            || remote_changed
+            || bounds_changed(state.last_bounds, bounds)
+            || !is_window_actually_visible(dock_hwnd)
+            || !has_topmost_style(dock_hwnd)
+        {
             place_topmost(dock_hwnd, bounds);
         }
         state.last_bounds = bounds;
@@ -684,10 +703,15 @@ pub fn sync_dock_window(
             "embedded:secondary".into()
         };
         state.last_failure = None;
-        if !already_parent || bounds_changed(state.last_bounds, bounds) {
+        if !already_parent
+            || bounds_changed(state.last_bounds, bounds)
+            || !is_window_actually_visible(dock_hwnd)
+            || !is_top_child_sibling(dock_hwnd)
+        {
             place_child(dock_hwnd, tray, bounds);
         }
     } else {
+        let was_embedded = state.embedded;
         if state.embedded {
             detach_child(dock_hwnd, state);
         }
@@ -710,7 +734,14 @@ pub fn sync_dock_window(
         }
         let was_hidden = state.fullscreen_hidden;
         state.fullscreen_hidden = false;
-        if was_hidden || bounds_changed(state.last_bounds, bounds) {
+        if was_hidden
+            || was_embedded
+            || remote_changed
+            || bounds_changed(state.last_bounds, bounds)
+            || !is_window_actually_visible(dock_hwnd)
+            || !has_topmost_style(dock_hwnd)
+            || !is_window_above(dock_hwnd, tray)
+        {
             place_topmost(dock_hwnd, bounds);
         }
     }
@@ -753,12 +784,79 @@ fn attach_child(child: HWND, parent: HWND, state: &mut TaskbarHostState) -> Resu
 
 pub fn detach_child(child: HWND, state: &mut TaskbarHostState) {
     unsafe {
+        // Strip WS_EX_LAYERED across SetParent(None) so Win32/DWM cleanly rebuilds a top-level
+        // layered surface instead of leaving a blank child-layered handle after RDP takeover.
+        let cur_ex = GetWindowLongPtrW(child, GWL_EXSTYLE);
+        if (cur_ex & (WS_EX_LAYERED.0 as isize)) != 0 {
+            SetWindowLongPtrW(child, GWL_EXSTYLE, cur_ex & !(WS_EX_LAYERED.0 as isize));
+        }
         let _ = SetParent(child, None);
         if let Some((style, ex_style)) = state.saved_styles.take() {
-            SetWindowLongPtrW(child, GWL_STYLE, style);
-            SetWindowLongPtrW(child, GWL_EXSTYLE, ex_style);
+            let popup_style = (style | WS_POPUP.0 as isize) & !(WS_CHILD.0 as isize);
+            let top_ex = (ex_style & !(WS_EX_NOPARENTNOTIFY.0 as isize))
+                | WS_EX_LAYERED.0 as isize
+                | WS_EX_TOPMOST.0 as isize
+                | WS_EX_TOOLWINDOW.0 as isize
+                | WS_EX_NOACTIVATE.0 as isize;
+            SetWindowLongPtrW(child, GWL_STYLE, popup_style);
+            SetWindowLongPtrW(child, GWL_EXSTYLE, top_ex);
+        } else {
+            let cur_style = GetWindowLongPtrW(child, GWL_STYLE);
+            let popup_style = (cur_style | WS_POPUP.0 as isize) & !(WS_CHILD.0 as isize);
+            let top_ex = (cur_ex & !(WS_EX_NOPARENTNOTIFY.0 as isize))
+                | WS_EX_LAYERED.0 as isize
+                | WS_EX_TOPMOST.0 as isize
+                | WS_EX_TOOLWINDOW.0 as isize
+                | WS_EX_NOACTIVATE.0 as isize;
+            SetWindowLongPtrW(child, GWL_STYLE, popup_style);
+            SetWindowLongPtrW(child, GWL_EXSTYLE, top_ex);
         }
+        let _ = SetWindowPos(
+            child,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
         state.embedded = false;
+    }
+}
+
+pub fn has_topmost_style(hwnd: HWND) -> bool {
+    unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_TOPMOST.0 as isize)) != 0 }
+}
+
+/// Returns true if `first` is strictly above `second` in Win32 Z-order (`GW_HWNDNEXT` walks downward).
+pub fn is_window_above(first: HWND, second: HWND) -> bool {
+    if first.0.is_null() || second.0.is_null() || first == second {
+        return false;
+    }
+    unsafe {
+        let mut cur = first;
+        for _ in 0..2048 {
+            let Ok(next) = GetWindow(cur, GW_HWNDNEXT) else {
+                break;
+            };
+            if next.0.is_null() {
+                break;
+            }
+            if next == second {
+                return true;
+            }
+            cur = next;
+        }
+        false
+    }
+}
+
+fn is_top_child_sibling(child: HWND) -> bool {
+    unsafe {
+        match GetWindow(child, GW_HWNDPREV) {
+            Ok(prev) => prev.0.is_null(),
+            Err(_) => true,
+        }
     }
 }
 
@@ -776,7 +874,7 @@ fn place_child(child: HWND, parent: HWND, bounds: UiBounds) {
                 pt.y,
                 bounds.width,
                 bounds.height,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(child, SW_SHOWNOACTIVATE);
         }
@@ -792,7 +890,7 @@ fn place_topmost(hwnd: HWND, bounds: UiBounds) {
             bounds.y,
             bounds.width,
             bounds.height,
-            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOZORDER,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
         let _ = SetWindowPos(
             hwnd,
@@ -801,7 +899,7 @@ fn place_topmost(hwnd: HWND, bounds: UiBounds) {
             bounds.y,
             bounds.width,
             bounds.height,
-            SWP_NOACTIVATE,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }

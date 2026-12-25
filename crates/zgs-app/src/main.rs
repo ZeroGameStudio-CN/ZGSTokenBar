@@ -17,6 +17,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -58,6 +59,11 @@ use crate::tray::{
 use crate::webview::{WM_WEBVIEW_MESSAGE, WebPanelHost, place_popup_near_anchor};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
 
@@ -68,6 +74,31 @@ const TIMER_LEAVE_CHECK: usize = 3;
 const TIMER_RESUME_REFRESH: usize = 4;
 const TIMER_PREWARM_WEBVIEW: usize = 5;
 const TIMER_ANIMATION: usize = 6;
+const TIMER_SESSION_SETTLE: usize = 7;
+const TIMER_FOREGROUND_SYNC: usize = 8;
+
+#[link(name = "wtsapi32")]
+unsafe extern "system" {
+    fn WTSRegisterSessionNotification(hwnd: isize, dw_flags: u32) -> i32;
+    fn WTSUnRegisterSessionNotification(hwnd: isize) -> i32;
+}
+
+unsafe extern "system" fn foreground_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if let Some(ctx) = current_ctx() {
+        unsafe {
+            // Coalesce rapid Alt-Tab / taskbar clicks and settle right after Shell_TrayWnd raises itself.
+            let _ = SetTimer(Some(ctx.dock_hwnd), TIMER_FOREGROUND_SYNC, 120, None);
+        }
+    }
+}
 
 const HOVER_DWELL_MS: u32 = 180;
 const HOVER_LEAVE_GRACE_MS: u128 = 220;
@@ -319,6 +350,16 @@ fn main() {
 
         let isolated_root = ctx.state.read().unwrap().paths.isolated_data_root;
         UI_CTX.with(|cell| *cell.borrow_mut() = Some(ctx));
+        let wts_registered = WTSRegisterSessionNotification(dock_hwnd.0 as isize, NOTIFY_FOR_THIS_SESSION) != 0;
+        let fg_hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
         let _ = SetTimer(Some(dock_hwnd), TIMER_WATCHDOG, 2000, None);
         let _ = SetTimer(Some(dock_hwnd), TIMER_LEAVE_CHECK, 90, None);
         if !isolated_root {
@@ -330,6 +371,13 @@ fn main() {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+
+        if !fg_hook.is_invalid() {
+            let _ = UnhookWinEvent(fg_hook);
+        }
+        if wts_registered {
+            let _ = WTSUnRegisterSessionNotification(dock_hwnd.0 as isize);
         }
 
         // Clean detach from Shell_TrayWnd before exit
@@ -2058,22 +2106,98 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(1)
         }
+        WM_TIMER if wparam.0 == TIMER_SESSION_SETTLE => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_SESSION_SETTLE);
+            }
+            if let Some(ctx) = current_ctx() {
+                let dragging = ctx
+                    .interaction
+                    .try_borrow()
+                    .map(|i| i.is_dragging())
+                    .unwrap_or(false);
+                if !dragging {
+                    if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
+                        tb.invalidate_cache();
+                    }
+                    if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
+                        r.invalidate_cache();
+                    }
+                    sync_placement(&ctx, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_FOREGROUND_SYNC => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_FOREGROUND_SYNC);
+            }
+            if let Some(ctx) = current_ctx() {
+                let dragging = ctx
+                    .interaction
+                    .try_borrow()
+                    .map(|i| i.is_dragging())
+                    .unwrap_or(false);
+                if !dragging {
+                    sync_placement(&ctx, true);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE => {
+            if let Some(ctx) = current_ctx() {
+                hide_preview(&ctx);
+                if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
+                    hide_panel(&ctx);
+                }
+                if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
+                    tb.invalidate_cache();
+                }
+                if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
+                    r.reset_render_target();
+                }
+                if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+                    pr.release_surface();
+                }
+                sync_placement(&ctx, false);
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_SESSION_SETTLE, 700, None);
+                }
+            }
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             if let Some(ctx) = current_ctx() {
                 hide_preview(&ctx);
+                if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
+                    tb.invalidate_cache();
+                }
+                if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
+                    r.reset_render_target();
+                }
                 sync_placement(&ctx, false);
                 let anchor = get_window_screen_bounds(ctx.dock_hwnd);
                 let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
                 ctx.panel.reposition(anchor, dpi);
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_SESSION_SETTLE, 700, None);
+                }
             }
             LRESULT(0)
         }
         WM_DPICHANGED => {
             if let Some(ctx) = current_ctx() {
                 hide_preview(&ctx);
+                if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
+                    tb.invalidate_cache();
+                }
+                if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
+                    r.reset_render_target();
+                }
                 sync_placement(&ctx, false);
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                    let _ = SetTimer(Some(hwnd), TIMER_SESSION_SETTLE, 700, None);
                 }
             }
             LRESULT(0)

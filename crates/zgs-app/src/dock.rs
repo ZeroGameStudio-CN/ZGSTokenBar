@@ -552,7 +552,25 @@ impl DockRenderer {
         self.last_frame_sig = 0;
     }
 
+    pub fn reset_render_target(&mut self) {
+        self.rt = None;
+        self.icons.clear();
+        self.surface.release();
+        self.last_frame_sig = 0;
+    }
+
     pub fn paint(&mut self, hwnd: HWND, dpi: u32, model: &DockRenderModel) -> bool {
+        if self.paint_once(hwnd, dpi, model) {
+            return true;
+        }
+        // Recover immediately on first-frame D2DERR_RECREATE_TARGET after RDP/display switch
+        if self.rt.is_none() {
+            return self.paint_once(hwnd, dpi, model);
+        }
+        false
+    }
+
+    fn paint_once(&mut self, hwnd: HWND, dpi: u32, model: &DockRenderModel) -> bool {
         let mut rc = RECT::default();
         unsafe {
             if GetClientRect(hwnd, &mut rc).is_err() {
@@ -1702,14 +1720,17 @@ impl PreviewRenderer {
         (Self::UNIFIED_LOGICAL_WIDTH, Self::UNIFIED_LOGICAL_HEIGHT)
     }
 
+    #[allow(dead_code)]
     pub fn logical_size(_ring: &DockRingItem) -> (i32, i32) {
         Self::unified_logical_size()
     }
 
+    #[allow(dead_code)]
     pub fn logical_size_system() -> (i32, i32) {
         Self::unified_logical_size()
     }
 
+    #[allow(dead_code)]
     pub fn logical_size_rate(_rate: &LiveOutputRate) -> (i32, i32) {
         Self::unified_logical_size()
     }
@@ -2180,6 +2201,7 @@ impl PreviewRenderer {
         }
     }
 
+    #[allow(dead_code)]
     pub fn logical_size_router(_router: &RouterOverview) -> (i32, i32) {
         Self::unified_logical_size()
     }
