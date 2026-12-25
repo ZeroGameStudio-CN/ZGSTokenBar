@@ -39,7 +39,7 @@ use windows_numerics::Vector2;
 use zgs_core::ledger::UnifiedTokenSummary;
 use zgs_core::providers::QuotaWindow;
 use zgs_core::rate::LiveOutputRate;
-use zgs_core::router::{RouterDurationSummary, RouterOverview};
+use zgs_core::router::{RouterDurationSummary, RouterOverview, direct_view_active_request};
 use zgs_core::sysmetrics::SystemMetricsSnapshot;
 
 use crate::state::{DockRenderModel, DockRingItem};
@@ -50,6 +50,9 @@ const ICON_AGY: &[u8] = include_bytes!("../../../assets/icons/antigravity-offici
 const ICON_GROK: &[u8] = include_bytes!("../../../assets/icons/grok-official-icon.png");
 const ICON_CURSOR: &[u8] = include_bytes!("../../../assets/icons/cursor-official-icon.png");
 const ICON_DEEPSEEK: &[u8] = include_bytes!("../../../assets/icons/deepseek-whale-icon.png");
+const ICON_OPENCODE: &[u8] = include_bytes!("../../../assets/icons/opencode-official-icon.png");
+const ICON_XAI: &[u8] = include_bytes!("../../../assets/icons/xai-official-icon.png");
+const ICON_OPENROUTER: &[u8] = include_bytes!("../../../assets/icons/openrouter-official-icon.png");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DockHitZone {
@@ -942,6 +945,7 @@ impl DockRenderer {
                             icon_t,
                             icon_s,
                             &model.router_state,
+                            model.router_attention,
                             bg_bot,
                         );
                         if !model.collapsed && model.router_queued > 0 {
@@ -1318,10 +1322,25 @@ impl DockRenderer {
                         );
                     }
                 }
+            } else if ring.balance_text.is_some() {
+                // Balance-only provider ring (DeepSeek / xAI / OpenRouter): crisp full provider accent halo
+                let col = ring_color(&ring.provider, Some(100.0), false);
+                if let Ok(arc_brush) = rt.CreateSolidColorBrush(&col, None) {
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: cx, Y: r_cy },
+                            radiusX: outer_rad,
+                            radiusY: outer_rad,
+                        },
+                        &arc_brush,
+                        outer_stroke,
+                        None,
+                    );
+                }
             }
 
-            // Inner concentric ring (secondary quota window — e.g. 5h inside 7d!)
-            let has_inner = ring.secondary_remaining_percent.is_some();
+            // Inner concentric ring (secondary quota window — e.g. 5h inside 7d; red if weekly-blocked!)
+            let has_inner = ring.secondary_remaining_percent.is_some() || ring.weekly_blocked;
             if let Some(sec) = ring.secondary_remaining_percent {
                 let inner_stroke = 1.5f32;
                 let inner_rad = outer_rad - (outer_stroke * 0.5 + inner_stroke * 0.5 + 1.35);
@@ -1339,7 +1358,11 @@ impl DockRenderer {
                         );
                     }
                     let s_frac = (sec / 100.0).clamp(0.0, 1.0) as f32;
-                    let mut scol = ring_color(&ring.provider, Some(sec), true);
+                    let mut scol = if ring.weekly_blocked {
+                        rgba(236, 107, 126, 0.96)
+                    } else {
+                        ring_color(&ring.provider, Some(sec), true)
+                    };
                     scol.a = 0.92;
                     if let Ok(ib) = rt.CreateSolidColorBrush(&scol, None) {
                         if s_frac >= 0.995 {
@@ -1408,10 +1431,13 @@ impl DockRenderer {
                 );
             }
 
-            // Sleek bottom-left corner % pill chip (legacy GlassDockPainter.DrawChip style)
+            // Sleek bottom-left corner % (or compact balance) pill chip
             let (chip_txt, critical) = match ring.remaining_percent {
-                Some(rem) => (format!("{:.0}%", rem), rem <= 15.0),
-                None => ("—".to_string(), false),
+                Some(rem) => (format!("{:.0}%", rem), rem <= 15.0 || ring.weekly_blocked),
+                None => match ring.balance_text.as_deref() {
+                    Some(bal) => (compact_balance_chip(bal), false),
+                    None => ("—".to_string(), false),
+                },
             };
             self.draw_corner_chip(rt, left + 0.5, cy + 16.0, &chip_txt, critical, hovered);
 
@@ -1498,6 +1524,7 @@ impl DockRenderer {
         top: f32,
         s: f32,
         state: &str,
+        attention: bool,
         surface_bg: D2D1_COLOR_F,
     ) {
         unsafe {
@@ -1637,6 +1664,34 @@ impl DockRenderer {
                     },
                     root_brush,
                 );
+            }
+
+            // Upper-right red alert dot when any slot is dirty_blocked / offline / primary alert!
+            if attention {
+                let alert_pt = Vector2 {
+                    X: left + s * 0.90,
+                    Y: top + s * 0.10,
+                };
+                if let Ok(ko) = rt.CreateSolidColorBrush(&surface_bg, None) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: alert_pt,
+                            radiusX: 3.4,
+                            radiusY: 3.4,
+                        },
+                        &ko,
+                    );
+                }
+                if let Ok(ab) = rt.CreateSolidColorBrush(&rgba(236, 107, 126, 1.0), None) {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: alert_pt,
+                            radiusX: 2.3,
+                            radiusY: 2.3,
+                        },
+                        &ab,
+                    );
+                }
             }
         }
     }
@@ -2117,7 +2172,14 @@ impl PreviewRenderer {
             let usd_part = tokens
                 .today_usd_estimate
                 .filter(|&u| u > 0.005)
-                .map(|u| format!(" · ≈${u:.2}"))
+                .map(|u| {
+                    let plus = if tokens.today_cost_partial { "+" } else { "" };
+                    if u >= 100.0 {
+                        format!(" · ≈${u:.0}{plus}")
+                    } else {
+                        format!(" · ≈${u:.2}{plus}")
+                    }
+                })
                 .unwrap_or_default();
             let ledger_txt = if zh {
                 format!(
@@ -2679,11 +2741,11 @@ impl PreviewRenderer {
                     }
                 }
 
-                // Active Editor tasks (direct core)
-                let active_runs: Vec<&serde_json::Value> = router
+                // Active Editor tasks (direct core: top-level requestId OR nested current)
+                let active_runs: Vec<(&serde_json::Value, &serde_json::Value)> = router
                     .active_views
                     .iter()
-                    .filter(|av| av.get("current").is_some_and(|c| c.is_object()))
+                    .filter_map(|av| direct_view_active_request(av).map(|cur| (av, cur)))
                     .take(2)
                     .collect();
                 if !active_runs.is_empty() && y + 32.0 <= content_max_y {
@@ -2700,11 +2762,10 @@ impl PreviewRenderer {
                         rgba(148, 163, 184, 0.88),
                     );
                     y += 15.0;
-                    for av in active_runs {
+                    for (av, cur) in active_runs {
                         if y + 17.0 > content_max_y {
                             break;
                         }
-                        let cur = av.get("current").unwrap();
                         let proj = av
                             .get("projectName")
                             .or_else(|| av.get("project"))
@@ -2712,13 +2773,19 @@ impl PreviewRenderer {
                             .unwrap_or("Editor");
                         let task = cur
                             .get("displayName")
+                            .or_else(|| cur.get("headline"))
                             .or_else(|| cur.get("task"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("running");
                         let elapsed_txt = cur
-                            .get("startedAt")
+                            .get("elapsedSeconds")
                             .and_then(|v| v.as_f64())
-                            .map(|st| fmt_elapsed_short((now_epoch - st).max(0.0)))
+                            .map(fmt_elapsed_short)
+                            .or_else(|| {
+                                cur.get("startedAt")
+                                    .and_then(|v| v.as_f64())
+                                    .map(|st| fmt_elapsed_short((now_epoch - st).max(0.0)))
+                            })
                             .unwrap_or_else(|| {
                                 cur.get("phase")
                                     .or_else(|| cur.get("state"))
@@ -2775,11 +2842,12 @@ impl PreviewRenderer {
                         let mut ordered: Vec<&serde_json::Value> = arr.iter().collect();
                         ordered.sort_by_key(|s| {
                             let st = s.get("state").and_then(|v| v.as_str()).unwrap_or("idle");
-                            let busy = matches!(
-                                st,
-                                "running" | "busy" | "verifying" | "leased" | "cleanup"
-                            );
-                            if busy { 0u8 } else { 1u8 }
+                            match st {
+                                "dirty_blocked" | "offline" => 0u8,
+                                "running" | "busy" | "verifying" | "leased" => 1u8,
+                                "cleanup" | "reclaiming" => 2u8,
+                                _ => 3u8,
+                            }
                         });
                         let max_slot_rows = (((content_max_y - queue_reserve - y - 15.0) / 18.0)
                             .floor() as usize)
@@ -2825,8 +2893,9 @@ impl PreviewRenderer {
                                 .unwrap_or("idle");
                             let is_busy = matches!(
                                 st,
-                                "running" | "busy" | "verifying" | "leased" | "cleanup"
+                                "running" | "busy" | "verifying" | "leased" | "cleanup" | "reclaiming"
                             );
+                            let is_alert = matches!(st, "dirty_blocked" | "offline");
                             let act_info = active_by_slot.get(sid).copied();
                             let task_hint = act_info
                                 .map(|(t, _, _)| t)
@@ -2844,7 +2913,17 @@ impl PreviewRenderer {
                             let started = act_info
                                 .and_then(|(_, _, st_ts)| st_ts)
                                 .or_else(|| s.get("leasedAt").and_then(|v| v.as_f64()));
-                            let right_s = if is_busy {
+                            let right_s = if is_alert {
+                                if st == "dirty_blocked" {
+                                    if zh { "阻塞".to_string() } else { "blocked".to_string() }
+                                } else if zh {
+                                    "离线".to_string()
+                                } else {
+                                    "offline".to_string()
+                                }
+                            } else if st == "reclaiming" || st == "cleanup" {
+                                if zh { "清理中".to_string() } else { "reclaim".to_string() }
+                            } else if is_busy {
                                 match started {
                                     Some(ts) => {
                                         let dur = fmt_elapsed_short((now_epoch - ts).max(0.0));
@@ -2857,7 +2936,9 @@ impl PreviewRenderer {
                             } else {
                                 st.to_string()
                             };
-                            let st_col = if st == "cleanup" {
+                            let st_col = if is_alert {
+                                rgba(236, 107, 126, 0.98)
+                            } else if st == "cleanup" || st == "reclaiming" {
                                 rgba(230, 181, 102, 0.98)
                             } else if is_busy {
                                 rgba(76, 195, 168, 0.98)
@@ -3255,25 +3336,25 @@ impl PreviewRenderer {
                 (Some(v), _) => format!("{v:.0}%"),
                 _ => "—".into(),
             };
+            let disk_val = match (sys.disk_percent, sys.disk_read_bps, sys.disk_write_bps) {
+                (Some(v), r, w) if r.is_some() || w.is_some() => format!(
+                    "{v:.0}% · R {} · W {}",
+                    fmt_bytes_short(r.unwrap_or(0.0)),
+                    fmt_bytes_short(w.unwrap_or(0.0))
+                ),
+                (Some(v), _, _) => format!("{v:.0}%"),
+                _ => "—".into(),
+            };
+            let gpu_val = match (sys.gpu_percent, sys.gpu_top_engine.as_deref()) {
+                (Some(v), Some(eng)) if !eng.is_empty() => format!("{v:.0}% · {eng}"),
+                (Some(v), _) => format!("{v:.0}%"),
+                _ => "—".into(),
+            };
             let rows: [(&str, &str, Option<f64>, String); 5] = [
                 ("C", "CPU", sys.cpu_percent, cpu_val),
                 ("M", if zh { "内存" } else { "RAM" }, sys.memory_percent, mem_val),
-                (
-                    "D",
-                    if zh { "磁盘" } else { "Disk" },
-                    sys.disk_percent,
-                    sys.disk_percent
-                        .map(|v| format!("{v:.0}%"))
-                        .unwrap_or_else(|| "—".into()),
-                ),
-                (
-                    "G",
-                    "GPU",
-                    sys.gpu_percent,
-                    sys.gpu_percent
-                        .map(|v| format!("{v:.0}%"))
-                        .unwrap_or_else(|| "—".into()),
-                ),
+                ("D", if zh { "磁盘" } else { "Disk" }, sys.disk_percent, disk_val),
+                ("G", "GPU", sys.gpu_percent, gpu_val),
                 (
                     "N",
                     if zh { "网络" } else { "Net" },
@@ -3370,30 +3451,37 @@ impl PreviewRenderer {
                 y += 16.5;
             }
 
-            // Network cumulative total line anchored cleanly above footer
+            // Network cumulative total + Top process summary anchored cleanly above footer
             let foot_y = lh - 24.0;
-            let tot_y = foot_y - 26.0;
+            let tot_y = foot_y - 38.0;
             if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None) {
                 rt.DrawLine(
-                    Vector2 { X: 13.0, Y: tot_y - 4.0 },
-                    Vector2 { X: lw - 13.0, Y: tot_y - 4.0 },
+                    Vector2 { X: 13.0, Y: tot_y - 3.0 },
+                    Vector2 { X: lw - 13.0, Y: tot_y - 3.0 },
                     &div,
                     0.8,
                     None,
                 );
             }
             let tot = sys.net_total_rx_bytes.saturating_add(sys.net_total_tx_bytes);
+            let since_str = sys
+                .net_since
+                .map(|s| format!(" · {}起", s.with_timezone(&Local).format("%m-%d")))
+                .unwrap_or_default();
             let tot_line = if zh {
                 format!(
-                    "累计流量 {}（↓ {} · ↑ {}）",
+                    "累计 {} ({}网卡{}) · ↓{} ↑{}",
                     fmt_bytes_short(tot as f64),
+                    sys.net_interfaces,
+                    since_str,
                     fmt_bytes_short(sys.net_total_rx_bytes as f64),
                     fmt_bytes_short(sys.net_total_tx_bytes as f64)
                 )
             } else {
                 format!(
-                    "Total {} (↓ {} · ↑ {})",
+                    "Total {} ({} NIC) · ↓{} ↑{}",
                     fmt_bytes_short(tot as f64),
+                    sys.net_interfaces,
                     fmt_bytes_short(sys.net_total_rx_bytes as f64),
                     fmt_bytes_short(sys.net_total_tx_bytes as f64)
                 )
@@ -3404,11 +3492,41 @@ impl PreviewRenderer {
                 &self.font_small,
                 D2D_RECT_F {
                     left: 13.0,
-                    top: tot_y + 1.0,
+                    top: tot_y,
                     right: lw - 13.0,
-                    bottom: tot_y + 17.0,
+                    bottom: tot_y + 15.0,
                 },
                 rgba(186, 198, 218, 0.90),
+            );
+            let proc_line = if let Some(top) = sys.top_processes.first() {
+                let cnt = if top.count > 1 {
+                    format!(" ×{}", top.count)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Top: {}{} · CPU {:.0}% · RAM {}",
+                    top.name,
+                    cnt,
+                    top.cpu_percent,
+                    fmt_bytes_short(top.memory_bytes as f64)
+                )
+            } else if zh {
+                "Top 进程采集中...".into()
+            } else {
+                "Sampling top processes...".into()
+            };
+            draw_text(
+                rt,
+                &proc_line,
+                &self.font_small,
+                D2D_RECT_F {
+                    left: 13.0,
+                    top: tot_y + 16.0,
+                    right: lw - 13.0,
+                    bottom: tot_y + 32.0,
+                },
+                rgba(148, 163, 184, 0.88),
             );
 
             // Footer
@@ -4217,6 +4335,11 @@ fn compute_rate_preview_sig(
     }
     (tokens.today_total / 1000).hash(&mut h);
     (tokens.all_time_total / 1_000_000).hash(&mut h);
+    tokens
+        .today_usd_estimate
+        .map(|u| (u * 100.0).round() as i64)
+        .hash(&mut h);
+    tokens.today_cost_partial.hash(&mut h);
     h.finish()
 }
 
@@ -4274,6 +4397,30 @@ fn compute_router_preview_sig(
     h.finish()
 }
 
+fn compact_balance_chip(bal: &str) -> String {
+    let trimmed = bal.trim();
+    let sym = trimmed
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '$' | '¥' | '€' | '£'))
+        .map(|c| c.to_string())
+        .unwrap_or_default();
+    let num_str: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if let Ok(v) = num_str.parse::<f64>() {
+        if v >= 1000.0 {
+            return format!("{sym}{:.0}K", v / 1000.0);
+        }
+        if v >= 10.0 {
+            return format!("{sym}{v:.0}");
+        }
+        return format!("{sym}{v:.1}");
+    }
+    trimmed.chars().take(5).collect()
+}
+
 fn load_icon_bitmaps(rt: &ID2D1DCRenderTarget) -> HashMap<&'static str, ID2D1Bitmap> {
     let mut map = HashMap::new();
     let entries: &[(&'static str, &[u8])] = &[
@@ -4283,6 +4430,9 @@ fn load_icon_bitmaps(rt: &ID2D1DCRenderTarget) -> HashMap<&'static str, ID2D1Bit
         ("grok", ICON_GROK),
         ("cursor", ICON_CURSOR),
         ("deepseek", ICON_DEEPSEEK),
+        ("opencode", ICON_OPENCODE),
+        ("xai", ICON_XAI),
+        ("openrouter", ICON_OPENROUTER),
     ];
     for &(name, bytes) in entries {
         if let Some(bmp) = decode_png_to_d2d(rt, bytes) {
@@ -4426,6 +4576,16 @@ fn palette_gradient(palette: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F)
             rgba(11, 14, 24, 0.98),
             rgba(122, 162, 247, 0.24),
         ),
+        "navy" => (
+            rgba(18, 30, 54, 0.96),
+            rgba(10, 17, 34, 0.98),
+            rgba(110, 168, 254, 0.26),
+        ),
+        "plum" => (
+            rgba(38, 22, 46, 0.96),
+            rgba(22, 12, 29, 0.98),
+            rgba(196, 138, 246, 0.25),
+        ),
         "slate" => (
             rgba(32, 39, 52, 0.95),
             rgba(21, 26, 36, 0.97),
@@ -4483,8 +4643,10 @@ mod tests {
                 remaining_percent: Some(90.0),
                 secondary_remaining_percent: Some(80.0),
                 pace_warning: false,
+                weekly_blocked: false,
                 has_error: false,
                 in_use: true,
+                balance_text: None,
                 expected_remaining_percent: Some(60.0),
                 account_index: None,
                 error: None,
@@ -4499,6 +4661,7 @@ mod tests {
             dragging_window: false,
             router_enabled: true,
             router_state: "queued".into(),
+            router_attention: false,
             router_queued: 12,
             show_system: true,
             cpu_pct: Some(25.0),

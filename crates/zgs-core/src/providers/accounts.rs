@@ -957,6 +957,20 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
         if let Some(arr) = list_val.as_array() {
             for item in arr {
                 let Some(id) = item.get("id").and_then(|v| v.as_str()) else { continue };
+                if item.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+                    || item.get("revoked").and_then(|v| v.as_bool()) == Some(true)
+                    || item.get("active").and_then(|v| v.as_bool()) == Some(false)
+                {
+                    continue;
+                }
+                if let Some(sub_end) = parse_ts(
+                    item.get("subscription_active_until")
+                        .or_else(|| item.get("subscriptionActiveUntil")),
+                ) {
+                    if sub_end <= Utc::now() {
+                        continue;
+                    }
+                }
                 let email = item.get("email").and_then(|v| v.as_str());
                 let name = item.get("name").and_then(|v| v.as_str());
                 let label = email
@@ -995,6 +1009,21 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
             accounts: accs,
         });
     }
+    let prev_ids: HashSet<String> = load_cockpit_saved(paths)
+        .map(|s| {
+            s.platforms
+                .into_iter()
+                .flat_map(|p| p.accounts.into_iter().map(move |a| format!("{}:{}", p.id, a.id)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let next_ids: HashSet<String> = groups
+        .iter()
+        .flat_map(|p| p.accounts.iter().map(move |a| format!("{}:{}", p.id, a.id)))
+        .collect();
+    let added = next_ids.difference(&prev_ids).count();
+    let removed = prev_ids.difference(&next_ids).count();
+
     let next = CockpitSavedAccounts {
         synced_at: Utc::now(),
         platforms: groups,
@@ -1007,7 +1036,12 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
         code: "cockpit_store_failed",
         message: e.to_string(),
     })?;
-    Ok(list_cockpit_accounts(paths, None, 0))
+    let mut out = list_cockpit_accounts(paths, None, 0);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("added".into(), serde_json::json!(added));
+        obj.insert("removed".into(), serde_json::json!(removed));
+    }
+    Ok(out)
 }
 
 fn find_cockpit_cli() -> Option<PathBuf> {

@@ -190,6 +190,26 @@ pub struct ExternalDayCache {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExternalDailyModelUsage {
+    pub local_date: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub is_long_context: bool,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub cached_input_tokens: i64,
+    #[serde(default)]
+    pub cache_write_input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExternalFileEntry {
     pub provider: String,
     pub length: i64,
@@ -198,6 +218,8 @@ pub struct ExternalFileEntry {
     pub by_day: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_day_cache: Option<BTreeMap<String, ExternalDayCache>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_day_model: Option<Vec<ExternalDailyModelUsage>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +256,30 @@ pub struct ProviderTokenShare {
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
     pub cache_hit_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_estimate: Option<f64>,
+    #[serde(default)]
+    pub cost_partial: bool,
+    #[serde(default)]
+    pub unpriced_tokens: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PeriodGrandTotal {
+    pub tokens: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub cache_hit_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_estimate: Option<f64>,
+    #[serde(default)]
+    pub cost_partial: bool,
+    #[serde(default)]
+    pub priced_tokens: i64,
+    #[serde(default)]
+    pub unpriced_tokens: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,12 +302,25 @@ pub struct UnifiedTokenSummary {
     pub week_average_12w: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub today_usd_estimate: Option<f64>,
+    #[serde(default)]
+    pub today_cost_partial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yesterday_usd_estimate: Option<f64>,
+    #[serde(default)]
+    pub yesterday_cost_partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_7d_usd_estimate: Option<f64>,
+    #[serde(default)]
+    pub last_7d_cost_partial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_30d_usd_estimate: Option<f64>,
-    /// Breakdowns keyed by "today", "week", "30d", "all".
+    #[serde(default)]
+    pub last_30d_cost_partial: bool,
+    /// Per-provider breakdowns keyed by "today", "yesterday", "week", "30d", "all".
     pub periods: BTreeMap<String, Vec<ProviderTokenShare>>,
+    /// Combined all-Agent grand totals (Tokens + USD + Cache) keyed by "today", "yesterday", "week", "30d", "all".
+    #[serde(default)]
+    pub period_totals: BTreeMap<String, PeriodGrandTotal>,
     /// 84-day (12-week) calendar series ending today.
     pub heatmap_84d: Vec<HeatmapDay>,
 }
@@ -392,10 +451,10 @@ impl UnifiedTokenLedger {
         if self.codex_write_protected {
             return false;
         }
-        // Scan recent Codex sessions & archived_sessions using exact original-case filename SHA-256
-        // (100% compatible with legacy .NET `CodexTokenUsageReader.SessionFileKey`).
+        // Scan Codex sessions & archived_sessions (90d active window; unchanged files skip in O(1))
+        // using exact original-case filename SHA-256 (100% compatible with legacy .NET `SessionFileKey`).
         let homes = self.paths.discover_codex_homes();
-        let cutoff = now - Duration::days(15);
+        let cutoff = now - Duration::days(90);
         let mut discovered: HashMap<String, (String, PathBuf, std::time::SystemTime, u64)> =
             HashMap::new();
         let mut total_len = 0u64;
@@ -439,6 +498,17 @@ impl UnifiedTokenLedger {
             .map(|f| (f.key.clone(), f))
             .collect();
 
+        // Map session UUID -> largest file path for fork-deduplication parent lookups.
+        let mut session_paths: HashMap<String, (PathBuf, u64)> = HashMap::new();
+        for (name, path, _, len) in discovered.values() {
+            if let Some(sid) = session_id_from_filename(name) {
+                let sid_l = sid.to_ascii_lowercase();
+                if session_paths.get(&sid_l).is_none_or(|(_, pl)| *len > *pl) {
+                    session_paths.insert(sid_l, (path.clone(), *len));
+                }
+            }
+        }
+
         let mut changed = false;
         let baseline_cutoff = index.historical_baseline_at;
         for (key, (name, path, mtime, len)) in discovered {
@@ -476,6 +546,7 @@ impl UnifiedTokenLedger {
                 ticks,
                 by_key.get(&key),
                 baseline_cutoff,
+                &session_paths,
             ) {
                 by_key.insert(key, updated);
                 changed = true;
@@ -507,7 +578,7 @@ impl UnifiedTokenLedger {
         let cutoff = now - Duration::days(90);
         let mut agy_files = Vec::new();
         let mut claude_files = Vec::new();
-        let mut grok_files = Vec::new();
+        let mut grok_files: Vec<(PathBuf, i64, i64, DateTime<Utc>, bool)> = Vec::new();
         let mut total_len = 0u64;
         let mut max_ticks = 0i64;
 
@@ -540,25 +611,14 @@ impl UnifiedTokenLedger {
             max_ticks = max_ticks.max(ticks);
             claude_files.push((p, len as i64, ticks));
         });
-        if let Ok(entries) = fs::read_dir(self.paths.grok_dir.join("sessions")) {
-            for entry in entries.flatten() {
-                let p = entry.path().join("usage.json");
-                if let Ok(meta) = fs::metadata(&p) {
-                    if meta.len() == 0 {
-                        continue;
-                    }
-                    let Ok(mt) = meta.modified() else { continue };
-                    let dt: DateTime<Utc> = mt.into();
-                    if dt < cutoff {
-                        continue;
-                    }
-                    let ticks = system_time_to_dotnet_ticks(mt);
-                    total_len = total_len.saturating_add(meta.len());
-                    max_ticks = max_ticks.max(ticks);
-                    grok_files.push((p, meta.len() as i64, ticks, dt));
-                }
-            }
-        }
+        collect_grok_session_files(
+            &self.paths.grok_dir.join("sessions"),
+            cutoff,
+            3,
+            &mut grok_files,
+            &mut total_len,
+            &mut max_ticks,
+        );
         let sig = (total_len, max_ticks);
         if self.last_ext_sig == Some(sig) {
             return false;
@@ -576,14 +636,12 @@ impl UnifiedTokenLedger {
 
         for (p, len, ticks) in agy_files {
             let key = p.to_string_lossy().to_string();
-            if state
-                .files
-                .get(&key)
-                .is_some_and(|e| e.length == len && e.last_write_utc_ticks == ticks)
-            {
+            if state.files.get(&key).is_some_and(|e| {
+                e.length == len && e.last_write_utc_ticks == ticks && e.by_day_model.is_some()
+            }) {
                 continue;
             }
-            if let Some((by_day, by_cache)) = parse_agy_file_ledger(&p) {
+            if let Some((by_day, by_cache, by_model)) = parse_agy_file_ledger(&p) {
                 state.files.insert(
                     key,
                     ExternalFileEntry {
@@ -592,6 +650,7 @@ impl UnifiedTokenLedger {
                         last_write_utc_ticks: ticks,
                         by_day,
                         by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
+                        by_day_model: Some(by_model),
                     },
                 );
                 changed = true;
@@ -599,14 +658,12 @@ impl UnifiedTokenLedger {
         }
         for (p, len, ticks) in claude_files {
             let key = p.to_string_lossy().to_string();
-            if state
-                .files
-                .get(&key)
-                .is_some_and(|e| e.length == len && e.last_write_utc_ticks == ticks)
-            {
+            if state.files.get(&key).is_some_and(|e| {
+                e.length == len && e.last_write_utc_ticks == ticks && e.by_day_model.is_some()
+            }) {
                 continue;
             }
-            if let Some((by_day, by_cache)) = parse_claude_file_ledger(&p) {
+            if let Some((by_day, by_cache, by_model)) = parse_claude_file_ledger(&p) {
                 state.files.insert(
                     key,
                     ExternalFileEntry {
@@ -615,21 +672,25 @@ impl UnifiedTokenLedger {
                         last_write_utc_ticks: ticks,
                         by_day,
                         by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
+                        by_day_model: Some(by_model),
                     },
                 );
                 changed = true;
             }
         }
-        for (p, len, ticks, dt) in grok_files {
+        for (p, len, ticks, dt, is_updates) in grok_files {
             let key = p.to_string_lossy().to_string();
-            if state
-                .files
-                .get(&key)
-                .is_some_and(|e| e.length == len && e.last_write_utc_ticks == ticks)
-            {
+            if state.files.get(&key).is_some_and(|e| {
+                e.length == len && e.last_write_utc_ticks == ticks && e.by_day_model.is_some()
+            }) {
                 continue;
             }
-            if let Some((by_day, by_cache)) = parse_grok_usage_ledger(&p, dt) {
+            let parsed = if is_updates {
+                parse_grok_updates_ledger(&p, dt)
+            } else {
+                parse_grok_usage_ledger(&p, dt)
+            };
+            if let Some((by_day, by_cache, by_model)) = parsed {
                 state.files.insert(
                     key,
                     ExternalFileEntry {
@@ -638,6 +699,7 @@ impl UnifiedTokenLedger {
                         last_write_utc_ticks: ticks,
                         by_day,
                         by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
+                        by_day_model: Some(by_model),
                     },
                 );
                 changed = true;
@@ -660,196 +722,360 @@ impl UnifiedTokenLedger {
     }
 }
 
+fn collect_grok_session_files(
+    dir: &Path,
+    cutoff: DateTime<Utc>,
+    depth: usize,
+    out: &mut Vec<(PathBuf, i64, i64, DateTime<Utc>, bool)>,
+    total_len: &mut u64,
+    max_ticks: &mut i64,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut has_usage = false;
+    let usage_p = dir.join("usage.json");
+    if let Ok(meta) = fs::metadata(&usage_p) {
+        if meta.is_file() && meta.len() > 0 {
+            has_usage = true;
+            if let Ok(mt) = meta.modified() {
+                let dt: DateTime<Utc> = mt.into();
+                if dt >= cutoff {
+                    let ticks = system_time_to_dotnet_ticks(mt);
+                    *total_len = total_len.saturating_add(meta.len());
+                    *max_ticks = (*max_ticks).max(ticks);
+                    out.push((usage_p, meta.len() as i64, ticks, dt, false));
+                }
+            }
+        }
+    }
+    if !has_usage {
+        let upd_p = dir.join("updates.jsonl");
+        if let Ok(meta) = fs::metadata(&upd_p) {
+            if meta.is_file() && meta.len() > 0 {
+                if let Ok(mt) = meta.modified() {
+                    let dt: DateTime<Utc> = mt.into();
+                    if dt >= cutoff {
+                        let ticks = system_time_to_dotnet_ticks(mt);
+                        *total_len = total_len.saturating_add(meta.len());
+                        *max_ticks = (*max_ticks).max(ticks);
+                        out.push((upd_p, meta.len() as i64, ticks, dt, true));
+                    }
+                }
+            }
+        }
+    }
+    if depth == 0 {
+        return;
+    }
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_grok_session_files(&p, cutoff, depth - 1, out, total_len, max_ticks);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CostAccum {
+    usd: f64,
+    priced_tokens: i64,
+    unpriced_tokens: i64,
+}
+
+impl CostAccum {
+    fn add_priced(&mut self, usd: f64, tokens: i64) {
+        if usd.is_finite() && usd >= 0.0 {
+            self.usd += usd;
+        }
+        self.priced_tokens = self.priced_tokens.saturating_add(tokens.max(0));
+    }
+
+    fn add_unpriced(&mut self, tokens: i64) {
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(tokens.max(0));
+    }
+
+    fn merge(&mut self, other: CostAccum) {
+        self.usd += other.usd;
+        self.priced_tokens = self.priced_tokens.saturating_add(other.priced_tokens);
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);
+    }
+}
+
 fn build_summary_from(
     codex_index: Option<&CodexSummaryIndex>,
     ext_state: Option<&ExternalProviderLedgerState>,
 ) -> UnifiedTokenSummary {
-        let today = Local::now().date_naive();
-        let yesterday = today - Duration::days(1);
-        let today_str = today.format("%Y-%m-%d").to_string();
-        let week_start = today - Duration::days(6);
-        let month_start = today - Duration::days(29);
-        let heat_start = today - Duration::days(83);
-        let mut usd_today = 0.0f64;
-        let mut usd_yesterday = 0.0f64;
-        let mut usd_30d = 0.0f64;
-        let mut any_priced_today = false;
-        let mut any_priced_yesterday = false;
-        let mut any_priced_30d = false;
+    let today = Local::now().date_naive();
+    let yesterday = today - Duration::days(1);
+    let today_str = today.format("%Y-%m-%d").to_string();
+    let week_start = today - Duration::days(6);
+    let month_start = today - Duration::days(29);
+    let heat_start = today - Duration::days(83);
 
-        // Per-provider daily totals & cache counters
-        let mut by_prov_day: HashMap<String, BTreeMap<NaiveDate, i64>> = HashMap::new();
-        let mut by_prov_day_cache: HashMap<String, BTreeMap<NaiveDate, ExternalDayCache>> = HashMap::new();
-        let mut by_prov_all: HashMap<String, i64> = HashMap::new();
-        let mut by_prov_all_cache: HashMap<String, ExternalDayCache> = HashMap::new();
+    // Per-provider daily totals, cache counters & API-equivalent USD accumulators
+    let mut by_prov_day: HashMap<String, BTreeMap<NaiveDate, i64>> = HashMap::new();
+    let mut by_prov_day_cache: HashMap<String, BTreeMap<NaiveDate, ExternalDayCache>> =
+        HashMap::new();
+    let mut by_prov_day_cost: HashMap<String, BTreeMap<NaiveDate, CostAccum>> = HashMap::new();
+    let mut by_prov_all: HashMap<String, i64> = HashMap::new();
+    let mut by_prov_all_cache: HashMap<String, ExternalDayCache> = HashMap::new();
+    let mut by_prov_all_cost: HashMap<String, CostAccum> = HashMap::new();
 
-        // 1) Codex total (100% matching CodexTokenUsageReader.BuildSummary!)
-        let mut codex_total = 0i64;
-        if let Some(idx) = codex_index {
-            let mut sum_files = 0i64;
-            let mut sum_baseline_delta = 0i64;
-            let mut codex_in = 0i64;
-            let mut codex_cached = 0i64;
-            for f in &idx.files {
-                if !f.has_token_data {
-                    continue;
+    // 1) Codex total (100% matching CodexTokenUsageReader.BuildSummary!)
+    let mut codex_total = 0i64;
+    if let Some(idx) = codex_index {
+        let mut sum_files = 0i64;
+        let mut sum_baseline_delta = 0i64;
+        let mut codex_in = 0i64;
+        let mut codex_cached = 0i64;
+        let mut codex_cache_write = 0i64;
+        let mut codex_dated_tokens = 0i64;
+        for f in &idx.files {
+            if !f.has_token_data {
+                continue;
+            }
+            if let Some(base) = f.baseline_tokens {
+                sum_baseline_delta =
+                    sum_baseline_delta.saturating_add((f.total_tokens - base).max(0));
+            }
+            if f.accounting_version != CODEX_ACCOUNTING_VERSION {
+                if f.legacy_lifetime_only == Some(true) {
+                    sum_files = sum_files.saturating_add(f.total_tokens);
                 }
-                if let Some(base) = f.baseline_tokens {
-                    sum_baseline_delta =
-                        sum_baseline_delta.saturating_add((f.total_tokens - base).max(0));
-                }
-                if f.accounting_version != CODEX_ACCOUNTING_VERSION {
-                    if f.legacy_lifetime_only == Some(true) {
-                        sum_files = sum_files.saturating_add(f.total_tokens);
-                    }
-                    continue;
-                }
-                sum_files = sum_files.saturating_add(f.total_tokens);
-                if let (Some(inp), Some(cac)) = (f.input_tokens, f.cached_input_tokens) {
-                    codex_in = codex_in.saturating_add(inp);
-                    codex_cached = codex_cached.saturating_add(cac);
-                }
-                if let Some(daily) = &f.daily_model_usage {
-                    for d in daily {
-                        if let Ok(nd) = NaiveDate::parse_from_str(&d.local_date, "%Y-%m-%d") {
-                            let tok = d
-                                .input_tokens
-                                .saturating_add(d.output_tokens)
-                                .saturating_add(d.unattributed_tokens);
-                            if tok > 0 {
-                                *by_prov_day
-                                    .entry(PROVIDER_CODEX.into())
-                                    .or_default()
-                                    .entry(nd)
-                                    .or_default() += tok;
-                            }
-                            if d.input_tokens > 0 {
-                                let c = by_prov_day_cache
-                                    .entry(PROVIDER_CODEX.into())
-                                    .or_default()
-                                    .entry(nd)
-                                    .or_default();
-                                c.input = c.input.saturating_add(d.input_tokens);
-                                c.cached_read = c.cached_read.saturating_add(d.cached_input_tokens);
-                                c.cache_write = c.cache_write.saturating_add(d.cache_write_input_tokens);
-                            }
-                            if let Some(cost) = estimate_model_usd(d) {
-                                if nd == today {
-                                    usd_today += cost;
-                                    any_priced_today = true;
-                                } else if nd == yesterday {
-                                    usd_yesterday += cost;
-                                    any_priced_yesterday = true;
+                continue;
+            }
+            sum_files = sum_files.saturating_add(f.total_tokens);
+            if let (Some(inp), Some(cac)) = (f.input_tokens, f.cached_input_tokens) {
+                codex_in = codex_in.saturating_add(inp);
+                codex_cached = codex_cached.saturating_add(cac);
+            }
+            if let Some(daily) = &f.daily_model_usage {
+                for d in daily {
+                    codex_cache_write = codex_cache_write.saturating_add(d.cache_write_input_tokens);
+                    if let Ok(nd) = NaiveDate::parse_from_str(&d.local_date, "%Y-%m-%d") {
+                        let tok = d
+                            .input_tokens
+                            .saturating_add(d.output_tokens)
+                            .saturating_add(d.unattributed_tokens);
+                        if tok > 0 {
+                            codex_dated_tokens = codex_dated_tokens.saturating_add(tok);
+                            *by_prov_day
+                                .entry(PROVIDER_CODEX.into())
+                                .or_default()
+                                .entry(nd)
+                                .or_default() += tok;
+                        }
+                        if d.input_tokens > 0 {
+                            let c = by_prov_day_cache
+                                .entry(PROVIDER_CODEX.into())
+                                .or_default()
+                                .entry(nd)
+                                .or_default();
+                            c.input = c.input.saturating_add(d.input_tokens);
+                            c.cached_read = c.cached_read.saturating_add(d.cached_input_tokens);
+                            c.cache_write =
+                                c.cache_write.saturating_add(d.cache_write_input_tokens);
+                        }
+                        if tok > 0 {
+                            let dc = by_prov_day_cost
+                                .entry(PROVIDER_CODEX.into())
+                                .or_default()
+                                .entry(nd)
+                                .or_default();
+                            let ac = by_prov_all_cost.entry(PROVIDER_CODEX.into()).or_default();
+                            match estimate_codex_model_usd(d) {
+                                Some(cost) => {
+                                    dc.add_priced(cost, tok);
+                                    ac.add_priced(cost, tok);
                                 }
-                                if nd >= month_start && nd <= today {
-                                    usd_30d += cost;
-                                    any_priced_30d = true;
+                                None => {
+                                    dc.add_unpriced(tok);
+                                    ac.add_unpriced(tok);
                                 }
                             }
                         }
                     }
-                } else if f.latest_local_date.as_deref() == Some(today_str.as_str())
-                    && f.latest_day_tokens > 0
-                {
-                    *by_prov_day
-                        .entry(PROVIDER_CODEX.into())
-                        .or_default()
-                        .entry(today)
-                        .or_default() += f.latest_day_tokens;
                 }
-            }
-            codex_total = match idx.historical_baseline_tokens {
-                Some(base) => base.saturating_add(sum_baseline_delta),
-                None => sum_files,
-            };
-            if codex_total > 0 {
-                by_prov_all.insert(PROVIDER_CODEX.into(), codex_total);
-                by_prov_all_cache.insert(
-                    PROVIDER_CODEX.into(),
-                    ExternalDayCache {
-                        input: codex_in,
-                        cached_read: codex_cached,
-                        cache_write: 0,
-                    },
-                );
+            } else if f.latest_local_date.as_deref() == Some(today_str.as_str())
+                && f.latest_day_tokens > 0
+            {
+                codex_dated_tokens = codex_dated_tokens.saturating_add(f.latest_day_tokens);
+                *by_prov_day
+                    .entry(PROVIDER_CODEX.into())
+                    .or_default()
+                    .entry(today)
+                    .or_default() += f.latest_day_tokens;
+                by_prov_day_cost
+                    .entry(PROVIDER_CODEX.into())
+                    .or_default()
+                    .entry(today)
+                    .or_default()
+                    .add_unpriced(f.latest_day_tokens);
+                by_prov_all_cost
+                    .entry(PROVIDER_CODEX.into())
+                    .or_default()
+                    .add_unpriced(f.latest_day_tokens);
             }
         }
+        codex_total = match idx.historical_baseline_tokens {
+            Some(base) => base.saturating_add(sum_baseline_delta),
+            None => sum_files,
+        };
+        if codex_total > 0 {
+            by_prov_all.insert(PROVIDER_CODEX.into(), codex_total);
+            by_prov_all_cache.insert(
+                PROVIDER_CODEX.into(),
+                ExternalDayCache {
+                    input: codex_in,
+                    cached_read: codex_cached,
+                    cache_write: codex_cache_write,
+                },
+            );
+            let undated_extra = codex_total.saturating_sub(codex_dated_tokens);
+            if undated_extra > 0 {
+                by_prov_all_cost
+                    .entry(PROVIDER_CODEX.into())
+                    .or_default()
+                    .add_unpriced(undated_extra);
+            }
+        }
+    }
 
-        // 2) External providers (AGY, Grok, Claude)
-        if let Some(ext) = ext_state {
-            for entry in ext.files.values() {
-                for (day_str, &tok) in &entry.by_day {
-                    if tok <= 0 {
-                        continue;
-                    }
-                    *by_prov_all.entry(entry.provider.clone()).or_default() += tok;
-                    if let Ok(nd) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") {
-                        *by_prov_day
-                            .entry(entry.provider.clone())
-                            .or_default()
-                            .entry(nd)
-                            .or_default() += tok;
-                    }
-                }
-                if let Some(caches) = &entry.by_day_cache {
-                    for (day_str, c) in caches {
-                        let ac = by_prov_all_cache.entry(entry.provider.clone()).or_default();
-                        ac.input = ac.input.saturating_add(c.input);
-                        ac.cached_read = ac.cached_read.saturating_add(c.cached_read);
-                        ac.cache_write = ac.cache_write.saturating_add(c.cache_write);
-                        if let Ok(nd) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") {
-                            let dc = by_prov_day_cache
+    // 2) External providers (AGY, Grok, Claude)
+    if let Some(ext) = ext_state {
+        for entry in ext.files.values() {
+            let mut has_model_rows = false;
+            if let Some(models) = &entry.by_day_model {
+                if !models.is_empty() {
+                    has_model_rows = true;
+                    for m in models {
+                        let tok = m.input_tokens.saturating_add(m.output_tokens);
+                        if tok <= 0 {
+                            continue;
+                        }
+                        let cost = estimate_external_model_usd(&entry.provider, m);
+                        let ac = by_prov_all_cost.entry(entry.provider.clone()).or_default();
+                        match cost {
+                            Some(usd) => ac.add_priced(usd, tok),
+                            None => ac.add_unpriced(tok),
+                        }
+                        if let Ok(nd) = NaiveDate::parse_from_str(&m.local_date, "%Y-%m-%d") {
+                            let dc = by_prov_day_cost
                                 .entry(entry.provider.clone())
                                 .or_default()
                                 .entry(nd)
                                 .or_default();
-                            dc.input = dc.input.saturating_add(c.input);
-                            dc.cached_read = dc.cached_read.saturating_add(c.cached_read);
-                            dc.cache_write = dc.cache_write.saturating_add(c.cache_write);
+                            match cost {
+                                Some(usd) => dc.add_priced(usd, tok),
+                                None => dc.add_unpriced(tok),
+                            }
                         }
                     }
                 }
             }
+            for (day_str, &tok) in &entry.by_day {
+                if tok <= 0 {
+                    continue;
+                }
+                *by_prov_all.entry(entry.provider.clone()).or_default() += tok;
+                if !has_model_rows {
+                    by_prov_all_cost
+                        .entry(entry.provider.clone())
+                        .or_default()
+                        .add_unpriced(tok);
+                }
+                if let Ok(nd) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") {
+                    *by_prov_day
+                        .entry(entry.provider.clone())
+                        .or_default()
+                        .entry(nd)
+                        .or_default() += tok;
+                    if !has_model_rows {
+                        by_prov_day_cost
+                            .entry(entry.provider.clone())
+                            .or_default()
+                            .entry(nd)
+                            .or_default()
+                            .add_unpriced(tok);
+                    }
+                }
+            }
+            if let Some(caches) = &entry.by_day_cache {
+                for (day_str, c) in caches {
+                    let ac = by_prov_all_cache.entry(entry.provider.clone()).or_default();
+                    ac.input = ac.input.saturating_add(c.input);
+                    ac.cached_read = ac.cached_read.saturating_add(c.cached_read);
+                    ac.cache_write = ac.cache_write.saturating_add(c.cache_write);
+                    if let Ok(nd) = NaiveDate::parse_from_str(day_str, "%Y-%m-%d") {
+                        let dc = by_prov_day_cache
+                            .entry(entry.provider.clone())
+                            .or_default()
+                            .entry(nd)
+                            .or_default();
+                        dc.input = dc.input.saturating_add(c.input);
+                        dc.cached_read = dc.cached_read.saturating_add(c.cached_read);
+                        dc.cache_write = dc.cache_write.saturating_add(c.cache_write);
+                    }
+                }
+            }
         }
+    }
 
-        let all_time_total: i64 = by_prov_all.values().copied().fold(0i64, i64::saturating_add);
-        let build_period = |start_opt: Option<NaiveDate>| -> Vec<ProviderTokenShare> {
+    let all_time_total: i64 = by_prov_all.values().copied().fold(0i64, i64::saturating_add);
+    let build_period =
+        |range_opt: Option<(NaiveDate, NaiveDate)>| -> (Vec<ProviderTokenShare>, PeriodGrandTotal) {
             let mut rows = Vec::new();
             let mut sum = 0i64;
+            let mut grand_cache = ExternalDayCache::default();
+            let mut grand_cost = CostAccum::default();
             let provs: Vec<String> = by_prov_all.keys().cloned().collect();
             let mut raw_rows = Vec::new();
             for pid in provs {
-                let (tok, cache) = match start_opt {
+                let (tok, cache, cost) = match range_opt {
                     None => (
                         by_prov_all.get(&pid).copied().unwrap_or(0),
                         by_prov_all_cache.get(&pid).copied().unwrap_or_default(),
+                        by_prov_all_cost.get(&pid).copied().unwrap_or_default(),
                     ),
-                    Some(since) => {
+                    Some((since, until)) => {
                         let t: i64 = by_prov_day
                             .get(&pid)
                             .map(|m| {
-                                m.range(since..=today)
+                                m.range(since..=until)
                                     .map(|(_, &v)| v)
                                     .fold(0i64, i64::saturating_add)
                             })
                             .unwrap_or(0);
                         let mut c = ExternalDayCache::default();
                         if let Some(cm) = by_prov_day_cache.get(&pid) {
-                            for (_, v) in cm.range(since..=today) {
+                            for (_, v) in cm.range(since..=until) {
                                 c.input = c.input.saturating_add(v.input);
                                 c.cached_read = c.cached_read.saturating_add(v.cached_read);
                                 c.cache_write = c.cache_write.saturating_add(v.cache_write);
                             }
                         }
-                        (t, c)
+                        let mut ca = CostAccum::default();
+                        if let Some(km) = by_prov_day_cost.get(&pid) {
+                            for (_, v) in km.range(since..=until) {
+                                ca.merge(*v);
+                            }
+                        }
+                        (t, c, ca)
                     }
                 };
                 if tok > 0 {
                     sum = sum.saturating_add(tok);
-                    raw_rows.push((pid, tok, cache));
+                    grand_cache.input = grand_cache.input.saturating_add(cache.input);
+                    grand_cache.cached_read =
+                        grand_cache.cached_read.saturating_add(cache.cached_read);
+                    grand_cache.cache_write =
+                        grand_cache.cache_write.saturating_add(cache.cache_write);
+                    grand_cost.merge(cost);
+                    raw_rows.push((pid, tok, cache, cost));
                 }
             }
-            for (pid, tok, cache) in raw_rows {
+            for (pid, tok, cache, cost) in raw_rows {
                 let share = if sum > 0 {
                     (tok as f64 / sum as f64 * 100.0).clamp(0.0, 100.0)
                 } else {
@@ -868,6 +1094,9 @@ fn build_summary_from(
                     cache_read_tokens: cache.cached_read,
                     cache_write_tokens: cache.cache_write,
                     cache_hit_percent: hit,
+                    usd_estimate: (cost.priced_tokens > 0 && cost.usd > 0.0).then_some(cost.usd),
+                    cost_partial: cost.unpriced_tokens > 0,
+                    unpriced_tokens: cost.unpriced_tokens,
                     provider_id: pid,
                 });
             }
@@ -876,89 +1105,437 @@ fn build_summary_from(
                     .cmp(&a.tokens)
                     .then_with(|| provider_order(&a.provider_id).cmp(&provider_order(&b.provider_id)))
             });
-            rows
+            let grand_hit =
+                if grand_cache.input > 0 && grand_cache.cached_read <= grand_cache.input {
+                    Some((grand_cache.cached_read as f64 / grand_cache.input as f64) * 100.0)
+                } else {
+                    None
+                };
+            let grand = PeriodGrandTotal {
+                tokens: sum,
+                input_tokens: grand_cache.input,
+                cache_read_tokens: grand_cache.cached_read,
+                cache_write_tokens: grand_cache.cache_write,
+                cache_hit_percent: grand_hit,
+                usd_estimate: (grand_cost.priced_tokens > 0 && grand_cost.usd > 0.0)
+                    .then_some(grand_cost.usd),
+                cost_partial: grand_cost.unpriced_tokens > 0,
+                priced_tokens: grand_cost.priced_tokens,
+                unpriced_tokens: grand_cost.unpriced_tokens,
+            };
+            (rows, grand)
         };
 
-        let mut periods = BTreeMap::new();
-        let today_rows = build_period(Some(today));
-        let today_total: i64 = today_rows.iter().map(|r| r.tokens).sum();
-        periods.insert("today".into(), today_rows);
-        periods.insert("week".into(), build_period(Some(week_start)));
-        periods.insert("30d".into(), build_period(Some(month_start)));
-        periods.insert("all".into(), build_period(None));
+    let mut periods = BTreeMap::new();
+    let mut period_totals = BTreeMap::new();
+    let (today_rows, today_grand) = build_period(Some((today, today)));
+    let (yest_rows, yest_grand) = build_period(Some((yesterday, yesterday)));
+    let (week_rows, week_grand) = build_period(Some((week_start, today)));
+    let (month_rows, month_grand) = build_period(Some((month_start, today)));
+    let (all_rows, all_grand) = build_period(None);
 
-        // 84-day heatmap
-        let mut heatmap = Vec::with_capacity(84);
-        let mut heat_sum = 0i64;
-        for i in 0..84 {
-            let d = heat_start + Duration::days(i);
-            let mut by_p = BTreeMap::new();
-            let mut day_tot = 0i64;
-            for (pid, map) in &by_prov_day {
-                if let Some(&v) = map.get(&d) {
-                    if v > 0 {
-                        by_p.insert(pid.clone(), v);
-                        day_tot = day_tot.saturating_add(v);
-                    }
+    let today_total = today_grand.tokens;
+    periods.insert("today".into(), today_rows);
+    periods.insert("yesterday".into(), yest_rows);
+    periods.insert("week".into(), week_rows);
+    periods.insert("30d".into(), month_rows);
+    periods.insert("all".into(), all_rows);
+
+    period_totals.insert("today".into(), today_grand.clone());
+    period_totals.insert("yesterday".into(), yest_grand.clone());
+    period_totals.insert("week".into(), week_grand.clone());
+    period_totals.insert("30d".into(), month_grand.clone());
+    period_totals.insert("all".into(), all_grand);
+
+    // 84-day heatmap
+    let mut heatmap = Vec::with_capacity(84);
+    let mut heat_sum = 0i64;
+    for i in 0..84 {
+        let d = heat_start + Duration::days(i);
+        let mut by_p = BTreeMap::new();
+        let mut day_tot = 0i64;
+        for (pid, map) in &by_prov_day {
+            if let Some(&v) = map.get(&d) {
+                if v > 0 {
+                    by_p.insert(pid.clone(), v);
+                    day_tot = day_tot.saturating_add(v);
                 }
             }
-            heat_sum = heat_sum.saturating_add(day_tot);
-            heatmap.push(HeatmapDay {
-                date: d.format("%Y-%m-%d").to_string(),
-                total: day_tot,
-                by_provider: by_p,
-            });
         }
+        heat_sum = heat_sum.saturating_add(day_tot);
+        heatmap.push(HeatmapDay {
+            date: d.format("%Y-%m-%d").to_string(),
+            total: day_tot,
+            by_provider: by_p,
+        });
+    }
 
-        // Suppress unused Datelike warning while keeping date utilities handy.
-        let _ = today.weekday();
+    // Suppress unused Datelike warning while keeping date utilities handy.
+    let _ = today.weekday();
 
-        UnifiedTokenSummary {
-            updated_at: Utc::now(),
-            all_time_total,
-            codex_total,
-            today_total,
-            day_average_84d: heat_sum / 84,
-            week_average_12w: heat_sum / 12,
-            today_usd_estimate: any_priced_today.then_some(usd_today),
-            yesterday_usd_estimate: any_priced_yesterday.then_some(usd_yesterday),
-            last_30d_usd_estimate: any_priced_30d.then_some(usd_30d),
-            periods,
-            heatmap_84d: heatmap,
-        }
+    UnifiedTokenSummary {
+        updated_at: Utc::now(),
+        all_time_total,
+        codex_total,
+        today_total,
+        day_average_84d: heat_sum / 84,
+        week_average_12w: heat_sum / 12,
+        today_usd_estimate: today_grand.usd_estimate,
+        today_cost_partial: today_grand.cost_partial,
+        yesterday_usd_estimate: yest_grand.usd_estimate,
+        yesterday_cost_partial: yest_grand.cost_partial,
+        last_7d_usd_estimate: week_grand.usd_estimate,
+        last_7d_cost_partial: week_grand.cost_partial,
+        last_30d_usd_estimate: month_grand.usd_estimate,
+        last_30d_cost_partial: month_grand.cost_partial,
+        periods,
+        period_totals,
+        heatmap_84d: heatmap,
+    }
 }
 
-/// API-equivalent USD estimate from dated official per-MTok prices (input, cached_input, output).
-fn estimate_model_usd(d: &CodexDailyModelUsage) -> Option<f64> {
-    let m = d.model.as_deref()?.to_ascii_lowercase();
-    let (in_p, cache_p, out_p): (f64, f64, f64) = if m.contains("astra") || m.contains("gpt-6") {
-        if m.contains("luna") || m.contains("mini") {
-            (0.40, 0.04, 1.60)
-        } else if m.contains("sol") {
-            (1.50, 0.15, 10.0)
-        } else {
-            (2.50, 0.25, 15.0)
-        }
-    } else if m.contains("gpt-5") || m.contains("codex") {
-        if m.contains("mini") || m.contains("nano") {
-            (0.25, 0.025, 2.00)
-        } else {
-            (1.25, 0.125, 10.0)
-        }
-    } else if m.contains("o3") || m.contains("o4") {
-        (2.00, 0.50, 8.00)
-    } else {
+#[derive(Debug, Clone, Copy)]
+struct ModelRate {
+    input: f64,
+    cached_read: f64,
+    cache_write: Option<f64>,
+    output: f64,
+    supports_long_context: bool,
+    lc_in_mult: f64,
+    lc_out_mult: f64,
+}
+
+fn lookup_model_rate(model_raw: &str) -> Option<ModelRate> {
+    let m = model_raw.trim().to_ascii_lowercase();
+    if m.is_empty() || m.contains("synthetic") {
         return None;
+    }
+    // Strip common provider prefixes (e.g. "openai/", "anthropic/", "google/", "xai/")
+    let m = m.rsplit('/').next().unwrap_or(&m);
+
+    // Explicit unpriced preview/internal models (honestly reported as partial '+' rather than $0)
+    if m.contains("gpt-5.3-codex-spark") || m.contains("claude-fable") {
+        return None;
+    }
+
+    let rate = |input, cached_read, cache_write, output, lc| ModelRate {
+        input,
+        cached_read,
+        cache_write,
+        output,
+        supports_long_context: lc,
+        lc_in_mult: if lc { 2.0 } else { 1.0 },
+        lc_out_mult: if lc { 1.5 } else { 1.0 },
     };
-    let mult = match d.pricing_tier.to_ascii_lowercase().as_str() {
+
+    // ── OpenAI / Codex official pricing catalog (matches legacy CodexPricingCatalog.cs) ──
+    if m.starts_with("gpt-6") {
+        if m.contains("astra") {
+            return Some(rate(10.0, 1.00, Some(12.50), 50.0, true));
+        }
+        if m.starts_with("gpt-6.1-sol") || m.starts_with("gpt-6.2-sol") || m.contains("-6.1-sol") || m.contains("-6.2-sol") {
+            return Some(rate(2.0, 0.10, Some(2.50), 10.0, true));
+        }
+        if m.contains("sol") {
+            return Some(rate(2.0, 0.20, Some(2.50), 10.0, true));
+        }
+        if m.contains("luna") {
+            return Some(rate(0.10, 0.01, Some(0.125), 0.50, true));
+        }
+        return None;
+    }
+    if m.starts_with("gpt-5.6") {
+        if m.contains("terra") {
+            return Some(rate(2.0, 0.20, Some(2.50), 12.0, true));
+        }
+        if m.contains("luna") {
+            return Some(rate(0.20, 0.02, Some(0.25), 1.20, true));
+        }
+        return Some(rate(4.0, 0.40, Some(5.00), 20.0, true));
+    }
+    if m.starts_with("gpt-5.5") {
+        return Some(rate(5.0, 0.50, None, 30.0, true));
+    }
+    if m.starts_with("gpt-5.4") {
+        if m.contains("mini") {
+            return Some(rate(0.75, 0.075, None, 4.50, false));
+        }
+        if m.contains("nano") {
+            return Some(rate(0.20, 0.02, None, 1.25, false));
+        }
+        return Some(rate(2.50, 0.25, None, 15.0, true));
+    }
+    if m.starts_with("gpt-5.3") || m.starts_with("gpt-5.2") {
+        return Some(rate(1.75, 0.175, None, 14.0, false));
+    }
+    if m.starts_with("gpt-5") || m.starts_with("codex-mini") {
+        if m.contains("nano") {
+            return Some(rate(0.05, 0.005, None, 0.40, false));
+        }
+        if m.contains("mini") {
+            return Some(rate(0.25, 0.025, None, 2.00, false));
+        }
+        return Some(rate(1.25, 0.125, None, 10.0, false));
+    }
+    if m.starts_with("o4-mini") || m.starts_with("o3-mini") {
+        return Some(rate(1.10, 0.275, None, 4.40, false));
+    }
+    if m.starts_with("o3-pro") {
+        return Some(rate(20.0, 5.00, None, 80.0, false));
+    }
+    if m == "o3" || m.starts_with("o3-") {
+        return Some(rate(2.0, 0.50, None, 8.0, false));
+    }
+    if m == "o1" || m.starts_with("o1-") {
+        return Some(rate(15.0, 7.50, None, 60.0, false));
+    }
+    if m.starts_with("gpt-4.1") {
+        if m.contains("nano") {
+            return Some(rate(0.10, 0.025, None, 0.40, false));
+        }
+        if m.contains("mini") {
+            return Some(rate(0.40, 0.10, None, 1.60, false));
+        }
+        return Some(rate(2.0, 0.50, None, 8.0, false));
+    }
+    if m.starts_with("gpt-4o") {
+        if m.contains("mini") {
+            return Some(rate(0.15, 0.075, None, 0.60, false));
+        }
+        return Some(rate(2.50, 1.25, None, 10.0, false));
+    }
+
+    // ── Anthropic / Claude official API rates ──
+    if m.contains("claude") {
+        if m.contains("opus") {
+            if m.contains("4-0") || m.contains("4-1") || m.contains("4.0") || m.contains("4.1") || m.contains("3-opus") {
+                return Some(rate(15.0, 1.50, Some(18.75), 75.0, false));
+            }
+            return Some(rate(5.0, 0.50, Some(6.25), 25.0, true));
+        }
+        if m.contains("sonnet") {
+            return Some(rate(3.0, 0.30, Some(3.75), 15.0, true));
+        }
+        if m.contains("haiku") {
+            if m.contains("4-5") || m.contains("4.5") || m.contains("haiku-4") || m.contains("haiku-5") {
+                return Some(rate(1.0, 0.10, Some(1.25), 5.0, false));
+            }
+            return Some(rate(0.80, 0.08, Some(1.00), 4.0, false));
+        }
+        return None;
+    }
+
+    // ── Google Gemini / Antigravity API-equivalent rates ──
+    if m.contains("gemini") {
+        if m.contains("neon") || m.contains("3.1-pro") || m.contains("3-pro") || m.contains("4-pro") {
+            return Some(rate(2.00, 0.20, None, 12.0, true));
+        }
+        if m.contains("carbon") || m.contains("2.5-pro") {
+            return Some(rate(1.25, 0.125, None, 10.0, true));
+        }
+        if m.contains("hydrogen") || m.contains("helium") || m.contains("3-flash") || m.contains("3.1-flash") {
+            return Some(rate(0.50, 0.05, None, 3.00, false));
+        }
+        if m.contains("flash-lite") {
+            return Some(rate(0.10, 0.01, None, 0.40, false));
+        }
+        if m.contains("2.5-flash") {
+            return Some(rate(0.30, 0.03, None, 2.50, false));
+        }
+        if m.contains("flash") {
+            return Some(rate(0.10, 0.025, None, 0.40, false));
+        }
+        if m.contains("pro") {
+            return Some(rate(1.25, 0.125, None, 10.0, true));
+        }
+        return None;
+    }
+
+    // ── xAI / Grok fallback rates (used when costUsdTicks is absent) ──
+    if m.starts_with("grok") {
+        if m.contains("code-fast") {
+            return Some(rate(0.20, 0.02, None, 1.50, false));
+        }
+        if m.contains("mini") || m.contains("fast") {
+            return Some(rate(0.30, 0.075, None, 0.50, false));
+        }
+        return Some(rate(3.00, 0.75, None, 15.0, false));
+    }
+
+    None
+}
+
+/// Compute official API-equivalent USD estimate with service tier, long-context (>272K / >200K),
+/// cached-input, and cache-write multipliers. Returns `None` for unpriced models or tiers so callers
+/// mark the aggregate partial (`+`) rather than silently counting `$0`.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_usage_usd(
+    model: Option<&str>,
+    pricing_tier: &str,
+    is_long_context: bool,
+    input_tokens: i64,
+    cached_input_tokens: i64,
+    cache_write_input_tokens: i64,
+    output_tokens: i64,
+    direct_usd: Option<f64>,
+) -> Option<f64> {
+    if let Some(d) = direct_usd.filter(|v| v.is_finite() && *v > 0.0) {
+        return Some(d);
+    }
+    let rate = lookup_model_rate(model?)?;
+    let tier_mult = match pricing_tier.trim().to_ascii_lowercase().as_str() {
+        "" | "standard" | "default" | "auto" => 1.0,
+        "ultrafast" => 6.0,
         "fast" | "priority" => 2.0,
         "flex" | "batch" => 0.5,
-        _ => 1.0,
+        _ => return None,
     };
-    let uncached = d.input_tokens.saturating_sub(d.cached_input_tokens).max(0) as f64;
-    let cached = d.cached_input_tokens.max(0) as f64;
-    let out = d.output_tokens.max(0) as f64;
-    Some(((uncached * in_p + cached * cache_p + out * out_p) / 1_000_000.0) * mult)
+    let cw_tokens = cache_write_input_tokens.max(0);
+    if cw_tokens > 0 && rate.cache_write.is_none() {
+        return None;
+    }
+    let in_mult = if is_long_context && rate.supports_long_context {
+        rate.lc_in_mult
+    } else {
+        1.0
+    };
+    let out_mult = if is_long_context && rate.supports_long_context {
+        rate.lc_out_mult
+    } else {
+        1.0
+    };
+
+    let cached = cached_input_tokens.clamp(0, input_tokens.max(0));
+    let cw = cw_tokens.min(input_tokens.saturating_sub(cached).max(0));
+    let uncached = input_tokens
+        .saturating_sub(cached)
+        .saturating_sub(cw)
+        .max(0) as f64;
+    let cached_f = cached as f64;
+    let cw_f = cw as f64;
+    let out_f = output_tokens.max(0) as f64;
+    let cw_rate = rate.cache_write.unwrap_or(0.0);
+
+    let cost = ((uncached * rate.input * in_mult
+        + cached_f * rate.cached_read * in_mult
+        + cw_f * cw_rate * in_mult
+        + out_f * rate.output * out_mult)
+        / 1_000_000.0)
+        * tier_mult;
+    cost.is_finite().then_some(cost)
+}
+
+fn estimate_codex_model_usd(d: &CodexDailyModelUsage) -> Option<f64> {
+    if d.unattributed_tokens > 0 {
+        return None;
+    }
+    estimate_usage_usd(
+        d.model.as_deref(),
+        &d.pricing_tier,
+        d.is_long_context,
+        d.input_tokens,
+        d.cached_input_tokens,
+        d.cache_write_input_tokens,
+        d.output_tokens,
+        None,
+    )
+}
+
+fn estimate_external_model_usd(_provider: &str, d: &ExternalDailyModelUsage) -> Option<f64> {
+    estimate_usage_usd(
+        d.model.as_deref(),
+        "standard",
+        d.is_long_context,
+        d.input_tokens,
+        d.cached_input_tokens,
+        d.cache_write_input_tokens,
+        d.output_tokens,
+        d.direct_usd,
+    )
+}
+
+fn session_id_from_filename(file_name: &str) -> Option<&str> {
+    let stem = Path::new(file_name).file_stem()?.to_str()?;
+    if stem.len() < 36 {
+        return None;
+    }
+    let cand = &stem[stem.len() - 36..];
+    uuid::Uuid::parse_str(cand).ok().map(|_| cand)
+}
+
+fn read_codex_fork_meta(path: &Path) -> Option<(String, Option<DateTime<Utc>>)> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok()? == 0 || line.len() > 256 * 1024 {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&line).ok()?;
+    if v.get("type").and_then(|x| x.as_str()) != Some("session_meta") {
+        return None;
+    }
+    let payload = v.get("payload")?;
+    let parent_id = payload
+        .get("parent_thread_id")
+        .or_else(|| payload.get("forked_from_id"))
+        .or_else(|| {
+            payload
+                .get("source")
+                .and_then(|s| s.get("subagent"))
+                .and_then(|s| s.get("thread_spawn"))
+                .and_then(|s| s.get("parent_thread_id"))
+        })
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let forked_at = parse_ts(payload.get("timestamp").or_else(|| v.get("timestamp")));
+    Some((parent_id, forked_at))
+}
+
+fn read_parent_baseline_at(path: &Path, forked_at: DateTime<Utc>) -> Option<(i64, i64, i64, i64)> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut best: Option<(i64, i64, i64, i64)> = None;
+    for line in reader.lines().flatten() {
+        if !line.contains("\"token_count\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let payload = v.get("payload").unwrap_or(&v);
+        if v.get("type").and_then(|x| x.as_str()) != Some("event_msg")
+            || payload.get("type").and_then(|x| x.as_str()) != Some("token_count")
+        {
+            continue;
+        }
+        let Some(ts) = parse_ts(v.get("timestamp")) else {
+            continue;
+        };
+        if ts > forked_at {
+            break;
+        }
+        let Some(tot) = payload.get("info").and_then(|i| i.get("total_token_usage")) else {
+            continue;
+        };
+        if let Some(t_all) = json_i64(tot, "total_tokens") {
+            let t_in = json_i64(tot, "input_tokens").unwrap_or(0);
+            let t_cached = json_i64(tot, "cached_input_tokens").unwrap_or(0);
+            let t_cw = json_i64(tot, "cache_write_input_tokens")
+                .or_else(|| json_i64(tot, "cache_creation_input_tokens"))
+                .unwrap_or(0);
+            best = Some((t_all, t_in, t_cached, t_cw));
+        }
+    }
+    best
+}
+
+fn normalize_service_tier(raw: Option<&str>) -> String {
+    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
+        "" | "default" | "auto" | "standard" => "standard".into(),
+        other => other.to_string(),
+    }
 }
 
 fn scan_codex_file_totals(
@@ -968,69 +1545,131 @@ fn scan_codex_file_totals(
     ticks: i64,
     previous: Option<&CodexFileIndex>,
     historical_baseline_at: Option<DateTime<Utc>>,
+    session_paths: &HashMap<String, (PathBuf, u64)>,
 ) -> Option<CodexFileIndex> {
     // Fast incremental path: when a previously accounted file grew, add only the positive
-    // counter delta since `previous.last_total_tokens` (preserving fork-deduped totals & metadata).
+    // counter delta since `previous.last_total_tokens` while preserving model, tier, and long-context!
     if let Some(prev) = previous {
         if prev.accounting_version == CODEX_ACCOUNTING_VERSION
             && prev.has_token_data
             && length >= prev.length
             && (historical_baseline_at.is_none() || prev.baseline_tokens.is_some())
         {
-            if let Some((latest_total, latest_in, latest_cached, latest_day)) =
-                read_latest_codex_counters(path)
-            {
-                let d_all = if latest_total >= prev.last_total_tokens {
-                    latest_total - prev.last_total_tokens
+            if let Some(tail) = read_latest_codex_counters(path) {
+                let d_all = if tail.total_tokens >= prev.last_total_tokens {
+                    tail.total_tokens - prev.last_total_tokens
                 } else {
-                    latest_total
+                    tail.total_tokens
                 };
                 let d_in = prev
                     .last_input_tokens
-                    .map(|pi| if latest_in >= pi { latest_in - pi } else { latest_in })
+                    .map(|pi| {
+                        if tail.input_tokens >= pi {
+                            tail.input_tokens - pi
+                        } else {
+                            tail.input_tokens
+                        }
+                    })
                     .unwrap_or(0);
                 let d_cached = prev
                     .last_cached_input_tokens
-                    .map(|pc| if latest_cached >= pc { latest_cached - pc } else { latest_cached })
+                    .map(|pc| {
+                        if tail.cached_input_tokens >= pc {
+                            tail.cached_input_tokens - pc
+                        } else {
+                            tail.cached_input_tokens
+                        }
+                    })
                     .unwrap_or(0);
+                let d_cw = prev
+                    .spend_last_cache_write_input_tokens
+                    .map(|pw| {
+                        if tail.cache_write_tokens >= pw {
+                            tail.cache_write_tokens - pw
+                        } else {
+                            tail.cache_write_tokens
+                        }
+                    })
+                    .unwrap_or(tail.cache_write_tokens);
                 let d_out = d_all.saturating_sub(d_in).max(0);
+                let resolved_model = tail
+                    .model
+                    .or_else(|| prev.spend_current_model.clone())
+                    .or_else(|| {
+                        prev.daily_model_usage
+                            .as_ref()
+                            .and_then(|rows| rows.iter().rev().find_map(|r| r.model.clone()))
+                    });
+                let resolved_tier = tail
+                    .service_tier
+                    .or_else(|| prev.spend_current_service_tier.clone())
+                    .or_else(|| {
+                        prev.daily_model_usage
+                            .as_ref()
+                            .and_then(|rows| rows.last().map(|r| r.pricing_tier.clone()))
+                    })
+                    .unwrap_or_else(|| "standard".into());
+                let resolved_tier = normalize_service_tier(Some(&resolved_tier));
+                let is_lc = tail.last_turn_input_tokens > 272_000;
+
                 let mut updated = prev.clone();
                 updated.length = length;
                 updated.last_write_time_utc_ticks = ticks;
                 updated.total_tokens = updated.total_tokens.saturating_add(d_all);
-                updated.last_total_tokens = latest_total;
+                updated.last_total_tokens = tail.total_tokens;
                 if let Some(i) = updated.input_tokens {
                     updated.input_tokens = Some(i.saturating_add(d_in));
                 }
                 if let Some(c) = updated.cached_input_tokens {
                     updated.cached_input_tokens = Some(c.saturating_add(d_cached));
                 }
-                updated.last_input_tokens = Some(latest_in);
-                updated.last_cached_input_tokens = Some(latest_cached);
-                if let Some(day) = latest_day {
+                updated.last_input_tokens = Some(tail.input_tokens);
+                updated.last_cached_input_tokens = Some(tail.cached_input_tokens);
+                updated.spend_current_model = resolved_model.clone();
+                updated.spend_current_service_tier = Some(resolved_tier.clone());
+                updated.spend_last_cache_write_input_tokens = Some(tail.cache_write_tokens);
+                if let Some(day) = tail.local_date {
                     if updated.latest_local_date.as_deref() == Some(day.as_str()) {
                         updated.latest_day_tokens = updated.latest_day_tokens.saturating_add(d_all);
+                        updated.latest_day_input_tokens =
+                            Some(updated.latest_day_input_tokens.unwrap_or(0).saturating_add(d_in));
+                        updated.latest_day_cached_input_tokens = Some(
+                            updated
+                                .latest_day_cached_input_tokens
+                                .unwrap_or(0)
+                                .saturating_add(d_cached),
+                        );
                     } else {
                         updated.latest_local_date = Some(day.clone());
                         updated.latest_day_tokens = d_all;
+                        updated.latest_day_input_tokens = Some(d_in);
+                        updated.latest_day_cached_input_tokens = Some(d_cached);
                     }
                     if d_all > 0 {
                         let list = updated.daily_model_usage.get_or_insert_with(Vec::new);
-                        if let Some(row) = list.iter_mut().rev().find(|r| r.local_date == day) {
+                        if let Some(row) = list.iter_mut().rev().find(|r| {
+                            r.local_date == day
+                                && r.model == resolved_model
+                                && r.pricing_tier == resolved_tier
+                                && r.is_long_context == is_lc
+                        }) {
                             row.input_tokens = row.input_tokens.saturating_add(d_in);
-                            row.cached_input_tokens = row.cached_input_tokens.saturating_add(d_cached);
+                            row.cached_input_tokens =
+                                row.cached_input_tokens.saturating_add(d_cached);
+                            row.cache_write_input_tokens =
+                                row.cache_write_input_tokens.saturating_add(d_cw);
                             row.output_tokens = row.output_tokens.saturating_add(d_out);
                         } else {
                             list.push(CodexDailyModelUsage {
                                 local_date: day,
-                                model: None,
-                                pricing_tier: "standard".into(),
-                                is_long_context: false,
+                                model: resolved_model,
+                                pricing_tier: resolved_tier,
+                                is_long_context: is_lc,
                                 input_tokens: d_in,
                                 cached_input_tokens: d_cached,
                                 output_tokens: d_out,
                                 unattributed_tokens: 0,
-                                cache_write_input_tokens: 0,
+                                cache_write_input_tokens: d_cw,
                             });
                         }
                     }
@@ -1040,36 +1679,76 @@ fn scan_codex_file_totals(
         }
     }
 
+    // Check fork/subagent metadata to prevent double-counting inherited parent tokens!
+    let fork_meta = read_codex_fork_meta(path);
+    let parent_inherited = fork_meta.as_ref().and_then(|(parent_id, forked_at)| {
+        let (parent_path, _) = session_paths.get(&parent_id.to_ascii_lowercase())?;
+        forked_at.and_then(|ts| read_parent_baseline_at(parent_path, ts))
+    });
+
     let file = File::open(path).ok()?;
     let reader = BufReader::with_capacity(64 * 1024, file);
 
     let mut total_tokens = 0i64;
     let mut tokens_before_cutoff = 0i64;
-    let mut last_total = 0i64;
+    let mut last_total = parent_inherited.map(|x| x.0).unwrap_or(0);
     let mut input_tokens = 0i64;
     let mut cached_tokens = 0i64;
-    let mut last_input = 0i64;
-    let mut last_cached = 0i64;
+    let mut last_input = parent_inherited.map(|x| x.1).unwrap_or(0);
+    let mut last_cached = parent_inherited.map(|x| x.2).unwrap_or(0);
+    let mut last_cw = parent_inherited.map(|x| x.3).unwrap_or(0);
     let mut current_model: Option<String> = None;
-    let mut by_day: BTreeMap<String, (i64, i64, i64, i64)> = BTreeMap::new(); // (in, cached, out, unattr)
-    let mut has_data = false;
+    let mut current_tier = "standard".to_string();
+    // Keyed by (day, model, pricing_tier, is_long_context) -> (in, cached, cw, out, unattr)
+    let mut by_bucket: BTreeMap<(String, Option<String>, String, bool), (i64, i64, i64, i64, i64)> =
+        BTreeMap::new();
+    let mut by_day_totals: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new(); // (tot, in, cached)
+    let mut has_data = parent_inherited.is_some();
+    let mut saw_any_token_event = false;
+    let is_fork = fork_meta.is_some();
+    let mut fork_replay_cleared = !is_fork || parent_inherited.is_some();
 
     for line in reader.lines().flatten() {
-        if !line.contains("\"token_count\"") && !line.contains("\"turn_context\"") {
+        if !line.contains("\"token_count\"")
+            && !line.contains("\"turn_context\"")
+            && !line.contains("\"inter_agent_communication_metadata\"")
+        {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         let rtype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if rtype == "inter_agent_communication_metadata" {
+            // Everything before this marker in a forked/subagent rollout is replayed parent history.
+            if is_fork && !fork_replay_cleared {
+                total_tokens = 0;
+                tokens_before_cutoff = 0;
+                input_tokens = 0;
+                cached_tokens = 0;
+                by_bucket.clear();
+                by_day_totals.clear();
+                fork_replay_cleared = true;
+            }
+            continue;
+        }
         let payload = v.get("payload").unwrap_or(&v);
         if rtype == "turn_context" {
             if let Some(m) = payload.get("model").and_then(|x| x.as_str()) {
                 current_model = Some(m.to_string());
             }
+            if let Some(tier) = payload
+                .get("service_tier")
+                .or_else(|| payload.get("serviceTier"))
+                .and_then(|x| x.as_str())
+            {
+                current_tier = normalize_service_tier(Some(tier));
+            }
             continue;
         }
-        if rtype != "event_msg" || payload.get("type").and_then(|x| x.as_str()) != Some("token_count") {
+        if rtype != "event_msg"
+            || payload.get("type").and_then(|x| x.as_str()) != Some("token_count")
+        {
             continue;
         }
         let Some(info) = payload.get("info") else { continue };
@@ -1077,8 +1756,25 @@ fn scan_codex_file_totals(
         let Some(t_all) = json_i64(tot, "total_tokens") else { continue };
         let t_in = json_i64(tot, "input_tokens").unwrap_or(0);
         let t_cached = json_i64(tot, "cached_input_tokens").unwrap_or(0);
-        let t_out = json_i64(tot, "output_tokens").unwrap_or(0);
+        let t_cw = json_i64(tot, "cache_write_input_tokens")
+            .or_else(|| json_i64(tot, "cache_creation_input_tokens"))
+            .unwrap_or(0);
         let last = info.get("last_token_usage");
+        let last_turn_in = last
+            .and_then(|l| json_i64(l, "input_tokens"))
+            .unwrap_or(0);
+
+        // If forked against a known parent baseline, skip replayed events at/below parent total.
+        if let Some((p_all, _, _, _)) = parent_inherited {
+            if t_all <= p_all {
+                saw_any_token_event = true;
+                last_total = last_total.max(t_all);
+                last_input = last_input.max(t_in);
+                last_cached = last_cached.max(t_cached);
+                last_cw = last_cw.max(t_cw);
+                continue;
+            }
+        }
 
         let delta_all = if has_data && t_all >= last_total {
             t_all - last_total
@@ -1093,10 +1789,20 @@ fn scan_codex_file_totals(
         let delta_cached = if has_data && t_cached >= last_cached {
             t_cached - last_cached
         } else {
-            last.and_then(|l| json_i64(l, "cached_input_tokens")).unwrap_or(t_cached)
+            last.and_then(|l| json_i64(l, "cached_input_tokens"))
+                .unwrap_or(t_cached)
+        };
+        let delta_cw = if has_data && t_cw >= last_cw {
+            t_cw - last_cw
+        } else {
+            last.and_then(|l| {
+                json_i64(l, "cache_write_input_tokens")
+                    .or_else(|| json_i64(l, "cache_creation_input_tokens"))
+            })
+            .unwrap_or(t_cw)
         };
         let delta_out = delta_all.saturating_sub(delta_in).max(0);
-        let _ = t_out;
+        let is_lc = last_turn_in > 272_000;
 
         if delta_all > 0 {
             total_tokens = total_tokens.saturating_add(delta_all);
@@ -1109,37 +1815,47 @@ fn scan_codex_file_totals(
                     }
                 }
                 let day = ts.with_timezone(&Local).format("%Y-%m-%d").to_string();
-                let entry = by_day.entry(day).or_default();
-                entry.0 = entry.0.saturating_add(delta_in);
-                entry.1 = entry.1.saturating_add(delta_cached);
-                entry.2 = entry.2.saturating_add(delta_out);
+                let dt = by_day_totals.entry(day.clone()).or_default();
+                dt.0 = dt.0.saturating_add(delta_all);
+                dt.1 = dt.1.saturating_add(delta_in);
+                dt.2 = dt.2.saturating_add(delta_cached);
+
+                let b = by_bucket
+                    .entry((day, current_model.clone(), current_tier.clone(), is_lc))
+                    .or_default();
+                b.0 = b.0.saturating_add(delta_in);
+                b.1 = b.1.saturating_add(delta_cached);
+                b.2 = b.2.saturating_add(delta_cw);
+                b.3 = b.3.saturating_add(delta_out);
             }
         }
         has_data = true;
+        saw_any_token_event = true;
         last_total = t_all;
         last_input = t_in;
         last_cached = t_cached;
+        last_cw = t_cw;
     }
 
-    let latest_local_date = by_day.keys().next_back().cloned();
+    let latest_local_date = by_day_totals.keys().next_back().cloned();
     let latest_day = latest_local_date
         .as_ref()
-        .and_then(|k| by_day.get(k))
+        .and_then(|k| by_day_totals.get(k))
         .copied()
         .unwrap_or_default();
 
-    let daily_model_usage: Vec<CodexDailyModelUsage> = by_day
+    let daily_model_usage: Vec<CodexDailyModelUsage> = by_bucket
         .into_iter()
-        .map(|(day, (i, c, o, u))| CodexDailyModelUsage {
+        .map(|((day, model, tier, is_lc), (i, c, cw, o, u))| CodexDailyModelUsage {
             local_date: day,
-            model: current_model.clone(),
-            pricing_tier: "standard".into(),
-            is_long_context: false,
+            model,
+            pricing_tier: tier,
+            is_long_context: is_lc,
             input_tokens: i,
             cached_input_tokens: c,
             output_tokens: o,
             unattributed_tokens: u,
-            cache_write_input_tokens: 0,
+            cache_write_input_tokens: cw,
         })
         .collect();
 
@@ -1153,34 +1869,45 @@ fn scan_codex_file_totals(
         key: key.to_string(),
         length,
         last_write_time_utc_ticks: ticks,
-        has_token_data: has_data,
+        has_token_data: saw_any_token_event,
         total_tokens,
         last_total_tokens: last_total,
         latest_local_date,
-        latest_day_tokens: latest_day.0.saturating_add(latest_day.2),
-        input_tokens: has_data.then_some(input_tokens),
-        cached_input_tokens: has_data.then_some(cached_tokens),
-        last_input_tokens: has_data.then_some(last_input),
-        last_cached_input_tokens: has_data.then_some(last_cached),
-        latest_day_input_tokens: has_data.then_some(latest_day.0),
-        latest_day_cached_input_tokens: has_data.then_some(latest_day.1),
+        latest_day_tokens: latest_day.0,
+        input_tokens: saw_any_token_event.then_some(input_tokens),
+        cached_input_tokens: saw_any_token_event.then_some(cached_tokens),
+        last_input_tokens: saw_any_token_event.then_some(last_input),
+        last_cached_input_tokens: saw_any_token_event.then_some(last_cached),
+        latest_day_input_tokens: saw_any_token_event.then_some(latest_day.1),
+        latest_day_cached_input_tokens: saw_any_token_event.then_some(latest_day.2),
         accounting_version: CODEX_ACCOUNTING_VERSION,
         legacy_lifetime_only: None,
         daily_model_usage: Some(daily_model_usage),
         baseline_tokens,
-        spend_accounting_version: previous.and_then(|p| p.spend_accounting_version),
-        spend_current_model: previous.and_then(|p| p.spend_current_model.clone()),
-        spend_current_service_tier: previous.and_then(|p| p.spend_current_service_tier.clone()),
-        spend_last_cache_write_input_tokens: previous.and_then(|p| p.spend_last_cache_write_input_tokens),
-        spend_last_cached_input_tokens: previous.and_then(|p| p.spend_last_cached_input_tokens),
-        spend_last_input_tokens: previous.and_then(|p| p.spend_last_input_tokens),
+        spend_accounting_version: previous.and_then(|p| p.spend_accounting_version).or(Some(2)),
+        spend_current_model: current_model.or_else(|| previous.and_then(|p| p.spend_current_model.clone())),
+        spend_current_service_tier: Some(current_tier),
+        spend_last_cache_write_input_tokens: Some(last_cw),
+        spend_last_cached_input_tokens: saw_any_token_event.then_some(last_cached),
+        spend_last_input_tokens: saw_any_token_event.then_some(last_input),
         spend_last_output_tokens: previous.and_then(|p| p.spend_last_output_tokens),
-        spend_last_total_tokens: previous.and_then(|p| p.spend_last_total_tokens),
-        spend_scanned_length: previous.and_then(|p| p.spend_scanned_length),
+        spend_last_total_tokens: saw_any_token_event.then_some(last_total),
+        spend_scanned_length: Some(length),
     })
 }
 
-fn read_latest_codex_counters(path: &Path) -> Option<(i64, i64, i64, Option<String>)> {
+struct CodexTailCounters {
+    total_tokens: i64,
+    input_tokens: i64,
+    cached_input_tokens: i64,
+    cache_write_tokens: i64,
+    last_turn_input_tokens: i64,
+    local_date: Option<String>,
+    model: Option<String>,
+    service_tier: Option<String>,
+}
+
+fn read_latest_codex_counters(path: &Path) -> Option<CodexTailCounters> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
@@ -1189,41 +1916,95 @@ fn read_latest_codex_counters(path: &Path) -> Option<(i64, i64, i64, Option<Stri
     let mut buf = Vec::with_capacity(tail as usize);
     f.read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
+
+    let mut found: Option<CodexTailCounters> = None;
+    let mut tail_model: Option<String> = None;
+    let mut tail_tier: Option<String> = None;
+
     for line in text.lines().rev() {
-        if !line.contains("\"token_count\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let payload = v.get("payload").unwrap_or(&v);
-        if v.get("type").and_then(|x| x.as_str()) != Some("event_msg")
-            || payload.get("type").and_then(|x| x.as_str()) != Some("token_count")
+        if found.is_none() && line.contains("\"token_count\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                let payload = v.get("payload").unwrap_or(&v);
+                if v.get("type").and_then(|x| x.as_str()) == Some("event_msg")
+                    && payload.get("type").and_then(|x| x.as_str()) == Some("token_count")
+                {
+                    if let Some(info) = payload.get("info") {
+                        if let Some(tot) = info.get("total_token_usage") {
+                            if let Some(t_all) = json_i64(tot, "total_tokens") {
+                                let t_in = json_i64(tot, "input_tokens").unwrap_or(0);
+                                let t_cached = json_i64(tot, "cached_input_tokens").unwrap_or(0);
+                                let t_cw = json_i64(tot, "cache_write_input_tokens")
+                                    .or_else(|| json_i64(tot, "cache_creation_input_tokens"))
+                                    .unwrap_or(0);
+                                let last_in = info
+                                    .get("last_token_usage")
+                                    .and_then(|l| json_i64(l, "input_tokens"))
+                                    .unwrap_or(0);
+                                let day = parse_ts(v.get("timestamp")).map(|ts| {
+                                    ts.with_timezone(&Local).format("%Y-%m-%d").to_string()
+                                });
+                                found = Some(CodexTailCounters {
+                                    total_tokens: t_all,
+                                    input_tokens: t_in,
+                                    cached_input_tokens: t_cached,
+                                    cache_write_tokens: t_cw,
+                                    last_turn_input_tokens: last_in,
+                                    local_date: day,
+                                    model: None,
+                                    service_tier: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (tail_model.is_none() || tail_tier.is_none()) && line.contains("\"turn_context\"")
         {
-            continue;
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                if v.get("type").and_then(|x| x.as_str()) == Some("turn_context") {
+                    let payload = v.get("payload").unwrap_or(&v);
+                    if tail_model.is_none() {
+                        tail_model = payload
+                            .get("model")
+                            .and_then(|x| x.as_str())
+                            .map(String::from);
+                    }
+                    if tail_tier.is_none() {
+                        tail_tier = payload
+                            .get("service_tier")
+                            .or_else(|| payload.get("serviceTier"))
+                            .and_then(|x| x.as_str())
+                            .map(String::from);
+                    }
+                }
+            }
         }
-        let Some(tot) = payload.get("info").and_then(|i| i.get("total_token_usage")) else {
-            continue;
-        };
-        let Some(t_all) = json_i64(tot, "total_tokens") else {
-            continue;
-        };
-        let t_in = json_i64(tot, "input_tokens").unwrap_or(0);
-        let t_cached = json_i64(tot, "cached_input_tokens").unwrap_or(0);
-        let day = parse_ts(v.get("timestamp"))
-            .map(|ts| ts.with_timezone(&Local).format("%Y-%m-%d").to_string());
-        return Some((t_all, t_in, t_cached, day));
+        if found.is_some() && tail_model.is_some() {
+            break;
+        }
     }
-    None
+    if let Some(mut c) = found {
+        c.model = tail_model;
+        c.service_tier = tail_tier;
+        Some(c)
+    } else {
+        None
+    }
 }
 
-fn parse_agy_file_ledger(
-    path: &Path,
-) -> Option<(BTreeMap<String, i64>, BTreeMap<String, ExternalDayCache>)> {
+type ExternalParsedLedger = (
+    BTreeMap<String, i64>,
+    BTreeMap<String, ExternalDayCache>,
+    Vec<ExternalDailyModelUsage>,
+);
+
+fn parse_agy_file_ledger(path: &Path) -> Option<ExternalParsedLedger> {
     let file = File::open(path).ok()?;
     let reader = BufReader::with_capacity(64 * 1024, file);
     let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
     let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
+    let mut by_bucket: BTreeMap<(String, Option<String>, bool), (i64, i64, i64, i64)> =
+        BTreeMap::new();
 
     for line in reader.lines().flatten() {
         if !line.contains("\"PLANNER_RESPONSE\"") {
@@ -1242,6 +2023,13 @@ fn parse_agy_file_ledger(
         if tot <= 0 {
             continue;
         }
+        let model = v
+            .get("model")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let is_lc = tot_in > 200_000;
         let day = parse_ts(v.get("created_at"))
             .unwrap_or_else(Utc::now)
             .with_timezone(&Local)
@@ -1249,21 +2037,37 @@ fn parse_agy_file_ledger(
             .to_string();
         *by_day.entry(day.clone()).or_default() += tot;
         if tot_in > 0 {
-            let c = by_cache.entry(day).or_default();
+            let c = by_cache.entry(day.clone()).or_default();
             c.input = c.input.saturating_add(tot_in);
             c.cached_read = c.cached_read.saturating_add(cr);
             c.cache_write = c.cache_write.saturating_add(cc);
         }
+        let b = by_bucket.entry((day, model, is_lc)).or_default();
+        b.0 = b.0.saturating_add(tot_in);
+        b.1 = b.1.saturating_add(cr);
+        b.2 = b.2.saturating_add(cc);
+        b.3 = b.3.saturating_add(out);
     }
-    Some((by_day, by_cache))
+    let by_model = by_bucket
+        .into_iter()
+        .map(|((local_date, model, is_long_context), (i, cr, cc, o))| ExternalDailyModelUsage {
+            local_date,
+            model,
+            is_long_context,
+            input_tokens: i,
+            cached_input_tokens: cr,
+            cache_write_input_tokens: cc,
+            output_tokens: o,
+            direct_usd: None,
+        })
+        .collect();
+    Some((by_day, by_cache, by_model))
 }
 
-fn parse_claude_file_ledger(
-    path: &Path,
-) -> Option<(BTreeMap<String, i64>, BTreeMap<String, ExternalDayCache>)> {
+fn parse_claude_file_ledger(path: &Path) -> Option<ExternalParsedLedger> {
     let file = File::open(path).ok()?;
     let reader = BufReader::with_capacity(64 * 1024, file);
-    let mut by_key: HashMap<String, (String, i64, i64, i64, i64)> = HashMap::new();
+    let mut by_key: HashMap<String, (String, Option<String>, i64, i64, i64, i64)> = HashMap::new();
     let mut unkeyed_idx = 0usize;
 
     for line in reader.lines().flatten() {
@@ -1276,6 +2080,18 @@ fn parse_claude_file_ledger(
         }
         let Some(msg) = v.get("message") else { continue };
         let Some(u) = msg.get("usage") else { continue };
+        let model = msg
+            .get("model")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if model
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("<synthetic>"))
+        {
+            continue;
+        }
         let raw_in = json_i64(u, "input_tokens").unwrap_or(0);
         let cc = json_i64(u, "cache_creation_input_tokens").unwrap_or(0);
         let cr = json_i64(u, "cache_read_input_tokens").unwrap_or(0);
@@ -1298,46 +2114,85 @@ fn parse_claude_file_ledger(
                 unkeyed_idx += 1;
                 format!("u-{unkeyed_idx}")
             });
-        let entry = by_key.entry(key).or_insert((day.clone(), 0, 0, 0, 0));
-        if tot >= entry.1 + entry.2 + entry.3 + entry.4 {
-            *entry = (day, raw_in, cc, cr, out);
+        let entry = by_key.entry(key).or_insert((day.clone(), model.clone(), 0, 0, 0, 0));
+        if tot >= entry.2 + entry.3 + entry.4 + entry.5 {
+            *entry = (day, model.or_else(|| entry.1.clone()), raw_in, cc, cr, out);
         }
     }
 
     let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
     let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
-    for (day, raw_in, cc, cr, out) in by_key.into_values() {
+    let mut by_bucket: BTreeMap<(String, Option<String>, bool), (i64, i64, i64, i64)> =
+        BTreeMap::new();
+    for (day, model, raw_in, cc, cr, out) in by_key.into_values() {
         let tot_in = raw_in.saturating_add(cc).saturating_add(cr);
         let tot = tot_in.saturating_add(out);
+        let is_lc = tot_in > 200_000;
         *by_day.entry(day.clone()).or_default() += tot;
         if tot_in > 0 {
-            let c = by_cache.entry(day).or_default();
+            let c = by_cache.entry(day.clone()).or_default();
             c.input = c.input.saturating_add(tot_in);
             c.cached_read = c.cached_read.saturating_add(cr);
             c.cache_write = c.cache_write.saturating_add(cc);
         }
+        let b = by_bucket.entry((day, model, is_lc)).or_default();
+        b.0 = b.0.saturating_add(tot_in);
+        b.1 = b.1.saturating_add(cr);
+        b.2 = b.2.saturating_add(cc);
+        b.3 = b.3.saturating_add(out);
     }
-    Some((by_day, by_cache))
+    let by_model = by_bucket
+        .into_iter()
+        .map(|((local_date, model, is_long_context), (i, cr, cc, o))| ExternalDailyModelUsage {
+            local_date,
+            model,
+            is_long_context,
+            input_tokens: i,
+            cached_input_tokens: cr,
+            cache_write_input_tokens: cc,
+            output_tokens: o,
+            direct_usd: None,
+        })
+        .collect();
+    Some((by_day, by_cache, by_model))
 }
 
-fn parse_grok_usage_ledger(
-    path: &Path,
-    fallback_dt: DateTime<Utc>,
-) -> Option<(BTreeMap<String, i64>, BTreeMap<String, ExternalDayCache>)> {
+fn parse_grok_usage_ledger(path: &Path, fallback_dt: DateTime<Utc>) -> Option<ExternalParsedLedger> {
     let raw = fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
     let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
+    // (day, model) -> (in, cr, cc, out, direct_usd_sum, has_direct_usd)
+    let mut by_bucket: BTreeMap<(String, Option<String>), (i64, i64, i64, i64, f64, bool)> =
+        BTreeMap::new();
 
     let mut add_node = |node: &Value| {
         let inp = json_i64(node, "inputTokens").unwrap_or(0);
         let cr = json_i64(node, "cachedReadTokens").unwrap_or(0);
         let cc = json_i64(node, "cacheCreationTokens").unwrap_or(0);
         let out = json_i64(node, "outputTokens").unwrap_or(0);
-        let tot = inp.saturating_add(out);
+        let tot = json_i64(node, "totalTokens")
+            .unwrap_or_else(|| inp.saturating_add(out))
+            .max(inp.saturating_add(out));
         if tot <= 0 {
             return;
         }
+        let eff_out = tot.saturating_sub(inp).max(out);
+        let model = node
+            .get("primaryModelId")
+            .or_else(|| node.get("model"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                node.get("modelUsage")
+                    .and_then(|m| m.as_object())
+                    .and_then(|o| o.keys().next().cloned())
+            });
+        let ticks_usd = json_i64(node, "costUsdTicks")
+            .filter(|&t| t > 0)
+            .map(|t| (t as f64) / 10_000_000_000.0);
         let day = parse_ts(node.get("endedAt"))
             .or_else(|| parse_ts(node.get("startedAt")))
             .unwrap_or(fallback_dt)
@@ -1346,10 +2201,19 @@ fn parse_grok_usage_ledger(
             .to_string();
         *by_day.entry(day.clone()).or_default() += tot;
         if inp > 0 {
-            let c = by_cache.entry(day).or_default();
+            let c = by_cache.entry(day.clone()).or_default();
             c.input = c.input.saturating_add(inp);
             c.cached_read = c.cached_read.saturating_add(cr);
             c.cache_write = c.cache_write.saturating_add(cc);
+        }
+        let b = by_bucket.entry((day, model)).or_default();
+        b.0 = b.0.saturating_add(inp);
+        b.1 = b.1.saturating_add(cr);
+        b.2 = b.2.saturating_add(cc);
+        b.3 = b.3.saturating_add(eff_out);
+        if let Some(u) = ticks_usd {
+            b.4 += u;
+            b.5 = true;
         }
     };
 
@@ -1360,5 +2224,273 @@ fn parse_grok_usage_ledger(
     } else if let Some(sess) = v.get("session") {
         add_node(sess);
     }
-    Some((by_day, by_cache))
+    let by_model = by_bucket
+        .into_iter()
+        .map(|((local_date, model), (i, cr, cc, o, usd, has_usd))| ExternalDailyModelUsage {
+            local_date,
+            model,
+            is_long_context: false,
+            input_tokens: i,
+            cached_input_tokens: cr,
+            cache_write_input_tokens: cc,
+            output_tokens: o,
+            direct_usd: has_usd.then_some(usd),
+        })
+        .collect();
+    Some((by_day, by_cache, by_model))
+}
+
+fn parse_grok_updates_ledger(
+    path: &Path,
+    fallback_dt: DateTime<Utc>,
+) -> Option<ExternalParsedLedger> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
+    let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
+    let mut by_bucket: BTreeMap<(String, Option<String>), (i64, i64, i64, i64, f64, bool)> =
+        BTreeMap::new();
+
+    for line in reader.lines().flatten() {
+        if !line.contains("inputTokens") && !line.contains("totalTokens") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let node = v.get("usage").unwrap_or(&v);
+        let inp = json_i64(node, "inputTokens").unwrap_or(0);
+        let cr = json_i64(node, "cachedReadTokens").unwrap_or(0);
+        let cc = json_i64(node, "cacheCreationTokens").unwrap_or(0);
+        let out = json_i64(node, "outputTokens").unwrap_or(0);
+        let tot = json_i64(node, "totalTokens")
+            .unwrap_or_else(|| inp.saturating_add(out))
+            .max(inp.saturating_add(out));
+        if tot <= 0 {
+            continue;
+        }
+        let model = node
+            .get("primaryModelId")
+            .or_else(|| v.get("model"))
+            .and_then(|x| x.as_str())
+            .map(String::from);
+        let ticks_usd = json_i64(node, "costUsdTicks")
+            .filter(|&t| t > 0)
+            .map(|t| (t as f64) / 10_000_000_000.0);
+        let day = parse_ts(v.get("timestamp").or_else(|| node.get("endedAt")))
+            .unwrap_or(fallback_dt)
+            .with_timezone(&Local)
+            .format("%Y-%m-%d")
+            .to_string();
+        *by_day.entry(day.clone()).or_default() += tot;
+        if inp > 0 {
+            let c = by_cache.entry(day.clone()).or_default();
+            c.input = c.input.saturating_add(inp);
+            c.cached_read = c.cached_read.saturating_add(cr);
+            c.cache_write = c.cache_write.saturating_add(cc);
+        }
+        let b = by_bucket.entry((day, model)).or_default();
+        b.0 = b.0.saturating_add(inp);
+        b.1 = b.1.saturating_add(cr);
+        b.2 = b.2.saturating_add(cc);
+        b.3 = b.3.saturating_add(tot.saturating_sub(inp).max(out));
+        if let Some(u) = ticks_usd {
+            b.4 += u;
+            b.5 = true;
+        }
+    }
+    let by_model = by_bucket
+        .into_iter()
+        .map(|((local_date, model), (i, cr, cc, o, usd, has_usd))| ExternalDailyModelUsage {
+            local_date,
+            model,
+            is_long_context: false,
+            input_tokens: i,
+            cached_input_tokens: cr,
+            cache_write_input_tokens: cc,
+            output_tokens: o,
+            direct_usd: has_usd.then_some(usd),
+        })
+        .collect();
+    Some((by_day, by_cache, by_model))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_official_pricing_supports_long_context_cache_write_tiers_and_unpriced_spark() {
+        // gpt-6.3-astra standard: $10 in / $1 cached / $12.50 cw / $50 out
+        let std_cost = estimate_usage_usd(
+            Some("gpt-6.3-astra"),
+            "standard",
+            false,
+            2_000_000,
+            1_000_000,
+            200_000,
+            100_000,
+            None,
+        )
+        .unwrap();
+        // uncached=800k ($8) + cached=1M ($1) + cw=200k ($2.50) + out=100k ($5) = $16.50
+        assert!((std_cost - 16.50).abs() < 1e-6, "got {std_cost}");
+
+        // gpt-6.3-astra long-context (>272K): 2x input/cached/cw, 1.5x output
+        let lc_cost = estimate_usage_usd(
+            Some("gpt-6.3-astra"),
+            "standard",
+            true,
+            2_000_000,
+            1_000_000,
+            200_000,
+            100_000,
+            None,
+        )
+        .unwrap();
+        // uncached=800k ($16) + cached=1M ($2) + cw=200k ($5) + out=100k ($7.50) = $30.50
+        assert!((lc_cost - 30.50).abs() < 1e-6, "got {lc_cost}");
+
+        // ultrafast tier = 6x
+        let ultra_cost = estimate_usage_usd(
+            Some("gpt-6.2-sol"),
+            "ultrafast",
+            false,
+            1_000_000,
+            0,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+        assert!((ultra_cost - 12.0).abs() < 1e-6, "got {ultra_cost}");
+
+        // spark is explicitly unpriced
+        assert!(estimate_usage_usd(
+            Some("gpt-5.3-codex-spark"),
+            "standard",
+            false,
+            1_000_000,
+            0,
+            0,
+            100_000,
+            None
+        )
+        .is_none());
+
+        // Grok direct_usd (costUsdTicks / 1e10) takes precedence over fallback model catalog
+        let grok = estimate_usage_usd(
+            Some("grok-4.7-build"),
+            "standard",
+            false,
+            22_341,
+            1_664,
+            0,
+            32_028,
+            Some(0.234354),
+        )
+        .unwrap();
+        assert!((grok - 0.234354).abs() < 1e-9);
+    }
+
+    #[test]
+    fn build_summary_aggregates_per_agent_and_all_agent_grand_totals() {
+        let today_str = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let codex = CodexSummaryIndex {
+            schema_version: CODEX_INDEX_SCHEMA,
+            historical_baseline_tokens: None,
+            files: vec![CodexSummaryFile {
+                has_token_data: true,
+                total_tokens: 1_100_000,
+                latest_local_date: Some(today_str.clone()),
+                latest_day_tokens: 1_100_000,
+                input_tokens: Some(1_000_000),
+                cached_input_tokens: Some(500_000),
+                accounting_version: CODEX_ACCOUNTING_VERSION,
+                legacy_lifetime_only: None,
+                baseline_tokens: None,
+                daily_model_usage: Some(vec![CodexDailyModelUsage {
+                    local_date: today_str.clone(),
+                    model: Some("gpt-6.3-astra".into()),
+                    pricing_tier: "standard".into(),
+                    is_long_context: false,
+                    input_tokens: 1_000_000,
+                    cached_input_tokens: 500_000,
+                    output_tokens: 100_000,
+                    unattributed_tokens: 0,
+                    cache_write_input_tokens: 0,
+                }]),
+            }],
+        };
+        let mut ext = ExternalProviderLedgerState::default();
+        ext.files.insert(
+            "agy-1".into(),
+            ExternalFileEntry {
+                provider: PROVIDER_AGY.into(),
+                length: 100,
+                last_write_utc_ticks: 1,
+                by_day: [(today_str.clone(), 1_100_000)].into_iter().collect(),
+                by_day_cache: Some(
+                    [(
+                        today_str.clone(),
+                        ExternalDayCache {
+                            input: 1_000_000,
+                            cached_read: 500_000,
+                            cache_write: 0,
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
+                by_day_model: Some(vec![ExternalDailyModelUsage {
+                    local_date: today_str.clone(),
+                    model: Some("gemini-4-neon-xhigh".into()),
+                    is_long_context: false,
+                    input_tokens: 1_000_000,
+                    cached_input_tokens: 500_000,
+                    cache_write_input_tokens: 0,
+                    output_tokens: 100_000,
+                    direct_usd: None,
+                }]),
+            },
+        );
+        ext.files.insert(
+            "claude-1".into(),
+            ExternalFileEntry {
+                provider: PROVIDER_CLAUDE.into(),
+                length: 100,
+                last_write_utc_ticks: 1,
+                by_day: [(today_str.clone(), 500_000)].into_iter().collect(),
+                by_day_cache: None,
+                by_day_model: Some(vec![ExternalDailyModelUsage {
+                    local_date: today_str.clone(),
+                    model: Some("claude-fable-5".into()),
+                    is_long_context: false,
+                    input_tokens: 400_000,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                    output_tokens: 100_000,
+                    direct_usd: None,
+                }]),
+            },
+        );
+
+        let sum = build_summary_from(Some(&codex), Some(&ext));
+        let grand = sum.period_totals.get("today").unwrap();
+        let rows = sum.periods.get("today").unwrap();
+        assert_eq!(grand.tokens, 2_700_000);
+        // Codex: 500k*10 + 500k*1 + 100k*50 = $10.50; AGY: 500k*2 + 500k*0.2 + 100k*12 = $2.30; Total = $12.80
+        let codex_row = rows.iter().find(|r| r.provider_id == PROVIDER_CODEX).unwrap();
+        let agy_row = rows.iter().find(|r| r.provider_id == PROVIDER_AGY).unwrap();
+        let claude_row = rows.iter().find(|r| r.provider_id == PROVIDER_CLAUDE).unwrap();
+        assert!((codex_row.usd_estimate.unwrap() - 10.50).abs() < 1e-6);
+        assert!(!codex_row.cost_partial);
+        assert!((agy_row.usd_estimate.unwrap() - 2.30).abs() < 1e-6);
+        assert!(claude_row.usd_estimate.is_none());
+        assert!(claude_row.cost_partial);
+        assert!((grand.usd_estimate.unwrap() - 12.80).abs() < 1e-6);
+        assert!(grand.cost_partial, "unpriced claude-fable-5 should mark all-agent total partial");
+        assert!((sum.today_usd_estimate.unwrap() - 12.80).abs() < 1e-6);
+        assert!(sum.today_cost_partial);
+    }
 }

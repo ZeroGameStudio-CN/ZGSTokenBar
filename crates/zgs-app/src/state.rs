@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
@@ -20,11 +20,11 @@ use zgs_core::providers::accounts::{
 };
 use zgs_core::providers::strategy::{
     CodexAccountAdvice, CodexResetCards, QuotaAlertEvent, QuotaMilestoneTracker,
-    recommend_codex_accounts,
+    QuotaSnapshotStabilizer, recommend_codex_accounts,
 };
 use zgs_core::providers::{QuotaEngine, QuotaSnapshot, QuotaWindow, dock_account_counts};
 use zgs_core::rate::LiveOutputRate;
-use zgs_core::router::{RouterClient, RouterDayBucket, RouterOverview};
+use zgs_core::router::{RouterClient, RouterDayBucket, RouterHistoryMeta, RouterOverview};
 use zgs_core::scanner::{ConversationTurn, UnifiedConversationScanner};
 use zgs_core::settings::{
     AppSettings, MODULE_ROUTER, MODULE_SYSTEM_METRICS, apply_startup_registration,
@@ -49,6 +49,7 @@ pub enum UiCommand {
     SyncPlacement,
     ShowBalloon(QuotaAlertEvent),
     PickCodexImportFiles,
+    ExportRouterCsv(String),
     OpenUrl(String),
     Quit,
 }
@@ -66,8 +67,10 @@ pub struct DockRingItem {
     pub expected_remaining_percent: Option<f64>,
     pub account_index: Option<usize>,
     pub pace_warning: bool,
+    pub weekly_blocked: bool,
     pub has_error: bool,
     pub in_use: bool,
+    pub balance_text: Option<String>,
     pub windows: Vec<QuotaWindow>,
     pub reset_cards: Option<CodexResetCards>,
     pub captured_at: Option<DateTime<Utc>>,
@@ -90,6 +93,7 @@ pub struct DockRenderModel {
     pub dragging_window: bool,
     pub router_enabled: bool,
     pub router_state: String,
+    pub router_attention: bool,
     pub router_queued: i64,
     pub show_system: bool,
     pub cpu_pct: Option<f64>,
@@ -147,6 +151,7 @@ pub struct ImportPreviewState {
 /// Shared single-flight coordinator flags & coalescing state (lock-free atomics).
 pub struct RuntimeCoords {
     pub state_dirty: AtomicBool,
+    pub system_preview_active: AtomicBool,
     pub reset_sys_baselines: AtomicBool,
     pub quota_in_flight: AtomicBool,
     pub quota_pending_rerun: AtomicBool,
@@ -154,12 +159,16 @@ pub struct RuntimeCoords {
     pub router_hist_seq: AtomicU64,
     pub op_seq: AtomicU64,
     pub quota_wake: tokio::sync::Notify,
+    pub milestone_tracker: Mutex<QuotaMilestoneTracker>,
+    pub milestone_primed: AtomicBool,
+    pub stabilizer: Mutex<QuotaSnapshotStabilizer>,
 }
 
 impl Default for RuntimeCoords {
     fn default() -> Self {
         Self {
             state_dirty: AtomicBool::new(false),
+            system_preview_active: AtomicBool::new(false),
             reset_sys_baselines: AtomicBool::new(false),
             quota_in_flight: AtomicBool::new(false),
             quota_pending_rerun: AtomicBool::new(false),
@@ -167,6 +176,9 @@ impl Default for RuntimeCoords {
             router_hist_seq: AtomicU64::new(0),
             op_seq: AtomicU64::new(0),
             quota_wake: tokio::sync::Notify::new(),
+            milestone_tracker: Mutex::new(QuotaMilestoneTracker::default()),
+            milestone_primed: AtomicBool::new(false),
+            stabilizer: Mutex::new(QuotaSnapshotStabilizer::default()),
         }
     }
 }
@@ -175,6 +187,8 @@ pub struct SharedAppState {
     pub paths: AppPaths,
     pub build_id: Option<String>,
     pub settings: AppSettings,
+    pub settings_write_protected: bool,
+    pub last_topology_key: String,
     pub activity: UsageActivitySnapshot,
     pub quota: QuotaSnapshot,
     pub codex_advice: Vec<CodexAccountAdvice>,
@@ -192,8 +206,13 @@ pub struct SharedAppState {
     pub router_scoped_days: Vec<RouterDayBucket>,
     pub router_history_mode: bool,
     pub router_details_mode: bool,
+    pub router_history_category: String,
+    pub router_history_outcome: String,
+    pub router_history_query: String,
+    pub router_history_offset: usize,
     pub router_history_items: Vec<Value>,
     pub router_history_total: usize,
+    pub router_history_meta: RouterHistoryMeta,
     pub router_history_loading: bool,
     pub focus_card_key: Option<String>,
     pub import_preview: ImportPreviewState,
@@ -210,7 +229,12 @@ pub struct SharedAppState {
 
 impl SharedAppState {
     pub fn new(paths: AppPaths) -> Self {
-        let (settings, _) = AppSettings::load_or_default(&paths);
+        let (settings, settings_write_protected) = AppSettings::load_or_default(&paths);
+        if !settings_write_protected && settings.open_at_login && !paths.isolated_data_root {
+            if let Ok(exe) = std::env::current_exe() {
+                apply_startup_registration(true, &exe);
+            }
+        }
         let build_id = std::env::current_exe()
             .ok()
             .and_then(|p| std::fs::read(p).ok())
@@ -223,10 +247,28 @@ impl SharedAppState {
         } else {
             detect_usage_activity(&paths)
         };
+        let initial_op = if settings_write_protected {
+            let zh = settings.locale.to_ascii_lowercase().starts_with("zh");
+            OperationStatus {
+                id: 1,
+                kind: "settingsProtection".into(),
+                status: "error".into(),
+                message: if zh {
+                    "settings.json 损坏或版本过高，已自动备份并进入只读保护模式".into()
+                } else {
+                    "settings.json unreadable or newer schema; backed up and entered write-protected mode".into()
+                },
+                updated_at: Some(Utc::now()),
+            }
+        } else {
+            OperationStatus::default()
+        };
         Self {
             paths,
             build_id,
             settings,
+            settings_write_protected,
+            last_topology_key: String::new(),
             activity,
             quota,
             codex_advice,
@@ -244,12 +286,17 @@ impl SharedAppState {
             router_scoped_days: Vec::new(),
             router_history_mode: false,
             router_details_mode: false,
+            router_history_category: "all".into(),
+            router_history_outcome: "all".into(),
+            router_history_query: String::new(),
+            router_history_offset: 0,
             router_history_items: Vec::new(),
             router_history_total: 0,
+            router_history_meta: RouterHistoryMeta::default(),
             router_history_loading: false,
             focus_card_key: None,
             import_preview: ImportPreviewState::default(),
-            operation: OperationStatus::default(),
+            operation: initial_op,
             available_update: None,
             adaptive_ring_cap: None,
             window: WindowRuntimeSnapshot {
@@ -270,6 +317,111 @@ impl SharedAppState {
             pending_commands: Vec::new(),
             coords: Arc::new(RuntimeCoords::default()),
         }
+    }
+
+    /// Detect distinct Antigravity quota window group labels from live/cached AGY cards.
+    pub fn detect_agy_groups(&self) -> Vec<String> {
+        let mut groups = Vec::new();
+        let mut push_uniq = |s: &str| {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !groups.iter().any(|g: &String| g.eq_ignore_ascii_case(trimmed)) {
+                groups.push(trimmed.to_string());
+            }
+        };
+        for c in &self.quota.cards {
+            if c.provider != "antigravity" {
+                continue;
+            }
+            for w in &c.windows {
+                let lbl = w.label.trim();
+                let low = lbl.to_ascii_lowercase();
+                if low.contains("argon") {
+                    push_uniq("Argon");
+                } else if low.contains("gemini") {
+                    push_uniq("Gemini Models");
+                } else if low.contains("claude") || low.contains("gpt") {
+                    push_uniq("Claude/GPT");
+                } else if !lbl.is_empty() && lbl != "5h" && lbl != "7d" {
+                    let base = lbl.split('(').next().unwrap_or(lbl).trim();
+                    push_uniq(base);
+                }
+            }
+        }
+        groups
+    }
+
+    pub fn save_topology_placement(&mut self, topology_key: &str) {
+        if topology_key.trim().is_empty() || self.settings_write_protected {
+            return;
+        }
+        let mut map = self
+            .settings
+            .extra
+            .get("placementProfiles")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let profile = json!({
+            "taskbarDocked": self.settings.taskbar_docked,
+            "dockTaskbarX": self.settings.extra.get("dockTaskbarX").and_then(|v| v.as_i64()),
+            "dockTaskbarMonitor": self.settings.extra.get("dockTaskbarMonitor").and_then(|v| v.as_str()),
+            "windowX": self.settings.window_x,
+            "windowY": self.settings.window_y,
+            "updatedAt": Utc::now().timestamp(),
+        });
+        map.insert(topology_key.to_string(), profile);
+        while map.len() > 32 {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, v)| v.get("updatedAt").and_then(|x| x.as_i64()).unwrap_or(0))
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) if k != topology_key => {
+                    map.remove(&k);
+                }
+                _ => break,
+            }
+        }
+        self.settings
+            .extra
+            .insert("placementProfiles".into(), Value::Object(map));
+    }
+
+    pub fn restore_topology_placement(&mut self, topology_key: &str) -> bool {
+        let Some(prof) = self
+            .settings
+            .extra
+            .get("placementProfiles")
+            .and_then(|v| v.as_object())
+            .and_then(|m| m.get(topology_key))
+            .cloned()
+        else {
+            return false;
+        };
+        if let Some(docked) = prof.get("taskbarDocked").and_then(|v| v.as_bool()) {
+            self.settings.taskbar_docked = docked;
+        }
+        match prof.get("dockTaskbarX").and_then(|v| v.as_i64()) {
+            Some(x) => {
+                self.settings.extra.insert("dockTaskbarX".into(), json!(x));
+            }
+            None => {
+                self.settings.extra.remove("dockTaskbarX");
+            }
+        }
+        match prof.get("dockTaskbarMonitor").and_then(|v| v.as_str()) {
+            Some(m) if !m.is_empty() => {
+                self.settings
+                    .extra
+                    .insert("dockTaskbarMonitor".into(), json!(m));
+            }
+            _ => {
+                self.settings.extra.remove("dockTaskbarMonitor");
+            }
+        }
+        self.settings.window_x = prof.get("windowX").and_then(|v| v.as_i64()).map(|x| x as i32);
+        self.settings.window_y = prof.get("windowY").and_then(|v| v.as_i64()).map(|y| y as i32);
+        true
     }
 
     pub fn set_operation(&mut self, kind: &str, status: &str, message: impl Into<String>) {
@@ -361,9 +513,12 @@ impl SharedAppState {
             router_enabled: self.settings.is_module_enabled(MODULE_ROUTER, false),
             router_state: if self.router.available {
                 self.router.state.clone()
+            } else if self.router.stale {
+                "unknown".into()
             } else {
                 "unavailable".into()
             },
+            router_attention: self.router.attention || self.router.stale,
             router_queued: self.router.queued_count,
             show_system: self.settings.is_module_enabled(MODULE_SYSTEM_METRICS, true),
             cpu_pct: self.system.cpu_percent,
@@ -430,8 +585,13 @@ impl SharedAppState {
             let pace_warning = primary_w
                 .and_then(|w| w.pace.as_ref())
                 .is_some_and(|p| p.status != "safe");
+            let weekly_blocked = filtered_windows.iter().any(|w| {
+                w.pace
+                    .as_ref()
+                    .is_some_and(|p| p.status == "weekly_blocked")
+            });
             let in_use = self.activity.is_card_in_use(card);
-            if rem.is_some() || card.active || in_use {
+            if rem.is_some() || card.balance_text.is_some() || card.active || in_use {
                 let urgent = rem.is_some_and(|r| r < 20.0) || card.error.is_some();
                 *provider_counts.entry(card.provider.clone()).or_default() += 1;
                 let item = DockRingItem {
@@ -446,8 +606,10 @@ impl SharedAppState {
                     expected_remaining_percent,
                     account_index: None,
                     pace_warning,
+                    weekly_blocked,
                     has_error: card.error.is_some(),
                     in_use,
+                    balance_text: card.balance_text.clone(),
                     windows: filtered_windows,
                     reset_cards: card.reset_cards.clone(),
                     captured_at: card.captured_at,
@@ -610,8 +772,13 @@ impl SharedAppState {
                         "scopedDays": self.router_scoped_days,
                         "historyMode": self.router_history_mode,
                         "detailsMode": self.router_details_mode,
+                        "historyCategory": self.router_history_category,
+                        "historyOutcome": self.router_history_outcome,
+                        "historyQuery": self.router_history_query,
+                        "historyOffset": self.router_history_offset,
                         "historyItems": self.router_history_items,
                         "historyTotal": self.router_history_total,
+                        "historyMeta": self.router_history_meta,
                         "historyLoading": self.router_history_loading,
                     }
                 }),
@@ -625,6 +792,8 @@ impl SharedAppState {
                     "rev": self.revs.settings,
                     "value": {
                         "settings": self.settings,
+                        "settingsWriteProtected": self.settings_write_protected,
+                        "agyDetectedGroups": self.detect_agy_groups(),
                         "codexVisibleTiers": self.settings.visible_tiers("codex"),
                         "agyVisibleTiers": self.settings.visible_tiers("antigravity"),
                         "modules": self.settings.list_modules(),
@@ -942,12 +1111,19 @@ pub fn trigger_quota_refresh(
     }
 
     rt.spawn(async move {
-        let mut tracker = QuotaMilestoneTracker::default();
-        // Prime milestone baseline from currently cached cards on first run.
-        {
-            let s = state.read().unwrap();
-            let zh = s.settings.locale.starts_with("zh");
-            let _ = tracker.evaluate(&s.quota.cards, false, zh);
+        // Prime persistent milestone baseline & stabilizer once from cached cards.
+        if !coords.milestone_primed.swap(true, Ordering::AcqRel) {
+            let (cached_cards, zh) = {
+                let s = state.read().unwrap();
+                (s.quota.cards.clone(), s.settings.locale.starts_with("zh"))
+            };
+            if let Ok(mut tr) = coords.milestone_tracker.lock() {
+                let _ = tr.evaluate(&cached_cards, false, zh);
+            }
+            if let Ok(mut st) = coords.stabilizer.lock() {
+                let mut prime = cached_cards;
+                st.stabilize(&mut prime, Utc::now());
+            }
         }
 
         loop {
@@ -957,10 +1133,18 @@ pub fn trigger_quota_refresh(
                 (s.paths.clone(), s.settings.clone())
             };
             let engine = QuotaEngine::new(paths);
-            let snap = engine.refresh_all(&settings).await;
-            let advice = recommend_codex_accounts(&snap.cards, Utc::now());
-            let zh = settings.locale.starts_with("zh");
-            let alert = tracker.evaluate(&snap.cards, settings.enable_alerts, zh);
+            let mut snap = engine.refresh_all(&settings).await;
+            let now = Utc::now();
+            if let Ok(mut st) = coords.stabilizer.lock() {
+                st.stabilize(&mut snap.cards, now);
+            }
+            let advice = recommend_codex_accounts(&snap.cards, now);
+            let zh = settings.locale.to_ascii_lowercase().starts_with("zh");
+            let alert = coords
+                .milestone_tracker
+                .lock()
+                .ok()
+                .and_then(|mut tr| tr.evaluate(&snap.cards, settings.enable_alerts, zh));
             let card_cnt = snap.cards.len();
             let err_cnt = snap.cards.iter().filter(|c| c.error.is_some()).count();
 
@@ -1004,7 +1188,7 @@ pub fn trigger_router_history_fetch(
     main_hwnd: isize,
     rt: &tokio::runtime::Handle,
 ) {
-    let (coords, scope, project_key, slot_id, projects, supports_verify) = {
+    let (coords, scope, project_key, slot_id, projects, supports_verify, category, outcome, query, offset) = {
         let mut s = state.write().unwrap();
         s.router_history_loading = true;
         s.revs.router += 1;
@@ -1015,6 +1199,10 @@ pub fn trigger_router_history_fetch(
             s.router_slot_id.clone(),
             s.router.projects.clone(),
             s.router.verify_overview.is_some(),
+            s.router_history_category.clone(),
+            s.router_history_outcome.clone(),
+            s.router_history_query.clone(),
+            s.router_history_offset,
         )
     };
     let seq = coords.router_hist_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1028,8 +1216,19 @@ pub fn trigger_router_history_fetch(
             "all".to_string()
         };
         let slot_opt = (!slot_id.trim().is_empty()).then_some(slot_id.as_str());
-        let (items, total, merged_days) = client
-            .fetch_scoped_history(&projects, supports_verify, &project_key, slot_opt, &day, 80)
+        let (items, total, merged_days, meta) = client
+            .fetch_scoped_history_filtered(
+                &projects,
+                supports_verify,
+                &project_key,
+                slot_opt,
+                &day,
+                &category,
+                &outcome,
+                &query,
+                offset,
+                50,
+            )
             .await;
         if coords.router_hist_seq.load(Ordering::Acquire) != seq {
             return; // superseded by newer query!
@@ -1038,6 +1237,7 @@ pub fn trigger_router_history_fetch(
             s.router_history_loading = false;
             s.router_history_items = items;
             s.router_history_total = total;
+            s.router_history_meta = meta;
             let is_filtered =
                 !s.router_slot_id.trim().is_empty() || s.router_project_key != "all";
             if is_filtered {
@@ -1102,6 +1302,11 @@ pub fn spawn_background_runtime(
             };
             let p = paths.clone();
             let reset_sys = coords.reset_sys_baselines.swap(false, Ordering::AcqRel);
+            let sys_enabled = fast_state
+                .read()
+                .unwrap()
+                .settings
+                .is_module_enabled(MODULE_SYSTEM_METRICS, true);
             let res = rt_fast
                 .spawn_blocking(move || {
                     if reset_sys {
@@ -1109,7 +1314,11 @@ pub fn spawn_background_runtime(
                     }
                     let snap = scanner.refresh(&p, Utc::now());
                     let speeds = compute_model_speeds(&snap.turns);
-                    let metrics = sys.sample();
+                    let metrics = if sys_enabled {
+                        Some(sys.sample())
+                    } else {
+                        None
+                    };
                     let activity = if p.isolated_data_root {
                         None
                     } else {
@@ -1118,32 +1327,37 @@ pub fn spawn_background_runtime(
                     (scanner, sys, snap, speeds, metrics, activity)
                 })
                 .await;
-            let Ok((scanner, sys, snap, speeds, metrics, activity_opt)) = res else {
+            let Ok((scanner, sys, snap, speeds, metrics_opt, activity_opt)) = res else {
                 break;
             };
             worker = Some((scanner, sys));
-            let usage_open = {
+            let fast_tick = {
                 let mut s = fast_state.write().unwrap();
                 s.live_rate = snap.live_rate;
                 s.turns = snap.turns;
                 s.model_speeds = speeds;
                 s.scanned_bytes = snap.scanned_bytes;
-                s.system = metrics;
+                if let Some(metrics) = metrics_opt {
+                    s.system = metrics;
+                }
                 if let Some(act) = activity_opt {
                     if s.activity != act {
                         s.activity = act;
                         s.revs.quota += 1;
+                        // Trigger immediate quota refresh when active provider/account switches!
+                        s.coords.quota_wake.notify_one();
                     }
                 }
                 s.revs.live += 1;
-                s.window.panel_visible && s.window.panel_view == "usage"
+                (s.window.panel_visible && s.window.panel_view == "usage")
+                    || s.coords.system_preview_active.load(Ordering::Relaxed)
             };
             notify_state_dirty(&fast_state, main_hwnd_raw);
             if first_pass {
                 first_pass = false;
                 crate::webview::trim_process_memory();
             }
-            tokio::time::sleep(Duration::from_millis(if usage_open { 1000 } else { 2000 })).await;
+            tokio::time::sleep(Duration::from_millis(if fast_tick { 1000 } else { 2000 })).await;
         }
     });
 
@@ -1200,7 +1414,16 @@ pub fn spawn_background_runtime(
                     last_days_at = None;
                 }
                 let need_scoped_refresh = if let Ok(mut s) = router_state.write() {
-                    s.router = ov;
+                    if ov.available {
+                        s.router = ov;
+                    } else if s.router.available || s.router.verify_overview.is_some() || !s.router.projects.is_empty() {
+                        // Retain last-good read-only slots/queue with stale/offline banner instead of blanking on transient failure!
+                        s.router.available = false;
+                        s.router.stale = true;
+                        s.router.error = ov.error;
+                    } else {
+                        s.router = ov;
+                    }
                     s.revs.router += 1;
                     hist_changed
                         && s.window.panel_visible
@@ -1282,21 +1505,44 @@ pub fn spawn_background_runtime(
         }
     });
 
-    // 5) Scheduled Quota refresh loop (respects refreshMinutes immediately via Notify!)
+    // 5) Scheduled Quota & Cockpit auto-refresh loop (respects refreshMinutes, 1m interactive Codex refresh while generating!)
     let quota_state = state.clone();
     let rt_q = rt.handle().clone();
     rt.spawn(async move {
         let coords = quota_state.read().unwrap().coords.clone();
+        let mut last_cockpit_sync: Option<Instant> = None;
         loop {
+            let (paths, isolated, mins, codex_generating) = {
+                let s = quota_state.read().unwrap();
+                let is_gen = s
+                    .live_rate
+                    .providers
+                    .iter()
+                    .any(|p| p.provider_id == "codex" && p.generating > 0);
+                (
+                    s.paths.clone(),
+                    s.paths.isolated_data_root,
+                    s.settings.refresh_minutes.clamp(1, 60) as u64,
+                    is_gen,
+                )
+            };
+            // Periodically auto-refresh Cockpit roster & quotas in background (never in isolated tests)
+            let cockpit_due = !isolated
+                && last_cockpit_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(mins * 60));
+            if cockpit_due && !coords.sync_in_flight.swap(true, Ordering::AcqRel) {
+                last_cockpit_sync = Some(Instant::now());
+                let _ = sync_cockpit_accounts(&paths).await;
+                let _ = manage_codex_accounts(&paths, "sync", &[], &[], true, 0, true);
+                coords.sync_in_flight.store(false, Ordering::Release);
+            }
             trigger_quota_refresh(quota_state.clone(), main_hwnd_raw, &rt_q, false);
-            let mins = quota_state
-                .read()
-                .unwrap()
-                .settings
-                .refresh_minutes
-                .clamp(1, 60) as u64;
+            let wait_secs = if codex_generating {
+                60.min(mins * 60)
+            } else {
+                mins * 60
+            };
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(mins * 60)) => {}
+                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
                 _ = coords.quota_wake.notified() => {}
             }
         }
@@ -1351,11 +1597,31 @@ pub fn spawn_background_runtime(
 }
 
 /// Save settings asynchronously on blocking pool so UI thread never blocks on the 5s file lock.
-fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime::Handle, main_hwnd: isize) {
-    let (paths, snapshot, zh) = {
+pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime::Handle, main_hwnd: isize) {
+    let (paths, snapshot, zh, write_protected) = {
         let s = state.read().unwrap();
-        (s.paths.clone(), s.settings.clone(), s.settings.locale.starts_with("zh"))
+        (
+            s.paths.clone(),
+            s.settings.clone(),
+            s.settings.locale.to_ascii_lowercase().starts_with("zh"),
+            s.settings_write_protected,
+        )
     };
+    if write_protected {
+        if let Ok(mut s) = state.write() {
+            s.set_operation(
+                "saveSettings",
+                "error",
+                if zh {
+                    "设置处于只读保护状态，已阻止覆盖原 settings.json"
+                } else {
+                    "Settings are write-protected; refused to overwrite settings.json"
+                },
+            );
+        }
+        notify_state_dirty(state, main_hwnd);
+        return;
+    }
     let st2 = state.clone();
     rt.spawn_blocking(move || {
         if let Err(e) = snapshot.save(&paths) {
@@ -1422,6 +1688,9 @@ async fn handle_ipc_request(
             };
             let res = {
                 let mut s = state.write().unwrap();
+                if s.settings_write_protected {
+                    return ApiResponseEnvelope::err(rid, "settings_unavailable", "Settings are write-protected.", false);
+                }
                 if !s.settings.set_module_enabled(id, enabled) {
                     return ApiResponseEnvelope::err(rid, "plugin_not_found", "Module not found.", false);
                 }
@@ -1663,6 +1932,7 @@ async fn handle_ipc_request(
                 let mut s = state.write().unwrap();
                 if let Ok(loaded) = AppSettings::load_checked(&s.paths) {
                     s.settings = loaded;
+                    s.settings_write_protected = false;
                     s.revs.settings += 1;
                 }
             }
@@ -1707,7 +1977,12 @@ async fn handle_ipc_request(
             }
         }
         "app.requestExit" => {
-            push_ui_command(&state, main_hwnd, UiCommand::Quit);
+            // Delay Quit by 60ms so the NamedPipe JSON reply always flushes to the caller before process exit!
+            let st_q = state.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                push_ui_command(&st_q, main_hwnd, UiCommand::Quit);
+            });
             ApiResponseEnvelope::ok(rid, json!({}))
         }
         _ => ApiResponseEnvelope::err(rid, "unknown_method", "API method is not supported.", false),
@@ -2062,6 +2337,118 @@ pub fn handle_webview_message(
         "loadRouterHistory" => {
             trigger_router_history_fetch(state.clone(), main_hwnd, rt);
         }
+        "setRouterFilters" => {
+            {
+                let mut s = state.write().unwrap();
+                if let Some(cat) = v.get("category").and_then(|x| x.as_str()) {
+                    s.router_history_category = cat.to_string();
+                }
+                if let Some(out) = v.get("outcome").and_then(|x| x.as_str()) {
+                    s.router_history_outcome = out.to_string();
+                }
+                if let Some(q) = v.get("query").and_then(|x| x.as_str()) {
+                    s.router_history_query = q.to_string();
+                }
+                if let Some(off) = v.get("offset").and_then(|x| x.as_u64()) {
+                    s.router_history_offset = off as usize;
+                }
+                s.revs.router += 1;
+            }
+            trigger_router_history_fetch(state.clone(), main_hwnd, rt);
+            notify_state_dirty(state, main_hwnd);
+        }
+        "exportRouterCsv" => {
+            let pk = v
+                .get("projectKey")
+                .and_then(|x| x.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| state.read().unwrap().router_project_key.clone());
+            return Some(UiCommand::ExportRouterCsv(pk));
+        }
+        "routerControl" => {
+            let project_key = v
+                .get("projectKey")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let request_id = v
+                .get("requestId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let ctrl_action = v
+                .get("controlAction")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let queue_version = v
+                .get("queueVersion")
+                .and_then(|x| x.as_str())
+                .map(String::from);
+            let position = v.get("position").and_then(|x| x.as_i64());
+            let queued_only = v.get("queuedOnly").and_then(|x| x.as_bool()).unwrap_or(false);
+            let (instance_id, stale, zh) = {
+                let s = state.read().unwrap();
+                (
+                    s.router.instance_id.clone(),
+                    !s.router.available || s.router.stale,
+                    s.settings.locale.to_ascii_lowercase().starts_with("zh"),
+                )
+            };
+            if stale || instance_id.is_empty() || project_key.is_empty() || request_id.is_empty() || ctrl_action.is_empty() {
+                if let Ok(mut s) = state.write() {
+                    s.set_operation(
+                        "routerControl",
+                        "error",
+                        if zh {
+                            "Router 离线或目标状态已过期，无法执行控制操作"
+                        } else {
+                            "Router offline or stale; control rejected"
+                        },
+                    );
+                }
+                notify_state_dirty(state, main_hwnd);
+                return None;
+            }
+            let st2 = state.clone();
+            rt.spawn(async move {
+                let client = RouterClient::default();
+                let res = client
+                    .send_control(
+                        &instance_id,
+                        &project_key,
+                        &request_id,
+                        &ctrl_action,
+                        queue_version.as_deref(),
+                        position,
+                        queued_only,
+                    )
+                    .await;
+                if let Ok(mut s) = st2.write() {
+                    match res {
+                        Ok(_) => s.set_operation(
+                            "routerControl",
+                            "success",
+                            if zh {
+                                format!("Router 控制指令已提交：{ctrl_action}")
+                            } else {
+                                format!("Router control sent: {ctrl_action}")
+                            },
+                        ),
+                        Err(e) => s.set_operation(
+                            "routerControl",
+                            "error",
+                            if zh {
+                                format!("Router 控制失败：{e}")
+                            } else {
+                                format!("Router control failed: {e}")
+                            },
+                        ),
+                    }
+                }
+                notify_state_dirty(&st2, main_hwnd);
+            });
+        }
         "clearFocusCard" => {
             if let Ok(mut s) = state.write() {
                 s.focus_card_key = None;
@@ -2259,6 +2646,8 @@ mod tests {
                 pace: None,
             }],
             balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
             reset_cards: None,
             captured_at: None,
             attempted_at: None,

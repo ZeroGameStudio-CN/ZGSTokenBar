@@ -4,14 +4,16 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zgs_core::PRODUCT_VERSION;
 use zgs_core::ipc::{ApiRequestEnvelope, current_session_pipe_name, invoke_pipe};
+use zgs_core::ledger::estimate_usage_usd;
 use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::{
     list_cockpit_accounts, manage_codex_accounts, sync_cockpit_accounts,
 };
 use zgs_core::router::{RouterClient, is_hex};
 use zgs_core::settings::{
-    ALL_MODULES, AppSettings, SettingsError, normalize_grain, normalize_period,
-    normalize_provider_list, normalize_router_scope, normalize_selected_provider, parse_tiers,
+    ALL_MODULES, AppSettings, SettingsError, apply_startup_registration, normalize_grain,
+    normalize_period, normalize_provider_list, normalize_ring_window_mode, normalize_router_scope,
+    normalize_selected_provider, parse_tiers,
 };
 
 struct CliOpts {
@@ -284,7 +286,7 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "help".into());
     if matches!(sub.as_str(), "help" | "--help" | "-h") {
         let cmds = vec![
-            "config prefs [--period today|week|30d|all] [--grain daily|weekly] [--provider all|codex|agy|grok|claude] [--provider-order <csv>] [--usage-board-theme dark|light] [--usage-board-collapsed-ledgers <csv|none>] [--router-scope today|all] [--refresh-minutes <1-60>]",
+            "config prefs [--period today|week|30d|all] [--grain daily|weekly] [--provider all|codex|agy|grok|claude] [--provider-order <csv|clear>] [--usage-board-theme dark|light] [--usage-board-collapsed-ledgers <csv|none>] [--router-scope today|all] [--refresh-minutes <1-60>] [--locale zh-CN|en-US] [--palette midnight|navy|plum|graphite|slate|obsidian|frost] [--ring-mode smart|auto|5h|7d] [--antigravity-group <name>] [--open-at-login true|false] [--alerts true|false] [--animations true|false] [--embed-taskbar true|false]",
         ];
         return emit_ok(
             opts.json,
@@ -350,8 +352,13 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
                 mutated = true;
             }
             "--provider-order" => {
-                let items: Vec<String> = val.split(',').map(|s| s.trim().to_string()).collect();
-                settings.usage_provider_order = normalize_provider_list(&items);
+                let t = val.trim().to_ascii_lowercase();
+                if t == "clear" || t == "none" || t.is_empty() {
+                    settings.usage_provider_order.clear();
+                } else {
+                    let items: Vec<String> = val.split(',').map(|s| s.trim().to_string()).collect();
+                    settings.usage_provider_order = normalize_provider_list(&items);
+                }
                 mutated = true;
             }
             "--usage-board-theme" => {
@@ -389,6 +396,80 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
                 settings.refresh_minutes = m;
                 mutated = true;
             }
+            "--locale" => {
+                let l = val.trim();
+                if l.eq_ignore_ascii_case("zh") || l.eq_ignore_ascii_case("zh-cn") {
+                    settings.locale = "zh-CN".into();
+                } else if l.eq_ignore_ascii_case("en") || l.eq_ignore_ascii_case("en-us") {
+                    settings.locale = "en-US".into();
+                } else {
+                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected zh-CN or en-US.", false, 2);
+                }
+                mutated = true;
+            }
+            "--palette" => {
+                let p = val.trim().to_ascii_lowercase();
+                if !matches!(
+                    p.as_str(),
+                    "midnight" | "navy" | "plum" | "graphite" | "slate" | "obsidian" | "frost"
+                ) {
+                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Invalid --palette value.", false, 2);
+                }
+                settings.background_palette = p;
+                mutated = true;
+            }
+            "--ring-mode" => {
+                let raw = val.trim().to_ascii_lowercase();
+                if !matches!(raw.as_str(), "smart" | "auto" | "5h" | "7d") {
+                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected smart, auto, 5h, or 7d.", false, 2);
+                }
+                settings.dock_ring_window_mode = normalize_ring_window_mode(&raw).to_string();
+                mutated = true;
+            }
+            "--antigravity-group" => {
+                let g = val.trim();
+                if g.is_empty() {
+                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Missing --antigravity-group value.", false, 2);
+                }
+                settings.antigravity_primary_group = g.to_string();
+                mutated = true;
+            }
+            "--open-at-login" => {
+                let Some(b) = parse_bool_flag(val) else {
+                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
+                };
+                settings.open_at_login = b;
+                if !paths.isolated_data_root {
+                    if let Ok(cli_exe) = std::env::current_exe() {
+                        let app_exe = cli_exe.with_file_name("ZGSTokenBar.exe");
+                        if app_exe.is_file() {
+                            apply_startup_registration(b, &app_exe);
+                        }
+                    }
+                }
+                mutated = true;
+            }
+            "--alerts" => {
+                let Some(b) = parse_bool_flag(val) else {
+                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
+                };
+                settings.enable_alerts = b;
+                mutated = true;
+            }
+            "--animations" => {
+                let Some(b) = parse_bool_flag(val) else {
+                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
+                };
+                settings.enable_animations = b;
+                mutated = true;
+            }
+            "--embed-taskbar" => {
+                let Some(b) = parse_bool_flag(val) else {
+                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
+                };
+                settings.embed_in_taskbar = b;
+                mutated = true;
+            }
             other => {
                 return emit_err(opts.json, "config prefs", "invalid_arguments", &format!("Unknown option: {other}"), false, 2);
             }
@@ -401,10 +482,26 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
             return emit_err(opts.json, "config prefs", "settings_unavailable", &e.to_string(), false, 4);
         }
         if opts.profile == "desktop" {
-            let _ = invoke_desktop("app.requestRefresh", Some(json!({"reloadSettings": true})), opts).await;
+            let sync = invoke_desktop("app.requestRefresh", Some(json!({"reloadSettings": true})), opts).await;
+            if !sync.ok && sync.error.as_ref().map(|e| e.code.as_str()) != Some("app_not_running") {
+                let msg = sync
+                    .error
+                    .as_ref()
+                    .map(|e| e.message.as_str())
+                    .unwrap_or("Desktop failed to reload settings.");
+                return emit_err(opts.json, "config prefs", "runtime_sync_failed", msg, true, 3);
+            }
         }
     }
     emit_ok(opts.json, "config prefs", settings.prefs_json(), None)
+}
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 async fn cmd_plugin(args: &[String], opts: &CliOpts) -> i32 {
@@ -478,28 +575,43 @@ async fn cmd_mini(args: &[String], opts: &CliOpts) -> i32 {
         }
         "move" => {
             let Some(area) = args.get(1) else {
-                return emit_err(opts.json, "mini move", "invalid_arguments", "Usage: mini move <id> [before-id].", false, 2);
+                return emit_err(opts.json, "mini move", "invalid_arguments", "Usage: mini move <id> [before-id] [--expected-ui-revision <n>].", false, 2);
             };
-            let before = args.get(2).cloned();
-            unary("mini move", "ui.mini.moveArea", Some(json!({"areaId": area, "beforeAreaId": before, "expectedUiRevision": 0})), opts).await
+            let mut before: Option<String> = None;
+            let mut expected_rev = 0i64;
+            let mut j = 2;
+            while j < args.len() {
+                if args[j] == "--expected-ui-revision" {
+                    expected_rev = args.get(j + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    j += 2;
+                } else {
+                    if before.is_none() {
+                        before = Some(args[j].clone());
+                    }
+                    j += 1;
+                }
+            }
+            unary("mini move", "ui.mini.moveArea", Some(json!({"areaId": area, "beforeAreaId": before, "expectedUiRevision": expected_rev})), opts).await
         }
         _ => emit_err(opts.json, &format!("mini {sub}"), "unknown_command", "Unknown mini subcommand.", false, 2),
     }
 }
 
 async fn cmd_mini_tiers(args: &[String], opts: &CliOpts) -> i32 {
-    let provider = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "codex".into());
-    if matches!(provider.as_str(), "help" | "--help" | "-h") {
+    let raw_prov = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "codex".into());
+    if matches!(raw_prov.as_str(), "help" | "--help" | "-h") {
         return emit_ok(
             opts.json,
             "mini tiers help",
-            json!({"title": "Mini Tiers", "commands": ["mini tiers <codex|antigravity> [--set <tiers|all|none>]"]}),
-            Some("mini tiers <codex|antigravity> [--set <tiers|all|none>]"),
+            json!({"title": "Mini Tiers", "commands": ["mini tiers <codex|antigravity|agy> [--set <tiers|all|none>]"]}),
+            Some("mini tiers <codex|antigravity|agy> [--set <tiers|all|none>]"),
         );
     }
-    if provider != "codex" && provider != "antigravity" {
-        return emit_err(opts.json, "mini tiers", "invalid_arguments", "Provider must be codex or antigravity.", false, 2);
-    }
+    let provider = match raw_prov.as_str() {
+        "agy" | "antigravity" => "antigravity".to_string(),
+        "codex" => "codex".to_string(),
+        _ => return emit_err(opts.json, "mini tiers", "invalid_arguments", "Provider must be codex or antigravity (agy).", false, 2),
+    };
     let set_idx = args.iter().position(|a| a == "--set");
     let parsed_tiers = if let Some(idx) = set_idx {
         let Some(raw) = args.get(idx + 1) else {
@@ -736,6 +848,21 @@ async fn cmd_cockpit_accounts(args: &[String], opts: &CliOpts) -> i32 {
     if sub == "list" {
         return emit_ok(opts.json, "cockpit-accounts list", list_cockpit_accounts(&paths, platform.as_deref(), offset), None);
     }
+    if opts.profile == "desktop" {
+        let resp = invoke_desktop(
+            "cockpit.accounts.manage",
+            Some(json!({"action": "sync"})),
+            opts,
+        )
+        .await;
+        if resp.ok {
+            return emit_ok(opts.json, "cockpit-accounts sync", resp.result.unwrap_or_else(|| json!({})), None);
+        }
+        if resp.error.as_ref().map(|e| e.code.as_str()) != Some("app_not_running") {
+            let e = resp.error.unwrap();
+            return emit_err(opts.json, "cockpit-accounts sync", &e.code, &e.message, e.retryable, api_err_exit(&e.code));
+        }
+    }
     match sync_cockpit_accounts(&paths).await {
         Ok(res) => emit_ok(opts.json, "cockpit-accounts sync", res, None),
         Err(e) => emit_err(opts.json, "cockpit-accounts sync", e.code, &e.message, false, 4),
@@ -757,6 +884,9 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
                 "allTimeTotal": summary.all_time_total,
                 "codexTotal": summary.codex_total,
                 "todayTotal": summary.today_total,
+                "todayUsdEstimate": summary.today_usd_estimate,
+                "todayCostPartial": summary.today_cost_partial,
+                "periodTotals": summary.period_totals,
                 "liveRate": scan.live_rate,
                 "recentConversations": scan.turns.len(),
                 "scannedBytes": scan.scanned_bytes,
@@ -765,15 +895,57 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
         );
     }
     if sub != "export" {
-        return emit_err(opts.json, "codex-usage", "unknown_command", "Use codex-usage export --output <path.csv> or summary.", false, 2);
+        return emit_err(opts.json, "codex-usage", "unknown_command", "Use codex-usage export --output <path.csv> [--range 1d|7d|30d|all] [--model <m>] [--project <p>] [--search <q>] [--sort date|tokens|speed] [--ascending] or summary.", false, 2);
     }
-    let Some(idx) = args.iter().position(|a| a == "--output") else {
+    let mut out_path: Option<String> = None;
+    let mut range = "all".to_string();
+    let mut model_f: Option<String> = None;
+    let mut project_f: Option<String> = None;
+    let mut search_f: Option<String> = None;
+    let mut sort_by = "date".to_string();
+    let mut ascending = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--output" => {
+                i += 1;
+                out_path = args.get(i).cloned();
+            }
+            "--range" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    range = v.to_ascii_lowercase();
+                }
+            }
+            "--model" => {
+                i += 1;
+                model_f = args.get(i).map(|s| s.to_ascii_lowercase());
+            }
+            "--project" => {
+                i += 1;
+                project_f = args.get(i).map(|s| s.to_ascii_lowercase());
+            }
+            "--search" => {
+                i += 1;
+                search_f = args.get(i).map(|s| s.to_ascii_lowercase());
+            }
+            "--sort" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    sort_by = v.to_ascii_lowercase();
+                }
+            }
+            "--ascending" => ascending = true,
+            other => {
+                return emit_err(opts.json, "codex-usage export", "invalid_arguments", &format!("Unknown option: {other}"), false, 2);
+            }
+        }
+        i += 1;
+    }
+    let Some(out_path) = out_path.filter(|s| !s.trim().is_empty()) else {
         return emit_err(opts.json, "codex-usage export", "invalid_arguments", "--output <path.csv> is required.", false, 2);
     };
-    let Some(out_path) = args.get(idx + 1) else {
-        return emit_err(opts.json, "codex-usage export", "invalid_arguments", "Missing --output value.", false, 2);
-    };
-    if std::path::Path::new(out_path).exists() {
+    if std::path::Path::new(&out_path).exists() {
         return emit_err(
             opts.json,
             "codex-usage export",
@@ -784,27 +956,104 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
         );
     }
     let paths = AppPaths::resolve();
+    let now = chrono::Utc::now();
     let mut scanner = zgs_core::scanner::UnifiedConversationScanner::new();
-    let snap = scanner.refresh(&paths, chrono::Utc::now());
-    let csv_esc = |s: &str| -> String {
-        if s.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", s.replace('"', "\"\""))
+    let snap = scanner.refresh(&paths, now);
+    let cutoff = match range.as_str() {
+        "today" | "1d" => Some(now - chrono::Duration::days(1)),
+        "week" | "7d" => Some(now - chrono::Duration::days(7)),
+        "30d" | "month" => Some(now - chrono::Duration::days(30)),
+        _ => None,
+    };
+    let mut rows: Vec<_> = snap
+        .turns
+        .into_iter()
+        .filter(|t| {
+            if let Some(c) = cutoff {
+                if t.observed_at < c {
+                    return false;
+                }
+            }
+            if let Some(mf) = &model_f {
+                if !t.model.as_deref().unwrap_or("").to_ascii_lowercase().contains(mf) {
+                    return false;
+                }
+            }
+            if let Some(pf) = &project_f {
+                if !t.project_name.as_deref().unwrap_or("").to_ascii_lowercase().contains(pf) {
+                    return false;
+                }
+            }
+            if let Some(sf) = &search_f {
+                let hay = format!(
+                    "{} {} {} {}",
+                    t.title.as_deref().unwrap_or(""),
+                    t.model.as_deref().unwrap_or(""),
+                    t.project_name.as_deref().unwrap_or(""),
+                    t.session_id
+                )
+                .to_ascii_lowercase();
+                if !hay.contains(sf) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let ord = match sort_by.as_str() {
+            "tokens" => (a.input_tokens.unwrap_or(0) + a.output_tokens)
+                .cmp(&(b.input_tokens.unwrap_or(0) + b.output_tokens)),
+            "speed" => a
+                .last_response_tok_s
+                .unwrap_or(0.0)
+                .total_cmp(&b.last_response_tok_s.unwrap_or(0.0)),
+            _ => a.observed_at.cmp(&b.observed_at),
+        };
+        if ascending { ord } else { ord.reverse() }
+    });
+
+    // RFC-4180 escaping + spreadsheet formula injection neutralization
+    let csv_esc = |raw: &str| -> String {
+        let safe = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            format!("'{raw}")
         } else {
-            s.to_string()
+            raw.to_string()
+        };
+        if safe.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", safe.replace('"', "\"\""))
+        } else {
+            safe
         }
     };
-    let mut csv = String::from("provider,session_id,turn_id,model,started_at,observed_at,input_tokens,output_tokens,elapsed_s,last_llm_tok_s,turn_avg_tok_s,phase\n");
-    for t in &snap.turns {
+    let mut csv = String::from("\u{FEFF}provider,session_id,turn_id,project,model,started_at,observed_at,input_tokens,cached_input_tokens,output_tokens,cache_hit_pct,estimated_usd,elapsed_s,last_llm_tok_s,turn_avg_tok_s,phase\n");
+    for t in &rows {
+        let inp = t.input_tokens.unwrap_or(0);
+        let cached = t.cached_input_tokens.unwrap_or(0);
+        let est_usd = estimate_usage_usd(
+            t.model.as_deref(),
+            "standard",
+            inp > 272_000,
+            inp,
+            cached,
+            0,
+            t.output_tokens,
+            None,
+        );
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{:.2},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{}\n",
             csv_esc(&t.provider_id),
             csv_esc(&t.session_id),
             csv_esc(&t.turn_id),
+            csv_esc(t.project_name.as_deref().unwrap_or("")),
             csv_esc(t.model.as_deref().unwrap_or("")),
             t.started_at.to_rfc3339(),
             t.observed_at.to_rfc3339(),
-            t.input_tokens.unwrap_or(0),
+            inp,
+            cached,
             t.output_tokens,
+            t.cache_hit_percent.map(|v| format!("{v:.1}")).unwrap_or_default(),
+            est_usd.map(|v| format!("{v:.4}")).unwrap_or_default(),
             t.elapsed_seconds,
             t.last_response_tok_s.map(|v| format!("{v:.2}")).unwrap_or_default(),
             t.turn_avg_tok_s.map(|v| format!("{v:.2}")).unwrap_or_default(),
@@ -814,12 +1063,12 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
     if let Err(e) = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(out_path)
+        .open(&out_path)
         .and_then(|mut f| std::io::Write::write_all(&mut f, csv.as_bytes()))
     {
         return emit_err(opts.json, "codex-usage export", "io_error", &e.to_string(), false, 4);
     }
-    emit_ok(opts.json, "codex-usage export", json!({"output": out_path, "rows": snap.turns.len()}), None)
+    emit_ok(opts.json, "codex-usage export", json!({"output": out_path, "rows": rows.len()}), None)
 }
 
 fn file_sha256(path: &str) -> Option<String> {

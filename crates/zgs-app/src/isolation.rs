@@ -4,7 +4,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -14,12 +14,14 @@ use windows::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
     CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateMutexW, CreateProcessW,
     DeleteProcThreadAttributeList, EVENT_MODIFY_STATE, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, GetCurrentProcessId, InitializeProcThreadAttributeList,
+    GetCurrentProcess, GetCurrentProcessId, INFINITE, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenEventW, OpenProcess, PROCESS_CREATE_PROCESS,
     PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, STARTUPINFOEXW, STARTUPINFOW,
     SYNCHRONIZATION_SYNCHRONIZE, SetEvent, UpdateProcThreadAttribute, WaitForSingleObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, GetWindowThreadProcessId, PostMessageW,
+};
 use windows::core::{PCWSTR, PWSTR};
 
 const RELAUNCH_ENV: &str = "ZGSTOKENBAR_JOB_BREAKAWAY_ATTEMPTED";
@@ -384,4 +386,33 @@ pub fn acquire_single_instance(isolated_data_root: bool) -> Option<HANDLE> {
         }
         Some(mutex)
     }
+}
+
+/// Listen on `Local\ZGSTokenBar.App.Activate` so a second launch wakes the running instance
+/// and opens Settings instead of silently exiting.
+pub fn start_activate_listener(target_hwnd_raw: isize, activate_msg: u32, isolated_data_root: bool) {
+    if isolated_data_root || target_hwnd_raw == 0 {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("zgs-activate-listener".into())
+        .spawn(move || {
+            let name = wide(ACTIVATE_EVENT_NAME);
+            unsafe {
+                let Ok(ev) = CreateEventW(None, false, false, PCWSTR(name.as_ptr())) else {
+                    return;
+                };
+                loop {
+                    if WaitForSingleObject(ev, INFINITE) != WAIT_OBJECT_0 {
+                        break;
+                    }
+                    let hwnd = windows::Win32::Foundation::HWND(target_hwnd_raw as *mut _);
+                    if PostMessageW(Some(hwnd), activate_msg, WPARAM(0), LPARAM(0)).is_err() {
+                        break;
+                    }
+                }
+                let _ = CloseHandle(ev);
+            }
+        })
+        .ok();
 }

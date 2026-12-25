@@ -1099,6 +1099,8 @@ mod tests {
             source: source.into(),
             windows: Vec::new(),
             balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
             reset_cards: None,
             captured_at: None,
             attempted_at: None,

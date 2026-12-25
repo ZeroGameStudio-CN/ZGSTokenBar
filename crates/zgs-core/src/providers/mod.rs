@@ -3,8 +3,8 @@ pub mod strategy;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -14,18 +14,42 @@ use serde_json::{Map, Value};
 
 use crate::activity::{jwt_claim_string, jwt_openai_account_id};
 use crate::paths::{
-    AppPaths, FileLock, atomic_write_unlocked, codex_account_selector, hash_usage_identity,
-    mask_email, sha256_hex, stable_card_key,
+    AppPaths, FileLock, appdata_local, appdata_roaming, atomic_write_locked, atomic_write_unlocked,
+    codex_account_selector, hash_usage_identity, mask_email, sha256_hex, stable_card_key,
+    user_home,
 };
 use crate::providers::strategy::{
-    CodexResetCards, PaceInfo, compute_pace_info, lookup_previous_reset, update_codex_reset_history,
-    window_duration_ticks,
+    CodexResetCards, PaceInfo, QuotaRateHistory, compute_pace_info_with_context,
+    lookup_previous_reset, update_codex_reset_history, window_duration_ticks,
 };
 use crate::scanner::parse_ts;
 use crate::settings::{
-    AppSettings, MODULE_ANTIGRAVITY, MODULE_CLAUDE, MODULE_CODEX, MODULE_DEEPSEEK, MODULE_GROK,
+    AppSettings, MODULE_ANTIGRAVITY, MODULE_CLAUDE, MODULE_CODEX, MODULE_COPILOT, MODULE_CURSOR,
+    MODULE_DEEPSEEK, MODULE_GROK, MODULE_OPENCODE, MODULE_OPENROUTER, MODULE_XAI,
     provider_module_id,
 };
+
+fn oauth_refresh_disabled() -> bool {
+    std::env::var("ZTB_DISABLE_REFRESH")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn claude_backoff_map() -> &'static Mutex<HashMap<String, DateTime<Utc>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, DateTime<Utc>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_auth_error_text(err: &str) -> bool {
+    let l = err.to_ascii_lowercase();
+    l.contains("401")
+        || l.contains("403")
+        || l.contains("unauthorized")
+        || l.contains("forbidden")
+        || l.contains("revoked")
+        || l.contains("invalid_grant")
+        || l.contains("expired")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,6 +102,10 @@ pub struct QuotaCard {
     pub windows: Vec<QuotaWindow>,
     pub balance_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits_balance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_active_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_cards: Option<CodexResetCards>,
     pub captured_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,34 +142,54 @@ impl QuotaCard {
     }
 
     /// Return windows filtered by `antigravityPrimaryGroup` for Antigravity cards
-    /// (e.g. `"Gemini Models"` returns ONLY Gemini 7d/5h windows, excluding Claude/GPT).
+    /// (supports `"auto"`, `"argon"`, `"Gemini Models"`, `"Claude/GPT"`, `"All"`, and dynamic group names).
     pub fn windows_for_group(&self, agy_primary_group: &str) -> Vec<&QuotaWindow> {
-        if self.provider != "antigravity" || agy_primary_group.trim().is_empty() {
+        if self.provider != "antigravity" {
             return self.windows.iter().collect();
         }
-        let g = agy_primary_group.to_ascii_lowercase();
-        let group_token = if g.contains("gemini") || g.contains("argon") {
-            Some("gemini")
-        } else if g.contains("claude") || g.contains("gpt") {
-            Some("claude")
-        } else {
-            None
-        };
-        match group_token {
-            Some(tok) => {
-                let matched: Vec<&QuotaWindow> = self
-                    .windows
-                    .iter()
-                    .filter(|w| w.label.to_ascii_lowercase().contains(tok))
-                    .collect();
-                if matched.is_empty() {
-                    self.windows.iter().collect()
-                } else {
-                    matched
-                }
-            }
-            None => self.windows.iter().collect(),
+        let g = agy_primary_group.trim().to_ascii_lowercase();
+        if g.is_empty() || g == "all" {
+            return self.windows.iter().collect();
         }
+        if g == "auto" {
+            let argon: Vec<&QuotaWindow> = self
+                .windows
+                .iter()
+                .filter(|w| w.label.to_ascii_lowercase().contains("argon"))
+                .collect();
+            if !argon.is_empty() {
+                return argon;
+            }
+            let gemini: Vec<&QuotaWindow> = self
+                .windows
+                .iter()
+                .filter(|w| w.label.to_ascii_lowercase().contains("gemini"))
+                .collect();
+            if !gemini.is_empty() {
+                return gemini;
+            }
+            return self.windows.iter().collect();
+        }
+        let tokens: Vec<&str> = if g.contains("argon") {
+            vec!["argon", "gemini"]
+        } else if g.contains("gemini") {
+            vec!["gemini"]
+        } else if g.contains("claude") || g.contains("gpt") {
+            vec!["claude", "gpt"]
+        } else {
+            vec![g.as_str()]
+        };
+        for tok in tokens {
+            let matched: Vec<&QuotaWindow> = self
+                .windows
+                .iter()
+                .filter(|w| w.label.to_ascii_lowercase().contains(tok))
+                .collect();
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+        self.windows.iter().collect()
     }
 
     pub fn select_primary_and_secondary<'a>(
@@ -269,7 +317,18 @@ impl QuotaEngine {
             .map(|c| (c.key.clone(), c))
             .collect();
 
-        let (codex_cards, claude_cards, agy_card, grok_card, deepseek_bal) = tokio::join!(
+        let (
+            codex_cards,
+            claude_cards,
+            agy_card,
+            grok_card,
+            copilot_card,
+            cursor_card,
+            opencode_card,
+            xai_card,
+            openrouter_card,
+            deepseek_card,
+        ) = tokio::join!(
             async {
                 if settings.is_module_enabled(MODULE_CODEX, true) {
                     self.fetch_codex(now).await
@@ -299,8 +358,45 @@ impl QuotaEngine {
                 }
             },
             async {
-                if settings.is_module_enabled(MODULE_DEEPSEEK, false) || settings.enable_ai_gateway_balance {
-                    self.fetch_deepseek_balance().await
+                if settings.is_module_enabled(MODULE_COPILOT, true) {
+                    self.fetch_copilot_local(now).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if settings.is_module_enabled(MODULE_CURSOR, true) {
+                    self.fetch_cursor_local(now).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if settings.is_module_enabled(MODULE_OPENCODE, false) {
+                    self.fetch_opencode(now).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if settings.is_module_enabled(MODULE_XAI, false) {
+                    self.fetch_xai_balance(now).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if settings.is_module_enabled(MODULE_OPENROUTER, false) {
+                    self.fetch_openrouter_credits(now).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if settings.is_module_enabled(MODULE_DEEPSEEK, false)
+                    || settings.enable_ai_gateway_balance
+                {
+                    self.fetch_deepseek_card(now).await
                 } else {
                     None
                 }
@@ -309,22 +405,36 @@ impl QuotaEngine {
 
         cards.extend(codex_cards);
         cards.extend(claude_cards);
-        if let Some(c) = agy_card {
-            cards.push(c);
+        for opt in [
+            agy_card,
+            grok_card,
+            copilot_card,
+            cursor_card,
+            opencode_card,
+            xai_card,
+            openrouter_card,
+        ] {
+            if let Some(c) = opt {
+                cards.push(c);
+            }
         }
-        if let Some(c) = grok_card {
-            cards.push(c);
+        let deepseek_bal = deepseek_card.as_ref().and_then(|c| c.balance_text.clone());
+        if let Some(dc) = deepseek_card {
+            cards.push(dc);
         }
 
-        // Preserve last valid windows/captured_at when a transient fetch fails, while recording attempted_at + error.
+        // Preserve last valid windows/captured_at ONLY when a transient (non-auth) fetch fails!
+        // Never mask 401/403/revoked auth failures with stale cached quota windows.
         for card in &mut cards {
-            if card.error.is_some() && card.windows.is_empty() {
-                if let Some(prev) = prev_cards.get(&card.key) {
-                    if !prev.windows.is_empty() {
-                        card.windows = prev.windows.clone();
-                        card.captured_at = prev.captured_at;
-                        if card.reset_cards.is_none() {
-                            card.reset_cards = prev.reset_cards.clone();
+            if let Some(err) = card.error.as_deref() {
+                if card.windows.is_empty() && !is_auth_error_text(err) {
+                    if let Some(prev) = prev_cards.get(&card.key) {
+                        if !prev.windows.is_empty() {
+                            card.windows = prev.windows.clone();
+                            card.captured_at = prev.captured_at;
+                            if card.reset_cards.is_none() {
+                                card.reset_cards = prev.reset_cards.clone();
+                            }
                         }
                     }
                 }
@@ -335,28 +445,7 @@ impl QuotaEngine {
         let cockpit = accounts::load_cockpit_saved(&self.paths);
         merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
 
-        if let Some(bal) = &deepseek_bal {
-            cards.push(QuotaCard {
-                key: "deepseek.balance".into(),
-                provider: "deepseek".into(),
-                label: "DeepSeek".into(),
-                badge: Some("API".into()),
-                accent: "#60a5fa".into(),
-                active: true,
-                account_hint: None,
-                selector: None,
-                identity_hash: None,
-                source: "api".into(),
-                windows: Vec::new(),
-                balance_text: Some(bal.clone()),
-                reset_cards: None,
-                captured_at: Some(now),
-                attempted_at: Some(now),
-                error: None,
-            });
-        }
-
-        // Update reset history atomically under file lock, then enrich cards with previousReset + structured pace!
+        // Update reset history & 26h rate history atomically, then enrich cards with previousReset + pace!
         self.save_and_enrich_quota_cache(&mut cards, now);
 
         QuotaSnapshot {
@@ -375,8 +464,12 @@ impl QuotaEngine {
             .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
             .unwrap_or_default();
 
+        let mut rate_hist = QuotaRateHistory::load(&self.paths);
+        rate_hist.record(cards, now);
+        rate_hist.save(&self.paths);
+
         update_codex_reset_history(&mut reset_hist, cards, now);
-        enrich_cards_with_map(cards, &reset_hist, now);
+        enrich_cards_with_map(cards, &reset_hist, Some(&rate_hist), now);
 
         let root = serde_json::json!({
             "cards": cards,
@@ -425,41 +518,137 @@ impl QuotaEngine {
     // ─────────────────────────── CLAUDE ───────────────────────────
 
     async fn fetch_claude(&self, settings: &AppSettings, now: DateTime<Utc>) -> Vec<QuotaCard> {
-        let cred_path = self.paths.claude_dir.join(".credentials.json");
-        let Ok(raw) = fs::read_to_string(&cred_path) else {
+        let mut sources: Vec<(String, PathBuf, bool)> = Vec::new();
+        let primary_path = self.paths.claude_dir.join(".credentials.json");
+        if primary_path.is_file() {
+            sources.push(("claude.account".into(), primary_path, true));
+        }
+        if let Ok(entries) = fs::read_dir(self.paths.claude_dir.join("accounts")) {
+            let mut extra_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                })
+                .collect();
+            extra_paths.sort();
+            for p in extra_paths {
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("extra");
+                sources.push((format!("claude.account.{stem}"), p, false));
+            }
+        }
+        if sources.is_empty() {
             return Vec::new();
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            return Vec::new();
-        };
-        let Some(oauth) = val.get("claudeAiOauth") else {
-            return Vec::new();
-        };
-        let Some(mut token) = oauth
+        }
+        let fallback_email = read_claude_config_email();
+        let mut out = Vec::new();
+        let mut seen_hashes = HashSet::new();
+        for (idx, (key, cred_path, is_primary)) in sources.into_iter().enumerate() {
+            let Some(card) = self
+                .fetch_single_claude_account(
+                    &key,
+                    &cred_path,
+                    is_primary,
+                    if is_primary { fallback_email.as_deref() } else { None },
+                    settings,
+                    now,
+                )
+                .await
+            else {
+                continue;
+            };
+            if let Some(h) = card.identity_hash.as_deref() {
+                if !seen_hashes.insert(h.to_string()) {
+                    continue;
+                }
+            }
+            let mut c = card;
+            if idx > 0 && c.label == "Claude" {
+                c.label = format!("Claude · {}", idx + 1);
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    async fn fetch_single_claude_account(
+        &self,
+        card_key: &str,
+        cred_path: &PathBuf,
+        is_primary: bool,
+        fallback_email: Option<&str>,
+        settings: &AppSettings,
+        now: DateTime<Utc>,
+    ) -> Option<QuotaCard> {
+        let raw = fs::read_to_string(cred_path).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let oauth = val.get("claudeAiOauth").unwrap_or(&val);
+        let mut token = oauth
             .get("accessToken")
+            .or_else(|| oauth.get("access_token"))
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        else {
-            return Vec::new();
-        };
+            .filter(|s| !s.is_empty())?;
         let mut refresh_tok = oauth
             .get("refreshToken")
+            .or_else(|| oauth.get("refresh_token"))
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let expires_at = parse_ts(oauth.get("expiresAt"));
-        let raw_email = oauth.get("email").and_then(|v| v.as_str());
+        let expires_at = parse_ts(oauth.get("expiresAt").or_else(|| oauth.get("expires_at")));
+        let raw_email = oauth
+            .get("email")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or(fallback_email);
         let email = raw_email.map(mask_email);
         let id_hash = hash_usage_identity(raw_email);
         let plan = oauth
-            .get("subscriptionType")
-            .or_else(|| oauth.get("rateLimitTier"))
+            .get("rateLimitTier")
+            .or_else(|| oauth.get("subscriptionType"))
             .and_then(|v| v.as_str())
             .map(clean_claude_plan);
 
+        // Respect 429 Retry-After backoff window per account
+        if let Ok(map) = claude_backoff_map().lock() {
+            if let Some(&until) = map.get(card_key) {
+                if until > now {
+                    return Some(QuotaCard {
+                        key: card_key.into(),
+                        provider: "claude".into(),
+                        label: "Claude".into(),
+                        badge: plan,
+                        accent: "#e29578".into(),
+                        active: is_primary,
+                        account_hint: email,
+                        selector: None,
+                        identity_hash: id_hash,
+                        source: "oauth".into(),
+                        windows: Vec::new(),
+                        balance_text: None,
+                        credits_balance: None,
+                        subscription_active_until: None,
+                        reset_cards: None,
+                        captured_at: None,
+                        attempted_at: Some(now),
+                        error: Some(format!(
+                            "HTTP 429 (backoff {}s)",
+                            (until - now).num_seconds().max(1)
+                        )),
+                    });
+                }
+            }
+        }
+
         let refresh_allowed = settings.auto_refresh_claude_oauth
             && !self.paths.isolated_data_root
+            && !oauth_refresh_disabled()
             && refresh_tok.is_some();
         let mut tried_refresh = false;
         if refresh_allowed
@@ -468,7 +657,7 @@ impl QuotaEngine {
             tried_refresh = true;
             if let Some(rt) = refresh_tok.as_deref() {
                 if let Some((new_acc, new_rt)) =
-                    refresh_claude_oauth(&self.client, &cred_path, &token, rt).await
+                    refresh_claude_oauth(&self.client, cred_path, &token, rt).await
                 {
                     token = new_acc;
                     if new_rt.is_some() {
@@ -488,13 +677,11 @@ impl QuotaEngine {
                 .send()
         };
 
-        let Ok(mut resp) = send_usage(&token).await else {
-            return Vec::new();
-        };
+        let mut resp = send_usage(&token).await.ok()?;
         if resp.status().as_u16() == 401 && refresh_allowed && !tried_refresh {
             if let Some(rt) = refresh_tok.as_deref() {
                 if let Some((new_acc, _)) =
-                    refresh_claude_oauth(&self.client, &cred_path, &token, rt).await
+                    refresh_claude_oauth(&self.client, cred_path, &token, rt).await
                 {
                     token = new_acc;
                     if let Ok(r2) = send_usage(&token).await {
@@ -503,78 +690,102 @@ impl QuotaEngine {
                 }
             }
         }
+        if resp.status().as_u16() == 429 {
+            let retry_secs = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(120)
+                .clamp(30, 900);
+            if let Ok(mut map) = claude_backoff_map().lock() {
+                map.insert(
+                    card_key.into(),
+                    now + chrono::Duration::seconds(retry_secs),
+                );
+            }
+        }
         if !resp.status().is_success() {
-            return vec![QuotaCard {
-                key: "claude.account".into(),
+            return Some(QuotaCard {
+                key: card_key.into(),
                 provider: "claude".into(),
                 label: "Claude".into(),
                 badge: plan,
                 accent: "#e29578".into(),
-                active: true,
+                active: is_primary,
                 account_hint: email,
                 selector: None,
                 identity_hash: id_hash,
                 source: "oauth".into(),
                 windows: Vec::new(),
                 balance_text: None,
+                credits_balance: None,
+                subscription_active_until: None,
                 reset_cards: None,
                 captured_at: None,
                 attempted_at: Some(now),
                 error: Some(format!("HTTP {}", resp.status().as_u16())),
-            }];
+            });
         }
-        let Ok(body) = resp.json::<Value>().await else {
-            return Vec::new();
-        };
+        let body: Value = resp.json().await.ok()?;
         let mut windows = Vec::new();
-        if let Some(fh) = body.get("five_hour") {
-            windows.push(QuotaWindow {
-                label: "5h".into(),
-                used_percent: fh.get("utilization").and_then(|v| v.as_f64()).map(|x| x.clamp(0.0, 100.0)),
-                resets_at: parse_ts(fh.get("resets_at")),
-                duration_seconds: 5 * 3600,
-                unlimited: false,
-                previous_reset: None,
-                pace_hint: None,
-                pace: None,
-            });
-        }
-        if let Some(sd) = body.get("seven_day") {
-            windows.push(QuotaWindow {
-                label: "1w".into(),
-                used_percent: sd.get("utilization").and_then(|v| v.as_f64()).map(|x| x.clamp(0.0, 100.0)),
-                resets_at: parse_ts(sd.get("resets_at")),
-                duration_seconds: 7 * 86400,
-                unlimited: false,
-                previous_reset: None,
-                pace_hint: None,
-                pace: None,
-            });
-        }
-        vec![QuotaCard {
-            key: "claude.account".into(),
+        let push_win = |wins: &mut Vec<QuotaWindow>, node: Option<&Value>, label: &str, dur: i64| {
+            if let Some(obj) = node.filter(|v| v.is_object()) {
+                let used = obj
+                    .get("utilization")
+                    .and_then(|v| v.as_f64())
+                    .map(|x| x.clamp(0.0, 100.0));
+                if used.is_some() {
+                    wins.push(QuotaWindow {
+                        label: label.into(),
+                        used_percent: used,
+                        resets_at: parse_ts(obj.get("resets_at")),
+                        duration_seconds: dur,
+                        unlimited: false,
+                        previous_reset: None,
+                        pace_hint: None,
+                        pace: None,
+                    });
+                }
+            }
+        };
+        push_win(&mut windows, body.get("five_hour"), "5h", 5 * 3600);
+        push_win(&mut windows, body.get("seven_day"), "1w", 7 * 86400);
+        push_win(&mut windows, body.get("seven_day_sonnet"), "Sonnet · 1w", 7 * 86400);
+        push_win(&mut windows, body.get("seven_day_opus"), "Opus · 1w", 7 * 86400);
+        push_win(
+            &mut windows,
+            body.get("seven_day_fable").or_else(|| body.get("fable_weekly")),
+            "Fable · 1w",
+            7 * 86400,
+        );
+
+        Some(QuotaCard {
+            key: card_key.into(),
             provider: "claude".into(),
             label: "Claude".into(),
             badge: plan,
             accent: "#e29578".into(),
-            active: true,
+            active: is_primary,
             account_hint: email,
             selector: None,
             identity_hash: id_hash,
             source: "oauth".into(),
             windows,
             balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
             error: None,
-        }]
+        })
     }
 
     // ─────────────────────────── ANTIGRAVITY LOCAL CLI ───────────────────────────
 
     async fn fetch_antigravity_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
-        let exe = find_executable("agy.exe")?;
+        let exe = find_agy_executable()?;
         let output = tokio::time::timeout(
             Duration::from_secs(25),
             tokio::process::Command::new(exe)
@@ -589,25 +800,40 @@ impl QuotaEngine {
         if !output.status.success() {
             return None;
         }
-        let val: Value = serde_json::from_slice(&output.stdout).ok()?;
-        let windows = parse_agy_usage_windows(&val);
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        let val_opt: Option<Value> = serde_json::from_str(&stdout_str).ok().or_else(|| {
+            // Handle leading/trailing CLI status lines around JSON payload
+            let start = stdout_str.find('{')?;
+            let end = stdout_str.rfind('}')?;
+            serde_json::from_str(&stdout_str[start..=end]).ok()
+        });
+        let (windows, raw_email, badge) = match &val_opt {
+            Some(val) => {
+                let wins = parse_agy_usage_windows(val);
+                let em = find_string_recursive(val, &["email", "userEmail", "account_email"]);
+                let tier = find_string_recursive(val, &["tier", "plan", "planName", "subscription_tier"]);
+                (wins, em, tier)
+            }
+            None => (parse_agy_usage_text_fallback(&stdout_str), None, None),
+        };
         if windows.is_empty() {
             return None;
         }
-        let raw_email = val.get("email").and_then(|v| v.as_str());
         Some(QuotaCard {
             key: "antigravity.local".into(),
             provider: "antigravity".into(),
             label: "Antigravity".into(),
-            badge: val.get("tier").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            badge,
             accent: "#739df5".into(),
             active: true,
-            account_hint: raw_email.map(mask_email),
+            account_hint: raw_email.as_deref().map(mask_email),
             selector: None,
-            identity_hash: hash_usage_identity(raw_email),
+            identity_hash: hash_usage_identity(raw_email.as_deref()),
             source: "agy-cli".into(),
             windows,
             balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -615,24 +841,97 @@ impl QuotaEngine {
         })
     }
 
-    // ─────────────────────────── GROK ───────────────────────────
+    // ─────────────────────────── GROK (HTTP + Refresh + CLI fallback) ───────────────────────────
 
     async fn fetch_grok(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
         let auth_path = self.paths.grok_dir.join("auth.json");
-        let raw = fs::read_to_string(auth_path).ok()?;
-        let val: Value = serde_json::from_str(&raw).ok()?;
-        let token = find_string_recursive(&val, &["access_token", "accessToken", "token"])?;
-        let local_selector = find_string_recursive(&val, &["email"]).or_else(|| {
-            val.as_object()
-                .and_then(|m| m.keys().next())
-                .cloned()
-        });
+        let plan_badge = read_grok_cached_plan(&self.paths.grok_dir);
+
+        let (mut token, refresh_tok, local_selector) = read_grok_auth_token(&auth_path);
+        let refresh_allowed = !self.paths.isolated_data_root
+            && !oauth_refresh_disabled()
+            && refresh_tok.is_some();
+
+        if let Some(tok) = token.as_deref() {
+            let send_billing = |bearer: &str| {
+                self.client
+                    .get("https://cli-chat-proxy.grok.com/v1/billing?format=credits")
+                    .header("Authorization", format!("Bearer {bearer}"))
+                    .header("Accept", "application/json")
+                    .header("x-xai-token-auth", "xai-grok-cli")
+                    .send()
+            };
+            let mut resp_res = send_billing(tok).await;
+            if let Ok(r) = &resp_res {
+                if r.status().as_u16() == 401 && refresh_allowed {
+                    if let Some(rt) = refresh_tok.as_deref() {
+                        if let Some(new_tok) =
+                            refresh_grok_token(&self.client, &auth_path, tok, rt).await
+                        {
+                            token = Some(new_tok);
+                            if let Some(nt) = token.as_deref() {
+                                resp_res = send_billing(nt).await;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(resp) = resp_res {
+                if resp.status().is_success() {
+                    if let Ok(body) = resp.json::<Value>().await {
+                        if let Some(card) = parse_grok_billing_card(
+                            &body,
+                            local_selector.clone(),
+                            plan_badge.clone(),
+                            now,
+                        ) {
+                            return Some(card);
+                        }
+                    }
+                }
+            }
+        }
+
+        // CLI fallback: `~/.grok/bin/grok.exe usage --json` or `grok.exe` on PATH
+        if let Some(exe) = find_grok_executable(&self.paths.grok_dir) {
+            if let Ok(Ok(output)) = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio::process::Command::new(exe)
+                    .args(["usage", "--json"])
+                    .creation_flags(0x0800_0000)
+                    .output(),
+            )
+            .await
+            {
+                if output.status.success() {
+                    if let Ok(body) = serde_json::from_slice::<Value>(&output.stdout) {
+                        if let Some(mut card) = parse_grok_billing_card(
+                            &body,
+                            local_selector.clone(),
+                            plan_badge.clone(),
+                            now,
+                        ) {
+                            card.source = "grok-cli".into();
+                            return Some(card);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    // ─────────────────────────── COPILOT LOCAL ───────────────────────────
+
+    async fn fetch_copilot_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
+        let token = read_copilot_oauth_token()?;
         let resp = self
             .client
-            .get("https://cli-chat-proxy.grok.com/v1/billing?format=credits")
-            .header("Authorization", format!("Bearer {token}"))
+            .get("https://api.github.com/copilot_internal/user")
+            .header("Authorization", format!("token {token}"))
             .header("Accept", "application/json")
-            .header("x-xai-token-auth", "xai-grok-cli")
+            .header("Editor-Version", "vscode/1.99.0")
+            .header("User-Agent", "GithubCopilot/1.250.0")
             .send()
             .await
             .ok()?;
@@ -640,34 +939,130 @@ impl QuotaEngine {
             return None;
         }
         let body: Value = resp.json().await.ok()?;
-        let used = body
-            .get("weeklyLimitPercent")
-            .or_else(|| body.get("usedPercent"))
+        let plan = body
+            .get("copilot_plan")
+            .or_else(|| body.get("access_type_sku"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let reset = parse_ts(
+            body.get("quota_reset_date_utc")
+                .or_else(|| body.get("quota_reset_date")),
+        );
+        let mut windows = Vec::new();
+        if let Some(snaps) = body.get("quota_snapshots").and_then(|v| v.as_object()) {
+            for (k, lbl) in [
+                ("premium_interactions", "Premium"),
+                ("chat", "Chat"),
+                ("completions", "Completions"),
+            ] {
+                if let Some(q) = snaps.get(k) {
+                    let unlimited = q.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let rem = q
+                        .get("percent_remaining")
+                        .or_else(|| q.get("remainingPercent"))
+                        .and_then(|v| v.as_f64());
+                    windows.push(QuotaWindow {
+                        label: lbl.into(),
+                        used_percent: if unlimited {
+                            None
+                        } else {
+                            rem.map(|r| (100.0 - r).clamp(0.0, 100.0))
+                        },
+                        resets_at: reset,
+                        duration_seconds: 30 * 86_400,
+                        unlimited,
+                        previous_reset: None,
+                        pace_hint: None,
+                        pace: None,
+                    });
+                }
+            }
+        }
+        if windows.is_empty() {
+            return None;
+        }
+        let login = body.get("login").and_then(|v| v.as_str()).map(String::from);
+        Some(QuotaCard {
+            key: "copilot.local".into(),
+            provider: "copilot".into(),
+            label: "Copilot".into(),
+            badge: plan,
+            accent: "#a78bfa".into(),
+            active: true,
+            account_hint: login.clone(),
+            selector: login.clone(),
+            identity_hash: hash_usage_identity(login.as_deref()),
+            source: "api".into(),
+            windows,
+            balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
+            reset_cards: None,
+            captured_at: Some(now),
+            attempted_at: Some(now),
+            error: None,
+        })
+    }
+
+    // ─────────────────────────── CURSOR LOCAL ───────────────────────────
+
+    async fn fetch_cursor_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
+        let auth_p = user_home().join(".cursor").join("auth.json");
+        let raw = fs::read_to_string(auth_p).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let token = find_string_recursive(&val, &["accessToken", "access_token", "token"])?;
+        let email = find_string_recursive(&val, &["email"]);
+        let resp = self
+            .client
+            .get("https://cursor.com/api/usage-summary")
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        let used_pct = body
+            .get("individualUsage")
+            .and_then(|u| u.get("plan"))
+            .and_then(|p| p.get("totalPercentUsed"))
+            .or_else(|| body.get("plan").and_then(|p| p.get("usedPercent")))
             .and_then(|v| v.as_f64())
             .map(|x| x.clamp(0.0, 100.0));
-        let resets_at = parse_ts(body.get("periodEnd").or_else(|| body.get("resetsAt")));
+        let reset = parse_ts(
+            body.get("billingCycleEnd")
+                .or_else(|| body.get("plan").and_then(|p| p.get("resetDate"))),
+        );
+        let plan = body
+            .get("membershipType")
+            .and_then(|v| v.as_str())
+            .map(String::from);
         Some(QuotaCard {
-            key: "grok.local".into(),
-            provider: "grok".into(),
-            label: "Grok".into(),
-            badge: None,
-            accent: "#94c5ff".into(),
+            key: "cursor.local".into(),
+            provider: "cursor".into(),
+            label: "Cursor".into(),
+            badge: plan,
+            accent: "#5eead4".into(),
             active: true,
-            account_hint: local_selector.clone(),
-            selector: local_selector.clone(),
-            identity_hash: hash_usage_identity(local_selector.as_deref()),
+            account_hint: email.as_deref().map(mask_email),
+            selector: email.clone(),
+            identity_hash: hash_usage_identity(email.as_deref()),
             source: "api".into(),
             windows: vec![QuotaWindow {
-                label: "7d".into(),
-                used_percent: used,
-                resets_at,
-                duration_seconds: 7 * 86400,
+                label: "Plan".into(),
+                used_percent: used_pct,
+                resets_at: reset,
+                duration_seconds: 30 * 86_400,
                 unlimited: false,
                 previous_reset: None,
                 pace_hint: None,
                 pace: None,
             }],
             balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -675,16 +1070,14 @@ impl QuotaEngine {
         })
     }
 
-    // ─────────────────────────── DEEPSEEK (60 lines vs 1,060 lines!) ───────────────────────────
+    // ─────────────────────────── OPENCODE ───────────────────────────
 
-    async fn fetch_deepseek_balance(&self) -> Option<String> {
-        let key = std::env::var("DEEPSEEK_API_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())?;
+    async fn fetch_opencode(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
+        let key = read_provider_api_key(&self.paths, "opencode", "OPENCODE_API_KEY")?;
         let resp = self
             .client
-            .get("https://api.deepseek.com/user/balance")
-            .header("Authorization", format!("Bearer {}", key.trim()))
+            .get("https://opencode.ai/zen/go/v1/usage")
+            .header("Authorization", format!("Bearer {key}"))
             .header("Accept", "application/json")
             .send()
             .await
@@ -693,11 +1086,254 @@ impl QuotaEngine {
             return None;
         }
         let body: Value = resp.json().await.ok()?;
-        let info = body.get("balance_infos")?.as_array()?.first()?;
-        let currency = info.get("currency").and_then(|v| v.as_str()).unwrap_or("CNY");
-        let total = info.get("total_balance").and_then(|v| v.as_str()).unwrap_or("0");
-        let sym = if currency == "USD" { "$" } else { "¥" };
-        Some(format!("{sym}{total}"))
+        let mut windows = Vec::new();
+        for (k, lbl, dur) in [
+            ("rolling5h", "5h", 5 * 3600),
+            ("weekly", "7d", 7 * 86_400),
+            ("monthly", "30d", 30 * 86_400),
+        ] {
+            if let Some(w) = body.get(k) {
+                let used = w
+                    .get("usedPercent")
+                    .or_else(|| w.get("utilization"))
+                    .and_then(|v| v.as_f64())
+                    .map(|x| x.clamp(0.0, 100.0));
+                if used.is_some() {
+                    windows.push(QuotaWindow {
+                        label: lbl.into(),
+                        used_percent: used,
+                        resets_at: parse_ts(w.get("resetsAt").or_else(|| w.get("resetAt"))),
+                        duration_seconds: dur,
+                        unlimited: false,
+                        previous_reset: None,
+                        pace_hint: None,
+                        pace: None,
+                    });
+                }
+            }
+        }
+        let bal = body
+            .get("balance")
+            .and_then(|v| v.as_f64())
+            .map(|b| format!("${b:.2}"));
+        if windows.is_empty() && bal.is_none() {
+            return None;
+        }
+        Some(QuotaCard {
+            key: "opencode.account".into(),
+            provider: "opencode".into(),
+            label: "OpenCode".into(),
+            badge: Some("Zen".into()),
+            accent: "#818cf8".into(),
+            active: true,
+            account_hint: None,
+            selector: None,
+            identity_hash: None,
+            source: "api".into(),
+            windows,
+            balance_text: bal,
+            credits_balance: None,
+            subscription_active_until: None,
+            reset_cards: None,
+            captured_at: Some(now),
+            attempted_at: Some(now),
+            error: None,
+        })
+    }
+
+    // ─────────────────────────── XAI PREPAID BALANCE ───────────────────────────
+
+    async fn fetch_xai_balance(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
+        let (key, team_id) = read_xai_credentials(&self.paths)?;
+        let url = format!("https://management-api.x.ai/v1/billing/teams/{team_id}/prepaid/balance");
+        let resp = self
+            .client
+            .get(&url)
+            .header("Authorization", format!("Bearer {key}"))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        let cents = body
+            .get("total")
+            .and_then(|t| t.get("val"))
+            .or_else(|| body.get("balance"))
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))?;
+        let usd = if body.get("total").and_then(|t| t.get("val")).is_some() {
+            cents.abs() / 100.0
+        } else {
+            cents.max(0.0)
+        };
+        Some(QuotaCard {
+            key: "xai.balance".into(),
+            provider: "xai".into(),
+            label: "xAI".into(),
+            badge: Some("API".into()),
+            accent: "#cbd5e1".into(),
+            active: true,
+            account_hint: Some(format!("Team {}", &team_id[..team_id.len().min(8)])),
+            selector: None,
+            identity_hash: None,
+            source: "api".into(),
+            windows: Vec::new(),
+            balance_text: Some(format!("${usd:.2}")),
+            credits_balance: Some(usd),
+            subscription_active_until: None,
+            reset_cards: None,
+            captured_at: Some(now),
+            attempted_at: Some(now),
+            error: None,
+        })
+    }
+
+    // ─────────────────────────── OPENROUTER CREDITS ───────────────────────────
+
+    async fn fetch_openrouter_credits(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
+        let key = read_provider_api_key(&self.paths, "openrouter", "OPENROUTER_API_KEY")?;
+        let resp = self
+            .client
+            .get("https://openrouter.ai/api/v1/credits")
+            .header("Authorization", format!("Bearer {key}"))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: Value = resp.json().await.ok()?;
+        let data = body.get("data").unwrap_or(&body);
+        let total = data.get("total_credits").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let used = data.get("total_usage").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let rem = (total - used).max(0.0);
+        Some(QuotaCard {
+            key: "openrouter.balance".into(),
+            provider: "openrouter".into(),
+            label: "OpenRouter".into(),
+            badge: Some("Credits".into()),
+            accent: "#c084fc".into(),
+            active: true,
+            account_hint: Some(format!("Used ${used:.2} / ${total:.2}")),
+            selector: None,
+            identity_hash: None,
+            source: "api".into(),
+            windows: Vec::new(),
+            balance_text: Some(format!("${rem:.2}")),
+            credits_balance: Some(rem),
+            subscription_active_until: None,
+            reset_cards: None,
+            captured_at: Some(now),
+            attempted_at: Some(now),
+            error: None,
+        })
+    }
+
+    // ─────────────────────────── DEEPSEEK (~/.dsh Harness + CNY priority + Cache) ───────────────────────────
+
+    async fn fetch_deepseek_card(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
+        let key = resolve_deepseek_api_key(&self.paths)?;
+        let fp = sha256_hex(key.as_bytes());
+        let cache_path = self.paths.data_dir.join("deepseek-harness-balance.v2.json");
+
+        let fetched = async {
+            let resp = self
+                .client
+                .get("https://api.deepseek.com/user/balance")
+                .header("Authorization", format!("Bearer {}", key.trim()))
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body: Value = resp.json().await.ok()?;
+            let is_avail = body
+                .get("is_available")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let infos = body.get("balance_infos")?.as_array()?;
+            // Prefer CNY over USD when both exist
+            let info = infos
+                .iter()
+                .find(|i| {
+                    i.get("currency")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|c| c.eq_ignore_ascii_case("CNY"))
+                })
+                .or_else(|| infos.first())?;
+            let currency = info.get("currency").and_then(|v| v.as_str()).unwrap_or("CNY");
+            let total = info
+                .get("total_balance")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0");
+            let topped = info.get("topped_up_balance").and_then(|v| v.as_str());
+            let granted = info.get("granted_balance").and_then(|v| v.as_str());
+            let sym = if currency.eq_ignore_ascii_case("USD") { "$" } else { "¥" };
+            let bal_txt = format!("{sym}{total}");
+            let mut hint_parts = Vec::new();
+            if let Some(t) = topped {
+                hint_parts.push(format!("充值 {sym}{t}"));
+            }
+            if let Some(g) = granted.filter(|s| *s != "0" && *s != "0.00") {
+                hint_parts.push(format!("赠金 {sym}{g}"));
+            }
+            if !is_avail {
+                hint_parts.push("余额不可用".into());
+            }
+            let hint = (!hint_parts.is_empty()).then(|| hint_parts.join(" · "));
+            let cache_doc = serde_json::json!({
+                "fingerprint": fp,
+                "balanceText": bal_txt,
+                "hint": hint,
+                "capturedAt": now,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&cache_doc) {
+                let _ = atomic_write_locked(&cache_path, &bytes);
+            }
+            Some((bal_txt, hint, now, None))
+        }
+        .await;
+
+        let (bal_txt, hint, cap_at, err) = match fetched {
+            Some(ok) => ok,
+            None => {
+                // Credential-fingerprinted fallback cache on transient offline failure
+                let cached = fs::read_to_string(&cache_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .filter(|v| v.get("fingerprint").and_then(|x| x.as_str()) == Some(fp.as_str()))?;
+                let bt = cached.get("balanceText")?.as_str()?.to_string();
+                let h = cached.get("hint").and_then(|x| x.as_str()).map(String::from);
+                let ca = parse_ts(cached.get("capturedAt")).unwrap_or(now);
+                (bt, h, ca, Some("cached".into()))
+            }
+        };
+
+        Some(QuotaCard {
+            key: "deepseek.balance".into(),
+            provider: "deepseek".into(),
+            label: "DeepSeek".into(),
+            badge: Some("API".into()),
+            accent: "#60a5fa".into(),
+            active: true,
+            account_hint: hint,
+            selector: None,
+            identity_hash: None,
+            source: if err.is_some() { "cache" } else { "api" }.into(),
+            windows: Vec::new(),
+            balance_text: Some(bal_txt),
+            credits_balance: None,
+            subscription_active_until: None,
+            reset_cards: None,
+            captured_at: Some(cap_at),
+            attempted_at: Some(now),
+            error: err,
+        })
     }
 }
 
@@ -876,6 +1512,7 @@ async fn fetch_single_codex(
     now: DateTime<Utc>,
 ) -> Option<QuotaCard> {
     let can_refresh = !paths.isolated_data_root
+        && !oauth_refresh_disabled()
         && !cred.cockpit_linked
         && cred.refresh_token.as_deref().is_some_and(|s| !s.is_empty());
     let mut tried_refresh = false;
@@ -930,6 +1567,8 @@ async fn fetch_single_codex(
                 source: cred.source,
                 windows: Vec::new(),
                 balance_text: None,
+                credits_balance: None,
+                subscription_active_until: None,
                 reset_cards: None,
                 captured_at: None,
                 attempted_at: Some(now),
@@ -938,7 +1577,8 @@ async fn fetch_single_codex(
         }
     };
     let body: Value = resp.json().await.ok()?;
-    let (plan, mut reset_cards, windows) = parse_codex_usage_payload(&body, cred.plan.clone());
+    let (plan, mut reset_cards, windows, credits_balance, sub_until) =
+        parse_codex_usage_payload(&body, cred.plan.clone());
     if reset_cards.as_ref().is_some_and(|rc| rc.available_count > 0 && rc.next_expiry.is_none()) {
         if let Some(detail) = fetch_codex_reset_credits_detail(client, &cred).await {
             reset_cards = Some(detail);
@@ -958,6 +1598,8 @@ async fn fetch_single_codex(
         source: cred.source,
         windows,
         balance_text: None,
+        credits_balance,
+        subscription_active_until: sub_until,
         reset_cards,
         captured_at: Some(now),
         attempted_at: Some(now),
@@ -968,7 +1610,13 @@ async fn fetch_single_codex(
 fn parse_codex_usage_payload(
     body: &Value,
     fallback_plan: Option<String>,
-) -> (Option<String>, Option<CodexResetCards>, Vec<QuotaWindow>) {
+) -> (
+    Option<String>,
+    Option<CodexResetCards>,
+    Vec<QuotaWindow>,
+    Option<f64>,
+    Option<DateTime<Utc>>,
+) {
     let source = body.get("rate_limit_status").unwrap_or(body);
     let rl = source.get("rate_limit").unwrap_or(source);
     let plan = source
@@ -979,6 +1627,19 @@ fn parse_codex_usage_payload(
         .or(fallback_plan);
     let reset_cards =
         parse_reset_cards_from_usage(source).or_else(|| parse_reset_cards_from_usage(body));
+    let credits_balance = source
+        .get("credits")
+        .or_else(|| body.get("credits"))
+        .and_then(|c| {
+            c.get("balance")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+        })
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let sub_until = parse_ts(
+        source
+            .get("subscription_active_until")
+            .or_else(|| body.get("subscription_active_until")),
+    );
     let mut windows = Vec::new();
     for key in ["primary_window", "primary", "secondary_window", "secondary"] {
         if let Some(w) = rl.get(key) {
@@ -990,7 +1651,7 @@ fn parse_codex_usage_payload(
         }
     }
     windows.sort_by_key(|w| w.duration_seconds);
-    (plan, reset_cards, windows)
+    (plan, reset_cards, windows, credits_balance, sub_until)
 }
 
 fn build_codex_card_from_cockpit_snapshot(
@@ -1009,7 +1670,7 @@ fn build_codex_card_from_cockpit_snapshot(
             return None;
         }
     }
-    let (plan, mut reset_cards, mut windows) =
+    let (plan, mut reset_cards, mut windows, credits_balance, sub_until) =
         parse_codex_usage_payload(raw, cred.plan.clone().or_else(|| snap.plan.clone()));
     if windows.is_empty() {
         return None;
@@ -1045,6 +1706,8 @@ fn build_codex_card_from_cockpit_snapshot(
         source: "cockpit-snapshot".into(),
         windows,
         balance_text: None,
+        credits_balance,
+        subscription_active_until: sub_until,
         reset_cards,
         captured_at: Some(captured_at),
         attempted_at: Some(now),
@@ -1074,10 +1737,52 @@ fn is_token_fresher(candidate: &str, current: &str) -> bool {
 }
 
 async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexCred) -> bool {
+    if oauth_refresh_disabled() {
+        return false;
+    }
     let Some(prev_refresh) = cred.refresh_token.clone().filter(|s| !s.is_empty()) else {
         return false;
     };
     let prev_access = cred.access_token.clone();
+
+    // Acquire cross-process lock BEFORE HTTP refresh POST so concurrent Codex/App processes
+    // never race single-use refresh tokens! Re-check disk inside the lock first.
+    let lock_target = if cred.imported {
+        paths.codex_imports_path()
+    } else if let Some(ap) = &cred.auth_file {
+        ap.clone()
+    } else {
+        paths.data_dir.join("codex-oauth.lock")
+    };
+    let Ok(_refresh_lock) = FileLock::acquire(&lock_target, Duration::from_secs(5)) else {
+        return false;
+    };
+    if let Some(ap) = &cred.auth_file {
+        if let Some(disk_cred) = read_codex_auth_file(ap, cred.active) {
+            if disk_cred.access_token != prev_access
+                && is_token_fresher(&disk_cred.access_token, &prev_access)
+            {
+                cred.access_token = disk_cred.access_token;
+                if disk_cred.refresh_token.is_some() {
+                    cred.refresh_token = disk_cred.refresh_token;
+                }
+                return true;
+            }
+        }
+    } else if cred.imported {
+        if let (Some(aid), Ok(rows)) = (cred.account_id.as_deref(), accounts::read_imported_codex(paths)) {
+            if let Some(disk) = rows.get(aid) {
+                if disk.access_token != prev_access && is_token_fresher(&disk.access_token, &prev_access) {
+                    cred.access_token = disk.access_token.clone();
+                    if !disk.refresh_token.is_empty() {
+                        cred.refresh_token = Some(disk.refresh_token.clone());
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+
     let resp = match client
         .post("https://auth.openai.com/oauth/token")
         .form(&[
@@ -1114,6 +1819,9 @@ async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexC
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    // Drop lock before calling inner persistence helpers that re-acquire the same lock cleanly.
+    drop(_refresh_lock);
 
     if cred.imported {
         if let Some(aid) = cred.account_id.as_deref() {
@@ -1196,13 +1904,38 @@ async fn refresh_claude_oauth(
     prev_access: &str,
     prev_refresh: &str,
 ) -> Option<(String, Option<String>)> {
+    if oauth_refresh_disabled() {
+        return None;
+    }
+    // Hold cross-process lock across the refresh POST to prevent single-use token race!
+    let Ok(_lock) = FileLock::acquire(cred_path, Duration::from_secs(5)) else {
+        return None;
+    };
+    // Re-read inside lock: if another process already rotated the token, adopt it directly!
+    if let Ok(raw) = fs::read_to_string(cred_path) {
+        if let Ok(root) = serde_json::from_str::<Value>(&raw) {
+            if let Some(oauth) = root.get("claudeAiOauth").and_then(|v| v.as_object()) {
+                let cur_acc = oauth.get("accessToken").and_then(|v| v.as_str()).unwrap_or("");
+                if !cur_acc.is_empty() && cur_acc != prev_access {
+                    let cur_ref = oauth
+                        .get("refreshToken")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    return Some((cur_acc.to_string(), cur_ref));
+                }
+            }
+        }
+    }
+
     let resp = client
         .post("https://platform.claude.com/v1/oauth/token")
-        .json(&serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": prev_refresh,
-            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-        }))
+        .header("User-Agent", "claude-code/1.0")
+        .header("Accept", "application/json")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", prev_refresh),
+            ("client_id", "9d1c250a-e61b-44d9-88ed-5944d1962f5e"),
+        ])
         .send()
         .await
         .ok()?;
@@ -1224,24 +1957,23 @@ async fn refresh_claude_oauth(
         .map(String::from);
     let expires_in = body.get("expires_in").and_then(|v| v.as_i64());
 
-    if let Ok(_lock) = FileLock::acquire(cred_path, Duration::from_secs(3)) {
-        if let Ok(raw) = fs::read_to_string(cred_path) {
-            if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
-                if let Some(oauth) = root.get_mut("claudeAiOauth").and_then(|v| v.as_object_mut()) {
-                    let cur_acc = oauth.get("accessToken").and_then(|v| v.as_str()).unwrap_or("");
-                    let cur_ref = oauth.get("refreshToken").and_then(|v| v.as_str()).unwrap_or("");
-                    if cur_acc == prev_access && cur_ref == prev_refresh {
-                        oauth.insert("accessToken".into(), Value::String(new_access.clone()));
-                        if let Some(nr) = &new_refresh {
-                            oauth.insert("refreshToken".into(), Value::String(nr.clone()));
-                        }
-                        if let Some(secs) = expires_in.filter(|&s| s > 0) {
-                            let exp_ms = (Utc::now() + chrono::Duration::seconds(secs)).timestamp_millis();
-                            oauth.insert("expiresAt".into(), Value::Number(exp_ms.into()));
-                        }
-                        if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
-                            let _ = atomic_write_unlocked(cred_path, &bytes);
-                        }
+    if let Ok(raw) = fs::read_to_string(cred_path) {
+        if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
+            if let Some(oauth) = root.get_mut("claudeAiOauth").and_then(|v| v.as_object_mut()) {
+                let cur_acc = oauth.get("accessToken").and_then(|v| v.as_str()).unwrap_or("");
+                let cur_ref = oauth.get("refreshToken").and_then(|v| v.as_str()).unwrap_or("");
+                if cur_acc == prev_access && cur_ref == prev_refresh {
+                    oauth.insert("accessToken".into(), Value::String(new_access.clone()));
+                    if let Some(nr) = &new_refresh {
+                        oauth.insert("refreshToken".into(), Value::String(nr.clone()));
+                    }
+                    if let Some(secs) = expires_in.filter(|&s| s > 0) {
+                        let exp_ms =
+                            (Utc::now() + chrono::Duration::seconds(secs)).timestamp_millis();
+                        oauth.insert("expiresAt".into(), Value::Number(exp_ms.into()));
+                    }
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+                        let _ = atomic_write_unlocked(cred_path, &bytes);
                     }
                 }
             }
@@ -1301,6 +2033,14 @@ async fn fetch_codex_reset_credits_detail(client: &Client, cred: &CodexCred) -> 
         .and_then(|v| v.as_array())
     {
         for b in batches {
+            if b.get("redeemed_at").is_some_and(|v| !v.is_null()) {
+                continue;
+            }
+            if let Some(st) = b.get("status").and_then(|v| v.as_str()) {
+                if !st.eq_ignore_ascii_case("available") && !st.eq_ignore_ascii_case("active") {
+                    continue;
+                }
+            }
             let rem = b
                 .get("remaining_count")
                 .or_else(|| b.get("available_count"))
@@ -1313,10 +2053,19 @@ async fn fetch_codex_reset_credits_detail(client: &Client, cred: &CodexCred) -> 
             if let Some(exp) = parse_ts(b.get("expires_at").or_else(|| b.get("expiresAt"))) {
                 next_expiry = Some(next_expiry.map_or(exp, |cur| cur.min(exp)));
             }
+            let reset_type = b
+                .get("reset_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let covers_main = b
                 .get("applicable")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or_else(|| {
+                    reset_type.is_empty()
+                        || reset_type == "full"
+                        || reset_type.contains("codex_rate_limits")
+                });
             if covers_main {
                 applicable += rem;
             }
@@ -1456,6 +2205,8 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
         source: "cache".into(),
         windows,
         balance_text: item.get("balanceText").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        credits_balance: item.get("creditsBalance").and_then(|v| v.as_f64()),
+        subscription_active_until: parse_ts(item.get("subscriptionActiveUntil")),
         reset_cards,
         captured_at: parse_ts(item.get("capturedAt")),
         attempted_at: parse_ts(item.get("attemptedAt")),
@@ -1482,6 +2233,18 @@ fn merge_cockpit_cards(
             if cards.iter().any(|c| c.key == key) {
                 continue;
             }
+            // Deduplicate against local live cards of the same provider by identity_hash!
+            if let Some(ih) = acc.identity_hash.as_deref().filter(|s| !s.is_empty()) {
+                if cards.iter().any(|c| {
+                    c.provider == provider
+                        && c.source != "cockpit-cache"
+                        && c.identity_hash
+                            .as_deref()
+                            .is_some_and(|ch| ch.eq_ignore_ascii_case(ih))
+                }) {
+                    continue;
+                }
+            }
             let fresh = acc.quota_status == "available"
                 && acc
                     .sampled_at
@@ -1493,9 +2256,6 @@ fn merge_cockpit_cards(
                         let expired = w.resets_at.is_some_and(|r| r <= now);
                         QuotaWindow {
                             label: w.label.clone(),
-                            // If a short window (e.g. Gemini · 5h) already passed its reset timestamp,
-                            // preserve the window at 100% remaining (0% used) instead of dropping it
-                            // so dual concentric rings (7d outer + 5h inner) stay intact!
                             used_percent: if expired { Some(0.0) } else { w.used_percent },
                             resets_at: if expired { None } else { w.resets_at },
                             duration_seconds: infer_window_duration_secs(&w.label),
@@ -1522,6 +2282,8 @@ fn merge_cockpit_cards(
                 source: "cockpit-cache".into(),
                 windows,
                 balance_text: None,
+                credits_balance: None,
+                subscription_active_until: None,
                 reset_cards: None,
                 captured_at: acc.sampled_at,
                 attempted_at: acc.sampled_at,
@@ -1533,6 +2295,89 @@ fn merge_cockpit_cards(
 
 fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
     let mut out = Vec::new();
+    // 1) Official agy CLI v2 format: `command.data.groups[].buckets[]` (`window`, `remaining_fraction`, `reset_time`)
+    let groups = val
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .or_else(|| val.get("data").and_then(|d| d.get("groups")))
+        .or_else(|| val.get("groups"))
+        .and_then(|v| v.as_array());
+    if let Some(grp_arr) = groups {
+        for grp in grp_arr {
+            let gname = grp
+                .get("displayName")
+                .or_else(|| grp.get("display_name"))
+                .or_else(|| grp.get("label"))
+                .or_else(|| grp.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Group");
+            if let Some(buckets) = grp.get("buckets").and_then(|b| b.as_array()) {
+                for b in buckets {
+                    let wname = b
+                        .get("window")
+                        .or_else(|| b.get("label"))
+                        .or_else(|| b.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let rem_pct = b
+                        .get("remaining_fraction")
+                        .or_else(|| b.get("remainingFraction"))
+                        .and_then(|v| v.as_f64())
+                        .map(|f| if f <= 1.0 { f * 100.0 } else { f })
+                        .or_else(|| {
+                            b.get("remaining_percent")
+                                .or_else(|| b.get("remainingPercent"))
+                                .or_else(|| b.get("percentage"))
+                                .and_then(|v| v.as_f64())
+                        });
+                    let used = rem_pct
+                        .map(|r| (100.0 - r).clamp(0.0, 100.0))
+                        .or_else(|| {
+                            b.get("used_percent")
+                                .or_else(|| b.get("usedPercent"))
+                                .and_then(|v| v.as_f64())
+                                .map(|u| u.clamp(0.0, 100.0))
+                        });
+                    if used.is_some() {
+                        let wlow = wname.to_ascii_lowercase();
+                        let short_w = match wlow.as_str() {
+                            s if s.contains("5h") || s.contains("5_hour") || s.contains("five") => "5h",
+                            s if s.contains("7d") || s.contains("week") || s.contains("1w") => "7d",
+                            s if s.contains("24h") || s.contains("day") => "1d",
+                            other => other,
+                        };
+                        let label = if short_w.is_empty() {
+                            gname.to_string()
+                        } else {
+                            format!("{gname} · {short_w}")
+                        };
+                        out.push(QuotaWindow {
+                            duration_seconds: infer_window_duration_secs(&label),
+                            label,
+                            used_percent: used,
+                            resets_at: parse_ts(
+                                b.get("reset_time")
+                                    .or_else(|| b.get("resetTime"))
+                                    .or_else(|| b.get("resets_at"))
+                                    .or_else(|| b.get("resetsAt")),
+                            ),
+                            unlimited: false,
+                            previous_reset: None,
+                            pace_hint: None,
+                            pace: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        out.truncate(12);
+        return out;
+    }
+
+    // 2) Legacy flat `models` / `quotas` / `windows` array
     let arr = val
         .get("models")
         .or_else(|| val.get("quotas"))
@@ -1551,7 +2396,12 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
                 .get("remainingPercent")
                 .or_else(|| m.get("percentage"))
                 .or_else(|| m.get("remaining"))
-                .and_then(|v| v.as_f64());
+                .and_then(|v| v.as_f64())
+                .or_else(|| {
+                    m.get("remaining_fraction")
+                        .and_then(|v| v.as_f64())
+                        .map(|f| if f <= 1.0 { f * 100.0 } else { f })
+                });
             let used = rem
                 .map(|r| (100.0 - r).clamp(0.0, 100.0))
                 .or_else(|| m.get("usedPercent").and_then(|v| v.as_f64()));
@@ -1559,7 +2409,11 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
                 out.push(QuotaWindow {
                     label: name.to_string(),
                     used_percent: used,
-                    resets_at: parse_ts(m.get("resetTime").or_else(|| m.get("reset_time")).or_else(|| m.get("resetsAt"))),
+                    resets_at: parse_ts(
+                        m.get("resetTime")
+                            .or_else(|| m.get("reset_time"))
+                            .or_else(|| m.get("resetsAt")),
+                    ),
                     duration_seconds: infer_window_duration_secs(name),
                     unlimited: false,
                     previous_reset: None,
@@ -1569,13 +2423,63 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
             }
         }
     }
+    out.truncate(12);
+    out
+}
+
+fn parse_agy_usage_text_fallback(text: &str) -> Vec<QuotaWindow> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains('%') {
+            continue;
+        }
+        if let Some(pct_idx) = trimmed.find('%') {
+            let prefix = &trimmed[..pct_idx];
+            let num_str: String = prefix
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(pct) = num_str.parse::<f64>() {
+                let is_used = trimmed.to_ascii_lowercase().contains("used");
+                let used = if is_used {
+                    pct.clamp(0.0, 100.0)
+                } else {
+                    (100.0 - pct).clamp(0.0, 100.0)
+                };
+                let label = prefix
+                    .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ':' || c == ' ')
+                    .trim();
+                if !label.is_empty() && label.len() <= 48 {
+                    out.push(QuotaWindow {
+                        duration_seconds: infer_window_duration_secs(label),
+                        label: label.to_string(),
+                        used_percent: Some(used),
+                        resets_at: None,
+                        unlimited: false,
+                        previous_reset: None,
+                        pace_hint: None,
+                        pace: None,
+                    });
+                }
+            }
+        }
+    }
     out.truncate(8);
     out
 }
 
 fn clean_claude_plan(raw: &str) -> String {
     let l = raw.to_ascii_lowercase();
-    if l.contains("max") {
+    if l.contains("max_20x") || l.contains("max 20x") || l.contains("20x") {
+        "Max 20x".into()
+    } else if l.contains("max_5x") || l.contains("max 5x") || l.contains("5x") {
+        "Max 5x".into()
+    } else if l.contains("max") {
         "Max".into()
     } else if l.contains("pro") {
         "Pro".into()
@@ -1584,6 +2488,360 @@ fn clean_claude_plan(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+fn read_claude_config_email() -> Option<String> {
+    let p = user_home().join(".claude.json");
+    let raw = fs::read_to_string(p).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("oauthAccount")
+        .and_then(|a| a.get("emailAddress").or_else(|| a.get("email")))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn find_agy_executable() -> Option<PathBuf> {
+    let direct = appdata_local().join("agy").join("bin").join("agy.exe");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let home_bin = user_home().join(".agy").join("bin").join("agy.exe");
+    if home_bin.is_file() {
+        return Some(home_bin);
+    }
+    find_executable("agy.exe")
+}
+
+fn find_grok_executable(grok_dir: &Path) -> Option<PathBuf> {
+    let direct = grok_dir.join("bin").join("grok.exe");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    find_executable("grok.exe")
+}
+
+fn read_grok_cached_plan(grok_dir: &Path) -> Option<String> {
+    for name in ["settings_cache.json", "settings.json"] {
+        if let Ok(raw) = fs::read_to_string(grok_dir.join(name)) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(p) = find_string_recursive(&v, &["plan", "planName", "tier", "subscriptionTier"]) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_grok_auth_token(auth_path: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    if let Ok(raw) = fs::read_to_string(auth_path) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let tok = find_string_recursive(&val, &["key", "access_token", "accessToken", "token"]);
+            let rt = find_string_recursive(&val, &["refresh_token", "refreshToken"]);
+            let sel = find_string_recursive(&val, &["email", "account", "user"]).or_else(|| {
+                val.as_object()
+                    .and_then(|m| {
+                        m.keys()
+                            .find(|k| !matches!(k.as_str(), "key" | "access_token" | "refresh_token" | "token"))
+                            .cloned()
+                    })
+            });
+            if tok.is_some() {
+                return (tok, rt, sel);
+            }
+        }
+    }
+    let env_tok = std::env::var("GROK_OAUTH_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    (env_tok, None, None)
+}
+
+async fn refresh_grok_token(
+    client: &Client,
+    auth_path: &Path,
+    prev_tok: &str,
+    prev_refresh: &str,
+) -> Option<String> {
+    let Ok(_lock) = FileLock::acquire(auth_path, Duration::from_secs(5)) else {
+        return None;
+    };
+    let (disk_tok, _, _) = read_grok_auth_token(auth_path);
+    if let Some(dt) = disk_tok {
+        if dt != prev_tok {
+            return Some(dt);
+        }
+    }
+    let resp = client
+        .post("https://auth.x.ai/oauth2/token")
+        .header("Accept", "application/json")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", prev_refresh),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    let new_tok = body
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let new_rt = body
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Ok(raw) = fs::read_to_string(auth_path) {
+        if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
+            fn patch_obj(v: &mut Value, prev: &str, next: &str, next_rt: Option<&str>) -> bool {
+                if let Some(map) = v.as_object_mut() {
+                    for k in ["key", "access_token", "accessToken", "token"] {
+                        if map.get(k).and_then(|x| x.as_str()) == Some(prev) {
+                            map.insert(k.into(), Value::String(next.to_string()));
+                            if let Some(rt) = next_rt {
+                                let rk = if map.contains_key("refreshToken") {
+                                    "refreshToken"
+                                } else {
+                                    "refresh_token"
+                                };
+                                map.insert(rk.into(), Value::String(rt.to_string()));
+                            }
+                            return true;
+                        }
+                    }
+                    for val in map.values_mut() {
+                        if patch_obj(val, prev, next, next_rt) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            if patch_obj(&mut root, prev_tok, &new_tok, new_rt) {
+                if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+                    let _ = atomic_write_unlocked(auth_path, &bytes);
+                }
+            }
+        }
+    }
+    Some(new_tok)
+}
+
+fn parse_grok_billing_card(
+    body: &Value,
+    local_selector: Option<String>,
+    fallback_plan: Option<String>,
+    now: DateTime<Utc>,
+) -> Option<QuotaCard> {
+    let root = body
+        .get("result")
+        .or_else(|| body.get("data"))
+        .unwrap_or(body);
+    let cfg = root.get("config").unwrap_or(root);
+    let period = root.get("currentPeriod").or_else(|| cfg.get("currentPeriod"));
+
+    let used_pct = root
+        .get("creditUsagePercent")
+        .or_else(|| root.get("weeklyLimitPercent"))
+        .or_else(|| root.get("usedPercent"))
+        .or_else(|| cfg.get("creditUsagePercent"))
+        .or_else(|| period.and_then(|p| p.get("creditUsagePercent")))
+        .and_then(|v| v.as_f64())
+        .map(|x| x.clamp(0.0, 100.0))
+        .or_else(|| {
+            // Compute from onDemandUsed / onDemandCap or productUsage if percentage absent
+            let used = root.get("onDemandUsed").or_else(|| period.and_then(|p| p.get("onDemandUsed"))).and_then(|v| v.as_f64())?;
+            let cap = root.get("onDemandCap").or_else(|| period.and_then(|p| p.get("onDemandCap"))).and_then(|v| v.as_f64()).filter(|&c| c > 0.0)?;
+            Some((used / cap * 100.0).clamp(0.0, 100.0))
+        });
+
+    let resets_at = parse_ts(
+        period
+            .and_then(|p| p.get("end").or_else(|| p.get("periodEnd")))
+            .or_else(|| root.get("billingPeriodEnd"))
+            .or_else(|| root.get("periodEnd"))
+            .or_else(|| root.get("resetsAt")),
+    );
+    let prepaid = root
+        .get("prepaidBalance")
+        .or_else(|| cfg.get("prepaidBalance"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let plan = root
+        .get("plan")
+        .or_else(|| root.get("planName"))
+        .or_else(|| cfg.get("plan"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or(fallback_plan);
+
+    if used_pct.is_none() && prepaid.is_none() {
+        return None;
+    }
+    let mut windows = Vec::new();
+    if used_pct.is_some() {
+        windows.push(QuotaWindow {
+            label: "7d".into(),
+            used_percent: used_pct,
+            resets_at,
+            duration_seconds: 7 * 86_400,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+        });
+    }
+    Some(QuotaCard {
+        key: "grok.local".into(),
+        provider: "grok".into(),
+        label: "Grok".into(),
+        badge: plan,
+        accent: "#94c5ff".into(),
+        active: true,
+        account_hint: local_selector.as_deref().map(mask_email).or(local_selector.clone()),
+        selector: local_selector.clone(),
+        identity_hash: hash_usage_identity(local_selector.as_deref()),
+        source: "api".into(),
+        windows,
+        balance_text: prepaid.map(|p| format!("${p:.2}")),
+        credits_balance: prepaid,
+        subscription_active_until: None,
+        reset_cards: None,
+        captured_at: Some(now),
+        attempted_at: Some(now),
+        error: None,
+    })
+}
+
+fn read_copilot_oauth_token() -> Option<String> {
+    let candidates = [
+        appdata_roaming().join("GitHub Copilot").join("hosts.json"),
+        appdata_local().join("github-copilot").join("hosts.json"),
+        user_home().join(".config").join("github-copilot").join("hosts.json"),
+        user_home().join(".config").join("github-copilot").join("apps.json"),
+    ];
+    for p in candidates {
+        if let Ok(raw) = fs::read_to_string(p) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(tok) = find_string_recursive(&v, &["oauth_token", "token"]) {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_provider_api_key(paths: &AppPaths, provider: &str, env_var: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(env_var) {
+        if !v.trim().is_empty() {
+            return Some(v.trim().to_string());
+        }
+    }
+    let acc_p = paths
+        .data_dir
+        .join("providers")
+        .join(provider)
+        .join("accounts.json");
+    if let Ok(raw) = fs::read_to_string(acc_p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(k) = find_string_recursive(&v, &["apiKey", "api_key", "key", "token"]) {
+                return Some(k);
+            }
+        }
+    }
+    if provider == "opencode" {
+        let oc_p = user_home()
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("auth.json");
+        if let Ok(raw) = fs::read_to_string(oc_p) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(k) = find_string_recursive(&v, &["key", "apiKey", "access_token"]) {
+                    return Some(k);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_xai_credentials(paths: &AppPaths) -> Option<(String, String)> {
+    let env_k = std::env::var("XAI_MANAGEMENT_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_t = std::env::var("XAI_TEAM_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let (Some(k), Some(t)) = (env_k, env_t) {
+        return Some((k, t));
+    }
+    let acc_p = paths.data_dir.join("providers").join("xai").join("accounts.json");
+    let raw = fs::read_to_string(acc_p).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let k = find_string_recursive(&v, &["managementApiKey", "apiKey", "api_key", "key"])?;
+    let t = find_string_recursive(&v, &["teamId", "team_id"])?;
+    Some((k, t))
+}
+
+fn resolve_deepseek_api_key(paths: &AppPaths) -> Option<String> {
+    // 1) Resolve via $DSH_HOME / ~/.dsh (settings.yaml -> apiKeyEnv -> .credentials.yaml -> .env)
+    let dsh_home = std::env::var("DSH_HOME")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| user_home().join(".dsh"));
+    let mut env_name = "DEEPSEEK_API_KEY".to_string();
+    if let Ok(settings_yaml) = fs::read_to_string(dsh_home.join("settings.yaml")) {
+        for line in settings_yaml.lines() {
+            if let Some(rest) = line.trim().strip_prefix("apiKeyEnv:") {
+                let candidate = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                if !candidate.is_empty() {
+                    env_name = candidate.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    if let Ok(v) = std::env::var(&env_name) {
+        if !v.trim().is_empty() {
+            return Some(v.trim().to_string());
+        }
+    }
+    for fname in [".credentials.yaml", ".env"] {
+        if let Ok(raw) = fs::read_to_string(dsh_home.join(fname)) {
+            for line in raw.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    continue;
+                }
+                let sep = if fname.ends_with(".yaml") { ':' } else { '=' };
+                if let Some((k, val)) = t.split_once(sep) {
+                    let kt = k.trim();
+                    if kt == env_name || kt == "DEEPSEEK_API_KEY" || kt == "apiKey" {
+                        let cleaned = val.trim().trim_matches(|c| c == '"' || c == '\'');
+                        if !cleaned.is_empty() {
+                            return Some(cleaned.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2) Fallback to standard env var or ~/.zgstokenbar/providers/deepseek/accounts.json
+    read_provider_api_key(paths, "deepseek", "DEEPSEEK_API_KEY")
 }
 
 fn find_executable(name: &str) -> Option<PathBuf> {
@@ -1626,16 +2884,19 @@ fn enrich_cards_with_history_and_pace(paths: &AppPaths, cards: &mut [QuotaCard],
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
         .unwrap_or_default();
-    enrich_cards_with_map(cards, &reset_history, now);
+    let rate_hist = QuotaRateHistory::load(paths);
+    enrich_cards_with_map(cards, &reset_history, Some(&rate_hist), now);
 }
 
 fn enrich_cards_with_map(
     cards: &mut [QuotaCard],
     reset_history: &Map<String, Value>,
+    rate_history: Option<&QuotaRateHistory>,
     now: DateTime<Utc>,
 ) {
     for card in cards.iter_mut() {
         let sel = card.selector.as_deref().unwrap_or(&card.key);
+        let siblings = card.windows.clone();
         for w in &mut card.windows {
             if w.duration_seconds <= 0 {
                 w.duration_seconds = infer_window_duration_secs(&w.label);
@@ -1644,7 +2905,10 @@ fn enrich_cards_with_map(
                 let ticks = window_duration_ticks(&w.label, w.duration_seconds);
                 w.previous_reset = lookup_previous_reset(reset_history, sel, &w.label, ticks);
             }
-            let pace = compute_pace_info(w, now);
+            let samples = rate_history
+                .map(|rh| rh.samples_for(&card.key, &w.label))
+                .unwrap_or(&[]);
+            let pace = compute_pace_info_with_context(w, samples, &siblings, now);
             w.pace_hint = pace.as_ref().map(|p| p.label_zh.clone());
             w.pace = pace;
         }
@@ -1697,7 +2961,7 @@ fn infer_window_duration_secs(label: &str) -> i64 {
 
 #[cfg(test)]
 fn compute_pace_hint(w: &QuotaWindow, now: DateTime<Utc>) -> Option<String> {
-    compute_pace_info(w, now).map(|p| p.label_zh)
+    compute_pace_info_with_context(w, &[], &[], now).map(|p| p.label_zh)
 }
 
 /// Build per-provider account count summary matching `window inspect --json` `dockAccountCounts`.
@@ -1711,6 +2975,10 @@ pub fn dock_account_counts(cards: &[QuotaCard]) -> BTreeMap<String, usize> {
             "grok" => "zgstokenbar.provider.grok-local",
             "copilot" => "zgstokenbar.provider.copilot-local",
             "cursor" => "zgstokenbar.provider.cursor-local",
+            "opencode" => "zgstokenbar.provider.opencode",
+            "xai" => "zgstokenbar.provider.xai",
+            "openrouter" => "zgstokenbar.provider.openrouter",
+            "deepseek" => "zgstokenbar.provider.deepseek",
             other => other,
         };
         *counts.entry(key.to_string()).or_default() += 1;
@@ -1738,6 +3006,8 @@ mod tests {
             source: "cockpit-cache".into(),
             windows: Vec::new(),
             balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
             reset_cards: None,
             captured_at: None,
             attempted_at: None,
@@ -1747,6 +3017,39 @@ mod tests {
             card.dock_item_id(),
             "zgstokenbar.provider.grok-local:account:1751cf90c6faf7bf"
         );
+
+        // Verify AGY groups[].buckets[] parser & Grok credits parser
+        let agy_json = serde_json::json!({
+            "command": {
+                "data": {
+                    "groups": [{
+                        "displayName": "Argon",
+                        "buckets": [
+                            { "window": "5h", "remaining_fraction": 0.72 },
+                            { "window": "7d", "remaining_fraction": 0.88 }
+                        ]
+                    }]
+                }
+            }
+        });
+        let agy_wins = parse_agy_usage_windows(&agy_json);
+        assert_eq!(agy_wins.len(), 2);
+        assert_eq!(agy_wins[0].label, "Argon · 5h");
+        assert!((agy_wins[0].remaining_percent().unwrap() - 72.0).abs() < 0.01);
+
+        let grok_json = serde_json::json!({
+            "result": {
+                "creditUsagePercent": 38.5,
+                "prepaidBalance": 24.5,
+                "currentPeriod": { "end": "2026-12-31T00:00:00Z" }
+            }
+        });
+        let grok_card =
+            parse_grok_billing_card(&grok_json, Some("u@example.com".into()), Some("SuperGrok".into()), Utc::now())
+                .unwrap();
+        assert_eq!(grok_card.badge.as_deref(), Some("SuperGrok"));
+        assert!((grok_card.windows[0].used_percent.unwrap() - 38.5).abs() < 0.01);
+        assert_eq!(grok_card.balance_text.as_deref(), Some("$24.50"));
     }
 
     #[test]
@@ -1786,6 +3089,8 @@ mod tests {
                 },
             ],
             balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),

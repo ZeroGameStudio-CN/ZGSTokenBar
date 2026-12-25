@@ -234,20 +234,59 @@ pub fn resolve_verify_history_scope(
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct RouterHistoryMeta {
+    #[serde(default)]
+    pub overlap_saved_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_ready_to_dispatch_seconds: Option<f64>,
+    #[serde(default)]
+    pub groups: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct RouterOverview {
     pub available: bool,
+    #[serde(default)]
+    pub stale: bool,
     pub instance_id: String,
     pub observed_at: Option<DateTime<Utc>>,
-    pub state: String, // "running" | "queued" | "idle" | "unavailable"
+    pub state: String, // "running" | "queued" | "cleanup" | "idle" | "unavailable"
+    #[serde(default)]
+    pub attention: bool,
     pub queued_count: i64,
     pub verify_queued_count: i64,
     pub running_count: i64,
     pub projects: Vec<Value>,
     pub active_views: Vec<Value>,
+    #[serde(default)]
+    pub direct_queued: Vec<Value>,
     pub verify_overview: Option<Value>,
     #[serde(default)]
     pub history_days: Vec<RouterDayBucket>,
     pub error: Option<String>,
+}
+
+/// Extract active direct-core request metadata from an `api/view?project=<key>` payload.
+/// Live Direct Core places active job fields (`requestId`, `task`, `headline`, `startedAt`, `editorWindow`)
+/// at the top level of the view object, while older versions nested them under `current`.
+pub fn direct_view_active_request(view: &Value) -> Option<&Value> {
+    if let Some(cur) = view.get("current").filter(|c| c.is_object()) {
+        return Some(cur);
+    }
+    let has_req = view
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_busy_state = view
+        .get("state")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| matches!(s, "running" | "busy" | "cleanup" | "stopping"));
+    if has_req || has_busy_state {
+        Some(view)
+    } else {
+        None
+    }
 }
 
 impl Default for RouterClient {
@@ -316,12 +355,31 @@ impl RouterClient {
         offset: usize,
         limit: usize,
     ) -> Result<Value, String> {
+        self.read_verify_history_filtered(scope, day, "all", "all", query, offset, limit)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_verify_history_filtered(
+        &self,
+        scope: &str,
+        day: &str,
+        category: &str,
+        outcome: &str,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, String> {
         let norm_scope = if scope.trim().is_empty() { "all" } else { scope.trim() };
         let norm_day = if day.trim().is_empty() { "all" } else { day.trim() };
+        let norm_cat = if category.trim().is_empty() { "all" } else { category.trim() };
+        let norm_out = if outcome.trim().is_empty() { "all" } else { outcome.trim() };
         let route = format!(
-            "api/verify/history?scope={}&day={}&query={}&offset={offset}&limit={}",
+            "api/verify/history?scope={}&day={}&category={}&outcome={}&query={}&offset={offset}&limit={}",
             url_encode(norm_scope),
             url_encode(norm_day),
+            url_encode(norm_cat),
+            url_encode(norm_out),
             url_encode(query),
             limit.clamp(1, 100)
         );
@@ -350,10 +408,29 @@ impl RouterClient {
         offset: usize,
         limit: usize,
     ) -> Result<Value, String> {
+        self.read_project_history_filtered(project_key, day, "all", "all", query, offset, limit)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_project_history_filtered(
+        &self,
+        project_key: &str,
+        day: &str,
+        category: &str,
+        outcome: &str,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Value, String> {
         let norm_day = if day.trim().is_empty() { "all" } else { day.trim() };
+        let norm_cat = if category.trim().is_empty() { "all" } else { category.trim() };
+        let norm_out = if outcome.trim().is_empty() { "all" } else { outcome.trim() };
         let route = format!(
-            "api/history?project={}&category=all&outcome=all&day={}&query={}&offset={offset}&limit={}&slot_details=true",
+            "api/history?project={}&category={}&outcome={}&day={}&query={}&offset={offset}&limit={}&slot_details=true",
             url_encode(project_key),
+            url_encode(norm_cat),
+            url_encode(norm_out),
             url_encode(norm_day),
             url_encode(query),
             limit.clamp(1, 100)
@@ -398,16 +475,21 @@ impl RouterClient {
         merge_history_days(&sources)
     }
 
-    /// Fetch scoped history items + merged per-day duration buckets for a selected project/slot.
-    pub async fn fetch_scoped_history(
+    /// Fetch scoped history items + merged per-day duration buckets + parallel-overlap/group metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_scoped_history_filtered(
         &self,
         projects: &[Value],
         supports_verify: bool,
         project_key: &str,
         slot_id: Option<&str>,
         day: &str,
+        category: &str,
+        outcome: &str,
+        query: &str,
+        offset: usize,
         limit: usize,
-    ) -> (Vec<Value>, usize, Vec<RouterDayBucket>) {
+    ) -> (Vec<Value>, usize, Vec<RouterDayBucket>, RouterHistoryMeta) {
         let norm_day = if day.trim().is_empty() { "all" } else { day.trim() };
         let has_slot = slot_id.is_some_and(|s| !s.trim().is_empty());
         let is_all_proj = project_key.is_empty() || project_key.eq_ignore_ascii_case("all");
@@ -415,18 +497,34 @@ impl RouterClient {
 
         let verify_fut = async {
             if supports_verify {
-                self.read_verify_history(&verify_scope, norm_day, "", 0, limit)
-                    .await
-                    .ok()
+                self.read_verify_history_filtered(
+                    &verify_scope,
+                    norm_day,
+                    category,
+                    outcome,
+                    query,
+                    offset,
+                    limit,
+                )
+                .await
+                .ok()
             } else {
                 None
             }
         };
         let direct_fut = async {
             if !has_slot && !is_all_proj {
-                self.read_project_history(project_key, norm_day, "", 0, limit)
-                    .await
-                    .ok()
+                self.read_project_history_filtered(
+                    project_key,
+                    norm_day,
+                    category,
+                    outcome,
+                    query,
+                    offset,
+                    limit,
+                )
+                .await
+                .ok()
             } else {
                 None
             }
@@ -436,8 +534,35 @@ impl RouterClient {
         let mut sources: Vec<Vec<RouterDayBucket>> = Vec::new();
         let mut items: Vec<Value> = Vec::new();
         let mut total = 0usize;
+        let mut meta = RouterHistoryMeta::default();
+
+        let mut collect_meta = |v: &Value| {
+            let sum = v.get("summary").unwrap_or(v);
+            if let Some(ov) = sum
+                .get("parallelSavedSeconds")
+                .or_else(|| sum.get("overlapSavedSeconds"))
+                .or_else(|| sum.get("savedSeconds"))
+                .and_then(|x| x.as_f64())
+                .filter(|f| f.is_finite() && *f > 0.0)
+            {
+                meta.overlap_saved_seconds += ov;
+            }
+            if meta.avg_ready_to_dispatch_seconds.is_none() {
+                meta.avg_ready_to_dispatch_seconds = sum
+                    .get("avgReadyToDispatchSeconds")
+                    .or_else(|| sum.get("readyToDispatchAvgSeconds"))
+                    .and_then(|x| x.as_f64())
+                    .filter(|f| f.is_finite() && *f >= 0.0);
+            }
+            if meta.groups.is_empty() {
+                if let Some(arr) = v.get("groups").and_then(|g| g.as_array()) {
+                    meta.groups = arr.clone();
+                }
+            }
+        };
 
         if let Some(ref v) = verify_val {
+            collect_meta(v);
             let d = parse_history_days(v);
             if !d.is_empty() {
                 sources.push(d);
@@ -452,6 +577,7 @@ impl RouterClient {
                 .unwrap_or(0);
         }
         if let Some(ref d_val) = direct_val {
+            collect_meta(d_val);
             let d = parse_history_days(d_val);
             if !d.is_empty() {
                 sources.push(d);
@@ -470,11 +596,56 @@ impl RouterClient {
                 .unwrap_or(0);
         }
 
-        // If viewing global "all" without slot filter, also include direct days for full parity.
+        // If viewing global "all" without slot filter, also include Direct Core project history items & days!
         if !has_slot && is_all_proj {
-            let direct_days = self.fetch_all_history_days(projects, false).await;
-            if !direct_days.is_empty() {
-                sources.push(direct_days);
+            let recorded_projs: Vec<(String, String)> = projects
+                .iter()
+                .filter(|p| p.get("recorded").and_then(|v| v.as_i64()).unwrap_or(0) > 0)
+                .filter_map(|p| {
+                    let k = p.get("key").and_then(|v| v.as_str())?;
+                    let name = p
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(k)
+                        .to_string();
+                    Some((k.to_string(), name))
+                })
+                .take(8)
+                .collect();
+            let direct_limit = if offset == 0 { limit.min(25) } else { 1 };
+            for (pk, pname) in recorded_projs {
+                if let Ok(dv) = self
+                    .read_project_history_filtered(&pk, norm_day, category, outcome, query, 0, direct_limit)
+                    .await
+                {
+                    let d = parse_history_days(&dv);
+                    if !d.is_empty() {
+                        sources.push(d);
+                    }
+                    if offset == 0 {
+                        if let Some(arr) = dv
+                            .get("items")
+                            .or_else(|| dv.get("records"))
+                            .and_then(|x| x.as_array())
+                        {
+                            for it in arr {
+                                let mut obj = it.clone();
+                                if let Some(m) = obj.as_object_mut() {
+                                    m.entry("projectKey")
+                                        .or_insert_with(|| Value::String(pk.clone()));
+                                    m.entry("projectName")
+                                        .or_insert_with(|| Value::String(pname.clone()));
+                                }
+                                items.push(obj);
+                            }
+                        }
+                    }
+                    total += dv
+                        .get("total")
+                        .and_then(|x| x.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(0);
+                }
             }
         }
 
@@ -492,7 +663,33 @@ impl RouterClient {
         items.truncate(limit);
         let merged_days = merge_history_days(&sources);
         let final_total = total.max(items.len());
-        (items, final_total, merged_days)
+        (items, final_total, merged_days, meta)
+    }
+
+    pub async fn fetch_scoped_history(
+        &self,
+        projects: &[Value],
+        supports_verify: bool,
+        project_key: &str,
+        slot_id: Option<&str>,
+        day: &str,
+        limit: usize,
+    ) -> (Vec<Value>, usize, Vec<RouterDayBucket>) {
+        let (items, total, days, _) = self
+            .fetch_scoped_history_filtered(
+                projects,
+                supports_verify,
+                project_key,
+                slot_id,
+                day,
+                "all",
+                "all",
+                "",
+                0,
+                limit,
+            )
+            .await;
+        (items, total, days)
     }
 
     pub async fn export_csv(&self, project_key: &str) -> Result<String, String> {
@@ -607,13 +804,62 @@ impl RouterClient {
             .collect();
 
         let mut active_views = Vec::new();
+        let mut direct_queued = Vec::new();
         let mut editor_queued = 0i64;
         let mut running_count = 0i64;
         for key in active_keys {
-            if let Ok(view) = self.get_json(&format!("api/view?project={key}")).await {
-                editor_queued += view.get("queuedCount").and_then(|v| v.as_i64()).unwrap_or(0);
-                if view.get("current").is_some_and(|c| !c.is_null()) {
+            if let Ok(mut view) = self.get_json(&format!("api/view?project={key}")).await {
+                if let Some(obj) = view.as_object_mut() {
+                    obj.entry("projectKey")
+                        .or_insert_with(|| Value::String(key.clone()));
+                    if !obj.contains_key("projectName") {
+                        if let Some(pname) = projects
+                            .iter()
+                            .find(|p| p.get("key").and_then(|v| v.as_str()) == Some(key.as_str()))
+                            .and_then(|p| p.get("name").and_then(|v| v.as_str()))
+                        {
+                            obj.insert("projectName".into(), Value::String(pname.to_string()));
+                        }
+                    }
+                }
+                let qcnt = view.get("queuedCount").and_then(|v| v.as_i64()).unwrap_or(0);
+                editor_queued += qcnt;
+                if direct_view_active_request(&view).is_some() {
                     running_count += 1;
+                }
+                if qcnt > 0 {
+                    if let Ok(qres) = self.read_project_queue(&key, 0, 40).await {
+                        let qver = qres
+                            .get("queueVersion")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        let pname = view
+                            .get("projectName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&key)
+                            .to_string();
+                        if let Some(arr) = qres
+                            .get("items")
+                            .or_else(|| qres.get("queue"))
+                            .and_then(|v| v.as_array())
+                        {
+                            for it in arr {
+                                let mut row = it.clone();
+                                if let Some(m) = row.as_object_mut() {
+                                    m.insert("directQueue".into(), Value::Bool(true));
+                                    m.entry("projectKey")
+                                        .or_insert_with(|| Value::String(key.clone()));
+                                    m.entry("projectName")
+                                        .or_insert_with(|| Value::String(pname.clone()));
+                                    if let Some(qv) = &qver {
+                                        m.entry("queueVersion")
+                                            .or_insert_with(|| Value::String(qv.clone()));
+                                    }
+                                }
+                                direct_queued.push(row);
+                            }
+                        }
+                    }
                 }
                 active_views.push(view);
             }
@@ -631,27 +877,46 @@ impl RouterClient {
             .and_then(|a| a.as_array())
             .map(|arr| arr.len() as i64)
             .unwrap_or(0);
+        let mut verify_cleanup_slots = 0i64;
+        let mut verify_attention_slots = 0i64;
         let verify_running_slots = verify_res
             .as_ref()
             .and_then(|v| v.get("slots"))
             .and_then(|s| s.as_array())
             .map(|arr| {
-                arr.iter()
-                    .filter(|s| {
-                        matches!(
-                            s.get("state").and_then(|x| x.as_str()),
-                            Some("running" | "busy" | "verifying" | "cleanup" | "leased")
-                        )
-                    })
-                    .count() as i64
+                let mut busy = 0i64;
+                for s in arr {
+                    match s.get("state").and_then(|x| x.as_str()) {
+                        Some("running" | "busy" | "verifying" | "leased") => busy += 1,
+                        Some("cleanup" | "reclaiming") => verify_cleanup_slots += 1,
+                        Some("dirty_blocked" | "offline") => verify_attention_slots += 1,
+                        _ => {}
+                    }
+                }
+                busy
             })
             .unwrap_or(0);
+        let blocked_cnt = verify_res
+            .as_ref()
+            .and_then(|v| v.get("counts"))
+            .and_then(|c| c.get("blockedSlots"))
+            .and_then(|q| q.as_i64())
+            .unwrap_or(0);
+        let primary_alerts = verify_res
+            .as_ref()
+            .and_then(|v| v.get("counts"))
+            .and_then(|c| c.get("primaryAlerts"))
+            .and_then(|q| q.as_i64())
+            .unwrap_or(0);
+        let attention = verify_attention_slots > 0 || blocked_cnt > 0 || primary_alerts > 0;
         let verify_running = verify_active.max(verify_running_slots);
 
         let total_queued = editor_queued + verify_queued;
         let total_running = running_count + verify_running;
         let state = if total_running > 0 {
             "running"
+        } else if verify_cleanup_slots > 0 {
+            "cleanup"
         } else if total_queued > 0 {
             "queued"
         } else {
@@ -660,14 +925,17 @@ impl RouterClient {
 
         RouterOverview {
             available: true,
+            stale: false,
             instance_id,
             observed_at: Some(Utc::now()),
             state: state.into(),
+            attention,
             queued_count: total_queued,
             verify_queued_count: verify_queued,
             running_count: total_running,
             projects,
             active_views,
+            direct_queued,
             verify_overview: verify_res,
             history_days: Vec::new(),
             error: None,
@@ -812,5 +1080,36 @@ mod tests {
             resolve_verify_history_scope(&projects, "k_primary", None),
             "primary:D:/unity/projects/POB"
         );
+    }
+
+    #[test]
+    fn direct_view_active_request_supports_top_level_and_nested_current() {
+        let top = json!({
+            "requestId": "req-top-1",
+            "toolName": "refresh_assets",
+            "projectKey": "pob"
+        });
+        assert_eq!(
+            direct_view_active_request(&top)
+                .and_then(|v| v.get("requestId"))
+                .and_then(|v| v.as_str()),
+            Some("req-top-1")
+        );
+
+        let nested = json!({
+            "current": {
+                "requestId": "req-nested-2",
+                "toolName": "run_tests"
+            }
+        });
+        assert_eq!(
+            direct_view_active_request(&nested)
+                .and_then(|v| v.get("requestId"))
+                .and_then(|v| v.as_str()),
+            Some("req-nested-2")
+        );
+
+        let idle = json!({ "queuedCount": 0, "current": null });
+        assert!(direct_view_active_request(&idle).is_none());
     }
 }

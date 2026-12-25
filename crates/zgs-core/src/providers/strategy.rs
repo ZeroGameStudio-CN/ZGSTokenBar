@@ -1,16 +1,18 @@
 use std::collections::HashMap;
+use std::fs;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::paths::{AppPaths, atomic_write_locked};
 use crate::providers::{PreviousResetInfo, QuotaCard, QuotaWindow};
 use crate::scanner::parse_ts;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PaceInfo {
-    /// "safe" | "warning" | "exhausted"
+    /// "safe" | "warning" | "exhausted" | "weekly_blocked"
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub projected_remaining_percent: Option<f64>,
@@ -18,6 +20,148 @@ pub struct PaceInfo {
     pub hours_to_empty: Option<f64>,
     pub label_zh: String,
     pub label_en: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaRateSample {
+    pub captured_at: DateTime<Utc>,
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaRateHistory {
+    #[serde(default)]
+    pub series: HashMap<String, Vec<QuotaRateSample>>,
+}
+
+impl QuotaRateHistory {
+    pub fn load(paths: &AppPaths) -> Self {
+        let p = paths.data_dir.join("quota-rate-history.json");
+        fs::read_to_string(p)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, paths: &AppPaths) {
+        let p = paths.data_dir.join("quota-rate-history.json");
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = atomic_write_locked(&p, &bytes);
+        }
+    }
+
+    pub fn record(&mut self, cards: &[QuotaCard], now: DateTime<Utc>) {
+        let cutoff = now - Duration::hours(26);
+        for card in cards {
+            if card.error.is_some() {
+                continue;
+            }
+            for w in &card.windows {
+                if w.unlimited {
+                    continue;
+                }
+                let Some(used) = w.used_percent else {
+                    continue;
+                };
+                let key = format!("{}\0{}", card.key, w.label);
+                let vec = self.series.entry(key).or_default();
+                vec.retain(|s| s.captured_at >= cutoff);
+                let should_push = vec.last().is_none_or(|last| {
+                    (now - last.captured_at).num_seconds() >= 120
+                        || (last.used_percent - used).abs() >= 0.5
+                });
+                if should_push {
+                    vec.push(QuotaRateSample {
+                        captured_at: now,
+                        used_percent: used,
+                        resets_at: w.resets_at,
+                    });
+                    if vec.len() > 120 {
+                        let excess = vec.len() - 120;
+                        vec.drain(0..excess);
+                    }
+                }
+            }
+        }
+        self.series.retain(|_, v| !v.is_empty());
+    }
+
+    pub fn samples_for(&self, card_key: &str, label: &str) -> &[QuotaRateSample] {
+        let key = format!("{card_key}\0{label}");
+        self.series.get(&key).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+}
+
+/// Stabilizes transient >=10% downward remaining jumps (e.g. partial API glitches) by holding
+/// the previous stable reading until a second consecutive sample confirms the drop.
+#[derive(Debug, Default)]
+pub struct QuotaSnapshotStabilizer {
+    state: HashMap<String, (f64, Option<DateTime<Utc>>, Option<f64>)>,
+}
+
+impl QuotaSnapshotStabilizer {
+    pub fn stabilize(&mut self, cards: &mut [QuotaCard], now: DateTime<Utc>) {
+        for card in cards.iter_mut() {
+            if card.error.is_some() {
+                continue;
+            }
+            for w in &mut card.windows {
+                if w.unlimited {
+                    continue;
+                }
+                let Some(new_used) = w.used_percent else {
+                    continue;
+                };
+                let key = format!("{}\0{}", card.key, w.label);
+                let far_from_reset = w
+                    .resets_at
+                    .is_none_or(|r| r > now + Duration::minutes(2));
+                match self.state.get_mut(&key) {
+                    None => {
+                        self.state.insert(key, (new_used, w.resets_at, None));
+                    }
+                    Some((prev_used, prev_reset, pending_drop)) => {
+                        let cycle_changed = match (*prev_reset, w.resets_at) {
+                            (Some(pr), Some(nr)) => (nr - pr).num_minutes().abs() >= 20,
+                            _ => false,
+                        };
+                        if cycle_changed {
+                            *prev_used = new_used;
+                            *prev_reset = w.resets_at;
+                            *pending_drop = None;
+                            continue;
+                        }
+                        let jump = new_used - *prev_used;
+                        if jump >= 10.0 && far_from_reset {
+                            if let Some(pend) = *pending_drop {
+                                if (new_used - pend).abs() <= 5.0 || new_used >= pend {
+                                    // Confirmed on second consecutive sample!
+                                    *prev_used = new_used;
+                                    *prev_reset = w.resets_at;
+                                    *pending_drop = None;
+                                } else {
+                                    *pending_drop = Some(new_used);
+                                    w.used_percent = Some(*prev_used);
+                                }
+                            } else {
+                                // First suspicious >=10% drop: hold previous stable value until confirmed
+                                *pending_drop = Some(new_used);
+                                w.used_percent = Some(*prev_used);
+                            }
+                        } else {
+                            *prev_used = new_used;
+                            *prev_reset = w.resets_at;
+                            *pending_drop = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,12 +204,42 @@ pub struct QuotaAlertEvent {
     pub warning: bool,
 }
 
-/// Compute structured bilingual pace forecast from elapsed cycle burn rate.
+/// Compute structured bilingual pace forecast from elapsed cycle burn rate + recent rate history,
+/// plus detect `weekly_blocked` (5h active while sibling 7d/1w window is 100% depleted).
 pub fn compute_pace_info(w: &QuotaWindow, now: DateTime<Utc>) -> Option<PaceInfo> {
+    compute_pace_info_with_context(w, &[], &[], now)
+}
+
+pub fn compute_pace_info_with_context(
+    w: &QuotaWindow,
+    samples: &[QuotaRateSample],
+    sibling_windows: &[QuotaWindow],
+    now: DateTime<Utc>,
+) -> Option<PaceInfo> {
     if w.unlimited {
         return None;
     }
     let used = w.used_percent?;
+    // Detect WeeklyBlocked: short window (<= 24h, e.g. 5h) still has remaining quota,
+    // but sibling weekly (7d/1w) window is exhausted!
+    if used < 99.5 && w.duration_seconds > 0 && w.duration_seconds <= 86_400 {
+        let weekly_exhausted = sibling_windows.iter().any(|sw| {
+            sw.label != w.label
+                && (sw.duration_seconds >= 5 * 86_400
+                    || sw.label.contains("7d")
+                    || sw.label.contains("1w"))
+                && sw.used_percent.is_some_and(|u| u >= 99.5)
+        });
+        if weekly_exhausted {
+            return Some(PaceInfo {
+                status: "weekly_blocked".into(),
+                projected_remaining_percent: Some(0.0),
+                hours_to_empty: Some(0.0),
+                label_zh: "周限额已耗尽 · 短窗受阻".into(),
+                label_en: "Weekly limit full · 5h blocked".into(),
+            });
+        }
+    }
     let resets_at = w.resets_at?;
     let dur = w.duration_seconds;
     if dur <= 0 || resets_at <= now {
@@ -85,7 +259,34 @@ pub fn compute_pace_info(w: &QuotaWindow, now: DateTime<Utc>) -> Option<PaceInfo
     if used < 1.0 || elapsed_secs < 300.0 {
         return None;
     }
-    let burn_per_sec = used / elapsed_secs;
+    let cycle_burn = used / elapsed_secs;
+    // Blend recent sample slope (within current cycle, >= 5m span) with cycle average for responsive forecasts
+    let recent_burn = {
+        let valid: Vec<&QuotaRateSample> = samples
+            .iter()
+            .filter(|s| {
+                s.resets_at
+                    .is_none_or(|sr| (sr - resets_at).num_minutes().abs() < 20)
+            })
+            .collect();
+        if valid.len() >= 2 {
+            let first = valid.first().unwrap();
+            let last = valid.last().unwrap();
+            let dt = (last.captured_at - first.captured_at).num_seconds() as f64;
+            let du = last.used_percent - first.used_percent;
+            if dt >= 300.0 && du > 0.1 {
+                Some(du / dt)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let burn_per_sec = match recent_burn {
+        Some(rb) => rb * 0.6 + cycle_burn * 0.4,
+        None => cycle_burn,
+    };
     let projected_total_used = used + burn_per_sec * rem_secs;
     if projected_total_used < 100.0 {
         let left_at_reset = (100.0 - projected_total_used).clamp(0.0, 99.0);
@@ -93,7 +294,7 @@ pub fn compute_pace_info(w: &QuotaWindow, now: DateTime<Utc>) -> Option<PaceInfo
             status: "safe".into(),
             projected_remaining_percent: Some(left_at_reset),
             hours_to_empty: None,
-            label_zh: format!("按均速重置时余 {:.0}%", left_at_reset),
+            label_zh: format!("按当前节奏重置时余 {:.0}%", left_at_reset),
             label_en: format!("~{:.0}% left at reset", left_at_reset),
         })
     } else {
@@ -102,12 +303,12 @@ pub fn compute_pace_info(w: &QuotaWindow, now: DateTime<Utc>) -> Option<PaceInfo
         let hrs = secs_to_empty / 3600.0;
         let (zh, en) = if hrs < 1.0 {
             let m = (secs_to_empty / 60.0).max(1.0);
-            (format!("按均速约 {:.0}m 耗尽", m), format!("~{:.0}m to empty", m))
+            (format!("按当前节奏约 {:.0}m 耗尽", m), format!("~{:.0}m to empty", m))
         } else if hrs < 48.0 {
-            (format!("按均速约 {:.1}h 耗尽", hrs), format!("~{:.1}h to empty", hrs))
+            (format!("按当前节奏约 {:.1}h 耗尽", hrs), format!("~{:.1}h to empty", hrs))
         } else {
             let d = hrs / 24.0;
-            (format!("按均速约 {:.1}d 耗尽", d), format!("~{:.1}d to empty", d))
+            (format!("按当前节奏约 {:.1}d 耗尽", d), format!("~{:.1}d to empty", d))
         };
         Some(PaceInfo {
             status: "warning".into(),
@@ -275,7 +476,17 @@ pub fn recommend_codex_accounts(cards: &[QuotaCard], now: DateTime<Utc>) -> Vec<
             _ => (None, None),
         };
 
-        let (state, reason_zh, reason_en) = if card.error.is_some() && card.windows.is_empty() {
+        let sub_expired = card
+            .subscription_active_until
+            .is_some_and(|exp| exp <= now);
+
+        let (state, reason_zh, reason_en) = if sub_expired {
+            (
+                "expired",
+                "订阅已到期 · 需续费或切换账号".into(),
+                "Subscription expired · renew or switch".into(),
+            )
+        } else if card.error.is_some() && card.windows.is_empty() {
             (
                 "refresh",
                 format!("额度待刷新（{}）", card.error.as_deref().unwrap_or("错误")),
@@ -447,12 +658,23 @@ impl QuotaMilestoneTracker {
                         } else if highest > *prev_m {
                             *prev_reset = w.resets_at;
                             *prev_m = highest;
-                            if enabled && highest >= 75 {
+                            if enabled && highest >= 25 {
                                 let rem = (100.0 - used).clamp(0.0, 100.0);
+                                let reset_sfx = w
+                                    .resets_at
+                                    .filter(|&r| r > Utc::now())
+                                    .map(|r| format!(" ({})", fmt_dur_short(r - Utc::now())))
+                                    .unwrap_or_default();
                                 let line = if zh {
-                                    format!("{} ({}) 已用 {}% · 剩余 {:.0}%", card.label, w.label, highest, rem)
+                                    format!(
+                                        "{} ({}) 已用 {}% · 剩余 {:.0}%{}",
+                                        card.label, w.label, highest, rem, reset_sfx
+                                    )
                                 } else {
-                                    format!("{} ({}) reached {}% used · {:.0}% left", card.label, w.label, highest, rem)
+                                    format!(
+                                        "{} ({}) reached {}% used · {:.0}% left{}",
+                                        card.label, w.label, highest, rem, reset_sfx
+                                    )
                                 };
                                 triggers.push((highest, line));
                             }
@@ -537,6 +759,8 @@ mod tests {
                 },
             ],
             balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -590,5 +814,35 @@ mod tests {
         assert!(alert.body.contains("90%"));
         // Same reading again -> deduplicated!
         assert!(tracker.evaluate(&[c2], true, true).is_none());
+    }
+
+    #[test]
+    fn stabilizer_holds_unconfirmed_drop_and_weekly_blocked_triggers() {
+        let now = Utc::now();
+        let mut stab = QuotaSnapshotStabilizer::default();
+        let mut c1 = vec![mk_codex_card("s1", 20.0, 30.0, now + Duration::days(3), now)];
+        stab.stabilize(&mut c1, now);
+        assert_eq!(c1[0].windows[0].used_percent, Some(20.0));
+
+        // Single 35% spike (+15% jump) is held at 20%
+        let mut c2 = vec![mk_codex_card("s1", 35.0, 30.0, now + Duration::days(3), now + Duration::minutes(1))];
+        stab.stabilize(&mut c2, now + Duration::minutes(1));
+        assert_eq!(c2[0].windows[0].used_percent, Some(20.0));
+
+        // Second consecutive reading confirms 35%
+        let mut c3 = vec![mk_codex_card("s1", 35.0, 30.0, now + Duration::days(3), now + Duration::minutes(2))];
+        stab.stabilize(&mut c3, now + Duration::minutes(2));
+        assert_eq!(c3[0].windows[0].used_percent, Some(35.0));
+
+        // WeeklyBlocked: 5h has 80% remaining while 7d is 100% used
+        let blocked_card = mk_codex_card("b1", 20.0, 100.0, now + Duration::days(2), now);
+        let pace = compute_pace_info_with_context(
+            &blocked_card.windows[0],
+            &[],
+            &blocked_card.windows,
+            now,
+        )
+        .unwrap();
+        assert_eq!(pace.status, "weekly_blocked");
     }
 }

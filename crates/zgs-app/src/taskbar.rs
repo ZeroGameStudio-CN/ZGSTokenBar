@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
-    ScreenToClient,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
@@ -13,7 +13,6 @@ use windows::Win32::UI::Accessibility::{
     UIA_ProcessIdPropertyId,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GA_PARENT, GW_HWNDNEXT, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE,
     GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindow,
@@ -58,6 +57,7 @@ pub struct TaskbarHostState {
     pub monitor_key: Option<String>,
     pub max_clear_logical_width: Option<i32>,
     pub last_bounds: UiBounds,
+    pub hung_ticks: u8,
     occupancy_cache: Option<OccupancyCache>,
 }
 
@@ -75,6 +75,7 @@ impl Default for TaskbarHostState {
             monitor_key: None,
             max_clear_logical_width: None,
             last_bounds: UiBounds::default(),
+            hung_ticks: 0,
             occupancy_cache: None,
         }
     }
@@ -122,6 +123,61 @@ fn monitor_rect_for_point(x: i32, y: i32) -> RECT {
 
 fn make_monitor_key(r: RECT) -> String {
     format!("{},{},{}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+/// Stable multi-monitor topology key combining sorted physical monitor bounds and session class (`console` / `rdp`).
+pub fn display_topology_key(remote_session: bool) -> String {
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> windows::core::BOOL {
+        let list = unsafe { &mut *(data.0 as *mut Vec<String>) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+            let r = mi.rcMonitor;
+            list.push(format!("{},{},{}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top));
+        }
+        windows::core::BOOL(1)
+    }
+
+    let mut rects: Vec<String> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM(&mut rects as *mut Vec<String> as isize),
+        );
+    }
+    rects.sort();
+    let cls = if remote_session { "rdp" } else { "console" };
+    format!("{cls}:{}", rects.join("|"))
+}
+
+/// Clamp floating dock coordinates into the nearest visible monitor work area so unplugging
+/// a secondary monitor or switching resolutions never strands the dock off-screen.
+pub fn clamp_floating_bounds(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+    unsafe {
+        let cx = x + width / 2;
+        let cy = y + height / 2;
+        let hmon = MonitorFromPoint(POINT { x: cx, y: cy }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let wa = mi.rcWork;
+            let max_x = (wa.right - width).max(wa.left);
+            let max_y = (wa.bottom - height).max(wa.top);
+            return (x.clamp(wa.left, max_x), y.clamp(wa.top, max_y));
+        }
+    }
+    (x, y)
 }
 
 /// Discover primary `Shell_TrayWnd` and all visible secondary monitor taskbars (`Shell_SecondaryTrayWnd`).
@@ -257,7 +313,16 @@ pub fn is_monitor_fullscreen(own_hwnd: HWND, monitor_rect: RECT) -> bool {
         let cls = String::from_utf16_lossy(&cls_buf[..len]);
         if matches!(
             cls.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+                | "MultitaskingViewFrame"
+                | "NotifyIconOverflowWindow"
+                | "TaskListThumbnailWnd"
+                | "Shell_InputSwitchTopLevelWindow"
         ) {
             return false;
         }
@@ -273,19 +338,10 @@ pub fn is_monitor_fullscreen(own_hwnd: HWND, monitor_rect: RECT) -> bool {
         if GetWindowRect(fg, &mut fg_rc).is_err() {
             return false;
         }
-        let covers_monitor = fg_rc.left <= monitor_rect.left
+        fg_rc.left <= monitor_rect.left
             && fg_rc.top <= monitor_rect.top
             && fg_rc.right >= monitor_rect.right
-            && fg_rc.bottom >= monitor_rect.bottom;
-        if covers_monitor {
-            return true;
-        }
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                return true;
-            }
-        }
-        false
+            && fg_rc.bottom >= monitor_rect.bottom
     }
 }
 
@@ -557,15 +613,20 @@ pub fn sync_dock_window(
     }
 
     if !taskbar_docked {
-        let x = window_x.unwrap_or(120);
-        let y = window_y.unwrap_or(120);
-        let mon = monitor_rect_for_point(x, y);
+        let raw_x = window_x.unwrap_or(120);
+        let raw_y = window_y.unwrap_or(120);
         let dpi = window_dpi(dock_hwnd);
         state.dpi = dpi;
         state.max_clear_logical_width = None;
         let scale = dpi as f32 / 96.0;
         let phys_w = ((logical_width as f32) * scale).round() as i32;
         let phys_h = ((logical_height as f32) * scale).round() as i32;
+        let (x, y) = if is_dragging {
+            (raw_x, raw_y)
+        } else {
+            clamp_floating_bounds(raw_x, raw_y, phys_w, phys_h)
+        };
+        let mon = monitor_rect_for_point(x, y);
         let bounds = UiBounds {
             x,
             y,
@@ -661,9 +722,20 @@ pub fn sync_dock_window(
 
     let already_embedded =
         state.embedded && unsafe { GetAncestor(dock_hwnd, GA_PARENT) == tray };
+    if already_embedded && !skip_responsive_probe {
+        if unsafe { IsHungAppWindow(tray).as_bool() } {
+            state.hung_ticks = state.hung_ticks.saturating_add(1);
+        } else {
+            state.hung_ticks = 0;
+        }
+    } else if !already_embedded {
+        state.hung_ticks = 0;
+    }
+    let hung_detach = already_embedded && state.hung_ticks >= 2;
     let probe = !skip_responsive_probe && !already_embedded;
     let can_embed = want_embed
         && !state.remote_session
+        && !hung_detach
         && (!probe || is_taskbar_responsive(tray));
 
     state.dpi = dpi;

@@ -19,6 +19,9 @@ pub const MODULE_COPILOT: &str = "zgstokenbar.provider.copilot";
 pub const MODULE_CURSOR: &str = "zgstokenbar.provider.cursor";
 pub const MODULE_ROUTER: &str = "zgstokenbar.monitor.router";
 pub const MODULE_DEEPSEEK: &str = "zgstokenbar.provider.ai-gateway";
+pub const MODULE_OPENCODE: &str = "zgstokenbar.provider.opencode";
+pub const MODULE_XAI: &str = "zgstokenbar.provider.xai";
+pub const MODULE_OPENROUTER: &str = "zgstokenbar.provider.openrouter";
 
 pub const PROVIDER_CODEX: &str = "codex";
 pub const PROVIDER_AGY: &str = "agy";
@@ -34,6 +37,9 @@ pub const ALL_MODULES: &[(&str, &str, bool, bool)] = &[
     (MODULE_GROK, "Grok", true, false),
     (MODULE_COPILOT, "GitHub Copilot", false, false),
     (MODULE_CURSOR, "Cursor", false, false),
+    (MODULE_OPENCODE, "OpenCode", false, false),
+    (MODULE_XAI, "xAI", false, false),
+    (MODULE_OPENROUTER, "OpenRouter", false, false),
     (MODULE_ROUTER, "Router", false, false),
     (MODULE_DEEPSEEK, "DeepSeek Harness", false, false),
 ];
@@ -127,7 +133,7 @@ pub struct AppSettings {
     pub enabled_providers: Vec<String>,
     #[serde(default = "default_refresh_minutes")]
     pub refresh_minutes: i32,
-    #[serde(default, rename = "autoRefreshClaudeOAuth")]
+    #[serde(default = "default_true", rename = "autoRefreshClaudeOAuth")]
     pub auto_refresh_claude_oauth: bool,
     #[serde(default)]
     pub open_at_login: bool,
@@ -196,7 +202,7 @@ impl Default for AppSettings {
             plugin_enabled: BTreeMap::new(),
             enabled_providers: default_enabled_providers(),
             refresh_minutes: 5,
-            auto_refresh_claude_oauth: false,
+            auto_refresh_claude_oauth: true,
             open_at_login: false,
             enable_alerts: true,
             use_taskbar_rings: true,
@@ -240,7 +246,8 @@ impl AppSettings {
         let raw_val: Value =
             serde_json::from_str(&raw).map_err(|e| SettingsError::Invalid(e.to_string()))?;
         if let Some(ver) = raw_val.get("schemaVersion").and_then(|v| v.as_i64()) {
-            if ver > CURRENT_SCHEMA_VERSION as i64 {
+            // Accept transitional schemaVersion 3 (downgraded cleanly to 2 on save with .v3.bak).
+            if ver > 3 {
                 return Err(SettingsError::FutureSchema(ver as i32));
             }
         }
@@ -250,29 +257,47 @@ impl AppSettings {
         Ok(s)
     }
 
+    /// Load settings with corruption backup & transient-IO write protection:
+    /// - Valid file -> `(settings, false)`
+    /// - Corrupt JSON -> copies broken file to `settings.json.corrupt.bak` and returns `(default, true)`
+    /// - Transient I/O lock or future schema -> returns `(default, true)` so caller NEVER overwrites!
     pub fn load_or_default(paths: &AppPaths) -> (Self, bool) {
         match Self::load_checked(paths) {
             Ok(s) => (s, false),
+            Err(SettingsError::Invalid(_)) => {
+                let p = paths.settings_path();
+                if p.exists() {
+                    let bak = p.with_extension("json.corrupt.bak");
+                    if !bak.exists() {
+                        let _ = fs::copy(&p, &bak);
+                    }
+                }
+                (Self::default(), true)
+            }
             Err(_) => (Self::default(), paths.settings_path().exists()),
         }
     }
 
     pub fn save(&self, paths: &AppPaths) -> Result<(), SettingsError> {
-        // Never overwrite a future-schema file.
+        // Never overwrite a future-schema file (>3); preserve .v3.bak on schema 3 downgrade.
         if paths.settings_path().exists() {
             if let Ok(raw) = fs::read_to_string(paths.settings_path()) {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if v.get("schemaVersion").and_then(|x| x.as_i64()).unwrap_or(0)
-                        > CURRENT_SCHEMA_VERSION as i64
-                    {
-                        return Err(SettingsError::FutureSchema(
-                            v["schemaVersion"].as_i64().unwrap_or(999) as i32,
-                        ));
+                    let ver = v.get("schemaVersion").and_then(|x| x.as_i64()).unwrap_or(0);
+                    if ver > 3 {
+                        return Err(SettingsError::FutureSchema(ver as i32));
+                    }
+                    if ver == 3 {
+                        let bak = paths.settings_path().with_extension("json.v3.bak");
+                        if !bak.exists() {
+                            let _ = fs::write(&bak, raw.as_bytes());
+                        }
                     }
                 }
             }
         }
         let mut cloned = self.clone();
+        cloned.schema_version = CURRENT_SCHEMA_VERSION;
         cloned.normalize();
         let bytes = serde_json::to_vec_pretty(&cloned)
             .map_err(|e| SettingsError::Invalid(e.to_string()))?;
@@ -379,6 +404,9 @@ impl AppSettings {
             "grok" => self.is_module_enabled(MODULE_GROK, true),
             "copilot" => self.is_module_enabled(MODULE_COPILOT, false),
             "cursor" => self.is_module_enabled(MODULE_CURSOR, false),
+            "opencode" => self.is_module_enabled(MODULE_OPENCODE, false),
+            "xai" => self.is_module_enabled(MODULE_XAI, false),
+            "openrouter" => self.is_module_enabled(MODULE_OPENROUTER, false),
             "deepseek" => self.is_module_enabled(MODULE_DEEPSEEK, false),
             _ => true,
         }
@@ -472,7 +500,16 @@ impl AppSettings {
         };
         match id {
             MODULE_CLAUDE => set_prov(&mut self.enabled_providers, "claude", enabled),
-            MODULE_CODEX => set_prov(&mut self.enabled_providers, "codex", enabled),
+            MODULE_CODEX => {
+                set_prov(&mut self.enabled_providers, "codex", enabled);
+                if !enabled {
+                    self.plugin_enabled
+                        .insert(MODULE_CODEX_LOCAL.to_string(), false);
+                }
+            }
+            MODULE_DEEPSEEK => {
+                self.enable_ai_gateway_balance = enabled;
+            }
             _ => {}
         }
         self.plugin_enabled.insert(id.to_string(), enabled);
@@ -520,6 +557,16 @@ impl AppSettings {
             "usageBoardCollapsedLedgers": self.usage_board_collapsed_ledgers,
             "routerHistoryScope": self.router_history_scope,
             "refreshMinutes": self.refresh_minutes,
+            "locale": self.locale,
+            "backgroundPalette": self.background_palette,
+            "dockRingWindowMode": self.dock_ring_window_mode,
+            "dockRingProviderWindowModes": self.dock_ring_provider_window_modes,
+            "antigravityPrimaryGroup": self.antigravity_primary_group,
+            "openAtLogin": self.open_at_login,
+            "enableAlerts": self.enable_alerts,
+            "enableAnimations": self.enable_animations,
+            "embedInTaskbar": self.embed_in_taskbar,
+            "hiddenDockItems": self.hidden_dock_items,
         })
     }
 }
@@ -532,6 +579,9 @@ pub fn provider_module_id(provider: &str) -> &'static str {
         "grok" => MODULE_GROK,
         "copilot" => MODULE_COPILOT,
         "cursor" => MODULE_CURSOR,
+        "opencode" => MODULE_OPENCODE,
+        "xai" => MODULE_XAI,
+        "openrouter" => MODULE_OPENROUTER,
         "deepseek" => MODULE_DEEPSEEK,
         _ => "zgstokenbar.provider.other",
     }
@@ -614,7 +664,7 @@ pub fn canonical_ring_provider(provider: &str) -> &str {
 
 pub fn normalize_ring_window_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "smart" => "smart",
+        "smart" | "auto" => "smart",
         "5h" | "short" => "5h",
         "7d" | "1w" | "long" => "7d",
         _ => "",
@@ -667,10 +717,11 @@ pub fn parse_tiers(provider: &str, raw: &str) -> Result<Vec<String>, String> {
 }
 
 /// Apply or remove Windows CurrentUser Run registry entry for open-at-login.
+/// Uses `RegCreateKeyExW` so missing Run keys are created cleanly and reconciles exe paths on launch.
 pub fn apply_startup_registration(enabled: bool, exe_path: &Path) {
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-        RegOpenKeyExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
     };
     use windows::core::PCWSTR;
 
@@ -680,12 +731,16 @@ pub fn apply_startup_registration(enabled: bool, exe_path: &Path) {
     let name: Vec<u16> = "ZGSTokenBar\0".encode_utf16().collect();
     let mut hkey = HKEY::default();
     unsafe {
-        if RegOpenKeyExW(
+        if RegCreateKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey.as_ptr()),
             Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
+            None,
             &mut hkey,
+            None,
         )
         .is_err()
         {
