@@ -67,7 +67,7 @@ pub fn is_taskbar_responsive(tray: HWND) -> bool {
             WPARAM(0),
             LPARAM(0),
             SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
-            250,
+            120,
             Some(&mut res),
         ) != LRESULT(0)
     }
@@ -89,6 +89,7 @@ pub fn compute_dock_placement(
     logical_height: i32,
     want_embed: bool,
     custom_x: Option<i32>,
+    check_responsive: bool,
 ) -> Option<(HWND, UiBounds, u32, bool)> {
     let tray = find_primary_taskbar()?;
     let dpi = window_dpi(tray);
@@ -103,10 +104,11 @@ pub fn compute_dock_placement(
     if tb_w <= 100 || tb_h <= 24 {
         return None;
     }
-    let phys_h = (((logical_height as f32) * scale).round() as i32).min(tb_h - 4).max(24);
+    let phys_h = (((logical_height as f32) * scale).round() as i32)
+        .min(tb_h - 4)
+        .max(24);
     let y = tb_rect.top + (tb_h - phys_h) / 2;
 
-    // Locate TrayNotifyWnd (right system tray)
     let tray_notify_cls = wide("TrayNotifyWnd");
     let notify_rect = unsafe {
         FindWindowExW(Some(tray), None, PCWSTR(tray_notify_cls.as_ptr()), None)
@@ -141,11 +143,14 @@ pub fn compute_dock_placement(
         width: clamped_w,
         height: phys_h,
     };
-    let can_embed = want_embed && !is_remote_session() && is_taskbar_responsive(tray);
+    let can_embed = want_embed
+        && !is_remote_session()
+        && (!check_responsive || is_taskbar_responsive(tray));
     Some((tray, bounds, dpi, can_embed))
 }
 
 /// Synchronize dock window parenting & bounds into `Shell_TrayWnd` (or floating desktop overlay).
+/// Uses actual window DPI in floating mode so multi-monitor setups scale crisply.
 pub fn sync_dock_window(
     dock_hwnd: HWND,
     state: &mut TaskbarHostState,
@@ -155,10 +160,11 @@ pub fn sync_dock_window(
     want_embed: bool,
     window_x: Option<i32>,
     window_y: Option<i32>,
+    skip_responsive_probe: bool,
 ) {
     state.remote_session = is_remote_session();
     if !taskbar_docked {
-        let dpi = find_primary_taskbar().map(window_dpi).unwrap_or(state.dpi.max(96));
+        let dpi = window_dpi(dock_hwnd);
         state.dpi = dpi;
         let scale = dpi as f32 / 96.0;
         let phys_w = ((logical_width as f32) * scale).round() as i32;
@@ -174,19 +180,19 @@ pub fn sync_dock_window(
         }
         state.embedded = false;
         state.status = "floating".into();
-        if state.last_bounds.x != bounds.x
-            || state.last_bounds.y != bounds.y
-            || state.last_bounds.width != bounds.width
-            || state.last_bounds.height != bounds.height
-        {
+        if bounds_changed(state.last_bounds, bounds) {
             place_topmost(dock_hwnd, bounds);
         }
         state.last_bounds = bounds;
         return;
     }
 
+    let already_embedded =
+        state.embedded && unsafe { GetAncestor(dock_hwnd, GA_PARENT) == state.taskbar_hwnd };
+    let probe = !skip_responsive_probe && !already_embedded;
+
     let Some((tray, bounds, dpi, can_embed)) =
-        compute_dock_placement(logical_width, logical_height, want_embed, window_x)
+        compute_dock_placement(logical_width, logical_height, want_embed, window_x, probe)
     else {
         state.status = "taskbar-unavailable".into();
         return;
@@ -209,12 +215,7 @@ pub fn sync_dock_window(
         state.embedded = true;
         state.status = "embedded".into();
         state.last_failure = None;
-        if !already_parent
-            || state.last_bounds.x != bounds.x
-            || state.last_bounds.y != bounds.y
-            || state.last_bounds.width != bounds.width
-            || state.last_bounds.height != bounds.height
-        {
+        if !already_parent || bounds_changed(state.last_bounds, bounds) {
             place_child(dock_hwnd, tray, bounds);
         }
     } else {
@@ -229,15 +230,15 @@ pub fn sync_dock_window(
         } else {
             "overlay:unresponsive".into()
         };
-        if state.last_bounds.x != bounds.x
-            || state.last_bounds.y != bounds.y
-            || state.last_bounds.width != bounds.width
-            || state.last_bounds.height != bounds.height
-        {
+        if bounds_changed(state.last_bounds, bounds) {
             place_topmost(dock_hwnd, bounds);
         }
     }
     state.last_bounds = bounds;
+}
+
+fn bounds_changed(a: UiBounds, b: UiBounds) -> bool {
+    a.x != b.x || a.y != b.y || a.width != b.width || a.height != b.height
 }
 
 fn attach_child(child: HWND, parent: HWND, state: &mut TaskbarHostState) -> Result<(), String> {
@@ -249,9 +250,8 @@ fn attach_child(child: HWND, parent: HWND, state: &mut TaskbarHostState) -> Resu
         }
         let had_layered = (ex_style & (WS_EX_LAYERED.0 as isize)) != 0;
         let child_style = (style | WS_CHILD.0 as isize) & !(WS_POPUP.0 as isize);
-        let child_ex_base = (ex_style & !(WS_EX_TOPMOST.0 as isize)) | WS_EX_NOPARENTNOTIFY.0 as isize;
-        // Strip WS_EX_LAYERED before SetParent so Windows 11 does not reject reparenting with ERROR_INVALID_PARAMETER,
-        // then restore WS_EX_LAYERED afterward so UpdateLayeredWindow composites cleanly above Shell_TrayWnd XAML Island!
+        let child_ex_base =
+            (ex_style & !(WS_EX_TOPMOST.0 as isize)) | WS_EX_NOPARENTNOTIFY.0 as isize;
         if had_layered {
             SetWindowLongPtrW(child, GWL_EXSTYLE, ex_style & !(WS_EX_LAYERED.0 as isize));
         }
@@ -284,7 +284,10 @@ pub fn detach_child(child: HWND, state: &mut TaskbarHostState) {
 
 fn place_child(child: HWND, parent: HWND, bounds: UiBounds) {
     unsafe {
-        let mut pt = POINT { x: bounds.x, y: bounds.y };
+        let mut pt = POINT {
+            x: bounds.x,
+            y: bounds.y,
+        };
         if ScreenToClient(parent, &mut pt).as_bool() {
             let _ = SetWindowPos(
                 child,
@@ -337,6 +340,10 @@ pub fn get_window_screen_bounds(hwnd: HWND) -> UiBounds {
         }
     }
     UiBounds::default()
+}
+
+pub fn is_window_actually_visible(hwnd: HWND) -> bool {
+    unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
 }
 
 pub fn taskbar_screen_rect() -> Option<UiBounds> {

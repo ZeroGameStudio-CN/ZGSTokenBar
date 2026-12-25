@@ -220,6 +220,7 @@ pub struct UnifiedTokenLedger {
     codex_write_protected: bool,
     ext_write_protected: bool,
     cached_summary: UnifiedTokenSummary,
+    last_summary_day: Option<NaiveDate>,
     last_codex_sig: Option<(u64, i64)>,
     last_ext_sig: Option<(u64, i64)>,
 }
@@ -231,6 +232,7 @@ impl UnifiedTokenLedger {
             codex_write_protected: false,
             ext_write_protected: false,
             cached_summary: UnifiedTokenSummary::default(),
+            last_summary_day: None,
             last_codex_sig: None,
             last_ext_sig: None,
         };
@@ -248,18 +250,22 @@ impl UnifiedTokenLedger {
         let codex = self.read_codex_index();
         let ext = self.read_ext_state();
         self.cached_summary = build_summary_from(codex.as_ref(), ext.as_ref());
+        self.last_summary_day = Some(Local::now().date_naive());
         self.cached_summary.clone()
     }
 
     /// Incrementally refresh both Codex and External (AGY/Claude/Grok) ledgers under cross-process locks,
-    /// skipping full index deserialization when no recent session file has changed.
+    /// skipping full index deserialization when no recent session file has changed (unless local date rolled over).
     pub fn refresh(&mut self, now: DateTime<Utc>) -> UnifiedTokenSummary {
         let codex_updated = self.refresh_codex(now);
         let ext_updated = self.refresh_external(now);
-        if codex_updated || ext_updated || self.cached_summary.all_time_total == 0 {
+        let today = Local::now().date_naive();
+        let day_changed = self.last_summary_day != Some(today);
+        if codex_updated || ext_updated || day_changed || self.cached_summary.all_time_total == 0 {
             let codex = self.read_codex_index();
             let ext = self.read_ext_state();
             self.cached_summary = build_summary_from(codex.as_ref(), ext.as_ref());
+            self.last_summary_day = Some(today);
         }
         self.cached_summary.clone()
     }
@@ -404,13 +410,18 @@ impl UnifiedTokenLedger {
         files.sort_by(|a, b| a.key.cmp(&b.key));
         index.files = files;
 
+        let mut save_ok = true;
         if changed {
             if let Ok(bytes) = serde_json::to_vec(&index) {
-                let _ = atomic_write_unlocked(&ledger_path, &bytes);
+                save_ok = atomic_write_unlocked(&ledger_path, &bytes).is_ok();
+            } else {
+                save_ok = false;
             }
         }
-        self.last_codex_sig = Some(sig);
-        changed
+        if save_ok {
+            self.last_codex_sig = Some(sig);
+        }
+        changed && save_ok
     }
 
     fn refresh_external(&mut self, now: DateTime<Utc>) -> bool {
@@ -557,14 +568,19 @@ impl UnifiedTokenLedger {
             }
         }
 
+        let mut save_ok = true;
         if changed {
             state.updated_at = now;
             if let Ok(bytes) = serde_json::to_vec(&state) {
-                let _ = atomic_write_unlocked(&ledger_path, &bytes);
+                save_ok = atomic_write_unlocked(&ledger_path, &bytes).is_ok();
+            } else {
+                save_ok = false;
             }
         }
-        self.last_ext_sig = Some(sig);
-        changed
+        if save_ok {
+            self.last_ext_sig = Some(sig);
+        }
+        changed && save_ok
     }
 }
 

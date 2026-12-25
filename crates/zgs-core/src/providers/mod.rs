@@ -1,20 +1,30 @@
 pub mod accounts;
+pub mod strategy;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::paths::{
-    AppPaths, atomic_write_locked, codex_account_selector, mask_email, sha256_hex, stable_card_key,
+    AppPaths, FileLock, atomic_write_unlocked, codex_account_selector, mask_email, sha256_hex,
+    stable_card_key,
+};
+use crate::providers::strategy::{
+    CodexResetCards, PaceInfo, compute_pace_info, lookup_previous_reset, update_codex_reset_history,
+    window_duration_ticks,
 };
 use crate::scanner::parse_ts;
-use crate::settings::{AppSettings, MODULE_CLAUDE, MODULE_CODEX, MODULE_DEEPSEEK, provider_module_id};
+use crate::settings::{
+    AppSettings, MODULE_ANTIGRAVITY, MODULE_CLAUDE, MODULE_CODEX, MODULE_DEEPSEEK, MODULE_GROK,
+    provider_module_id,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +46,8 @@ pub struct QuotaWindow {
     pub previous_reset: Option<PreviousResetInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace: Option<PaceInfo>,
 }
 
 impl QuotaWindow {
@@ -62,7 +74,11 @@ pub struct QuotaCard {
     pub source: String,
     pub windows: Vec<QuotaWindow>,
     pub balance_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_cards: Option<CodexResetCards>,
     pub captured_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempted_at: Option<DateTime<Utc>>,
     pub error: Option<String>,
 }
 
@@ -89,10 +105,19 @@ impl QuotaCard {
     }
 
     pub fn primary_remaining_for(&self, window_mode: &str, agy_primary_group: &str) -> Option<f64> {
+        self.select_primary_and_secondary(window_mode, agy_primary_group)
+            .0
+            .and_then(|w| w.remaining_percent())
+    }
+
+    pub fn select_primary_and_secondary<'a>(
+        &'a self,
+        window_mode: &str,
+        agy_primary_group: &str,
+    ) -> (Option<&'a QuotaWindow>, Option<&'a QuotaWindow>) {
         if self.windows.is_empty() {
-            return None;
+            return (None, None);
         }
-        // Filter Antigravity windows to user's configured primary group (e.g. "Gemini Models" / "Claude/GPT") when matched.
         let group_token = if self.provider == "antigravity" && !agy_primary_group.trim().is_empty() {
             let g = agy_primary_group.to_ascii_lowercase();
             if g.contains("gemini") || g.contains("argon") {
@@ -120,7 +145,7 @@ impl QuotaCard {
             }
             None => self.windows.iter().collect(),
         };
-        let pick = match window_mode {
+        let primary = match window_mode {
             "5h" | "short" => pool
                 .iter()
                 .copied()
@@ -142,7 +167,17 @@ impl QuotaCard {
                 })
                 .or_else(|| pool.first().copied()),
         };
-        pick.and_then(|w| w.remaining_percent())
+        let secondary = primary.and_then(|p| {
+            self.windows
+                .iter()
+                .filter(|w| w.label != p.label && w.remaining_percent().is_some())
+                .min_by(|a, b| {
+                    a.remaining_percent()
+                        .unwrap_or(100.0)
+                        .total_cmp(&b.remaining_percent().unwrap_or(100.0))
+                })
+        });
+        (primary, secondary)
     }
 }
 
@@ -200,6 +235,13 @@ impl QuotaEngine {
         let now = Utc::now();
         let mut cards = Vec::new();
 
+        let prev_cards: HashMap<String, QuotaCard> = self
+            .load_cached()
+            .cards
+            .into_iter()
+            .map(|c| (c.key.clone(), c))
+            .collect();
+
         let (codex_cards, claude_cards, agy_card, grok_card, deepseek_bal) = tokio::join!(
             async {
                 if settings.is_module_enabled(MODULE_CODEX, true) {
@@ -215,8 +257,20 @@ impl QuotaEngine {
                     Vec::new()
                 }
             },
-            self.fetch_antigravity_local(now),
-            self.fetch_grok(now),
+            async {
+                if settings.is_module_enabled(MODULE_ANTIGRAVITY, true) {
+                    self.fetch_antigravity_local(now).await
+                } else {
+                    None
+                }
+            },
+            async {
+                if settings.is_module_enabled(MODULE_GROK, true) {
+                    self.fetch_grok(now).await
+                } else {
+                    None
+                }
+            },
             async {
                 if settings.is_module_enabled(MODULE_DEEPSEEK, false) || settings.enable_ai_gateway_balance {
                     self.fetch_deepseek_balance().await
@@ -233,6 +287,21 @@ impl QuotaEngine {
         }
         if let Some(c) = grok_card {
             cards.push(c);
+        }
+
+        // Preserve last valid windows/captured_at when a transient fetch fails, while recording attempted_at + error.
+        for card in &mut cards {
+            if card.error.is_some() && card.windows.is_empty() {
+                if let Some(prev) = prev_cards.get(&card.key) {
+                    if !prev.windows.is_empty() {
+                        card.windows = prev.windows.clone();
+                        card.captured_at = prev.captured_at;
+                        if card.reset_cards.is_none() {
+                            card.reset_cards = prev.reset_cards.clone();
+                        }
+                    }
+                }
+            }
         }
 
         // Merge Cockpit saved roster accounts (AGY, Copilot, Grok, Cursor) without duplicating local readings.
@@ -252,14 +321,15 @@ impl QuotaEngine {
                 source: "api".into(),
                 windows: Vec::new(),
                 balance_text: Some(bal.clone()),
+                reset_cards: None,
                 captured_at: Some(now),
+                attempted_at: Some(now),
                 error: None,
             });
         }
 
-        // Enrich with previousReset history + pace forecasts and persist cache cleanly.
-        enrich_cards_with_history_and_pace(&self.paths, &mut cards, now);
-        self.save_quota_cache(&cards, now);
+        // Update reset history atomically under file lock, then enrich cards with previousReset + structured pace!
+        self.save_and_enrich_quota_cache(&mut cards, now);
 
         QuotaSnapshot {
             cards,
@@ -268,45 +338,53 @@ impl QuotaEngine {
         }
     }
 
-    fn save_quota_cache(&self, cards: &[QuotaCard], now: DateTime<Utc>) {
+    fn save_and_enrich_quota_cache(&self, cards: &mut [QuotaCard], now: DateTime<Utc>) {
         let path = self.paths.quota_cache_path();
-        let existing_reset_history = fs::read_to_string(&path)
+        let _lock = FileLock::acquire(&path, Duration::from_secs(3)).ok();
+        let mut reset_hist: Map<String, Value> = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.get("codexResetHistory").cloned());
-        let mut root = serde_json::json!({
+            .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
+            .unwrap_or_default();
+
+        update_codex_reset_history(&mut reset_hist, cards, now);
+        enrich_cards_with_map(cards, &reset_hist, now);
+
+        let root = serde_json::json!({
             "cards": cards,
             "capturedAt": now,
+            "codexResetHistory": reset_hist,
         });
-        if let Some(hist) = existing_reset_history {
-            root["codexResetHistory"] = hist;
-        }
         if let Ok(bytes) = serde_json::to_vec(&root) {
-            let _ = atomic_write_locked(&path, &bytes);
+            let _ = atomic_write_unlocked(&path, &bytes);
         }
     }
 
-    // ─────────────────────────── CODEX ───────────────────────────
+    // ─────────────────────────── CODEX (bounded 3x parallel) ───────────────────────────
 
     async fn fetch_codex(&self, now: DateTime<Utc>) -> Vec<QuotaCard> {
         let creds = collect_codex_credentials(&self.paths);
         if creds.is_empty() {
             return Vec::new();
         }
-        let mut futs = Vec::new();
-        for cred in creds {
+        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, cred) in creds.into_iter().enumerate() {
             let client = self.client.clone();
-            futs.push(async move { fetch_single_codex(&client, cred, now).await });
+            let permit_sem = sem.clone();
+            set.spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.ok();
+                (idx, fetch_single_codex(&client, cred, now).await)
+            });
         }
-        let mut out = Vec::new();
-        for (idx, fut) in futs.into_iter().enumerate() {
-            if let Some(mut card) = fut.await {
-                if out.len() > 0 || idx > 0 {
-                    card.label = format!("Codex · {}", idx + 1);
-                }
-                out.push(card);
+        let mut indexed = Vec::new();
+        while let Some(res) = set.join_next().await {
+            if let Ok((idx, Some(card))) = res {
+                indexed.push((idx, card));
             }
         }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        let mut out: Vec<QuotaCard> = indexed.into_iter().map(|(_, c)| c).collect();
         if out.len() > 1 {
             for (i, c) in out.iter_mut().enumerate() {
                 c.label = format!("Codex · {}", i + 1);
@@ -365,7 +443,9 @@ impl QuotaEngine {
                 source: "oauth".into(),
                 windows: Vec::new(),
                 balance_text: None,
-                captured_at: Some(now),
+                reset_cards: None,
+                captured_at: None,
+                attempted_at: Some(now),
                 error: Some(format!("HTTP {}", resp.status().as_u16())),
             }];
         }
@@ -382,6 +462,7 @@ impl QuotaEngine {
                 unlimited: false,
                 previous_reset: None,
                 pace_hint: None,
+                pace: None,
             });
         }
         if let Some(sd) = body.get("seven_day") {
@@ -393,6 +474,7 @@ impl QuotaEngine {
                 unlimited: false,
                 previous_reset: None,
                 pace_hint: None,
+                pace: None,
             });
         }
         vec![QuotaCard {
@@ -407,7 +489,9 @@ impl QuotaEngine {
             source: "oauth".into(),
             windows,
             balance_text: None,
+            reset_cards: None,
             captured_at: Some(now),
+            attempted_at: Some(now),
             error: None,
         }]
     }
@@ -447,7 +531,9 @@ impl QuotaEngine {
             source: "agy-cli".into(),
             windows,
             balance_text: None,
+            reset_cards: None,
             captured_at: Some(now),
+            attempted_at: Some(now),
             error: None,
         })
     }
@@ -496,9 +582,12 @@ impl QuotaEngine {
                 unlimited: false,
                 previous_reset: None,
                 pace_hint: None,
+                pace: None,
             }],
             balance_text: None,
+            reset_cards: None,
             captured_at: Some(now),
+            attempted_at: Some(now),
             error: None,
         })
     }
@@ -648,7 +737,9 @@ async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>
                 source: cred.source,
                 windows: Vec::new(),
                 balance_text: None,
-                captured_at: Some(now),
+                reset_cards: None,
+                captured_at: None,
+                attempted_at: Some(now),
                 error: Some(e.to_string()),
             });
         }
@@ -666,7 +757,9 @@ async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>
             source: cred.source,
             windows: Vec::new(),
             balance_text: None,
-            captured_at: Some(now),
+            reset_cards: None,
+            captured_at: None,
+            attempted_at: Some(now),
             error: Some(format!("HTTP {}", resp.status().as_u16())),
         });
     }
@@ -678,7 +771,14 @@ async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>
         .or_else(|| body.get("plan_type"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .or(cred.plan);
+        .or_else(|| cred.plan.clone());
+
+    let mut reset_cards = parse_reset_cards_from_usage(source).or_else(|| parse_reset_cards_from_usage(&body));
+    if reset_cards.as_ref().is_some_and(|rc| rc.available_count > 0 && rc.next_expiry.is_none()) {
+        if let Some(detail) = fetch_codex_reset_credits_detail(client, &cred).await {
+            reset_cards = Some(detail);
+        }
+    }
 
     let mut windows = Vec::new();
     for key in ["primary_window", "primary", "secondary_window", "secondary"] {
@@ -704,8 +804,89 @@ async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>
         source: cred.source,
         windows,
         balance_text: None,
+        reset_cards,
         captured_at: Some(now),
+        attempted_at: Some(now),
         error: None,
+    })
+}
+
+fn parse_reset_cards_from_usage(root: &Value) -> Option<CodexResetCards> {
+    let rc = root.get("rate_limit_reset_credits")?;
+    let avail = rc
+        .get("available_count")
+        .or_else(|| rc.get("availableCount"))
+        .and_then(|v| v.as_i64())? as i32;
+    let next_expiry = parse_ts(
+        rc.get("next_expiry")
+            .or_else(|| rc.get("nextExpiry"))
+            .or_else(|| rc.get("expires_at")),
+    );
+    Some(CodexResetCards {
+        available_count: avail.max(0),
+        applicable_count: rc.get("applicable_count").and_then(|v| v.as_i64()).map(|n| n as i32),
+        next_expiry,
+    })
+}
+
+/// Optional bounded lookup of Codex reset credit batches (5s timeout, 32 KiB max body).
+async fn fetch_codex_reset_credits_detail(client: &Client, cred: &CodexCred) -> Option<CodexResetCards> {
+    let mut req = client
+        .get("https://chatgpt.com/backend-api/wham/rate-limit-reset-credits")
+        .timeout(Duration::from_secs(5))
+        .header("Authorization", format!("Bearer {}", cred.access_token))
+        .header("Accept", "application/json")
+        .header("User-Agent", "codex-cli");
+    if let Some(aid) = &cred.account_id {
+        req = req.header("ChatGPT-Account-Id", aid);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() > 32 * 1024 {
+        return None;
+    }
+    let body: Value = serde_json::from_slice(&bytes).ok()?;
+    let avail = body
+        .get("available_count")
+        .or_else(|| body.get("availableCount"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n as i32)?;
+    let mut next_expiry: Option<DateTime<Utc>> = None;
+    let mut applicable = 0i32;
+    if let Some(batches) = body
+        .get("batches")
+        .or_else(|| body.get("credits"))
+        .and_then(|v| v.as_array())
+    {
+        for b in batches {
+            let rem = b
+                .get("remaining_count")
+                .or_else(|| b.get("available_count"))
+                .or_else(|| b.get("count"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(1) as i32;
+            if rem <= 0 {
+                continue;
+            }
+            if let Some(exp) = parse_ts(b.get("expires_at").or_else(|| b.get("expiresAt"))) {
+                next_expiry = Some(next_expiry.map_or(exp, |cur| cur.min(exp)));
+            }
+            let covers_main = b
+                .get("applicable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if covers_main {
+                applicable += rem;
+            }
+        }
+    }
+    Some(CodexResetCards {
+        available_count: avail.max(0),
+        applicable_count: (applicable > 0).then_some(applicable),
+        next_expiry,
     })
 }
 
@@ -753,6 +934,7 @@ fn parse_codex_window(w: &Value) -> Option<QuotaWindow> {
         unlimited: false,
         previous_reset: None,
         pace_hint: None,
+        pace: None,
     })
 }
 
@@ -809,12 +991,16 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
                         unlimited: w.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false),
                         previous_reset: None,
                         pace_hint: None,
+                        pace: None,
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
 
+    let reset_cards = item
+        .get("resetCards")
+        .and_then(|v| serde_json::from_value::<CodexResetCards>(v.clone()).ok());
     Some(QuotaCard {
         key,
         provider,
@@ -827,7 +1013,9 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
         source: "cache".into(),
         windows,
         balance_text: item.get("balanceText").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        reset_cards,
         captured_at: parse_ts(item.get("capturedAt")),
+        attempted_at: parse_ts(item.get("attemptedAt")),
         error: None,
     })
 }
@@ -867,6 +1055,7 @@ fn merge_cockpit_cards(
                         unlimited: w.unlimited,
                         previous_reset: None,
                         pace_hint: None,
+                        pace: None,
                     })
                     .collect()
             } else {
@@ -884,7 +1073,9 @@ fn merge_cockpit_cards(
                 source: "cockpit-cache".into(),
                 windows,
                 balance_text: None,
+                reset_cards: None,
                 captured_at: acc.sampled_at,
+                attempted_at: acc.sampled_at,
                 error: if fresh { None } else { Some(acc.quota_status.clone()) },
             });
         }
@@ -924,6 +1115,7 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
                     unlimited: false,
                     previous_reset: None,
                     pace_hint: None,
+                    pace: None,
                 });
             }
         }
@@ -977,43 +1169,35 @@ fn find_string_recursive(val: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
-/// Enrich quota windows with recorded `previousReset` from `quota-cache.json` and cycle pace forecasts,
+/// Enrich quota windows with recorded `previousReset` from `quota-cache.json` and structured pace forecasts,
 /// and sort Codex accounts Pro -> Plus -> Free -> remaining descending.
 fn enrich_cards_with_history_and_pace(paths: &AppPaths, cards: &mut [QuotaCard], now: DateTime<Utc>) {
-    let reset_history: BTreeMap<String, Value> = fs::read_to_string(paths.quota_cache_path())
+    let reset_history: Map<String, Value> = fs::read_to_string(paths.quota_cache_path())
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
-        .map(|m| m.into_iter().collect())
         .unwrap_or_default();
+    enrich_cards_with_map(cards, &reset_history, now);
+}
 
+fn enrich_cards_with_map(
+    cards: &mut [QuotaCard],
+    reset_history: &Map<String, Value>,
+    now: DateTime<Utc>,
+) {
     for card in cards.iter_mut() {
         let sel = card.selector.as_deref().unwrap_or(&card.key);
         for w in &mut card.windows {
             if w.duration_seconds <= 0 {
                 w.duration_seconds = infer_window_duration_secs(&w.label);
             }
-            // Attach previousReset for Codex windows
             if card.provider == "codex" && w.previous_reset.is_none() {
-                let prefix = format!("{sel}\0{}\0", w.label);
-                let found = reset_history
-                    .iter()
-                    .find(|(k, _)| k.starts_with(&prefix))
-                    .and_then(|(_, v)| v.get("previousReset"));
-                if let Some(pr) = found {
-                    if let (Some(rem), Some(at)) = (
-                        pr.get("remainingPercent").and_then(|v| v.as_f64()),
-                        parse_ts(pr.get("capturedAt")),
-                    ) {
-                        w.previous_reset = Some(PreviousResetInfo {
-                            remaining_percent: rem,
-                            captured_at: at,
-                        });
-                    }
-                }
+                let ticks = window_duration_ticks(&w.label, w.duration_seconds);
+                w.previous_reset = lookup_previous_reset(reset_history, sel, &w.label, ticks);
             }
-            // Compute cycle pace forecast
-            w.pace_hint = compute_pace_hint(w, now);
+            let pace = compute_pace_info(w, now);
+            w.pace_hint = pace.as_ref().map(|p| p.label_zh.clone());
+            w.pace = pace;
         }
     }
 
@@ -1062,41 +1246,9 @@ fn infer_window_duration_secs(label: &str) -> i64 {
     }
 }
 
+#[cfg(test)]
 fn compute_pace_hint(w: &QuotaWindow, now: DateTime<Utc>) -> Option<String> {
-    if w.unlimited {
-        return None;
-    }
-    let used = w.used_percent?;
-    let resets_at = w.resets_at?;
-    let dur = w.duration_seconds;
-    if dur <= 0 || resets_at <= now {
-        return None;
-    }
-    let rem_secs = (resets_at - now).num_seconds() as f64;
-    let elapsed_secs = (dur as f64 - rem_secs).max(0.0);
-    if used >= 99.5 {
-        return Some("已耗尽 · 等待重置".into());
-    }
-    if used < 1.0 || elapsed_secs < 300.0 {
-        return None;
-    }
-    let burn_per_sec = used / elapsed_secs;
-    let projected_total_used = used + burn_per_sec * rem_secs;
-    if projected_total_used < 100.0 {
-        let left_at_reset = (100.0 - projected_total_used).clamp(0.0, 99.0);
-        Some(format!("按均速重置时余 {:.0}%", left_at_reset))
-    } else {
-        let rem_pct = (100.0 - used).max(0.0);
-        let secs_to_empty = rem_pct / burn_per_sec;
-        let hrs = secs_to_empty / 3600.0;
-        if hrs < 1.0 {
-            Some(format!("按均速约 {:.0}m 耗尽", (secs_to_empty / 60.0).max(1.0)))
-        } else if hrs < 48.0 {
-            Some(format!("按均速约 {:.1}h 耗尽", hrs))
-        } else {
-            Some(format!("按均速约 {:.1}d 耗尽", hrs / 24.0))
-        }
-    }
+    compute_pace_info(w, now).map(|p| p.label_zh)
 }
 
 /// Build per-provider account count summary matching `window inspect --json` `dockAccountCounts`.
@@ -1136,7 +1288,9 @@ mod tests {
             source: "cockpit-cache".into(),
             windows: Vec::new(),
             balance_text: None,
+            reset_cards: None,
             captured_at: None,
+            attempted_at: None,
             error: None,
         };
         assert_eq!(
@@ -1167,6 +1321,7 @@ mod tests {
                     unlimited: false,
                     previous_reset: None,
                     pace_hint: None,
+                    pace: None,
                 },
                 QuotaWindow {
                     label: "Claude / GPT".into(),
@@ -1176,10 +1331,13 @@ mod tests {
                     unlimited: false,
                     previous_reset: None,
                     pace_hint: None,
+                    pace: None,
                 },
             ],
             balance_text: None,
+            reset_cards: None,
             captured_at: Some(now),
+            attempted_at: Some(now),
             error: None,
         };
         assert_eq!(card.primary_remaining_for("smart", "Gemini Models"), Some(80.0));

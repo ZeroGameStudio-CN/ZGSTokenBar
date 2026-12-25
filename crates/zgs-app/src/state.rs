@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -14,35 +15,57 @@ use zgs_core::ipc::{
 use zgs_core::ledger::{UnifiedTokenLedger, UnifiedTokenSummary};
 use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::{
-    list_cockpit_accounts, manage_codex_accounts, sync_cockpit_accounts,
+    CodexAccountRow, list_cockpit_accounts, manage_codex_accounts, sync_cockpit_accounts,
 };
-use zgs_core::providers::{QuotaEngine, QuotaSnapshot, dock_account_counts};
+use zgs_core::providers::strategy::{
+    CodexAccountAdvice, CodexResetCards, QuotaAlertEvent, QuotaMilestoneTracker,
+    recommend_codex_accounts,
+};
+use zgs_core::providers::{QuotaEngine, QuotaSnapshot, QuotaWindow, dock_account_counts};
 use zgs_core::rate::LiveOutputRate;
 use zgs_core::router::{RouterClient, RouterOverview};
 use zgs_core::scanner::{ConversationTurn, UnifiedConversationScanner};
 use zgs_core::settings::{
     AppSettings, MODULE_ROUTER, MODULE_SYSTEM_METRICS, apply_startup_registration,
+    provider_module_id,
 };
 use zgs_core::sysmetrics::{SystemMetricsSampler, SystemMetricsSnapshot};
 
-use crate::dock::DockHitZone;
+use crate::dock::{DockHitZone, DockLayout};
 
 pub const WM_STATE_UPDATED: u32 = WM_APP + 1;
 pub const WM_UI_COMMAND: u32 = WM_APP + 2;
 
 #[derive(Debug, Clone)]
 pub enum UiCommand {
-    OpenPanel { view: String, pin: bool },
+    OpenPanel {
+        view: String,
+        pin: bool,
+        focus_card_key: Option<String>,
+    },
     HidePanel,
     SyncPlacement,
+    ShowBalloon(QuotaAlertEvent),
+    PickCodexImportFiles,
     Quit,
 }
 
 #[derive(Debug, Clone)]
 pub struct DockRingItem {
+    pub card_key: String,
     pub provider: String,
+    pub label: String,
+    pub badge: Option<String>,
+    pub account_hint: Option<String>,
     pub accent: String,
     pub remaining_percent: Option<f64>,
+    pub secondary_remaining_percent: Option<f64>,
+    pub pace_warning: bool,
+    pub has_error: bool,
+    pub windows: Vec<QuotaWindow>,
+    pub reset_cards: Option<CodexResetCards>,
+    pub captured_at: Option<DateTime<Utc>>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -50,7 +73,9 @@ pub struct DockRenderModel {
     pub collapsed: bool,
     pub show_collapse_overflow: bool,
     pub palette: String,
+    pub block_order: Vec<String>,
     pub hovered_zone: Option<DockHitZone>,
+    pub pressed_zone: Option<DockHitZone>,
     pub visible_rings: Vec<DockRingItem>,
     pub hidden_ring_count: usize,
     pub router_enabled: bool,
@@ -59,6 +84,7 @@ pub struct DockRenderModel {
     pub show_system: bool,
     pub cpu_pct: Option<f64>,
     pub mem_pct: Option<f64>,
+    pub disk_pct: Option<f64>,
     pub net_pct: Option<f64>,
     pub tok_per_sec: Option<f64>,
 }
@@ -75,6 +101,64 @@ pub struct WindowRuntimeSnapshot {
     pub remote_session: bool,
     pub panel_visible: bool,
     pub panel_view: String,
+    pub block_bounds: Vec<(String, UiBounds)>,
+    pub painted_codex_rings: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DomainRevs {
+    pub live: u64,
+    pub ledger: u64,
+    pub quota: u64,
+    pub router: u64,
+    pub settings: u64,
+    pub accounts: u64,
+    pub operation: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OperationStatus {
+    pub id: u64,
+    pub kind: String,
+    pub status: String, // "idle" | "pending" | "success" | "error"
+    pub message: String,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImportPreviewState {
+    pub open: bool,
+    pub files: Vec<String>,
+    pub accounts: Vec<CodexAccountRow>,
+    pub skipped: usize,
+    pub error: Option<String>,
+}
+
+/// Shared single-flight coordinator flags & coalescing state (lock-free atomics).
+pub struct RuntimeCoords {
+    pub state_dirty: AtomicBool,
+    pub reset_sys_baselines: AtomicBool,
+    pub quota_in_flight: AtomicBool,
+    pub quota_pending_rerun: AtomicBool,
+    pub sync_in_flight: AtomicBool,
+    pub router_hist_seq: AtomicU64,
+    pub op_seq: AtomicU64,
+    pub quota_wake: tokio::sync::Notify,
+}
+
+impl Default for RuntimeCoords {
+    fn default() -> Self {
+        Self {
+            state_dirty: AtomicBool::new(false),
+            reset_sys_baselines: AtomicBool::new(false),
+            quota_in_flight: AtomicBool::new(false),
+            quota_pending_rerun: AtomicBool::new(false),
+            sync_in_flight: AtomicBool::new(false),
+            router_hist_seq: AtomicU64::new(0),
+            op_seq: AtomicU64::new(0),
+            quota_wake: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 pub struct SharedAppState {
@@ -82,17 +166,31 @@ pub struct SharedAppState {
     pub build_id: Option<String>,
     pub settings: AppSettings,
     pub quota: QuotaSnapshot,
+    pub codex_advice: Vec<CodexAccountAdvice>,
+    pub codex_accounts_cache: Vec<CodexAccountRow>,
+    pub codex_accounts_total: usize,
     pub tokens: UnifiedTokenSummary,
     pub live_rate: LiveOutputRate,
     pub turns: Vec<ConversationTurn>,
+    pub model_speeds: Vec<Value>,
     pub scanned_bytes: u64,
     pub system: SystemMetricsSnapshot,
     pub router: RouterOverview,
-    pub window: WindowRuntimeSnapshot,
     pub router_project_key: String,
+    pub router_history_mode: bool,
+    pub router_details_mode: bool,
+    pub router_history_items: Vec<Value>,
+    pub router_history_total: usize,
+    pub router_history_loading: bool,
+    pub focus_card_key: Option<String>,
+    pub import_preview: ImportPreviewState,
+    pub operation: OperationStatus,
+    pub window: WindowRuntimeSnapshot,
+    pub revs: DomainRevs,
     pub ui_revision: i64,
     pub config_revision: i64,
     pub pending_commands: Vec<UiCommand>,
+    pub coords: Arc<RuntimeCoords>,
 }
 
 impl SharedAppState {
@@ -104,30 +202,72 @@ impl SharedAppState {
             .map(|b| sha256_hex(&b));
         let engine = QuotaEngine::new(paths.clone());
         let quota = engine.load_cached();
+        let codex_advice = recommend_codex_accounts(&quota.cards, Utc::now());
         Self {
             paths,
             build_id,
             settings,
             quota,
+            codex_advice,
+            codex_accounts_cache: Vec::new(),
+            codex_accounts_total: 0,
             tokens: UnifiedTokenSummary::default(),
             live_rate: LiveOutputRate::default(),
             turns: Vec::new(),
+            model_speeds: Vec::new(),
             scanned_bytes: 0,
             system: SystemMetricsSnapshot::default(),
             router: RouterOverview::default(),
-            window: WindowRuntimeSnapshot { dpi: 96, ..Default::default() },
             router_project_key: "all".into(),
+            router_history_mode: false,
+            router_details_mode: false,
+            router_history_items: Vec::new(),
+            router_history_total: 0,
+            router_history_loading: false,
+            focus_card_key: None,
+            import_preview: ImportPreviewState::default(),
+            operation: OperationStatus::default(),
+            window: WindowRuntimeSnapshot {
+                dpi: 96,
+                ..Default::default()
+            },
+            revs: DomainRevs {
+                live: 1,
+                ledger: 1,
+                quota: 1,
+                router: 1,
+                settings: 1,
+                accounts: 1,
+                operation: 1,
+            },
             ui_revision: 1,
             config_revision: 1,
             pending_commands: Vec::new(),
+            coords: Arc::new(RuntimeCoords::default()),
         }
     }
 
-    pub fn dock_model(&self) -> DockRenderModel {
-        self.dock_model_with_hover(None)
+    pub fn set_operation(&mut self, kind: &str, status: &str, message: impl Into<String>) {
+        let id = self.coords.op_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.operation = OperationStatus {
+            id,
+            kind: kind.to_string(),
+            status: status.to_string(),
+            message: message.into(),
+            updated_at: Some(Utc::now()),
+        };
+        self.revs.operation += 1;
     }
 
-    pub fn dock_model_with_hover(&self, hovered_zone: Option<DockHitZone>) -> DockRenderModel {
+    pub fn dock_model(&self) -> DockRenderModel {
+        self.dock_model_with_interaction(None, None)
+    }
+
+    pub fn dock_model_with_interaction(
+        &self,
+        hovered_zone: Option<DockHitZone>,
+        pressed_zone: Option<DockHitZone>,
+    ) -> DockRenderModel {
         let max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
         let collapsed_cap = max_rings.min(4);
         let codex_tiers = self.settings.visible_tiers("codex");
@@ -156,20 +296,33 @@ impl SharedAppState {
                     continue;
                 }
             }
-            let mode = self
-                .settings
-                .dock_ring_provider_window_modes
-                .get(&card.provider)
-                .map(|s| s.as_str())
-                .unwrap_or(&self.settings.dock_ring_window_mode);
-            let rem = card.primary_remaining_for(mode, &self.settings.antigravity_primary_group);
+            let mode = self.settings.ring_window_mode_for(&card.provider);
+            let (primary_w, secondary_w) =
+                card.select_primary_and_secondary(mode, &self.settings.antigravity_primary_group);
+            let rem = primary_w.and_then(|w| w.remaining_percent());
+            let sec_rem = secondary_w.and_then(|w| w.remaining_percent());
+            let pace_warning = primary_w
+                .and_then(|w| w.pace.as_ref())
+                .is_some_and(|p| p.status != "safe");
             if rem.is_some() || card.active {
-                let has_usage_or_alert = rem.is_some_and(|r| r < 99.5) || card.error.is_some();
+                let has_usage_or_alert =
+                    rem.is_some_and(|r| r < 99.5) || pace_warning || card.error.is_some();
                 eligible.push((
                     DockRingItem {
+                        card_key: card.key.clone(),
                         provider: card.provider.clone(),
+                        label: card.label.clone(),
+                        badge: card.badge.clone(),
+                        account_hint: card.account_hint.clone(),
                         accent: card.accent.clone(),
                         remaining_percent: rem,
+                        secondary_remaining_percent: sec_rem,
+                        pace_warning,
+                        has_error: card.error.is_some(),
+                        windows: card.windows.clone(),
+                        reset_cards: card.reset_cards.clone(),
+                        captured_at: card.captured_at,
+                        error: card.error.clone(),
                     },
                     has_usage_or_alert,
                 ));
@@ -187,8 +340,6 @@ impl SharedAppState {
                 let show_collapse = hidden == 0 && total_eligible > 1;
                 (vis, hidden, show_collapse)
             } else {
-                // Collapsed smart row: keep accounts with active usage/warning up to min(4, max_rings);
-                // collapse healthy 100%-idle or extra accounts into the +N chip!
                 let mut primary = Vec::new();
                 let mut overflow = Vec::new();
                 for (item, important) in eligible {
@@ -208,7 +359,9 @@ impl SharedAppState {
             collapsed: self.settings.mini_provider_area_collapsed,
             show_collapse_overflow,
             palette: self.settings.background_palette.clone(),
+            block_order: self.settings.dock_block_order.clone(),
             hovered_zone,
+            pressed_zone,
             visible_rings,
             hidden_ring_count,
             router_enabled: self.settings.is_module_enabled(MODULE_ROUTER, false),
@@ -221,103 +374,198 @@ impl SharedAppState {
             show_system: self.settings.is_module_enabled(MODULE_SYSTEM_METRICS, true),
             cpu_pct: self.system.cpu_percent,
             mem_pct: self.system.memory_percent,
+            disk_pct: self.system.disk_percent,
             net_pct: self.system.net_util_percent,
             tok_per_sec: self.live_rate.total_tok_s,
         }
     }
 
-    pub fn webview_payload(&self, view: &str, pinned: bool) -> String {
-        // Compute Model x Effort speed summary from completed recent turns.
-        let mut model_groups: BTreeMap<(String, String), (usize, f64, f64, f64, usize)> = BTreeMap::new();
-        for t in &self.turns {
-            if !t.completed || t.output_tokens <= 0 {
-                continue;
-            }
-            let Some(m) = t.model.as_deref().filter(|s| !s.trim().is_empty()) else {
-                continue;
-            };
-            let eff = t.effort.clone().unwrap_or_default();
-            let entry = model_groups
-                .entry((m.to_string(), eff))
-                .or_insert((0, 0.0, 0.0, 0.0, 0));
-            if let Some(llm) = t.last_response_tok_s.filter(|v| v.is_finite() && *v > 0.0) {
-                entry.0 += 1;
-                entry.1 += llm;
-                if llm > entry.2 {
-                    entry.2 = llm;
-                }
-            }
-            if let Some(avg) = t.turn_avg_tok_s.filter(|v| v.is_finite() && *v > 0.0) {
-                entry.3 += avg;
-                entry.4 += 1;
-            }
-        }
-        let mut model_speeds: Vec<Value> = model_groups
-            .into_iter()
-            .filter(|(_, (cnt, _, _, _, tcnt))| *cnt > 0 || *tcnt > 0)
-            .map(|((model, effort), (cnt, sum_llm, max_llm, sum_turn, tcnt))| {
+    /// Build a surgical versioned JSON patch containing ONLY domains whose revision advanced since
+    /// `sent` (or full snapshot when `full == true`). Never performs file I/O or DPAPI on UI thread!
+    pub fn build_webview_patch(
+        &self,
+        view: &str,
+        pinned: bool,
+        sent: &mut DomainRevs,
+        full: bool,
+    ) -> Option<String> {
+        let mut parts = serde_json::Map::new();
+
+        if full || self.revs.live != sent.live {
+            sent.live = self.revs.live;
+            parts.insert(
+                "live".into(),
                 json!({
-                    "model": model,
-                    "effort": effort,
-                    "samples": cnt.max(tcnt),
-                    "avgLlmTokS": if cnt > 0 { Some(sum_llm / cnt as f64) } else { None },
-                    "maxLlmTokS": if cnt > 0 { Some(max_llm) } else { None },
-                    "avgTurnTokS": if tcnt > 0 { Some(sum_turn / tcnt as f64) } else { None },
+                    "rev": self.revs.live,
+                    "value": {
+                        "liveRate": self.live_rate,
+                        "turns": self.turns,
+                        "modelSpeeds": self.model_speeds,
+                        "system": self.system,
+                    }
+                }),
+            );
+        }
+        if full || self.revs.ledger != sent.ledger {
+            sent.ledger = self.revs.ledger;
+            parts.insert(
+                "ledger".into(),
+                json!({
+                    "rev": self.revs.ledger,
+                    "value": self.tokens,
+                }),
+            );
+        }
+        if full || self.revs.quota != sent.quota || self.revs.settings != sent.settings {
+            let model = self.dock_model();
+            let visible_keys: std::collections::HashSet<&str> = model
+                .visible_rings
+                .iter()
+                .map(|r| r.card_key.as_str())
+                .collect();
+            let codex_tiers = self.settings.visible_tiers("codex");
+            let agy_tiers = self.settings.visible_tiers("antigravity");
+            let card_meta: BTreeMap<String, Value> = self
+                .quota
+                .cards
+                .iter()
+                .map(|c| {
+                    let did = c.dock_item_id();
+                    let hidden = self.settings.is_dock_item_hidden(
+                        &c.provider,
+                        &c.key,
+                        &did,
+                        c.selector.as_deref(),
+                    );
+                    let enabled = self.settings.is_provider_card_enabled(&c.provider);
+                    let tier_ok = c.badge.as_deref().is_none_or(|b| {
+                        let t = normalize_tier_name(b);
+                        match c.provider.as_str() {
+                            "codex" => codex_tiers.iter().any(|x| x == t),
+                            "antigravity" => agy_tiers.iter().any(|x| x == t),
+                            _ => true,
+                        }
+                    });
+                    let dock_status = if hidden {
+                        "hidden"
+                    } else if !enabled {
+                        "disabled"
+                    } else if !tier_ok {
+                        "tier_filtered"
+                    } else if visible_keys.contains(c.key.as_str()) {
+                        "visible"
+                    } else {
+                        "overflow"
+                    };
+                    (
+                        c.key.clone(),
+                        json!({
+                            "dockId": did,
+                            "hidden": hidden,
+                            "dockStatus": dock_status,
+                        }),
+                    )
                 })
-            })
-            .collect();
-        model_speeds.sort_by(|a, b| {
-            b["samples"]
-                .as_u64()
-                .unwrap_or(0)
-                .cmp(&a["samples"].as_u64().unwrap_or(0))
-        });
-        model_speeds.truncate(12);
+                .collect();
+            sent.quota = self.revs.quota;
+            parts.insert(
+                "quota".into(),
+                json!({
+                    "rev": self.revs.quota,
+                    "value": {
+                        "quota": self.quota,
+                        "cardMeta": card_meta,
+                        "codexAdvice": self.codex_advice,
+                        "focusCardKey": self.focus_card_key,
+                    }
+                }),
+            );
+        }
+        if full || self.revs.router != sent.router {
+            sent.router = self.revs.router;
+            parts.insert(
+                "router".into(),
+                json!({
+                    "rev": self.revs.router,
+                    "value": {
+                        "router": self.router,
+                        "projectKey": self.router_project_key,
+                        "historyMode": self.router_history_mode,
+                        "detailsMode": self.router_details_mode,
+                        "historyItems": self.router_history_items,
+                        "historyTotal": self.router_history_total,
+                        "historyLoading": self.router_history_loading,
+                    }
+                }),
+            );
+        }
+        if full || self.revs.settings != sent.settings {
+            sent.settings = self.revs.settings;
+            parts.insert(
+                "settings".into(),
+                json!({
+                    "rev": self.revs.settings,
+                    "value": {
+                        "settings": self.settings,
+                        "codexVisibleTiers": self.settings.visible_tiers("codex"),
+                        "agyVisibleTiers": self.settings.visible_tiers("antigravity"),
+                        "modules": self.settings.list_modules(),
+                    }
+                }),
+            );
+        }
+        if full || self.revs.accounts != sent.accounts {
+            sent.accounts = self.revs.accounts;
+            parts.insert(
+                "accounts".into(),
+                json!({
+                    "rev": self.revs.accounts,
+                    "value": {
+                        "codexAccounts": self.codex_accounts_cache,
+                        "codexAccountsTotal": self.codex_accounts_total,
+                        "importPreview": {
+                            "open": self.import_preview.open,
+                            "fileCount": self.import_preview.files.len(),
+                            "accounts": self.import_preview.accounts,
+                            "skipped": self.import_preview.skipped,
+                            "error": self.import_preview.error,
+                        }
+                    }
+                }),
+            );
+        }
+        if full || self.revs.operation != sent.operation {
+            sent.operation = self.revs.operation;
+            parts.insert(
+                "operation".into(),
+                json!({
+                    "rev": self.revs.operation,
+                    "value": {
+                        "id": self.operation.id,
+                        "kind": self.operation.kind,
+                        "status": self.operation.status,
+                        "message": self.operation.message,
+                        "updatedAt": self.operation.updated_at,
+                        "quotaBusy": self.coords.quota_in_flight.load(Ordering::Relaxed),
+                        "syncBusy": self.coords.sync_in_flight.load(Ordering::Relaxed),
+                    }
+                }),
+            );
+        }
 
-        // Per-card dock IDs & hidden status so Quota/Settings UI can toggle any account ring.
-        let card_meta: BTreeMap<String, Value> = self
-            .quota
-            .cards
-            .iter()
-            .map(|c| {
-                let did = c.dock_item_id();
-                let hidden = self.settings.is_dock_item_hidden(
-                    &c.provider,
-                    &c.key,
-                    &did,
-                    c.selector.as_deref(),
-                );
-                (c.key.clone(), json!({ "dockId": did, "hidden": hidden }))
-            })
-            .collect();
-
-        // Codex imported/Cockpit roster for Settings -> Modules & Accounts.
-        let codex_roster = manage_codex_accounts(&self.paths, "list", &[], &[], false, 0, false)
-            .ok()
-            .map(|r| json!(r.accounts))
-            .unwrap_or_else(|| json!([]));
-
-        let val = json!({
+        if !full && parts.is_empty() {
+            return None;
+        }
+        let msg = json!({
+            "type": if full { "snapshot" } else { "patch" },
             "version": PRODUCT_VERSION,
             "dataDirectory": self.paths.data_dir,
             "view": view,
             "pinned": pinned,
-            "settings": self.settings,
-            "codexVisibleTiers": self.settings.visible_tiers("codex"),
-            "agyVisibleTiers": self.settings.visible_tiers("antigravity"),
-            "modules": self.settings.list_modules(),
-            "cardMeta": card_meta,
-            "codexAccounts": codex_roster,
-            "modelSpeeds": model_speeds,
-            "liveRate": self.live_rate,
-            "tokens": self.tokens,
-            "turns": self.turns,
-            "quota": self.quota,
-            "system": self.system,
-            "router": self.router,
-            "routerProjectKey": self.router_project_key,
+            "focusCardKey": self.focus_card_key,
+            "parts": parts,
         });
-        serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())
+        serde_json::to_string(&msg).ok()
     }
 
     pub fn window_inspection(&self) -> WindowInspection {
@@ -325,11 +573,9 @@ impl SharedAppState {
             .ok()
             .map(|p| p.to_string_lossy().to_string());
         let visible_codex = self
-            .quota
-            .cards
-            .iter()
-            .filter(|c| c.provider == "codex")
-            .count();
+            .window
+            .painted_codex_rings
+            .max(self.dock_model().visible_rings.iter().filter(|r| r.provider == "codex").count());
         WindowInspection {
             running: true,
             process_id: std::process::id(),
@@ -391,6 +637,58 @@ impl SharedAppState {
     }
 }
 
+/// Precompute weighted Model × Effort speed comparisons in the background (total output / total LLM time).
+fn compute_model_speeds(turns: &[ConversationTurn]) -> Vec<Value> {
+    let mut groups: BTreeMap<(String, String), (usize, f64, f64, f64, f64, f64)> = BTreeMap::new();
+    for t in turns {
+        if !t.completed || t.output_tokens <= 0 {
+            continue;
+        }
+        let Some(m) = t.model.as_deref().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let eff = t.effort.clone().unwrap_or_default();
+        let entry = groups
+            .entry((m.to_string(), eff))
+            .or_insert((0, 0.0, 0.0, 0.0, 0.0, 0.0));
+        entry.0 += 1;
+        if let Some(llm) = t.last_response_tok_s.filter(|v| v.is_finite() && *v > 0.0) {
+            let out = t.output_tokens as f64;
+            entry.1 += out;
+            entry.2 += out / llm;
+            if llm > entry.3 {
+                entry.3 = llm;
+            }
+        }
+        if t.elapsed_seconds > 0.05 {
+            entry.4 += t.output_tokens as f64;
+            entry.5 += t.elapsed_seconds;
+        }
+    }
+    let mut rows: Vec<Value> = groups
+        .into_iter()
+        .filter(|(_, (cnt, _, llm_s, _, _, turn_s))| *cnt > 0 && (*llm_s > 0.0 || *turn_s > 0.0))
+        .map(|((model, effort), (cnt, out_llm, sec_llm, max_llm, out_turn, sec_turn))| {
+            json!({
+                "model": model,
+                "effort": effort,
+                "samples": cnt,
+                "avgLlmTokS": (sec_llm > 0.0).then_some(out_llm / sec_llm),
+                "maxLlmTokS": (max_llm > 0.0).then_some(max_llm),
+                "avgTurnTokS": (sec_turn > 0.0).then_some(out_turn / sec_turn),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b["samples"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["samples"].as_u64().unwrap_or(0))
+    });
+    rows.truncate(12);
+    rows
+}
+
 fn normalize_tier_name(badge: &str) -> &'static str {
     let b = badge.trim().to_ascii_lowercase();
     if b.contains("ultra") {
@@ -410,15 +708,189 @@ pub fn push_ui_command(state: &Arc<RwLock<SharedAppState>>, main_hwnd_raw: isize
     if let Ok(mut s) = state.write() {
         s.pending_commands.push(cmd);
     }
-    notify_main(main_hwnd_raw, WM_UI_COMMAND);
+    notify_main_raw(main_hwnd_raw, WM_UI_COMMAND);
 }
 
-pub fn notify_main(main_hwnd_raw: isize, msg: u32) {
+/// Coalesced state notification: multiple background threads firing within the same frame post at most 1 WM_STATE_UPDATED!
+pub fn notify_state_dirty(state: &Arc<RwLock<SharedAppState>>, main_hwnd_raw: isize) {
+    let coords = match state.read() {
+        Ok(s) => s.coords.clone(),
+        Err(_) => return,
+    };
+    if !coords.state_dirty.swap(true, Ordering::AcqRel) {
+        notify_main_raw(main_hwnd_raw, WM_STATE_UPDATED);
+    }
+}
+
+pub fn notify_main_raw(main_hwnd_raw: isize, msg: u32) {
     if main_hwnd_raw != 0 {
         unsafe {
             let _ = PostMessageW(Some(HWND(main_hwnd_raw as *mut _)), msg, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+/// Reload masked Codex accounts cache in background (NEVER on UI thread!).
+pub fn refresh_codex_accounts_cache(state: &Arc<RwLock<SharedAppState>>, main_hwnd: isize) {
+    let paths = state.read().unwrap().paths.clone();
+    let mut all_rows = Vec::new();
+    let mut offset = 0usize;
+    let mut total = 0usize;
+    while let Ok(res) = manage_codex_accounts(&paths, "list", &[], &[], false, offset, false) {
+        total = res.total;
+        all_rows.extend(res.accounts);
+        match res.next_offset {
+            Some(next) if next > offset => offset = next,
+            _ => break,
+        }
+    }
+    if let Ok(mut s) = state.write() {
+        s.codex_accounts_cache = all_rows;
+        s.codex_accounts_total = total;
+        s.revs.accounts += 1;
+    }
+    notify_state_dirty(state, main_hwnd);
+}
+
+/// Single-flight quota refresh coordinator: deduplicates concurrent triggers, updates milestone alerts,
+/// and reports crisp pending/success/error feedback to the panel.
+pub fn trigger_quota_refresh(
+    state: Arc<RwLock<SharedAppState>>,
+    main_hwnd: isize,
+    rt: &tokio::runtime::Handle,
+    user_initiated: bool,
+) {
+    let coords = state.read().unwrap().coords.clone();
+    if coords.quota_in_flight.swap(true, Ordering::AcqRel) {
+        coords.quota_pending_rerun.store(true, Ordering::Release);
+        return;
+    }
+    if user_initiated {
+        let zh = state.read().unwrap().settings.locale.starts_with("zh");
+        if let Ok(mut s) = state.write() {
+            s.set_operation(
+                "refreshQuota",
+                "pending",
+                if zh { "正在刷新账号额度..." } else { "Refreshing account quotas..." },
+            );
+        }
+        notify_state_dirty(&state, main_hwnd);
+    }
+
+    rt.spawn(async move {
+        let mut tracker = QuotaMilestoneTracker::default();
+        // Prime milestone baseline from currently cached cards on first run.
+        {
+            let s = state.read().unwrap();
+            let zh = s.settings.locale.starts_with("zh");
+            let _ = tracker.evaluate(&s.quota.cards, false, zh);
+        }
+
+        loop {
+            coords.quota_pending_rerun.store(false, Ordering::Release);
+            let (paths, settings) = {
+                let s = state.read().unwrap();
+                (s.paths.clone(), s.settings.clone())
+            };
+            let engine = QuotaEngine::new(paths);
+            let snap = engine.refresh_all(&settings).await;
+            let advice = recommend_codex_accounts(&snap.cards, Utc::now());
+            let zh = settings.locale.starts_with("zh");
+            let alert = tracker.evaluate(&snap.cards, settings.enable_alerts, zh);
+            let card_cnt = snap.cards.len();
+            let err_cnt = snap.cards.iter().filter(|c| c.error.is_some()).count();
+
+            if let Ok(mut s) = state.write() {
+                s.quota = snap;
+                s.codex_advice = advice;
+                s.revs.quota += 1;
+                if user_initiated {
+                    let msg = if err_cnt == 0 {
+                        if zh {
+                            format!("已刷新 {card_cnt} 个账号额度")
+                        } else {
+                            format!("Refreshed {card_cnt} account quotas")
+                        }
+                    } else if zh {
+                        format!("已刷新 {card_cnt} 个账号（{err_cnt} 项部分失败）")
+                    } else {
+                        format!("Refreshed {card_cnt} accounts ({err_cnt} partial errors)")
+                    };
+                    s.set_operation("refreshQuota", "success", msg);
+                }
+            }
+            if let Some(ev) = alert {
+                push_ui_command(&state, main_hwnd, UiCommand::ShowBalloon(ev));
+            }
+            notify_state_dirty(&state, main_hwnd);
+
+            if !coords.quota_pending_rerun.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        coords.quota_in_flight.store(false, Ordering::Release);
+        notify_state_dirty(&state, main_hwnd);
+    });
+}
+
+/// On-demand async Router history fetch with sequence cancellation (never stalls 2s overview loop!).
+pub fn trigger_router_history_fetch(
+    state: Arc<RwLock<SharedAppState>>,
+    main_hwnd: isize,
+    rt: &tokio::runtime::Handle,
+) {
+    let (coords, scope, project_key) = {
+        let mut s = state.write().unwrap();
+        s.router_history_loading = true;
+        s.revs.router += 1;
+        (
+            s.coords.clone(),
+            s.settings.router_history_scope.clone(),
+            s.router_project_key.clone(),
+        )
+    };
+    let seq = coords.router_hist_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    notify_state_dirty(&state, main_hwnd);
+
+    rt.spawn(async move {
+        let client = RouterClient::default();
+        let day = if scope == "today" {
+            Local::now().format("%Y-%m-%d").to_string()
+        } else {
+            String::new()
+        };
+        let res = if project_key != "all" {
+            client.read_project_history(&project_key, &day, "", 0, 100).await
+        } else {
+            client
+                .read_verify_history(&scope, &day, "", 0, 100)
+                .await
+        };
+        if coords.router_hist_seq.load(Ordering::Acquire) != seq {
+            return; // superseded by newer query!
+        }
+        if let Ok(mut s) = state.write() {
+            s.router_history_loading = false;
+            if let Ok(val) = res {
+                let items = val
+                    .get("items")
+                    .or_else(|| val.get("records"))
+                    .or_else(|| val.get("recent"))
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let total = val
+                    .get("total")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(items.len());
+                s.router_history_items = items;
+                s.router_history_total = total;
+            }
+            s.revs.router += 1;
+        }
+        notify_state_dirty(&state, main_hwnd);
+    });
 }
 
 /// Start background Tokio runtime driving live tok/s scanning, system metrics, ledger, quota, Router & NamedPipe IPC.
@@ -432,6 +904,12 @@ pub fn spawn_background_runtime(
         .build()
         .expect("tokio runtime");
 
+    // 0) Initial background load of masked Codex accounts cache (off UI thread!)
+    let acc_state = state.clone();
+    rt.spawn_blocking(move || {
+        refresh_codex_accounts_cache(&acc_state, main_hwnd_raw);
+    });
+
     // 1) NamedPipe IPC server
     let ipc_state = state.clone();
     let rt_handle = rt.handle().clone();
@@ -443,32 +921,42 @@ pub fn spawn_background_runtime(
         });
     });
 
-    // 2) Fast loop: live tok/s scanner + Win32 CPU/RAM/Network (1s when panel open, 2s idle)
+    // 2) Fast loop: live tok/s scanner + Win32 CPU/RAM/Disk/Network (1s only when Usage panel visible, 2s otherwise)
     let fast_state = state.clone();
     rt.spawn(async move {
-        let paths = fast_state.read().unwrap().paths.clone();
+        let (paths, coords) = {
+            let s = fast_state.read().unwrap();
+            (s.paths.clone(), s.coords.clone())
+        };
         let mut scanner = UnifiedConversationScanner::new();
         let mut sys = SystemMetricsSampler::new(&paths);
         loop {
+            if coords.reset_sys_baselines.swap(false, Ordering::AcqRel) {
+                sys.reset_baselines();
+            }
             let snap = scanner.refresh(&paths, Utc::now());
+            let speeds = compute_model_speeds(&snap.turns);
             let metrics = sys.sample();
-            let panel_open = {
+            let usage_open = {
                 let mut s = fast_state.write().unwrap();
                 s.live_rate = snap.live_rate;
                 s.turns = snap.turns;
+                s.model_speeds = speeds;
                 s.scanned_bytes = snap.scanned_bytes;
                 s.system = metrics;
-                s.window.panel_visible
+                s.revs.live += 1;
+                s.window.panel_visible && s.window.panel_view == "usage"
             };
-            notify_main(main_hwnd_raw, WM_STATE_UPDATED);
-            tokio::time::sleep(Duration::from_millis(if panel_open { 1000 } else { 2000 })).await;
+            notify_state_dirty(&fast_state, main_hwnd_raw);
+            tokio::time::sleep(Duration::from_millis(if usage_open { 1000 } else { 2000 })).await;
         }
     });
 
-    // 3) Router monitor loop (every 2s when enabled)
+    // 3) Router monitor loop (every 2s when enabled; clears stale state when disabled)
     let router_state = state.clone();
     rt.spawn(async move {
         let client = RouterClient::default();
+        let mut was_enabled = false;
         loop {
             let enabled = router_state
                 .read()
@@ -476,55 +964,95 @@ pub fn spawn_background_runtime(
                 .settings
                 .is_module_enabled(MODULE_ROUTER, false);
             if enabled {
+                was_enabled = true;
                 let ov = client.poll_overview().await;
                 if let Ok(mut s) = router_state.write() {
                     s.router = ov;
+                    s.revs.router += 1;
                 }
-                notify_main(main_hwnd_raw, WM_STATE_UPDATED);
+                notify_state_dirty(&router_state, main_hwnd_raw);
+            } else if was_enabled {
+                was_enabled = false;
+                if let Ok(mut s) = router_state.write() {
+                    s.router = RouterOverview::default();
+                    s.router_history_items.clear();
+                    s.router_history_total = 0;
+                    s.revs.router += 1;
+                }
+                notify_state_dirty(&router_state, main_hwnd_raw);
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
 
-    // 4) Token ledger incremental refresh loop (every 30s, delayed 5s after startup to avoid double-parse)
+    // 4) Token ledger incremental refresh loop (every 30s, delayed 5s after startup)
     let ledger_state = state.clone();
     rt.spawn(async move {
         let paths = ledger_state.read().unwrap().paths.clone();
         let mut ledger = UnifiedTokenLedger::new(paths);
         if let Ok(mut s) = ledger_state.write() {
             s.tokens = ledger.summary().clone();
+            s.revs.ledger += 1;
         }
-        notify_main(main_hwnd_raw, WM_STATE_UPDATED);
+        notify_state_dirty(&ledger_state, main_hwnd_raw);
         tokio::time::sleep(Duration::from_secs(5)).await;
         loop {
             let summary = ledger.refresh(Utc::now());
             if let Ok(mut s) = ledger_state.write() {
                 s.tokens = summary;
+                s.revs.ledger += 1;
             }
-            notify_main(main_hwnd_raw, WM_STATE_UPDATED);
+            notify_state_dirty(&ledger_state, main_hwnd_raw);
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });
 
-    // 5) Quota providers refresh loop (startup + every refreshMinutes)
+    // 5) Scheduled Quota refresh loop (respects refreshMinutes immediately via Notify!)
     let quota_state = state.clone();
+    let rt_q = rt.handle().clone();
     rt.spawn(async move {
-        let paths = quota_state.read().unwrap().paths.clone();
-        let engine = QuotaEngine::new(paths);
+        let coords = quota_state.read().unwrap().coords.clone();
         loop {
-            let settings = quota_state.read().unwrap().settings.clone();
-            let snap = engine.refresh_all(&settings).await;
-            let mins = {
-                let mut s = quota_state.write().unwrap();
-                s.quota = snap;
-                s.settings.refresh_minutes.clamp(1, 60) as u64
-            };
-            notify_main(main_hwnd_raw, WM_STATE_UPDATED);
-            tokio::time::sleep(Duration::from_secs(mins * 60)).await;
+            trigger_quota_refresh(quota_state.clone(), main_hwnd_raw, &rt_q, false);
+            let mins = quota_state
+                .read()
+                .unwrap()
+                .settings
+                .refresh_minutes
+                .clamp(1, 60) as u64;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(mins * 60)) => {}
+                _ = coords.quota_wake.notified() => {}
+            }
         }
     });
 
     rt
+}
+
+/// Save settings asynchronously on blocking pool so UI thread never blocks on the 5s file lock.
+fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime::Handle, main_hwnd: isize) {
+    let (paths, snapshot, zh) = {
+        let s = state.read().unwrap();
+        (s.paths.clone(), s.settings.clone(), s.settings.locale.starts_with("zh"))
+    };
+    let st2 = state.clone();
+    rt.spawn_blocking(move || {
+        if let Err(e) = snapshot.save(&paths) {
+            if let Ok(mut s) = st2.write() {
+                s.set_operation(
+                    "saveSettings",
+                    "error",
+                    if zh {
+                        format!("设置保存失败：{e}")
+                    } else {
+                        format!("Failed to save settings: {e}")
+                    },
+                );
+            }
+            notify_state_dirty(&st2, main_hwnd);
+        }
+    });
 }
 
 async fn handle_ipc_request(
@@ -577,15 +1105,42 @@ async fn handle_ipc_request(
                 if !s.settings.set_module_enabled(id, enabled) {
                     return ApiResponseEnvelope::err(rid, "plugin_not_found", "Module not found.", false);
                 }
-                let _ = s.settings.save(&s.paths);
+                if let Err(e) = s.settings.save(&s.paths) {
+                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e.to_string(), false);
+                }
                 s.config_revision += 1;
+                s.revs.settings += 1;
                 s.settings.list_modules().into_iter().find(|m| m.id == id)
             };
-            notify_main(main_hwnd, WM_STATE_UPDATED);
+            push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
+            notify_state_dirty(&state, main_hwnd);
             ApiResponseEnvelope::ok(rid, json!(res))
         }
         "ui.mini.get" => {
             let s = state.read().unwrap();
+            let dock_blocks: Vec<Value> = if !s.window.block_bounds.is_empty() {
+                s.window
+                    .block_bounds
+                    .iter()
+                    .map(|(id, b)| json!({"blockId": id, "bounds": b}))
+                    .collect()
+            } else {
+                let layout = DockLayout::compute(&s.dock_model(), 40.0);
+                let scale = (s.window.dpi.max(96) as f32) / 96.0;
+                layout
+                    .blocks
+                    .iter()
+                    .map(|blk| {
+                        let b = UiBounds {
+                            x: s.window.bounds.x + (blk.left * scale).round() as i32,
+                            y: s.window.bounds.y,
+                            width: ((blk.right - blk.left) * scale).round() as i32,
+                            height: s.window.bounds.height,
+                        };
+                        json!({"blockId": blk.id, "bounds": b})
+                    })
+                    .collect()
+            };
             ApiResponseEnvelope::ok(
                 rid,
                 json!({
@@ -594,8 +1149,9 @@ async fn handle_ipc_request(
                     "bounds": s.window.bounds,
                     "anchor": "left",
                     "uiRevision": s.ui_revision,
-                    "areas": [],
-                    "dockBlocks": s.settings.dock_block_order.iter().map(|b| json!({"blockId": b, "bounds": s.window.bounds})).collect::<Vec<_>>(),
+                    "dockBlockOrder": s.settings.dock_block_order,
+                    "areas": dock_blocks,
+                    "dockBlocks": dock_blocks,
                 }),
             )
         }
@@ -609,26 +1165,91 @@ async fn handle_ipc_request(
                     params.get("collapsed").and_then(|v| v.as_bool()).unwrap_or(false)
                 };
                 s.settings.mini_provider_area_collapsed = next;
-                let _ = s.settings.save(&s.paths);
+                if let Err(e) = s.settings.save(&s.paths) {
+                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e.to_string(), false);
+                }
                 s.ui_revision += 1;
+                s.revs.settings += 1;
                 next
             };
             push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
+            notify_state_dirty(&state, main_hwnd);
             ApiResponseEnvelope::ok(rid, json!({ "collapsed": collapsed }))
+        }
+        "ui.mini.moveArea" => {
+            let Some(area_id) = params.get("areaId").and_then(|v| v.as_str()) else {
+                return ApiResponseEnvelope::err(rid, "invalid_request", "areaId required.", false);
+            };
+            let before_id = params.get("beforeAreaId").and_then(|v| v.as_str());
+            let expected_rev = params
+                .get("expectedUiRevision")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let (changed, order, rev) = {
+                let mut s = state.write().unwrap();
+                if expected_rev > 0 && expected_rev != s.ui_revision {
+                    return ApiResponseEnvelope::err(
+                        rid,
+                        "state_conflict",
+                        "UI revision changed; retry move.",
+                        true,
+                    );
+                }
+                let ch = match s.settings.move_dock_block(area_id, before_id) {
+                    Ok(c) => c,
+                    Err(code) => {
+                        return ApiResponseEnvelope::err(
+                            rid,
+                            "invalid_request",
+                            &format!("Invalid dock block ({code})."),
+                            false,
+                        );
+                    }
+                };
+                if ch {
+                    if let Err(e) = s.settings.save(&s.paths) {
+                        return ApiResponseEnvelope::err(
+                            rid,
+                            "settings_unavailable",
+                            &e.to_string(),
+                            false,
+                        );
+                    }
+                    s.ui_revision += 1;
+                    s.revs.settings += 1;
+                }
+                (ch, s.settings.dock_block_order.clone(), s.ui_revision)
+            };
+            if changed {
+                push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
+                notify_state_dirty(&state, main_hwnd);
+            }
+            ApiResponseEnvelope::ok(
+                rid,
+                json!({ "changed": changed, "dockBlockOrder": order, "uiRevision": rev }),
+            )
         }
         "ui.dock.accountDisplay" => {
             let provider = params.get("provider").and_then(|v| v.as_str()).unwrap_or("codex");
             let mut s = state.write().unwrap();
+            let mut changed = false;
             if let Some(arr) = params.get("visibleTiers").and_then(|v| v.as_array()) {
-                let tiers: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect();
+                let tiers: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
                 s.settings.set_visible_tiers(provider, tiers);
-                let _ = s.settings.save(&s.paths);
+                changed = true;
             }
             if let Some(open) = params.get("openOverflow").and_then(|v| v.as_bool()) {
                 s.settings.glass_dock_expanded = open;
-                let _ = s.settings.save(&s.paths);
+                changed = true;
+            }
+            if changed {
+                if let Err(e) = s.settings.save(&s.paths) {
+                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e.to_string(), false);
+                }
+                s.ui_revision += 1;
+                s.revs.settings += 1;
                 s.pending_commands.push(UiCommand::SyncPlacement);
-                notify_main(main_hwnd, WM_UI_COMMAND);
+                notify_main_raw(main_hwnd, WM_UI_COMMAND);
             }
             let model = s.dock_model();
             let resp = json!({
@@ -638,51 +1259,87 @@ async fn handle_ipc_request(
                 "hiddenWhenCollapsed": model.hidden_ring_count,
             });
             drop(s);
-            notify_main(main_hwnd, WM_STATE_UPDATED);
+            if changed {
+                notify_state_dirty(&state, main_hwnd);
+            }
             ApiResponseEnvelope::ok(rid, resp)
         }
         "ui.router.setVisible" => {
             let visible = params.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
-            if let Some(pk) = params.get("projectKey").and_then(|v| v.as_str()) {
-                if let Ok(mut s) = state.write() {
-                    s.router_project_key = if pk.trim().is_empty() { "all".into() } else { pk.to_string() };
+            let hist_req = params.get("history").and_then(|v| v.as_bool()).unwrap_or(false);
+            let details_req = params.get("details").and_then(|v| v.as_bool()).unwrap_or(false);
+            {
+                let mut s = state.write().unwrap();
+                if let Some(pk) = params.get("projectKey").and_then(|v| v.as_str()) {
+                    s.router_project_key = if pk.trim().is_empty() {
+                        "all".into()
+                    } else {
+                        pk.to_string()
+                    };
                 }
+                if visible {
+                    if hist_req {
+                        s.router_history_mode = true;
+                    }
+                    if details_req {
+                        s.router_details_mode = true;
+                    }
+                }
+                s.revs.router += 1;
             }
             if visible {
-                push_ui_command(&state, main_hwnd, UiCommand::OpenPanel { view: "router".into(), pin: true });
+                trigger_router_history_fetch(state.clone(), main_hwnd, &rt);
+                push_ui_command(
+                    &state,
+                    main_hwnd,
+                    UiCommand::OpenPanel {
+                        view: "router".into(),
+                        pin: true,
+                        focus_card_key: None,
+                    },
+                );
             } else {
                 push_ui_command(&state, main_hwnd, UiCommand::HidePanel);
             }
+            notify_state_dirty(&state, main_hwnd);
             ApiResponseEnvelope::ok(rid, json!({}))
         }
         "app.openSettings" => {
-            push_ui_command(&state, main_hwnd, UiCommand::OpenPanel { view: "settings".into(), pin: true });
+            push_ui_command(
+                &state,
+                main_hwnd,
+                UiCommand::OpenPanel {
+                    view: "settings".into(),
+                    pin: true,
+                    focus_card_key: None,
+                },
+            );
             ApiResponseEnvelope::ok(rid, json!({}))
         }
         "ui.codex.import.open" => {
-            push_ui_command(&state, main_hwnd, UiCommand::OpenPanel { view: "settings".into(), pin: true });
+            push_ui_command(
+                &state,
+                main_hwnd,
+                UiCommand::OpenPanel {
+                    view: "settings".into(),
+                    pin: true,
+                    focus_card_key: None,
+                },
+            );
+            push_ui_command(&state, main_hwnd, UiCommand::PickCodexImportFiles);
             ApiResponseEnvelope::ok(rid, json!({}))
         }
         "app.requestRefresh" => {
             let reload = params.get("reloadSettings").and_then(|v| v.as_bool()).unwrap_or(false);
-            let (paths, settings) = {
+            if reload {
                 let mut s = state.write().unwrap();
-                if reload {
-                    if let Ok(loaded) = AppSettings::load_checked(&s.paths) {
-                        s.settings = loaded;
-                    }
+                if let Ok(loaded) = AppSettings::load_checked(&s.paths) {
+                    s.settings = loaded;
+                    s.revs.settings += 1;
                 }
-                (s.paths.clone(), s.settings.clone())
-            };
-            let st2 = state.clone();
-            rt.spawn(async move {
-                let engine = QuotaEngine::new(paths);
-                let snap = engine.refresh_all(&settings).await;
-                if let Ok(mut s) = st2.write() {
-                    s.quota = snap;
-                }
-                notify_main(main_hwnd, WM_STATE_UPDATED);
-            });
+            }
+            trigger_quota_refresh(state.clone(), main_hwnd, &rt, false);
+            notify_state_dirty(&state, main_hwnd);
             ApiResponseEnvelope::ok(rid, json!({}))
         }
         "codex.accounts.manage" => {
@@ -693,8 +1350,15 @@ async fn handle_ipc_request(
             let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
             let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             match manage_codex_accounts(&paths, action, &files, &ids, all, offset, true) {
-                Ok(res) => ApiResponseEnvelope::ok(rid, json!(res)),
-                Err(e) => ApiResponseEnvelope::err(rid, e.code, e.message, false),
+                Ok(res) => {
+                    if res.refresh_requested {
+                        let st_c = state.clone();
+                        rt.spawn_blocking(move || refresh_codex_accounts_cache(&st_c, main_hwnd));
+                        trigger_quota_refresh(state.clone(), main_hwnd, &rt, false);
+                    }
+                    ApiResponseEnvelope::ok(rid, json!(res))
+                }
+                Err(e) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
             }
         }
         "cockpit.accounts.manage" => {
@@ -702,8 +1366,11 @@ async fn handle_ipc_request(
             let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             if action == "sync" {
                 match sync_cockpit_accounts(&paths).await {
-                    Ok(v) => ApiResponseEnvelope::ok(rid, v),
-                    Err(e) => ApiResponseEnvelope::err(rid, e.code, e.message, false),
+                    Ok(v) => {
+                        trigger_quota_refresh(state.clone(), main_hwnd, &rt, false);
+                        ApiResponseEnvelope::ok(rid, v)
+                    }
+                    Err(e) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
                 }
             } else {
                 let platform = params.get("platform").and_then(|v| v.as_str());
@@ -719,7 +1386,7 @@ async fn handle_ipc_request(
     }
 }
 
-/// Apply a message arriving from the embedded WebView2 UI.
+/// Apply a message arriving from the embedded WebView2 UI (non-blocking, with explicit operation feedback!).
 pub fn handle_webview_message(
     state: &Arc<RwLock<SharedAppState>>,
     main_hwnd: isize,
@@ -732,48 +1399,173 @@ pub fn handle_webview_message(
         "hide" => return Some(UiCommand::HidePanel),
         "quitApp" => return Some(UiCommand::Quit),
         "refreshQuota" => {
-            let (paths, settings) = {
-                let s = state.read().unwrap();
-                (s.paths.clone(), s.settings.clone())
-            };
-            let st2 = state.clone();
-            rt.spawn(async move {
-                let engine = QuotaEngine::new(paths);
-                let snap = engine.refresh_all(&settings).await;
-                if let Ok(mut s) = st2.write() {
-                    s.quota = snap;
-                }
-                notify_main(main_hwnd, WM_STATE_UPDATED);
-            });
+            trigger_quota_refresh(state.clone(), main_hwnd, rt, true);
         }
         "syncCockpit" => {
-            let paths = state.read().unwrap().paths.clone();
+            let coords = state.read().unwrap().coords.clone();
+            if coords.sync_in_flight.swap(true, Ordering::AcqRel) {
+                return None;
+            }
+            let (paths, zh) = {
+                let mut s = state.write().unwrap();
+                let zh = s.settings.locale.starts_with("zh");
+                s.set_operation(
+                    "syncCockpit",
+                    "pending",
+                    if zh { "正在同步本机 Cockpit 账号..." } else { "Syncing Cockpit accounts..." },
+                );
+                (s.paths.clone(), zh)
+            };
+            notify_state_dirty(state, main_hwnd);
             let st2 = state.clone();
+            let rt2 = rt.clone();
             rt.spawn(async move {
-                let _ = sync_cockpit_accounts(&paths).await;
-                let _ = manage_codex_accounts(&paths, "sync", &[], &[], true, 0, true);
-                let settings = st2.read().unwrap().settings.clone();
-                let engine = QuotaEngine::new(paths);
-                let snap = engine.refresh_all(&settings).await;
+                let cockpit_res = sync_cockpit_accounts(&paths).await;
+                let codex_res =
+                    manage_codex_accounts(&paths, "sync", &[], &[], true, 0, true);
+                coords.sync_in_flight.store(false, Ordering::Release);
+                refresh_codex_accounts_cache(&st2, main_hwnd);
+
+                let (status, msg) = match (&cockpit_res, &codex_res) {
+                    (Ok(cv), Ok(cx)) => {
+                        let tot = cv.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let m = if zh {
+                            format!("同步完成：Cockpit {tot} 账号 · Codex 新增/更新 {}", cx.changed)
+                        } else {
+                            format!("Synced: {tot} Cockpit · {} Codex updated", cx.changed)
+                        };
+                        ("success", m)
+                    }
+                    (Err(e), Ok(cx)) => {
+                        let m = if zh {
+                            format!("Codex 已同步（{} 变更）；Cockpit CLI 不可用（{}）", cx.changed, e.message)
+                        } else {
+                            format!("Codex synced ({} changed); Cockpit unavailable ({})", cx.changed, e.message)
+                        };
+                        ("error", m)
+                    }
+                    (Ok(cv), Err(e)) => {
+                        let tot = cv.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let m = if zh {
+                            format!("Cockpit 已同步 {tot} 账号；Codex 同步失败（{}）", e.message)
+                        } else {
+                            format!("Cockpit synced ({tot}); Codex sync error ({})", e.message)
+                        };
+                        ("error", m)
+                    }
+                    (Err(e), Err(_)) => (
+                        "error",
+                        if zh {
+                            format!("同步失败：{}", e.message)
+                        } else {
+                            format!("Sync failed: {}", e.message)
+                        },
+                    ),
+                };
                 if let Ok(mut s) = st2.write() {
-                    s.quota = snap;
+                    s.set_operation("syncCockpit", status, msg);
                 }
-                notify_main(main_hwnd, WM_STATE_UPDATED);
+                notify_state_dirty(&st2, main_hwnd);
+                trigger_quota_refresh(st2, main_hwnd, &rt2, false);
+            });
+        }
+        "pickCodexImportFiles" => {
+            return Some(UiCommand::PickCodexImportFiles);
+        }
+        "cancelCodexImport" => {
+            if let Ok(mut s) = state.write() {
+                s.import_preview = ImportPreviewState::default();
+                s.revs.accounts += 1;
+            }
+            notify_state_dirty(state, main_hwnd);
+        }
+        "confirmCodexImport" => {
+            let ids: Vec<String> = v
+                .get("ids")
+                .and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|e| e.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let all = v.get("all").and_then(|x| x.as_bool()).unwrap_or(false);
+            let (paths, files, zh) = {
+                let mut s = state.write().unwrap();
+                let zh = s.settings.locale.starts_with("zh");
+                let files = s.import_preview.files.clone();
+                s.set_operation(
+                    "importCodex",
+                    "pending",
+                    if zh { "正在加密导入 Codex 账号..." } else { "Importing Codex accounts..." },
+                );
+                (s.paths.clone(), files, zh)
+            };
+            notify_state_dirty(state, main_hwnd);
+            let st2 = state.clone();
+            let rt2 = rt.clone();
+            rt.spawn_blocking(move || {
+                match manage_codex_accounts(&paths, "import", &files, &ids, all, 0, true) {
+                    Ok(res) => {
+                        if let Ok(mut s) = st2.write() {
+                            s.import_preview = ImportPreviewState::default();
+                            s.set_operation(
+                                "importCodex",
+                                "success",
+                                if zh {
+                                    format!("已导入 {} 个 Codex 账号（共 {} 个）", res.changed, res.total)
+                                } else {
+                                    format!("Imported {} Codex account(s) ({} total)", res.changed, res.total)
+                                },
+                            );
+                        }
+                        refresh_codex_accounts_cache(&st2, main_hwnd);
+                        trigger_quota_refresh(st2, main_hwnd, &rt2, false);
+                    }
+                    Err(e) => {
+                        if let Ok(mut s) = st2.write() {
+                            s.set_operation("importCodex", "error", e.message);
+                        }
+                        notify_state_dirty(&st2, main_hwnd);
+                    }
+                }
             });
         }
         "removeCodexAccount" => {
-            if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
-                let paths = state.read().unwrap().paths.clone();
-                let _ = manage_codex_accounts(&paths, "remove", &[], &[id.to_string()], false, 0, true);
-                let settings = state.read().unwrap().settings.clone();
+            if let Some(id) = v.get("id").and_then(|x| x.as_str()).map(String::from) {
+                let (paths, zh) = {
+                    let mut s = state.write().unwrap();
+                    let zh = s.settings.locale.starts_with("zh");
+                    s.set_operation(
+                        "removeCodex",
+                        "pending",
+                        if zh { "正在移除 Codex 账号..." } else { "Removing Codex account..." },
+                    );
+                    (s.paths.clone(), zh)
+                };
+                notify_state_dirty(state, main_hwnd);
                 let st2 = state.clone();
-                rt.spawn(async move {
-                    let engine = QuotaEngine::new(paths);
-                    let snap = engine.refresh_all(&settings).await;
-                    if let Ok(mut s) = st2.write() {
-                        s.quota = snap;
+                let rt2 = rt.clone();
+                rt.spawn_blocking(move || {
+                    match manage_codex_accounts(&paths, "remove", &[], &[id], false, 0, true) {
+                        Ok(res) => {
+                            if let Ok(mut s) = st2.write() {
+                                s.set_operation(
+                                    "removeCodex",
+                                    "success",
+                                    if zh {
+                                        format!("已移除账号（剩余 {} 个）", res.total)
+                                    } else {
+                                        format!("Removed account ({} remaining)", res.total)
+                                    },
+                                );
+                            }
+                            refresh_codex_accounts_cache(&st2, main_hwnd);
+                            trigger_quota_refresh(st2, main_hwnd, &rt2, false);
+                        }
+                        Err(e) => {
+                            if let Ok(mut s) = st2.write() {
+                                s.set_operation("removeCodex", "error", e.message);
+                            }
+                            notify_state_dirty(&st2, main_hwnd);
+                        }
                     }
-                    notify_main(main_hwnd, WM_STATE_UPDATED);
                 });
             }
         }
@@ -782,18 +1574,46 @@ pub fn handle_webview_message(
                 v.get("dockId").and_then(|x| x.as_str()),
                 v.get("hidden").and_then(|x| x.as_bool()),
             ) {
-                let mut s = state.write().unwrap();
-                s.settings.set_dock_item_hidden(dock_id, hidden);
-                let _ = s.settings.save(&s.paths);
-                notify_main(main_hwnd, WM_STATE_UPDATED);
+                let card_key = v.get("cardKey").and_then(|x| x.as_str()).unwrap_or("");
+                let provider = v.get("provider").and_then(|x| x.as_str()).unwrap_or("");
+                let mod_id = provider_module_id(provider);
+                {
+                    let mut s = state.write().unwrap();
+                    let zh = s.settings.locale.starts_with("zh");
+                    s.settings
+                        .set_dock_item_hidden_with_aliases(dock_id, &[card_key, provider, mod_id], hidden);
+                    s.revs.settings += 1;
+                    s.set_operation(
+                        "toggleHideCard",
+                        "success",
+                        if hidden {
+                            if zh { "已从任务栏隐藏该账号" } else { "Hidden from taskbar" }
+                        } else if zh {
+                            "已恢复显示到任务栏"
+                        } else {
+                            "Restored to taskbar"
+                        },
+                    );
+                }
+                save_settings_bg(state, rt, main_hwnd);
+                notify_state_dirty(state, main_hwnd);
                 return Some(UiCommand::SyncPlacement);
             }
         }
         "clearHiddenItems" => {
-            let mut s = state.write().unwrap();
-            s.settings.hidden_dock_items.clear();
-            let _ = s.settings.save(&s.paths);
-            notify_main(main_hwnd, WM_STATE_UPDATED);
+            {
+                let mut s = state.write().unwrap();
+                let zh = s.settings.locale.starts_with("zh");
+                s.settings.hidden_dock_items.clear();
+                s.revs.settings += 1;
+                s.set_operation(
+                    "clearHiddenItems",
+                    "success",
+                    if zh { "已恢复全部隐藏的任务栏项" } else { "Restored all hidden dock items" },
+                );
+            }
+            save_settings_bg(state, rt, main_hwnd);
+            notify_state_dirty(state, main_hwnd);
             return Some(UiCommand::SyncPlacement);
         }
         "setTiers" => {
@@ -802,139 +1622,233 @@ pub fn handle_webview_message(
                 v.get("tiers").and_then(|x| x.as_array()),
             ) {
                 let tiers: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
-                let mut s = state.write().unwrap();
-                s.settings.set_visible_tiers(prov, tiers);
-                let _ = s.settings.save(&s.paths);
-                notify_main(main_hwnd, WM_STATE_UPDATED);
+                {
+                    let mut s = state.write().unwrap();
+                    s.settings.set_visible_tiers(prov, tiers);
+                    s.revs.settings += 1;
+                }
+                save_settings_bg(state, rt, main_hwnd);
+                notify_state_dirty(state, main_hwnd);
                 return Some(UiCommand::SyncPlacement);
             }
+        }
+        "setProviderRingWindow" => {
+            if let Some(prov) = v.get("provider").and_then(|x| x.as_str()) {
+                let mode = v
+                    .get("mode")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty() && *s != "default");
+                {
+                    let mut s = state.write().unwrap();
+                    s.settings.set_provider_ring_window_mode(prov, mode);
+                    s.revs.settings += 1;
+                }
+                save_settings_bg(state, rt, main_hwnd);
+                notify_state_dirty(state, main_hwnd);
+                return Some(UiCommand::SyncPlacement);
+            }
+        }
+        "moveBlock" => {
+            if let Some(block_id) = v.get("blockId").and_then(|x| x.as_str()) {
+                let before = v.get("beforeBlockId").and_then(|x| x.as_str());
+                let changed = {
+                    let mut s = state.write().unwrap();
+                    let ok = s.settings.move_dock_block(block_id, before).unwrap_or(false);
+                    if ok {
+                        s.ui_revision += 1;
+                        s.revs.settings += 1;
+                    }
+                    ok
+                };
+                if changed {
+                    save_settings_bg(state, rt, main_hwnd);
+                    notify_state_dirty(state, main_hwnd);
+                    return Some(UiCommand::SyncPlacement);
+                }
+            }
+        }
+        "selectRouterProject" => {
+            if let Some(pk) = v.get("projectKey").and_then(|x| x.as_str()) {
+                {
+                    let mut s = state.write().unwrap();
+                    s.router_project_key = if pk.trim().is_empty() { "all".into() } else { pk.to_string() };
+                    s.revs.router += 1;
+                }
+                trigger_router_history_fetch(state.clone(), main_hwnd, rt);
+                notify_state_dirty(state, main_hwnd);
+            }
+        }
+        "setRouterViewMode" => {
+            {
+                let mut s = state.write().unwrap();
+                if let Some(h) = v.get("historyMode").and_then(|x| x.as_bool()) {
+                    s.router_history_mode = h;
+                }
+                if let Some(d) = v.get("detailsMode").and_then(|x| x.as_bool()) {
+                    s.router_details_mode = d;
+                }
+                s.revs.router += 1;
+            }
+            trigger_router_history_fetch(state.clone(), main_hwnd, rt);
+            notify_state_dirty(state, main_hwnd);
+        }
+        "loadRouterHistory" => {
+            trigger_router_history_fetch(state.clone(), main_hwnd, rt);
+        }
+        "clearFocusCard" => {
+            if let Ok(mut s) = state.write() {
+                s.focus_card_key = None;
+                s.revs.quota += 1;
+            }
+            notify_state_dirty(state, main_hwnd);
         }
         "setModule" => {
             if let (Some(id), Some(en)) = (
                 v.get("id").and_then(|x| x.as_str()),
                 v.get("enabled").and_then(|x| x.as_bool()),
             ) {
-                let mut s = state.write().unwrap();
-                s.settings.set_module_enabled(id, en);
-                let _ = s.settings.save(&s.paths);
-                notify_main(main_hwnd, WM_STATE_UPDATED);
+                {
+                    let mut s = state.write().unwrap();
+                    s.settings.set_module_enabled(id, en);
+                    s.revs.settings += 1;
+                }
+                save_settings_bg(state, rt, main_hwnd);
+                notify_state_dirty(state, main_hwnd);
                 return Some(UiCommand::SyncPlacement);
             }
         }
         "setPref" | "setSetting" => {
             let key = v.get("key").and_then(|x| x.as_str()).unwrap_or("");
             let val = v.get("value")?;
-            let mut s = state.write().unwrap();
             let mut placement_changed = false;
-            match key {
-                "usageSelectedProvider" => {
-                    if let Some(x) = val.as_str() {
-                        s.settings.usage_selected_provider = x.to_string();
+            let mut wake_quota = false;
+            let mut reload_router_hist = false;
+            {
+                let mut s = state.write().unwrap();
+                match key {
+                    "usageSelectedProvider" => {
+                        if let Some(x) = val.as_str() {
+                            s.settings.usage_selected_provider = x.to_string();
+                        }
                     }
-                }
-                "usageBreakdownPeriod" => {
-                    if let Some(x) = val.as_str() {
-                        s.settings.usage_breakdown_period = x.to_string();
+                    "usageBreakdownPeriod" => {
+                        if let Some(x) = val.as_str() {
+                            s.settings.usage_breakdown_period = x.to_string();
+                        }
                     }
-                }
-                "usageBoardLightTheme" => {
-                    if let Some(b) = val.as_bool() {
-                        s.settings.usage_board_light_theme = b;
+                    "usageActivityGrain" => {
+                        if let Some(x) = val.as_str() {
+                            s.settings.usage_activity_grain = x.to_string();
+                        }
                     }
-                }
-                "routerHistoryScope" => {
-                    if let Some(x) = val.as_str() {
-                        s.settings.router_history_scope = x.to_string();
+                    "usageBoardLightTheme" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.usage_board_light_theme = b;
+                        }
                     }
-                }
-                "locale" => {
-                    if let Some(x) = val.as_str() {
-                        s.settings.locale = x.to_string();
+                    "routerHistoryScope" => {
+                        if let Some(x) = val.as_str() {
+                            s.settings.router_history_scope = x.to_string();
+                            reload_router_hist = true;
+                        }
                     }
-                }
-                "refreshMinutes" => {
-                    if let Some(n) = val.as_i64() {
-                        s.settings.refresh_minutes = (n as i32).clamp(1, 60);
+                    "locale" => {
+                        if let Some(x) = val.as_str() {
+                            s.settings.locale = x.to_string();
+                        }
                     }
-                }
-                "glassDockMaxRings" => {
-                    if let Some(n) = val.as_i64() {
-                        s.settings.glass_dock_max_rings = (n as i32).clamp(1, 12);
-                        placement_changed = true;
+                    "refreshMinutes" => {
+                        if let Some(n) = val.as_i64() {
+                            s.settings.refresh_minutes = (n as i32).clamp(1, 60);
+                            wake_quota = true;
+                        }
                     }
-                }
-                "glassDockExpanded" => {
-                    if let Some(b) = val.as_bool() {
-                        s.settings.glass_dock_expanded = b;
-                        placement_changed = true;
+                    "glassDockMaxRings" => {
+                        if let Some(n) = val.as_i64() {
+                            s.settings.glass_dock_max_rings = (n as i32).clamp(1, 12);
+                            placement_changed = true;
+                        }
                     }
-                }
-                "miniProviderAreaCollapsed" => {
-                    if let Some(b) = val.as_bool() {
-                        s.settings.mini_provider_area_collapsed = b;
-                        placement_changed = true;
+                    "glassDockExpanded" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.glass_dock_expanded = b;
+                            placement_changed = true;
+                        }
                     }
-                }
-                "useTaskbarRings" => {
-                    if let Some(b) = val.as_bool() {
-                        s.settings.use_taskbar_rings = b;
-                        placement_changed = true;
+                    "miniProviderAreaCollapsed" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.mini_provider_area_collapsed = b;
+                            placement_changed = true;
+                        }
                     }
-                }
-                "enableAlerts" => {
-                    if let Some(b) = val.as_bool() {
-                        s.settings.enable_alerts = b;
+                    "useTaskbarRings" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.use_taskbar_rings = b;
+                            placement_changed = true;
+                        }
                     }
-                }
-                "enableAnimations" => {
-                    if let Some(b) = val.as_bool() {
-                        s.settings.enable_animations = b;
+                    "enableAlerts" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.enable_alerts = b;
+                        }
                     }
-                }
-                "backgroundPalette" => {
-                    if let Some(x) = val.as_str() {
-                        s.settings.background_palette = x.to_string();
-                        placement_changed = true;
+                    "enableAnimations" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.enable_animations = b;
+                        }
                     }
-                }
-                "antigravityPrimaryGroup" => {
-                    if let Some(x) = val.as_str() {
-                        s.settings.antigravity_primary_group = x.to_string();
-                        placement_changed = true;
+                    "backgroundPalette" => {
+                        if let Some(x) = val.as_str() {
+                            s.settings.background_palette = x.to_string();
+                            placement_changed = true;
+                        }
                     }
-                }
-                "taskbarDocked" => {
-                    if let Some(b) = val.as_bool() {
-                        s.settings.taskbar_docked = b;
-                        placement_changed = true;
+                    "antigravityPrimaryGroup" => {
+                        if let Some(x) = val.as_str() {
+                            s.settings.antigravity_primary_group = x.to_string();
+                            placement_changed = true;
+                        }
                     }
-                }
-                "embedInTaskbar" => {
-                    if let Some(b) = val.as_bool() {
-                        s.settings.embed_in_taskbar = b;
-                        placement_changed = true;
+                    "taskbarDocked" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.taskbar_docked = b;
+                            placement_changed = true;
+                        }
                     }
-                }
-                "openAtLogin" => {
-                    if let Some(b) = val.as_bool() {
-                        s.settings.open_at_login = b;
-                        if !s.paths.isolated_data_root {
-                            if let Ok(exe) = std::env::current_exe() {
-                                apply_startup_registration(b, &exe);
+                    "embedInTaskbar" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.embed_in_taskbar = b;
+                            placement_changed = true;
+                        }
+                    }
+                    "openAtLogin" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.open_at_login = b;
+                            if !s.paths.isolated_data_root {
+                                if let Ok(exe) = std::env::current_exe() {
+                                    apply_startup_registration(b, &exe);
+                                }
                             }
                         }
                     }
-                }
-                "dockRingWindowMode" => {
-                    if let Some(x) = val.as_str() {
-                        s.settings.dock_ring_window_mode = x.to_string();
-                        placement_changed = true;
+                    "dockRingWindowMode" => {
+                        if let Some(x) = val.as_str() {
+                            s.settings.dock_ring_window_mode = x.to_string();
+                            placement_changed = true;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+                s.revs.settings += 1;
             }
-            let _ = s.settings.save(&s.paths);
-            notify_main(main_hwnd, WM_STATE_UPDATED);
+            if wake_quota {
+                state.read().unwrap().coords.quota_wake.notify_one();
+            }
+            if reload_router_hist {
+                trigger_router_history_fetch(state.clone(), main_hwnd, rt);
+            }
+            save_settings_bg(state, rt, main_hwnd);
+            notify_state_dirty(state, main_hwnd);
             if placement_changed {
                 return Some(UiCommand::SyncPlacement);
             }

@@ -9,36 +9,59 @@
     grok: 'Grok', claude: 'Claude', copilot: 'Copilot',
     cursor: 'Cursor', deepseek: 'DeepSeek'
   };
-  const CODEX_TIERS = [
-    ['pro', 'Pro'],
-    ['plus', 'Plus'],
-    ['free', 'Free'],
-    ['other', 'Other'],
-  ];
-  const AGY_TIERS = [
-    ['ultra', 'Ultra'],
-    ['pro', 'Pro'],
-    ['free', 'Free'],
-    ['other', 'Other'],
+  const BLOCK_LABELS_ZH = { accounts: '额度环', router: 'Router', system: '系统指标', rate: '实时吞吐' };
+  const BLOCK_LABELS_EN = { accounts: 'Rings', router: 'Router', system: 'System', rate: 'Rate' };
+  const CODEX_TIERS = [['pro', 'Pro'], ['plus', 'Plus'], ['free', 'Free'], ['other', 'Other']];
+  const AGY_TIERS = [['ultra', 'Ultra'], ['pro', 'Pro'], ['free', 'Free'], ['other', 'Other']];
+  const RING_OVERRIDE_PROVS = [
+    ['codex', 'Codex'],
+    ['claude', 'Claude'],
+    ['antigravity', 'Antigravity'],
+    ['grok', 'Grok'],
   ];
 
-  let state = {
+  const S = {
+    initialized: false,
+    version: '3.0.0',
+    dataDirectory: '',
     view: 'usage',
+    mountedView: '',
     pinned: false,
     locale: 'zh-CN',
     light: false,
+    noAnim: false,
     selectedProvider: '',
     period: 'week',
+    grain: 'daily',
     search: '',
-    quotaFilter: 'all', // all | visible | hidden
+    sessLimit: 40,
+    expandedTurnKey: '',
+    quotaFilter: 'all',
+    strategyExpanded: false,
     routerScope: 'today',
     routerProject: 'all',
     routerSlot: '',
     routerSearch: '',
+    routerHistoryMode: false,
+    routerDetailsMode: false,
+    confirmRemoveId: '',
     modalJson: null,
-    copiedModal: false,
-    heatHover: '',
-    data: null,
+    copyStatus: '',
+    toast: null,
+    toastTimer: 0,
+    lastOpId: 0,
+    revs: {},
+    parts: {
+      live: null,
+      ledger: null,
+      quota: null,
+      router: null,
+      settings: null,
+      accounts: null,
+      operation: null,
+    },
+    dirty: new Set(),
+    rafId: 0,
   };
 
   function post(action, payload = {}) {
@@ -47,8 +70,11 @@
     }
   }
 
-  function zh() { return (state.locale || 'zh-CN').toLowerCase().startsWith('zh'); }
+  function zh() { return (S.locale || 'zh-CN').toLowerCase().startsWith('zh'); }
   function t(c, e) { return zh() ? c : e; }
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
   function fmtTok(n) {
     if (n == null || !isFinite(n)) return '—';
     const a = Math.abs(n);
@@ -90,225 +116,303 @@
     const mi = String(d.getMinutes()).padStart(2, '0');
     return `${mm}-${dd} ${hh}:${mi}`;
   }
-  function esc(s) {
-    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function fmtAgo(iso) {
+    if (!iso) return '';
+    const secs = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+    if (!isFinite(secs)) return '';
+    if (secs < 10) return t('刚刚更新', 'Just now');
+    if (secs < 60) return `${secs}s${t('前', ' ago')}`;
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return `${mins}m${t('前', ' ago')}`;
+    return `${Math.floor(mins / 60)}h${t('前', ' ago')}`;
+  }
+  function localDateStr(dateObj) {
+    const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+    if (isNaN(d.getTime())) return '';
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+  function clampCacheHit(input, cached) {
+    if (!input || input <= 0 || cached == null || cached < 0 || cached > input) return null;
+    return Math.min(100, Math.max(0, (cached / input) * 100));
+  }
+  function setText(el, txt) {
+    if (el && el.textContent !== txt) el.textContent = txt;
+  }
+  function $(id) { return document.getElementById(id); }
+
+  function showToast(status, message) {
+    if (!message) return;
+    S.toast = { status, message };
+    clearTimeout(S.toastTimer);
+    renderToast();
+    if (status !== 'error') {
+      S.toastTimer = setTimeout(() => {
+        S.toast = null;
+        renderToast();
+      }, 3200);
+    }
   }
 
-  function renderSparkline(points, color) {
-    const pts = (points && points.length > 1) ? points : [0, 0];
-    const max = Math.max(10, ...pts) * 1.1;
-    const w = 270, h = 40;
-    const coords = pts.map((v, i) => [
-      (i / (pts.length - 1)) * w,
-      h - 2 - ((Math.max(0, v) / max) * (h - 6))
-    ]);
-    const line = coords.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
-    const area = `${line} L${w},${h} L0,${h} Z`;
-    return `<svg class="spark-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-      <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="${color}" stop-opacity="0.38"/>
-        <stop offset="100%" stop-color="${color}" stop-opacity="0.02"/>
-      </linearGradient></defs>
-      <path d="${area}" fill="url(#sg)"/>
-      <path d="${line}" fill="none" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>`;
+  function renderToast() {
+    let host = $('zgs-toast-host');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'zgs-toast-host';
+      document.body.appendChild(host);
+    }
+    if (!S.toast) {
+      host.innerHTML = '';
+      return;
+    }
+    const cls = S.toast.status === 'error' ? 'toast error' : S.toast.status === 'pending' ? 'toast pending' : 'toast ok';
+    host.innerHTML = `<div class="${cls}">
+      <span class="toast-msg">${esc(S.toast.message)}</span>
+      <button class="toast-x" data-act="dismissToast">✕</button>
+    </div>`;
   }
 
-  function renderUsage(d) {
-    const rate = d.liveRate || {};
-    const token = d.tokens || {};
-    const sys = d.system || {};
-    const turns = d.turns || [];
-    const modelSpeeds = d.modelSpeeds || [];
-    const scope = state.selectedProvider;
-    const provs = (rate.providers || []);
-    const allProvs = ['codex', 'agy', 'grok', 'claude'];
-    const scopedProv = scope ? provs.find(p => p.providerId === scope) : null;
-    const heroRate = scope
-      ? (scopedProv ? scopedProv.windowTokS : 0)
-      : (rate.totalTokS ?? 0);
-    const hasRate = scope ? (scopedProv && scopedProv.windowTokS > 0) : (rate.totalTokS != null);
-    const genCount = scope ? (scopedProv?.generating ?? 0) : (rate.generatingCount ?? 0);
-    const toolCount = scope ? (scopedProv?.tools ?? 0) : (rate.toolsCount ?? 0);
-    const accent = scope ? (PROV_COLORS[scope] || '#5bd4aa') : '#5bd4aa';
-
-    // Period breakdown
-    const periodRows = (token.periods && token.periods[state.period]) || [];
-    const scopedPeriodRows = scope ? periodRows.filter(r => r.providerId === scope) : periodRows;
-    const periodTotal = scopedPeriodRows.reduce((s, r) => s + (r.tokens || 0), 0);
-    const periodIn = scopedPeriodRows.reduce((s, r) => s + (r.inputTokens || 0), 0);
-    const periodCache = scopedPeriodRows.reduce((s, r) => s + (r.cacheReadTokens || 0), 0);
-    const periodHit = periodIn > 0 ? (periodCache / periodIn * 100) : null;
-
-    // Heatmap 84d
-    const hDays = token.heatmap84d || [];
-    const hVals = hDays.map(day => scope ? ((day.byProvider && day.byProvider[scope]) || 0) : (day.total || 0));
-    const hMax = Math.max(1, ...hVals);
-    const hSum = hVals.reduce((a, b) => a + b, 0);
-    const hCells = hDays.map((day, idx) => {
-      const v = hVals[idx];
-      const level = v <= 0 ? 0 : Math.min(4, Math.ceil(Math.sqrt(v / hMax) * 4));
-      const alpha = [0.06, 0.25, 0.48, 0.74, 1.0][level];
-      const bg = level === 0 ? 'var(--tray)' : accent;
-      const op = level === 0 ? 1 : alpha;
-      return `<div class="hcell" style="background:${bg};opacity:${op}" data-hdate="${esc(day.date)}" data-hval="${v}"></div>`;
-    }).join('');
-
-    // Filtered sessions
-    const q = state.search.trim().toLowerCase();
-    const filteredTurns = turns.filter(turn => {
-      if (scope && turn.providerId !== scope) return false;
-      if (q) {
-        const hay = `${turn.title || ''} ${turn.model || ''} ${turn.projectName || ''} ${turn.instanceLabel || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
-    const sessionHtml = filteredTurns.length === 0
-      ? `<div class="muted" style="text-align:center;padding:24px 0">${t('暂无匹配会话', 'No matching sessions')}</div>`
-      : filteredTurns.slice(0, 40).map(turn => {
-          const pcol = PROV_COLORS[turn.providerId] || '#5bd4aa';
-          const phaseCls = turn.phase === 'generating' ? 'gen' : turn.phase === 'tools' ? 'tools' : '';
-          const phaseTxt = turn.phase === 'generating' ? t('生成中', 'Gen')
-            : turn.phase === 'tools' ? t('工具中', 'Tools')
-            : turn.phase === 'completed' ? t('完成', 'Done')
-            : turn.phase === 'interrupted' ? t('中断', 'Abort')
-            : t('空闲', 'Idle');
-          const primarySpd = turn.lastResponseTokS != null
-            ? `${turn.lastResponseTokS.toFixed(1)} tok/s`
-            : (turn.turnAvgTokS != null ? `${turn.turnAvgTokS.toFixed(1)} tok/s` : '—');
-          const subSpd = turn.windowTokS > 0.05
-            ? `${t('30s贡献', '30s')} ${turn.windowTokS.toFixed(1)}`
-            : (turn.turnAvgTokS != null && turn.lastResponseTokS != null
-                ? `${t('整轮', 'Turn')} ${turn.turnAvgTokS.toFixed(1)}`
-                : '');
-          const inOut = (turn.inputTokens || turn.outputTokens)
-            ? `${fmtTok(turn.inputTokens || 0)}→${fmtTok(turn.outputTokens || 0)}`
-            : '';
-          const ttft = turn.firstTokenSeconds != null && turn.firstTokenSeconds > 0
-            ? ` · TTFT ${turn.firstTokenSeconds.toFixed(1)}s`
-            : '';
-          const projChip = turn.projectName && turn.projectName !== turn.title
-            ? `<span class="chip">${esc(turn.projectName)}</span>`
-            : '';
-          return `<div class="sess-row">
-            <div class="sess-top">
-              <span class="badge"><span class="dot" style="background:${pcol}"></span> ${esc(turn.instanceLabel)}</span>
-              <span class="badge ${phaseCls}">${phaseTxt}</span>
-              <span class="sess-title" title="${esc(turn.title || turn.projectName || turn.sessionId)}">${esc(turn.title || turn.projectName || turn.sessionId.slice(0, 12))}</span>
-              <div class="speed-col">
-                <div class="speed-main">${primarySpd}</div>
-                ${subSpd ? `<div class="speed-sub">${subSpd}</div>` : ''}
-              </div>
+  function renderModal() {
+    let host = $('zgs-modal-host');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'zgs-modal-host';
+      document.body.appendChild(host);
+    }
+    const imp = S.parts.accounts?.importPreview;
+    if (imp && imp.open) {
+      const rows = imp.accounts || [];
+      host.innerHTML = `<div class="modal-bg" data-modal-bg="import">
+        <div class="modal">
+          <div class="card-head">
+            <b>${t('导入 Codex 账号预览', 'Import Codex Accounts Preview')}</b>
+            <button class="close-btn" data-act="cancelCodexImport">✕</button>
+          </div>
+          ${imp.error ? `<div class="danger">${esc(imp.error)}</div>` : ''}
+          <div class="card-sub">${t(`已解析 ${imp.fileCount} 个文件，发现 ${rows.length} 个账号`, `Parsed ${imp.fileCount} file(s), ${rows.length} account(s)`)}${imp.skipped > 0 ? ` · ${t(`跳过 ${imp.skipped} 条无效项`, `${imp.skipped} skipped`)}` : ''}</div>
+          <div class="import-list">
+            ${rows.length === 0
+              ? `<div class="muted" style="padding:16px;text-align:center">${t('未在所选文件中发现有效 Codex 登录', 'No valid Codex logins found')}</div>`
+              : rows.map(a => `<label class="setting-row" style="cursor:pointer">
+                  <div>
+                    <input type="checkbox" class="imp-chk" value="${esc(a.id)}" ${a.imported ? '' : 'checked'}>
+                    <b>${esc(a.label)}</b>
+                    ${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''}
+                    ${a.imported ? `<span class="badge">${t('已存在', 'Imported')}</span>` : ''}
+                  </div>
+                  <span class="muted" style="font-size:10px">${esc(a.id)}</span>
+                </label>`).join('')}
+          </div>
+          <div class="card-head" style="margin-top:4px">
+            <button class="btn" data-act="cancelCodexImport">${t('取消', 'Cancel')}</button>
+            <div style="display:flex;gap:6px">
+              <button class="btn" data-act="confirmCodexImportAll" ${rows.length === 0 ? 'disabled' : ''}>${t('全部导入', 'Import All')}</button>
+              <button class="btn primary" data-act="confirmCodexImportSelected" ${rows.length === 0 ? 'disabled' : ''}>${t('导入所选', 'Import Selected')}</button>
             </div>
-            <div class="sess-bot muted" style="font-size:10.5px">
-              <span class="trunc">${esc(turn.model || '—')}${turn.effort ? ' · ' + esc(turn.effort) : ''}${projChip}</span>
-              <span style="flex-shrink:0">${inOut}${ttft}${turn.cacheHitPercent != null ? ' · ' + t('缓存', 'Cache') + ' ' + turn.cacheHitPercent.toFixed(0) + '%' : ''}</span>
+          </div>
+        </div>
+      </div>`;
+      return;
+    }
+
+    if (S.modalJson != null) {
+      host.innerHTML = `<div class="modal-bg" data-modal-bg="json">
+        <div class="modal">
+          <div class="card-head">
+            <b>JSON Detail</b>
+            <div style="display:flex;gap:6px;align-items:center">
+              <button class="btn" data-act="copyModal">${S.copyStatus || t('复制 JSON', 'Copy JSON')}</button>
+              <button class="close-btn" data-act="closeModal">✕</button>
             </div>
-          </div>`;
-        }).join('');
-
-    const hasUsd = (token.todayUsdEstimate > 0.005) || (token.yesterdayUsdEstimate > 0.005) || (token.last30dUsdEstimate > 0.005);
-    const usdRow = hasUsd
-      ? `<div class="usd-strip">
-          <span class="muted">${t('API 等效估算', 'API Est.')}</span>
-          <span>${t('本日', 'Today')} <b>${fmtUsd(token.todayUsdEstimate)}</b></span>
-          <span>${t('昨日', 'Yest')} <b>${fmtUsd(token.yesterdayUsdEstimate)}</b></span>
-          <span>30d <b>${fmtUsd(token.last30dUsdEstimate)}</b></span>
-        </div>`
-      : '';
-
-    const rateBarSegs = provs.filter(p => p.windowTokS > 0).map(p =>
-      `<div class="bar-seg" style="width:${p.sharePercent.toFixed(1)}%;background:${PROV_COLORS[p.providerId] || '#5bd4aa'}"></div>`
-    ).join('');
-    const rateLegend = provs.filter(p => p.windowTokS > 0).map(p =>
-      `<span class="legend-item"><span class="dot" style="background:${PROV_COLORS[p.providerId] || '#5bd4aa'}"></span>${esc(p.displayName)} ${p.windowTokS.toFixed(1)} (${p.sharePercent.toFixed(0)}%)</span>`
-    ).join('');
-
-    const modelSpeedsCard = modelSpeeds.length > 0 ? `
-      <div class="card model-speed-card">
-        <div class="card-head">
-          <span class="card-title">${t('模型 × 思考档位速度对比', 'Model × Effort Speed')}</span>
-          <span class="card-sub">${t('按近期完成回合统计', 'Completed turns')}</span>
+          </div>
+          <pre>${esc(S.modalJson)}</pre>
         </div>
-        <div class="mini-table-wrap">
-          <table>
-            <thead><tr><th>${t('模型 / 档位', 'Model / Effort')}</th><th style="text-align:right">${t('样本', 'N')}</th><th style="text-align:right">${t('纯模型均速', 'LLM Avg')}</th><th style="text-align:right">${t('峰值', 'Max')}</th></tr></thead>
-            <tbody>${modelSpeeds.slice(0, 6).map(m => `<tr>
-              <td class="trunc" title="${esc(m.model)}">${esc(m.model)}${m.effort ? ` <span class="badge">${esc(m.effort)}</span>` : ''}</td>
-              <td style="text-align:right" class="muted">${m.samples}</td>
-              <td style="text-align:right" class="val">${m.avgLlmTokS != null ? m.avgLlmTokS.toFixed(1) : (m.avgTurnTokS != null ? m.avgTurnTokS.toFixed(1) : '—')}</td>
-              <td style="text-align:right" class="accent">${m.maxLlmTokS != null ? m.maxLlmTokS.toFixed(1) : '—'}</td>
-            </tr>`).join('')}</tbody>
-          </table>
-        </div>
-      </div>` : '';
+      </div>`;
+      return;
+    }
+    host.innerHTML = '';
+  }
 
+  function sharedTopbarRight(activeView) {
+    const navs = [
+      ['usage', t('吞吐', 'Usage')],
+      ['quota', t('额度', 'Quota')],
+      ['router', 'Router'],
+      ['settings', t('设置', 'Settings')],
+    ].filter(([k]) => k !== activeView);
     return `
-      <div class="topbar">
-        <span class="status-dot" style="background:${accent};box-shadow:0 0 8px ${accent}"></span>
-        <span class="title">${t('实时吞吐与用量', 'Live Throughput & Usage')}</span>
-        <div class="pills">
-          <button class="pill ${scope === '' ? 'active' : ''}" data-scope="">${t('全部', 'All')}</button>
-          ${allProvs.map(id => `<button class="pill ${scope === id ? 'active' : ''}" data-scope="${id}"><span class="dot" style="background:${PROV_COLORS[id]}"></span>${PROV_NAMES[id]}</button>`).join('')}
+      ${navs.map(([k, lbl]) => `<button class="icon-btn" data-nav="${k}">${lbl}</button>`).join('')}
+      <button class="icon-btn ${S.light ? 'active' : ''}" id="btn-theme" data-act="toggleTheme" title="${t('切换浅色/深色', 'Toggle theme')}">${S.light ? '☀' : '☾'}</button>
+      <button class="icon-btn ${S.pinned ? 'active' : ''}" id="btn-pin" data-act="togglePin" title="${t('固定/取消固定窗口', 'Pin/unpin window')}">${S.pinned ? t('已固定', 'Pinned') : t('固定', 'Pin')}</button>
+      <button class="close-btn" data-act="hide" title="${t('关闭 (Esc)', 'Close (Esc)')}">✕</button>
+    `;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // MOUNT VIEW SHELLS (ONLY called on view change — NEVER on 1s live tick!)
+  // ═══════════════════════════════════════════════════════════════════════
+
+  function mountShell(view) {
+    S.mountedView = view;
+    const root = $('app');
+    if (view === 'quota') {
+      root.innerHTML = `
+        <div class="topbar">
+          <span class="status-dot"></span>
+          <span class="title" id="q-title">${t('账号额度总览', 'Account Quotas')}</span>
+          <div class="pills" id="q-filters"></div>
+          <div class="spacer"></div>
+          <span class="card-sub" id="q-updated"></span>
+          <button class="btn" id="btn-refresh-quota" data-act="refreshQuota">${t('刷新', 'Refresh')}</button>
+          <button class="btn" id="btn-sync-cockpit" data-act="syncCockpit">${t('同步', 'Sync')}</button>
+          ${sharedTopbarRight('quota')}
         </div>
-        <div class="spacer"></div>
-        <button class="icon-btn" data-nav="quota">${t('额度', 'Quota')}</button>
-        <button class="icon-btn" data-nav="router">Router</button>
-        <button class="icon-btn" data-nav="settings">${t('设置', 'Settings')}</button>
-        <button class="icon-btn ${state.light ? 'active' : ''}" data-act="toggleTheme" title="${t('切换浅色/深色', 'Toggle theme')}">${state.light ? '☀' : '☾'}</button>
-        <button class="icon-btn ${state.pinned ? 'active' : ''}" data-act="togglePin" title="${t('固定/取消固定窗口', 'Pin/unpin window')}">${state.pinned ? t('已固定', 'Pinned') : t('固定', 'Pin')}</button>
-        <button class="close-btn" data-act="hide" title="${t('关闭 (Esc)', 'Close (Esc)')}">✕</button>
-      </div>
-      <div class="body-grid">
-        <div class="col">
+        <div class="body-scroll" id="q-scroll">
+          <div id="q-focus-bar"></div>
+          <div id="q-strategy-banner"></div>
+          <div class="cards-grid" id="q-grid"></div>
+        </div>`;
+      return;
+    }
+
+    if (view === 'router') {
+      root.innerHTML = `
+        <div class="topbar">
+          <span class="status-dot" id="r-dot"></span>
+          <span class="title" id="r-title">Router</span>
+          <span class="badge" id="r-queued">${t('排队', 'Queued')} 0</span>
+          <span class="badge" id="r-running">${t('运行', 'Running')} 0</span>
+          <div class="pills" id="r-scope-pills">
+            <button class="pill" data-rscope="today">${t('今日', 'Today')}</button>
+            <button class="pill" data-rscope="all">${t('全部', 'All')}</button>
+          </div>
+          <div class="pills" id="r-mode-pills">
+            <button class="pill" data-rmode="overview">${t('概览', 'Overview')}</button>
+            <button class="pill" data-rmode="history">${t('历史', 'History')}</button>
+          </div>
+          <div class="spacer"></div>
+          ${sharedTopbarRight('router')}
+        </div>
+        <div class="body-scroll" id="r-scroll">
+          <div class="chip-bar" id="r-projects"></div>
+          <div id="r-active-section"></div>
           <div class="card">
             <div class="card-head">
-              <span class="card-title">${scope ? PROV_NAMES[scope] + ' ' : ''}${t('30秒真实总吞吐', '30s True Throughput')}</span>
+              <span class="card-title" id="r-slots-title">${t('验证槽位池', 'Verify Slots')}</span>
+              <span class="card-sub" id="r-slots-sub"></span>
+            </div>
+            <div class="cards-grid" id="r-slots-grid"></div>
+          </div>
+          <div id="r-queue-card"></div>
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title" id="r-recent-title">${t('近期记录', 'Recent Runs')}</span>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button class="tiny-btn" data-act="loadRouterHistory" id="r-reload-hist">${t('拉取历史', 'Load History')}</button>
+                <input class="search-input" id="routerSearch" style="width:190px" placeholder="${t('搜索历史记录...', 'Search history...')}" value="${esc(S.routerSearch)}">
+              </div>
+            </div>
+            <div id="r-recent-body"></div>
+          </div>
+        </div>`;
+      return;
+    }
+
+    if (view === 'settings') {
+      root.innerHTML = `
+        <div class="topbar">
+          <span class="status-dot"></span>
+          <span class="title">${t('设置与模块管理', 'Settings & Modules')}</span>
+          <div class="spacer"></div>
+          ${sharedTopbarRight('settings')}
+        </div>
+        <div class="body-scroll" id="s-scroll">
+          <div class="card" id="s-dock-card"></div>
+          <div class="card" id="s-general-card"></div>
+          <div class="card" id="s-modules-card"></div>
+          <div class="card" id="s-codex-card"></div>
+          <div class="card" id="s-about-card"></div>
+        </div>`;
+      return;
+    }
+
+    // Default: Usage View
+    const allProvs = ['codex', 'agy', 'grok', 'claude'];
+    root.innerHTML = `
+      <div class="topbar">
+        <span class="status-dot" id="u-dot"></span>
+        <span class="title">${t('实时吞吐与用量', 'Live Throughput & Usage')}</span>
+        <div class="pills" id="u-scope-pills">
+          <button class="pill" data-scope="">${t('全部', 'All')}</button>
+          ${allProvs.map(id => `<button class="pill" data-scope="${id}"><span class="dot" style="background:${PROV_COLORS[id]}"></span>${PROV_NAMES[id]}</button>`).join('')}
+        </div>
+        <div class="spacer"></div>
+        ${sharedTopbarRight('usage')}
+      </div>
+      <div class="body-grid">
+        <div class="col col-left">
+          <div class="card">
+            <div class="card-head">
+              <span class="card-title" id="u-rate-title">${t('30秒真实总吞吐', '30s True Throughput')}</span>
               <span class="card-sub">${t('剔除工具耗时 · 滑动窗口', 'LLM only · Sliding window')}</span>
             </div>
             <div class="hero-row">
-              <div><span class="hero-num">${hasRate ? heroRate.toFixed(1) : '—'}</span><span class="hero-unit">tok/s</span></div>
-              <span class="card-sub">${t('累计', 'Total')} <b style="color:var(--hero)">${fmtTok(token.allTimeTotal)}</b></span>
+              <div><span class="hero-num" id="u-hero-num">—</span><span class="hero-unit">tok/s</span></div>
+              <span class="card-sub">${t('累计', 'Total')} <b style="color:var(--hero)" id="u-all-total">—</b></span>
             </div>
-            <div class="spark-wrap">${renderSparkline(rate.sparkline60s, accent)}</div>
-            <div class="bar-rail">${rateBarSegs}</div>
-            ${rateLegend ? `<div class="legend">${rateLegend}</div>` : `<div class="card-sub">${t('当前 30s 内无已完成模型输出', 'No model output in last 30s')}</div>`}
+            <div class="spark-wrap">
+              <svg class="spark-svg" viewBox="0 0 270 40" preserveAspectRatio="none">
+                <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">
+                  <stop id="sg-stop0" offset="0%" stop-color="#5bd4aa" stop-opacity="0.38"/>
+                  <stop id="sg-stop1" offset="100%" stop-color="#5bd4aa" stop-opacity="0.02"/>
+                </linearGradient></defs>
+                <path id="u-spark-area" d="M0,40 L270,40 Z" fill="url(#sg)"/>
+                <path id="u-spark-line" d="M0,38 L270,38" fill="none" stroke="#5bd4aa" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <div class="bar-rail" id="u-rate-rail"></div>
+            <div class="legend" id="u-rate-legend"></div>
           </div>
 
           <div class="split-strip">
-            <div class="split-cell"><span><span class="dot" style="background:var(--accent)"></span> ${t('生成中', 'Generating')}</span><span class="val">${genCount}</span></div>
-            <div class="split-cell"><span><span class="dot" style="background:var(--purple)"></span> ${t('工具中', 'Tools')}</span><span class="val">${toolCount}</span></div>
+            <div class="split-cell"><span><span class="dot" style="background:var(--accent)"></span> ${t('生成中', 'Generating')}</span><span class="val" id="u-gen-cnt">0</span></div>
+            <div class="split-cell"><span><span class="dot" style="background:var(--purple)"></span> ${t('工具中', 'Tools')}</span><span class="val" id="u-tool-cnt">0</span></div>
           </div>
 
-          <div class="card" style="flex:1">
+          <div class="card" style="flex:1;min-height:0">
             <div class="card-head">
               <span class="card-title">${t('12周用量活动', '12-Week Activity')}</span>
-              <div class="pills">
-                ${[['today', t('本日', 'Day')], ['week', t('本周', 'Wk')], ['30d', '30d'], ['all', t('总量', 'All')]].map(([k, lbl]) =>
-                  `<button class="pill ${state.period === k ? 'active' : ''}" data-period="${k}">${lbl}</button>`
-                ).join('')}
+              <div style="display:flex;gap:4px">
+                <div class="pills" id="u-grain-pills">
+                  <button class="pill" data-grain="daily">${t('日', 'D')}</button>
+                  <button class="pill" data-grain="weekly">${t('周', 'W')}</button>
+                </div>
+                <div class="pills" id="u-period-pills">
+                  <button class="pill" data-period="today">${t('本日', '1d')}</button>
+                  <button class="pill" data-period="week">${t('近7天', '7d')}</button>
+                  <button class="pill" data-period="30d">30d</button>
+                  <button class="pill" data-period="all">${t('总量', 'All')}</button>
+                </div>
               </div>
             </div>
-            <div class="heatmap">${hCells}</div>
-            <div class="heat-tip">${esc(state.heatHover) || `${t('日均', 'Day avg')} ${fmtTok(Math.round(hSum / 84))} · ${t('周均', 'Wk avg')} ${fmtTok(Math.round(hSum / 12))}`}</div>
+            <div id="u-activity-viz"></div>
+            <div class="heat-tip" id="u-heat-tip"></div>
             <div class="split-strip">
-              <div class="split-cell"><span class="muted">${t('周期合计', 'Period')}</span><span class="val">${fmtTok(periodTotal)}</span></div>
-              <div class="split-cell"><span class="muted">${t('缓存命中', 'Cache')}</span><span class="val accent">${periodHit != null ? periodHit.toFixed(1) + '%' : '—'}</span></div>
+              <div class="split-cell"><span class="muted">${t('周期合计', 'Period')}</span><span class="val" id="u-period-tot">—</span></div>
+              <div class="split-cell"><span class="muted">${t('缓存命中', 'Cache')}</span><span class="val accent" id="u-period-hit">—</span></div>
             </div>
-            ${usdRow}
+            <div id="u-period-breakdown"></div>
+            <div id="u-usd-strip"></div>
           </div>
 
           <div class="card">
             <div class="card-head">
               <span class="card-title">${t('本机资源与网络', 'System & Network')}</span>
-              <span class="card-sub">CPU ${sys.cpuPercent != null ? sys.cpuPercent.toFixed(0) + '%' : '—'} · RAM ${sys.memoryPercent != null ? sys.memoryPercent.toFixed(0) + '%' : '—'}</span>
+              <span class="card-sub" id="u-sys-top">CPU — · RAM —</span>
             </div>
             <div class="card-head" style="font-size:11px">
-              <span style="color:#67b8f7">↓ ${fmtBytes(sys.netRxBps)}/s</span>
-              <span style="color:#a796f8">↑ ${fmtBytes(sys.netTxBps)}/s</span>
-              <span class="muted">${t('总计', 'Tot')} ${fmtBytes((sys.netTotalRxBytes || 0) + (sys.netTotalTxBytes || 0))}</span>
+              <span style="color:#67b8f7" id="u-net-rx">↓ —</span>
+              <span style="color:#a796f8" id="u-net-tx">↑ —</span>
+              <span class="muted" id="u-net-tot"></span>
             </div>
           </div>
         </div>
@@ -316,412 +420,1013 @@
         <div class="col">
           <div class="card sessions-card">
             <div class="card-head">
-              <span class="card-title">${t('活跃与近期会话', 'Active & Recent Chats')} (${filteredTurns.length})</span>
-              <span class="card-sub">${t('主值=末次纯模型速 · 副值=30s贡献', 'Main=Last LLM · Sub=30s share')}</span>
+              <span class="card-title" id="u-sess-title">${t('活跃与近期会话', 'Active & Recent Chats')}</span>
+              <span class="card-sub">${t('点击会话展开详情 · 主值=纯模型速', 'Click row for details · Main=LLM')}</span>
             </div>
-            <input class="search-input" id="sessSearch" placeholder="${t('按标题 / 模型 / 项目筛选...', 'Filter by title / model / project...')}" value="${esc(state.search)}">
-            <div class="sess-list">${sessionHtml}</div>
+            <input class="search-input" id="sessSearch" placeholder="${t('按标题 / 模型 / 项目筛选...', 'Filter by title / model / project...')}" value="${esc(S.search)}">
+            <div class="sess-list" id="u-sess-list"></div>
           </div>
-          ${modelSpeedsCard}
+          <div class="card model-speed-card" id="u-model-card" style="display:none">
+            <div class="card-head">
+              <span class="card-title">${t('模型 × 思考档位速度对比（加权）', 'Model × Effort Speed (Weighted)')}</span>
+              <span class="card-sub">${t('总输出 ÷ 总模型耗时', 'Total out / LLM sec')}</span>
+            </div>
+            <div class="mini-table-wrap" id="u-model-table"></div>
+          </div>
         </div>
       </div>`;
   }
 
-  function renderQuota(d) {
-    const cards = (d.quota && d.quota.cards) || [];
-    const meta = d.cardMeta || {};
-    const hiddenCount = cards.filter(c => meta[c.key]?.hidden).length;
-    const shownCards = cards.filter(c => {
-      const isHidden = !!meta[c.key]?.hidden;
-      if (state.quotaFilter === 'visible') return !isHidden;
-      if (state.quotaFilter === 'hidden') return isHidden;
+  // ═══════════════════════════════════════════════════════════════════════
+  // SURGICAL DOMAIN PATCHERS (Zero scroll reset, zero dropdown disruption!)
+  // ═══════════════════════════════════════════════════════════════════════
+
+  function syncTopbarControls() {
+    document.body.className = `${S.light ? 'light' : 'dark'}${S.noAnim ? ' no-anim' : ''}`;
+    const btnTheme = $('btn-theme');
+    if (btnTheme) {
+      btnTheme.classList.toggle('active', S.light);
+      setText(btnTheme, S.light ? '☀' : '☾');
+    }
+    const btnPin = $('btn-pin');
+    if (btnPin) {
+      btnPin.classList.toggle('active', S.pinned);
+      setText(btnPin, S.pinned ? t('已固定', 'Pinned') : t('固定', 'Pin'));
+    }
+  }
+
+  function patchUsageLive() {
+    if (S.mountedView !== 'usage') return;
+    const live = S.parts.live || {};
+    const rate = live.liveRate || {};
+    const sys = live.system || {};
+    const turns = live.turns || [];
+    const modelSpeeds = live.modelSpeeds || [];
+    const scope = S.selectedProvider;
+    const provs = rate.providers || [];
+    const scopedProv = scope ? provs.find(p => p.providerId === scope) : null;
+    const heroRate = scope ? (scopedProv ? scopedProv.windowTokS : 0) : (rate.totalTokS ?? 0);
+    const hasRate = scope ? (scopedProv && scopedProv.windowTokS > 0) : (rate.totalTokS != null);
+    const genCount = scope ? (scopedProv?.generating ?? 0) : (rate.generatingCount ?? 0);
+    const toolCount = scope ? (scopedProv?.tools ?? 0) : (rate.toolsCount ?? 0);
+    const accent = scope ? (PROV_COLORS[scope] || '#5bd4aa') : '#5bd4aa';
+
+    const dot = $('u-dot');
+    if (dot) { dot.style.background = accent; dot.style.boxShadow = `0 0 8px ${accent}`; }
+    document.querySelectorAll('#u-scope-pills .pill').forEach(p => {
+      p.classList.toggle('active', (p.dataset.scope || '') === scope);
+    });
+    setText($('u-rate-title'), `${scope ? PROV_NAMES[scope] + ' ' : ''}${t('30秒真实总吞吐', '30s True Throughput')}`);
+    setText($('u-hero-num'), hasRate ? heroRate.toFixed(1) : '—');
+    setText($('u-gen-cnt'), String(genCount));
+    setText($('u-tool-cnt'), String(toolCount));
+
+    // Update SVG sparkline paths in-place (zero SVG recreate!)
+    const pts = (rate.sparkline60s && rate.sparkline60s.length > 1) ? rate.sparkline60s : [0, 0];
+    const max = Math.max(10, ...pts) * 1.1;
+    const w = 270, h = 40;
+    const coords = pts.map((v, i) => [(i / (pts.length - 1)) * w, h - 2 - ((Math.max(0, v) / max) * (h - 6))]);
+    const lineD = coords.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+    const areaD = `${lineD} L${w},${h} L0,${h} Z`;
+    const spArea = $('u-spark-area'), spLine = $('u-spark-line');
+    if (spArea) spArea.setAttribute('d', areaD);
+    if (spLine) { spLine.setAttribute('d', lineD); spLine.setAttribute('stroke', accent); }
+    const s0 = $('sg-stop0'), s1 = $('sg-stop1');
+    if (s0) s0.setAttribute('stop-color', accent);
+    if (s1) s1.setAttribute('stop-color', accent);
+
+    const rail = $('u-rate-rail');
+    if (rail) {
+      rail.innerHTML = provs.filter(p => p.windowTokS > 0).map(p =>
+        `<div class="bar-seg" style="width:${p.sharePercent.toFixed(1)}%;background:${PROV_COLORS[p.providerId] || '#5bd4aa'}"></div>`
+      ).join('');
+    }
+    const leg = $('u-rate-legend');
+    if (leg) {
+      const items = provs.filter(p => p.windowTokS > 0);
+      leg.innerHTML = items.length
+        ? items.map(p => `<span class="legend-item"><span class="dot" style="background:${PROV_COLORS[p.providerId] || '#5bd4aa'}"></span>${esc(p.displayName)} ${p.windowTokS.toFixed(1)} (${p.sharePercent.toFixed(0)}%)</span>`).join('')
+        : `<span class="card-sub">${t('当前 30s 内无已完成模型输出', 'No model output in last 30s')}</span>`;
+    }
+
+    // System & Network (now includes Disk % when PDH available!)
+    const diskPart = sys.diskPercent != null ? ` · Disk ${sys.diskPercent.toFixed(0)}%` : '';
+    setText($('u-sys-top'), `CPU ${sys.cpuPercent != null ? sys.cpuPercent.toFixed(0) + '%' : '—'} · RAM ${sys.memoryPercent != null ? sys.memoryPercent.toFixed(0) + '%' : '—'}${diskPart}`);
+    setText($('u-net-rx'), `↓ ${fmtBytes(sys.netRxBps)}/s`);
+    setText($('u-net-tx'), `↑ ${fmtBytes(sys.netTxBps)}/s`);
+    setText($('u-net-tot'), `${t('总计', 'Tot')} ${fmtBytes((sys.netTotalRxBytes || 0) + (sys.netTotalTxBytes || 0))}`);
+
+    // Keyed session list reconciliation (preserves scroll position AND expanded turn row!)
+    const q = S.search.trim().toLowerCase();
+    const filtered = turns.filter(turn => {
+      if (scope && turn.providerId !== scope) return false;
+      if (q) {
+        const hay = `${turn.title || ''} ${turn.model || ''} ${turn.projectName || ''} ${turn.instanceLabel || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     });
-    return `
-      <div class="topbar">
-        <span class="status-dot"></span>
-        <span class="title">${t('账号额度总览', 'Account Quotas')} (${cards.length})</span>
-        <div class="pills">
-          <button class="pill ${state.quotaFilter === 'all' ? 'active' : ''}" data-qfilter="all">${t('全部', 'All')}</button>
-          <button class="pill ${state.quotaFilter === 'visible' ? 'active' : ''}" data-qfilter="visible">${t('任务栏显示', 'On Dock')}</button>
-          ${hiddenCount > 0 ? `<button class="pill ${state.quotaFilter === 'hidden' ? 'active' : ''}" data-qfilter="hidden">${t('已隐藏', 'Hidden')} (${hiddenCount})</button>` : ''}
-        </div>
-        <div class="spacer"></div>
-        <button class="btn" data-act="refreshQuota">${t('刷新', 'Refresh')}</button>
-        <button class="btn" data-act="syncCockpit">${t('同步', 'Sync')}</button>
-        <button class="icon-btn" data-nav="usage">${t('吞吐', 'Usage')}</button>
-        <button class="icon-btn" data-nav="router">Router</button>
-        <button class="icon-btn" data-nav="settings">${t('设置', 'Settings')}</button>
-        <button class="close-btn" data-act="hide" title="${t('关闭 (Esc)', 'Close (Esc)')}">✕</button>
+    setText($('u-sess-title'), `${t('活跃与近期会话', 'Active & Recent Chats')} (${filtered.length})`);
+    reconcileSessionsList($('u-sess-list'), filtered);
+
+    // Weighted Model × Effort speeds
+    const mc = $('u-model-card'), mt = $('u-model-table');
+    if (mc && mt) {
+      if (modelSpeeds.length === 0) {
+        mc.style.display = 'none';
+      } else {
+        mc.style.display = '';
+        mt.innerHTML = `<table>
+          <thead><tr><th>${t('模型 / 档位', 'Model / Effort')}</th><th style="text-align:right">${t('样本', 'N')}</th><th style="text-align:right">${t('纯模型均速', 'LLM Avg')}</th><th style="text-align:right">${t('峰值', 'Max')}</th></tr></thead>
+          <tbody>${modelSpeeds.slice(0, 6).map(m => `<tr>
+            <td class="trunc" title="${esc(m.model)}">${esc(m.model)}${m.effort ? ` <span class="badge">${esc(m.effort)}</span>` : ''}</td>
+            <td style="text-align:right" class="muted">${m.samples}</td>
+            <td style="text-align:right" class="val">${m.avgLlmTokS != null ? m.avgLlmTokS.toFixed(1) : (m.avgTurnTokS != null ? m.avgTurnTokS.toFixed(1) : '—')}</td>
+            <td style="text-align:right" class="accent">${m.maxLlmTokS != null ? m.maxLlmTokS.toFixed(1) : '—'}</td>
+          </tr>`).join('')}</tbody></table>`;
+      }
+    }
+  }
+
+  function reconcileSessionsList(listEl, filtered) {
+    if (!listEl) return;
+    if (filtered.length === 0) {
+      if (listEl.dataset.empty !== '1') {
+        listEl.dataset.empty = '1';
+        listEl.innerHTML = `<div class="muted" style="text-align:center;padding:24px 0">${t('暂无匹配会话', 'No matching sessions')}</div>`;
+      }
+      return;
+    }
+    if (listEl.dataset.empty === '1') {
+      listEl.dataset.empty = '';
+      listEl.innerHTML = '';
+    }
+    const prevScroll = listEl.scrollTop;
+    const shown = filtered.slice(0, S.sessLimit);
+    const existing = new Map();
+    for (const child of Array.from(listEl.children)) {
+      if (child.dataset.tkey) existing.set(child.dataset.tkey, child);
+    }
+
+    const desiredKeys = new Set();
+    let cursor = listEl.firstElementChild;
+    for (const turn of shown) {
+      const key = `${turn.providerId}:${turn.sessionId}:${turn.turnId || ''}`;
+      desiredKeys.add(key);
+      const isExp = S.expandedTurnKey === key;
+      const sig = `${turn.phase}|${turn.outputTokens}|${turn.lastResponseTokS?.toFixed(1)}|${turn.windowTokS?.toFixed(1)}|${isExp ? 1 : 0}`;
+      let row = existing.get(key);
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'sess-row';
+        row.dataset.tkey = key;
+      }
+      if (row.dataset.sig !== sig) {
+        row.dataset.sig = sig;
+        row.innerHTML = renderSessionInner(turn, isExp);
+      }
+      if (row !== cursor) {
+        listEl.insertBefore(row, cursor);
+      } else {
+        cursor = cursor.nextElementSibling;
+      }
+    }
+
+    // Remove stale rows & manage "Load more" footer button
+    for (const child of Array.from(listEl.children)) {
+      if (child.dataset.tkey && !desiredKeys.has(child.dataset.tkey)) {
+        child.remove();
+      }
+    }
+    let moreBtn = listEl.querySelector('.load-more-row');
+    if (filtered.length > S.sessLimit) {
+      const rem = filtered.length - S.sessLimit;
+      if (!moreBtn) {
+        moreBtn = document.createElement('div');
+        moreBtn.className = 'load-more-row';
+        listEl.appendChild(moreBtn);
+      }
+      moreBtn.innerHTML = `<button class="tiny-btn" data-act="moreSessions">${t(`加载更多（剩余 ${rem} 条）`, `Load more (${rem} more)`)}</button>`;
+    } else if (moreBtn) {
+      moreBtn.remove();
+    }
+    listEl.scrollTop = prevScroll;
+  }
+
+  function renderSessionInner(turn, expanded) {
+    const pcol = PROV_COLORS[turn.providerId] || '#5bd4aa';
+    const phaseCls = turn.phase === 'generating' ? 'gen' : turn.phase === 'tools' ? 'tools' : '';
+    const phaseTxt = turn.phase === 'generating' ? t('生成中', 'Gen')
+      : turn.phase === 'tools' ? t('工具中', 'Tools')
+      : turn.phase === 'completed' ? t('完成', 'Done')
+      : turn.phase === 'interrupted' ? t('中断', 'Abort')
+      : t('空闲', 'Idle');
+    const primarySpd = turn.lastResponseTokS != null
+      ? `${turn.lastResponseTokS.toFixed(1)} tok/s`
+      : (turn.turnAvgTokS != null ? `${turn.turnAvgTokS.toFixed(1)} tok/s` : '—');
+    const subSpd = turn.windowTokS > 0.05
+      ? `${t('30s贡献', '30s')} ${turn.windowTokS.toFixed(1)}`
+      : (turn.turnAvgTokS != null && turn.lastResponseTokS != null
+          ? `${t('整轮', 'Turn')} ${turn.turnAvgTokS.toFixed(1)}`
+          : '');
+    const inOut = (turn.inputTokens || turn.outputTokens)
+      ? `${fmtTok(turn.inputTokens || 0)}→${fmtTok(turn.outputTokens || 0)}`
+      : '';
+    const ttft = turn.firstTokenSeconds != null && turn.firstTokenSeconds > 0
+      ? ` · TTFT ${turn.firstTokenSeconds.toFixed(1)}s`
+      : '';
+    const projChip = turn.projectName && turn.projectName !== turn.title
+      ? `<span class="chip">${esc(turn.projectName)}</span>`
+      : '';
+    const cacheStr = turn.cacheHitPercent != null && turn.cacheHitPercent <= 100
+      ? ` · ${t('缓存', 'Cache')} ${turn.cacheHitPercent.toFixed(0)}%`
+      : '';
+    const detailHtml = expanded ? `<div class="sess-detail">
+      <span>${t('开始', 'Start')}: <b>${fmtLocalShort(turn.startedAt)}</b></span>
+      <span>${t('耗时', 'Elapsed')}: <b>${turn.elapsedSeconds != null ? turn.elapsedSeconds.toFixed(1) + 's' : '—'}</b></span>
+      <span>${t('输入/输出', 'In/Out')}: <b>${fmtTok(turn.inputTokens)} / ${fmtTok(turn.outputTokens)}</b></span>
+      <span>${t('缓存读取', 'Cache Read')}: <b>${fmtTok(turn.cachedInputTokens)}</b></span>
+      <span>${t('纯模型速', 'LLM')}: <b>${turn.lastResponseTokS != null ? turn.lastResponseTokS.toFixed(1) + ' tok/s' : '—'}</b></span>
+      <span>${t('整轮均速', 'Turn Avg')}: <b>${turn.turnAvgTokS != null ? turn.turnAvgTokS.toFixed(1) + ' tok/s' : '—'}</b></span>
+    </div>` : '';
+    return `<div class="sess-top">
+      <span class="badge"><span class="dot" style="background:${pcol}"></span> ${esc(turn.instanceLabel)}</span>
+      <span class="badge ${phaseCls}">${phaseTxt}</span>
+      <span class="sess-title" title="${esc(turn.title || turn.projectName || turn.sessionId)}">${esc(turn.title || turn.projectName || turn.sessionId.slice(0, 12))}</span>
+      <div class="speed-col">
+        <div class="speed-main">${primarySpd}</div>
+        ${subSpd ? `<div class="speed-sub">${subSpd}</div>` : ''}
       </div>
-      <div class="body-scroll">
-        <div class="cards-grid">
-          ${shownCards.length === 0 ? `<div class="muted">${t('暂无符合条件的账号额度', 'No matching quota accounts')}</div>` : shownCards.map(c => {
+    </div>
+    <div class="sess-bot muted" style="font-size:10.5px">
+      <span class="trunc">${esc(turn.model || '—')}${turn.effort ? ' · ' + esc(turn.effort) : ''}${projChip}</span>
+      <span style="flex-shrink:0">${inOut}${ttft}${cacheStr}</span>
+    </div>${detailHtml}`;
+  }
+
+  function patchUsageLedger() {
+    if (S.mountedView !== 'usage') return;
+    const token = S.parts.ledger || {};
+    const scope = S.selectedProvider;
+    const accent = scope ? (PROV_COLORS[scope] || '#5bd4aa') : '#5bd4aa';
+    setText($('u-all-total'), fmtTok(token.allTimeTotal));
+
+    document.querySelectorAll('#u-period-pills .pill').forEach(p => {
+      p.classList.toggle('active', p.dataset.period === S.period);
+    });
+    document.querySelectorAll('#u-grain-pills .pill').forEach(p => {
+      p.classList.toggle('active', p.dataset.grain === S.grain);
+    });
+
+    const periodRows = (token.periods && token.periods[S.period]) || [];
+    const scopedRows = scope ? periodRows.filter(r => r.providerId === scope) : periodRows;
+    const periodTotal = scopedRows.reduce((s, r) => s + (r.tokens || 0), 0);
+    const periodIn = scopedRows.reduce((s, r) => s + (r.inputTokens || 0), 0);
+    const periodCache = scopedRows.reduce((s, r) => s + (r.cacheReadTokens || 0), 0);
+    const periodHit = clampCacheHit(periodIn, periodCache);
+
+    setText($('u-period-tot'), fmtTok(periodTotal));
+    setText($('u-period-hit'), periodHit != null ? periodHit.toFixed(1) + '%' : '—');
+
+    // Period Provider Breakdown Bar (restores legacy per-provider share visualization!)
+    const brkEl = $('u-period-breakdown');
+    if (brkEl) {
+      if (!scope && periodRows.length > 0 && periodTotal > 0) {
+        const segs = periodRows.map(r =>
+          `<div class="bar-seg" style="width:${(r.sharePercent || 0).toFixed(1)}%;background:${PROV_COLORS[r.providerId] || '#5bd4aa'}" title="${esc(r.displayName)} ${fmtTok(r.tokens)}"></div>`
+        ).join('');
+        const leg = periodRows.map(r =>
+          `<span class="legend-item"><span class="dot" style="background:${PROV_COLORS[r.providerId] || '#5bd4aa'}"></span>${esc(r.displayName)} ${fmtTok(r.tokens)} (${(r.sharePercent || 0).toFixed(0)}%)</span>`
+        ).join('');
+        brkEl.innerHTML = `<div class="bar-rail" style="margin-top:2px">${segs}</div><div class="legend" style="margin-top:2px">${leg}</div>`;
+      } else {
+        brkEl.innerHTML = '';
+      }
+    }
+
+    // Heatmap (daily 84 cells) OR Weekly 12-bar chart (grain === 'weekly')!
+    const hDays = token.heatmap84d || [];
+    const hVals = hDays.map(day => scope ? ((day.byProvider && day.byProvider[scope]) || 0) : (day.total || 0));
+    const hSum = hVals.reduce((a, b) => a + b, 0);
+    const vizEl = $('u-activity-viz');
+    if (vizEl) {
+      if (S.grain === 'weekly') {
+        const weeks = [];
+        for (let w = 0; w < 12; w++) {
+          const slice = hVals.slice(w * 7, w * 7 + 7);
+          const sum = slice.reduce((a, b) => a + b, 0);
+          const d0 = hDays[w * 7]?.date || '';
+          const d1 = hDays[Math.min(hDays.length - 1, w * 7 + 6)]?.date || '';
+          weeks.push({ sum, label: `${d0.slice(5)} ~ ${d1.slice(5)}` });
+        }
+        const wMax = Math.max(1, ...weeks.map(x => x.sum));
+        vizEl.innerHTML = `<div class="week-bars">${weeks.map(wk => {
+          const pct = Math.max(4, Math.round((wk.sum / wMax) * 100));
+          return `<div class="wbar-col" data-hdate="${esc(wk.label)}" data-hval="${wk.sum}"><div class="wbar-fill" style="height:${pct}%;background:${accent}"></div></div>`;
+        }).join('')}</div>`;
+      } else {
+        const hMax = Math.max(1, ...hVals);
+        vizEl.innerHTML = `<div class="heatmap">${hDays.map((day, idx) => {
+          const v = hVals[idx];
+          const level = v <= 0 ? 0 : Math.min(4, Math.ceil(Math.sqrt(v / hMax) * 4));
+          const alpha = [0.06, 0.25, 0.48, 0.74, 1.0][level];
+          const bg = level === 0 ? 'var(--tray)' : accent;
+          const op = level === 0 ? 1 : alpha;
+          return `<div class="hcell" style="background:${bg};opacity:${op}" data-hdate="${esc(day.date)}" data-hval="${v}"></div>`;
+        }).join('')}</div>`;
+      }
+    }
+    const tip = $('u-heat-tip');
+    if (tip && !tip.dataset.hovering) {
+      tip.textContent = `${t('日均', 'Day avg')} ${fmtTok(Math.round(hSum / 84))} · ${t('周均', 'Wk avg')} ${fmtTok(Math.round(hSum / 12))}`;
+    }
+
+    // API Equivalent USD Estimate (Codex pricing catalog)
+    const usdEl = $('u-usd-strip');
+    if (usdEl) {
+      const hasUsd = (!scope || scope === 'codex') && ((token.todayUsdEstimate > 0.005) || (token.yesterdayUsdEstimate > 0.005) || (token.last30dUsdEstimate > 0.005));
+      usdEl.innerHTML = hasUsd
+        ? `<div class="usd-strip">
+            <span class="muted">${t('Codex API 等效', 'Codex Est.')}</span>
+            <span>${t('本日', '1d')} <b>${fmtUsd(token.todayUsdEstimate)}</b></span>
+            <span>${t('昨日', 'Yest')} <b>${fmtUsd(token.yesterdayUsdEstimate)}</b></span>
+            <span>30d <b>${fmtUsd(token.last30dUsdEstimate)}</b></span>
+          </div>`
+        : '';
+    }
+  }
+
+  function patchQuota() {
+    if (S.mountedView !== 'quota') return;
+    const qData = S.parts.quota || {};
+    const cards = qData.quota?.cards || [];
+    const meta = qData.cardMeta || {};
+    const advice = qData.codexAdvice || [];
+    const focusKey = qData.focusCardKey || '';
+    const op = S.parts.operation || {};
+
+    setText($('q-title'), `${t('账号额度总览', 'Account Quotas')} (${cards.length})`);
+    setText($('q-updated'), fmtAgo(qData.quota?.capturedAt));
+
+    const btnRef = $('btn-refresh-quota');
+    if (btnRef) {
+      btnRef.disabled = !!op.quotaBusy;
+      setText(btnRef, op.quotaBusy ? t('刷新中...', 'Refreshing...') : t('刷新', 'Refresh'));
+    }
+    const btnSync = $('btn-sync-cockpit');
+    if (btnSync) {
+      btnSync.disabled = !!op.syncBusy;
+      setText(btnSync, op.syncBusy ? t('同步中...', 'Syncing...') : t('同步', 'Sync'));
+    }
+
+    const hiddenCount = cards.filter(c => meta[c.key]?.hidden).length;
+    const overflowCount = cards.filter(c => meta[c.key]?.dockStatus === 'overflow').length;
+    // Auto-fallback if user restored the last hidden item!
+    if (S.quotaFilter === 'hidden' && hiddenCount === 0) S.quotaFilter = 'all';
+    if (S.quotaFilter === 'overflow' && overflowCount === 0) S.quotaFilter = 'all';
+
+    const filtersEl = $('q-filters');
+    if (filtersEl) {
+      filtersEl.innerHTML = `
+        <button class="pill ${S.quotaFilter === 'all' ? 'active' : ''}" data-qfilter="all">${t('全部', 'All')}</button>
+        <button class="pill ${S.quotaFilter === 'visible' ? 'active' : ''}" data-qfilter="visible">${t('任务栏显示', 'On Dock')}</button>
+        ${overflowCount > 0 ? `<button class="pill ${S.quotaFilter === 'overflow' ? 'active' : ''}" data-qfilter="overflow">${t('溢出', 'Overflow')} (${overflowCount})</button>` : ''}
+        ${hiddenCount > 0 ? `<button class="pill ${S.quotaFilter === 'hidden' ? 'active' : ''}" data-qfilter="hidden">${t('已隐藏', 'Hidden')} (${hiddenCount})</button>` : ''}
+      `;
+    }
+
+    // Focus indicator bar when opened by clicking a specific ring
+    const focusEl = $('q-focus-bar');
+    if (focusEl) {
+      if (focusKey && focusKey !== '__strategy__') {
+        const fc = cards.find(c => c.key === focusKey);
+        focusEl.innerHTML = fc ? `<div class="focus-bar">
+          <span>${t('已聚焦账号：', 'Focused: ')}<b>${esc(fc.label)}</b> ${fc.accountHint ? `<span class="muted">(${esc(fc.accountHint)})</span>` : ''}</span>
+          <button class="tiny-btn" data-act="clearFocusCard">${t('取消聚焦', 'Clear focus')}</button>
+        </div>` : '';
+      } else {
+        focusEl.innerHTML = '';
+      }
+    }
+
+    // Codex Smart Usage Strategy Banner
+    const stratEl = $('q-strategy-banner');
+    if (stratEl) {
+      if (focusKey === '__strategy__') S.strategyExpanded = true;
+      const top = advice.find(a => a.state === 'ready') || advice[0];
+      if (!top) {
+        stratEl.innerHTML = '';
+      } else {
+        const reason = zh() ? top.reasonZh : top.reasonEn;
+        const rowsHtml = S.strategyExpanded ? `<div class="strat-list">${advice.map(a => `
+          <div class="strat-row">
+            <span>${a.priority ? `<span class="badge gen">#${a.priority}</span>` : `<span class="badge">${esc(a.state)}</span>`} <b>${esc(a.label)}</b> ${a.badge ? `<span class="badge">${esc(a.badge)}</span>` : ''}</span>
+            <span class="muted" style="font-size:10.5px">5h ${a.rem5h != null ? a.rem5h.toFixed(0) + '%' : '—'} · 7d ${a.rem7d != null ? a.rem7d.toFixed(0) + '%' : '—'} · ${esc(zh() ? a.reasonZh : a.reasonEn)}</span>
+          </div>`).join('')}</div>` : '';
+        stratEl.innerHTML = `<div class="card strategy-card">
+          <div class="card-head">
+            <span><span class="badge gen">${t('Codex 推荐', 'Codex Pick')}</span> <b style="color:var(--hero)">${esc(top.label)}</b> ${top.badge ? `<span class="badge">${esc(top.badge)}</span>` : ''} · 5h <b>${top.rem5h != null ? top.rem5h.toFixed(0) + '%' : '—'}</b> · 7d <b>${top.rem7d != null ? top.rem7d.toFixed(0) + '%' : '—'}</b></span>
+            <button class="tiny-btn" data-act="toggleStrategy">${S.strategyExpanded ? t('收起排序', 'Hide') : `${t('查看全部排序', 'All')} (${advice.length})`}</button>
+          </div>
+          <div class="card-sub">${esc(reason)}</div>
+          ${rowsHtml}
+        </div>`;
+      }
+    }
+
+    // Filtered & prioritized account cards
+    let shown = cards.filter(c => {
+      const st = meta[c.key]?.dockStatus || 'visible';
+      if (S.quotaFilter === 'visible') return st === 'visible';
+      if (S.quotaFilter === 'overflow') return st === 'overflow';
+      if (S.quotaFilter === 'hidden') return !!meta[c.key]?.hidden;
+      return true;
+    });
+    if (focusKey && focusKey !== '__strategy__') {
+      shown = [...shown].sort((a, b) => (a.key === focusKey ? -1 : b.key === focusKey ? 1 : 0));
+    }
+
+    const scrollEl = $('q-scroll');
+    const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
+    const grid = $('q-grid');
+    if (grid) {
+      grid.innerHTML = shown.length === 0
+        ? `<div class="muted">${t('暂无符合条件的账号额度', 'No matching quota accounts')}</div>`
+        : shown.map(c => {
             const cm = meta[c.key] || {};
             const isHidden = !!cm.hidden;
+            const dockStatus = cm.dockStatus || 'visible';
             const dockId = cm.dockId || '';
-            return `
-            <div class="card ${isHidden ? 'card-dim' : ''}">
+            const isFocused = focusKey && c.key === focusKey;
+            const statusLbl = dockStatus === 'visible' ? t('任务栏 ✓', 'Dock ✓')
+              : dockStatus === 'overflow' ? t('溢出 +N', 'Overflow')
+              : dockStatus === 'tier_filtered' ? t('档位已筛', 'Tier filtered')
+              : dockStatus === 'disabled' ? t('模块关闭', 'Disabled')
+              : t('已隐藏 · 恢复', 'Hidden');
+            return `<div class="card ${isHidden ? 'card-dim' : ''} ${isFocused ? 'card-focus' : ''}">
               <div class="card-head">
                 <span class="trunc"><span class="dot" style="background:${esc(c.accent)}"></span> <b style="color:var(--hero)">${esc(c.label)}</b> ${c.badge ? `<span class="badge">${esc(c.badge)}</span>` : ''}</span>
-                ${dockId ? `<button class="tiny-btn ${isHidden ? 'muted' : ''}" data-toggle-hide="${esc(dockId)}" data-next-hidden="${isHidden ? '0' : '1'}" title="${isHidden ? t('恢复到任务栏', 'Show on taskbar') : t('从任务栏隐藏', 'Hide from taskbar')}">${isHidden ? t('已隐藏 · 恢复', 'Hidden') : t('任务栏 ✓', 'Dock ✓')}</button>` : ''}
+                ${dockId ? `<button class="tiny-btn ${isHidden ? 'muted' : ''}" data-toggle-hide="${esc(dockId)}" data-card-key="${esc(c.key)}" data-provider="${esc(c.provider)}" data-next-hidden="${isHidden ? '0' : '1'}">${statusLbl}</button>` : ''}
               </div>
-              <div class="card-sub">${esc(c.accountHint || c.source)}</div>
+              <div class="card-head">
+                <span class="card-sub trunc">${esc(c.accountHint || c.source)}</span>
+                ${c.capturedAt ? `<span class="card-sub">${fmtAgo(c.capturedAt)}</span>` : ''}
+              </div>
+              ${c.resetCards && c.resetCards.availableCount > 0 ? `<div class="badge gen" style="align-self:flex-start">🎫 ${t(`可用 ${c.resetCards.availableCount} 张重置卡`, `${c.resetCards.availableCount} reset card(s)`)}${c.resetCards.nextExpiry ? ` · ${t('到期', 'exp')} ${fmtReset(c.resetCards.nextExpiry)}` : ''}</div>` : ''}
               ${c.balanceText ? `<div class="hero-num" style="font-size:20px">${esc(c.balanceText)}</div>` : ''}
-              ${c.error ? `<div class="danger" style="font-size:11px">${esc(c.error)}</div>` : ''}
+              ${c.error ? `<div class="danger" style="font-size:11px">⚠ ${esc(c.error)}</div>` : ''}
               ${(c.windows || []).map(w => {
                 const rem = w.unlimited ? 100 : (w.usedPercent != null ? Math.max(0, Math.min(100, 100 - w.usedPercent)) : null);
                 const col = rem == null ? '#64748b' : rem <= 10 ? '#f87171' : rem <= 30 ? '#e8b95c' : c.accent;
-                const paceWarn = w.paceHint && (w.paceHint.includes('耗尽') || w.paceHint.includes('deplet'));
+                const paceObj = w.pace;
+                const paceTxt = paceObj ? (zh() ? paceObj.labelZh : paceObj.labelEn) : (w.paceHint || '');
+                const paceCls = paceObj ? (paceObj.status === 'exhausted' ? 'danger' : paceObj.status === 'warning' ? 'amber' : 'muted') : 'muted';
                 return `<div class="q-win">
                   <div class="card-head" style="font-size:11px">
                     <span>${esc(w.label)}</span>
                     <span><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${fmtReset(w.resetsAt)}</span></span>
                   </div>
                   <div class="prog-track"><div class="prog-fill" style="width:${rem ?? 0}%;background:${col}"></div></div>
-                  ${(w.paceHint || w.previousReset) ? `<div class="win-meta">
-                    ${w.paceHint ? `<span class="${paceWarn ? 'amber' : 'muted'}">${esc(w.paceHint)}</span>` : '<span></span>'}
+                  ${(paceTxt || w.previousReset) ? `<div class="win-meta">
+                    <span class="${paceCls}">${esc(paceTxt)}</span>
                     ${w.previousReset ? `<span class="muted">${t('上轮余', 'Prev')} ${w.previousReset.remainingPercent.toFixed(0)}% (${fmtLocalShort(w.previousReset.capturedAt)})</span>` : ''}
                   </div>` : ''}
                 </div>`;
               }).join('')}
             </div>`;
-          }).join('')}
-        </div>
-      </div>`;
+          }).join('');
+    }
+    if (scrollEl) scrollEl.scrollTop = prevScroll;
   }
 
-  function renderRouter(d) {
-    const r = d.router || {};
+  function patchRouter() {
+    if (S.mountedView !== 'router') return;
+    const rd = S.parts.router || {};
+    const r = rd.router || {};
     const v = r.verifyOverview || {};
     const slots = v.slots || [];
     const vQueue = v.queued || [];
-    const vRecent = v.recent || [];
+    const vRecent = rd.historyMode && (rd.historyItems || []).length > 0 ? rd.historyItems : (v.recent || []);
     const projs = r.projects || [];
-    const activeProj = state.routerProject || 'all';
-    const activeSlot = state.routerSlot || '';
-    const q = state.routerSearch.trim().toLowerCase();
-    const todayPrefix = new Date().toISOString().slice(0, 10);
+    const activeViews = r.activeViews || [];
+    if (rd.projectKey) S.routerProject = rd.projectKey;
+    S.routerHistoryMode = !!rd.historyMode;
+    S.routerDetailsMode = !!rd.detailsMode;
 
+    const dot = $('r-dot');
+    if (dot) dot.style.background = r.available ? (r.state === 'running' ? '#5bd4aa' : '#60a5fa') : '#f87171';
+    setText($('r-title'), `Router · ${r.available ? r.state : t('未连接', 'Offline')}`);
+    setText($('r-queued'), `${t('排队', 'Queued')} ${r.queuedCount ?? 0}`);
+    setText($('r-running'), `${t('运行', 'Running')} ${r.runningCount ?? 0}`);
+    document.querySelectorAll('#r-scope-pills .pill').forEach(p => {
+      p.classList.toggle('active', p.dataset.rscope === S.routerScope);
+    });
+    document.querySelectorAll('#r-mode-pills .pill').forEach(p => {
+      const m = S.routerHistoryMode ? 'history' : 'overview';
+      p.classList.toggle('active', p.dataset.rmode === m);
+    });
+    const relBtn = $('r-reload-hist');
+    if (relBtn) {
+      relBtn.disabled = !!rd.historyLoading;
+      setText(relBtn, rd.historyLoading ? t('加载中...', 'Loading...') : t('拉取历史', 'Load History'));
+    }
+
+    const projBar = $('r-projects');
+    if (projBar) {
+      projBar.innerHTML = projs.length > 0
+        ? `<button class="pill ${S.routerProject === 'all' ? 'active' : ''}" data-rproj="all">${t('全部项目', 'All Projects')}</button>` +
+          projs.map(p => `<button class="pill ${S.routerProject === p.key ? 'active' : ''}" data-rproj="${esc(p.key)}">${esc(p.name || p.key.slice(0, 8))}</button>`).join('')
+        : '';
+    }
+
+    // Active running Editor tasks (activeViews[].current)
+    const activeRuns = activeViews.filter(av => av.current && typeof av.current === 'object');
+    const actEl = $('r-active-section');
+    if (actEl) {
+      actEl.innerHTML = activeRuns.length > 0 ? `<div class="card">
+        <div class="card-title">${t('正在执行', 'Currently Running')} (${activeRuns.length})</div>
+        <table><thead><tr><th>${t('项目', 'Project')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th></tr></thead>
+        <tbody>${activeRuns.map(av => {
+          const cur = av.current;
+          return `<tr><td><b>${esc(av.projectName || av.project || '')}</b></td><td>${esc(cur.displayName || cur.task || cur.requestId || '')}</td><td class="accent">${esc(cur.phase || cur.state || 'running')}</td></tr>`;
+        }).join('')}</tbody></table>
+      </div>` : '';
+    }
+
+    const q = S.routerSearch.trim().toLowerCase();
+    const todayLocal = localDateStr(new Date());
     const matchFilter = (item) => {
-      const text = JSON.stringify(item).toLowerCase();
-      if (activeProj !== 'all') {
-        const pObj = projs.find(p => p.key === activeProj);
+      if (S.routerProject !== 'all') {
+        const pObj = projs.find(p => p.key === S.routerProject);
         const pName = (pObj?.name || '').toLowerCase();
-        const pk = activeProj.toLowerCase();
-        if (!text.includes(pk) && (!pName || !text.includes(pName))) return false;
+        const pk = S.routerProject.toLowerCase();
+        const fields = `${item.project || ''} ${item.projectKey || ''} ${item.repoBranchKey || ''} ${item.target || ''}`.toLowerCase();
+        if (!fields.includes(pk) && (!pName || !fields.includes(pName))) return false;
       }
-      if (activeSlot) {
-        const sMatch = String(item.slotId || item.slotLabel || item.repoBranchKey || '').toLowerCase();
-        if (!sMatch.includes(activeSlot.toLowerCase())) return false;
+      if (S.routerSlot) {
+        const sMatch = `${item.slotId || ''} ${item.slotLabel || ''} ${item.repoBranchKey || ''}`.toLowerCase();
+        if (!sMatch.includes(S.routerSlot.toLowerCase())) return false;
       }
-      if (q && !text.includes(q)) return false;
+      if (q) {
+        const hay = `${item.displayName || ''} ${item.task || ''} ${item.slotLabel || ''} ${item.repoBranchKey || ''} ${item.outcome || ''} ${item.verifyKind || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
       return true;
     };
 
     const filteredQueue = vQueue.filter(matchFilter);
     const filteredRecent = vRecent.filter(it => {
       if (!matchFilter(it)) return false;
-      if (state.routerScope === 'today') {
-        const ts = it.finishedAt || it.startedAt || it.completedAt || it.updatedAt;
+      if (S.routerScope === 'today') {
+        const ts = it.finishedAt || it.startedAt || it.completedAt || it.submittedAt;
         if (typeof ts === 'number' && ts > 1e9) {
-          const dStr = new Date(ts * 1000).toISOString().slice(0, 10);
-          if (dStr !== todayPrefix) return false;
-        } else if (typeof ts === 'string' && ts.length >= 10 && !ts.startsWith(todayPrefix)) {
-          return false;
+          if (localDateStr(new Date(ts * 1000)) !== todayLocal) return false;
+        } else if (typeof ts === 'string') {
+          const d = localDateStr(new Date(ts));
+          if (d && d !== todayLocal) return false;
         }
       }
       return true;
     });
 
-    return `
-      <div class="topbar">
-        <span class="status-dot" style="background:${r.available ? (r.state === 'running' ? '#5bd4aa' : '#60a5fa') : '#f87171'}"></span>
-        <span class="title">Router · ${r.available ? esc(r.state) : t('未连接', 'Offline')}</span>
-        <span class="badge">${t('排队', 'Queued')} ${r.queuedCount ?? 0}</span>
-        <span class="badge">${t('运行', 'Running')} ${r.runningCount ?? 0}</span>
-        <div class="pills">
-          <button class="pill ${state.routerScope === 'today' ? 'active' : ''}" data-rscope="today">${t('今日', 'Today')}</button>
-          <button class="pill ${state.routerScope === 'all' ? 'active' : ''}" data-rscope="all">${t('全部', 'All')}</button>
-        </div>
-        <div class="spacer"></div>
-        <button class="icon-btn" data-nav="usage">${t('吞吐', 'Usage')}</button>
-        <button class="icon-btn" data-nav="quota">${t('额度', 'Quota')}</button>
-        <button class="icon-btn" data-nav="settings">${t('设置', 'Settings')}</button>
-        <button class="close-btn" data-act="hide" title="${t('关闭 (Esc)', 'Close (Esc)')}">✕</button>
-      </div>
-      <div class="body-scroll">
-        ${projs.length > 0 ? `<div class="chip-bar">
-          <button class="pill ${activeProj === 'all' ? 'active' : ''}" data-rproj="all">${t('全部项目', 'All Projects')}</button>
-          ${projs.map(p => `<button class="pill ${activeProj === p.key ? 'active' : ''}" data-rproj="${esc(p.key)}">${esc(p.name || p.key.slice(0, 8))}</button>`).join('')}
-        </div>` : ''}
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title">${t('验证槽位池', 'Verify Slots')} (${slots.length})</span>
-            <span class="card-sub">${activeSlot ? `${t('已按槽位筛选', 'Filtered')}: ${esc(activeSlot)} (${t('再点取消', 'click to clear')})` : `${projs.length} ${t('个已注册项目 · 点击槽位筛选', 'projects · click slot to filter')}`}</span>
-          </div>
-          <div class="cards-grid">
-            ${slots.map(s => {
-              const sid = s.slotId || s.displayLabel || '';
-              const selected = activeSlot && activeSlot === sid;
-              return `<div class="card slot-card ${selected ? 'slot-active' : ''}" data-rslot="${esc(sid)}">
-                <div class="card-head">
-                  <b>${esc(s.displayLabel || s.slotId)}</b>
-                  <span class="badge ${s.state === 'running' || s.state === 'verifying' ? 'gen' : ''}">${esc(s.state || 'idle')}</span>
-                </div>
-                <div class="card-sub">${esc(s.editorMode || '')} · cs:${s.loadedChangeset ?? '—'} · pending:${s.pendingCount ?? 0}</div>
-              </div>`;
-            }).join('') || `<div class="muted">${t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`}
-          </div>
-        </div>
-        ${filteredQueue.length ? `<div class="card">
-          <div class="card-title">${t('等待队列', 'Waiting Queue')} (${filteredQueue.length})</div>
-          <table><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段/类型', 'Kind')}</th></tr></thead>
-          <tbody>${filteredQueue.slice(0, 20).map(item => `<tr>
-            <td>${esc(item.priority ?? '')}</td><td>${esc(item.repoBranchKey || item.target || item.project || '')}</td>
-            <td>${esc(item.displayName || item.task || item.sourceTaskId || '')}</td><td class="muted">${esc(item.verifyKind || item.reasonCode || item.reason || item.phase || '')}</td>
-          </tr>`).join('')}</tbody></table>
-        </div>` : ''}
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title">${t('近期记录', 'Recent Runs')} (${filteredRecent.length})</span>
-            <input class="search-input" id="routerSearch" style="width:200px" placeholder="${t('搜索历史记录...', 'Search history...')}" value="${esc(state.routerSearch)}">
-          </div>
-          <table><thead><tr><th>${t('结果', 'Outcome')}</th><th>${t('任务', 'Task')}</th><th>${t('槽位', 'Slot')}</th><th>${t('耗时', 'Dur')}</th></tr></thead>
-          <tbody>${filteredRecent.slice(0, 30).map((it) => {
-            const origIdx = vRecent.indexOf(it);
-            const dur = it.executionSeconds != null ? Number(it.executionSeconds)
-              : (it.finishedAt && it.startedAt ? (Number(it.finishedAt) - Number(it.startedAt)) : null);
-            return `<tr style="cursor:pointer" data-rjson="${origIdx}">
-            <td><span class="badge ${it.outcome === 'completed' || it.outcome === 'success' ? 'gen' : ''}">${esc(it.outcome || it.status || '')}</span></td>
-            <td>${esc(it.displayName || it.task || it.id || '')}</td>
-            <td class="muted">${esc(it.slotLabel || it.slotId || '')}</td>
-            <td class="muted">${dur != null && isFinite(dur) && dur >= 0 ? dur.toFixed(1) + 's' : '—'}</td>
-          </tr>`;
-          }).join('') || `<tr><td colspan="4" class="muted">${t('暂无记录', 'No records')}</td></tr>`}</tbody></table>
-        </div>
-      </div>`;
+    setText($('r-slots-title'), `${t('验证槽位池', 'Verify Slots')} (${slots.length})`);
+    setText($('r-slots-sub'), S.routerSlot ? `${t('已按槽位筛选', 'Filtered')}: ${S.routerSlot} (${t('再点取消', 'click to clear')})` : `${projs.length} ${t('个项目 · 点击槽位筛选', 'projects · click slot')}`);
+    const slotsGrid = $('r-slots-grid');
+    if (slotsGrid) {
+      slotsGrid.innerHTML = slots.length === 0
+        ? `<div class="muted">${t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`
+        : slots.map(s => {
+            const sid = s.slotId || s.displayLabel || '';
+            const selected = S.routerSlot && S.routerSlot === sid;
+            return `<div class="card slot-card ${selected ? 'slot-active' : ''}" data-rslot="${esc(sid)}">
+              <div class="card-head">
+                <b>${esc(s.displayLabel || s.slotId)}</b>
+                <span class="badge ${s.state === 'running' || s.state === 'verifying' ? 'gen' : ''}">${esc(s.state || 'idle')}</span>
+              </div>
+              <div class="card-sub">${esc(s.editorMode || '')} · cs:${s.loadedChangeset ?? '—'} · pending:${s.pendingCount ?? 0}</div>
+            </div>`;
+          }).join('');
+    }
+
+    const qCard = $('r-queue-card');
+    if (qCard) {
+      qCard.innerHTML = filteredQueue.length ? `<div class="card">
+        <div class="card-title">${t('等待队列', 'Waiting Queue')} (${filteredQueue.length})</div>
+        <table><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段/类型', 'Kind')}</th></tr></thead>
+        <tbody>${filteredQueue.slice(0, 25).map(item => `<tr>
+          <td>${esc(item.priority ?? '')}</td><td>${esc(item.repoBranchKey || item.target || item.project || '')}</td>
+          <td>${esc(item.displayName || item.task || item.sourceTaskId || '')}</td><td class="muted">${esc(item.verifyKind || item.reasonCode || item.reason || item.phase || '')}</td>
+        </tr>`).join('')}</tbody></table>
+      </div>` : '';
+    }
+
+    setText($('r-recent-title'), `${S.routerHistoryMode ? t('历史记录', 'History') : t('近期记录', 'Recent Runs')} (${filteredRecent.length})`);
+    const recBody = $('r-recent-body');
+    if (recBody) {
+      S._lastRouterRecords = filteredRecent;
+      recBody.innerHTML = `<table><thead><tr><th>${t('结果', 'Outcome')}</th><th>${t('任务', 'Task')}</th><th>${t('槽位', 'Slot')}</th><th>${t('耗时', 'Dur')}</th></tr></thead>
+      <tbody>${filteredRecent.slice(0, 50).map((it, idx) => {
+        const dur = it.executionSeconds != null ? Number(it.executionSeconds)
+          : (it.finishedAt && it.startedAt ? (Number(it.finishedAt) - Number(it.startedAt)) : null);
+        return `<tr style="cursor:pointer" data-rjson="${idx}">
+          <td><span class="badge ${it.outcome === 'completed' || it.outcome === 'success' ? 'gen' : ''}">${esc(it.outcome || it.status || '')}</span></td>
+          <td>${esc(it.displayName || it.task || it.id || '')}</td>
+          <td class="muted">${esc(it.slotLabel || it.slotId || '')}</td>
+          <td class="muted">${dur != null && isFinite(dur) && dur >= 0 ? dur.toFixed(1) + 's' : '—'}</td>
+        </tr>`;
+      }).join('') || `<tr><td colspan="4" class="muted">${t('暂无记录', 'No records')}</td></tr>`}</tbody></table>`;
+    }
   }
 
-  function renderSettings(d) {
-    const s = d.settings || {};
-    const mods = d.modules || [];
-    const codexTiers = d.codexVisibleTiers || ['pro', 'plus', 'free', 'other'];
-    const agyTiers = d.agyVisibleTiers || ['ultra', 'pro', 'free', 'other'];
+  function patchSettings() {
+    if (S.mountedView !== 'settings') return;
+    // Never clobber an active <select> or <input> being edited by the user!
+    const active = document.activeElement;
+    if (active && (active.tagName === 'SELECT' || (active.tagName === 'INPUT' && active.type === 'number'))) {
+      return;
+    }
+    const sd = S.parts.settings || {};
+    const s = sd.settings || {};
+    const mods = sd.modules || [];
+    const codexTiers = sd.codexVisibleTiers || ['pro', 'plus', 'free', 'other'];
+    const agyTiers = sd.agyVisibleTiers || ['ultra', 'pro', 'free', 'other'];
     const hiddenItems = s.hiddenDockItems || [];
-    const codexAccounts = d.codexAccounts || [];
     const palette = (s.backgroundPalette || 'midnight').toLowerCase();
     const agyGroup = s.antigravityPrimaryGroup || 'Gemini Models';
+    const overrides = s.dockRingProviderWindowModes || {};
+    const order = s.dockBlockOrder || ['accounts', 'router', 'system', 'rate'];
+    const blockNames = zh() ? BLOCK_LABELS_ZH : BLOCK_LABELS_EN;
+    const op = S.parts.operation || {};
 
-    return `
-      <div class="topbar">
-        <span class="status-dot"></span>
-        <span class="title">${t('设置与模块管理', 'Settings & Modules')}</span>
-        <div class="spacer"></div>
-        <button class="icon-btn" data-nav="usage">${t('吞吐', 'Usage')}</button>
-        <button class="icon-btn" data-nav="quota">${t('额度', 'Quota')}</button>
-        <button class="icon-btn" data-nav="router">Router</button>
-        <button class="close-btn" data-act="hide" title="${t('关闭 (Esc)', 'Close (Esc)')}">✕</button>
-      </div>
-      <div class="body-scroll">
-        <div class="card">
-          <div class="card-title">${t('外观与任务栏 Dock', 'Appearance & Taskbar Dock')}</div>
-          <div class="setting-row"><span>${t('嵌入任务栏', 'Embed in taskbar')}</span>
-            <input type="checkbox" ${s.embedInTaskbar ? 'checked' : ''} data-set-bool="embedInTaskbar"></div>
-          <div class="setting-row"><span>${t('停靠任务栏（取消则桌面悬浮，支持直接拖动切换）', 'Dock to taskbar (uncheck to float)')}</span>
-            <input type="checkbox" ${s.taskbarDocked !== false ? 'checked' : ''} data-set-bool="taskbarDocked"></div>
-          <div class="setting-row"><span>${t('显示任务栏额度环', 'Show taskbar quota rings')}</span>
-            <input type="checkbox" ${s.useTaskbarRings !== false ? 'checked' : ''} data-set-bool="useTaskbarRings"></div>
-          <div class="setting-row"><span>${t('精简收缩模式（仅保留总吞吐与 Router 点）', 'Compact collapsed dock')}</span>
-            <input type="checkbox" ${s.miniProviderAreaCollapsed ? 'checked' : ''} data-set-bool="miniProviderAreaCollapsed"></div>
-          <div class="setting-row"><span>${t('展开溢出额度环（关闭时自动折叠空闲账号为 +N）', 'Expand overflow rings')}</span>
-            <input type="checkbox" ${s.glassDockExpanded ? 'checked' : ''} data-set-bool="glassDockExpanded"></div>
-          <div class="setting-row"><span>${t('任务栏最多显示额度环数', 'Max visible taskbar rings')}</span>
-            <input type="number" min="1" max="12" value="${s.glassDockMaxRings ?? 8}" data-set="glassDockMaxRings" style="width:70px"></div>
-          <div class="setting-row"><span>${t('任务栏主题色板', 'Taskbar palette')}</span>
-            <select data-set="backgroundPalette">
-              <option value="midnight" ${palette === 'midnight' ? 'selected' : ''}>Midnight</option>
-              <option value="graphite" ${palette === 'graphite' ? 'selected' : ''}>Graphite</option>
-              <option value="slate" ${palette === 'slate' ? 'selected' : ''}>Slate</option>
-              <option value="obsidian" ${palette === 'obsidian' ? 'selected' : ''}>Obsidian</option>
-              <option value="frost" ${palette === 'frost' ? 'selected' : ''}>Frost</option>
-            </select></div>
-          <div class="setting-row"><span>${t('任务栏环优先窗口', 'Dock ring window mode')}</span>
-            <select data-set="dockRingWindowMode">
-              <option value="smart" ${s.dockRingWindowMode === 'smart' ? 'selected' : ''}>Smart</option>
-              <option value="5h" ${s.dockRingWindowMode === '5h' ? 'selected' : ''}>5h</option>
-              <option value="7d" ${s.dockRingWindowMode === '7d' ? 'selected' : ''}>7d</option>
-            </select></div>
-          <div class="setting-row"><span>${t('Antigravity 主额度分组', 'Antigravity primary group')}</span>
-            <select data-set="antigravityPrimaryGroup">
-              <option value="Gemini Models" ${agyGroup === 'Gemini Models' ? 'selected' : ''}>Gemini Models</option>
-              <option value="Claude/GPT" ${agyGroup === 'Claude/GPT' ? 'selected' : ''}>Claude / GPT</option>
-              <option value="All" ${agyGroup === 'All' ? 'selected' : ''}>${t('全部（取最低余量）', 'All (lowest)')}</option>
-            </select></div>
-          <div class="setting-row">
-            <span>${t('Codex 任务栏显示档位', 'Codex taskbar tiers')}</span>
-            <div class="tier-checks" data-tier-group="codex">
-              ${CODEX_TIERS.map(([k, lbl]) => `<label class="tier-opt"><input type="checkbox" value="${k}" ${codexTiers.includes(k) ? 'checked' : ''} data-tier-prov="codex"> ${lbl}</label>`).join('')}
-            </div>
-          </div>
-          <div class="setting-row">
-            <span>${t('Antigravity 任务栏显示档位', 'Antigravity taskbar tiers')}</span>
-            <div class="tier-checks" data-tier-group="antigravity">
-              ${AGY_TIERS.map(([k, lbl]) => `<label class="tier-opt"><input type="checkbox" value="${k}" ${agyTiers.includes(k) ? 'checked' : ''} data-tier-prov="antigravity"> ${lbl}</label>`).join('')}
-            </div>
-          </div>
-          ${hiddenItems.length > 0 ? `<div class="setting-row">
-            <span>${t('已隐藏任务栏项', 'Hidden dock items')} (${hiddenItems.length})</span>
-            <button class="btn" data-act="clearHiddenItems">${t('恢复全部隐藏项', 'Restore all hidden')}</button>
-          </div>` : ''}
-        </div>
+    const scrollEl = $('s-scroll');
+    const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
 
-        <div class="card">
-          <div class="card-title">${t('常规设置', 'General')}</div>
-          <div class="setting-row"><span>${t('界面语言', 'Language')}</span>
-            <select data-set="locale"><option value="zh-CN" ${s.locale !== 'en-US' ? 'selected' : ''}>简体中文</option><option value="en-US" ${s.locale === 'en-US' ? 'selected' : ''}>English</option></select></div>
-          <div class="setting-row"><span>${t('刷新间隔（分钟）', 'Refresh interval (min)')}</span>
-            <input type="number" min="1" max="60" value="${s.refreshMinutes ?? 5}" data-set="refreshMinutes" style="width:70px"></div>
-          <div class="setting-row"><span>${t('启用低额度提醒', 'Enable alerts')}</span>
-            <input type="checkbox" ${s.enableAlerts ? 'checked' : ''} data-set-bool="enableAlerts"></div>
-          <div class="setting-row"><span>${t('启用动效与过渡', 'Enable animations')}</span>
-            <input type="checkbox" ${s.enableAnimations !== false ? 'checked' : ''} data-set-bool="enableAnimations"></div>
-          <div class="setting-row"><span>${t('面板使用浅色外观', 'Light panel theme')}</span>
-            <input type="checkbox" ${s.usageBoardLightTheme ? 'checked' : ''} data-set-bool="usageBoardLightTheme"></div>
-          <div class="setting-row"><span>${t('开机自动启动', 'Launch at login')}</span>
-            <input type="checkbox" ${s.openAtLogin ? 'checked' : ''} data-set-bool="openAtLogin"></div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title">${t('数据模块与提供商开关', 'Modules & Providers')} (${mods.length})</span>
-            <button class="btn primary" data-act="syncCockpit">${t('同步本机 Cockpit 账号', 'Sync Cockpit accounts')}</button>
-          </div>
-          ${mods.map(m => `<div class="setting-row">
-            <div><b>${esc(m.displayName)}</b> <span class="muted" style="font-size:10px">${esc(m.id)}</span></div>
-            <input type="checkbox" ${m.enabled ? 'checked' : ''} data-mod="${esc(m.id)}">
-          </div>`).join('')}
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title">${t('已导入 / 同步的 Codex 账号', 'Imported Codex Accounts')} (${codexAccounts.length})</span>
-            <span class="card-sub">${t('通过 DPAPI 加密保存于本机', 'Encrypted via DPAPI')}</span>
-          </div>
-          ${codexAccounts.length === 0
-            ? `<div class="muted" style="font-size:11px;padding:4px 0">${t('暂无已保存的额外 Codex 账号（可点击上方同步 Cockpit 或用 CLI codex-accounts import 导入）', 'No extra saved Codex accounts')}</div>`
-            : codexAccounts.map(a => `<div class="setting-row">
-                <div><b>${esc(a.label)}</b> ${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''} <span class="muted" style="font-size:10px">${esc(a.source || '')}</span></div>
-                <button class="tiny-btn danger" data-remove-codex="${esc(a.id)}">${t('移除', 'Remove')}</button>
-              </div>`).join('')}
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <span class="card-title">${t('关于', 'About')}</span>
-            <span class="card-sub">ZGSTokenBar v${esc(d.version || '3.0.0')} · Rust + Win32/D2D + WebView2</span>
-          </div>
-          <div class="card-head">
-            <span class="card-sub" style="user-select:text">${esc(d.dataDirectory || '')}</span>
-            <button class="btn" data-act="quitApp">${t('退出应用', 'Quit')}</button>
+    const dockCard = $('s-dock-card');
+    if (dockCard) {
+      dockCard.innerHTML = `
+        <div class="card-title">${t('外观与任务栏 Dock', 'Appearance & Taskbar Dock')}</div>
+        <div class="setting-row"><span>${t('嵌入任务栏', 'Embed in taskbar')}</span>
+          <input type="checkbox" ${s.embedInTaskbar ? 'checked' : ''} data-set-bool="embedInTaskbar"></div>
+        <div class="setting-row"><span>${t('停靠任务栏（支持直接拖动切换悬浮/吸附）', 'Dock to taskbar (drag to float/snap)')}</span>
+          <input type="checkbox" ${s.taskbarDocked !== false ? 'checked' : ''} data-set-bool="taskbarDocked"></div>
+        <div class="setting-row"><span>${t('显示任务栏额度环', 'Show taskbar quota rings')}</span>
+          <input type="checkbox" ${s.useTaskbarRings !== false ? 'checked' : ''} data-set-bool="useTaskbarRings"></div>
+        <div class="setting-row"><span>${t('精简收缩模式（仅保留总吞吐与 Router 点）', 'Compact collapsed dock')}</span>
+          <input type="checkbox" ${s.miniProviderAreaCollapsed ? 'checked' : ''} data-set-bool="miniProviderAreaCollapsed"></div>
+        <div class="setting-row"><span>${t('展开溢出额度环（关闭时自动折叠空闲账号为 +N）', 'Expand overflow rings')}</span>
+          <input type="checkbox" ${s.glassDockExpanded ? 'checked' : ''} data-set-bool="glassDockExpanded"></div>
+        <div class="setting-row"><span>${t('任务栏最多显示额度环数', 'Max visible taskbar rings')}</span>
+          <input type="number" min="1" max="12" value="${s.glassDockMaxRings ?? 8}" data-set="glassDockMaxRings" style="width:70px"></div>
+        <div class="setting-row"><span>${t('任务栏主题色板', 'Taskbar palette')}</span>
+          <select data-set="backgroundPalette">
+            ${['midnight', 'graphite', 'slate', 'obsidian', 'frost'].map(p => `<option value="${p}" ${palette === p ? 'selected' : ''}>${p[0].toUpperCase() + p.slice(1)}</option>`).join('')}
+          </select></div>
+        <div class="setting-row"><span>${t('默认额度环窗口', 'Default ring window')}</span>
+          <select data-set="dockRingWindowMode">
+            <option value="smart" ${s.dockRingWindowMode === 'smart' ? 'selected' : ''}>Smart</option>
+            <option value="5h" ${s.dockRingWindowMode === '5h' ? 'selected' : ''}>5h</option>
+            <option value="7d" ${s.dockRingWindowMode === '7d' ? 'selected' : ''}>7d</option>
+          </select></div>
+        <div class="setting-row">
+          <span>${t('各提供商独立窗口覆盖', 'Per-provider ring window')}</span>
+          <div class="override-grid">
+            ${RING_OVERRIDE_PROVS.map(([pid, lbl]) => {
+              const cur = overrides[pid] || 'default';
+              return `<label class="override-item"><span>${lbl}</span><select data-prov-win="${pid}">
+                <option value="default" ${cur === 'default' ? 'selected' : ''}>${t('默认', 'Default')}</option>
+                <option value="smart" ${cur === 'smart' ? 'selected' : ''}>Smart</option>
+                <option value="5h" ${cur === '5h' ? 'selected' : ''}>5h</option>
+                <option value="7d" ${cur === '7d' ? 'selected' : ''}>7d</option>
+              </select></label>`;
+            }).join('')}
           </div>
         </div>
-      </div>`;
-  }
+        <div class="setting-row"><span>${t('Antigravity 主额度分组', 'Antigravity primary group')}</span>
+          <select data-set="antigravityPrimaryGroup">
+            <option value="Gemini Models" ${agyGroup === 'Gemini Models' ? 'selected' : ''}>Gemini Models</option>
+            <option value="Claude/GPT" ${agyGroup === 'Claude/GPT' ? 'selected' : ''}>Claude / GPT</option>
+            <option value="All" ${agyGroup === 'All' ? 'selected' : ''}>${t('全部（取最低余量）', 'All (lowest)')}</option>
+          </select></div>
+        <div class="setting-row">
+          <span>${t('任务栏区块顺序', 'Dock block order')}</span>
+          <div class="block-order-row">
+            ${order.map((blk, i) => `<span class="order-chip">
+              ${i > 0 ? `<button class="ord-btn" data-move-blk="${blk}" data-move-before="${order[i - 1]}" title="${t('左移', 'Move left')}">‹</button>` : ''}
+              <span>${esc(blockNames[blk] || blk)}</span>
+              ${i < order.length - 1 ? `<button class="ord-btn" data-move-blk="${blk}" data-move-before="${order[i + 2] || ''}" title="${t('右移', 'Move right')}">›</button>` : ''}
+            </span>`).join('')}
+          </div>
+        </div>
+        <div class="setting-row">
+          <span>${t('Codex 任务栏显示档位', 'Codex taskbar tiers')}</span>
+          <div class="tier-checks" data-tier-group="codex">
+            ${CODEX_TIERS.map(([k, lbl]) => `<label class="tier-opt"><input type="checkbox" value="${k}" ${codexTiers.includes(k) ? 'checked' : ''} data-tier-prov="codex"> ${lbl}</label>`).join('')}
+          </div>
+        </div>
+        <div class="setting-row">
+          <span>${t('Antigravity 任务栏显示档位', 'Antigravity taskbar tiers')}</span>
+          <div class="tier-checks" data-tier-group="antigravity">
+            ${AGY_TIERS.map(([k, lbl]) => `<label class="tier-opt"><input type="checkbox" value="${k}" ${agyTiers.includes(k) ? 'checked' : ''} data-tier-prov="antigravity"> ${lbl}</label>`).join('')}
+          </div>
+        </div>
+        ${hiddenItems.length > 0 ? `<div class="setting-row">
+          <span>${t('已隐藏任务栏项', 'Hidden dock items')} (${hiddenItems.length})</span>
+          <button class="btn" data-act="clearHiddenItems">${t('恢复全部隐藏项', 'Restore all hidden')}</button>
+        </div>` : ''}
+      `;
+    }
 
-  function render() {
-    document.body.className = state.light ? 'light' : 'dark';
-    const d = state.data || {};
-    let html = state.view === 'quota' ? renderQuota(d)
-      : state.view === 'router' ? renderRouter(d)
-      : state.view === 'settings' ? renderSettings(d)
-      : renderUsage(d);
-    if (state.modalJson != null) {
-      html += `<div class="modal-bg" data-act="closeModal"><div class="modal" onclick="event.stopPropagation()">
+    const genCard = $('s-general-card');
+    if (genCard) {
+      genCard.innerHTML = `
+        <div class="card-title">${t('常规设置', 'General')}</div>
+        <div class="setting-row"><span>${t('界面语言', 'Language')}</span>
+          <select data-set="locale"><option value="zh-CN" ${s.locale !== 'en-US' ? 'selected' : ''}>简体中文</option><option value="en-US" ${s.locale === 'en-US' ? 'selected' : ''}>English</option></select></div>
+        <div class="setting-row"><span>${t('刷新间隔（分钟）', 'Refresh interval (min)')}</span>
+          <input type="number" min="1" max="60" value="${s.refreshMinutes ?? 5}" data-set="refreshMinutes" style="width:70px"></div>
+        <div class="setting-row"><span>${t('启用低额度系统提醒（75% / 90% / 100%）', 'Enable low-quota alerts (75%/90%/100%)')}</span>
+          <input type="checkbox" ${s.enableAlerts ? 'checked' : ''} data-set-bool="enableAlerts"></div>
+        <div class="setting-row"><span>${t('启用界面动效与过渡', 'Enable UI animations')}</span>
+          <input type="checkbox" ${s.enableAnimations !== false ? 'checked' : ''} data-set-bool="enableAnimations"></div>
+        <div class="setting-row"><span>${t('面板使用浅色外观', 'Light panel theme')}</span>
+          <input type="checkbox" ${s.usageBoardLightTheme ? 'checked' : ''} data-set-bool="usageBoardLightTheme"></div>
+        <div class="setting-row"><span>${t('开机自动启动', 'Launch at login')}</span>
+          <input type="checkbox" ${s.openAtLogin ? 'checked' : ''} data-set-bool="openAtLogin"></div>
+      `;
+    }
+
+    const modCard = $('s-modules-card');
+    if (modCard) {
+      modCard.innerHTML = `
         <div class="card-head">
-          <b>JSON Detail</b>
-          <div style="display:flex;gap:6px">
-            <button class="btn" data-act="copyModal">${state.copiedModal ? t('已复制 ✓', 'Copied ✓') : t('复制 JSON', 'Copy JSON')}</button>
-            <button class="close-btn" data-act="closeModal">✕</button>
-          </div>
+          <span class="card-title">${t('数据模块与提供商开关', 'Modules & Providers')} (${mods.length})</span>
+          <button class="btn primary" data-act="syncCockpit" ${op.syncBusy ? 'disabled' : ''}>${op.syncBusy ? t('同步中...', 'Syncing...') : t('同步本机 Cockpit 账号', 'Sync Cockpit accounts')}</button>
         </div>
-        <pre>${esc(state.modalJson)}</pre>
-      </div></div>`;
+        ${mods.map(m => `<div class="setting-row">
+          <div><b>${esc(m.displayName)}</b> <span class="muted" style="font-size:10px">${esc(m.id)}</span></div>
+          <input type="checkbox" ${m.enabled ? 'checked' : ''} data-mod="${esc(m.id)}">
+        </div>`).join('')}
+      `;
     }
-    const root = document.getElementById('app');
-    const activeId = document.activeElement?.id;
-    const selStart = document.activeElement?.selectionStart;
-    root.innerHTML = html;
-    if (activeId && document.getElementById(activeId)) {
-      const el = document.getElementById(activeId);
-      el.focus();
-      if (typeof selStart === 'number') el.setSelectionRange(selStart, selStart);
+
+    const aboutCard = $('s-about-card');
+    if (aboutCard) {
+      aboutCard.innerHTML = `
+        <div class="card-head">
+          <span class="card-title">${t('关于', 'About')}</span>
+          <span class="card-sub">ZGSTokenBar v${esc(S.version)} · Rust + Win32/D2D + WebView2</span>
+        </div>
+        <div class="card-head">
+          <span class="card-sub" style="user-select:text">${esc(S.dataDirectory)}</span>
+          <button class="btn" data-act="quitApp">${t('退出应用', 'Quit')}</button>
+        </div>
+      `;
     }
+
+    patchAccounts();
+    if (scrollEl) scrollEl.scrollTop = prevScroll;
   }
+
+  function patchAccounts() {
+    renderModal();
+    if (S.mountedView !== 'settings') return;
+    const acc = S.parts.accounts || {};
+    const list = acc.codexAccounts || [];
+    const card = $('s-codex-card');
+    if (!card) return;
+    card.innerHTML = `
+      <div class="card-head">
+        <span class="card-title">${t('已导入 / 同步的 Codex 账号', 'Imported Codex Accounts')} (${acc.codexAccountsTotal ?? list.length})</span>
+        <button class="btn" data-act="pickCodexImportFiles">${t('导入 JSON 备份...', 'Import JSON...')}</button>
+      </div>
+      <div class="card-sub">${t('凭据使用本机 Windows DPAPI 加密存储，面板仅展示脱敏标签', 'Credentials encrypted via Windows DPAPI')}</div>
+      ${list.length === 0
+        ? `<div class="muted" style="font-size:11px;padding:4px 0">${t('暂无额外 Codex 账号，点击上方「导入 JSON 备份」或「同步 Cockpit」添加', 'No extra Codex accounts yet')}</div>`
+        : list.map(a => {
+            const confirming = S.confirmRemoveId === a.id;
+            return `<div class="setting-row">
+              <div><b>${esc(a.label)}</b> ${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''} <span class="muted" style="font-size:10px">${esc(a.source || '')}</span></div>
+              <div style="display:flex;gap:4px">
+                ${confirming
+                  ? `<button class="tiny-btn danger" data-confirm-remove="${esc(a.id)}">${t('确认移除', 'Confirm')}</button><button class="tiny-btn" data-act="cancelRemove">${t('取消', 'Cancel')}</button>`
+                  : `<button class="tiny-btn danger" data-ask-remove="${esc(a.id)}">${t('移除', 'Remove')}</button>`}
+              </div>
+            </div>`;
+          }).join('')}
+    `;
+  }
+
+  function patchOperation() {
+    const op = S.parts.operation || {};
+    if (op.id && op.id !== S.lastOpId) {
+      S.lastOpId = op.id;
+      if (op.message) showToast(op.status, op.message);
+    }
+    if (S.mountedView === 'quota') patchQuota();
+    if (S.mountedView === 'settings') patchSettings();
+  }
+
+  function flushDirty() {
+    S.rafId = 0;
+    if (!S.initialized) return;
+    syncTopbarControls();
+    const viewChanged = S.mountedView !== S.view;
+    if (viewChanged) {
+      S.modalJson = null;
+      S.confirmRemoveId = '';
+      mountShell(S.view);
+      renderModal();
+      S.dirty.add('live');
+      S.dirty.add('ledger');
+      S.dirty.add('quota');
+      S.dirty.add('router');
+      S.dirty.add('settings');
+      S.dirty.add('accounts');
+      S.dirty.add('operation');
+    }
+    if (S.dirty.has('live')) patchUsageLive();
+    if (S.dirty.has('ledger')) patchUsageLedger();
+    if (S.dirty.has('quota')) patchQuota();
+    if (S.dirty.has('router')) patchRouter();
+    if (S.dirty.has('settings')) patchSettings();
+    if (S.dirty.has('accounts')) patchAccounts();
+    if (S.dirty.has('operation')) patchOperation();
+    S.dirty.clear();
+  }
+
+  function scheduleFlush() {
+    if (!S.rafId) S.rafId = requestAnimationFrame(flushDirty);
+  }
+
+  function applyMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    const firstSnapshot = !S.initialized;
+    S.initialized = true;
+    if (msg.version) S.version = msg.version;
+    if (msg.dataDirectory) S.dataDirectory = msg.dataDirectory;
+    if (msg.view) S.view = msg.view;
+    if (typeof msg.pinned === 'boolean') S.pinned = msg.pinned;
+
+    const parts = msg.parts || {};
+    for (const [k, part] of Object.entries(parts)) {
+      if (!part) continue;
+      if (msg.type !== 'snapshot' && part.rev <= (S.revs[k] ?? -1)) continue;
+      S.revs[k] = part.rev;
+      S.parts[k] = part.value;
+      S.dirty.add(k);
+    }
+
+    const s = S.parts.settings?.settings;
+    if (s) {
+      const prevLocale = S.locale;
+      S.locale = s.locale || 'zh-CN';
+      S.light = !!s.usageBoardLightTheme;
+      S.noAnim = s.enableAnimations === false;
+      if (s.usageBreakdownPeriod) S.period = s.usageBreakdownPeriod;
+      if (s.usageActivityGrain) S.grain = s.usageActivityGrain;
+      if (s.routerHistoryScope) S.routerScope = s.routerHistoryScope;
+      if (firstSnapshot) {
+        S.selectedProvider = s.usageSelectedProvider || '';
+      }
+      if (prevLocale !== S.locale && S.mountedView) {
+        // Locale toggled: remount shell cleanly once
+        S.mountedView = '';
+      }
+    }
+    scheduleFlush();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // EVENT DELEGATION (Works seamlessly across surgical DOM updates!)
+  // ═══════════════════════════════════════════════════════════════════════
 
   document.addEventListener('click', e => {
-    const el = e.target.closest('[data-scope],[data-period],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-rproj],[data-rslot],[data-rscope],[data-remove-codex]');
+    // Backdrop click to close modal (without inline stopPropagation breaking child clicks!)
+    if (e.target && e.target.dataset && e.target.dataset.modalBg) {
+      if (e.target.dataset.modalBg === 'import') post('cancelCodexImport');
+      else { S.modalJson = null; S.copyStatus = ''; renderModal(); }
+      return;
+    }
+
+    const el = e.target.closest('[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-move-blk],[data-tkey]');
     if (!el) return;
+
     if (el.dataset.scope !== undefined) {
-      state.selectedProvider = el.dataset.scope;
-      post('setPref', { key: 'usageSelectedProvider', value: state.selectedProvider });
-      render();
+      S.selectedProvider = el.dataset.scope;
+      post('setPref', { key: 'usageSelectedProvider', value: S.selectedProvider });
+      S.dirty.add('live'); S.dirty.add('ledger'); scheduleFlush();
     } else if (el.dataset.period) {
-      state.period = el.dataset.period;
-      post('setPref', { key: 'usageBreakdownPeriod', value: state.period });
-      render();
+      S.period = el.dataset.period;
+      post('setPref', { key: 'usageBreakdownPeriod', value: S.period });
+      S.dirty.add('ledger'); scheduleFlush();
+    } else if (el.dataset.grain) {
+      S.grain = el.dataset.grain;
+      post('setPref', { key: 'usageActivityGrain', value: S.grain });
+      S.dirty.add('ledger'); scheduleFlush();
     } else if (el.dataset.qfilter) {
-      state.quotaFilter = el.dataset.qfilter;
-      render();
+      S.quotaFilter = el.dataset.qfilter;
+      S.dirty.add('quota'); scheduleFlush();
     } else if (el.dataset.toggleHide) {
-      const dockId = el.dataset.toggleHide;
-      const hidden = el.dataset.nextHidden === '1';
-      post('toggleHideCard', { dockId, hidden });
-    } else if (el.dataset.removeCodex) {
-      post('removeCodexAccount', { id: el.dataset.removeCodex });
+      post('toggleHideCard', {
+        dockId: el.dataset.toggleHide,
+        cardKey: el.dataset.cardKey || '',
+        provider: el.dataset.provider || '',
+        hidden: el.dataset.nextHidden === '1',
+      });
+    } else if (el.dataset.askRemove) {
+      S.confirmRemoveId = el.dataset.askRemove;
+      patchAccounts();
+    } else if (el.dataset.confirmRemove) {
+      const id = el.dataset.confirmRemove;
+      S.confirmRemoveId = '';
+      patchAccounts();
+      post('removeCodexAccount', { id });
+    } else if (el.dataset.moveBlk) {
+      post('moveBlock', { blockId: el.dataset.moveBlk, beforeBlockId: el.dataset.moveBefore || null });
     } else if (el.dataset.rproj !== undefined) {
-      state.routerProject = el.dataset.rproj;
-      render();
+      S.routerProject = el.dataset.rproj;
+      post('selectRouterProject', { projectKey: S.routerProject });
+      S.dirty.add('router'); scheduleFlush();
     } else if (el.dataset.rslot !== undefined) {
-      state.routerSlot = state.routerSlot === el.dataset.rslot ? '' : el.dataset.rslot;
-      render();
+      S.routerSlot = S.routerSlot === el.dataset.rslot ? '' : el.dataset.rslot;
+      S.dirty.add('router'); scheduleFlush();
     } else if (el.dataset.rscope) {
-      state.routerScope = el.dataset.rscope;
-      post('setPref', { key: 'routerHistoryScope', value: state.routerScope });
-      render();
+      S.routerScope = el.dataset.rscope;
+      post('setPref', { key: 'routerHistoryScope', value: S.routerScope });
+      S.dirty.add('router'); scheduleFlush();
+    } else if (el.dataset.rmode) {
+      const hm = el.dataset.rmode === 'history';
+      S.routerHistoryMode = hm;
+      post('setRouterViewMode', { historyMode: hm });
+      S.dirty.add('router'); scheduleFlush();
     } else if (el.dataset.nav) {
-      state.view = el.dataset.nav;
-      post('navigate', { view: state.view });
-      render();
+      S.view = el.dataset.nav;
+      S.pinned = true;
+      post('navigate', { view: S.view });
+      scheduleFlush();
     } else if (el.dataset.rjson !== undefined) {
-      const rec = state.data?.router?.verifyOverview?.recent?.[Number(el.dataset.rjson)];
-      if (rec) { state.modalJson = JSON.stringify(rec, null, 2); state.copiedModal = false; render(); }
+      const rec = S._lastRouterRecords?.[Number(el.dataset.rjson)];
+      if (rec) {
+        S.modalJson = JSON.stringify(rec, null, 2);
+        S.copyStatus = '';
+        renderModal();
+      }
     } else if (el.dataset.act) {
       const a = el.dataset.act;
-      if (a === 'toggleTheme') { state.light = !state.light; post('setPref', { key: 'usageBoardLightTheme', value: state.light }); render(); }
-      else if (a === 'togglePin') { state.pinned = !state.pinned; post('setPinned', { pinned: state.pinned }); render(); }
-      else if (a === 'closeModal') { state.modalJson = null; state.copiedModal = false; render(); }
+      if (a === 'toggleTheme') { S.light = !S.light; post('setPref', { key: 'usageBoardLightTheme', value: S.light }); syncTopbarControls(); }
+      else if (a === 'togglePin') { S.pinned = !S.pinned; post('setPinned', { pinned: S.pinned }); syncTopbarControls(); }
+      else if (a === 'toggleStrategy') { S.strategyExpanded = !S.strategyExpanded; S.dirty.add('quota'); scheduleFlush(); }
+      else if (a === 'moreSessions') { S.sessLimit += 40; S.dirty.add('live'); scheduleFlush(); }
+      else if (a === 'cancelRemove') { S.confirmRemoveId = ''; patchAccounts(); }
+      else if (a === 'dismissToast') { S.toast = null; renderToast(); }
+      else if (a === 'closeModal') { S.modalJson = null; S.copyStatus = ''; renderModal(); }
       else if (a === 'copyModal') {
-        if (state.modalJson && navigator.clipboard) {
-          navigator.clipboard.writeText(state.modalJson).then(() => { state.copiedModal = true; render(); }).catch(() => {});
+        if (S.modalJson && navigator.clipboard) {
+          navigator.clipboard.writeText(S.modalJson)
+            .then(() => { S.copyStatus = t('已复制 ✓', 'Copied ✓'); renderModal(); showToast('success', t('已复制 JSON 到剪贴板', 'Copied JSON')); })
+            .catch(() => { S.copyStatus = t('复制失败', 'Failed'); renderModal(); showToast('error', t('复制失败', 'Copy failed')); });
         }
+      } else if (a === 'confirmCodexImportAll') {
+        post('confirmCodexImport', { all: true, ids: [] });
+      } else if (a === 'confirmCodexImportSelected') {
+        const ids = Array.from(document.querySelectorAll('.imp-chk:checked')).map(i => i.value);
+        if (ids.length === 0) { showToast('error', t('请至少勾选一个账号', 'Select at least one account')); return; }
+        post('confirmCodexImport', { all: false, ids });
+      } else {
+        post(a);
       }
-      else post(a);
+    } else if (el.dataset.tkey) {
+      S.expandedTurnKey = S.expandedTurnKey === el.dataset.tkey ? '' : el.dataset.tkey;
+      S.dirty.add('live'); scheduleFlush();
     }
   });
 
   document.addEventListener('mouseover', e => {
-    const hc = e.target.closest('.hcell');
+    const hc = e.target.closest('.hcell,.wbar-col');
     if (hc) {
-      state.heatHover = `${hc.dataset.hdate} · ${fmtTok(Number(hc.dataset.hval))} tokens`;
-      const tip = document.querySelector('.heat-tip');
-      if (tip) tip.textContent = state.heatHover;
+      const tip = $('u-heat-tip');
+      if (tip) {
+        tip.dataset.hovering = '1';
+        tip.textContent = `${hc.dataset.hdate} · ${fmtTok(Number(hc.dataset.hval))} tokens`;
+      }
+    }
+  });
+
+  document.addEventListener('mouseout', e => {
+    const hc = e.target.closest('.hcell,.wbar-col');
+    if (hc && !hc.contains(e.relatedTarget)) {
+      const tip = $('u-heat-tip');
+      if (tip) {
+        delete tip.dataset.hovering;
+        S.dirty.add('ledger');
+        scheduleFlush();
+      }
     }
   });
 
   document.addEventListener('input', e => {
-    if (e.target.id === 'sessSearch') { state.search = e.target.value; render(); }
-    if (e.target.id === 'routerSearch') { state.routerSearch = e.target.value; render(); }
+    if (e.target.id === 'sessSearch') { S.search = e.target.value; S.sessLimit = 40; S.dirty.add('live'); scheduleFlush(); }
+    if (e.target.id === 'routerSearch') { S.routerSearch = e.target.value; S.dirty.add('router'); scheduleFlush(); }
   });
 
   document.addEventListener('change', e => {
@@ -733,38 +1438,37 @@
         const tiers = Array.from(group.querySelectorAll('input[type="checkbox"]:checked')).map(i => i.value);
         post('setTiers', { provider: prov, tiers });
       }
+    } else if (tgt.dataset.provWin) {
+      post('setProviderRingWindow', { provider: tgt.dataset.provWin, mode: tgt.value });
     } else if (tgt.dataset.set) {
       const v = tgt.type === 'number' ? Number(tgt.value) : tgt.value;
       post('setSetting', { key: tgt.dataset.set, value: v });
+      showToast('success', t('设置已保存', 'Saved'));
     } else if (tgt.dataset.setBool) {
-      if (tgt.dataset.setBool === 'usageBoardLightTheme') state.light = tgt.checked;
+      if (tgt.dataset.setBool === 'usageBoardLightTheme') { S.light = tgt.checked; syncTopbarControls(); }
+      if (tgt.dataset.setBool === 'enableAnimations') { S.noAnim = !tgt.checked; syncTopbarControls(); }
       post('setSetting', { key: tgt.dataset.setBool, value: tgt.checked });
+      showToast('success', t('设置已保存', 'Saved'));
     } else if (tgt.dataset.mod) {
       post('setModule', { id: tgt.dataset.mod, enabled: tgt.checked });
+      showToast('success', t('模块状态已更新', 'Module updated'));
     }
   });
 
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
-      if (state.modalJson != null) { state.modalJson = null; state.copiedModal = false; render(); }
+      const imp = S.parts.accounts?.importPreview;
+      if (imp && imp.open) { post('cancelCodexImport'); }
+      else if (S.modalJson != null) { S.modalJson = null; S.copyStatus = ''; renderModal(); }
       else post('hide');
     }
   });
 
-  window.__ZGS_UPDATE__ = payload => {
-    state.data = payload;
-    if (payload.view) state.view = payload.view;
-    if (typeof payload.pinned === 'boolean') state.pinned = payload.pinned;
-    if (payload.routerProjectKey) state.routerProject = payload.routerProjectKey;
-    if (payload.settings) {
-      state.locale = payload.settings.locale || 'zh-CN';
-      state.light = !!payload.settings.usageBoardLightTheme;
-      if (payload.settings.usageBreakdownPeriod) state.period = payload.settings.usageBreakdownPeriod;
-      if (payload.settings.routerHistoryScope) state.routerScope = payload.settings.routerHistoryScope;
-    }
-    render();
-  };
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.addEventListener('message', e => applyMessage(e.data));
+  }
+  // Keep global hook for Node simulation / fallback tests
+  window.__ZGS_UPDATE__ = applyMessage;
 
-  render();
   post('ready');
 })();

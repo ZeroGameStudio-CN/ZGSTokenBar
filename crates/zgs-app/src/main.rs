@@ -9,6 +9,7 @@ mod webview;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -24,48 +25,64 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetTimer, TranslateMessage, WM_ACTIVATE, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetCursorPos, GetMessageW, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer,
+    LoadCursorW, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXDRAG,
+    SM_CYDRAG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
 use zgs_core::ipc::UiBounds;
 use zgs_core::paths::AppPaths;
+use zgs_core::providers::accounts::manage_codex_accounts;
 
-use crate::dock::{DockHitZone, DockRenderer};
+use crate::dock::{DockHitZone, DockRenderer, PreviewRenderer};
 use crate::state::{
-    SharedAppState, UiCommand, WM_STATE_UPDATED, WM_UI_COMMAND, handle_webview_message,
-    spawn_background_runtime,
+    DomainRevs, ImportPreviewState, SharedAppState, UiCommand, WM_STATE_UPDATED, WM_UI_COMMAND,
+    handle_webview_message, notify_state_dirty, spawn_background_runtime, trigger_quota_refresh,
 };
 use crate::taskbar::{
-    TaskbarHostState, detach_child, get_window_screen_bounds, sync_dock_window, taskbar_screen_rect,
+    TaskbarHostState, detach_child, get_window_screen_bounds, is_window_actually_visible,
+    sync_dock_window, taskbar_screen_rect, window_dpi,
 };
 use crate::tray::{
-    CMD_QUIT, CMD_QUOTA, CMD_REFRESH, CMD_ROUTER, CMD_SETTINGS, CMD_USAGE, TrayIcon,
-    WM_TRAY_CALLBACK,
+    CMD_QUIT, CMD_QUOTA, CMD_REFRESH, CMD_ROUTER, CMD_SETTINGS, CMD_STRATEGY, CMD_TOGGLE_COLLAPSE,
+    CMD_TOGGLE_DOCK, CMD_USAGE, TrayIcon, WM_TRAY_CALLBACK, pick_codex_json_files,
 };
-use crate::webview::{WM_WEBVIEW_MESSAGE, WebPanelHost};
+use crate::webview::{WM_WEBVIEW_MESSAGE, WebPanelHost, place_popup_near_anchor};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+
 const DOCK_LOGICAL_HEIGHT: i32 = 40;
 const TIMER_WATCHDOG: usize = 1;
-const TIMER_HOVER: usize = 2;
-const HOVER_DWELL_MS: u128 = 200;
-const HOVER_LEAVE_GRACE_MS: u128 = 250;
-const DRAG_THRESHOLD_PX: i32 = 6;
+const TIMER_HOVER_DWELL: usize = 2;
+const TIMER_LEAVE_CHECK: usize = 3;
+const TIMER_RESUME_REFRESH: usize = 4;
+
+const HOVER_DWELL_MS: u32 = 180;
+const HOVER_LEAVE_GRACE_MS: u128 = 220;
 
 #[derive(Default)]
 struct InteractionState {
     hovered_zone: Option<DockHitZone>,
-    hover_started: Option<Instant>,
+    pressed_zone: Option<DockHitZone>,
+    dismissed_zone: Option<DockHitZone>,
+    hover_card_key: Option<String>,
     leave_started: Option<Instant>,
     tracking_mouse: bool,
     mouse_down: bool,
     dragging: bool,
     press_screen: (i32, i32),
     press_bounds: UiBounds,
+    preview_visible: bool,
+    preview_card_key: Option<String>,
+    preview_anchor: UiBounds,
+    sent_revs: DomainRevs,
 }
 
 /// UI thread context held via `Rc` (never outer `RefCell`) so re-entrant Win32 `WndProc`
@@ -75,11 +92,13 @@ struct UiThreadContext {
     state: Arc<RwLock<SharedAppState>>,
     rt_handle: tokio::runtime::Handle,
     dock_hwnd: HWND,
+    preview_hwnd: HWND,
     renderer: RefCell<DockRenderer>,
+    preview_renderer: RefCell<PreviewRenderer>,
     taskbar: RefCell<TaskbarHostState>,
     interaction: RefCell<InteractionState>,
     panel: WebPanelHost,
-    _tray: TrayIcon,
+    tray: RefCell<TrayIcon>,
     taskbar_created_msg: u32,
 }
 
@@ -91,19 +110,19 @@ fn current_ctx() -> Option<Rc<UiThreadContext>> {
     UI_CTX.with(|cell| cell.borrow().clone())
 }
 
-fn zone_to_view(zone: DockHitZone) -> Option<&'static str> {
+fn zone_to_panel_view(zone: DockHitZone) -> Option<&'static str> {
     match zone {
-        DockHitZone::Accounts => Some("quota"),
+        DockHitZone::Ring(_) => Some("quota"),
         DockHitZone::Router => Some("router"),
         DockHitZone::System | DockHitZone::Rate => Some("usage"),
-        DockHitZone::CollapseToggle | DockHitZone::Overflow => None,
+        DockHitZone::CollapseToggle | DockHitZone::Overflow | DockHitZone::Background => None,
     }
 }
 
 fn main() {
     let paths = AppPaths::resolve();
 
-    // 1) Escape host terminating Job Objects (e.g. agent/shell supervisor) so app lives independently!
+    // 1) Escape host terminating Job Objects so app lives independently!
     if isolation::try_relaunch_outside_job(paths.isolated_data_root) {
         return;
     }
@@ -119,6 +138,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
+    let paths_for_panel = paths.clone();
     let state = Arc::new(RwLock::new(SharedAppState::new(paths)));
 
     unsafe {
@@ -134,6 +154,16 @@ fn main() {
             ..Default::default()
         };
         RegisterClassW(&dock_cls);
+
+        let preview_cls = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(preview_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_HAND).unwrap_or(cursor),
+            lpszClassName: w!("ZGSTokenBarPreviewClass"),
+            ..Default::default()
+        };
+        RegisterClassW(&preview_cls);
 
         let panel_cls = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -161,6 +191,22 @@ fn main() {
         )
         .expect("create dock window");
 
+        let preview_hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            w!("ZGSTokenBarPreviewClass"),
+            w!("ZGSTokenBar Preview"),
+            WS_POPUP,
+            100,
+            100,
+            286,
+            160,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .expect("create preview window");
+
         let panel_hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             w!("ZGSTokenBarPanelClass"),
@@ -168,7 +214,7 @@ fn main() {
             WS_POPUP,
             100,
             100,
-            760,
+            780,
             560,
             None,
             None,
@@ -180,26 +226,29 @@ fn main() {
         let runtime = spawn_background_runtime(state.clone(), dock_hwnd.0 as isize);
         let rt_handle = runtime.handle().clone();
         let renderer = DockRenderer::new().expect("Direct2D init");
+        let preview_renderer = PreviewRenderer::new().expect("Preview D2D init");
         let tray = TrayIcon::install(dock_hwnd);
-        let panel = WebPanelHost::new(panel_hwnd, dock_hwnd);
+        let panel = WebPanelHost::new(panel_hwnd, dock_hwnd, &paths_for_panel);
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
 
         let ctx = Rc::new(UiThreadContext {
             state: state.clone(),
             rt_handle,
             dock_hwnd,
+            preview_hwnd,
             renderer: RefCell::new(renderer),
+            preview_renderer: RefCell::new(preview_renderer),
             taskbar: RefCell::new(TaskbarHostState::default()),
             interaction: RefCell::new(InteractionState::default()),
             panel,
-            _tray: tray,
+            tray: RefCell::new(tray),
             taskbar_created_msg,
         });
-        sync_placement(&ctx);
+        sync_placement(&ctx, false);
 
         UI_CTX.with(|cell| *cell.borrow_mut() = Some(ctx));
         let _ = SetTimer(Some(dock_hwnd), TIMER_WATCHDOG, 2000, None);
-        let _ = SetTimer(Some(dock_hwnd), TIMER_HOVER, 80, None);
+        let _ = SetTimer(Some(dock_hwnd), TIMER_LEAVE_CHECK, 90, None);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -215,6 +264,7 @@ fn main() {
                 detach_child(ctx.dock_hwnd, &mut tb);
             }
             drop(tb);
+            let _ = DestroyWindow(ctx.preview_hwnd);
             let _ = DestroyWindow(ctx.panel.hwnd);
         }
         drop(runtime);
@@ -222,8 +272,12 @@ fn main() {
     }
 }
 
-fn sync_placement(ctx: &UiThreadContext) {
-    let hovered = ctx.interaction.try_borrow().ok().and_then(|i| i.hovered_zone);
+fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
+    let (hovered, pressed) = ctx
+        .interaction
+        .try_borrow()
+        .map(|i| (i.hovered_zone, i.pressed_zone))
+        .unwrap_or((None, None));
     let (model, docked, embed, dock_x, win_x, win_y) = {
         let s = ctx.state.read().unwrap();
         let custom_x = s
@@ -233,7 +287,7 @@ fn sync_placement(ctx: &UiThreadContext) {
             .and_then(|v| v.as_i64())
             .map(|x| x as i32);
         (
-            s.dock_model_with_hover(hovered),
+            s.dock_model_with_interaction(hovered, pressed),
             s.settings.taskbar_docked,
             s.settings.embed_in_taskbar,
             custom_x,
@@ -255,6 +309,7 @@ fn sync_placement(ctx: &UiThreadContext) {
             embed,
             if docked { dock_x } else { win_x },
             win_y,
+            skip_probe,
         );
         (
             tb.dpi,
@@ -265,9 +320,44 @@ fn sync_placement(ctx: &UiThreadContext) {
         )
     };
     let bounds = get_window_screen_bounds(ctx.dock_hwnd);
+    let actually_visible = is_window_actually_visible(ctx.dock_hwnd);
+
+    // Paint frame and publish real block bounds & painted Codex ring count!
+    if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
+        r.invalidate_cache();
+        r.paint(ctx.dock_hwnd, tb_snap.0, &model);
+    }
+    let scale = (tb_snap.0.max(96) as f32) / 96.0;
+    let block_bounds: Vec<(String, UiBounds)> = ctx
+        .renderer
+        .try_borrow()
+        .map(|r| {
+            r.layout
+                .blocks
+                .iter()
+                .map(|blk| {
+                    (
+                        blk.id.clone(),
+                        UiBounds {
+                            x: bounds.x + (blk.left * scale).round() as i32,
+                            y: bounds.y,
+                            width: ((blk.right - blk.left) * scale).round() as i32,
+                            height: bounds.height,
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let painted_codex = model
+        .visible_rings
+        .iter()
+        .filter(|r| r.provider == "codex")
+        .count();
+
     if let Ok(mut s) = ctx.state.write() {
         s.window.hwnd = ctx.dock_hwnd.0 as isize;
-        s.window.visible = true;
+        s.window.visible = actually_visible;
         s.window.bounds = bounds;
         s.window.dpi = tb_snap.0;
         s.window.embedded = tb_snap.1;
@@ -276,24 +366,140 @@ fn sync_placement(ctx: &UiThreadContext) {
         s.window.remote_session = tb_snap.4;
         s.window.panel_visible = ctx.panel.is_visible();
         s.window.panel_view = ctx.panel.active_view();
+        s.window.block_bounds = block_bounds;
+        s.window.painted_codex_rings = painted_codex;
     }
-    push_dock_frame(ctx);
 }
 
 fn push_dock_frame(ctx: &UiThreadContext) {
-    let hovered = ctx.interaction.try_borrow().ok().and_then(|i| i.hovered_zone);
-    let model = ctx.state.read().unwrap().dock_model_with_hover(hovered);
+    let (hovered, pressed) = ctx
+        .interaction
+        .try_borrow()
+        .map(|i| (i.hovered_zone, i.pressed_zone))
+        .unwrap_or((None, None));
+    let model = ctx
+        .state
+        .read()
+        .unwrap()
+        .dock_model_with_interaction(hovered, pressed);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
         r.paint(ctx.dock_hwnd, dpi, &model);
     }
 }
 
-fn open_panel(ctx: &UiThreadContext, view: &str, pin: bool, activate: bool) {
-    let payload = ctx.state.read().unwrap().webview_payload(view, pin);
+/// Show instant native D2D single-account hover preview (< 4ms, zero WebView2 launch!).
+fn show_ring_preview(ctx: &UiThreadContext, ring_idx: usize) {
+    let (ring_opt, palette, zh) = {
+        let s = ctx.state.read().unwrap();
+        let m = s.dock_model();
+        (
+            m.visible_rings.get(ring_idx).cloned(),
+            s.settings.background_palette.clone(),
+            s.settings.locale.starts_with("zh"),
+        )
+    };
+    let Some(ring) = ring_opt else {
+        hide_preview(ctx);
+        return;
+    };
+
+    // Hide any unpinned WebView2 panel when showing native ring preview
+    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
+        hide_panel(ctx);
+    }
+
+    let dock_bounds = get_window_screen_bounds(ctx.dock_hwnd);
+    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let ring_anchor = ctx
+        .renderer
+        .try_borrow()
+        .ok()
+        .and_then(|r| r.layout.zone_rect(DockHitZone::Ring(ring_idx)))
+        .map(|(l, r)| UiBounds {
+            x: dock_bounds.x + (l * scale).round() as i32,
+            y: dock_bounds.y,
+            width: ((r - l) * scale).round() as i32,
+            height: dock_bounds.height,
+        })
+        .unwrap_or(dock_bounds);
+
+    let (lw, lh) = PreviewRenderer::logical_size(&ring);
+    let pw = (lw as f32 * scale).round() as i32;
+    let ph = (lh as f32 * scale).round() as i32;
+    let (x, y, w, h) = place_popup_near_anchor(ring_anchor, pw, ph, (8.0 * scale).round() as i32);
+
+    if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+        inter.preview_visible = true;
+        inter.preview_card_key = Some(ring.card_key.clone());
+        inter.preview_anchor = ring_anchor;
+        inter.leave_started = None;
+    }
+
+    unsafe {
+        let _ = SetWindowPos(
+            ctx.preview_hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
+    }
+    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+        pr.paint(ctx.preview_hwnd, dpi, &ring, &palette, zh);
+    }
+}
+
+fn hide_preview(ctx: &UiThreadContext) {
+    let was = ctx
+        .interaction
+        .try_borrow_mut()
+        .map(|mut i| {
+            let v = i.preview_visible;
+            i.preview_visible = false;
+            i.preview_card_key = None;
+            v
+        })
+        .unwrap_or(false);
+    if was {
+        unsafe {
+            let _ = ShowWindow(ctx.preview_hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn open_panel(
+    ctx: &UiThreadContext,
+    view: &str,
+    pin: bool,
+    activate: bool,
+    focus_card_key: Option<String>,
+) {
+    hide_preview(ctx);
+    let (payload, light) = {
+        let mut s = ctx.state.write().unwrap();
+        if focus_card_key.is_some() || view != "quota" {
+            s.focus_card_key = focus_card_key;
+            s.revs.quota += 1;
+        }
+        let light = s.settings.usage_board_light_theme;
+        let mut sent = DomainRevs::default();
+        let json = s
+            .build_webview_patch(view, pin, &mut sent, true)
+            .unwrap_or_else(|| "{}".into());
+        if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+            inter.sent_revs = sent;
+            inter.leave_started = None;
+        }
+        (json, light)
+    };
     let anchor = get_window_screen_bounds(ctx.dock_hwnd);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
-    ctx.panel.show(view, anchor, dpi, payload, pin, activate);
+    ctx.panel.show(view, anchor, dpi, payload, pin, activate, light);
     if let Ok(mut s) = ctx.state.write() {
         s.window.panel_visible = ctx.panel.is_visible();
         s.window.panel_view = ctx.panel.active_view();
@@ -307,6 +513,33 @@ fn hide_panel(ctx: &UiThreadContext) {
     }
 }
 
+fn push_panel_incremental_patch(ctx: &UiThreadContext) {
+    if !ctx.panel.is_visible() || !ctx.panel.is_ready() {
+        return;
+    }
+    let view = ctx.panel.active_view();
+    let pinned = ctx.panel.is_pinned();
+    let mut sent = ctx
+        .interaction
+        .try_borrow()
+        .map(|i| i.sent_revs)
+        .unwrap_or_default();
+    let (patch_opt, light) = {
+        let s = ctx.state.read().unwrap();
+        (
+            s.build_webview_patch(&view, pinned, &mut sent, false),
+            s.settings.usage_board_light_theme,
+        )
+    };
+    ctx.panel.set_light_theme(light);
+    if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+        inter.sent_revs = sent;
+    }
+    if let Some(json) = patch_opt {
+        ctx.panel.post_json(json);
+    }
+}
+
 fn point_in_rect(pt: POINT, r: UiBounds, pad: i32) -> bool {
     pt.x >= r.x - pad
         && pt.x <= r.x + r.width + pad
@@ -314,7 +547,8 @@ fn point_in_rect(pt: POINT, r: UiBounds, pad: i32) -> bool {
         && pt.y <= r.y + r.height + pad
 }
 
-fn cursor_in_dock_or_panel_corridor(ctx: &UiThreadContext) -> bool {
+/// Narrow corridor check between hovered target/dock and active Preview or unpinned Panel.
+fn cursor_in_active_corridor(ctx: &UiThreadContext) -> bool {
     let mut pt = POINT::default();
     unsafe {
         if GetCursorPos(&mut pt).is_err() {
@@ -325,80 +559,168 @@ fn cursor_in_dock_or_panel_corridor(ctx: &UiThreadContext) -> bool {
     if point_in_rect(pt, dock, 4) {
         return true;
     }
+    let (preview_vis, preview_anchor) = ctx
+        .interaction
+        .try_borrow()
+        .map(|i| (i.preview_visible, i.preview_anchor))
+        .unwrap_or((false, dock));
+    if preview_vis {
+        let pr = get_window_screen_bounds(ctx.preview_hwnd);
+        if point_in_rect(pt, pr, 6) {
+            return true;
+        }
+        // Narrow vertical bridge between hovered ring anchor and preview card
+        let bl = preview_anchor.x.min(pr.x) - 6;
+        let br = (preview_anchor.x + preview_anchor.width).max(pr.x + pr.width) + 6;
+        let bt = (pr.y + pr.height).min(preview_anchor.y) - 4;
+        let bb = (pr.y + pr.height).max(preview_anchor.y) + 4;
+        if pt.x >= bl && pt.x <= br && pt.y >= bt && pt.y <= bb {
+            return true;
+        }
+    }
     if let Some(panel) = ctx.panel.screen_bounds() {
         if point_in_rect(pt, panel, 6) {
             return true;
         }
-        // Safe bridge corridor between dock top and panel bottom so cursor never triggers close crossing the 8px gap.
         let bridge_top = (panel.y + panel.height).min(dock.y) - 4;
         let bridge_bot = (panel.y + panel.height).max(dock.y) + 4;
-        let bridge_left = dock.x.min(panel.x) - 4;
-        let bridge_right = (dock.x + dock.width).max(panel.x + panel.width) + 4;
-        if pt.x >= bridge_left && pt.x <= bridge_right && pt.y >= bridge_top && pt.y <= bridge_bot {
+        let bridge_left = dock.x.max(panel.x) - 8;
+        let bridge_right = (dock.x + dock.width).min(panel.x + panel.width) + 8;
+        if pt.x >= bridge_left && pt.x <= bridge_right && pt.y >= bridge_top && pt.y <= bridge_bot
+        {
             return true;
         }
     }
     false
 }
 
-fn handle_hover_tick(ctx: &UiThreadContext) {
-    let is_dragging = ctx.interaction.try_borrow().map(|i| i.dragging).unwrap_or(false);
-    if is_dragging {
-        return;
+fn on_hover_dwell_fired(ctx: &UiThreadContext) {
+    unsafe {
+        let _ = KillTimer(Some(ctx.dock_hwnd), TIMER_HOVER_DWELL);
     }
-
-    // 1) Check 200ms hover dwell to open or switch panel (non-activating!)
-    let dwell_target: Option<&'static str> = {
+    let target = {
         let Ok(inter) = ctx.interaction.try_borrow() else {
             return;
         };
-        if let (Some(zone), Some(since)) = (inter.hovered_zone, inter.hover_started) {
-            if since.elapsed().as_millis() >= HOVER_DWELL_MS {
-                zone_to_view(zone)
-            } else {
-                None
-            }
-        } else {
-            None
+        if inter.dragging || inter.mouse_down {
+            return;
         }
+        let z = inter.hovered_zone;
+        if z.is_some() && z == inter.dismissed_zone {
+            return;
+        }
+        z
     };
+    let Some(zone) = target else { return };
 
-    if let Some(view) = dwell_target {
-        let should_open = !ctx.panel.is_visible()
-            || (!ctx.panel.is_pinned() && ctx.panel.active_view() != view);
-        if should_open {
-            open_panel(ctx, view, false, false);
+    match zone {
+        DockHitZone::Ring(idx) => {
+            if !ctx.panel.is_pinned() {
+                show_ring_preview(ctx, idx);
+            }
         }
+        DockHitZone::Router | DockHitZone::System | DockHitZone::Rate => {
+            if let Some(view) = zone_to_panel_view(zone) {
+                if !ctx.panel.is_visible()
+                    || (!ctx.panel.is_pinned() && ctx.panel.active_view() != view)
+                {
+                    open_panel(ctx, view, false, false, None);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn on_leave_check_tick(ctx: &UiThreadContext) {
+    let (preview_vis, dragging) = ctx
+        .interaction
+        .try_borrow()
+        .map(|i| (i.preview_visible, i.dragging))
+        .unwrap_or((false, false));
+    if dragging {
+        return;
+    }
+    let unpinned_panel = ctx.panel.is_visible() && !ctx.panel.is_pinned();
+    if !preview_vis && !unpinned_panel {
+        return;
+    }
+    if cursor_in_active_corridor(ctx) {
         if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
             inter.leave_started = None;
         }
-        return;
-    }
-
-    // 2) If panel is open & unpinned, close gracefully 250ms after cursor leaves dock + panel corridor!
-    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
-        if cursor_in_dock_or_panel_corridor(ctx) {
-            if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
-                inter.leave_started = None;
-            }
-        } else {
-            let should_hide = {
-                let Ok(mut inter) = ctx.interaction.try_borrow_mut() else {
-                    return;
-                };
-                let started = *inter.leave_started.get_or_insert_with(Instant::now);
-                if started.elapsed().as_millis() >= HOVER_LEAVE_GRACE_MS {
-                    inter.leave_started = None;
-                    true
-                } else {
-                    false
-                }
+    } else {
+        let expired = {
+            let Ok(mut inter) = ctx.interaction.try_borrow_mut() else {
+                return;
             };
-            if should_hide {
+            let started = *inter.leave_started.get_or_insert_with(Instant::now);
+            if started.elapsed().as_millis() >= HOVER_LEAVE_GRACE_MS {
+                inter.leave_started = None;
+                true
+            } else {
+                false
+            }
+        };
+        if expired {
+            if preview_vis {
+                hide_preview(ctx);
+            }
+            if unpinned_panel {
                 hide_panel(ctx);
             }
         }
     }
+}
+
+fn spawn_codex_import_picker(ctx: &UiThreadContext) {
+    let state = ctx.state.clone();
+    let main_hwnd_raw = ctx.dock_hwnd.0 as isize;
+    let owner_raw = ctx.panel.hwnd.0 as isize;
+    let zh = state.read().unwrap().settings.locale.starts_with("zh");
+    std::thread::spawn(move || {
+        let files = pick_codex_json_files(HWND(owner_raw as *mut _), zh);
+        if files.is_empty() {
+            return;
+        }
+        let paths = state.read().unwrap().paths.clone();
+        match manage_codex_accounts(&paths, "preview", &files, &[], false, 0, true) {
+            Ok(res) => {
+                if let Ok(mut s) = state.write() {
+                    s.import_preview = ImportPreviewState {
+                        open: true,
+                        files,
+                        accounts: res.accounts,
+                        skipped: res.skipped,
+                        error: None,
+                    };
+                    s.revs.accounts += 1;
+                }
+            }
+            Err(e) => {
+                if let Ok(mut s) = state.write() {
+                    s.import_preview = ImportPreviewState {
+                        open: true,
+                        files,
+                        accounts: Vec::new(),
+                        skipped: 0,
+                        error: Some(e.message),
+                    };
+                    s.revs.accounts += 1;
+                }
+            }
+        }
+        notify_state_dirty(&state, main_hwnd_raw);
+    });
+}
+
+fn reset_drag_state(ctx: &UiThreadContext) {
+    if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+        inter.mouse_down = false;
+        inter.dragging = false;
+        inter.pressed_zone = None;
+    }
+    push_dock_frame(ctx);
 }
 
 unsafe extern "system" fn dock_wnd_proc(
@@ -415,6 +737,9 @@ unsafe extern "system" fn dock_wnd_proc(
                 let _ = BeginPaint(hwnd, &mut ps);
             }
             if let Some(ctx) = current_ctx() {
+                if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
+                    r.invalidate_cache();
+                }
                 push_dock_frame(&ctx);
             }
             unsafe {
@@ -422,10 +747,49 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            if let Some(ctx) = current_ctx() {
+                let interactive = ctx
+                    .interaction
+                    .try_borrow()
+                    .ok()
+                    .and_then(|i| i.hovered_zone)
+                    .is_some_and(|z| z.is_interactive());
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, if interactive { IDC_HAND } else { IDC_ARROW })
+                    {
+                        SetCursor(Some(cur));
+                        return LRESULT(1);
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_STATE_UPDATED => {
             if let Some(ctx) = current_ctx() {
-                let hovered = ctx.interaction.try_borrow().ok().and_then(|i| i.hovered_zone);
-                let model = ctx.state.read().unwrap().dock_model_with_hover(hovered);
+                ctx.state
+                    .read()
+                    .unwrap()
+                    .coords
+                    .state_dirty
+                    .store(false, Ordering::Release);
+                let (hovered, pressed, preview_vis, preview_key) = ctx
+                    .interaction
+                    .try_borrow()
+                    .map(|i| {
+                        (
+                            i.hovered_zone,
+                            i.pressed_zone,
+                            i.preview_visible,
+                            i.preview_card_key.clone(),
+                        )
+                    })
+                    .unwrap_or((None, None, false, None));
+                let model = ctx
+                    .state
+                    .read()
+                    .unwrap()
+                    .dock_model_with_interaction(hovered, pressed);
                 let target_w = DockRenderer::logical_width(&model);
                 let cur_lw = ctx
                     .taskbar
@@ -436,18 +800,21 @@ unsafe extern "system" fn dock_wnd_proc(
                     })
                     .unwrap_or(0);
                 if (target_w - cur_lw).abs() >= 4 {
-                    sync_placement(&ctx);
+                    sync_placement(&ctx, true);
                 } else {
                     push_dock_frame(&ctx);
                 }
-                if ctx.panel.is_visible() {
-                    let payload = ctx
-                        .state
-                        .read()
-                        .unwrap()
-                        .webview_payload(&ctx.panel.active_view(), ctx.panel.is_pinned());
-                    ctx.panel.push_payload(payload);
+                // Refresh live native preview if currently open
+                if preview_vis {
+                    if let Some(key) = preview_key {
+                        if let Some(idx) = model.visible_rings.iter().position(|r| r.card_key == key)
+                        {
+                            show_ring_preview(&ctx, idx);
+                        }
+                    }
                 }
+                // Push ONLY changed domains to WebView2 (zero full-DOM thrash!)
+                push_panel_incremental_patch(&ctx);
             }
             LRESULT(0)
         }
@@ -459,9 +826,20 @@ unsafe extern "system" fn dock_wnd_proc(
                 };
                 for cmd in cmds {
                     match cmd {
-                        UiCommand::OpenPanel { view, pin } => open_panel(&ctx, &view, pin, true),
-                        UiCommand::HidePanel => hide_panel(&ctx),
-                        UiCommand::SyncPlacement => sync_placement(&ctx),
+                        UiCommand::OpenPanel {
+                            view,
+                            pin,
+                            focus_card_key,
+                        } => open_panel(&ctx, &view, pin, true, focus_card_key),
+                        UiCommand::HidePanel => {
+                            hide_preview(&ctx);
+                            hide_panel(&ctx);
+                        }
+                        UiCommand::SyncPlacement => sync_placement(&ctx, true),
+                        UiCommand::ShowBalloon(ev) => {
+                            TrayIcon::show_balloon(hwnd, &ev.title, &ev.body, ev.warning);
+                        }
+                        UiCommand::PickCodexImportFiles => spawn_codex_import_picker(&ctx),
                         UiCommand::Quit => unsafe { PostQuitMessage(0) },
                     }
                 }
@@ -474,16 +852,20 @@ unsafe extern "system" fn dock_wnd_proc(
                 for raw in msgs {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                         match v.get("action").and_then(|x| x.as_str()) {
-                            Some("ready") => ctx.panel.on_js_ready(),
+                            Some("ready") => {
+                                if let Some(initial) = ctx.panel.on_js_ready() {
+                                    ctx.panel.post_json(initial);
+                                }
+                            }
                             Some("navigate") => {
                                 if let Some(view) = v.get("view").and_then(|x| x.as_str()) {
-                                    // User explicitly clicked a navigation tab inside the panel: pin it so it doesn't vanish mid-interaction.
-                                    open_panel(&ctx, view, true, true);
+                                    open_panel(&ctx, view, true, true, None);
                                 }
                             }
                             Some("setPinned") => {
                                 if let Some(p) = v.get("pinned").and_then(|x| x.as_bool()) {
                                     ctx.panel.set_pinned(p);
+                                    push_panel_incremental_patch(&ctx);
                                 }
                             }
                             _ => {
@@ -494,12 +876,30 @@ unsafe extern "system" fn dock_wnd_proc(
                                     &raw,
                                 ) {
                                     match cmd {
-                                        UiCommand::HidePanel => hide_panel(&ctx),
-                                        UiCommand::SyncPlacement => sync_placement(&ctx),
-                                        UiCommand::Quit => unsafe { PostQuitMessage(0) },
-                                        UiCommand::OpenPanel { view, pin } => {
-                                            open_panel(&ctx, &view, pin, true)
+                                        UiCommand::HidePanel => {
+                                            if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+                                                inter.dismissed_zone = inter.hovered_zone;
+                                            }
+                                            hide_panel(&ctx);
                                         }
+                                        UiCommand::SyncPlacement => sync_placement(&ctx, true),
+                                        UiCommand::PickCodexImportFiles => {
+                                            spawn_codex_import_picker(&ctx);
+                                        }
+                                        UiCommand::ShowBalloon(ev) => {
+                                            TrayIcon::show_balloon(
+                                                hwnd,
+                                                &ev.title,
+                                                &ev.body,
+                                                ev.warning,
+                                            );
+                                        }
+                                        UiCommand::Quit => unsafe { PostQuitMessage(0) },
+                                        UiCommand::OpenPanel {
+                                            view,
+                                            pin,
+                                            focus_card_key,
+                                        } => open_panel(&ctx, &view, pin, true, focus_card_key),
                                     }
                                 }
                             }
@@ -515,7 +915,12 @@ unsafe extern "system" fn dock_wnd_proc(
             if let Some(ctx) = current_ctx() {
                 let (is_down, was_dragging, press_screen, press_bounds) = {
                     let inter = ctx.interaction.borrow();
-                    (inter.mouse_down, inter.dragging, inter.press_screen, inter.press_bounds)
+                    (
+                        inter.mouse_down,
+                        inter.dragging,
+                        inter.press_screen,
+                        inter.press_bounds,
+                    )
                 };
                 if is_down {
                     let mut pt = POINT::default();
@@ -524,15 +929,26 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                     let dx = pt.x - press_screen.0;
                     let dy = pt.y - press_screen.1;
-                    let now_dragging =
-                        was_dragging || dx.abs() >= DRAG_THRESHOLD_PX || dy.abs() >= DRAG_THRESHOLD_PX;
+                    let drag_x = unsafe { GetSystemMetrics(SM_CXDRAG).max(6) };
+                    let drag_y = unsafe { GetSystemMetrics(SM_CYDRAG).max(6) };
+                    let now_dragging = was_dragging || dx.abs() >= drag_x || dy.abs() >= drag_y;
                     if now_dragging {
                         if !was_dragging {
-                            ctx.interaction.borrow_mut().dragging = true;
+                            {
+                                let mut inter = ctx.interaction.borrow_mut();
+                                inter.dragging = true;
+                                inter.pressed_zone = None;
+                            }
+                            unsafe {
+                                let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
+                            }
+                            hide_preview(&ctx);
                             hide_panel(&ctx);
                         }
                         let new_x = press_bounds.x + dx;
                         let new_y = press_bounds.y + dy;
+                        let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+                        let snap_dist = ((44.0 * dpi.max(96) as f32) / 96.0).round() as i32;
                         let tb_rect = taskbar_screen_rect();
                         let near_taskbar = tb_rect.is_some_and(|tb| {
                             let dist_y = if new_y + press_bounds.height < tb.y {
@@ -542,7 +958,7 @@ unsafe extern "system" fn dock_wnd_proc(
                             } else {
                                 0
                             };
-                            dist_y <= 44
+                            dist_y <= snap_dist
                         });
                         {
                             let mut s = ctx.state.write().unwrap();
@@ -556,32 +972,41 @@ unsafe extern "system" fn dock_wnd_proc(
                                 s.settings.window_x = Some(new_x);
                                 s.settings.window_y = Some(new_y);
                             }
+                            s.revs.settings += 1;
                         }
-                        sync_placement(&ctx);
+                        // Skip synchronous 120ms Explorer probe during active drag!
+                        sync_placement(&ctx, true);
                         return LRESULT(0);
                     }
+                    return LRESULT(0);
                 }
 
-                // Hover zone tracking
+                // Hover zone tracking (with per-ring precision!)
                 let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
-                let scale = (dpi as f32 / 96.0).max(1.0);
+                let scale = (dpi.max(96) as f32) / 96.0;
                 let zone = ctx
                     .renderer
                     .try_borrow()
-                    .ok()
-                    .and_then(|r| r.hit_test(x / scale, y / scale));
-                let (zone_changed, need_track) = {
+                    .map(|r| r.hit_test(x / scale, y / scale))
+                    .unwrap_or(DockHitZone::Background);
+                let opt_zone = (zone != DockHitZone::Background).then_some(zone);
+
+                let (zone_changed, need_track, preview_vis, dismissed) = {
                     let mut inter = ctx.interaction.borrow_mut();
-                    let changed = inter.hovered_zone != zone;
+                    let changed = inter.hovered_zone != opt_zone;
                     if changed {
-                        inter.hovered_zone = zone;
-                        inter.hover_started = zone.map(|_| Instant::now());
+                        inter.hovered_zone = opt_zone;
+                        if inter.dismissed_zone != opt_zone {
+                            inter.dismissed_zone = None;
+                        }
+                        inter.hover_card_key = None;
                     }
                     inter.leave_started = None;
                     let nt = !inter.tracking_mouse;
                     inter.tracking_mouse = true;
-                    (changed, nt)
+                    (changed, nt, inter.preview_visible, inter.dismissed_zone)
                 };
+
                 if need_track {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -593,13 +1018,54 @@ unsafe extern "system" fn dock_wnd_proc(
                         let _ = TrackMouseEvent(&mut tme);
                     }
                 }
+
                 if zone_changed {
                     push_dock_frame(&ctx);
-                    // If already hover-open (unpinned), switch panel view immediately on moving across zones!
-                    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
-                        if let Some(view) = zone.and_then(zone_to_view) {
-                            if ctx.panel.active_view() != view {
-                                open_panel(&ctx, view, false, false);
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
+                    }
+                    if let Some(z) = opt_zone {
+                        if Some(z) != dismissed {
+                            match z {
+                                DockHitZone::Ring(idx) => {
+                                    if preview_vis && !ctx.panel.is_pinned() {
+                                        // Instant in-place swap across rings (< 4ms)!
+                                        show_ring_preview(&ctx, idx);
+                                    } else if !ctx.panel.is_pinned() {
+                                        unsafe {
+                                            let _ = SetTimer(
+                                                Some(hwnd),
+                                                TIMER_HOVER_DWELL,
+                                                HOVER_DWELL_MS,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                                DockHitZone::Router | DockHitZone::System | DockHitZone::Rate => {
+                                    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
+                                        if let Some(view) = zone_to_panel_view(z) {
+                                            if ctx.panel.active_view() != view {
+                                                open_panel(&ctx, view, false, false, None);
+                                            }
+                                        }
+                                    } else if preview_vis && !ctx.panel.is_pinned() {
+                                        hide_preview(&ctx);
+                                        if let Some(view) = zone_to_panel_view(z) {
+                                            open_panel(&ctx, view, false, false, None);
+                                        }
+                                    } else if !ctx.panel.is_pinned() {
+                                        unsafe {
+                                            let _ = SetTimer(
+                                                Some(hwnd),
+                                                TIMER_HOVER_DWELL,
+                                                HOVER_DWELL_MS,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -608,13 +1074,16 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
+            }
             if let Some(ctx) = current_ctx() {
                 {
                     let mut inter = ctx.interaction.borrow_mut();
                     inter.tracking_mouse = false;
                     inter.hovered_zone = None;
-                    inter.hover_started = None;
-                    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
+                    inter.dismissed_zone = None;
+                    if inter.preview_visible || (ctx.panel.is_visible() && !ctx.panel.is_pinned()) {
                         inter.leave_started = Some(Instant::now());
                     }
                 }
@@ -623,18 +1092,34 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
+            }
             if let Some(ctx) = current_ctx() {
                 let mut pt = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
                     SetCapture(hwnd);
                 }
+                let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+                let scale = (dpi.max(96) as f32) / 96.0;
+                let pressed = ctx
+                    .renderer
+                    .try_borrow()
+                    .map(|r| r.hit_test(x / scale, y / scale))
+                    .unwrap_or(DockHitZone::Background);
                 let bounds = get_window_screen_bounds(hwnd);
-                let mut inter = ctx.interaction.borrow_mut();
-                inter.mouse_down = true;
-                inter.dragging = false;
-                inter.press_screen = (pt.x, pt.y);
-                inter.press_bounds = bounds;
+                {
+                    let mut inter = ctx.interaction.borrow_mut();
+                    inter.mouse_down = true;
+                    inter.dragging = false;
+                    inter.pressed_zone = (pressed != DockHitZone::Background).then_some(pressed);
+                    inter.press_screen = (pt.x, pt.y);
+                    inter.press_bounds = bounds;
+                }
+                push_dock_frame(&ctx);
             }
             LRESULT(0)
         }
@@ -645,60 +1130,112 @@ unsafe extern "system" fn dock_wnd_proc(
                 let _ = ReleaseCapture();
             }
             if let Some(ctx) = current_ctx() {
-                let was_dragging = {
+                let (was_dragging, pressed_zone) = {
                     let mut inter = ctx.interaction.borrow_mut();
                     inter.mouse_down = false;
                     let d = inter.dragging;
+                    let pz = inter.pressed_zone.take();
                     inter.dragging = false;
-                    d
+                    (d, pz)
                 };
+                push_dock_frame(&ctx);
                 if was_dragging {
-                    // Persist new taskbar/floating position cleanly.
-                    let s = ctx.state.read().unwrap();
-                    let _ = s.settings.save(&s.paths);
+                    // Save position asynchronously off UI thread
+                    let (paths, snap) = {
+                        let s = ctx.state.read().unwrap();
+                        (s.paths.clone(), s.settings.clone())
+                    };
+                    ctx.rt_handle.spawn_blocking(move || {
+                        let _ = snap.save(&paths);
+                    });
                     return LRESULT(0);
                 }
 
                 let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
-                let scale = (dpi as f32 / 96.0).max(1.0);
-                let zone = ctx
+                let scale = (dpi.max(96) as f32) / 96.0;
+                let release_zone = ctx
                     .renderer
                     .try_borrow()
-                    .ok()
-                    .and_then(|r| r.hit_test(x / scale, y / scale))
-                    .unwrap_or(DockHitZone::Rate);
+                    .map(|r| r.hit_test(x / scale, y / scale))
+                    .unwrap_or(DockHitZone::Background);
 
-                match zone {
+                // Only fire click if release matches press target (never misfire on blank background!)
+                let Some(target) = pressed_zone.filter(|&p| p == release_zone) else {
+                    return LRESULT(0);
+                };
+
+                match target {
                     DockHitZone::CollapseToggle => {
-                        {
+                        hide_preview(&ctx);
+                        let (paths, snap) = {
                             let mut s = ctx.state.write().unwrap();
                             s.settings.mini_provider_area_collapsed =
                                 !s.settings.mini_provider_area_collapsed;
-                            let _ = s.settings.save(&s.paths);
-                        }
-                        sync_placement(&ctx);
+                            s.revs.settings += 1;
+                            (s.paths.clone(), s.settings.clone())
+                        };
+                        ctx.rt_handle.spawn_blocking(move || {
+                            let _ = snap.save(&paths);
+                        });
+                        sync_placement(&ctx, true);
                     }
                     DockHitZone::Overflow => {
-                        {
+                        hide_preview(&ctx);
+                        let (paths, snap) = {
                             let mut s = ctx.state.write().unwrap();
                             s.settings.glass_dock_expanded = !s.settings.glass_dock_expanded;
-                            let _ = s.settings.save(&s.paths);
-                        }
-                        sync_placement(&ctx);
+                            s.revs.settings += 1;
+                            (s.paths.clone(), s.settings.clone())
+                        };
+                        ctx.rt_handle.spawn_blocking(move || {
+                            let _ = snap.save(&paths);
+                        });
+                        sync_placement(&ctx, true);
                     }
-                    other => {
-                        let view = zone_to_view(other).unwrap_or("usage");
+                    DockHitZone::Ring(idx) => {
+                        let card_key = ctx
+                            .state
+                            .read()
+                            .unwrap()
+                            .dock_model()
+                            .visible_rings
+                            .get(idx)
+                            .map(|r| r.card_key.clone());
                         if ctx.panel.is_visible()
                             && ctx.panel.is_pinned()
-                            && ctx.panel.active_view() == view
+                            && ctx.panel.active_view() == "quota"
+                            && ctx.state.read().unwrap().focus_card_key == card_key
                         {
+                            if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+                                inter.dismissed_zone = Some(target);
+                            }
                             hide_panel(&ctx);
                         } else {
-                            // Clicking pins & activates the panel!
-                            open_panel(&ctx, view, true, true);
+                            open_panel(&ctx, "quota", true, true, card_key);
+                        }
+                    }
+                    other => {
+                        if let Some(view) = zone_to_panel_view(other) {
+                            if ctx.panel.is_visible()
+                                && ctx.panel.is_pinned()
+                                && ctx.panel.active_view() == view
+                            {
+                                if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+                                    inter.dismissed_zone = Some(target);
+                                }
+                                hide_panel(&ctx);
+                            } else {
+                                open_panel(&ctx, view, true, true, None);
+                            }
                         }
                     }
                 }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if let Some(ctx) = current_ctx() {
+                reset_drag_state(&ctx);
             }
             LRESULT(0)
         }
@@ -713,7 +1250,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     if ctx.panel.is_visible() {
                         hide_panel(&ctx);
                     } else {
-                        open_panel(&ctx, "usage", true, true);
+                        open_panel(&ctx, "usage", true, true, None);
                     }
                 }
             } else if ev == WM_RBUTTONUP {
@@ -721,25 +1258,72 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == TIMER_HOVER => {
+        WM_TIMER if wparam.0 == TIMER_HOVER_DWELL => {
             if let Some(ctx) = current_ctx() {
-                handle_hover_tick(&ctx);
+                on_hover_dwell_fired(&ctx);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_LEAVE_CHECK => {
+            if let Some(ctx) = current_ctx() {
+                on_leave_check_tick(&ctx);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_RESUME_REFRESH => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_RESUME_REFRESH);
+            }
+            if let Some(ctx) = current_ctx() {
+                sync_placement(&ctx, false);
+                trigger_quota_refresh(ctx.state.clone(), hwnd.0 as isize, &ctx.rt_handle, false);
             }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_WATCHDOG => {
             if let Some(ctx) = current_ctx() {
-                let dragging = ctx.interaction.try_borrow().map(|i| i.dragging).unwrap_or(false);
+                let dragging = ctx
+                    .interaction
+                    .try_borrow()
+                    .map(|i| i.dragging)
+                    .unwrap_or(false);
                 if !dragging {
-                    sync_placement(&ctx);
+                    sync_placement(&ctx, false);
                 }
                 ctx.panel.maybe_reclaim_idle();
             }
             LRESULT(0)
         }
+        WM_POWERBROADCAST => {
+            if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
+                if let Some(ctx) = current_ctx() {
+                    ctx.state
+                        .read()
+                        .unwrap()
+                        .coords
+                        .reset_sys_baselines
+                        .store(true, Ordering::Release);
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), TIMER_RESUME_REFRESH, 10_000, None);
+                    }
+                }
+            }
+            LRESULT(1)
+        }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if let Some(ctx) = current_ctx() {
+                hide_preview(&ctx);
+                sync_placement(&ctx, false);
+                let anchor = get_window_screen_bounds(ctx.dock_hwnd);
+                let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+                ctx.panel.reposition(anchor, dpi);
+            }
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             if let Some(ctx) = current_ctx() {
-                sync_placement(&ctx);
+                hide_preview(&ctx);
+                sync_placement(&ctx, false);
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -756,7 +1340,10 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
                         tb.embedded = false;
                     }
-                    sync_placement(&ctx);
+                    if let Ok(mut tray) = ctx.tray.try_borrow_mut() {
+                        tray.ensure_installed();
+                    }
+                    sync_placement(&ctx, false);
                     return LRESULT(0);
                 }
             }
@@ -765,22 +1352,79 @@ unsafe extern "system" fn dock_wnd_proc(
     }
 }
 
+unsafe extern "system" fn preview_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_LBUTTONUP => {
+            if let Some(ctx) = current_ctx() {
+                let card_key = ctx
+                    .interaction
+                    .try_borrow()
+                    .ok()
+                    .and_then(|i| i.preview_card_key.clone());
+                open_panel(&ctx, "quota", true, true, card_key);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            if let Some(ctx) = current_ctx() {
+                hide_preview(&ctx);
+                show_tray_menu(ctx.dock_hwnd);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 fn show_tray_menu(hwnd: HWND) {
     let Some(ctx) = current_ctx() else { return };
-    let zh = ctx.state.read().unwrap().settings.locale.starts_with("zh");
-    let cmd = TrayIcon::show_context_menu(hwnd, zh);
+    hide_preview(&ctx);
+    let (zh, collapsed, docked) = {
+        let s = ctx.state.read().unwrap();
+        (
+            s.settings.locale.starts_with("zh"),
+            s.settings.mini_provider_area_collapsed,
+            s.settings.taskbar_docked,
+        )
+    };
+    let cmd = TrayIcon::show_context_menu(hwnd, zh, collapsed, docked);
     match cmd {
-        CMD_USAGE => open_panel(&ctx, "usage", true, true),
-        CMD_QUOTA => open_panel(&ctx, "quota", true, true),
-        CMD_ROUTER => open_panel(&ctx, "router", true, true),
-        CMD_SETTINGS => open_panel(&ctx, "settings", true, true),
+        CMD_USAGE => open_panel(&ctx, "usage", true, true, None),
+        CMD_QUOTA => open_panel(&ctx, "quota", true, true, None),
+        CMD_STRATEGY => open_panel(&ctx, "quota", true, true, Some("__strategy__".into())),
+        CMD_ROUTER => open_panel(&ctx, "router", true, true, None),
+        CMD_SETTINGS => open_panel(&ctx, "settings", true, true, None),
         CMD_REFRESH => {
-            let _ = handle_webview_message(
-                &ctx.state,
-                hwnd.0 as isize,
-                &ctx.rt_handle,
-                r#"{"action":"refreshQuota"}"#,
-            );
+            trigger_quota_refresh(ctx.state.clone(), hwnd.0 as isize, &ctx.rt_handle, true);
+        }
+        CMD_TOGGLE_COLLAPSE => {
+            let (paths, snap) = {
+                let mut s = ctx.state.write().unwrap();
+                s.settings.mini_provider_area_collapsed = !s.settings.mini_provider_area_collapsed;
+                s.revs.settings += 1;
+                (s.paths.clone(), s.settings.clone())
+            };
+            ctx.rt_handle.spawn_blocking(move || {
+                let _ = snap.save(&paths);
+            });
+            sync_placement(&ctx, true);
+        }
+        CMD_TOGGLE_DOCK => {
+            let (paths, snap) = {
+                let mut s = ctx.state.write().unwrap();
+                s.settings.taskbar_docked = !s.settings.taskbar_docked;
+                s.revs.settings += 1;
+                (s.paths.clone(), s.settings.clone())
+            };
+            ctx.rt_handle.spawn_blocking(move || {
+                let _ = snap.save(&paths);
+            });
+            sync_placement(&ctx, false);
         }
         CMD_QUIT => unsafe { PostQuitMessage(0) },
         _ => {}
@@ -800,6 +1444,14 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            if let Some(ctx) = current_ctx() {
+                let anchor = get_window_screen_bounds(ctx.dock_hwnd);
+                let dpi = window_dpi(hwnd);
+                ctx.panel.reposition(anchor, dpi);
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 if let Some(ctx) = current_ctx() {
@@ -814,7 +1466,7 @@ unsafe extern "system" fn panel_wnd_proc(
                 if let Some(ctx) = current_ctx() {
                     if ctx.panel.is_visible()
                         && !ctx.panel.is_pinned()
-                        && !cursor_in_dock_or_panel_corridor(&ctx)
+                        && !cursor_in_active_corridor(&ctx)
                     {
                         hide_panel(&ctx);
                     }

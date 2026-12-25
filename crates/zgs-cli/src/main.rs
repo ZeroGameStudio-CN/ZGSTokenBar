@@ -604,6 +604,7 @@ async fn cmd_codex_accounts(args: &[String], opts: &CliOpts) -> i32 {
             "codex-accounts sync (--id <sel>... | --all)",
             "codex-accounts remove --id <sel>...",
             "codex-accounts quota [--offset <n>] (includes previousReset when recorded)",
+            "codex-accounts strategy (recommended Codex account usage order)",
             "codex-accounts tiers [--set <free,plus,pro,other|all|none>]",
             "codex-accounts open",
         ];
@@ -619,6 +620,18 @@ async fn cmd_codex_accounts(args: &[String], opts: &CliOpts) -> i32 {
         let mut forwarded = vec!["codex".to_string()];
         forwarded.extend_from_slice(&args[1..]);
         return cmd_mini_tiers(&forwarded, opts).await;
+    }
+    if sub == "strategy" {
+        let paths = AppPaths::resolve();
+        let engine = zgs_core::providers::QuotaEngine::new(paths);
+        let snap = engine.load_cached();
+        let advice = zgs_core::providers::strategy::recommend_codex_accounts(&snap.cards, chrono::Utc::now());
+        return emit_ok(
+            opts.json,
+            "codex-accounts strategy",
+            json!({ "accounts": advice, "count": advice.len() }),
+            None,
+        );
     }
 
     let mut files = Vec::new();
@@ -760,17 +773,34 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
     let Some(out_path) = args.get(idx + 1) else {
         return emit_err(opts.json, "codex-usage export", "invalid_arguments", "Missing --output value.", false, 2);
     };
+    if std::path::Path::new(out_path).exists() {
+        return emit_err(
+            opts.json,
+            "codex-usage export",
+            "file_exists",
+            &format!("Refusing to overwrite existing file: {out_path}"),
+            false,
+            2,
+        );
+    }
     let paths = AppPaths::resolve();
     let mut scanner = zgs_core::scanner::UnifiedConversationScanner::new();
     let snap = scanner.refresh(&paths, chrono::Utc::now());
+    let csv_esc = |s: &str| -> String {
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
     let mut csv = String::from("provider,session_id,turn_id,model,started_at,observed_at,input_tokens,output_tokens,elapsed_s,last_llm_tok_s,turn_avg_tok_s,phase\n");
     for t in &snap.turns {
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{},{:.2},{},{},{}\n",
-            t.provider_id,
-            t.session_id,
-            t.turn_id,
-            t.model.as_deref().unwrap_or(""),
+            csv_esc(&t.provider_id),
+            csv_esc(&t.session_id),
+            csv_esc(&t.turn_id),
+            csv_esc(t.model.as_deref().unwrap_or("")),
             t.started_at.to_rfc3339(),
             t.observed_at.to_rfc3339(),
             t.input_tokens.unwrap_or(0),
@@ -778,10 +808,15 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
             t.elapsed_seconds,
             t.last_response_tok_s.map(|v| format!("{v:.2}")).unwrap_or_default(),
             t.turn_avg_tok_s.map(|v| format!("{v:.2}")).unwrap_or_default(),
-            t.phase,
+            csv_esc(&t.phase),
         ));
     }
-    if let Err(e) = fs::write(out_path, csv.as_bytes()) {
+    if let Err(e) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, csv.as_bytes()))
+    {
         return emit_err(opts.json, "codex-usage export", "io_error", &e.to_string(), false, 4);
     }
     emit_ok(opts.json, "codex-usage export", json!({"output": out_path, "rows": snap.turns.len()}), None)

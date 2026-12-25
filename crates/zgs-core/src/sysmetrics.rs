@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -40,13 +41,22 @@ pub struct SystemMetricsSnapshot {
     pub logical_cpus: usize,
 }
 
+struct NicReading {
+    luid: u64,
+    rx: u64,
+    tx: u64,
+    link_bps: u64,
+}
+
 pub struct SystemMetricsSampler {
     prev_cpu: Option<(u64, u64, u64)>,
-    prev_net: Option<(Instant, u64, u64, u64)>, // (instant, rx, tx, max_link_bps)
+    prev_net: Option<(Instant, HashMap<u64, (u64, u64, u64)>)>,
     net_history: NetworkHistoryState,
     net_history_path: PathBuf,
+    net_history_write_protected: bool,
     writer_id: String,
     last_net_save: Instant,
+    pdh_disk: Option<PdhDiskSampler>,
 }
 
 impl SystemMetricsSampler {
@@ -54,27 +64,71 @@ impl SystemMetricsSampler {
         let hist_path = paths.network_history_path();
         let writer_id = uuid::Uuid::new_v4().simple().to_string();
         let now = Utc::now();
-        let net_history = fs::read_to_string(&hist_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<NetworkHistoryState>(&s).ok())
-            .unwrap_or_else(|| NetworkHistoryState {
-                schema_version: 1,
-                since: now,
-                received_bytes: 0,
-                sent_bytes: 0,
-                saved_at: now,
-                writer: writer_id.clone(),
-                writer_received_bytes: 0,
-                writer_sent_bytes: 0,
-            });
+        let (net_history, write_protected) = if hist_path.exists() {
+            match fs::read_to_string(&hist_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<NetworkHistoryState>(&s).ok())
+            {
+                Some(h) => (h, false),
+                // Protect unreadable/corrupt existing history file rather than overwriting with zeros!
+                None => (
+                    NetworkHistoryState {
+                        schema_version: 1,
+                        since: now,
+                        received_bytes: 0,
+                        sent_bytes: 0,
+                        saved_at: now,
+                        writer: writer_id.clone(),
+                        writer_received_bytes: 0,
+                        writer_sent_bytes: 0,
+                    },
+                    true,
+                ),
+            }
+        } else {
+            (
+                NetworkHistoryState {
+                    schema_version: 1,
+                    since: now,
+                    received_bytes: 0,
+                    sent_bytes: 0,
+                    saved_at: now,
+                    writer: writer_id.clone(),
+                    writer_received_bytes: 0,
+                    writer_sent_bytes: 0,
+                },
+                false,
+            )
+        };
+        let prev_net = read_nic_readings().map(|list| {
+            let map = list
+                .into_iter()
+                .map(|r| (r.luid, (r.rx, r.tx, r.link_bps)))
+                .collect();
+            (Instant::now(), map)
+        });
         Self {
             prev_cpu: read_cpu_times(),
-            prev_net: read_network_totals().map(|(rx, tx, _, link)| (Instant::now(), rx, tx, link)),
+            prev_net,
             net_history,
             net_history_path: hist_path,
+            net_history_write_protected: write_protected,
             writer_id,
             last_net_save: Instant::now(),
+            pdh_disk: PdhDiskSampler::new(),
         }
+    }
+
+    /// Clear delta baselines after system sleep/resume so post-wake samples never spike.
+    pub fn reset_baselines(&mut self) {
+        self.prev_cpu = read_cpu_times();
+        self.prev_net = read_nic_readings().map(|list| {
+            let map = list
+                .into_iter()
+                .map(|r| (r.luid, (r.rx, r.tx, r.link_bps)))
+                .collect();
+            (Instant::now(), map)
+        });
     }
 
     pub fn sample(&mut self) -> SystemMetricsSnapshot {
@@ -93,6 +147,7 @@ impl SystemMetricsSampler {
         });
 
         let (mem_used, mem_total, mem_pct) = read_memory_status();
+        let disk_percent = self.pdh_disk.as_mut().and_then(|d| d.sample());
         let logical_cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
@@ -102,45 +157,65 @@ impl SystemMetricsSampler {
         let mut net_util = None;
         let mut net_interfaces = 0;
 
-        if let Some((rx, tx, count, link_bps)) = read_network_totals() {
-            net_interfaces = count;
+        if let Some(readings) = read_nic_readings() {
+            net_interfaces = readings.len();
             let t_now = Instant::now();
-            if let Some((t_prev, prev_rx, prev_tx, _)) = self.prev_net {
-                let dt = t_now.duration_since(t_prev).as_secs_f64();
-                if dt >= 0.25 && rx >= prev_rx && tx >= prev_tx {
-                    let drx = rx - prev_rx;
-                    let dtx = tx - prev_tx;
-                    let rx_rate = drx as f64 / dt;
-                    let tx_rate = dtx as f64 / dt;
-                    net_rx_bps = Some(rx_rate);
-                    net_tx_bps = Some(tx_rate);
-                    if link_bps > 0 {
-                        let bits_s = (rx_rate + tx_rate) * 8.0;
-                        net_util = Some((bits_s / link_bps as f64 * 100.0).clamp(0.0, 100.0));
+            let cur_map: HashMap<u64, (u64, u64, u64)> = readings
+                .iter()
+                .map(|r| (r.luid, (r.rx, r.tx, r.link_bps)))
+                .collect();
+            if let Some((t_prev, prev_map)) = &self.prev_net {
+                let dt = t_now.duration_since(*t_prev).as_secs_f64();
+                // Reject sleep/hibernate gaps (>10s) so deltas never produce bogus throughput spikes.
+                if (0.25..=10.0).contains(&dt) {
+                    let mut total_drx = 0u64;
+                    let mut total_dtx = 0u64;
+                    let mut max_iface_util: Option<f64> = None;
+                    for (&luid, &(rx, tx, link_bps)) in &cur_map {
+                        if let Some(&(prx, ptx, _)) = prev_map.get(&luid) {
+                            if rx >= prx && tx >= ptx {
+                                let drx = rx - prx;
+                                let dtx = tx - ptx;
+                                total_drx = total_drx.saturating_add(drx);
+                                total_dtx = total_dtx.saturating_add(dtx);
+                                if link_bps > 0 {
+                                    // Legacy spec: busiest direction per adapter.
+                                    let peak_bits_s = (drx.max(dtx) as f64 / dt) * 8.0;
+                                    let u = (peak_bits_s / link_bps as f64 * 100.0).clamp(0.0, 100.0);
+                                    max_iface_util = Some(max_iface_util.map_or(u, |m| m.max(u)));
+                                }
+                            }
+                        }
                     }
-                    self.net_history.received_bytes = self
-                        .net_history
-                        .received_bytes
-                        .saturating_add(drx as i64);
-                    self.net_history.sent_bytes =
-                        self.net_history.sent_bytes.saturating_add(dtx as i64);
-                    self.net_history.writer_received_bytes = self
-                        .net_history
-                        .writer_received_bytes
-                        .saturating_add(drx as i64);
-                    self.net_history.writer_sent_bytes = self
-                        .net_history
-                        .writer_sent_bytes
-                        .saturating_add(dtx as i64);
-                    self.net_history.saved_at = now;
-                    self.net_history.writer = self.writer_id.clone();
+                    net_rx_bps = Some(total_drx as f64 / dt);
+                    net_tx_bps = Some(total_dtx as f64 / dt);
+                    net_util = max_iface_util;
 
-                    if self.last_net_save.elapsed().as_secs() >= 30 {
-                        self.flush();
+                    if !self.net_history_write_protected {
+                        self.net_history.received_bytes = self
+                            .net_history
+                            .received_bytes
+                            .saturating_add(total_drx as i64);
+                        self.net_history.sent_bytes =
+                            self.net_history.sent_bytes.saturating_add(total_dtx as i64);
+                        self.net_history.writer_received_bytes = self
+                            .net_history
+                            .writer_received_bytes
+                            .saturating_add(total_drx as i64);
+                        self.net_history.writer_sent_bytes = self
+                            .net_history
+                            .writer_sent_bytes
+                            .saturating_add(total_dtx as i64);
+                        self.net_history.saved_at = now;
+                        self.net_history.writer = self.writer_id.clone();
+
+                        if self.last_net_save.elapsed().as_secs() >= 30 {
+                            self.flush();
+                        }
                     }
                 }
             }
-            self.prev_net = Some((t_now, rx, tx, link_bps));
+            self.prev_net = Some((t_now, cur_map));
         }
 
         SystemMetricsSnapshot {
@@ -149,7 +224,7 @@ impl SystemMetricsSampler {
             memory_percent: mem_pct,
             memory_used_bytes: mem_used,
             memory_total_bytes: mem_total,
-            disk_percent: None,
+            disk_percent,
             gpu_percent: None,
             net_rx_bps,
             net_tx_bps,
@@ -163,6 +238,9 @@ impl SystemMetricsSampler {
     }
 
     pub fn flush(&mut self) {
+        if self.net_history_write_protected {
+            return;
+        }
         self.last_net_save = Instant::now();
         if let Ok(bytes) = serde_json::to_vec_pretty(&self.net_history) {
             let _ = atomic_write_locked(&self.net_history_path, &bytes);
@@ -201,7 +279,7 @@ fn read_memory_status() -> (u64, u64, Option<f64>) {
     (0, 0, None)
 }
 
-fn read_network_totals() -> Option<(u64, u64, usize, u64)> {
+fn read_nic_readings() -> Option<Vec<NicReading>> {
     use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 
@@ -212,23 +290,121 @@ fn read_network_totals() -> Option<(u64, u64, usize, u64)> {
         }
         let num = (*table_ptr).NumEntries as usize;
         let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), num);
-        let mut rx = 0u64;
-        let mut tx = 0u64;
-        let mut count = 0usize;
-        let mut max_link = 0u64;
+        let mut out = Vec::new();
         for row in rows {
             // Physical active non-loopback interfaces (Ethernet=6, Wi-Fi=71)
             if row.OperStatus == IfOperStatusUp
                 && matches!(row.Type, 6 | 71)
-                && row.InterfaceAndOperStatusFlags._bitfield & 0x01 != 0 // HardwareInterface
+                && row.InterfaceAndOperStatusFlags._bitfield & 0x01 != 0
             {
-                rx = rx.saturating_add(row.InOctets);
-                tx = tx.saturating_add(row.OutOctets);
-                max_link = max_link.max(row.ReceiveLinkSpeed.max(row.TransmitLinkSpeed));
-                count += 1;
+                out.push(NicReading {
+                    luid: row.InterfaceLuid.Value,
+                    rx: row.InOctets,
+                    tx: row.OutOctets,
+                    link_bps: row.ReceiveLinkSpeed.max(row.TransmitLinkSpeed),
+                });
             }
         }
         FreeMibTable(table_ptr as *const _);
-        Some((rx, tx, count, max_link))
+        Some(out)
+    }
+}
+
+// ─────────────────────────── Lightweight PDH Disk Activity ───────────────────────────
+
+#[repr(C)]
+struct PdhFmtCounterValue {
+    c_status: u32,
+    double_value: f64,
+}
+
+#[link(name = "pdh")]
+unsafe extern "system" {
+    fn PdhOpenQueryW(data_source: *const u16, user_data: usize, query: *mut isize) -> u32;
+    fn PdhAddEnglishCounterW(
+        query: isize,
+        full_counter_path: *const u16,
+        user_data: usize,
+        counter: *mut isize,
+    ) -> u32;
+    fn PdhCollectQueryData(query: isize) -> u32;
+    fn PdhGetFormattedCounterValue(
+        counter: isize,
+        format: u32,
+        counter_type: *mut u32,
+        value: *mut PdhFmtCounterValue,
+    ) -> u32;
+    fn PdhCloseQuery(query: isize) -> u32;
+}
+
+const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+
+struct PdhDiskSampler {
+    query: isize,
+    counter: isize,
+    primed: bool,
+}
+
+unsafe impl Send for PdhDiskSampler {}
+
+impl PdhDiskSampler {
+    fn new() -> Option<Self> {
+        let path: Vec<u16> = "\\PhysicalDisk(_Total)\\% Disk Time\0"
+            .encode_utf16()
+            .collect();
+        let mut query = 0isize;
+        let mut counter = 0isize;
+        unsafe {
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query == 0 {
+                return None;
+            }
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 || counter == 0 {
+                let _ = PdhCloseQuery(query);
+                return None;
+            }
+            let _ = PdhCollectQueryData(query);
+        }
+        Some(Self {
+            query,
+            counter,
+            primed: true,
+        })
+    }
+
+    fn sample(&mut self) -> Option<f64> {
+        if !self.primed || self.query == 0 || self.counter == 0 {
+            return None;
+        }
+        let mut val = PdhFmtCounterValue {
+            c_status: 1,
+            double_value: 0.0,
+        };
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            if PdhGetFormattedCounterValue(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                std::ptr::null_mut(),
+                &mut val,
+            ) != 0
+                || val.c_status != 0
+                || !val.double_value.is_finite()
+            {
+                return None;
+            }
+        }
+        Some(val.double_value.clamp(0.0, 100.0))
+    }
+}
+
+impl Drop for PdhDiskSampler {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
+        }
     }
 }

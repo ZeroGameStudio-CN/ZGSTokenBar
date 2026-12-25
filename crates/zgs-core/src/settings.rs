@@ -297,8 +297,77 @@ impl AppSettings {
         self.router_history_scope = normalize_router_scope(&self.router_history_scope)
             .unwrap_or("today")
             .to_string();
-        if self.dock_block_order.is_empty() {
-            self.dock_block_order = DEFAULT_DOCK_BLOCK_ORDER.iter().map(|s| (*s).to_string()).collect();
+        self.dock_block_order = normalize_dock_block_order(&self.dock_block_order);
+        let mut norm_modes = BTreeMap::new();
+        for (k, v) in &self.dock_ring_provider_window_modes {
+            let ck = canonical_ring_provider(k).to_string();
+            let cv = normalize_ring_window_mode(v);
+            if !cv.is_empty() {
+                norm_modes.insert(ck, cv.to_string());
+            }
+        }
+        self.dock_ring_provider_window_modes = norm_modes;
+        self.dock_ring_window_mode = {
+            let m = normalize_ring_window_mode(&self.dock_ring_window_mode);
+            if m.is_empty() { "smart" } else { m }.to_string()
+        };
+    }
+
+    pub fn move_dock_block(
+        &mut self,
+        block_id: &str,
+        before_block_id: Option<&str>,
+    ) -> Result<bool, &'static str> {
+        let Some(target) = normalize_dock_block_id(block_id) else {
+            return Err("invalid_dock_block");
+        };
+        let before = match before_block_id.filter(|s| !s.trim().is_empty()) {
+            Some(raw) => match normalize_dock_block_id(raw) {
+                Some(b) => Some(b),
+                None => return Err("invalid_before_block"),
+            },
+            None => None,
+        };
+        if before == Some(target) {
+            return Ok(false);
+        }
+        let mut order = normalize_dock_block_order(&self.dock_block_order);
+        let prev = order.clone();
+        order.retain(|x| x != target);
+        if let Some(before_id) = before {
+            if let Some(pos) = order.iter().position(|x| x == before_id) {
+                order.insert(pos, target.to_string());
+            } else {
+                order.push(target.to_string());
+            }
+        } else {
+            order.push(target.to_string());
+        }
+        let changed = order != prev;
+        self.dock_block_order = order;
+        Ok(changed)
+    }
+
+    pub fn ring_window_mode_for(&self, provider: &str) -> &str {
+        let canon = canonical_ring_provider(provider);
+        self.dock_ring_provider_window_modes
+            .get(canon)
+            .or_else(|| self.dock_ring_provider_window_modes.get(provider))
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.dock_ring_window_mode)
+    }
+
+    pub fn set_provider_ring_window_mode(&mut self, provider: &str, mode: Option<&str>) {
+        let canon = canonical_ring_provider(provider).to_string();
+        self.dock_ring_provider_window_modes.remove(provider);
+        self.dock_ring_provider_window_modes.remove(&canon);
+        if let Some(raw) = mode {
+            let norm = normalize_ring_window_mode(raw);
+            if !norm.is_empty() {
+                self.dock_ring_provider_window_modes
+                    .insert(canon, norm.to_string());
+            }
         }
     }
 
@@ -334,7 +403,19 @@ impl AppSettings {
     }
 
     pub fn set_dock_item_hidden(&mut self, item_id: &str, hidden: bool) {
-        self.hidden_dock_items.retain(|h| !h.eq_ignore_ascii_case(item_id));
+        self.set_dock_item_hidden_with_aliases(item_id, &[], hidden);
+    }
+
+    pub fn set_dock_item_hidden_with_aliases(
+        &mut self,
+        item_id: &str,
+        aliases: &[&str],
+        hidden: bool,
+    ) {
+        self.hidden_dock_items.retain(|h| {
+            !h.eq_ignore_ascii_case(item_id)
+                && !aliases.iter().any(|a| !a.is_empty() && h.eq_ignore_ascii_case(a))
+        });
         if hidden && !item_id.trim().is_empty() {
             self.hidden_dock_items.push(item_id.to_string());
         }
@@ -492,6 +573,54 @@ pub fn normalize_provider_token(v: &str) -> Option<&'static str> {
     }
 }
 
+pub fn normalize_dock_block_id(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "accounts" | "rings" | "quota" => Some("accounts"),
+        "router" | "zgstokenbar.monitor.router" => Some("router"),
+        "system" | "metrics" | "zgstokenbar.metrics.system" => Some("system"),
+        "rate" | "speed" | "tok" => Some("rate"),
+        _ => None,
+    }
+}
+
+pub fn normalize_dock_block_order(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(norm) = normalize_dock_block_id(item) {
+            if !out.iter().any(|x| x == norm) {
+                out.push(norm.to_string());
+            }
+        }
+    }
+    for &def in DEFAULT_DOCK_BLOCK_ORDER {
+        if !out.iter().any(|x| x == def) {
+            out.push(def.to_string());
+        }
+    }
+    out
+}
+
+pub fn canonical_ring_provider(provider: &str) -> &str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" | "zgstokenbar.provider.antigravity-local" => "antigravity",
+        "codex" | "zgstokenbar.provider.codex" => "codex",
+        "claude" | "zgstokenbar.provider.claude" => "claude",
+        "grok" | "zgstokenbar.provider.grok-local" => "grok",
+        "copilot" | "zgstokenbar.provider.copilot" => "copilot",
+        "cursor" | "zgstokenbar.provider.cursor" => "cursor",
+        _ => provider,
+    }
+}
+
+pub fn normalize_ring_window_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "smart" => "smart",
+        "5h" | "short" => "5h",
+        "7d" | "1w" | "long" => "7d",
+        _ => "",
+    }
+}
+
 pub fn normalize_selected_provider(v: &str) -> String {
     let t = v.trim().to_ascii_lowercase();
     if t.is_empty() || t == "all" || t == "none" {
@@ -618,5 +747,31 @@ mod tests {
         ));
         assert!(s.is_dock_item_hidden("copilot", "cockpit:copilot:abc", "x", None));
         assert!(!s.is_dock_item_hidden("codex", "codex.1", "zgstokenbar.provider.codex:account:0000", None));
+    }
+
+    #[test]
+    fn move_dock_block_and_provider_window_overrides() {
+        let mut s = AppSettings::default();
+        assert_eq!(s.dock_block_order, vec!["accounts", "router", "system", "rate"]);
+        assert_eq!(s.move_dock_block("rate", Some("accounts")), Ok(true));
+        assert_eq!(s.dock_block_order, vec!["rate", "accounts", "router", "system"]);
+        assert_eq!(s.move_dock_block("rate", None), Ok(true));
+        assert_eq!(s.dock_block_order, vec!["accounts", "router", "system", "rate"]);
+        assert_eq!(s.move_dock_block("rate", Some("rate")), Ok(false));
+        assert!(s.move_dock_block("bogus", None).is_err());
+
+        s.set_provider_ring_window_mode("agy", Some("5h"));
+        assert_eq!(s.ring_window_mode_for("antigravity"), "5h");
+        assert_eq!(s.ring_window_mode_for("codex"), "smart");
+        s.set_provider_ring_window_mode("antigravity", None);
+        assert_eq!(s.ring_window_mode_for("antigravity"), "smart");
+
+        s.hidden_dock_items = vec!["zgstokenbar.provider.copilot".into()];
+        s.set_dock_item_hidden_with_aliases(
+            "zgstokenbar.provider.copilot:account:1234",
+            &["zgstokenbar.provider.copilot", "copilot"],
+            false,
+        );
+        assert!(s.hidden_dock_items.is_empty());
     }
 }

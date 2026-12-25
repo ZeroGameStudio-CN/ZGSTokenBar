@@ -122,7 +122,10 @@ fn write_imported_codex(
     let vault = paths.codex_imports_path();
     if rows.is_empty() {
         if vault.exists() {
-            let _ = fs::remove_file(&vault);
+            fs::remove_file(&vault).map_err(|e| AccountsError {
+                code: "store_failed",
+                message: e.to_string(),
+            })?;
         }
         return Ok(());
     }
@@ -164,7 +167,11 @@ fn save_codex_selection(
         if let Some(prev) = rows.get(&login.account_id) {
             if login.cockpit_linked {
                 if prev.cockpit_linked {
-                    if prev.email == login.email && prev.plan == login.plan {
+                    if prev.email == login.email
+                        && prev.plan == login.plan
+                        && prev.access_token == login.access_token
+                        && prev.refresh_token == login.refresh_token
+                    {
                         continue;
                     }
                 } else if !upgrade_to_cockpit {
@@ -569,16 +576,16 @@ pub fn manage_codex_accounts(
                                     let used = w.get("usedPercent").and_then(|v| v.as_f64());
                                     let rem = used.map(|u| (100.0 - u).clamp(0.0, 100.0));
                                     let resets_at = parse_ts(w.get("resetsAt"));
-                                    let ticks = parse_duration_ticks(w.get("duration"), &label);
-                                    let hist_key = format!("{sel}\0{label}\0{ticks}");
+                                    let ticks = parse_duration_ticks(
+                                        w.get("duration"),
+                                        w.get("durationSeconds").and_then(|v| v.as_i64()),
+                                        &label,
+                                    );
                                     let prev_reset = reset_history
-                                        .and_then(|h| h.get(&hist_key))
-                                        .and_then(|entry| entry.get("previousReset"))
-                                        .and_then(|pr| {
-                                            Some(CodexResetReading {
-                                                remaining_percent: pr.get("remainingPercent")?.as_f64()?,
-                                                captured_at: parse_ts(pr.get("capturedAt"))?,
-                                            })
+                                        .and_then(|h| super::strategy::lookup_previous_reset(h, &sel, &label, ticks))
+                                        .map(|pr| CodexResetReading {
+                                            remaining_percent: pr.remaining_percent,
+                                            captured_at: pr.captured_at,
                                         });
                                     Some(CodexAccountWindow {
                                         label,
@@ -638,7 +645,10 @@ pub fn manage_codex_accounts(
     }
 }
 
-fn parse_duration_ticks(dur: Option<&Value>, label: &str) -> i64 {
+fn parse_duration_ticks(dur: Option<&Value>, duration_seconds: Option<i64>, label: &str) -> i64 {
+    if let Some(secs) = duration_seconds.filter(|&s| s > 0) {
+        return secs * 10_000_000;
+    }
     if let Some(s) = dur.and_then(|v| v.as_str()) {
         // Parse .NET TimeSpan string like "05:00:00" or "7.00:00:00"
         let (days, rest) = match s.split_once('.') {
