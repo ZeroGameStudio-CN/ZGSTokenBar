@@ -146,7 +146,6 @@ function acquireAtomicLockFile(cacheDir, lockPath, {
   });
   const tmpPath = join(cacheDir, `.cache.lock.${pid}.${token}.tmp`);
 
-  // Publish the full JSON payload atomically via linkSync so lock files are never observable empty/partial.
   writeFileSync(tmpPath, payload, { encoding: 'utf8', flag: 'wx' });
 
   const buildHandle = () => {
@@ -214,9 +213,6 @@ function acquireAtomicLockFile(cacheDir, lockPath, {
         onBeforeReclaim({ lockPath, staleToken, holderPid });
       }
 
-      // Mutually exclusive stale-lock reclamation keyed to the observed dead lock's unique token.
-      // Because the reclaim guard uses the exact same atomic linkSync + dead-PID takeover protocol,
-      // a reclaimer killed mid-reclaim (SIGKILL) is safely taken over without concurrent-write races.
       const staleHash = createHash('sha256').update(staleToken).digest('hex').slice(0, 16);
       const reclaimPath = join(cacheDir, `.cache.lock.reclaim.${staleHash}`);
       const guard = acquireAtomicLockFile(cacheDir, reclaimPath, {
@@ -285,16 +281,10 @@ export function acquireCacheLock(cacheDir, {
   });
 }
 
-export function secondarySuites({ runTests, smokeCaptures }, captureOutput) {
-  const suites = [];
-  if (runTests) {
-    suites.push(
-      ['--settings-layout-regressions'],
-      ['--native-window-lifecycle'],
-      ['--taskbar-mini-captures', captureOutput, ...(smokeCaptures ? ['--smoke'] : [])],
-    );
-  }
-  return suites;
+function readWorkspaceVersion(repoRoot) {
+  const cargoToml = readFileSync(join(repoRoot, 'Cargo.toml'), 'utf8');
+  const match = cargoToml.match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m);
+  return match?.[1]?.trim() ?? '';
 }
 
 async function runGate() {
@@ -306,10 +296,9 @@ async function runGate() {
   const { mode, runTests, runPackage, reuseCache } = options;
 
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-  const buildProps = readFileSync('Directory.Build.props', 'utf8');
-  const productVersion = buildProps.match(/<ZGSTokenBarVersion>([^<]+)<\/ZGSTokenBarVersion>/)?.[1]?.trim();
+  const productVersion = readWorkspaceVersion(repoRoot);
   if (!productVersion) {
-    console.error('Directory.Build.props does not define ZGSTokenBarVersion.');
+    console.error('Cargo.toml does not define [workspace.package] version.');
     process.exit(1);
   }
 
@@ -323,7 +312,7 @@ async function runGate() {
   const artifactsPath = mkdtempSync(join(tmpdir(), 'zgstokenbar-verify-'));
   const buildArtifactsPath = reuseCache
     ? resolveReuseCacheDir(repoRoot)
-    : artifactsPath;
+    : join(artifactsPath, 'cargo-target');
   let cacheLock = null;
   if (reuseCache) {
     try {
@@ -337,7 +326,6 @@ async function runGate() {
   const portableOutput = join(artifactsPath, 'portable-release');
   const cliOutput = join(portableOutput, `ZGSTokenBar-v${productVersion}`);
   const retiredCommandsOutput = join(artifactsPath, 'retired-commands');
-  const captureOutput = join(artifactsPath, 'mini-captures');
   let artifactsRemoved = false;
 
   function removeArtifacts() {
@@ -416,10 +404,6 @@ async function runGate() {
     return codes.find(code => code !== 0) ?? 0;
   }
 
-  // The Windows suite is self-contained. Launch this exact build for every isolated process.
-  const testsOutput = join(artifactsPath, 'windows-tests');
-  const testsExe = join(testsOutput, 'ZGSTokenBar.Tests.exe');
-
   const gateStartedAt = Date.now();
   let failureCode = 0;
   try {
@@ -430,45 +414,36 @@ async function runGate() {
     ]);
 
     const runCleanupTests = () => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true });
-    if (failureCode === 0) {
-      const phase1Tasks = [];
-      if (runTests) {
-        phase1Tasks.push(() => runCommand('dotnet', [
-          'build',
-          'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
-          '-c', 'Release',
-          '--artifacts-path', buildArtifactsPath,
-          '--output', testsOutput,
-          '--disable-build-servers',
-        ], { buffered: true }));
-      }
-      if (mode === 'tests' && cleanupTestFiles.length > 0) phase1Tasks.push(runCleanupTests);
-      if (phase1Tasks.length > 0) failureCode = await runParallel(phase1Tasks);
-    }
 
-    // Phase 2: run the default .NET suite solo so allocation and timing assertions see minimal background load.
+    // Phase 1-2: Rust workspace unit + integration tests (isolated cargo target dir).
     if (failureCode === 0 && runTests) {
-      failureCode = await runCommand(testsExe, []);
+      const tasks = [
+        () => runCommand('cargo', [
+          'test',
+          '--workspace',
+          '--locked',
+          '--target-dir', buildArtifactsPath,
+        ], { buffered: mode === 'tests' }),
+      ];
+      if (mode === 'tests' && cleanupTestFiles.length > 0) tasks.push(runCleanupTests);
+      failureCode = await runParallel(tasks);
     }
 
-    // Phase 3: independent cleanup fixtures overlap packaging and secondary UI checks.
-    if (failureCode === 0) {
-      const phase3Tasks = [];
-      if (runPackage) {
-        phase3Tasks.push(() => runCommand('pwsh', [
+    // Phase 3: Build portable Rust release package (+ cleanup tests when mode=all).
+    if (failureCode === 0 && runPackage) {
+      const phase3Tasks = [
+        () => runCommand('pwsh', [
           '-NoProfile',
           '-File', 'scripts/build-native-portable.ps1',
           '-ReleaseDirectory', portableOutput,
-        ], { buffered: true }));
-      }
-      const suites = secondarySuites(options, captureOutput)
-        .map(args => [testsExe, args]);
-      if (suites.length > 0) phase3Tasks.push(() => runChain(suites, { buffered: true }));
+          '-TargetDirectory', buildArtifactsPath,
+        ], { buffered: true }),
+      ];
       if (mode === 'all' && cleanupTestFiles.length > 0) phase3Tasks.push(runCleanupTests);
-      if (phase3Tasks.length > 0) failureCode = await runParallel(phase3Tasks);
+      failureCode = await runParallel(phase3Tasks);
     }
 
-    // Verify the single-file portable package produced by build-native-portable.ps1 before running CLI acceptance against it.
+    // Verify exact 4-file portable layout before CLI acceptance.
     if (failureCode === 0 && runPackage) {
       const expectedPortableFiles = ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'ZGSTokenBar.Cli.exe', 'ZGSTokenBar.exe'];
       const actualPortableFiles = existsSync(cliOutput) ? readdirSync(cliOutput).sort() : [];
@@ -484,7 +459,7 @@ async function runGate() {
       }
     }
 
-    // Phase 4: run acceptance against the complete portable package.
+    // Phase 4: run acceptance against the shipped portable CLI.
     if (failureCode === 0 && runPackage) {
       const phase4Tasks = [
         () => runCommand('node', [

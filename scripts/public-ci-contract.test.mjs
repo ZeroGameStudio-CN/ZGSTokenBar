@@ -5,13 +5,12 @@ import test from 'node:test';
 const workflow = fs.readFileSync('.github/workflows/ci.yml', 'utf8');
 const releaseWorkflow = fs.readFileSync('.github/workflows/release.yml', 'utf8');
 
-test('public CI runs the complete CLI graduation gate on hosted Windows', () => {
+test('public CI runs the complete Rust graduation gate on hosted Windows', () => {
   assert.match(workflow, /runs-on:\s+windows-latest/);
   assert.match(workflow, /actions\/checkout@[0-9a-f]{40}/);
-  assert.match(workflow, /actions\/setup-dotnet@[0-9a-f]{40}/);
   assert.match(workflow, /actions\/cache@[0-9a-f]{40}/);
-  assert.match(workflow, /global-json-file:\s+global\.json/);
   assert.match(workflow, /actions\/setup-node@[0-9a-f]{40}/);
+  assert.match(workflow, /Cargo\.lock/);
   assert.match(workflow, /mode: \[tests, package\]/);
   assert.ok(workflow.includes('npm run verify -- --mode=${{ matrix.mode }}'));
   assert.doesNotMatch(workflow + releaseWorkflow, /cache: npm/);

@@ -2,17 +2,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 
-const cliProject = fs.readFileSync('tools/ZGSTokenBar.Cli/ZGSTokenBar.Cli.csproj', 'utf8');
+const cliManifest = fs.readFileSync('crates/zgs-cli/Cargo.toml', 'utf8');
 const packaging = fs.readFileSync('scripts/build-native-portable.ps1', 'utf8');
 const graduationGate = fs.readFileSync('scripts/graduation-gate.mjs', 'utf8');
 const packageConfig = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 
-test('CLI is a small native executable and part of the portable contract', () => {
-  assert.match(cliProject, /<PublishAot>true<\/PublishAot>/);
-  assert.match(cliProject, /<AssemblyName>ZGSTokenBar\.Cli<\/AssemblyName>/);
+test('CLI is a native Rust executable and part of the portable contract', () => {
+  assert.match(cliManifest, /name\s*=\s*"zgs-cli"/);
   assert.match(packaging, /'ZGSTokenBar\.Cli\.exe'/);
   assert.match(packaging, /Sign-And-Verify \$cliExecutable/);
-  assert.equal(packageConfig.scripts.cli, 'dotnet run --project tools/ZGSTokenBar.Cli/ZGSTokenBar.Cli.csproj -c Release --');
+  assert.equal(packageConfig.scripts.cli, 'cargo run --release -p zgs-cli --');
 });
 
 test('graduation verifies removed CLI routes stay unavailable', () => {

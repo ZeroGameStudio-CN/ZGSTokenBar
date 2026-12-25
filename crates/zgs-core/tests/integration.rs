@@ -1,0 +1,221 @@
+use std::fs;
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Key, Nonce};
+use base64::Engine;
+use chrono::{Duration as ChronoDuration, Utc};
+use serde_json::json;
+use zgs_core::dpapi::{decrypt_cockpit_envelope, dpapi_protect, dpapi_unprotect};
+use zgs_core::ipc::{ApiRequestEnvelope, ApiResponseEnvelope, invoke_pipe, spawn_pipe_server};
+use zgs_core::ledger::UnifiedTokenLedger;
+use zgs_core::paths::{AppPaths, codex_account_selector};
+use zgs_core::providers::accounts::manage_codex_accounts;
+use zgs_core::rate::{ResponseSample, compute_live_rate};
+use zgs_core::scanner::UnifiedConversationScanner;
+use zgs_core::settings::{AppSettings, PROVIDER_AGY, PROVIDER_CODEX, SettingsError};
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("zgs-rust-test-{tag}-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[test]
+fn settings_preserve_unknown_fields_and_protect_future_schema() {
+    let dir = temp_dir("settings");
+    let paths = AppPaths::for_data_dir(dir.clone());
+    fs::write(
+        paths.settings_path(),
+        r#"{"schemaVersion":2,"locale":"en-US","customLegacyField":{"keep":42}}"#,
+    )
+    .unwrap();
+    let mut s = AppSettings::load_checked(&paths).unwrap();
+    assert_eq!(s.locale, "en-US");
+    assert!(s.extra.contains_key("customLegacyField"));
+    s.refresh_minutes = 12;
+    s.save(&paths).unwrap();
+
+    let reloaded = AppSettings::load_checked(&paths).unwrap();
+    assert_eq!(reloaded.refresh_minutes, 12);
+    assert_eq!(reloaded.extra["customLegacyField"]["keep"], 42);
+
+    // Future schema must be refused without overwriting!
+    let future = r#"{"schemaVersion":999,"locale":"zh-CN"}"#;
+    fs::write(paths.settings_path(), future).unwrap();
+    let err = AppSettings::load_checked(&paths).unwrap_err();
+    assert!(matches!(err, SettingsError::FutureSchema(999)));
+    assert!(s.save(&paths).is_err());
+    assert_eq!(fs::read_to_string(paths.settings_path()).unwrap(), future);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_historical_baseline_ledger_preserves_exact_total() {
+    let dir = temp_dir("ledger");
+    let paths = AppPaths::for_data_dir(dir.clone());
+    let index = json!({
+        "schemaVersion": 9,
+        "historicalBaselineTokens": 1_000_000_000_000i64,
+        "historicalBaselineAt": "2026-10-01T00:00:00Z",
+        "files": [
+            {
+                "key": "abc",
+                "length": 100,
+                "lastWriteTimeUtcTicks": 639273297436002704i64,
+                "hasTokenData": true,
+                "totalTokens": 5000,
+                "lastTotalTokens": 5000,
+                "baselineTokens": 3000,
+                "accountingVersion": 2
+            }
+        ],
+        "conversationHistory": []
+    });
+    fs::write(paths.codex_ledger_path(), serde_json::to_vec(&index).unwrap()).unwrap();
+    let ledger = UnifiedTokenLedger::new(paths);
+    // Exact formula: 1_000_000_000_000 + (5000 - 3000) = 1_000_000_002_000
+    assert_eq!(ledger.summary().codex_total, 1_000_000_002_000);
+    assert_eq!(ledger.summary().all_time_total, 1_000_000_002_000);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dpapi_and_cockpit_aes_gcm_round_trip() {
+    let secret = b"synthetic-test-secret-payload";
+    let enc = dpapi_protect(secret).unwrap();
+    assert_ne!(enc, secret);
+    let dec = dpapi_unprotect(&enc).unwrap();
+    assert_eq!(dec, secret);
+
+    let key_bytes = [7u8; 32];
+    let nonce_bytes = [3u8; 12];
+    let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key_bytes));
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), br#"{"account_id":"u1","email":"a@b.test"}"#.as_ref())
+        .unwrap();
+    let env = json!({
+        "version": 1,
+        "algorithm": "AES-256-GCM",
+        "nonce": base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+        "ciphertext": base64::engine::general_purpose::STANDARD.encode(ct),
+    });
+    let out = decrypt_cockpit_envelope(&key_bytes, &env).unwrap();
+    assert_eq!(out["account_id"], "u1");
+}
+
+#[test]
+fn agy_single_step_turn_computes_nonzero_elapsed_and_speed() {
+    let dir = temp_dir("agy");
+    let mut paths = AppPaths::for_data_dir(dir.join("data"));
+    paths.agy_dir = dir.join("agy");
+    paths.codex_home = dir.join("codex-empty");
+    paths.cockpit_dir = dir.join("cockpit-empty");
+    paths.claude_dir = dir.join("claude-empty");
+    paths.grok_dir = dir.join("grok-empty");
+    paths.bridge_registry = dir.join("missing.json");
+
+    let log_dir = paths.agy_dir.join("brain").join("conv-1").join(".system_generated").join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let now = Utc::now();
+    let start = (now - ChronoDuration::seconds(10)).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let content = format!(
+        "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"{start}\",\"content\":\"hello\"}}\n\
+         {{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{start}\",\"model\":\"gemini-4-neon\",\"input_tokens\":1000,\"cache_read_tokens\":800,\"output_tokens\":1000,\"tool_calls\":[]}}\n"
+    );
+    fs::write(log_dir.join("transcript.jsonl"), content).unwrap();
+
+    let mut scanner = UnifiedConversationScanner::new();
+    let snap = scanner.refresh(&paths, now);
+    assert_eq!(snap.turns.len(), 1);
+    let turn = &snap.turns[0];
+    assert!(turn.completed);
+    assert!(turn.elapsed_seconds >= 5.0, "expected ~10s elapsed, got {}", turn.elapsed_seconds);
+    assert!(turn.last_response_tok_s.is_some());
+    assert!(turn.turn_avg_tok_s.is_some());
+    assert!(snap.live_rate.total_tok_s.unwrap_or(0.0) > 20.0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_provider_window_shares_sum_to_total_and_100_percent() {
+    let now = Utc::now();
+    let samples = vec![
+        ResponseSample {
+            provider_id: PROVIDER_CODEX.into(),
+            session_id: "c1".into(),
+            turn_id: Some("t1".into()),
+            model: Some("gpt-6.3".into()),
+            start: now - ChronoDuration::seconds(20),
+            end: now - ChronoDuration::seconds(10),
+            output_tokens: 900,
+        },
+        ResponseSample {
+            provider_id: PROVIDER_AGY.into(),
+            session_id: "a1".into(),
+            turn_id: Some("t1".into()),
+            model: Some("gemini-4".into()),
+            start: now - ChronoDuration::seconds(15),
+            end: now - ChronoDuration::seconds(5),
+            output_tokens: 300,
+        },
+    ];
+    let rate = compute_live_rate(&samples, &[], now);
+    let total = rate.total_tok_s.unwrap();
+    // (900 + 300) / 30s = 40.0 tok/s
+    assert!((total - 40.0).abs() < 0.05);
+    assert_eq!(rate.providers.len(), 2);
+    assert!((rate.providers[0].share_percent - 75.0).abs() < 0.1);
+    assert!((rate.providers[1].share_percent - 25.0).abs() < 0.1);
+    assert_eq!(rate.sparkline_60s.len(), 60);
+}
+
+#[test]
+fn codex_accounts_dpapi_import_and_remove_workflow() {
+    let dir = temp_dir("codex-acc");
+    let paths = AppPaths::for_data_dir(dir.join("data"));
+    let backup = dir.join("acc.json");
+    fs::write(
+        &backup,
+        r#"[{"account_id":"acct-1","email":"dev@example.test","access_token":"tok1","refresh_token":"ref1","plan_type":"pro"}]"#,
+    )
+    .unwrap();
+    let f = vec![backup.to_string_lossy().to_string()];
+    let sel = codex_account_selector("acct-1");
+
+    let prev = manage_codex_accounts(&paths, "preview", &f, &[], false, 0, false).unwrap();
+    assert_eq!(prev.total, 1);
+    assert_eq!(prev.accounts[0].id, sel);
+    assert!(!paths.codex_imports_path().exists());
+
+    let imp = manage_codex_accounts(&paths, "import", &f, std::slice::from_ref(&sel), false, 0, false).unwrap();
+    assert_eq!(imp.changed, 1);
+    assert!(paths.codex_imports_path().exists());
+
+    let rem = manage_codex_accounts(&paths, "remove", &[], std::slice::from_ref(&sel), false, 0, false).unwrap();
+    assert_eq!(rem.changed, 1);
+    assert!(!paths.codex_imports_path().exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn named_pipe_rpc_round_trip() {
+    let pipe = format!(r"\\.\pipe\ZGSTokenBar.test.{}", uuid::Uuid::new_v4().simple());
+    spawn_pipe_server(pipe.clone(), |req| async move {
+        ApiResponseEnvelope::ok(req.request_id, json!({"echo": req.method}))
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let resp = invoke_pipe(
+        &pipe,
+        &ApiRequestEnvelope {
+            schema_version: 1,
+            request_id: "r1".into(),
+            method: "host.describe".into(),
+            params: None,
+        },
+        Duration::from_secs(3),
+    )
+    .await;
+    assert!(resp.ok);
+    assert_eq!(resp.result.unwrap()["echo"], "host.describe");
+}

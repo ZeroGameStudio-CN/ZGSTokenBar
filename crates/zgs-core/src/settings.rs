@@ -1,0 +1,511 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::paths::{AppPaths, atomic_write_locked};
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+
+pub const MODULE_SYSTEM_METRICS: &str = "zgstokenbar.metrics.system";
+pub const MODULE_CLAUDE: &str = "zgstokenbar.provider.claude";
+pub const MODULE_CODEX: &str = "zgstokenbar.provider.codex";
+pub const MODULE_CODEX_LOCAL: &str = "zgstokenbar.usage.codex-local";
+pub const MODULE_ROUTER: &str = "zgstokenbar.monitor.router";
+pub const MODULE_DEEPSEEK: &str = "zgstokenbar.provider.ai-gateway";
+
+pub const PROVIDER_CODEX: &str = "codex";
+pub const PROVIDER_AGY: &str = "agy";
+pub const PROVIDER_GROK: &str = "grok";
+pub const PROVIDER_CLAUDE: &str = "claude";
+
+pub const ALL_MODULES: &[(&str, &str, bool, bool)] = &[
+    (MODULE_SYSTEM_METRICS, "System Metrics", true, false),
+    (MODULE_CLAUDE, "Claude", true, false),
+    (MODULE_CODEX, "Codex", true, false),
+    (MODULE_CODEX_LOCAL, "Codex Local Usage", true, false),
+    (MODULE_ROUTER, "Router", false, false),
+    (MODULE_DEEPSEEK, "DeepSeek Harness", false, false),
+];
+
+pub const DEFAULT_DOCK_BLOCK_ORDER: &[&str] = &["accounts", "router", "system", "rate"];
+pub const CODEX_TIERS: &[&str] = &["free", "plus", "pro", "other"];
+pub const AGY_TIERS: &[&str] = &["free", "pro", "ultra", "other"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleStatus {
+    pub id: String,
+    pub display_name: String,
+    pub enabled: bool,
+    pub default_enabled: bool,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum SettingsError {
+    FutureSchema(i32),
+    Io(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for SettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FutureSchema(v) => write!(f, "Unsupported future settings schema version {v}."),
+            Self::Io(m) => write!(f, "Settings I/O error: {m}"),
+            Self::Invalid(m) => write!(f, "Invalid settings: {m}"),
+        }
+    }
+}
+
+fn de_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn default_schema_version() -> i32 {
+    CURRENT_SCHEMA_VERSION
+}
+fn default_enabled_providers() -> Vec<String> {
+    vec!["claude".to_string(), "codex".to_string()]
+}
+fn default_true() -> bool {
+    true
+}
+fn default_refresh_minutes() -> i32 {
+    5
+}
+fn default_max_rings() -> i32 {
+    6
+}
+fn default_breakdown_period() -> String {
+    "week".to_string()
+}
+fn default_activity_grain() -> String {
+    "daily".to_string()
+}
+fn default_router_scope() -> String {
+    "today".to_string()
+}
+fn default_locale() -> String {
+    "zh-CN".to_string()
+}
+fn default_palette() -> String {
+    "graphite".to_string()
+}
+fn default_ring_mode() -> String {
+    "smart".to_string()
+}
+fn default_agy_group() -> String {
+    "gemini".to_string()
+}
+
+/// Full backwards-compatible representation of `%APPDATA%\ZGSTokenBar\settings.json`.
+/// Unknown or legacy fields are preserved verbatim via `#[serde(flatten)]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: i32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub plugin_enabled: BTreeMap<String, bool>,
+    #[serde(default = "default_enabled_providers", deserialize_with = "de_null_default")]
+    pub enabled_providers: Vec<String>,
+    #[serde(default = "default_refresh_minutes")]
+    pub refresh_minutes: i32,
+    #[serde(default)]
+    pub auto_refresh_claude_oauth: bool,
+    #[serde(default)]
+    pub open_at_login: bool,
+    #[serde(default = "default_true")]
+    pub enable_alerts: bool,
+    #[serde(default = "default_true")]
+    pub use_taskbar_rings: bool,
+    #[serde(default = "default_max_rings")]
+    pub glass_dock_max_rings: i32,
+    #[serde(default = "default_true")]
+    pub taskbar_docked: bool,
+    #[serde(default = "default_true")]
+    pub enable_animations: bool,
+    #[serde(default = "default_true")]
+    pub embed_in_taskbar: bool,
+    #[serde(default)]
+    pub enable_ai_gateway_balance: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dock_block_order: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub usage_provider_order: Vec<String>,
+    #[serde(default = "default_breakdown_period", deserialize_with = "de_null_default")]
+    pub usage_breakdown_period: String,
+    #[serde(default = "default_activity_grain", deserialize_with = "de_null_default")]
+    pub usage_activity_grain: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub usage_selected_provider: String,
+    #[serde(default)]
+    pub usage_board_light_theme: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub usage_board_collapsed_ledgers: Vec<String>,
+    #[serde(default = "default_router_scope", deserialize_with = "de_null_default")]
+    pub router_history_scope: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hidden_dock_items: Vec<String>,
+    #[serde(default)]
+    pub codex_dock_visible_tiers: Option<Vec<String>>,
+    #[serde(default)]
+    pub antigravity_dock_visible_tiers: Option<Vec<String>>,
+    #[serde(default)]
+    pub glass_dock_expanded: bool,
+    #[serde(default = "default_palette", deserialize_with = "de_null_default")]
+    pub background_palette: String,
+    #[serde(default = "default_agy_group", deserialize_with = "de_null_default")]
+    pub antigravity_primary_group: String,
+    #[serde(default = "default_ring_mode", deserialize_with = "de_null_default")]
+    pub dock_ring_window_mode: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dock_ring_provider_window_modes: BTreeMap<String, String>,
+    #[serde(default = "default_locale", deserialize_with = "de_null_default")]
+    pub locale: String,
+    #[serde(default)]
+    pub window_x: Option<i32>,
+    #[serde(default)]
+    pub window_y: Option<i32>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            plugin_enabled: BTreeMap::new(),
+            enabled_providers: default_enabled_providers(),
+            refresh_minutes: 5,
+            auto_refresh_claude_oauth: false,
+            open_at_login: false,
+            enable_alerts: true,
+            use_taskbar_rings: true,
+            glass_dock_max_rings: 6,
+            taskbar_docked: true,
+            enable_animations: true,
+            embed_in_taskbar: true,
+            enable_ai_gateway_balance: false,
+            dock_block_order: DEFAULT_DOCK_BLOCK_ORDER.iter().map(|s| (*s).to_string()).collect(),
+            usage_provider_order: Vec::new(),
+            usage_breakdown_period: "week".to_string(),
+            usage_activity_grain: "daily".to_string(),
+            usage_selected_provider: String::new(),
+            usage_board_light_theme: false,
+            usage_board_collapsed_ledgers: Vec::new(),
+            router_history_scope: "today".to_string(),
+            hidden_dock_items: Vec::new(),
+            codex_dock_visible_tiers: None,
+            antigravity_dock_visible_tiers: None,
+            glass_dock_expanded: false,
+            background_palette: "graphite".to_string(),
+            antigravity_primary_group: "gemini".to_string(),
+            dock_ring_window_mode: "smart".to_string(),
+            dock_ring_provider_window_modes: BTreeMap::new(),
+            locale: "zh-CN".to_string(),
+            window_x: None,
+            window_y: None,
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn load_checked(paths: &AppPaths) -> Result<Self, SettingsError> {
+        let p = paths.settings_path();
+        if !p.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&p).map_err(|e| SettingsError::Io(e.to_string()))?;
+        let raw_val: Value =
+            serde_json::from_str(&raw).map_err(|e| SettingsError::Invalid(e.to_string()))?;
+        if let Some(ver) = raw_val.get("schemaVersion").and_then(|v| v.as_i64()) {
+            if ver > CURRENT_SCHEMA_VERSION as i64 {
+                return Err(SettingsError::FutureSchema(ver as i32));
+            }
+        }
+        let mut s: Self =
+            serde_json::from_value(raw_val).map_err(|e| SettingsError::Invalid(e.to_string()))?;
+        s.normalize();
+        Ok(s)
+    }
+
+    pub fn load_or_default(paths: &AppPaths) -> (Self, bool) {
+        match Self::load_checked(paths) {
+            Ok(s) => (s, false),
+            Err(_) => (Self::default(), paths.settings_path().exists()),
+        }
+    }
+
+    pub fn save(&self, paths: &AppPaths) -> Result<(), SettingsError> {
+        // Never overwrite a future-schema file.
+        if paths.settings_path().exists() {
+            if let Ok(raw) = fs::read_to_string(paths.settings_path()) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v.get("schemaVersion").and_then(|x| x.as_i64()).unwrap_or(0)
+                        > CURRENT_SCHEMA_VERSION as i64
+                    {
+                        return Err(SettingsError::FutureSchema(
+                            v["schemaVersion"].as_i64().unwrap_or(999) as i32,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut cloned = self.clone();
+        cloned.normalize();
+        let bytes = serde_json::to_vec_pretty(&cloned)
+            .map_err(|e| SettingsError::Invalid(e.to_string()))?;
+        atomic_write_locked(&paths.settings_path(), &bytes)
+            .map_err(|e| SettingsError::Io(e.to_string()))
+    }
+
+    pub fn normalize(&mut self) {
+        self.refresh_minutes = self.refresh_minutes.clamp(1, 60);
+        self.usage_breakdown_period = normalize_period(&self.usage_breakdown_period)
+            .unwrap_or("week")
+            .to_string();
+        self.usage_activity_grain = normalize_grain(&self.usage_activity_grain)
+            .unwrap_or("daily")
+            .to_string();
+        self.usage_selected_provider = normalize_selected_provider(&self.usage_selected_provider);
+        self.usage_provider_order = normalize_provider_list(&self.usage_provider_order);
+        self.usage_board_collapsed_ledgers =
+            normalize_provider_list(&self.usage_board_collapsed_ledgers);
+        self.router_history_scope = normalize_router_scope(&self.router_history_scope)
+            .unwrap_or("today")
+            .to_string();
+        if self.dock_block_order.is_empty() {
+            self.dock_block_order = DEFAULT_DOCK_BLOCK_ORDER.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+
+    pub fn is_provider_enabled(&self, name: &str) -> bool {
+        if self.enabled_providers.is_empty() {
+            return true;
+        }
+        self.enabled_providers
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(name))
+    }
+
+    pub fn is_module_enabled(&self, id: &str, default_enabled: bool) -> bool {
+        match id {
+            MODULE_CLAUDE => {
+                self.plugin_enabled_lookup(id, true) && self.is_provider_enabled("claude")
+            }
+            MODULE_CODEX => {
+                self.plugin_enabled_lookup(id, true) && self.is_provider_enabled("codex")
+            }
+            MODULE_CODEX_LOCAL => {
+                self.is_provider_enabled("codex")
+                    && self.plugin_enabled_lookup(id, true)
+            }
+            _ => self.plugin_enabled_lookup(id, default_enabled),
+        }
+    }
+
+    fn plugin_enabled_lookup(&self, id: &str, default_enabled: bool) -> bool {
+        if let Some(v) = self.plugin_enabled.get(id) {
+            return *v;
+        }
+        // Compatibility with legacy "zgs.*" prefix stored in older settings.json.
+        if let Some(suffix) = id.strip_prefix("zgstokenbar.") {
+            let legacy = format!("zgs.{suffix}");
+            if let Some(v) = self.plugin_enabled.get(&legacy) {
+                return *v;
+            }
+        }
+        default_enabled
+    }
+
+    pub fn set_module_enabled(&mut self, id: &str, enabled: bool) -> bool {
+        if !ALL_MODULES.iter().any(|(m, _, _, _)| *m == id) {
+            return false;
+        }
+        let set_prov = |list: &mut Vec<String>, name: &str, on: bool| {
+            list.retain(|x| !x.eq_ignore_ascii_case(name));
+            if on {
+                list.push(name.to_string());
+            }
+        };
+        match id {
+            MODULE_CLAUDE => set_prov(&mut self.enabled_providers, "claude", enabled),
+            MODULE_CODEX => set_prov(&mut self.enabled_providers, "codex", enabled),
+            _ => {}
+        }
+        self.plugin_enabled.insert(id.to_string(), enabled);
+        true
+    }
+
+    pub fn list_modules(&self) -> Vec<ModuleStatus> {
+        ALL_MODULES
+            .iter()
+            .map(|(id, name, def, req)| ModuleStatus {
+                id: (*id).to_string(),
+                display_name: (*name).to_string(),
+                enabled: self.is_module_enabled(id, *def),
+                default_enabled: *def,
+                required: *req,
+            })
+            .collect()
+    }
+
+    pub fn visible_tiers(&self, provider: &str) -> Vec<String> {
+        let (saved, all) = match provider {
+            "antigravity" => (&self.antigravity_dock_visible_tiers, AGY_TIERS),
+            _ => (&self.codex_dock_visible_tiers, CODEX_TIERS),
+        };
+        match saved {
+            Some(list) => list.clone(),
+            None => all.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    pub fn set_visible_tiers(&mut self, provider: &str, tiers: Vec<String>) {
+        match provider {
+            "antigravity" => self.antigravity_dock_visible_tiers = Some(tiers),
+            _ => self.codex_dock_visible_tiers = Some(tiers),
+        }
+    }
+
+    pub fn prefs_json(&self) -> Value {
+        serde_json::json!({
+            "usageBreakdownPeriod": self.usage_breakdown_period,
+            "usageActivityGrain": self.usage_activity_grain,
+            "usageSelectedProvider": self.usage_selected_provider,
+            "usageProviderOrder": self.usage_provider_order,
+            "usageBoardLightTheme": self.usage_board_light_theme,
+            "usageBoardCollapsedLedgers": self.usage_board_collapsed_ledgers,
+            "routerHistoryScope": self.router_history_scope,
+            "refreshMinutes": self.refresh_minutes,
+        })
+    }
+}
+
+pub fn normalize_period(v: &str) -> Option<&'static str> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "today" | "day" => Some("today"),
+        "week" | "wk" | "7d" => Some("week"),
+        "30d" | "thirtydays" | "month" => Some("30d"),
+        "all" | "alltime" | "total" => Some("all"),
+        _ => None,
+    }
+}
+
+pub fn normalize_grain(v: &str) -> Option<&'static str> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "daily" | "day" => Some("daily"),
+        "weekly" | "week" => Some("weekly"),
+        _ => None,
+    }
+}
+
+pub fn normalize_router_scope(v: &str) -> Option<&'static str> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "today" => Some("today"),
+        "all" => Some("all"),
+        _ => None,
+    }
+}
+
+pub fn normalize_provider_token(v: &str) -> Option<&'static str> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "codex" | "openai" => Some(PROVIDER_CODEX),
+        "agy" | "antigravity" | "gemini" => Some(PROVIDER_AGY),
+        "grok" | "xai" => Some(PROVIDER_GROK),
+        "claude" | "anthropic" => Some(PROVIDER_CLAUDE),
+        _ => None,
+    }
+}
+
+pub fn normalize_selected_provider(v: &str) -> String {
+    let t = v.trim().to_ascii_lowercase();
+    if t.is_empty() || t == "all" || t == "none" {
+        return String::new();
+    }
+    normalize_provider_token(&t).unwrap_or("").to_string()
+}
+
+pub fn normalize_provider_list(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(norm) = normalize_provider_token(item) {
+            if !out.iter().any(|x| x == norm) {
+                out.push(norm.to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_tiers(provider: &str, raw: &str) -> Result<Vec<String>, String> {
+    let allowed = if provider == "antigravity" { AGY_TIERS } else { CODEX_TIERS };
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed == "all" {
+        return Ok(allowed.iter().map(|s| (*s).to_string()).collect());
+    }
+    if trimmed == "none" || trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if !allowed.contains(&p) {
+            return Err(format!("Unsupported tier '{p}' for {provider}."));
+        }
+        if !out.iter().any(|x| x == p) {
+            out.push(p.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Apply or remove Windows CurrentUser Run registry entry for open-at-login.
+pub fn apply_startup_registration(enabled: bool, exe_path: &Path) {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
+        RegOpenKeyExW, RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+        .encode_utf16()
+        .collect();
+    let name: Vec<u16> = "ZGSTokenBar\0".encode_utf16().collect();
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return;
+        }
+        if enabled {
+            let value = format!("\"{}\"", exe_path.display());
+            let wide: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            let _ = RegSetValueExW(hkey, PCWSTR(name.as_ptr()), Some(0), REG_SZ, Some(bytes));
+        } else {
+            let _ = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
+        }
+        let _ = RegCloseKey(hkey);
+    }
+}

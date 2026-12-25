@@ -1,6 +1,7 @@
 node_modules/
 dist/
 release/
+target/
 artifacts/taskbar-mini/
 native/**/bin/
 native/**/obj/
@@ -13,19 +14,20 @@ assets/icon-128.png
 assets/icon-256.png
 *.log
 *.html
+!crates/zgs-app/src/ui/*.html
 gitleaks-report*.json
 privacy-scan*.json
 .DS_Store
 Thumbs.db
 
-# 로컬 협업 문서 (Claude + 정욱)
+# Local collaboration docs
 AGENTS.md
 !/AGENTS.md
 CLAUDE.md
 RELEASE.md
 TODO.md
 
-# 로컬 AI/브라우저 도구 설정 (커밋 제외)
+# Local AI/browser tool configs
 .claude/settings.local.json
 .codex/
 .playwright-mcp/

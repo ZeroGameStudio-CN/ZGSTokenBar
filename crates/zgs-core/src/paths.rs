@@ -1,0 +1,343 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
+
+/// .NET DateTime ticks at Unix epoch (1970-01-01T00:00:00Z).
+pub const DOTNET_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+pub const TICKS_PER_SECOND: i64 = 10_000_000;
+pub const TICKS_PER_NANOSECOND_DIV: i64 = 100;
+
+pub fn datetime_to_dotnet_ticks(dt: DateTime<Utc>) -> i64 {
+    DOTNET_EPOCH_TICKS
+        .saturating_add(dt.timestamp().saturating_mul(TICKS_PER_SECOND))
+        .saturating_add((dt.timestamp_subsec_nanos() as i64) / TICKS_PER_NANOSECOND_DIV)
+}
+
+pub fn system_time_to_dotnet_ticks(st: std::time::SystemTime) -> i64 {
+    let dt: DateTime<Utc> = st.into();
+    datetime_to_dotnet_ticks(dt)
+}
+
+pub fn dotnet_ticks_to_datetime(ticks: i64) -> Option<DateTime<Utc>> {
+    let since_unix = ticks.checked_sub(DOTNET_EPOCH_TICKS)?;
+    let secs = since_unix.div_euclid(TICKS_PER_SECOND);
+    let nanos = (since_unix.rem_euclid(TICKS_PER_SECOND) as u32) * 100;
+    DateTime::from_timestamp(secs, nanos)
+}
+
+pub fn sha256_hex(input: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input);
+    hex::encode(hasher.finalize())
+}
+
+pub fn user_home() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn appdata_roaming() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home().join("AppData").join("Roaming"))
+}
+
+pub fn appdata_local() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home().join("AppData").join("Local"))
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub data_dir: PathBuf,
+    pub isolated_data_root: bool,
+    pub cockpit_dir: PathBuf,
+    pub codex_home: PathBuf,
+    pub agy_dir: PathBuf,
+    pub claude_dir: PathBuf,
+    pub grok_dir: PathBuf,
+    pub bridge_registry: PathBuf,
+}
+
+impl AppPaths {
+    pub fn resolve() -> Self {
+        let default_data = appdata_roaming().join("ZGSTokenBar");
+        let (data_dir, isolated_data_root) = match std::env::var("ZGSTOKENBAR_DATA_DIRECTORY") {
+            Ok(v) if !v.trim().is_empty() => {
+                let p = PathBuf::from(v.trim());
+                let same = normalize_cmp(&p) == normalize_cmp(&default_data);
+                (p, !same)
+            }
+            _ => (default_data, false),
+        };
+        let home = user_home();
+        let cockpit_dir = env_path("COCKPIT_TOOLS_DATA_DIR")
+            .unwrap_or_else(|| home.join(".antigravity_cockpit"));
+        let codex_home = env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
+        let agy_dir = env_path("ANTIGRAVITY_DATA_DIR")
+            .unwrap_or_else(|| home.join(".gemini").join("antigravity"));
+        let claude_dir = env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
+        let grok_dir = env_path("GROK_HOME").unwrap_or_else(|| home.join(".grok"));
+        let bridge_registry = appdata_local()
+            .join("ZGS")
+            .join("codex-home-bridge")
+            .join("instances.json");
+        Self {
+            data_dir,
+            isolated_data_root,
+            cockpit_dir,
+            codex_home,
+            agy_dir,
+            claude_dir,
+            grok_dir,
+            bridge_registry,
+        }
+    }
+
+    pub fn for_data_dir(data_dir: PathBuf) -> Self {
+        let mut p = Self::resolve();
+        p.data_dir = data_dir;
+        p.isolated_data_root = true;
+        p
+    }
+
+    pub fn settings_path(&self) -> PathBuf {
+        self.data_dir.join("settings.json")
+    }
+
+    pub fn codex_ledger_path(&self) -> PathBuf {
+        self.data_dir.join("codex-token-usage-index.json")
+    }
+
+    pub fn external_ledger_path(&self) -> PathBuf {
+        self.data_dir.join("provider-token-ledger-v1.json")
+    }
+
+    pub fn quota_cache_path(&self) -> PathBuf {
+        self.data_dir.join("quota-cache.json")
+    }
+
+    pub fn quota_rate_history_path(&self) -> PathBuf {
+        self.data_dir.join("quota-rate-history.json")
+    }
+
+    pub fn network_history_path(&self) -> PathBuf {
+        self.data_dir.join("network-traffic-history.json")
+    }
+
+    pub fn codex_imports_path(&self) -> PathBuf {
+        self.data_dir.join("codex-imports.v1.dpapi")
+    }
+
+    pub fn cockpit_accounts_path(&self) -> PathBuf {
+        self.data_dir.join("cockpit-accounts.json")
+    }
+
+    /// Discover all active Codex homes: default + bridge instances + Cockpit instances.
+    pub fn discover_codex_homes(&self) -> Vec<PathBuf> {
+        let mut homes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push = |p: PathBuf| {
+            let key = normalize_cmp(&p);
+            if !key.is_empty() && seen.insert(key) {
+                homes.push(p);
+            }
+        };
+        push(self.codex_home.clone());
+        if let Ok(raw) = fs::read_to_string(&self.bridge_registry) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(arr) = val.get("instances").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(h) = item.get("codexHome").and_then(|v| v.as_str()) {
+                            if !h.trim().is_empty() {
+                                push(PathBuf::from(h.trim()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cockpit_instances = self.cockpit_dir.join("codex_instances.json");
+        if let Ok(raw) = fs::read_to_string(&cockpit_instances) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(arr) = val.get("instances").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        for key in ["user_data_dir", "userDataDir", "codexHome", "codex_home"] {
+                            if let Some(h) = item.get(key).and_then(|v| v.as_str()) {
+                                if !h.trim().is_empty() {
+                                    push(PathBuf::from(h.trim()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        homes
+    }
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn normalize_cmp(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    s.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+/// Cross-process lock file matching existing `.wmt.lock` convention.
+pub struct FileLock {
+    _file: File,
+}
+
+impl FileLock {
+    pub fn acquire(target: &Path, timeout: Duration) -> io::Result<Self> {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file_name = target
+            .file_name()
+            .map(|n| format!(".{}.wmt.lock", n.to_string_lossy()))
+            .unwrap_or_else(|| ".lock.wmt.lock".to_string());
+        let lock_path = target.with_file_name(file_name);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            {
+                Ok(file) => {
+                    if try_lock_exclusive(&file) {
+                        return Ok(Self { _file: file });
+                    }
+                }
+                Err(_) => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("Timed out acquiring lock for {}", target.display()),
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn try_lock_exclusive(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows::Win32::System::IO::OVERLAPPED;
+
+    let handle = HANDLE(file.as_raw_handle());
+    let mut overlapped = OVERLAPPED::default();
+    unsafe {
+        LockFileEx(
+            handle,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            Some(0),
+            1,
+            0,
+            &mut overlapped,
+        )
+        .is_ok()
+    }
+}
+
+/// Atomically write bytes to `path` while holding its cross-process lock.
+pub fn atomic_write_locked(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let _lock = FileLock::acquire(path, Duration::from_secs(5))?;
+    atomic_write_unlocked(path, bytes)
+}
+
+/// Atomically write bytes to `path` assuming caller already holds lock (or single writer).
+pub fn atomic_write_unlocked(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let mut f = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    if let Err(err) = replace_file(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    use windows::core::PCWSTR;
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .map_err(|e| io::Error::from_raw_os_error(e.code().0))
+    }
+}
+
+pub fn mask_email(email: &str) -> String {
+    let trimmed = email.trim();
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return trimmed.to_string();
+    };
+    let chars: Vec<char> = local.chars().collect();
+    let masked_local = match chars.len() {
+        0 => "***".to_string(),
+        1 => format!("{}***", chars[0]),
+        2 => format!("{}***", chars[0]),
+        _ => format!("{}***{}", chars[0], chars[chars.len() - 1]),
+    };
+    format!("{masked_local}@{domain}")
+}
+
+pub fn hash_usage_identity(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(sha256_hex(trimmed.to_ascii_lowercase().as_bytes())[..16].to_string())
+}
+
+pub fn codex_account_selector(account_id: &str) -> String {
+    let h = sha256_hex(format!("interactive:{account_id}").as_bytes());
+    format!("codex.{}", &h[..10])
+}
+
+pub fn stable_card_key(seed: &str) -> String {
+    let h = sha256_hex(seed.as_bytes());
+    format!("codex.{}", &h[..10])
+}

@@ -9,7 +9,6 @@ import { pathToFileURL } from 'node:url';
 import {
   acquireCacheLock,
   parseGateOptions,
-  secondarySuites,
   resolveReuseCacheDir,
 } from './graduation-gate.mjs';
 
@@ -65,22 +64,13 @@ test('parseGateOptions enforces strict capture flag precedence and valid mode co
   assert.equal(packageAndFull.exitCode, 2);
 });
 
-test('combined and split gates cover the secondary UI suites once, with full captures for signing', () => {
-  const jobs = mode => secondarySuites(parseGateOptions(['--mode=' + mode], {}), 'captures');
-  const combined = jobs('all');
-  assert.deepEqual(combined.map(([flag]) => flag), [
-    '--settings-layout-regressions', '--native-window-lifecycle', '--taskbar-mini-captures',
-  ]);
-  assert.deepEqual(jobs('tests'), combined);
-  assert.deepEqual(jobs('package'), []);
-  assert.deepEqual(combined.at(-1).slice(1), ['captures', '--smoke']);
-  const signed = parseGateOptions([], { ZTB_REQUIRE_SIGNATURE: '1' });
-  assert.deepEqual(secondarySuites(signed, 'captures').at(-1), ['--taskbar-mini-captures', 'captures']);
-});
-
-test('the solution stays consolidated to 4 csproj files with provider fixtures in Tests', () => {
-  assert.match(fs.readFileSync('tests/ZGSTokenBar.Tests/Program.cs', 'utf8'), /UsageProviderFixtureTests\.Run\(/);
-  assert.equal(fs.existsSync('tests/ZGSTokenBar.ProviderTests'), false);
+test('the workspace stays consolidated to 3 Rust crates', () => {
+  const rootCargo = fs.readFileSync('Cargo.toml', 'utf8');
+  assert.match(rootCargo, /"crates\/zgs-core"/);
+  assert.match(rootCargo, /"crates\/zgs-cli"/);
+  assert.match(rootCargo, /"crates\/zgs-app"/);
+  assert.equal(fs.existsSync('Directory.Build.props'), false);
+  assert.equal(fs.existsSync('src'), false);
 });
 
 test('graduation-gate CLI fails closed with exit code 2 on conflicting capture flags', () => {
@@ -128,12 +118,10 @@ test('acquireCacheLock rejects concurrent active locks and recovers stale locks'
     }
     assert.equal(fs.existsSync(first.lockPath), false);
 
-    // Re-acquisition succeeds cleanly after release.
     const second = acquireCacheLock(cacheDir, { repoRoot: tempRoot });
     second.release();
     assert.equal(fs.existsSync(second.lockPath), false);
 
-    // A stale lock left by a dead PID is reclaimed automatically.
     const staleLockPath = path.join(cacheDir, 'cache.lock');
     fs.writeFileSync(staleLockPath, JSON.stringify({
       pid: 99999999,
@@ -154,7 +142,6 @@ test('acquireCacheLock rejects concurrent active locks and recovers stale locks'
     }
     assert.equal(fs.existsSync(staleLockPath), false);
 
-    // Corrupt / empty / invalid-PID (0 or negative) locks fail closed without auto-deletion.
     for (const badPayload of [
       '',
       JSON.stringify({ pid: 0, token: 'zero-pid', repoRoot: tempRoot }),
@@ -169,7 +156,6 @@ test('acquireCacheLock rejects concurrent active locks and recovers stale locks'
       fs.unlinkSync(staleLockPath);
     }
 
-    // release() never deletes an unparseable or replaced lock file it does not own.
     const guarded = acquireCacheLock(cacheDir, { repoRoot: tempRoot });
     fs.writeFileSync(guarded.lockPath, '{corrupt', 'utf8');
     guarded.release();
@@ -260,7 +246,6 @@ test('two concurrent processes synchronized after reading the same stale token a
         child.stderr.on('data', chunk => { stderr += chunk.toString(); });
         child.on('error', rejectChild);
         child.on('close', code => {
-          // Once the losing contender exits (or either side fails), allow the winner to release its lock.
           if (code !== 0 && !fs.existsSync(releaseFlag)) {
             fs.writeFileSync(releaseFlag, `contender-${workerId}-exited-${code}`, 'utf8');
           }
@@ -268,7 +253,6 @@ test('two concurrent processes synchronized after reading the same stale token a
         });
       });
       const results = await Promise.all([runChild('A'), runChild('B')]);
-      // Confirm BOTH processes genuinely read the same stale token before entering reclaim!
       assert.equal(fs.readFileSync(path.join(barrierDir, 'seen-A'), 'utf8'), staleToken);
       assert.equal(fs.readFileSync(path.join(barrierDir, 'seen-B'), 'utf8'), staleToken);
       const winners = results.filter(r => r.code === 0 && r.stdout === 'ACQUIRED');
@@ -315,7 +299,7 @@ test('next process safely takes over when a previous reclaimer is SIGKILLed whil
       });
     `;
 
-    const crashed = await new Promise((resolveChild, rejectChild) => {
+    await new Promise((resolveChild, rejectChild) => {
       const child = spawn(
         process.execPath,
         ['--input-type=module', '-e', crashScript, cacheDir, tempRoot, recordPath],
@@ -329,7 +313,6 @@ test('next process safely takes over when a previous reclaimer is SIGKILLed whil
     assert.equal(fs.existsSync(lockPath), true, 'stale cache.lock must remain after reclaimer SIGKILL');
     assert.equal(fs.existsSync(recordedReclaimPath), true, 'orphaned reclaim guard must remain after reclaimer SIGKILL');
 
-    // The very next process must safely take over the dead reclaim guard and acquire cache.lock cleanly.
     const nextHandle = acquireCacheLock(cacheDir, { repoRoot: tempRoot });
     try {
       const meta = JSON.parse(fs.readFileSync(nextHandle.lockPath, 'utf8'));

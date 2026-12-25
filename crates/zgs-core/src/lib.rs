@@ -1,0 +1,12 @@
+pub mod dpapi;
+pub mod ipc;
+pub mod ledger;
+pub mod paths;
+pub mod providers;
+pub mod rate;
+pub mod router;
+pub mod scanner;
+pub mod settings;
+pub mod sysmetrics;
+
+pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");

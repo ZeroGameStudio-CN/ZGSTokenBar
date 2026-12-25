@@ -2,29 +2,26 @@
   "name": "zgstokenbar",
   "version": "3.0.0",
   "private": true,
-  "description": "Native Windows quota bar for Claude and Codex",
+  "description": "Native Windows Rust + Direct2D + WebView2 quota & token bar",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "build": "dotnet build src/ZGSTokenBar.App/ZGSTokenBar.App.csproj -c Release",
-    "test": "node --test \"scripts/*.test.mjs\" && dotnet run --project tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj -c Release",
-    "test:fast": "node scripts/graduation-static-checks.mjs && dotnet run --project tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj -c Release -- --fast-logic",
-    "test:router": "dotnet run --project tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj -c Release -- --router-module",
-    "captures": "dotnet run --project tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj -c Release -- --taskbar-mini-captures",
-    "settings-captures": "dotnet run --project tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj -c Release -- --settings-captures docs/specs/assets/native-settings-panel",
-    "cli": "dotnet run --project tools/ZGSTokenBar.Cli/ZGSTokenBar.Cli.csproj -c Release --",
+    "build": "cargo build --release --workspace",
+    "test": "node --test \"scripts/*.test.mjs\" && cargo test --workspace",
+    "test:fast": "node scripts/graduation-static-checks.mjs && cargo test -p zgs-core",
+    "cli": "cargo run --release -p zgs-cli --",
     "dist": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-native-portable.ps1",
     "verify": "node scripts/graduation-gate.mjs",
     "verify:fast": "node scripts/graduation-gate.mjs --mode=tests --reuse-cache",
-    "verify:full-captures": "node scripts/graduation-gate.mjs --full-captures",
     "audit:security": "npm audit --audit-level=high"
   },
   "keywords": [
     "claude",
     "codex",
     "quota",
-    "windows"
+    "windows",
+    "rust"
   ],
   "author": "ZeroGameStudio",
   "license": "MIT",

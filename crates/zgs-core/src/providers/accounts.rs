@@ -1,0 +1,984 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::dpapi::{decrypt_cockpit_envelope, dpapi_protect, dpapi_unprotect, read_cockpit_storage_key};
+use crate::paths::{
+    AppPaths, FileLock, atomic_write_locked, atomic_write_unlocked, codex_account_selector,
+    hash_usage_identity, mask_email, sha256_hex,
+};
+use crate::scanner::parse_ts;
+
+pub const IMPORT_CAPACITY: usize = 64;
+const PAGE_SIZE: usize = 12;
+
+/// Stored inside `codex-imports.v1.dpapi` — PascalCase JSON matches existing .NET `ImportedCodexLogin`!
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ImportedCodexLogin {
+    pub account_id: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub plan: Option<String>,
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub export_fingerprint: Option<String>,
+    #[serde(default)]
+    pub cockpit_linked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexResetReading {
+    pub remaining_percent: f64,
+    pub captured_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAccountWindow {
+    pub label: String,
+    pub used_percent: Option<f64>,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub remaining_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_reset: Option<CodexResetReading>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAccountRow {
+    pub id: String,
+    pub label: String,
+    pub imported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<CodexAccountWindow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodexAccountsResult {
+    pub accounts: Vec<CodexAccountRow>,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    pub skipped: usize,
+    pub changed: usize,
+    pub refresh_requested: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountsError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+pub fn read_imported_codex(paths: &AppPaths) -> Result<BTreeMap<String, ImportedCodexLogin>, AccountsError> {
+    let vault = paths.codex_imports_path();
+    if !vault.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let encrypted = fs::read(&vault).map_err(|e| AccountsError {
+        code: "store_unavailable",
+        message: e.to_string(),
+    })?;
+    let mut plaintext = dpapi_unprotect(&encrypted).map_err(|e| AccountsError {
+        code: "store_unavailable",
+        message: e.to_string(),
+    })?;
+    let rows: Vec<ImportedCodexLogin> = serde_json::from_slice(&plaintext).map_err(|e| AccountsError {
+        code: "store_unavailable",
+        message: e.to_string(),
+    })?;
+    plaintext.fill(0);
+    Ok(rows.into_iter().map(|r| (r.account_id.clone(), r)).collect())
+}
+
+fn write_imported_codex(
+    paths: &AppPaths,
+    rows: &BTreeMap<String, ImportedCodexLogin>,
+) -> Result<(), AccountsError> {
+    let vault = paths.codex_imports_path();
+    if rows.is_empty() {
+        if vault.exists() {
+            let _ = fs::remove_file(&vault);
+        }
+        return Ok(());
+    }
+    let list: Vec<&ImportedCodexLogin> = rows.values().collect();
+    let mut bytes = serde_json::to_vec(&list).map_err(|e| AccountsError {
+        code: "store_failed",
+        message: e.to_string(),
+    })?;
+    let encrypted = dpapi_protect(&bytes).map_err(|e| AccountsError {
+        code: "store_failed",
+        message: e.to_string(),
+    })?;
+    bytes.fill(0);
+    atomic_write_unlocked(&vault, &encrypted).map_err(|e| AccountsError {
+        code: "store_failed",
+        message: e.to_string(),
+    })
+}
+
+fn save_codex_selection(
+    paths: &AppPaths,
+    removed_ids: &[String],
+    added: &[ImportedCodexLogin],
+    upgrade_to_cockpit: bool,
+) -> Result<(usize, BTreeMap<String, ImportedCodexLogin>), AccountsError> {
+    let vault = paths.codex_imports_path();
+    let _lock = FileLock::acquire(&vault, std::time::Duration::from_secs(5)).map_err(|e| AccountsError {
+        code: "store_busy",
+        message: e.to_string(),
+    })?;
+    let mut rows = read_imported_codex(paths)?;
+    let mut changed = 0usize;
+    for rem in removed_ids {
+        if rows.remove(rem).is_some() {
+            changed += 1;
+        }
+    }
+    for login in added {
+        if let Some(prev) = rows.get(&login.account_id) {
+            if login.cockpit_linked {
+                if prev.cockpit_linked {
+                    if prev.email == login.email && prev.plan == login.plan {
+                        continue;
+                    }
+                } else if !upgrade_to_cockpit {
+                    continue;
+                }
+            } else if prev.cockpit_linked {
+                continue;
+            } else if prev == login
+                || (prev.export_fingerprint.is_some()
+                    && prev.export_fingerprint == login.export_fingerprint)
+            {
+                continue;
+            }
+        }
+        rows.insert(login.account_id.clone(), login.clone());
+        changed += 1;
+    }
+    if rows.len() > IMPORT_CAPACITY {
+        return Err(AccountsError {
+            code: "capacity_exceeded",
+            message: "Too many selected accounts.".into(),
+        });
+    }
+    if changed > 0 {
+        write_imported_codex(paths, &rows)?;
+    }
+    Ok((changed, rows))
+}
+
+/// Parse Codex account entries from JSON backup files (array or single object).
+fn parse_backup_files(files: &[String]) -> Result<(Vec<ImportedCodexLogin>, usize), AccountsError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut skipped = 0usize;
+    for f in files {
+        let raw = fs::read_to_string(f).map_err(|_| AccountsError {
+            code: "invalid_file",
+            message: format!("Cannot read import file: {f}"),
+        })?;
+        let val: Value = serde_json::from_str(&raw).map_err(|_| AccountsError {
+            code: "invalid_file",
+            message: format!("Invalid JSON in import file: {f}"),
+        })?;
+        let items: Vec<&Value> = match &val {
+            Value::Array(arr) => arr.iter().collect(),
+            Value::Object(obj) => {
+                if let Some(arr) = obj.get("accounts").and_then(|v| v.as_array()) {
+                    arr.iter().collect()
+                } else {
+                    vec![&val]
+                }
+            }
+            _ => {
+                skipped += 1;
+                continue;
+            }
+        };
+        for item in items {
+            if let Some(login) = parse_codex_login_obj(item, false) {
+                if seen.insert(login.account_id.clone()) {
+                    out.push(login);
+                }
+            } else {
+                skipped += 1;
+            }
+        }
+    }
+    Ok((out, skipped))
+}
+
+fn parse_codex_login_obj(obj: &Value, cockpit_linked: bool) -> Option<ImportedCodexLogin> {
+    let tokens = obj.get("tokens").unwrap_or(obj);
+    let auth_mode = obj
+        .get("auth_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if auth_mode.eq_ignore_ascii_case("apikey") {
+        return None;
+    }
+    let account_id = obj
+        .get("account_id")
+        .or_else(|| tokens.get("account_id"))
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_string();
+    let access_token = tokens
+        .get("access_token")
+        .or_else(|| obj.get("access_token"))
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_string();
+    if account_id.is_empty() || access_token.is_empty() {
+        return None;
+    }
+    let refresh_token = tokens
+        .get("refresh_token")
+        .or_else(|| obj.get("refresh_token"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let email = obj
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let plan = obj
+        .get("plan_type")
+        .or_else(|| obj.get("plan"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let fp = sha256_hex(format!("{account_id}\0{access_token}\0{refresh_token}").as_bytes());
+    Some(ImportedCodexLogin {
+        account_id,
+        email,
+        plan,
+        access_token,
+        refresh_token,
+        client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
+        updated_at: Some(Utc::now()),
+        export_fingerprint: Some(fp),
+        cockpit_linked,
+    })
+}
+
+/// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes).
+pub fn read_cockpit_codex_library(paths: &AppPaths) -> Vec<ImportedCodexLogin> {
+    let index_path = paths.cockpit_dir.join("codex_accounts.json");
+    let accounts_dir = paths.cockpit_dir.join("codex_accounts");
+    let Some(key_bytes) = read_cockpit_storage_key(&paths.cockpit_dir) else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(&index_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("accounts").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in arr {
+        let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let file = accounts_dir.join(format!("{id}.json"));
+        let Ok(enc_raw) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(env) = serde_json::from_str::<Value>(&enc_raw) else {
+            continue;
+        };
+        let Some(dec) = decrypt_cockpit_envelope(&key_bytes, &env) else {
+            continue;
+        };
+        if let Some(login) = parse_codex_login_obj(&dec, true) {
+            if seen.insert(login.account_id.clone()) {
+                out.push(login);
+            }
+        }
+    }
+    out
+}
+
+fn masked_label(login: &ImportedCodexLogin) -> String {
+    login
+        .email
+        .as_deref()
+        .map(mask_email)
+        .unwrap_or_else(|| codex_account_selector(&login.account_id))
+}
+
+fn paginate<T: Clone>(items: &[T], offset: usize) -> (Vec<T>, usize, Option<usize>) {
+    let total = items.len();
+    let slice: Vec<T> = items.iter().skip(offset).take(PAGE_SIZE).cloned().collect();
+    let next = (offset + slice.len() < total).then_some(offset + slice.len());
+    (slice, total, next)
+}
+
+/// Unified Codex accounts operation handler (used by both headless CLI and desktop IPC).
+pub fn manage_codex_accounts(
+    paths: &AppPaths,
+    action: &str,
+    files: &[String],
+    ids: &[String],
+    all: bool,
+    offset: usize,
+    is_desktop: bool,
+) -> Result<CodexAccountsResult, AccountsError> {
+    match action {
+        "list" => {
+            let saved = read_imported_codex(paths)?;
+            let mut rows: Vec<CodexAccountRow> = saved
+                .values()
+                .map(|l| CodexAccountRow {
+                    id: codex_account_selector(&l.account_id),
+                    label: masked_label(l),
+                    imported: true,
+                    active: None,
+                    plan: l.plan.clone(),
+                    status: None,
+                    captured_at: None,
+                    windows: None,
+                    source: Some(if l.cockpit_linked { "cockpit" } else { "file" }.into()),
+                })
+                .collect();
+            rows.sort_by(|a, b| a.id.cmp(&b.id));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(CodexAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped: 0,
+                changed: 0,
+                refresh_requested: false,
+            })
+        }
+        "preview" => {
+            let saved = read_imported_codex(paths).unwrap_or_default();
+            let (candidates, skipped, src_tag) = if !files.is_empty() {
+                let (c, sk) = parse_backup_files(files)?;
+                (c, sk, "file")
+            } else {
+                (read_cockpit_codex_library(paths), 0, "cockpit")
+            };
+            let mut rows: Vec<CodexAccountRow> = candidates
+                .iter()
+                .map(|l| CodexAccountRow {
+                    id: codex_account_selector(&l.account_id),
+                    label: masked_label(l),
+                    imported: saved.contains_key(&l.account_id),
+                    active: None,
+                    plan: l.plan.clone(),
+                    status: None,
+                    captured_at: None,
+                    windows: None,
+                    source: Some(src_tag.into()),
+                })
+                .collect();
+            rows.sort_by(|a, b| a.id.cmp(&b.id));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(CodexAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped,
+                changed: 0,
+                refresh_requested: false,
+            })
+        }
+        "import" | "sync" => {
+            if (!all && ids.is_empty()) || (all && !ids.is_empty()) {
+                return Err(AccountsError {
+                    code: "invalid_arguments",
+                    message: "Specify either --all or one or more --id selectors.".into(),
+                });
+            }
+            let is_sync = action == "sync";
+            let (candidates, skipped) = if is_sync {
+                if !files.is_empty() {
+                    return Err(AccountsError {
+                        code: "invalid_arguments",
+                        message: "sync reads from local Cockpit library, not --file.".into(),
+                    });
+                }
+                (read_cockpit_codex_library(paths), 0)
+            } else {
+                if files.is_empty() {
+                    return Err(AccountsError {
+                        code: "invalid_arguments",
+                        message: "import requires at least one --file.".into(),
+                    });
+                }
+                parse_backup_files(files)?
+            };
+            let by_sel: HashMap<String, ImportedCodexLogin> = candidates
+                .into_iter()
+                .map(|l| (codex_account_selector(&l.account_id), l))
+                .collect();
+            let selected: Vec<ImportedCodexLogin> = if all {
+                by_sel.into_values().collect()
+            } else {
+                let mut vec = Vec::new();
+                for sel in ids {
+                    let Some(found) = by_sel.get(sel) else {
+                        return Err(AccountsError {
+                            code: "account_not_found",
+                            message: format!("Account selector not found: {sel}"),
+                        });
+                    };
+                    vec.push(found.clone());
+                }
+                vec
+            };
+            let (changed, saved) = save_codex_selection(paths, &[], &selected, is_sync)?;
+            let mut rows: Vec<CodexAccountRow> = saved
+                .values()
+                .map(|l| CodexAccountRow {
+                    id: codex_account_selector(&l.account_id),
+                    label: masked_label(l),
+                    imported: true,
+                    active: None,
+                    plan: l.plan.clone(),
+                    status: None,
+                    captured_at: None,
+                    windows: None,
+                    source: Some(if l.cockpit_linked { "cockpit" } else { "file" }.into()),
+                })
+                .collect();
+            rows.sort_by(|a, b| a.id.cmp(&b.id));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(CodexAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped,
+                changed,
+                refresh_requested: is_desktop && changed > 0,
+            })
+        }
+        "remove" => {
+            if all || ids.is_empty() {
+                return Err(AccountsError {
+                    code: "invalid_arguments",
+                    message: "remove requires one or more --id selectors (not --all).".into(),
+                });
+            }
+            let saved_before = read_imported_codex(paths)?;
+            let target_ids: Vec<String> = saved_before
+                .keys()
+                .filter(|aid| {
+                    let sel = codex_account_selector(aid);
+                    ids.iter().any(|x| x == &sel)
+                })
+                .cloned()
+                .collect();
+            let (changed, saved_after) = save_codex_selection(paths, &target_ids, &[], false)?;
+            let mut rows: Vec<CodexAccountRow> = saved_after
+                .values()
+                .map(|l| CodexAccountRow {
+                    id: codex_account_selector(&l.account_id),
+                    label: masked_label(l),
+                    imported: true,
+                    active: None,
+                    plan: l.plan.clone(),
+                    status: None,
+                    captured_at: None,
+                    windows: None,
+                    source: Some(if l.cockpit_linked { "cockpit" } else { "file" }.into()),
+                })
+                .collect();
+            rows.sort_by(|a, b| a.id.cmp(&b.id));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(CodexAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped: 0,
+                changed,
+                refresh_requested: is_desktop && changed > 0,
+            })
+        }
+        "quota" => {
+            let saved = read_imported_codex(paths)?;
+            let cache_val = fs::read_to_string(paths.quota_cache_path())
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            let reset_history = cache_val
+                .as_ref()
+                .and_then(|v| v.get("codexResetHistory"))
+                .and_then(|v| v.as_object());
+            let cached_cards = cache_val
+                .as_ref()
+                .and_then(|v| v.get("cards"))
+                .and_then(|v| v.as_array());
+
+            let mut rows = Vec::new();
+            for login in saved.values() {
+                let sel = codex_account_selector(&login.account_id);
+                let matched = cached_cards.and_then(|cards| {
+                    cards.iter().find(|c| {
+                        c.get("codexAccountSelector")
+                            .or_else(|| c.get("selector"))
+                            .or_else(|| c.get("key"))
+                            .and_then(|v| v.as_str())
+                            == Some(sel.as_str())
+                    })
+                });
+                if let Some(card) = matched {
+                    let active = card.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let cap = parse_ts(card.get("capturedAt"));
+                    let windows: Vec<CodexAccountWindow> = card
+                        .get("windows")
+                        .and_then(|w| w.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|w| {
+                                    let label = w.get("label")?.as_str()?.to_string();
+                                    let used = w.get("usedPercent").and_then(|v| v.as_f64());
+                                    let rem = used.map(|u| (100.0 - u).clamp(0.0, 100.0));
+                                    let resets_at = parse_ts(w.get("resetsAt"));
+                                    let ticks = parse_duration_ticks(w.get("duration"), &label);
+                                    let hist_key = format!("{sel}\0{label}\0{ticks}");
+                                    let prev_reset = reset_history
+                                        .and_then(|h| h.get(&hist_key))
+                                        .and_then(|entry| entry.get("previousReset"))
+                                        .and_then(|pr| {
+                                            Some(CodexResetReading {
+                                                remaining_percent: pr.get("remainingPercent")?.as_f64()?,
+                                                captured_at: parse_ts(pr.get("capturedAt"))?,
+                                            })
+                                        });
+                                    Some(CodexAccountWindow {
+                                        label,
+                                        used_percent: used,
+                                        resets_at,
+                                        remaining_percent: rem,
+                                        previous_reset: prev_reset,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    rows.push(CodexAccountRow {
+                        id: sel,
+                        label: masked_label(login),
+                        imported: true,
+                        active: Some(active),
+                        plan: card
+                            .get("badge")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .or_else(|| login.plan.clone()),
+                        status: Some("observed".into()),
+                        captured_at: cap,
+                        windows: Some(windows),
+                        source: Some(if login.cockpit_linked { "cockpit" } else { "file" }.into()),
+                    });
+                } else {
+                    rows.push(CodexAccountRow {
+                        id: sel,
+                        label: masked_label(login),
+                        imported: true,
+                        active: Some(false),
+                        plan: login.plan.clone(),
+                        status: Some("not_observed".into()),
+                        captured_at: None,
+                        windows: Some(Vec::new()),
+                        source: Some(if login.cockpit_linked { "cockpit" } else { "file" }.into()),
+                    });
+                }
+            }
+            rows.sort_by(|a, b| a.id.cmp(&b.id));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(CodexAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped: 0,
+                changed: 0,
+                refresh_requested: false,
+            })
+        }
+        _ => Err(AccountsError {
+            code: "invalid_arguments",
+            message: format!("Unknown codex-accounts action: {action}"),
+        }),
+    }
+}
+
+fn parse_duration_ticks(dur: Option<&Value>, label: &str) -> i64 {
+    if let Some(s) = dur.and_then(|v| v.as_str()) {
+        // Parse .NET TimeSpan string like "05:00:00" or "7.00:00:00"
+        let (days, rest) = match s.split_once('.') {
+            Some((d, r)) => (d.parse::<i64>().unwrap_or(0), r),
+            None => (0, s),
+        };
+        let parts: Vec<i64> = rest.split(':').filter_map(|p| p.parse().ok()).collect();
+        if parts.len() == 3 {
+            let secs = days * 86_400 + parts[0] * 3600 + parts[1] * 60 + parts[2];
+            return secs * 10_000_000;
+        }
+    }
+    match label {
+        "5h" => 5 * 3600 * 10_000_000,
+        "7d" | "1w" => 7 * 86_400 * 10_000_000,
+        _ => 0,
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// COCKPIT ACCOUNTS ROSTER SYNC (compatible with cockpit-accounts.json)
+// ═══════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CockpitSavedWindow {
+    #[serde(default)]
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub used_percent: Option<f64>,
+    #[serde(default)]
+    pub resets_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub unlimited: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CockpitSavedAccount {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub identity_hash: Option<String>,
+    #[serde(default)]
+    pub name_hash: Option<String>,
+    #[serde(default)]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub quota_status: String,
+    #[serde(default)]
+    pub sampled_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub windows: Vec<CockpitSavedWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CockpitSavedPlatform {
+    pub id: String,
+    #[serde(default)]
+    pub accounts: Vec<CockpitSavedAccount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CockpitSavedAccounts {
+    pub synced_at: DateTime<Utc>,
+    #[serde(default)]
+    pub platforms: Vec<CockpitSavedPlatform>,
+}
+
+pub fn load_cockpit_saved(paths: &AppPaths) -> Option<CockpitSavedAccounts> {
+    let raw = fs::read_to_string(paths.cockpit_accounts_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn list_cockpit_accounts(
+    paths: &AppPaths,
+    platform: Option<&str>,
+    offset: usize,
+) -> Value {
+    let saved = load_cockpit_saved(paths);
+    let now = Utc::now();
+    fn canon(p: &str) -> &str {
+        match p {
+            "antigravity_ide" => "antigravity",
+            "codebuddy_cn_cli" => "codebuddy_cn",
+            other => other,
+        }
+    }
+    let mut platforms_out = Vec::new();
+    let mut rows = Vec::new();
+    if let Some(s) = &saved {
+        for g in &s.platforms {
+            if let Some(filter) = platform {
+                if canon(&g.id) != canon(filter) {
+                    continue;
+                }
+            }
+            let avail = g
+                .accounts
+                .iter()
+                .filter(|a| a.quota_status == "available" && a.sampled_at.is_some_and(|t| (now - t).num_hours() <= 24))
+                .count();
+            platforms_out.push(serde_json::json!({
+                "platform": g.id,
+                "total": g.accounts.len(),
+                "quotaAvailable": avail,
+            }));
+            for acc in &g.accounts {
+                let wins: Vec<Value> = acc
+                    .windows
+                    .iter()
+                    .map(|w| {
+                        serde_json::json!({
+                            "label": w.label,
+                            "remainingPercent": w.used_percent.map(|u| (100.0 - u).clamp(0.0, 100.0)),
+                            "resetsAt": w.resets_at,
+                            "unlimited": w.unlimited,
+                        })
+                    })
+                    .collect();
+                rows.push(serde_json::json!({
+                    "platform": g.id,
+                    "id": acc.id,
+                    "label": acc.label,
+                    "plan": acc.plan,
+                    "quotaStatus": acc.quota_status,
+                    "sampledAt": acc.sampled_at,
+                    "windows": wins,
+                }));
+            }
+        }
+    }
+    let total = rows.len();
+    let page: Vec<Value> = rows.into_iter().skip(offset).take(PAGE_SIZE).collect();
+    let next_offset = (offset + page.len() < total).then_some(offset + page.len());
+    serde_json::json!({
+        "platforms": platforms_out,
+        "accounts": page,
+        "total": total,
+        "syncedAt": saved.as_ref().map(|s| s.synced_at),
+        "nextOffset": next_offset,
+        "added": 0,
+        "removed": 0,
+    })
+}
+
+pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsError> {
+    let exe = find_cockpit_cli().ok_or_else(|| AccountsError {
+        code: "cockpit_cli_unavailable",
+        message: "Cockpit's account CLI is unavailable.".into(),
+    })?;
+    let plats_val = run_cockpit_json(&exe, &["account", "platforms", "--json"])
+        .await
+        .ok_or_else(|| AccountsError {
+            code: "cockpit_cli_unavailable",
+            message: "Cockpit's account CLI failed.".into(),
+        })?;
+    let plat_ids: Vec<String> = plats_val
+        .as_array()
+        .ok_or_else(|| AccountsError {
+            code: "cockpit_invalid_response",
+            message: "Invalid platforms response.".into(),
+        })?
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+
+    let mut groups = Vec::new();
+    for pid in plat_ids {
+        let Some(list_val) = run_cockpit_json(&exe, &["account", "list", &pid, "--json"]).await else {
+            continue;
+        };
+        let mut accs = Vec::new();
+        if let Some(arr) = list_val.as_array() {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(|v| v.as_str()) else { continue };
+                let email = item.get("email").and_then(|v| v.as_str());
+                let name = item.get("name").and_then(|v| v.as_str());
+                let label = email
+                    .filter(|e| e.contains('@'))
+                    .map(mask_email)
+                    .or_else(|| name.map(|s| s.to_string()))
+                    .unwrap_or_else(|| pid.clone());
+                let mut saved_acc = CockpitSavedAccount {
+                    id: id.to_string(),
+                    label,
+                    identity_hash: hash_usage_identity(email),
+                    name_hash: hash_usage_identity(name),
+                    plan: item.get("plan").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    quota_status: "unavailable".into(),
+                    sampled_at: None,
+                    windows: Vec::new(),
+                };
+                if let Some(q) = run_cockpit_json(&exe, &["account", "quota", &pid, id, "--json"]).await {
+                    if let Some(quota) = q.get("quota") {
+                        saved_acc.quota_status = quota
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unavailable")
+                            .to_string();
+                        saved_acc.sampled_at = parse_ts(quota.get("updatedAt"));
+                        if let Some(data) = quota.get("data") {
+                            saved_acc.windows = parse_cockpit_quota_windows(&pid, data);
+                        }
+                    }
+                }
+                accs.push(saved_acc);
+            }
+        }
+        groups.push(CockpitSavedPlatform {
+            id: pid,
+            accounts: accs,
+        });
+    }
+    let next = CockpitSavedAccounts {
+        synced_at: Utc::now(),
+        platforms: groups,
+    };
+    let bytes = serde_json::to_vec(&next).map_err(|e| AccountsError {
+        code: "cockpit_store_failed",
+        message: e.to_string(),
+    })?;
+    atomic_write_locked(&paths.cockpit_accounts_path(), &bytes).map_err(|e| AccountsError {
+        code: "cockpit_store_failed",
+        message: e.to_string(),
+    })?;
+    Ok(list_cockpit_accounts(paths, None, 0))
+}
+
+fn find_cockpit_cli() -> Option<PathBuf> {
+    let local = crate::paths::appdata_local();
+    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    let mut roots = vec![local.clone(), local.join("Programs")];
+    if let Some(p) = pf {
+        roots.push(p);
+    }
+    for root in roots {
+        let p = root.join("Cockpit Tools").join("cockpit-cli-bundled.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+async fn run_cockpit_json(exe: &Path, args: &[&str]) -> Option<Value> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        tokio::process::Command::new(exe)
+            .args(args)
+            .creation_flags(0x0800_0000)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn parse_cockpit_quota_windows(platform: &str, data: &Value) -> Vec<CockpitSavedWindow> {
+    let mut out = Vec::new();
+    match platform {
+        "antigravity" | "antigravity_ide" => {
+            if let Some(models) = data.get("models").and_then(|v| v.as_array()) {
+                for m in models {
+                    let Some(name) = m.get("name").and_then(|v| v.as_str()) else { continue };
+                    let Some(rem) = m.get("percentage").and_then(|v| v.as_f64()) else { continue };
+                    let label = match name {
+                        "gemini-weekly" => "Gemini · 7d".to_string(),
+                        "gemini-5h" => "Gemini · 5h".to_string(),
+                        "3p-weekly" => "Claude/GPT · 7d".to_string(),
+                        "3p-5h" => "Claude/GPT · 5h".to_string(),
+                        _ => m
+                            .get("display_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(name)
+                            .to_string(),
+                    };
+                    out.push(CockpitSavedWindow {
+                        id: label.clone(),
+                        label,
+                        used_percent: Some((100.0 - rem).clamp(0.0, 100.0)),
+                        resets_at: parse_ts(m.get("reset_time")),
+                        unlimited: false,
+                    });
+                }
+            }
+        }
+        "github-copilot" => {
+            if let Some(wins) = data.get("windows").and_then(|v| v.as_object()) {
+                let reset = parse_ts(data.get("resetDate"));
+                for key in ["premium_interactions", "chat", "completions"] {
+                    if let Some(q) = wins.get(key) {
+                        let unlimited = q.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let rem = q.get("remainingPercent").and_then(|v| v.as_f64());
+                        out.push(CockpitSavedWindow {
+                            id: key.into(),
+                            label: key.into(),
+                            used_percent: if unlimited { None } else { rem.map(|r| (100.0 - r).clamp(0.0, 100.0)) },
+                            resets_at: reset,
+                            unlimited,
+                        });
+                    }
+                }
+            }
+        }
+        "grok" => {
+            if let Some(used) = data.get("weeklyLimitPercent").and_then(|v| v.as_f64()) {
+                out.push(CockpitSavedWindow {
+                    id: "credits".into(),
+                    label: "7d".into(),
+                    used_percent: Some(used.clamp(0.0, 100.0)),
+                    resets_at: parse_ts(data.get("periodEnd")),
+                    unlimited: false,
+                });
+            }
+        }
+        "cursor" => {
+            if let Some(used) = data
+                .get("plan")
+                .and_then(|p| p.get("usedPercent"))
+                .and_then(|v| v.as_f64())
+            {
+                out.push(CockpitSavedWindow {
+                    id: "plan".into(),
+                    label: "Plan".into(),
+                    used_percent: Some(used.clamp(0.0, 100.0)),
+                    resets_at: parse_ts(data.get("plan").and_then(|p| p.get("resetDate"))),
+                    unlimited: false,
+                });
+            }
+        }
+        _ => {}
+    }
+    out.truncate(8);
+    out
+}

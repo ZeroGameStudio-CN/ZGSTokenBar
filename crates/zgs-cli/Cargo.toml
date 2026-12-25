@@ -1,0 +1,28 @@
+[package]
+name = "zgs-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zgs-cli"
+path = "src/main.rs"
+
+[dependencies]
+zgs-core = { path = "../zgs-core" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+winresource = "0.1"

@@ -12,21 +12,20 @@ function collectTextFiles(root) {
   return fs.readdirSync(root, { withFileTypes: true }).flatMap(entry => {
     const target = path.join(root, entry.name);
     if (entry.isDirectory()) {
-      if (['bin', 'obj', 'assets'].includes(entry.name)) return [];
+      if (['target', 'bin', 'obj', 'assets', 'node_modules'].includes(entry.name)) return [];
       return collectTextFiles(target);
     }
-    return /\.(cs|csproj|json|manifest|md|mjs|ps1|ya?ml)$/.test(entry.name) ? [target] : [];
+    return /\.(rs|toml|html|css|js|json|manifest|md|mjs|ps1|ya?ml)$/.test(entry.name) ? [target] : [];
   });
 }
 
-const buildPropsSource = fs.readFileSync('Directory.Build.props', 'utf8');
-const productVersion = buildPropsSource.match(/<ZGSTokenBarVersion>([^<]+)<\/ZGSTokenBarVersion>/)?.[1]?.trim();
-if (!productVersion) fail('Directory.Build.props must define ZGSTokenBarVersion');
-const globalConfig = JSON.parse(fs.readFileSync('global.json', 'utf8'));
-if (globalConfig.sdk?.version !== '10.0.115'
-    || globalConfig.sdk?.rollForward !== 'disable'
-    || globalConfig.sdk?.allowPrerelease !== false) {
-  fail('global.json must pin stable .NET SDK 10.0.115 with rollForward disabled');
+const cargoToml = fs.readFileSync('Cargo.toml', 'utf8');
+const productVersion = cargoToml.match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m)?.[1]?.trim();
+if (!productVersion) fail('Cargo.toml must define [workspace.package] version');
+
+const toolchain = fs.readFileSync('rust-toolchain.toml', 'utf8');
+if (!/channel\s*=\s*"stable"/.test(toolchain)) {
+  fail('rust-toolchain.toml must pin stable channel');
 }
 
 const packageConfig = JSON.parse(fs.readFileSync('package.json', 'utf8'));
@@ -35,10 +34,10 @@ if (packageConfig.name !== 'zgstokenbar' || packageConfig.version !== productVer
   fail(`package identity must be zgstokenbar v${productVersion}`);
 }
 if (packageLock.version !== productVersion || packageLock.packages?.['']?.version !== productVersion) {
-  fail('package-lock version must match Directory.Build.props');
+  fail('package-lock version must match Cargo.toml');
 }
 if (packageConfig.dependencies || packageConfig.devDependencies || packageConfig.build) {
-  fail('Electron dependencies and packager configuration must stay removed');
+  fail('Electron/npm dependencies and packager configuration must stay removed');
 }
 for (const script of ['build', 'test', 'dist', 'verify']) {
   if (!packageConfig.scripts?.[script]) fail(`missing ${script} script`);
@@ -57,12 +56,14 @@ for (const scriptPath of [
 }
 
 const requiredPaths = [
-  'Directory.Build.props',
-  'global.json',
-  'src/ZGSTokenBar.App/ZGSTokenBar.App.csproj',
-  'src/ZGSTokenBar.Core/ZGSTokenBar.Core.csproj',
-  'tests/ZGSTokenBar.Tests/ZGSTokenBar.Tests.csproj',
-  'tools/ZGSTokenBar.Cli/ZGSTokenBar.Cli.csproj',
+  'Cargo.toml',
+  'Cargo.lock',
+  'rust-toolchain.toml',
+  'crates/zgs-core/Cargo.toml',
+  'crates/zgs-cli/Cargo.toml',
+  'crates/zgs-app/Cargo.toml',
+  'assets/THIRD_PARTY_NOTICES.md',
+  'assets/app.manifest',
 ];
 for (const requiredPath of requiredPaths) {
   if (!fs.existsSync(requiredPath)) fail(`missing ${requiredPath}`);
@@ -70,47 +71,35 @@ for (const requiredPath of requiredPaths) {
 
 for (const retiredPath of [
   'native',
-  'src/main',
-  'src/renderer',
-  'src/bridge',
+  'src',
+  'tests',
+  'tools',
+  'Directory.Build.props',
+  'global.json',
   'tsconfig.json',
   'tsconfig.renderer.json',
   'EULA.txt',
   'EULA.ko.txt',
-  'tools/ZGSTokenBar.WindowProbe/ZGSTokenBar.WindowProbe.csproj',
 ]) {
-  if (fs.existsSync(retiredPath)) fail(`retired fork path still exists: ${retiredPath}`);
+  if (fs.existsSync(retiredPath)) fail(`retired legacy path still exists: ${retiredPath}`);
 }
 
-const appProject = fs.readFileSync('src/ZGSTokenBar.App/ZGSTokenBar.App.csproj', 'utf8');
-for (const expected of [
-  '<AssemblyName>ZGSTokenBar</AssemblyName>',
-  '<RootNamespace>ZGSTokenBar.App</RootNamespace>',
-  '<Product>ZGSTokenBar</Product>',
-  '<Authors>ZeroGameStudio</Authors>',
-]) {
-  if (!appProject.includes(expected)) fail(`app project is missing ${expected}`);
+const appManifest = fs.readFileSync('crates/zgs-app/Cargo.toml', 'utf8');
+if (!/name\s*=\s*"ZGSTokenBar"/.test(appManifest)) {
+  fail('crates/zgs-app/Cargo.toml must build the ZGSTokenBar binary');
 }
-
-const projectFiles = [
-  ...collectTextFiles('src'),
-  ...collectTextFiles('tests'),
-  ...collectTextFiles('tools'),
-].filter(file => file.endsWith('.csproj'));
-for (const projectFile of projectFiles) {
-  const projectSource = fs.readFileSync(projectFile, 'utf8');
-  if (/<Version>/.test(projectSource)) {
-    fail(`project version must come from Directory.Build.props: ${projectFile}`);
-  }
+const cliManifest = fs.readFileSync('crates/zgs-cli/Cargo.toml', 'utf8');
+if (!/name\s*=\s*"zgs-cli"/.test(cliManifest)) {
+  fail('crates/zgs-cli/Cargo.toml must build the zgs-cli binary');
 }
 
 const activeFiles = [
-  ...collectTextFiles('src'),
-  ...collectTextFiles('tests'),
-  ...collectTextFiles('tools'),
+  ...collectTextFiles('crates'),
   ...collectTextFiles('scripts'),
   ...collectTextFiles('docs'),
   ...collectTextFiles('.github'),
+  'Cargo.toml',
+  'rust-toolchain.toml',
   'package.json',
   'README.md',
   'README.zh-CN.md',

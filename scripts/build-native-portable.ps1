@@ -1,7 +1,8 @@
 #Requires -Version 7.0
 
 param(
-  [string] $ReleaseDirectory
+  [string] $ReleaseDirectory,
+  [string] $TargetDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,26 +13,30 @@ $release = if ([string]::IsNullOrWhiteSpace($ReleaseDirectory)) {
 } else {
   [System.IO.Path]::GetFullPath($ReleaseDirectory)
 }
-$projectPath = Join-Path $root 'src\ZGSTokenBar.App\ZGSTokenBar.App.csproj'
-$cliProjectPath = Join-Path $root 'tools\ZGSTokenBar.Cli\ZGSTokenBar.Cli.csproj'
-$buildPropsPath = Join-Path $root 'Directory.Build.props'
+$cargoTomlPath = Join-Path $root 'Cargo.toml'
 $licensePath = Join-Path $root 'LICENSE'
-$thirdPartyNoticesPath = Join-Path $root 'src\ZGSTokenBar.App\Assets\THIRD_PARTY_NOTICES.md'
-[xml] $buildProps = Get-Content -LiteralPath $buildPropsPath
-$version = @($buildProps.Project.PropertyGroup | ForEach-Object { $_.ZGSTokenBarVersion } | Where-Object { $_ })[0].Trim()
-if ([string]::IsNullOrWhiteSpace($version)) { throw 'Directory.Build.props does not define ZGSTokenBarVersion.' }
+$thirdPartyNoticesPath = Join-Path $root 'assets\THIRD_PARTY_NOTICES.md'
+
+$cargoToml = Get-Content -LiteralPath $cargoTomlPath -Raw
+$versionMatch = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"')
+if (-not $versionMatch.Success) { throw 'Cargo.toml does not define [workspace.package] version.' }
+$version = $versionMatch.Groups[1].Value.Trim()
+if ([string]::IsNullOrWhiteSpace($version)) { throw 'Cargo.toml version is empty.' }
 
 $output = [System.IO.Path]::GetFullPath((Join-Path $release "ZGSTokenBar-v$version"))
 $zip = [System.IO.Path]::GetFullPath((Join-Path $release "ZGSTokenBar-Portable-v$version.zip"))
 $checksums = [System.IO.Path]::GetFullPath((Join-Path $release "ZGSTokenBar-v$version-SHA256.txt"))
-$cliOutput = [System.IO.Path]::GetFullPath((Join-Path $release ".zgstokenbar-cli-v$version"))
 $stagingRoot = [System.IO.Path]::GetFullPath((Join-Path $release ".staging-zgstokenbar-v$version-$([Guid]::NewGuid().ToString('N'))"))
 $outputStage = Join-Path $stagingRoot "ZGSTokenBar-v$version"
 $zipStage = Join-Path $stagingRoot "ZGSTokenBar-Portable-v$version.zip"
 $checksumsStage = Join-Path $stagingRoot "ZGSTokenBar-v$version-SHA256.txt"
-$cliOutputStage = Join-Path $stagingRoot ".zgstokenbar-cli-v$version"
-$artifactsPath = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) "zgstokenbar-dist-$([Guid]::NewGuid().ToString('N'))"))
-$cliArtifactsPath = [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) "zgstokenbar-dist-cli-$([Guid]::NewGuid().ToString('N'))"))
+
+$ownsTargetDir = [string]::IsNullOrWhiteSpace($TargetDirectory)
+$artifactsPath = if ($ownsTargetDir) {
+  [System.IO.Path]::GetFullPath((Join-Path ([System.IO.Path]::GetTempPath()) "zgstokenbar-dist-$([Guid]::NewGuid().ToString('N'))"))
+} else {
+  [System.IO.Path]::GetFullPath($TargetDirectory)
+}
 $releasePrefix = $release.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
 $requireSignature = [string]::Equals($env:ZTB_REQUIRE_SIGNATURE, '1', [System.StringComparison]::Ordinal)
 
@@ -136,7 +141,7 @@ function Recover-StaleBackups {
   }
 }
 
-foreach ($checkPath in @($output, $zip, $checksums, $cliOutput, $stagingRoot)) {
+foreach ($checkPath in @($output, $zip, $checksums, $stagingRoot)) {
   if (-not $checkPath.StartsWith($releasePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Path escaped the release directory: $checkPath"
   }
@@ -144,42 +149,32 @@ foreach ($checkPath in @($output, $zip, $checksums, $cliOutput, $stagingRoot)) {
 
 New-Item -ItemType Directory -Path $release -Force | Out-Null
 Recover-StaleBackups
-New-Item -ItemType Directory -Path $stagingRoot | Out-Null
-New-Item -ItemType Directory -Path $artifactsPath | Out-Null
-New-Item -ItemType Directory -Path $cliArtifactsPath | Out-Null
-$cliJob = $null
+New-Item -ItemType Directory -Path $outputStage -Force | Out-Null
+New-Item -ItemType Directory -Path $artifactsPath -Force | Out-Null
+
 try {
-  $cliJob = Start-ThreadJob -ArgumentList $root, $cliProjectPath, $cliArtifactsPath, $cliOutputStage -ScriptBlock {
-    param($repo, $cliProjectPath, $cliArtifactsPath, $cliOutputStage)
-    Set-Location -LiteralPath $repo
-    $log = & dotnet publish $cliProjectPath -c Release -r win-x64 --disable-build-servers `
-      --artifacts-path $cliArtifactsPath -o $cliOutputStage 2>&1
-    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($log -join [Environment]::NewLine) }
+  Push-Location -LiteralPath $root
+  try {
+    & cargo build --release --workspace --locked --target-dir $artifactsPath
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  } finally {
+    Pop-Location
   }
 
-  & dotnet publish $projectPath -c Release -r win-x64 --disable-build-servers `
-    --artifacts-path $artifactsPath -o $outputStage
-  $appExit = $LASTEXITCODE
-  $cliResult = Receive-Job -Job $cliJob -Wait -ErrorAction Stop
-  if ($cliJob.State -ne 'Completed' -or $null -eq $cliResult.ExitCode) {
-    throw 'Native CLI publication did not return a result.'
+  $builtApp = Join-Path $artifactsPath 'release\ZGSTokenBar.exe'
+  $builtCli = Join-Path $artifactsPath 'release\zgs-cli.exe'
+  if (-not (Test-Path -LiteralPath $builtApp -PathType Leaf)) {
+    throw "Expected compiled executable was not found: $builtApp"
   }
-  Write-Output $cliResult.Output
-  if ($appExit -ne 0) { exit $appExit }
-  if ($cliResult.ExitCode -ne 0) { exit $cliResult.ExitCode }
+  if (-not (Test-Path -LiteralPath $builtCli -PathType Leaf)) {
+    throw "Expected compiled CLI executable was not found: $builtCli"
+  }
 
-  $publishedFiles = @(Get-ChildItem -LiteralPath $outputStage -File)
-  if ($publishedFiles.Count -ne 1 -or $publishedFiles[0].Name -ne 'ZGSTokenBar.exe') {
-    throw "Expected a single portable executable, found: $($publishedFiles.Name -join ', ')"
-  }
-  $executable = $publishedFiles[0]
-
-  $cliFiles = @(Get-ChildItem -LiteralPath $cliOutputStage -File)
-  if ($cliFiles.Count -ne 1 -or $cliFiles[0].Name -ne 'ZGSTokenBar.Cli.exe') {
-    throw "Expected one native CLI executable, found: $($cliFiles.Name -join ', ')"
-  }
+  $appExecutable = Join-Path $outputStage 'ZGSTokenBar.exe'
   $cliExecutable = Join-Path $outputStage 'ZGSTokenBar.Cli.exe'
-  Copy-Item -LiteralPath $cliFiles[0].FullName -Destination $cliExecutable
+  Copy-Item -LiteralPath $builtApp -Destination $appExecutable
+  Copy-Item -LiteralPath $builtCli -Destination $cliExecutable
+  $executable = Get-Item -LiteralPath $appExecutable
 
   foreach ($notice in @(
     @{ Source = $licensePath; Destination = (Join-Path $outputStage 'LICENSE') },
@@ -280,11 +275,9 @@ try {
   $executable = Get-Item -LiteralPath (Join-Path $output 'ZGSTokenBar.exe')
   $cliExecutable = Join-Path $output 'ZGSTokenBar.Cli.exe'
 } finally {
-  if ($null -ne $cliJob) {
-    Wait-Job -Job $cliJob | Out-Null
-    Remove-Job -Job $cliJob
-  }
-  foreach ($tempDir in @($artifactsPath, $cliArtifactsPath, $stagingRoot)) {
+  $cleanupDirs = @($stagingRoot)
+  if ($ownsTargetDir) { $cleanupDirs += $artifactsPath }
+  foreach ($tempDir in $cleanupDirs) {
     if (Test-Path -LiteralPath $tempDir) {
       Remove-Item -LiteralPath $tempDir -Recurse -Force
     }

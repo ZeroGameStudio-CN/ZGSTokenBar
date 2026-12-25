@@ -15,28 +15,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
-        with:
-          global-json-file: global.json
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.nuget/packages
-          key: windows-nuget-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'global.json') }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: windows-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            windows-nuget-
+            windows-cargo-
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24
           package-manager-cache: false
+      - name: Ensure Rust stable toolchain
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustc --version
+          cargo --version
       - name: Verify tag matches product version
         shell: pwsh
         run: |
-          [xml] $props = Get-Content -LiteralPath Directory.Build.props
-          $version = @($props.Project.PropertyGroup.ZGSTokenBarVersion)[0].Trim()
+          $cargoToml = Get-Content -LiteralPath Cargo.toml -Raw
+          $m = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw 'Cargo.toml does not define [workspace.package] version.' }
+          $version = $m.Groups[1].Value.Trim()
           if ($env:GITHUB_REF_NAME -ne "v$version") {
             throw "Tag $env:GITHUB_REF_NAME does not match product version v$version."
           }
-      - run: npm run verify -- --mode=tests --full-captures
+      - run: npm run verify -- --mode=tests
       - name: Prepare signing certificate
         shell: pwsh
         env:
