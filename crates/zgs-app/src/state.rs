@@ -109,7 +109,6 @@ pub struct WindowRuntimeSnapshot {
     pub panel_visible: bool,
     pub panel_view: String,
     pub block_bounds: Vec<(String, UiBounds)>,
-    pub painted_codex_rings: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -355,14 +354,16 @@ impl SharedAppState {
             ) {
                 continue;
             }
-            if let Some(badge) = &card.badge {
-                let tier = normalize_tier_name(badge);
-                if card.provider == "codex" && !codex_tiers.iter().any(|t| t == tier) {
-                    continue;
-                }
-                if card.provider == "antigravity" && !agy_tiers.iter().any(|t| t == tier) {
-                    continue;
-                }
+            let tier = card
+                .badge
+                .as_deref()
+                .map(normalize_tier_name)
+                .unwrap_or("other");
+            if card.provider == "codex" && !codex_tiers.iter().any(|t| t == tier) {
+                continue;
+            }
+            if card.provider == "antigravity" && !agy_tiers.iter().any(|t| t == tier) {
+                continue;
             }
             let mode = self.settings.ring_window_mode_for(&card.provider);
             let (primary_w, secondary_w) =
@@ -479,14 +480,18 @@ impl SharedAppState {
                         c.selector.as_deref(),
                     );
                     let enabled = self.settings.is_provider_card_enabled(&c.provider);
-                    let tier_ok = c.badge.as_deref().is_none_or(|b| {
-                        let t = normalize_tier_name(b);
+                    let tier_ok = {
+                        let t = c
+                            .badge
+                            .as_deref()
+                            .map(normalize_tier_name)
+                            .unwrap_or("other");
                         match c.provider.as_str() {
                             "codex" => codex_tiers.iter().any(|x| x == t),
                             "antigravity" => agy_tiers.iter().any(|x| x == t),
                             _ => true,
                         }
-                    });
+                    };
                     let dock_status = if hidden {
                         "hidden"
                     } else if !enabled {
@@ -615,9 +620,11 @@ impl SharedAppState {
             .ok()
             .map(|p| p.to_string_lossy().to_string());
         let visible_codex = self
-            .window
-            .painted_codex_rings
-            .max(self.dock_model().visible_rings.iter().filter(|r| r.provider == "codex").count());
+            .dock_model()
+            .visible_rings
+            .iter()
+            .filter(|r| r.provider == "codex")
+            .count();
         WindowInspection {
             running: true,
             process_id: std::process::id(),
@@ -1397,12 +1404,19 @@ async fn handle_ipc_request(
                 notify_main_raw(main_hwnd, WM_UI_COMMAND);
             }
             let (in_use_count, hidden_when_collapsed) = s.collapsed_overflow_stats();
+            let vis_summary: Vec<Value> = s
+                .dock_model()
+                .visible_rings
+                .iter()
+                .map(|r| json!({ "provider": r.provider, "key": r.card_key, "inUse": r.in_use }))
+                .collect();
             let resp = json!({
                 "provider": provider,
                 "visibleTiers": s.settings.visible_tiers(provider),
                 "overflowMode": if s.settings.glass_dock_expanded { "inline-expanded" } else { "collapsed" },
                 "inUseCount": in_use_count,
                 "hiddenWhenCollapsed": hidden_when_collapsed,
+                "visibleRings": vis_summary,
             });
             drop(s);
             if changed {
@@ -2050,8 +2064,20 @@ mod tests {
         s.quota.cards = vec![
             test_card("codex.active", "codex", 10.0, "local", Some("h_codex_1")),
             test_card("codex.idle", "codex", 65.0, "cockpit", Some("h_codex_2")),
-            test_card("cockpit:antigravity:a1", "antigravity", 0.0, "cockpit-cache", Some("h_agy_1")),
-            test_card("cockpit:antigravity:a2", "antigravity", 85.0, "cockpit-cache", Some("h_agy_2")),
+            test_card(
+                "cockpit:antigravity:a1",
+                "antigravity",
+                0.0,
+                "cockpit-cache",
+                Some("4BE83DEA76C4144C492F438E6B39D2CE3A78F70D465D809BFE3CE6EE64BE7987"),
+            ),
+            test_card(
+                "cockpit:antigravity:a2",
+                "antigravity",
+                85.0,
+                "cockpit-cache",
+                Some("FDA1E9EF2718EFE81928F9C28C9CC9ED2144E38D33BFAA948923BEEE4D19EE60"),
+            ),
             test_card("grok.local", "grok", 50.0, "api", Some("h_grok")),
         ];
         s.activity = UsageActivitySnapshot {
@@ -2062,7 +2088,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            active_antigravity_identities: Some(["h_agy_1".into()].into_iter().collect()),
+            active_antigravity_identities: Some(["4be83dea76c4144c".into()].into_iter().collect()),
             active_codex_selectors: Some(["codex.active".into()].into_iter().collect()),
             active_codex_identities: HashSet::new(),
             active_grok_identities: HashSet::new(),

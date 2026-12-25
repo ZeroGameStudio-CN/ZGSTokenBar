@@ -16,7 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::BOOL;
 
-use crate::paths::{AppPaths, appdata_roaming, codex_account_selector, hash_usage_identity, user_home};
+use crate::paths::{
+    AppPaths, appdata_roaming, codex_account_selector, hash_usage_identity,
+    normalize_identity_hash, user_home,
+};
 use crate::providers::QuotaCard;
 
 const MIN_VISIBLE_WINDOW_W: i32 = 48;
@@ -123,7 +126,8 @@ impl UsageActivitySnapshot {
                         return card
                             .identity_hash
                             .as_deref()
-                            .is_some_and(|h| active_ids.contains(h));
+                            .and_then(normalize_identity_hash)
+                            .is_some_and(|h| active_ids.contains(&h));
                     }
                 }
                 card.source != "cockpit-cache"
@@ -143,7 +147,8 @@ impl UsageActivitySnapshot {
                     let id_match = card
                         .identity_hash
                         .as_deref()
-                        .is_some_and(|h| self.active_codex_identities.contains(h));
+                        .and_then(normalize_identity_hash)
+                        .is_some_and(|h| self.active_codex_identities.contains(&h));
                     sel_match || id_match
                 } else {
                     card.active
@@ -153,7 +158,8 @@ impl UsageActivitySnapshot {
                 if card.source == "cockpit-cache" {
                     card.identity_hash
                         .as_deref()
-                        .is_some_and(|h| self.active_grok_identities.contains(h))
+                        .and_then(normalize_identity_hash)
+                        .is_some_and(|h| self.active_grok_identities.contains(&h))
                 } else {
                     true
                 }
@@ -342,7 +348,10 @@ where
     }
     if cli_running {
         if let Some(email) = read_cli_account() {
-            if let Some(h) = hash_usage_identity(Some(&email)) {
+            if let Some(h) = hash_usage_identity(Some(&email))
+                .as_deref()
+                .and_then(normalize_identity_hash)
+            {
                 active_hashes.insert(h);
             }
         }
@@ -419,17 +428,21 @@ where
                     }
                 }
                 if pid_alive || dir_active {
-                    if let Some(bid) = bind_id {
-                        if let Some(h) = cockpit_email_by_id.get(bid) {
-                            active_identities.insert(h.clone());
-                        }
-                    }
-                    if let Some(d) = user_dir {
+                    // Prefer the instance's actual auth.json over Cockpit's bindAccountId
+                    // because bindAccountId goes stale when accounts are switched in place.
+                    let resolved_from_auth = user_dir.is_some_and(|d| {
                         record_auth_identity(
                             &Path::new(d).join("auth.json"),
                             &mut active_selectors,
                             &mut active_identities,
-                        );
+                        )
+                    });
+                    if !resolved_from_auth {
+                        if let Some(bid) = bind_id {
+                            if let Some(h) = cockpit_email_by_id.get(bid) {
+                                active_identities.insert(h.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -450,16 +463,21 @@ where
             let extra_unmanaged_root = active_root_count > active_managed_pids.len();
 
             if def_pid_alive || extra_unmanaged_root {
-                if let Some(bid) = default_bind.as_deref() {
-                    if !bid.to_ascii_lowercase().starts_with("codex_apikey_") {
-                        if let Some(h) = cockpit_email_by_id.get(bid) {
-                            active_identities.insert(h.clone());
+                let is_api_key = default_bind
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase().starts_with("codex_apikey_"));
+                if !is_api_key {
+                    let resolved_from_auth = record_auth_identity(
+                        &paths.codex_home.join("auth.json"),
+                        &mut active_selectors,
+                        &mut active_identities,
+                    );
+                    if !resolved_from_auth {
+                        if let Some(bid) = default_bind.as_deref() {
+                            if let Some(h) = cockpit_email_by_id.get(bid) {
+                                active_identities.insert(h.clone());
+                            }
                         }
-                        record_auth_identity(
-                            &paths.codex_home.join("auth.json"),
-                            &mut active_selectors,
-                            &mut active_identities,
-                        );
                     }
                 }
             }
@@ -508,7 +526,10 @@ fn read_cockpit_codex_email_map(cockpit_dir: &Path) -> HashMap<String, String> {
                 continue;
             };
             let email = item.get("email").and_then(|v| v.as_str());
-            if let Some(h) = hash_usage_identity(email) {
+            if let Some(h) = hash_usage_identity(email)
+                .as_deref()
+                .and_then(normalize_identity_hash)
+            {
                 map.insert(id.to_string(), h);
             }
         }
@@ -520,9 +541,9 @@ fn record_auth_identity(
     auth_path: &Path,
     selectors: &mut HashSet<String>,
     identities: &mut HashSet<String>,
-) {
+) -> bool {
     let Some(root) = read_bounded_json(auth_path) else {
-        return;
+        return false;
     };
     let tokens = root.get("tokens").unwrap_or(&root);
     let access_token = tokens
@@ -534,6 +555,7 @@ fn record_auth_identity(
         .or_else(|| root.get("id_token"))
         .and_then(|v| v.as_str());
 
+    let mut found = false;
     let account_id = tokens
         .get("account_id")
         .or_else(|| root.get("account_id"))
@@ -543,6 +565,7 @@ fn record_auth_identity(
         .or_else(|| jwt_openai_account_id(access_token));
     if let Some(aid) = account_id.filter(|s| !s.trim().is_empty()) {
         selectors.insert(codex_account_selector(aid.trim()));
+        found = true;
     }
 
     let email = tokens
@@ -552,15 +575,22 @@ fn record_auth_identity(
         .map(String::from)
         .or_else(|| jwt_claim_string(id_token, "email"))
         .or_else(|| jwt_claim_string(access_token, "email"));
-    if let Some(h) = hash_usage_identity(email.as_deref()) {
+    if let Some(h) = hash_usage_identity(email.as_deref())
+        .as_deref()
+        .and_then(normalize_identity_hash)
+    {
         identities.insert(h);
+        found = true;
     }
+    found
 }
 
 fn read_local_grok_identity_hash(paths: &AppPaths) -> Option<String> {
     let root = read_bounded_json(&paths.grok_dir.join("auth.json"))?;
     let email = find_email_recursive(&root)?;
     hash_usage_identity(Some(&email))
+        .as_deref()
+        .and_then(normalize_identity_hash)
 }
 
 fn find_email_recursive(val: &Value) -> Option<String> {
@@ -638,6 +668,8 @@ pub fn antigravity_signed_in_account(paths: &AppPaths) -> Option<String> {
 pub fn read_agy_storage_identity_hash(user_data_dir: &Path) -> Option<String> {
     let email = read_agy_storage_email(&user_data_dir.join("app_storage.json"))?;
     hash_usage_identity(Some(&email))
+        .as_deref()
+        .and_then(normalize_identity_hash)
 }
 
 fn read_agy_storage_email(storage_path: &Path) -> Option<String> {
@@ -1136,11 +1168,12 @@ mod tests {
         assert_eq!(snap.provider_active.get("grok"), Some(&Some(false)));
         assert_eq!(snap.provider_active.get("codex"), Some(&Some(false)));
 
-        let active_hash = hash_usage_identity(Some("active@example.com")).unwrap();
-        let idle_hash = hash_usage_identity(Some("idle@example.com")).unwrap();
+        let active_hash_full = hash_usage_identity(Some("active@example.com")).unwrap();
+        assert_eq!(active_hash_full.len(), 64, "matches .NET full uppercase SHA-256 format");
+        let idle_hash_full = hash_usage_identity(Some("idle@example.com")).unwrap();
 
-        let agy_active = mk_card("cockpit:antigravity:1", "antigravity", "cockpit-cache", false, None, Some(&active_hash));
-        let agy_idle = mk_card("cockpit:antigravity:2", "antigravity", "cockpit-cache", false, None, Some(&idle_hash));
+        let agy_active = mk_card("cockpit:antigravity:1", "antigravity", "cockpit-cache", false, None, Some(&active_hash_full));
+        let agy_idle = mk_card("cockpit:antigravity:2", "antigravity", "cockpit-cache", false, None, Some(&idle_hash_full));
         let claude_local = mk_card("claude.account", "claude", "oauth", true, None, None);
         let grok_local = mk_card("grok.local", "grok", "api", true, None, None);
 
@@ -1148,6 +1181,69 @@ mod tests {
         assert!(!snap.is_card_in_use(&agy_idle));
         assert!(snap.is_card_in_use(&claude_local));
         assert!(!snap.is_card_in_use(&grok_local));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn codex_live_auth_json_overrides_stale_cockpit_bind_account_id() {
+        let tmp = std::env::temp_dir().join(format!("zgs-codex-act-{}", uuid::Uuid::new_v4().simple()));
+        let cockpit_dir = tmp.join("cockpit");
+        let codex_home = tmp.join("codex-home");
+        let inst_dir = tmp.join("inst-1");
+        fs::create_dir_all(&cockpit_dir).unwrap();
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::create_dir_all(&inst_dir).unwrap();
+
+        fs::write(
+            cockpit_dir.join("codex_accounts.json"),
+            r#"{"accounts":[
+                {"id":"stale_def","email":"stale_def@example.com"},
+                {"id":"stale_inst","email":"stale_inst@example.com"},
+                {"id":"real_acc","email":"real@example.com"}
+            ]}"#,
+        )
+        .unwrap();
+        let inst_str = inst_dir.to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            cockpit_dir.join("codex_instances.json"),
+            format!(
+                r#"{{"defaultSettings":{{"bindAccountId":"stale_def","lastPid":99999}},"instances":[{{"bindAccountId":"stale_inst","lastPid":88888,"userDataDir":"{inst_str}"}}]}}"#
+            ),
+        )
+        .unwrap();
+        // Both ~/.codex and inst-1 actually switched to real_acc!
+        let auth_json = r#"{"tokens":{"account_id":"acct_real","email":"real@example.com","access_token":"tok"}}"#;
+        fs::write(codex_home.join("auth.json"), auth_json).unwrap();
+        fs::write(inst_dir.join("auth.json"), auth_json).unwrap();
+
+        let mut paths = AppPaths::for_data_dir(tmp.join("data"));
+        paths.cockpit_dir = cockpit_dir;
+        paths.codex_home = codex_home;
+        paths.bridge_registry = tmp.join("missing-bridge.json");
+
+        let procs = vec![
+            ProcessEntry { pid: 100, parent_pid: 1, name: "ZGSTokenBar".into() },
+            ProcessEntry { pid: 500, parent_pid: 1, name: "codex".into() },
+        ];
+        let inst_raw = inst_dir.to_string_lossy().to_string();
+        let snap = detect_from_snapshot(
+            &paths,
+            &procs,
+            100,
+            Some(&HashSet::new()),
+            &|pid| (pid == 500).then(|| format!(r#"codex.exe --home "{inst_raw}""#)),
+            SystemTime::now(),
+        );
+
+        let real_sel = codex_account_selector("acct_real");
+        let real_card = mk_card("codex.real", "codex", "local", true, Some(&real_sel), hash_usage_identity(Some("real@example.com")).as_deref());
+        let stale_def_card = mk_card("codex.staledef", "codex", "cockpit", false, Some("codex.0001"), hash_usage_identity(Some("stale_def@example.com")).as_deref());
+        let stale_inst_card = mk_card("codex.staleinst", "codex", "cockpit", false, Some("codex.0002"), hash_usage_identity(Some("stale_inst@example.com")).as_deref());
+
+        assert!(snap.is_card_in_use(&real_card));
+        assert!(!snap.is_card_in_use(&stale_def_card), "stale defaultSettings.bindAccountId must not mark idle card in-use");
+        assert!(!snap.is_card_in_use(&stale_inst_card), "stale instance bindAccountId must not mark idle card in-use");
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -329,7 +329,19 @@ pub fn hash_usage_identity(value: Option<&str>) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(sha256_hex(trimmed.to_ascii_lowercase().as_bytes())[..16].to_string())
+    Some(sha256_hex(trimmed.to_ascii_lowercase().as_bytes()).to_ascii_uppercase())
+}
+
+/// Canonical 16-char lowercase prefix so full 64-char uppercase .NET `identityHash`
+/// values (in `cockpit-accounts.json`) and 16-char hashes always compare equal.
+pub fn normalize_identity_hash(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let end = lower.len().min(16);
+    Some(lower[..end].to_string())
 }
 
 pub fn codex_account_selector(account_id: &str) -> String {

@@ -419,12 +419,6 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
                 .collect()
         })
         .unwrap_or_default();
-    let painted_codex = model
-        .visible_rings
-        .iter()
-        .filter(|r| r.provider == "codex")
-        .count();
-
     if let Ok(mut s) = ctx.state.write() {
         s.window.hwnd = ctx.dock_hwnd.0 as isize;
         s.window.visible = actually_visible;
@@ -437,7 +431,6 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
         s.window.panel_visible = ctx.panel.is_visible();
         s.window.panel_view = ctx.panel.active_view();
         s.window.block_bounds = block_bounds;
-        s.window.painted_codex_rings = painted_codex;
     }
 }
 
