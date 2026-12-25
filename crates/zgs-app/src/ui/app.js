@@ -342,10 +342,10 @@
         </div>
         ${vQueue.length ? `<div class="card">
           <div class="card-title">${t('等待队列', 'Waiting Queue')} (${vQueue.length})</div>
-          <table><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('目标', 'Target')}</th><th>${t('任务', 'Task')}</th><th>${t('原因', 'Reason')}</th></tr></thead>
+          <table><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段/类型', 'Kind')}</th></tr></thead>
           <tbody>${vQueue.slice(0, 20).map(item => `<tr>
-            <td>${esc(item.priority ?? '')}</td><td>${esc(item.target || item.project || '')}</td>
-            <td>${esc(item.task || item.displayName || '')}</td><td class="muted">${esc(item.reason || '')}</td>
+            <td>${esc(item.priority ?? '')}</td><td>${esc(item.repoBranchKey || item.target || item.project || '')}</td>
+            <td>${esc(item.displayName || item.task || item.sourceTaskId || '')}</td><td class="muted">${esc(item.verifyKind || item.reasonCode || item.reason || item.phase || '')}</td>
           </tr>`).join('')}</tbody></table>
         </div>` : ''}
         <div class="card">
@@ -354,12 +354,16 @@
             <input class="search-input" id="routerSearch" style="width:200px" placeholder="${t('搜索历史记录...', 'Search history...')}" value="${esc(state.routerSearch)}">
           </div>
           <table><thead><tr><th>${t('结果', 'Outcome')}</th><th>${t('任务', 'Task')}</th><th>${t('槽位', 'Slot')}</th><th>${t('耗时', 'Dur')}</th></tr></thead>
-          <tbody>${filteredRecent.slice(0, 30).map((it, idx) => `<tr style="cursor:pointer" data-rjson="${idx}">
+          <tbody>${filteredRecent.slice(0, 30).map((it, idx) => {
+            const dur = it.executionSeconds != null ? Number(it.executionSeconds)
+              : (it.finishedAt && it.startedAt ? (Number(it.finishedAt) - Number(it.startedAt)) : null);
+            return `<tr style="cursor:pointer" data-rjson="${idx}">
             <td><span class="badge ${it.outcome === 'completed' || it.outcome === 'success' ? 'gen' : ''}">${esc(it.outcome || it.status || '')}</span></td>
-            <td>${esc(it.task || it.displayName || it.id || '')}</td>
+            <td>${esc(it.displayName || it.task || it.id || '')}</td>
             <td class="muted">${esc(it.slotLabel || it.slotId || '')}</td>
-            <td class="muted">${it.executionSeconds != null ? Number(it.executionSeconds).toFixed(1) + 's' : '—'}</td>
-          </tr>`).join('') || `<tr><td colspan="4" class="muted">${t('暂无记录', 'No records')}</td></tr>`}</tbody></table>
+            <td class="muted">${dur != null && isFinite(dur) && dur >= 0 ? dur.toFixed(1) + 's' : '—'}</td>
+          </tr>`;
+          }).join('') || `<tr><td colspan="4" class="muted">${t('暂无记录', 'No records')}</td></tr>`}</tbody></table>
         </div>
       </div>`;
   }
