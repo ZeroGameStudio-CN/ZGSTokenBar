@@ -191,25 +191,26 @@ html, body {
 }
 .hcell {
   border-radius: 3px; background: var(--tray); cursor: pointer;
-  transition: transform .08s;
+  transition: filter .08s, box-shadow .08s;
 }
-.hcell:hover { outline: 1px solid var(--hero); transform: scale(1.12); }
+.hcell:hover { box-shadow: inset 0 0 0 1.5px var(--hero); filter: brightness(1.18); }
 .day-bars {
-  display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px;
+  display: grid; grid-template-columns: repeat(7, 1fr); gap: 0;
   height: 68px; padding-top: 2px;
 }
 .dbar-item {
   display: flex; flex-direction: column; align-items: center; gap: 3px;
-  height: 100%; cursor: pointer;
+  height: 100%; padding: 0 2.5px; cursor: pointer;
 }
 .dbar-track {
   flex: 1; width: 100%; display: flex; align-items: flex-end;
   background: var(--tray); border-radius: 4px; overflow: hidden;
   border: 1px solid transparent;
+  transition: border-color .1s, background .1s;
 }
-.dbar-item:hover .dbar-track { border-color: var(--border-hi); }
+.dbar-item:hover .dbar-track { border-color: var(--border-hi); filter: brightness(1.12); }
 .dbar-item.dbar-focus .dbar-track { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
-.dbar-fill { width: 100%; border-radius: 3px 3px 0 0; transition: height .18s, opacity .15s; }
+.dbar-fill { width: 100%; border-radius: 3px 3px 0 0; }
 .dbar-lbl { font-size: 9px; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1; }
 .dbar-item.dbar-focus .dbar-lbl { color: var(--hero); font-weight: 700; }
 .heat-tip { font-size: 10.5px; color: var(--secondary); min-height: 15px; }
