@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
@@ -9,9 +9,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1StrokeStyle,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
+    ID2D1Factory, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject,
 };
 use windows_numerics::Vector2;
 use windows::Win32::Graphics::DirectWrite::{
@@ -21,7 +27,7 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::w;
 
 use crate::state::DockRenderModel;
@@ -54,7 +60,7 @@ pub struct HitRect {
 pub struct DockRenderer {
     d2d: ID2D1Factory,
     _dwrite: IDWriteFactory,
-    rt: Option<ID2D1HwndRenderTarget>,
+    rt: Option<ID2D1DCRenderTarget>,
     stroke_round: ID2D1StrokeStyle,
     font_rate: IDWriteTextFormat,
     font_unit: IDWriteTextFormat,
@@ -145,26 +151,22 @@ impl DockRenderer {
 
         if self.rt.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
                 dpiX: dpi as f32,
                 dpiY: dpi as f32,
-                ..Default::default()
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
-            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                hwnd,
-                pixelSize: D2D_SIZE_U { width: pw, height: ph },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-            };
-            if let Ok(rt) = unsafe { self.d2d.CreateHwndRenderTarget(&props, &hwnd_props) } {
+            if let Ok(rt) = unsafe { self.d2d.CreateDCRenderTarget(&props) } {
                 self.icons = load_icon_bitmaps(&rt);
                 self.rt = Some(rt);
             } else {
                 return;
             }
-        }
-        let Some(rt) = self.rt.as_ref() else { return };
-        unsafe {
-            let _ = rt.Resize(&D2D_SIZE_U { width: pw, height: ph });
-            rt.SetDpi(dpi as f32, dpi as f32);
         }
 
         let scale = (dpi as f32 / 96.0).max(1.0);
@@ -173,22 +175,74 @@ impl DockRenderer {
         self.hit_zones.clear();
 
         unsafe {
-            rt.BeginDraw();
-            // Dark Windows 11 taskbar-blending graphite surface
-            rt.Clear(Some(&rgba(16, 18, 24, 1.0)));
-
-            // Rounded glass pill backdrop
-            let pill = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: 1.0, top: 1.5, right: lw - 1.0, bottom: lh - 1.5 },
-                radiusX: 8.0,
-                radiusY: 8.0,
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: pw as i32,
+                    biHeight: -(ph as i32), // top-down 32bpp BGRA
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
             };
-            if let Ok(bg) = rt.CreateSolidColorBrush(&rgba(24, 27, 36, 1.0), None) {
-                rt.FillRoundedRectangle(&pill, &bg);
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let Ok(hbm) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return;
+            };
+            let old_obj = SelectObject(mem_dc, hbm.into());
+            let bind_rc = RECT { left: 0, top: 0, right: pw as i32, bottom: ph as i32 };
+
+            let draw_ok = if let Some(rt) = self.rt.as_ref() {
+                if rt.BindDC(mem_dc, &bind_rc).is_ok() {
+                    rt.SetDpi(dpi as f32, dpi as f32);
+                    rt.BeginDraw();
+                    // Transparent corners so UpdateLayeredWindow blends smoothly into Win11 taskbar!
+                    rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
+
+                    // Frosted translucent rounded glass pill backdrop
+                    let pill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: 0.75, top: 1.0, right: lw - 0.75, bottom: lh - 1.0 },
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    };
+                    if let Ok(bg) = rt.CreateSolidColorBrush(&rgba(20, 23, 32, 0.90), None) {
+                        rt.FillRoundedRectangle(&pill, &bg);
+                    }
+                    if let Ok(border) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.14), None) {
+                        rt.DrawRoundedRectangle(&pill, &border, 1.0, None);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !draw_ok {
+                SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(hbm.into());
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                self.rt = None;
+                self.icons.clear();
+                return;
             }
-            if let Ok(border) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10), None) {
-                rt.DrawRoundedRectangle(&pill, &border, 1.0, None);
-            }
+
+            let rt = self.rt.as_ref().unwrap();
 
             let mut x = 8.0f32;
             let cy = lh / 2.0;
@@ -471,18 +525,42 @@ impl DockRenderer {
                 bottom: lh,
             });
 
-            if rt.EndDraw(None, None).is_err() {
-                // Device lost (RDP / display change) -> recreate cleanly on next paint!
+            let end_ok = rt.EndDraw(None, None).is_ok();
+            if end_ok {
+                let sz = SIZE { cx: pw as i32, cy: ph as i32 };
+                let src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    Some(screen_dc),
+                    None,
+                    Some(&sz),
+                    Some(mem_dc),
+                    Some(&src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+            } else {
                 self.rt = None;
                 self.icons.clear();
             }
+            SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(hbm.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
         }
     }
 }
 
 fn draw_arc(
     factory: &ID2D1Factory,
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1DCRenderTarget,
     cx: f32,
     cy: f32,
     r: f32,
@@ -517,7 +595,7 @@ fn draw_arc(
     }
 }
 
-fn load_icon_bitmaps(rt: &ID2D1HwndRenderTarget) -> HashMap<&'static str, ID2D1Bitmap> {
+fn load_icon_bitmaps(rt: &ID2D1DCRenderTarget) -> HashMap<&'static str, ID2D1Bitmap> {
     let mut map = HashMap::new();
     let entries: &[(&'static str, &[u8])] = &[
         ("codex", ICON_CODEX),
@@ -535,7 +613,7 @@ fn load_icon_bitmaps(rt: &ID2D1HwndRenderTarget) -> HashMap<&'static str, ID2D1B
     map
 }
 
-fn decode_png_to_d2d(rt: &ID2D1HwndRenderTarget, bytes: &[u8]) -> Option<ID2D1Bitmap> {
+fn decode_png_to_d2d(rt: &ID2D1DCRenderTarget, bytes: &[u8]) -> Option<ID2D1Bitmap> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;

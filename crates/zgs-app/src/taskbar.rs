@@ -211,17 +211,25 @@ fn attach_child(child: HWND, parent: HWND, state: &mut TaskbarHostState) -> Resu
         if state.saved_styles.is_none() {
             state.saved_styles = Some((style, ex_style));
         }
+        let had_layered = (ex_style & (WS_EX_LAYERED.0 as isize)) != 0;
         let child_style = (style | WS_CHILD.0 as isize) & !(WS_POPUP.0 as isize);
-        let child_ex = (ex_style & !(WS_EX_TOPMOST.0 as isize) & !(WS_EX_LAYERED.0 as isize))
-            | WS_EX_NOPARENTNOTIFY.0 as isize;
+        let child_ex_base = (ex_style & !(WS_EX_TOPMOST.0 as isize)) | WS_EX_NOPARENTNOTIFY.0 as isize;
+        // Strip WS_EX_LAYERED before SetParent so Windows 11 does not reject reparenting with ERROR_INVALID_PARAMETER,
+        // then restore WS_EX_LAYERED afterward so UpdateLayeredWindow composites cleanly above Shell_TrayWnd XAML Island!
+        if had_layered {
+            SetWindowLongPtrW(child, GWL_EXSTYLE, ex_style & !(WS_EX_LAYERED.0 as isize));
+        }
         SetWindowLongPtrW(child, GWL_STYLE, child_style);
-        SetWindowLongPtrW(child, GWL_EXSTYLE, child_ex);
+        SetWindowLongPtrW(child, GWL_EXSTYLE, child_ex_base & !(WS_EX_LAYERED.0 as isize));
         let _ = SetParent(child, Some(parent));
         if GetAncestor(child, GA_PARENT) != parent {
             let _ = SetParent(child, None);
             SetWindowLongPtrW(child, GWL_STYLE, style);
             SetWindowLongPtrW(child, GWL_EXSTYLE, ex_style);
             return Err("setparent-failed".into());
+        }
+        if had_layered {
+            SetWindowLongPtrW(child, GWL_EXSTYLE, child_ex_base | WS_EX_LAYERED.0 as isize);
         }
         Ok(())
     }

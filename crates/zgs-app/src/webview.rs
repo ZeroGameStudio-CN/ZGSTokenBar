@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HWND_TOPMOST, PostMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    GetClientRect, HWND_TOPMOST, PostMessageW, SW_HIDE, SW_SHOW,
     SetForegroundWindow, SetWindowPos, ShowWindow, WM_APP,
 };
 use windows::core::{HSTRING, PCWSTR};
@@ -121,15 +121,15 @@ impl WebPanelHost {
         } // <-- borrow dropped BEFORE Win32 calls!
 
         let (logical_w, logical_h) = match view {
-            "router" => (720, 560),
-            "settings" => (580, 520),
-            "quota" => (620, 480),
-            _ => (690, 540),
+            "router" => (780, 560),
+            "settings" => (600, 540),
+            "quota" => (660, 500),
+            _ => (760, 560),
         };
         let scale = (dpi as f32 / 96.0).max(1.0);
-        let w = (logical_w as f32 * scale).round() as i32;
-        let h = (logical_h as f32 * scale).round() as i32;
-        let (x, y) = place_above_anchor(anchor, w, h);
+        let desired_w = (logical_w as f32 * scale).round() as i32;
+        let desired_h = (logical_h as f32 * scale).round() as i32;
+        let (x, y, w, h) = place_above_anchor(anchor, desired_w, desired_h);
 
         unsafe {
             let _ = SetWindowPos(
@@ -139,12 +139,10 @@ impl WebPanelHost {
                 y,
                 w,
                 h,
-                if pin { Default::default() } else { SWP_NOACTIVATE },
+                Default::default(),
             );
             let _ = ShowWindow(self.hwnd, SW_SHOW);
-            if pin {
-                let _ = SetForegroundWindow(self.hwnd);
-            }
+            let _ = SetForegroundWindow(self.hwnd);
         }
         self.resize_controller();
         self.ensure_initialized();
@@ -356,7 +354,7 @@ impl WebPanelHost {
     }
 }
 
-fn place_above_anchor(anchor: UiBounds, w: i32, h: i32) -> (i32, i32) {
+fn place_above_anchor(anchor: UiBounds, desired_w: i32, desired_h: i32) -> (i32, i32, i32, i32) {
     let pt = windows::Win32::Foundation::POINT {
         x: anchor.x + anchor.width / 2,
         y: anchor.y + anchor.height / 2,
@@ -378,6 +376,10 @@ fn place_above_anchor(anchor: UiBounds, w: i32, h: i32) -> (i32, i32) {
             }
         }
     };
+    let work_w = (work.right - work.left).max(400);
+    let work_h = (work.bottom - work.top).max(320);
+    let w = desired_w.min(work_w - 24);
+    let h = desired_h.min(work_h - 24);
     let gap = 8;
     let x = (anchor.x + anchor.width / 2 - w / 2)
         .clamp(work.left + 8, (work.right - w - 8).max(work.left + 8));
@@ -387,5 +389,5 @@ fn place_above_anchor(anchor: UiBounds, w: i32, h: i32) -> (i32, i32) {
     } else {
         (work.bottom - h - 8).max(work.top + 8)
     };
-    (x, y)
+    (x, y, w, h)
 }

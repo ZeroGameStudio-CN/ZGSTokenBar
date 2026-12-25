@@ -1983,7 +1983,20 @@ fn dir_basename(cwd: &str) -> Option<String> {
 }
 
 fn sanitize_title(raw: &str) -> Option<String> {
-    let collapsed: String = raw
+    // Strip Antigravity / agent XML wrapper tags so titles show the clean human prompt!
+    let mut s = raw;
+    if let Some(start) = s.find("<USER_REQUEST>") {
+        let after = &s[start + "<USER_REQUEST>".len()..];
+        s = if let Some(end) = after.find("</USER_REQUEST>") {
+            &after[..end]
+        } else {
+            after
+        };
+    }
+    if let Some(meta) = s.find("<ADDITIONAL_METADATA>") {
+        s = &s[..meta];
+    }
+    let collapsed: String = s
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");

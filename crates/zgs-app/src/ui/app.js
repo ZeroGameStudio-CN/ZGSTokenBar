@@ -192,8 +192,9 @@
         <button class="icon-btn" data-nav="quota">${t('额度', 'Quota')}</button>
         <button class="icon-btn" data-nav="router">Router</button>
         <button class="icon-btn" data-nav="settings">${t('设置', 'Settings')}</button>
-        <button class="icon-btn ${state.light ? 'active' : ''}" data-act="toggleTheme">${state.light ? '☀' : '☾'}</button>
-        <button class="icon-btn ${state.pinned ? 'active' : ''}" data-act="togglePin">${state.pinned ? t('已固定', 'Pinned') : t('固定', 'Pin')}</button>
+        <button class="icon-btn ${state.light ? 'active' : ''}" data-act="toggleTheme" title="${t('切换浅色/深色', 'Toggle theme')}">${state.light ? '☀' : '☾'}</button>
+        <button class="icon-btn ${state.pinned ? 'active' : ''}" data-act="togglePin" title="${t('固定/取消固定窗口', 'Pin/unpin window')}">${state.pinned ? t('已固定', 'Pinned') : t('固定', 'Pin')}</button>
+        <button class="close-btn" data-act="hide" title="${t('关闭 (Esc)', 'Close (Esc)')}">✕</button>
       </div>
       <div class="body-grid">
         <div class="col">
@@ -271,6 +272,7 @@
         <button class="icon-btn" data-nav="usage">${t('吞吐', 'Usage')}</button>
         <button class="icon-btn" data-nav="router">Router</button>
         <button class="icon-btn" data-nav="settings">${t('设置', 'Settings')}</button>
+        <button class="close-btn" data-act="hide" title="${t('关闭 (Esc)', 'Close (Esc)')}">✕</button>
       </div>
       <div class="body-scroll">
         <div class="cards-grid">
@@ -320,6 +322,7 @@
         <button class="icon-btn" data-nav="usage">${t('吞吐', 'Usage')}</button>
         <button class="icon-btn" data-nav="quota">${t('额度', 'Quota')}</button>
         <button class="icon-btn" data-nav="settings">${t('设置', 'Settings')}</button>
+        <button class="close-btn" data-act="hide" title="${t('关闭 (Esc)', 'Close (Esc)')}">✕</button>
       </div>
       <div class="body-scroll">
         <div class="card">
@@ -372,6 +375,7 @@
         <button class="icon-btn" data-nav="usage">${t('吞吐', 'Usage')}</button>
         <button class="icon-btn" data-nav="quota">${t('额度', 'Quota')}</button>
         <button class="icon-btn" data-nav="router">Router</button>
+        <button class="close-btn" data-act="hide" title="${t('关闭 (Esc)', 'Close (Esc)')}">✕</button>
       </div>
       <div class="body-scroll">
         <div class="card">

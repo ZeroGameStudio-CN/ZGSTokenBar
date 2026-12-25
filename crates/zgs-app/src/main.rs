@@ -18,12 +18,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetMessageW, IDC_ARROW, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetTimer, TranslateMessage, WM_ACTIVATE, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
 use zgs_core::paths::AppPaths;
@@ -111,7 +112,7 @@ fn main() {
         RegisterClassW(&panel_cls);
 
         let dock_hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             w!("ZGSTokenBarDockClass"),
             w!("ZGSTokenBar"),
             WS_POPUP | WS_VISIBLE,
@@ -217,6 +218,15 @@ fn sync_placement(ctx: &UiThreadContext) {
         s.window.panel_visible = ctx.panel.is_visible();
         s.window.panel_view = ctx.panel.active_view();
     }
+    push_dock_frame(ctx);
+}
+
+fn push_dock_frame(ctx: &UiThreadContext) {
+    let model = ctx.state.read().unwrap().dock_model();
+    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+    if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
+        r.paint(ctx.dock_hwnd, dpi, &model);
+    }
 }
 
 fn open_panel(ctx: &UiThreadContext, view: &str, pin: bool) {
@@ -273,9 +283,8 @@ unsafe extern "system" fn dock_wnd_proc(
                     .unwrap_or(0);
                 if (target_w - cur_lw).abs() >= 4 {
                     sync_placement(&ctx);
-                }
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    push_dock_frame(&ctx);
                 }
                 if ctx.panel.is_visible() {
                     let payload = ctx
@@ -365,7 +374,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 if ctx.panel.is_visible() && ctx.panel.active_view() == view {
                     hide_panel(&ctx);
                 } else {
-                    open_panel(&ctx, view, true);
+                    open_panel(&ctx, view, false);
                 }
             }
             LRESULT(0)
@@ -378,7 +387,11 @@ unsafe extern "system" fn dock_wnd_proc(
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
                 if let Some(ctx) = current_ctx() {
-                    open_panel(&ctx, "usage", true);
+                    if ctx.panel.is_visible() {
+                        hide_panel(&ctx);
+                    } else {
+                        open_panel(&ctx, "usage", false);
+                    }
                 }
             } else if ev == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
@@ -425,10 +438,10 @@ fn show_tray_menu(hwnd: HWND) {
     let zh = ctx.state.read().unwrap().settings.locale.starts_with("zh");
     let cmd = TrayIcon::show_context_menu(hwnd, zh);
     match cmd {
-        CMD_USAGE => open_panel(&ctx, "usage", true),
-        CMD_QUOTA => open_panel(&ctx, "quota", true),
-        CMD_ROUTER => open_panel(&ctx, "router", true),
-        CMD_SETTINGS => open_panel(&ctx, "settings", true),
+        CMD_USAGE => open_panel(&ctx, "usage", false),
+        CMD_QUOTA => open_panel(&ctx, "quota", false),
+        CMD_ROUTER => open_panel(&ctx, "router", false),
+        CMD_SETTINGS => open_panel(&ctx, "settings", false),
         CMD_REFRESH => {
             let _ = handle_webview_message(
                 &ctx.state,
@@ -454,6 +467,15 @@ unsafe extern "system" fn panel_wnd_proc(
                 ctx.panel.resize_controller();
             }
             LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                if let Some(ctx) = current_ctx() {
+                    hide_panel(&ctx);
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
