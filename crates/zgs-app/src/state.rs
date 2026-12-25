@@ -934,22 +934,41 @@ pub fn spawn_background_runtime(
         });
     });
 
-    // 2) Fast loop: live tok/s scanner + Win32 CPU/RAM/Disk/Network (1s only when Usage panel visible, 2s otherwise)
+    // 2) Fast loop: live tok/s scanner + Win32 CPU/RAM/Disk/GPU/Network offloaded to blocking pool
+    //    so Tokio's 2 async worker threads (IPC + Router + Quota HTTP) are NEVER starved by disk I/O!
     let fast_state = state.clone();
+    let rt_fast = rt.handle().clone();
     rt.spawn(async move {
         let (paths, coords) = {
             let s = fast_state.read().unwrap();
             (s.paths.clone(), s.coords.clone())
         };
-        let mut scanner = UnifiedConversationScanner::new();
-        let mut sys = SystemMetricsSampler::new(&paths);
+        let mut worker = Some((
+            UnifiedConversationScanner::new(),
+            SystemMetricsSampler::new(&paths),
+        ));
+        let mut first_pass = true;
         loop {
-            if coords.reset_sys_baselines.swap(false, Ordering::AcqRel) {
-                sys.reset_baselines();
-            }
-            let snap = scanner.refresh(&paths, Utc::now());
-            let speeds = compute_model_speeds(&snap.turns);
-            let metrics = sys.sample();
+            let Some((mut scanner, mut sys)) = worker.take() else {
+                break;
+            };
+            let p = paths.clone();
+            let reset_sys = coords.reset_sys_baselines.swap(false, Ordering::AcqRel);
+            let res = rt_fast
+                .spawn_blocking(move || {
+                    if reset_sys {
+                        sys.reset_baselines();
+                    }
+                    let snap = scanner.refresh(&p, Utc::now());
+                    let speeds = compute_model_speeds(&snap.turns);
+                    let metrics = sys.sample();
+                    (scanner, sys, snap, speeds, metrics)
+                })
+                .await;
+            let Ok((scanner, sys, snap, speeds, metrics)) = res else {
+                break;
+            };
+            worker = Some((scanner, sys));
             let usage_open = {
                 let mut s = fast_state.write().unwrap();
                 s.live_rate = snap.live_rate;
@@ -961,6 +980,10 @@ pub fn spawn_background_runtime(
                 s.window.panel_visible && s.window.panel_view == "usage"
             };
             notify_state_dirty(&fast_state, main_hwnd_raw);
+            if first_pass {
+                first_pass = false;
+                crate::webview::trim_process_memory();
+            }
             tokio::time::sleep(Duration::from_millis(if usage_open { 1000 } else { 2000 })).await;
         }
     });
@@ -998,24 +1021,50 @@ pub fn spawn_background_runtime(
         }
     });
 
-    // 4) Token ledger incremental refresh loop (every 30s, delayed 5s after startup)
+    // 4) Token ledger incremental refresh loop offloaded to blocking pool + immediate working-set trim
     let ledger_state = state.clone();
+    let rt_ledger = rt.handle().clone();
     rt.spawn(async move {
         let paths = ledger_state.read().unwrap().paths.clone();
-        let mut ledger = UnifiedTokenLedger::new(paths);
+        let init = rt_ledger
+            .spawn_blocking(move || {
+                let ledger = UnifiedTokenLedger::new(paths);
+                let summary = ledger.summary().clone();
+                (ledger, summary)
+            })
+            .await;
+        let Ok((ledger, init_summary)) = init else {
+            return;
+        };
         if let Ok(mut s) = ledger_state.write() {
-            s.tokens = ledger.summary().clone();
+            s.tokens = init_summary;
             s.revs.ledger += 1;
         }
         notify_state_dirty(&ledger_state, main_hwnd_raw);
+        crate::webview::trim_process_memory();
+
+        let mut ledger_opt = Some(ledger);
         tokio::time::sleep(Duration::from_secs(5)).await;
         loop {
-            let summary = ledger.refresh(Utc::now());
+            let Some(mut ledger) = ledger_opt.take() else {
+                break;
+            };
+            let res = rt_ledger
+                .spawn_blocking(move || {
+                    let summary = ledger.refresh(Utc::now());
+                    (ledger, summary)
+                })
+                .await;
+            let Ok((ledger, summary)) = res else {
+                break;
+            };
+            ledger_opt = Some(ledger);
             if let Ok(mut s) = ledger_state.write() {
                 s.tokens = summary;
                 s.revs.ledger += 1;
             }
             notify_state_dirty(&ledger_state, main_hwnd_raw);
+            crate::webview::trim_process_memory();
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });

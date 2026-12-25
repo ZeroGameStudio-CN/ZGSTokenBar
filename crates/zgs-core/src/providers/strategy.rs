@@ -508,7 +508,7 @@ mod tests {
             provider: "codex".into(),
             label: key.into(),
             badge: Some("Pro".into()),
-            accent: "#10a37f".into(),
+            accent: "#45bfa3".into(),
             active: false,
             account_hint: None,
             selector: Some(key.into()),

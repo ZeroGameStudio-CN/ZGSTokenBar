@@ -81,6 +81,8 @@ struct InteractionState {
     press_screen: (i32, i32),
     press_bounds: UiBounds,
     preview_visible: bool,
+    preview_hidden_since: Option<Instant>,
+    preview_rect: Option<(i32, i32, i32, i32)>,
     preview_card_key: Option<String>,
     preview_system: bool,
     preview_router: bool,
@@ -438,26 +440,37 @@ fn show_ring_preview(ctx: &UiThreadContext, ring_idx: usize) {
     let ph = (lh as f32 * scale).round() as i32;
     let (x, y, w, h) = place_popup_near_anchor(ring_anchor, pw, ph, (8.0 * scale).round() as i32);
 
-    if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+    let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+        let was_vis = inter.preview_visible;
+        let same_rect = inter.preview_rect == Some((x, y, w, h));
         inter.preview_visible = true;
+        inter.preview_hidden_since = None;
+        inter.preview_rect = Some((x, y, w, h));
         inter.preview_card_key = Some(ring.card_key.clone());
         inter.preview_system = false;
         inter.preview_router = false;
         inter.preview_anchor = ring_anchor;
         inter.leave_started = None;
-    }
+        (!was_vis || !same_rect, !was_vis)
+    } else {
+        (true, true)
+    };
 
     unsafe {
-        let _ = SetWindowPos(
-            ctx.preview_hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE,
-        );
-        let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
+        if need_move {
+            let _ = SetWindowPos(
+                ctx.preview_hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            );
+        }
+        if need_show {
+            let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
+        }
     }
     if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
         pr.paint(ctx.preview_hwnd, dpi, &ring, &palette, zh);
@@ -501,26 +514,37 @@ fn show_system_preview(ctx: &UiThreadContext) {
     let ph = (lh as f32 * scale).round() as i32;
     let (x, y, w, h) = place_popup_near_anchor(sys_anchor, pw, ph, (8.0 * scale).round() as i32);
 
-    if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+    let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+        let was_vis = inter.preview_visible;
+        let same_rect = inter.preview_rect == Some((x, y, w, h));
         inter.preview_visible = true;
+        inter.preview_hidden_since = None;
+        inter.preview_rect = Some((x, y, w, h));
         inter.preview_card_key = None;
         inter.preview_system = true;
         inter.preview_router = false;
         inter.preview_anchor = sys_anchor;
         inter.leave_started = None;
-    }
+        (!was_vis || !same_rect, !was_vis)
+    } else {
+        (true, true)
+    };
 
     unsafe {
-        let _ = SetWindowPos(
-            ctx.preview_hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE,
-        );
-        let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
+        if need_move {
+            let _ = SetWindowPos(
+                ctx.preview_hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            );
+        }
+        if need_show {
+            let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
+        }
     }
     if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
         pr.paint_system(ctx.preview_hwnd, dpi, &sys, &palette, zh);
@@ -565,26 +589,37 @@ fn show_router_preview(ctx: &UiThreadContext) {
     let (x, y, w, h) =
         place_popup_near_anchor(router_anchor, pw, ph, (8.0 * scale).round() as i32);
 
-    if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+    let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+        let was_vis = inter.preview_visible;
+        let same_rect = inter.preview_rect == Some((x, y, w, h));
         inter.preview_visible = true;
+        inter.preview_hidden_since = None;
+        inter.preview_rect = Some((x, y, w, h));
         inter.preview_card_key = None;
         inter.preview_system = false;
         inter.preview_router = true;
         inter.preview_anchor = router_anchor;
         inter.leave_started = None;
-    }
+        (!was_vis || !same_rect, !was_vis)
+    } else {
+        (true, true)
+    };
 
     unsafe {
-        let _ = SetWindowPos(
-            ctx.preview_hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE,
-        );
-        let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
+        if need_move {
+            let _ = SetWindowPos(
+                ctx.preview_hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE,
+            );
+        }
+        if need_show {
+            let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
+        }
     }
     if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
         pr.paint_router(ctx.preview_hwnd, dpi, &router, &palette, zh);
@@ -598,13 +633,20 @@ fn hide_preview(ctx: &UiThreadContext) {
         .map(|mut i| {
             let v = i.preview_visible;
             i.preview_visible = false;
+            i.preview_rect = None;
             i.preview_card_key = None;
             i.preview_system = false;
             i.preview_router = false;
+            if v {
+                i.preview_hidden_since = Some(Instant::now());
+            }
             v
         })
         .unwrap_or(false);
     if was {
+        if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+            pr.invalidate();
+        }
         unsafe {
             let _ = ShowWindow(ctx.preview_hwnd, SW_HIDE);
         }
@@ -1496,15 +1538,28 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_TIMER if wparam.0 == TIMER_WATCHDOG => {
             if let Some(ctx) = current_ctx() {
-                let dragging = ctx
+                let (dragging, release_preview_buf) = ctx
                     .interaction
-                    .try_borrow()
-                    .map(|i| i.dragging)
-                    .unwrap_or(false);
+                    .try_borrow_mut()
+                    .map(|mut i| {
+                        let rel = !i.preview_visible
+                            && i.preview_hidden_since
+                                .is_some_and(|t| t.elapsed().as_secs() >= 30);
+                        if rel {
+                            i.preview_hidden_since = None;
+                        }
+                        (i.dragging, rel)
+                    })
+                    .unwrap_or((false, false));
                 if !dragging {
                     sync_placement(&ctx, false);
                 }
-                ctx.panel.maybe_reclaim_idle();
+                if release_preview_buf {
+                    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+                        pr.release_surface();
+                    }
+                }
+                ctx.panel.maybe_suspend_or_reclaim_idle();
             }
             LRESULT(0)
         }

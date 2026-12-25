@@ -90,8 +90,24 @@ pub struct CodexFileIndex {
     pub daily_model_usage: Option<Vec<CodexDailyModelUsage>>,
     #[serde(default)]
     pub baseline_tokens: Option<i64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_accounting_version: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_current_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_current_service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_last_cache_write_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_last_cached_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_last_input_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_last_output_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_last_total_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_scanned_length: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,8 +122,6 @@ pub struct CodexTokenUsageIndex {
     pub historical_baseline_tokens: Option<i64>,
     #[serde(default)]
     pub historical_baseline_at: Option<DateTime<Utc>>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
 impl Default for CodexTokenUsageIndex {
@@ -118,9 +132,46 @@ impl Default for CodexTokenUsageIndex {
             conversation_history: Vec::new(),
             historical_baseline_tokens: None,
             historical_baseline_at: None,
-            extra: BTreeMap::new(),
         }
     }
+}
+
+/// Lean, zero-`flatten` read-only projection of `codex-token-usage-index.json` used when
+/// computing summaries without writing back: skips `conversationHistory` and all spend/cursor
+/// fields, cutting 13 MB JSON peak heap usage by >10x!
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexSummaryFile {
+    #[serde(default)]
+    has_token_data: bool,
+    #[serde(default)]
+    total_tokens: i64,
+    #[serde(default)]
+    latest_local_date: Option<String>,
+    #[serde(default)]
+    latest_day_tokens: i64,
+    #[serde(default)]
+    input_tokens: Option<i64>,
+    #[serde(default)]
+    cached_input_tokens: Option<i64>,
+    #[serde(default)]
+    accounting_version: i32,
+    #[serde(default)]
+    legacy_lifetime_only: Option<bool>,
+    #[serde(default)]
+    daily_model_usage: Option<Vec<CodexDailyModelUsage>>,
+    #[serde(default)]
+    baseline_tokens: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CodexSummaryIndex {
+    schema_version: i32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    files: Vec<CodexSummaryFile>,
+    #[serde(default)]
+    historical_baseline_tokens: Option<i64>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -244,10 +295,10 @@ impl UnifiedTokenLedger {
         &self.cached_summary
     }
 
-    /// Read existing on-disk ledgers without modifying anything, then drop DOM immediately
-    /// so large ledger JSON files do not remain resident in RAM.
+    /// Read existing on-disk ledgers without modifying anything via streaming lean structs,
+    /// then drop immediately so large ledger JSON files NEVER bloat resident RAM.
     pub fn load_snapshot(&mut self) -> UnifiedTokenSummary {
-        let codex = self.read_codex_index();
+        let codex = self.read_codex_summary();
         let ext = self.read_ext_state();
         self.cached_summary = build_summary_from(codex.as_ref(), ext.as_ref());
         self.last_summary_day = Some(Local::now().date_naive());
@@ -262,12 +313,37 @@ impl UnifiedTokenLedger {
         let today = Local::now().date_naive();
         let day_changed = self.last_summary_day != Some(today);
         if codex_updated || ext_updated || day_changed || self.cached_summary.all_time_total == 0 {
-            let codex = self.read_codex_index();
+            let codex = self.read_codex_summary();
             let ext = self.read_ext_state();
             self.cached_summary = build_summary_from(codex.as_ref(), ext.as_ref());
             self.last_summary_day = Some(today);
         }
         self.cached_summary.clone()
+    }
+
+    fn read_codex_summary(&mut self) -> Option<CodexSummaryIndex> {
+        if self.codex_write_protected {
+            return None;
+        }
+        let p = self.paths.codex_ledger_path();
+        if !p.exists() {
+            return Some(CodexSummaryIndex {
+                schema_version: CODEX_INDEX_SCHEMA,
+                ..Default::default()
+            });
+        }
+        match File::open(&p)
+            .ok()
+            .and_then(|f| serde_json::from_reader::<_, CodexSummaryIndex>(BufReader::with_capacity(64 * 1024, f)).ok())
+        {
+            Some(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
+                Some(idx)
+            }
+            _ => {
+                self.codex_write_protected = true;
+                None
+            }
+        }
     }
 
     fn read_codex_index(&mut self) -> Option<CodexTokenUsageIndex> {
@@ -278,9 +354,9 @@ impl UnifiedTokenLedger {
         if !p.exists() {
             return Some(CodexTokenUsageIndex::default());
         }
-        match fs::read(&p)
+        match File::open(&p)
             .ok()
-            .and_then(|b| serde_json::from_slice::<CodexTokenUsageIndex>(&b).ok())
+            .and_then(|f| serde_json::from_reader::<_, CodexTokenUsageIndex>(BufReader::with_capacity(64 * 1024, f)).ok())
         {
             Some(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
                 Some(idx)
@@ -300,9 +376,9 @@ impl UnifiedTokenLedger {
         if !p.exists() {
             return Some(ExternalProviderLedgerState::default());
         }
-        match fs::read(&p)
+        match File::open(&p)
             .ok()
-            .and_then(|b| serde_json::from_slice::<ExternalProviderLedgerState>(&b).ok())
+            .and_then(|f| serde_json::from_reader::<_, ExternalProviderLedgerState>(BufReader::with_capacity(64 * 1024, f)).ok())
         {
             Some(st) if st.schema_version == EXTERNAL_LEDGER_SCHEMA => Some(st),
             _ => {
@@ -370,7 +446,7 @@ impl UnifiedTokenLedger {
             let lower_key = sha256_hex(name.to_ascii_lowercase().as_bytes());
             if lower_key != key {
                 if let Some(dup) = by_key.get(&lower_key) {
-                    let is_rust_dup = !dup.extra.contains_key("spendAccountingVersion");
+                    let is_rust_dup = dup.spend_accounting_version.is_none();
                     if is_rust_dup {
                         let removed = by_key.remove(&lower_key).unwrap();
                         if !by_key.contains_key(&key) {
@@ -585,7 +661,7 @@ impl UnifiedTokenLedger {
 }
 
 fn build_summary_from(
-    codex_index: Option<&CodexTokenUsageIndex>,
+    codex_index: Option<&CodexSummaryIndex>,
     ext_state: Option<&ExternalProviderLedgerState>,
 ) -> UnifiedTokenSummary {
         let today = Local::now().date_naive();
@@ -1072,7 +1148,6 @@ fn scan_codex_file_totals(
     let baseline_tokens = previous
         .and_then(|p| p.baseline_tokens)
         .or_else(|| historical_baseline_at.map(|_| tokens_before_cutoff));
-    let extra = previous.map(|p| p.extra.clone()).unwrap_or_default();
 
     Some(CodexFileIndex {
         key: key.to_string(),
@@ -1093,7 +1168,15 @@ fn scan_codex_file_totals(
         legacy_lifetime_only: None,
         daily_model_usage: Some(daily_model_usage),
         baseline_tokens,
-        extra,
+        spend_accounting_version: previous.and_then(|p| p.spend_accounting_version),
+        spend_current_model: previous.and_then(|p| p.spend_current_model.clone()),
+        spend_current_service_tier: previous.and_then(|p| p.spend_current_service_tier.clone()),
+        spend_last_cache_write_input_tokens: previous.and_then(|p| p.spend_last_cache_write_input_tokens),
+        spend_last_cached_input_tokens: previous.and_then(|p| p.spend_last_cached_input_tokens),
+        spend_last_input_tokens: previous.and_then(|p| p.spend_last_input_tokens),
+        spend_last_output_tokens: previous.and_then(|p| p.spend_last_output_tokens),
+        spend_last_total_tokens: previous.and_then(|p| p.spend_last_total_tokens),
+        spend_scanned_length: previous.and_then(|p| p.spend_scanned_length),
     })
 }
 

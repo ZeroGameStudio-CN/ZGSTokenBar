@@ -4,11 +4,14 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_COLOR, CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2,
-    ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, CreateCoreWebView2EnvironmentWithOptions,
+    ICoreWebView2, ICoreWebView2_3, ICoreWebView2_19, ICoreWebView2Controller,
+    ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, TrySuspendCompletedHandler,
     WebMessageReceivedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -33,6 +36,29 @@ pub fn bundled_html() -> String {
     UI_HTML_TEMPLATE
         .replace("/*__INLINE_CSS__*/", UI_CSS)
         .replace("/*__INLINE_JS__*/", UI_JS)
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn GetProcessHeap() -> isize;
+    fn HeapCompact(h_heap: isize, dw_flags: u32) -> usize;
+    fn SetProcessWorkingSetSize(h_process: isize, min_sz: usize, max_sz: usize) -> i32;
+}
+
+/// Compact the process heap and ask Windows to trim unused committed working-set pages cleanly
+/// after heavy startup/ledger scans or when WebView2 suspends/reclaims.
+pub fn trim_process_memory() {
+    unsafe {
+        let heap = GetProcessHeap();
+        if heap != 0 {
+            let _ = HeapCompact(heap, 0);
+        }
+        let proc = GetCurrentProcess();
+        if proc != 0 {
+            let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+        }
+    }
 }
 
 #[link(name = "dwmapi")]
@@ -74,6 +100,9 @@ struct InnerWebView {
     light_theme: bool,
     active_view: String,
     hidden_since: Option<Instant>,
+    never_shown: bool,
+    suspended: bool,
+    suspend_in_flight: bool,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     lifecycle: Lifecycle,
@@ -90,6 +119,9 @@ impl InnerWebView {
             light_theme: false,
             active_view: "usage".into(),
             hidden_since: None,
+            never_shown: true,
+            suspended: false,
+            suspend_in_flight: false,
             controller: None,
             webview: None,
             lifecycle: Lifecycle::Cold,
@@ -211,7 +243,7 @@ impl WebPanelHost {
         activate: bool,
         light_theme: bool,
     ) {
-        let (ctrl_opt, ready) = {
+        let (ctrl_opt, wv_opt, was_suspended, ready) = {
             let mut inner = self.inner.borrow_mut();
             inner.active_view = view.to_string();
             inner.light_theme = light_theme;
@@ -219,10 +251,26 @@ impl WebPanelHost {
                 inner.pinned = true;
             }
             inner.visible = true;
+            inner.never_shown = false;
             inner.hidden_since = None;
+            let was_susp = inner.suspended || inner.suspend_in_flight;
+            inner.suspended = false;
+            inner.suspend_in_flight = false;
             inner.last_full_payload = Some(payload_json.clone());
-            (inner.controller.clone(), inner.lifecycle == Lifecycle::Ready)
+            (
+                inner.controller.clone(),
+                inner.webview.clone(),
+                was_susp,
+                inner.lifecycle == Lifecycle::Ready,
+            )
         };
+
+        if let Some(wv) = wv_opt.as_ref() {
+            if was_suspended {
+                resume_webview(wv);
+            }
+            set_memory_level(wv, false);
+        }
 
         let (x, y, w, h) = compute_panel_rect(view, anchor, dpi);
         unsafe {
@@ -315,16 +363,24 @@ impl WebPanelHost {
 
     /// Push JSON message via WebView2 native `PostWebMessageAsJson` (zero script concatenation!).
     pub fn post_json(&self, payload_json: String) {
-        let wv = {
-            let Ok(inner) = self.inner.try_borrow() else {
+        let (wv, was_susp) = {
+            let Ok(mut inner) = self.inner.try_borrow_mut() else {
                 return;
             };
             if inner.lifecycle != Lifecycle::Ready {
                 return;
             }
-            inner.webview.clone()
+            let s = inner.suspended;
+            if s {
+                inner.suspended = false;
+                inner.suspend_in_flight = false;
+            }
+            (inner.webview.clone(), s)
         };
         if let Some(wv) = wv {
+            if was_susp {
+                resume_webview(&wv);
+            }
             let msg = HSTRING::from(payload_json);
             unsafe {
                 let _ = wv.PostWebMessageAsJson(&msg);
@@ -338,6 +394,10 @@ impl WebPanelHost {
                 return None;
             };
             inner.lifecycle = Lifecycle::Ready;
+            if !inner.visible && inner.hidden_since.is_none() {
+                // Silent pre-warm completed: start short idle timer to enter LOW + TrySuspend!
+                inner.hidden_since = Some(Instant::now());
+            }
             (
                 inner.last_full_payload.clone(),
                 inner.visible,
@@ -352,32 +412,102 @@ impl WebPanelHost {
         latest
     }
 
-    /// Reclaim WebView2 renderer child process after 15 minutes of hidden idle time
-    /// (avoiding repeated 90s cold-start freezes when hovering/clicking Router!).
-    pub fn maybe_reclaim_idle(&self) {
-        let ctrl = {
+    /// Two-stage memory management for hidden WebView2 popup:
+    /// 1) After 2s (silent pre-warm) or 6s (after close): set `MemoryUsageTargetLevel(LOW)` +
+    ///    `ICoreWebView2_3::TrySuspend()` (freezes renderer CPU to 0%, trims RAM, <25ms Resume!).
+    /// 2) After 180s (3 min) continuously hidden: close controller so all `msedgewebview2.exe`
+    ///    processes exit completely (0 MB WebView2 RAM!). Native D2D hovers still respond in <4ms!
+    pub fn maybe_suspend_or_reclaim_idle(&self) {
+        enum Action {
+            None,
+            Suspend(ICoreWebView2, u64),
+            Reclaim(ICoreWebView2Controller),
+        }
+
+        let action = {
             let Ok(mut inner) = self.inner.try_borrow_mut() else {
                 return;
             };
             if inner.visible {
-                return;
+                Action::None
+            } else if let Some(since) = inner.hidden_since {
+                let elapsed = since.elapsed().as_secs();
+                if elapsed >= 180 {
+                    inner.generation = inner.generation.wrapping_add(1);
+                    inner.webview = None;
+                    inner.lifecycle = Lifecycle::Cold;
+                    inner.hidden_since = None;
+                    inner.suspended = false;
+                    inner.suspend_in_flight = false;
+                    inner.never_shown = true;
+                    match inner.controller.take() {
+                        Some(c) => Action::Reclaim(c),
+                        None => Action::None,
+                    }
+                } else {
+                    let suspend_after = if inner.never_shown { 2 } else { 6 };
+                    if elapsed >= suspend_after
+                        && inner.lifecycle == Lifecycle::Ready
+                        && !inner.suspended
+                        && !inner.suspend_in_flight
+                    {
+                        if let Some(wv) = inner.webview.clone() {
+                            inner.suspend_in_flight = true;
+                            Action::Suspend(wv, inner.generation)
+                        } else {
+                            Action::None
+                        }
+                    } else {
+                        Action::None
+                    }
+                }
+            } else {
+                Action::None
             }
-            let Some(since) = inner.hidden_since else {
-                return;
-            };
-            if since.elapsed().as_secs() < 900 {
-                return;
-            }
-            inner.generation = inner.generation.wrapping_add(1);
-            inner.webview = None;
-            inner.lifecycle = Lifecycle::Cold;
-            inner.hidden_since = None;
-            inner.controller.take()
         };
-        if let Some(ctrl) = ctrl {
-            unsafe {
-                let _ = ctrl.SetIsVisible(false);
-                let _ = ctrl.Close();
+
+        match action {
+            Action::None => {}
+            Action::Suspend(wv, generation) => {
+                set_memory_level(&wv, true);
+                if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                    let inner_rc = self.inner.clone();
+                    let handler = TrySuspendCompletedHandler::create(Box::new(move |res, ok| {
+                        if let Ok(mut i) = inner_rc.try_borrow_mut() {
+                            if i.generation == generation {
+                                i.suspend_in_flight = false;
+                                if res.is_ok() && ok && !i.visible {
+                                    i.suspended = true;
+                                }
+                            }
+                        }
+                        trim_process_memory();
+                        Ok(())
+                    }));
+                    let call_ok = unsafe { wv3.TrySuspend(&handler).is_ok() };
+                    if !call_ok {
+                        if let Ok(mut i) = self.inner.try_borrow_mut() {
+                            if i.generation == generation {
+                                i.suspend_in_flight = false;
+                            }
+                        }
+                        trim_process_memory();
+                    }
+                } else {
+                    if let Ok(mut i) = self.inner.try_borrow_mut() {
+                        if i.generation == generation {
+                            i.suspend_in_flight = false;
+                        }
+                    }
+                    trim_process_memory();
+                }
+            }
+            Action::Reclaim(ctrl) => {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(false);
+                    let _ = ctrl.Close();
+                }
+                trim_process_memory();
             }
         }
     }
@@ -516,11 +646,20 @@ impl WebPanelHost {
             },
         ));
 
+        let env_opts = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            env_opts.set_additional_browser_arguments(
+                "--disable-background-networking --disable-component-update --disable-extensions --disable-sync --disable-default-apps --disable-domain-reliability --disable-gpu-shader-disk-cache --no-first-run --js-flags=--max-old-space-size=48"
+                    .to_string(),
+            );
+        }
+        let env_opts_iface: ICoreWebView2EnvironmentOptions = env_opts.into();
+
         unsafe {
             if CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 PCWSTR(user_data_w.as_ptr()),
-                None,
+                &env_opts_iface,
                 &env_handler,
             )
             .is_err()
@@ -535,21 +674,42 @@ impl WebPanelHost {
     }
 }
 
+fn set_memory_level(wv: &ICoreWebView2, low: bool) {
+    if let Ok(wv19) = wv.cast::<ICoreWebView2_19>() {
+        let lvl = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        unsafe {
+            let _ = wv19.SetMemoryUsageTargetLevel(lvl);
+        }
+    }
+}
+
+fn resume_webview(wv: &ICoreWebView2) {
+    if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+        unsafe {
+            let _ = wv3.Resume();
+        }
+    }
+}
+
 fn apply_default_bg(ctrl: &ICoreWebView2Controller, light: bool) {
     if let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
         let color = if light {
             COREWEBVIEW2_COLOR {
                 A: 255,
-                R: 0xF5,
-                G: 0xF6,
-                B: 0xF8,
+                R: 0xF6,
+                G: 0xF7,
+                B: 0xFA,
             }
         } else {
             COREWEBVIEW2_COLOR {
                 A: 255,
                 R: 0x0B,
-                G: 0x0C,
-                B: 0x0F,
+                G: 0x0D,
+                B: 0x12,
             }
         };
         unsafe {

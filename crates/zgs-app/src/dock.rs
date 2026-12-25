@@ -833,7 +833,7 @@ impl DockRenderer {
                             right: rr,
                             bottom: cy + 3.5,
                         };
-                        // Subtle emerald capsule glow behind active readout (legacy DrawRate)
+                        // Subtle frosted sapphire-platinum capsule behind active readout
                         if active {
                             let glow = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
@@ -846,9 +846,14 @@ impl DockRenderer {
                                 radiusY: 7.0,
                             };
                             if let Ok(gb) =
-                                rt.CreateSolidColorBrush(&rgba(52, 220, 150, 0.14), None)
+                                rt.CreateSolidColorBrush(&rgba(122, 162, 247, 0.14), None)
                             {
                                 rt.FillRoundedRectangle(&glow, &gb);
+                            }
+                            if let Ok(ge) =
+                                rt.CreateSolidColorBrush(&rgba(148, 184, 255, 0.22), None)
+                            {
+                                rt.DrawRoundedRectangle(&glow, &ge, 0.7, None);
                             }
                         }
                         let rate_col = if active {
@@ -866,7 +871,7 @@ impl DockRenderer {
                                 DWRITE_MEASURING_MODE_NATURAL,
                             );
                         }
-                        // Tiny live emerald pulse dot beside "tok/s"
+                        // Crisp luminous sapphire live dot beside "tok/s"
                         let unit_top = cy + 2.0;
                         let unit_bot = lh - 4.0;
                         let unit_cy = (unit_top + unit_bot) / 2.0;
@@ -874,7 +879,7 @@ impl DockRenderer {
                             let dot_x = (blk.left + rr) / 2.0 - 15.5;
                             if dot_x >= blk.left + 2.5 {
                                 if let Ok(db) =
-                                    rt.CreateSolidColorBrush(&rgba(52, 220, 150, 0.92), None)
+                                    rt.CreateSolidColorBrush(&rgba(122, 162, 247, 0.96), None)
                                 {
                                     rt.FillEllipse(
                                         &D2D1_ELLIPSE {
@@ -995,9 +1000,9 @@ impl DockRenderer {
                 }
             }
 
-            // Subtle warm pace-warning halo when primary window depletes before reset
+            // Subtle champagne pace-warning halo when primary window depletes before reset
             if ring.pace_warning && !ring.has_error && !hovered {
-                if let Ok(halo) = rt.CreateSolidColorBrush(&rgba(252, 196, 64, 0.32), None) {
+                if let Ok(halo) = rt.CreateSolidColorBrush(&rgba(230, 181, 102, 0.34), None) {
                     rt.DrawEllipse(
                         &D2D1_ELLIPSE {
                             point: Vector2 { X: cx, Y: r_cy },
@@ -1012,7 +1017,7 @@ impl DockRenderer {
             }
 
             // Outer ring track
-            let track_alpha = if hovered { 0.24 } else { 0.18 };
+            let track_alpha = if hovered { 0.24 } else { 0.17 };
             if let Ok(track) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, track_alpha), None) {
                 rt.DrawEllipse(
                     &D2D1_ELLIPSE {
@@ -1026,10 +1031,10 @@ impl DockRenderer {
                 );
             }
 
-            // Outer ring progress arc (semantic health band: Emerald / Gold / Coral)
+            // Outer ring progress arc (luxury provider accent when healthy, Champagne <=30%, Soft Rose <=15%)
             if let Some(rem) = ring.remaining_percent {
                 let frac = (rem / 100.0).clamp(0.0, 1.0) as f32;
-                let col = band_color(Some(rem));
+                let col = ring_color(&ring.provider, Some(rem), false);
                 if let Ok(arc_brush) = rt.CreateSolidColorBrush(&col, None) {
                     if frac >= 0.995 {
                         rt.DrawEllipse(
@@ -1077,8 +1082,8 @@ impl DockRenderer {
                         );
                     }
                     let s_frac = (sec / 100.0).clamp(0.0, 1.0) as f32;
-                    let mut scol = band_color(Some(sec));
-                    scol.a = 0.90;
+                    let mut scol = ring_color(&ring.provider, Some(sec), true);
+                    scol.a = 0.92;
                     if let Ok(ib) = rt.CreateSolidColorBrush(&scol, None) {
                         if s_frac >= 0.995 {
                             rt.DrawEllipse(
@@ -1162,15 +1167,15 @@ impl DockRenderer {
                 rt.FillRoundedRectangle(&pill, &bg);
             }
             let edge_col = if critical {
-                rgba(255, 99, 99, 0.72)
+                rgba(236, 107, 126, 0.78)
             } else {
-                rgba(255, 255, 255, if hovered { 0.42 } else { 0.26 })
+                rgba(255, 255, 255, if hovered { 0.42 } else { 0.24 })
             };
             if let Ok(eb) = rt.CreateSolidColorBrush(&edge_col, None) {
                 rt.DrawRoundedRectangle(&pill, &eb, 0.75, None);
             }
             let txt_col = if critical {
-                rgba(255, 118, 118, 1.0)
+                rgba(244, 132, 148, 1.0)
             } else {
                 rgba(244, 247, 252, 0.96)
             };
@@ -1211,11 +1216,11 @@ impl DockRenderer {
                 rgba(203, 213, 225, 0.90)
             };
             let state_col = match state {
-                "running" => rgba(52, 220, 150, 1.0),
-                "queued" | "waiting" => rgba(96, 165, 250, 1.0),
-                "cleanup" => rgba(252, 196, 64, 1.0),
+                "running" => rgba(76, 195, 168, 1.0),
+                "queued" | "waiting" => rgba(122, 162, 247, 1.0),
+                "cleanup" => rgba(230, 181, 102, 1.0),
                 "idle" => rgba(148, 163, 184, 0.92),
-                _ => rgba(255, 99, 99, 0.95),
+                _ => rgba(236, 107, 126, 0.96),
             };
             let active_idx: i32 = match state {
                 "running" => 1,
@@ -1360,9 +1365,19 @@ pub struct PreviewRenderer {
     font_row_r: IDWriteTextFormat,
     font_small: IDWriteTextFormat,
     font_footer: IDWriteTextFormat,
+    last_sig: u64,
 }
 
 impl PreviewRenderer {
+    pub fn invalidate(&mut self) {
+        self.last_sig = 0;
+    }
+
+    pub fn release_surface(&mut self) {
+        self.surface.release();
+        self.last_sig = 0;
+    }
+
     pub fn new() -> windows::core::Result<Self> {
         unsafe {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -1401,6 +1416,7 @@ impl PreviewRenderer {
                 font_row_r: mk(11.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
                 font_small: mk(9.5, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING)?,
                 font_footer: mk(9.5, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_CENTER)?,
+                last_sig: 0,
             })
         }
     }
@@ -1489,6 +1505,10 @@ impl PreviewRenderer {
         }
         let pw = (rc.right - rc.left).max(1) as u32;
         let ph = (rc.bottom - rc.top).max(1) as u32;
+        let sig = compute_router_preview_sig(router, pw, ph, dpi, palette, zh);
+        if sig == self.last_sig && sig != 0 {
+            return;
+        }
 
         if self.rt.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -1590,11 +1610,11 @@ impl PreviewRenderer {
             }
 
             let dot_col = if !router.available {
-                rgba(255, 99, 99, 0.96)
+                rgba(236, 107, 126, 0.96)
             } else {
                 match router.state.as_str() {
-                    "running" => rgba(52, 220, 150, 1.0),
-                    "queued" => rgba(96, 165, 250, 1.0),
+                    "running" => rgba(76, 195, 168, 1.0),
+                    "queued" => rgba(122, 162, 247, 1.0),
                     _ => rgba(148, 163, 184, 0.88),
                 }
             };
@@ -1681,7 +1701,7 @@ impl PreviewRenderer {
                         right: lw - 13.0,
                         bottom: y + 26.0,
                     },
-                    rgba(255, 118, 118, 0.92),
+                    rgba(236, 107, 126, 0.94),
                 );
             } else {
                 let now_epoch = Utc::now().timestamp_millis() as f64 / 1000.0;
@@ -1776,7 +1796,7 @@ impl PreviewRenderer {
                                 right: lw - 13.0,
                                 bottom: y + 15.0,
                             },
-                            rgba(52, 220, 150, 0.96),
+                            rgba(76, 195, 168, 0.98),
                         );
                         y += 18.0;
                     }
@@ -1849,9 +1869,9 @@ impl PreviewRenderer {
                                 st.to_string()
                             };
                             let st_col = if st == "cleanup" {
-                                rgba(252, 196, 64, 0.96)
+                                rgba(230, 181, 102, 0.98)
                             } else if is_busy {
-                                rgba(52, 220, 150, 0.98)
+                                rgba(76, 195, 168, 0.98)
                             } else {
                                 rgba(148, 163, 184, 0.78)
                             };
@@ -1934,9 +1954,9 @@ impl PreviewRenderer {
                                     let d = fmt_elapsed_short(w);
                                     let txt = if zh { format!("等 {d}") } else { format!("wait {d}") };
                                     let col = if w >= 600.0 {
-                                        rgba(252, 196, 64, 0.96)
+                                        rgba(230, 181, 102, 0.98)
                                     } else {
-                                        rgba(96, 165, 250, 0.94)
+                                        rgba(122, 162, 247, 0.96)
                                     };
                                     (txt, col)
                                 }
@@ -1945,7 +1965,7 @@ impl PreviewRenderer {
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("")
                                         .to_string(),
-                                    rgba(96, 165, 250, 0.92),
+                                    rgba(122, 162, 247, 0.94),
                                 ),
                             };
                             draw_text(
@@ -2033,9 +2053,11 @@ impl PreviewRenderer {
                     Some(&blend),
                     ULW_ALPHA,
                 );
+                self.last_sig = sig;
             } else {
                 self.rt = None;
                 self.icons.clear();
+                self.last_sig = 0;
             }
             let _ = ReleaseDC(None, screen_dc);
         }
@@ -2059,6 +2081,10 @@ impl PreviewRenderer {
         }
         let pw = (rc.right - rc.left).max(1) as u32;
         let ph = (rc.bottom - rc.top).max(1) as u32;
+        let sig = compute_system_preview_sig(sys, pw, ph, dpi, palette, zh);
+        if sig == self.last_sig && sig != 0 {
+            return;
+        }
 
         if self.rt.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -2161,7 +2187,7 @@ impl PreviewRenderer {
 
             // Header
             let mut y = 11.0f32;
-            if let Ok(dot) = rt.CreateSolidColorBrush(&rgba(52, 220, 150, 1.0), None) {
+            if let Ok(dot) = rt.CreateSolidColorBrush(&rgba(122, 162, 247, 1.0), None) {
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: Vector2 {
@@ -2418,9 +2444,11 @@ impl PreviewRenderer {
                     Some(&blend),
                     ULW_ALPHA,
                 );
+                self.last_sig = sig;
             } else {
                 self.rt = None;
                 self.icons.clear();
+                self.last_sig = 0;
             }
             let _ = ReleaseDC(None, screen_dc);
         }
@@ -2435,6 +2463,10 @@ impl PreviewRenderer {
         }
         let pw = (rc.right - rc.left).max(1) as u32;
         let ph = (rc.bottom - rc.top).max(1) as u32;
+        let sig = compute_ring_preview_sig(ring, pw, ph, dpi, palette, zh);
+        if sig == self.last_sig && sig != 0 {
+            return;
+        }
 
         if self.rt.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
@@ -2619,8 +2651,18 @@ impl PreviewRenderer {
                 );
                 y += 24.0;
             } else {
-                for w in ring.windows.iter().take(4) {
-                    y = self.draw_preview_window(rt, w, lw, y, accent_col, now, zh);
+                for (w_idx, w) in ring.windows.iter().take(4).enumerate() {
+                    y = self.draw_preview_window(
+                        rt,
+                        &ring.provider,
+                        w,
+                        w_idx > 0,
+                        lw,
+                        y,
+                        accent_col,
+                        now,
+                        zh,
+                    );
                 }
             }
 
@@ -2641,7 +2683,7 @@ impl PreviewRenderer {
                             right: lw - 13.0,
                             bottom: y + 15.0,
                         },
-                        rgba(91, 212, 170, 0.96),
+                        rgba(122, 162, 247, 0.96),
                     );
                     y += 18.0;
                 }
@@ -2659,7 +2701,7 @@ impl PreviewRenderer {
                         right: lw - 13.0,
                         bottom: y + 15.0,
                     },
-                    rgba(248, 113, 113, 0.96),
+                    rgba(236, 107, 126, 0.96),
                 );
             }
 
@@ -2706,9 +2748,11 @@ impl PreviewRenderer {
                     Some(&blend),
                     ULW_ALPHA,
                 );
+                self.last_sig = sig;
             } else {
                 self.rt = None;
                 self.icons.clear();
+                self.last_sig = 0;
             }
             let _ = ReleaseDC(None, screen_dc);
         }
@@ -2717,7 +2761,9 @@ impl PreviewRenderer {
     unsafe fn draw_preview_window(
         &self,
         rt: &ID2D1DCRenderTarget,
+        provider: &str,
         w: &QuotaWindow,
+        is_secondary: bool,
         lw: f32,
         mut y: f32,
         accent: D2D1_COLOR_F,
@@ -2775,7 +2821,7 @@ impl PreviewRenderer {
         if let Some(r) = rem {
             let fill_w = (track_w * (r as f32 / 100.0).clamp(0.0, 1.0)).max(if r > 0.5 { 4.0 } else { 0.0 });
             if fill_w > 0.0 {
-                let col = band_color(Some(r));
+                let col = ring_color(provider, Some(r), is_secondary);
                 let _ = accent;
                 let fill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -2980,27 +3026,134 @@ unsafe fn draw_vector_chevron(
     }
 }
 
-/// Legacy GlassDockPainter semantic health-band color:
-/// Emerald (#34DC96) > 30%, Warm Gold (#FCC440) 15-30%, Coral Red (#FF6363) <= 15%, Slate unknown.
-fn band_color(remaining: Option<f64>) -> D2D1_COLOR_F {
+/// Harmonized luxury ring color:
+/// - Critical <= 15%: Soft Rose Coral (#EC6B7E)
+/// - Warning  <= 30%: Champagne Gold  (#E6B566)
+/// - Healthy   > 30%: Provider's refined brand accent (outer vs harmonic inner ring tint!)
+/// - Unknown:         Cool Titanium Slate
+fn ring_color(provider: &str, remaining: Option<f64>, is_secondary: bool) -> D2D1_COLOR_F {
     match remaining {
-        Some(v) if v <= 15.0 => rgba(255, 99, 99, 1.0),
-        Some(v) if v <= 30.0 => rgba(252, 196, 64, 1.0),
-        Some(_) => rgba(52, 220, 150, 1.0),
-        None => rgba(203, 213, 225, 0.85),
+        Some(v) if v <= 15.0 => rgba(236, 107, 126, 1.0),
+        Some(v) if v <= 30.0 => rgba(230, 181, 102, 1.0),
+        Some(_) => match (provider.to_ascii_lowercase().as_str(), is_secondary) {
+            ("antigravity" | "agy", false) => rgba(115, 157, 245, 1.0), // Luminous Sapphire
+            ("antigravity" | "agy", true) => rgba(125, 211, 252, 0.96), // Ice Sky
+            ("codex", false) => rgba(69, 191, 163, 1.0),                // Refined Platinum Jade
+            ("codex", true) => rgba(124, 217, 197, 0.94),               // Seafoam Silver
+            ("grok", false) => rgba(148, 197, 255, 1.0),                // Titanium Sky
+            ("grok", true) => rgba(203, 213, 225, 0.94),                // Silver Frost
+            ("claude", false) => rgba(226, 149, 120, 1.0),              // Champagne Terracotta
+            ("claude", true) => rgba(240, 185, 158, 0.94),              // Warm Sand
+            ("cursor", _) => rgba(94, 234, 212, 1.0),                   // Opal Cyan
+            ("deepseek", _) => rgba(96, 165, 250, 1.0),                 // Royal Cobalt
+            ("copilot", _) => rgba(167, 139, 250, 1.0),                 // Soft Iris
+            _ => rgba(122, 162, 247, 1.0),                              // Default Sapphire
+        },
+        None => rgba(148, 163, 184, 0.80),
     }
 }
 
-/// Legacy GlassDockPainter system-bar load color:
-/// Coral Red > 80%, Warm Gold > 50%, Emerald <= 50%.
+/// Refined telemetry load color for C/M/D/G/N bars & System Hover Card:
+/// Soft Rose > 82%, Champagne Gold 56–82%, Cool Titanium-Sapphire <= 55%.
 fn load_color(value: f64) -> D2D1_COLOR_F {
-    if value > 80.0 {
-        rgba(255, 107, 107, 1.0)
-    } else if value > 50.0 {
-        rgba(252, 196, 64, 1.0)
+    if value > 82.0 {
+        rgba(236, 107, 126, 1.0)
+    } else if value > 55.0 {
+        rgba(230, 181, 102, 1.0)
     } else {
-        rgba(52, 220, 150, 1.0)
+        rgba(122, 162, 247, 0.96)
     }
+}
+
+fn compute_ring_preview_sig(
+    ring: &DockRingItem,
+    pw: u32,
+    ph: u32,
+    dpi: u32,
+    palette: &str,
+    zh: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    1u8.hash(&mut h);
+    pw.hash(&mut h);
+    ph.hash(&mut h);
+    dpi.hash(&mut h);
+    palette.hash(&mut h);
+    zh.hash(&mut h);
+    (Utc::now().timestamp() / 60).hash(&mut h);
+    ring.card_key.hash(&mut h);
+    ring.provider.hash(&mut h);
+    ring.label.hash(&mut h);
+    ring.badge.hash(&mut h);
+    ring.error.hash(&mut h);
+    ring.remaining_percent.map(|v| v.round() as i32).hash(&mut h);
+    ring.windows.len().hash(&mut h);
+    for w in ring.windows.iter().take(4) {
+        w.label.hash(&mut h);
+        w.used_percent.map(|v| v.round() as i32).hash(&mut h);
+        w.resets_at.map(|t| t.timestamp() / 60).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn compute_system_preview_sig(
+    sys: &SystemMetricsSnapshot,
+    pw: u32,
+    ph: u32,
+    dpi: u32,
+    palette: &str,
+    zh: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    2u8.hash(&mut h);
+    pw.hash(&mut h);
+    ph.hash(&mut h);
+    dpi.hash(&mut h);
+    palette.hash(&mut h);
+    zh.hash(&mut h);
+    sys.cpu_percent.map(|v| v.round() as i32).hash(&mut h);
+    sys.memory_percent.map(|v| v.round() as i32).hash(&mut h);
+    sys.disk_percent.map(|v| v.round() as i32).hash(&mut h);
+    sys.gpu_percent.map(|v| v.round() as i32).hash(&mut h);
+    sys.net_util_percent.map(|v| v.round() as i32).hash(&mut h);
+    sys.net_rx_bps.map(|v| (v / 1024.0).round() as i64).hash(&mut h);
+    sys.net_tx_bps.map(|v| (v / 1024.0).round() as i64).hash(&mut h);
+    (sys.net_total_rx_bytes / (1024 * 1024)).hash(&mut h);
+    (sys.net_total_tx_bytes / (1024 * 1024)).hash(&mut h);
+    h.finish()
+}
+
+fn compute_router_preview_sig(
+    router: &RouterOverview,
+    pw: u32,
+    ph: u32,
+    dpi: u32,
+    palette: &str,
+    zh: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    3u8.hash(&mut h);
+    pw.hash(&mut h);
+    ph.hash(&mut h);
+    dpi.hash(&mut h);
+    palette.hash(&mut h);
+    zh.hash(&mut h);
+    router.available.hash(&mut h);
+    router.state.hash(&mut h);
+    router.running_count.hash(&mut h);
+    router.queued_count.hash(&mut h);
+    router.error.hash(&mut h);
+    if router.running_count > 0 || router.queued_count > 0 {
+        Utc::now().timestamp().hash(&mut h);
+    }
+    if let Some(v) = &router.verify_overview {
+        v.get("slots").and_then(|s| s.as_array()).map(|a| a.len()).hash(&mut h);
+        v.get("queued").and_then(|q| q.as_array()).map(|a| a.len()).hash(&mut h);
+    }
+    h.finish()
 }
 
 fn load_icon_bitmaps(rt: &ID2D1DCRenderTarget) -> HashMap<&'static str, ID2D1Bitmap> {
@@ -3123,29 +3276,29 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 fn palette_gradient(palette: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
     match palette.trim().to_ascii_lowercase().as_str() {
         "midnight" => (
-            rgba(22, 29, 48, 0.96),
-            rgba(13, 17, 30, 0.97),
-            rgba(147, 197, 253, 0.22),
+            rgba(20, 26, 42, 0.96),
+            rgba(11, 14, 24, 0.98),
+            rgba(122, 162, 247, 0.24),
         ),
         "slate" => (
-            rgba(36, 43, 56, 0.94),
-            rgba(24, 29, 39, 0.96),
-            rgba(255, 255, 255, 0.19),
+            rgba(32, 39, 52, 0.95),
+            rgba(21, 26, 36, 0.97),
+            rgba(255, 255, 255, 0.18),
         ),
         "obsidian" => (
-            rgba(18, 20, 26, 0.97),
-            rgba(9, 10, 14, 0.98),
-            rgba(255, 255, 255, 0.16),
+            rgba(17, 19, 26, 0.97),
+            rgba(9, 11, 16, 0.98),
+            rgba(255, 255, 255, 0.15),
         ),
         "frost" => (
-            rgba(46, 54, 68, 0.88),
-            rgba(30, 36, 48, 0.90),
-            rgba(255, 255, 255, 0.28),
+            rgba(44, 52, 66, 0.89),
+            rgba(28, 34, 46, 0.92),
+            rgba(255, 255, 255, 0.26),
         ),
         _ => (
-            rgba(28, 32, 43, 0.95),
-            rgba(18, 21, 29, 0.97),
-            rgba(255, 255, 255, 0.18),
+            rgba(24, 28, 38, 0.96),
+            rgba(15, 18, 26, 0.98),
+            rgba(255, 255, 255, 0.17),
         ),
     }
 }
@@ -3166,7 +3319,7 @@ fn parse_hex_color(hex: &str) -> D2D1_COLOR_F {
             return rgba(r, g, b, 1.0);
         }
     }
-    rgba(91, 212, 170, 1.0)
+    rgba(122, 162, 247, 1.0)
 }
 
 #[cfg(test)]

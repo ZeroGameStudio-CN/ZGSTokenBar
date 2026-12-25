@@ -1,8 +1,9 @@
 (() => {
+  const DEFAULT_ACCENT = '#7aa2f7';
   const PROV_COLORS = {
-    codex: '#10a37f', agy: '#60a5fa', antigravity: '#60a5fa',
-    grok: '#38bdf8', claude: '#d97757', copilot: '#a78bfa',
-    cursor: '#34d399', deepseek: '#4f8cff'
+    codex: '#45bfa3', agy: '#739df5', antigravity: '#739df5',
+    grok: '#94c5ff', claude: '#e29578', copilot: '#a78bfa',
+    cursor: '#5eead4', deepseek: '#60a5fa'
   };
   const PROV_NAMES = {
     codex: 'Codex', agy: 'AGY', antigravity: 'AGY',
@@ -373,11 +374,11 @@
             <div class="spark-wrap">
               <svg class="spark-svg" viewBox="0 0 270 40" preserveAspectRatio="none">
                 <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">
-                  <stop id="sg-stop0" offset="0%" stop-color="#5bd4aa" stop-opacity="0.38"/>
-                  <stop id="sg-stop1" offset="100%" stop-color="#5bd4aa" stop-opacity="0.02"/>
+                  <stop id="sg-stop0" offset="0%" stop-color="#7aa2f7" stop-opacity="0.34"/>
+                  <stop id="sg-stop1" offset="100%" stop-color="#7aa2f7" stop-opacity="0.02"/>
                 </linearGradient></defs>
                 <path id="u-spark-area" d="M0,40 L270,40 Z" fill="url(#sg)"/>
-                <path id="u-spark-line" d="M0,38 L270,38" fill="none" stroke="#5bd4aa" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                <path id="u-spark-line" d="M0,38 L270,38" fill="none" stroke="#7aa2f7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </div>
             <div class="bar-rail" id="u-rate-rail"></div>
@@ -385,7 +386,7 @@
           </div>
 
           <div class="split-strip">
-            <div class="split-cell"><span><span class="dot" style="background:var(--accent)"></span> ${t('生成中', 'Generating')}</span><span class="val" id="u-gen-cnt">0</span></div>
+            <div class="split-cell"><span><span class="dot" style="background:var(--ok)"></span> ${t('生成中', 'Generating')}</span><span class="val" id="u-gen-cnt">0</span></div>
             <div class="split-cell"><span><span class="dot" style="background:var(--purple)"></span> ${t('工具中', 'Tools')}</span><span class="val" id="u-tool-cnt">0</span></div>
           </div>
 
@@ -415,8 +416,8 @@
               <span class="card-sub" id="u-sys-top">CPU — · RAM —</span>
             </div>
             <div class="card-head" style="font-size:11px">
-              <span style="color:#67b8f7" id="u-net-rx">↓ —</span>
-              <span style="color:#a796f8" id="u-net-tx">↑ —</span>
+              <span style="color:#7dd3fc" id="u-net-rx">↓ —</span>
+              <span style="color:#a78bfa" id="u-net-tx">↑ —</span>
               <span class="muted" id="u-net-tot"></span>
             </div>
           </div>
@@ -474,7 +475,7 @@
     const hasRate = scope ? (scopedProv && scopedProv.windowTokS > 0) : (rate.totalTokS != null);
     const genCount = scope ? (scopedProv?.generating ?? 0) : (rate.generatingCount ?? 0);
     const toolCount = scope ? (scopedProv?.tools ?? 0) : (rate.toolsCount ?? 0);
-    const accent = scope ? (PROV_COLORS[scope] || '#5bd4aa') : '#5bd4aa';
+    const accent = scope ? (PROV_COLORS[scope] || DEFAULT_ACCENT) : DEFAULT_ACCENT;
 
     const dot = $('u-dot');
     if (dot) { dot.style.background = accent; dot.style.boxShadow = `0 0 8px ${accent}`; }
@@ -503,7 +504,7 @@
     const rail = $('u-rate-rail');
     if (rail) {
       const railHtml = provs.filter(p => p.windowTokS > 0).map(p =>
-        `<div class="bar-seg" style="width:${p.sharePercent.toFixed(1)}%;background:${PROV_COLORS[p.providerId] || '#5bd4aa'}"></div>`
+        `<div class="bar-seg" style="width:${p.sharePercent.toFixed(1)}%;background:${PROV_COLORS[p.providerId] || DEFAULT_ACCENT}"></div>`
       ).join('');
       setHtml(rail, railHtml);
     }
@@ -511,7 +512,7 @@
     if (leg) {
       const items = provs.filter(p => p.windowTokS > 0);
       const legHtml = items.length
-        ? items.map(p => `<span class="legend-item"><span class="dot" style="background:${PROV_COLORS[p.providerId] || '#5bd4aa'}"></span>${esc(p.displayName)} ${p.windowTokS.toFixed(1)} (${p.sharePercent.toFixed(0)}%)</span>`).join('')
+        ? items.map(p => `<span class="legend-item"><span class="dot" style="background:${PROV_COLORS[p.providerId] || DEFAULT_ACCENT}"></span>${esc(p.displayName)} ${p.windowTokS.toFixed(1)} (${p.sharePercent.toFixed(0)}%)</span>`).join('')
         : `<span class="card-sub">${t('当前 30s 内无已完成模型输出', 'No model output in last 30s')}</span>`;
       setHtml(leg, legHtml);
     }
@@ -624,7 +625,7 @@
   }
 
   function renderSessionInner(turn, expanded) {
-    const pcol = PROV_COLORS[turn.providerId] || '#5bd4aa';
+    const pcol = PROV_COLORS[turn.providerId] || DEFAULT_ACCENT;
     const phaseCls = turn.phase === 'generating' ? 'gen' : turn.phase === 'tools' ? 'tools' : '';
     const phaseTxt = turn.phase === 'generating' ? t('生成中', 'Gen')
       : turn.phase === 'tools' ? t('工具中', 'Tools')
@@ -678,7 +679,7 @@
     if (S.mountedView !== 'usage') return;
     const token = S.parts.ledger || {};
     const scope = S.selectedProvider;
-    const accent = scope ? (PROV_COLORS[scope] || '#5bd4aa') : '#5bd4aa';
+    const accent = scope ? (PROV_COLORS[scope] || DEFAULT_ACCENT) : DEFAULT_ACCENT;
     setText($('u-all-total'), fmtTok(token.allTimeTotal));
 
     document.querySelectorAll('#u-period-pills .pill').forEach(p => {
@@ -715,9 +716,9 @@
     if (brkEl) {
       const brkHtml = (!scope && periodRows.length > 0 && periodTotal > 0)
         ? `<div class="bar-rail" style="margin-top:2px">${periodRows.map(r =>
-            `<div class="bar-seg" style="width:${(r.sharePercent || 0).toFixed(1)}%;background:${PROV_COLORS[r.providerId] || '#5bd4aa'}" title="${esc(r.displayName)} ${fmtTok(r.tokens)}"></div>`
+            `<div class="bar-seg" style="width:${(r.sharePercent || 0).toFixed(1)}%;background:${PROV_COLORS[r.providerId] || DEFAULT_ACCENT}" title="${esc(r.displayName)} ${fmtTok(r.tokens)}"></div>`
           ).join('')}</div><div class="legend" style="margin-top:2px">${periodRows.map(r =>
-            `<span class="legend-item"><span class="dot" style="background:${PROV_COLORS[r.providerId] || '#5bd4aa'}"></span>${esc(r.displayName)} ${fmtTok(r.tokens)} (${(r.sharePercent || 0).toFixed(0)}%)</span>`
+            `<span class="legend-item"><span class="dot" style="background:${PROV_COLORS[r.providerId] || DEFAULT_ACCENT}"></span>${esc(r.displayName)} ${fmtTok(r.tokens)} (${(r.sharePercent || 0).toFixed(0)}%)</span>`
           ).join('')}</div>`
         : '';
       setHtml(brkEl, brkHtml);
@@ -944,7 +945,8 @@
               ${c.error ? `<div class="danger" style="font-size:11px">⚠ ${esc(c.error)}</div>` : ''}
               ${filterCardWindows(c).map(w => {
                 const rem = w.unlimited ? 100 : (w.usedPercent != null ? Math.max(0, Math.min(100, 100 - w.usedPercent)) : null);
-                const col = rem == null ? '#64748b' : rem <= 15 ? '#ff6363' : rem <= 30 ? '#fcc440' : '#34dc96';
+                const healthyCol = PROV_COLORS[c.provider] || c.accent || DEFAULT_ACCENT;
+                const col = rem == null ? '#64748b' : rem <= 15 ? '#ec6b7e' : rem <= 30 ? '#e6b566' : healthyCol;
                 const paceObj = w.pace;
                 const paceTxt = paceObj ? (zh() ? paceObj.labelZh : paceObj.labelEn) : (w.paceHint || '');
                 const paceCls = paceObj ? (paceObj.status === 'exhausted' ? 'danger' : paceObj.status === 'warning' ? 'amber' : 'muted') : 'muted';
@@ -1005,7 +1007,7 @@
     const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
 
     const dot = $('r-dot');
-    if (dot) dot.style.background = r.available ? (r.state === 'running' ? '#34dc96' : '#60a5fa') : '#ff6363';
+    if (dot) dot.style.background = r.available ? (r.state === 'running' ? '#4cc3a8' : '#7aa2f7') : '#ec6b7e';
     const stateZh = !r.available ? t('未连接', 'Offline')
       : r.state === 'running' ? t('运行中', 'Running')
       : r.state === 'queued' ? t('排队中', 'Queued')
