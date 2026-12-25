@@ -1,16 +1,23 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::JobObjects::IsProcessInJob;
 use windows::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CreateEventW, CreateMutexW,
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-    GetCurrentProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    OpenEventW, OpenProcess, PROCESS_CREATE_PROCESS, PROCESS_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, STARTUPINFOEXW, SetEvent, UpdateProcThreadAttribute,
-    WaitForSingleObject, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateMutexW, CreateProcessW,
+    DeleteProcThreadAttributeList, EVENT_MODIFY_STATE, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetCurrentProcessId, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, OpenEventW, OpenProcess, PROCESS_CREATE_PROCESS,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, STARTUPINFOEXW, STARTUPINFOW,
+    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 use windows::core::{PCWSTR, PWSTR};
@@ -19,6 +26,11 @@ const RELAUNCH_ENV: &str = "ZGSTOKENBAR_JOB_BREAKAWAY_ATTEMPTED";
 const HANDSHAKE_PREFIX: &str = r"Local\ZGSTokenBar.Isolation.";
 pub const ACTIVATE_EVENT_NAME: &str = r"Local\ZGSTokenBar.App.Activate";
 pub const INSTANCE_MUTEX_NAME: &str = r"Local\ZGSTokenBar.App.SingleInstance";
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+}
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
@@ -35,7 +47,9 @@ pub fn is_in_any_job() -> bool {
 }
 
 /// Relaunch outside a terminating host Job Object (e.g. terminal/agent supervisor) by parenting
-/// the replacement process to Windows Explorer (`Shell_TrayWnd`), or falling back to breakaway.
+/// a hidden `cmd.exe` broker to Windows Explorer (`explorer.exe`) with an explicit Unicode
+/// environment block so the replacement process receives the handshake token and inherits
+/// Explorer's jobless lifetime. Falls back to `CREATE_BREAKAWAY_FROM_JOB`.
 /// Returns `true` if the current process should exit because an escaped replacement took over.
 pub fn try_relaunch_outside_job(isolated_data_root: bool) -> bool {
     if isolated_data_root {
@@ -45,7 +59,9 @@ pub fn try_relaunch_outside_job(isolated_data_root: bool) -> bool {
     // Safety: single-threaded startup before tokio/worker threads spawn.
     unsafe { std::env::remove_var(RELAUNCH_ENV) };
 
-    if let Some(token) = attempt.filter(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit())) {
+    if let Some(token) =
+        attempt.filter(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
         let escaped = !is_in_any_job();
         if escaped && confirm_replacement(&token) {
             return false; // We ARE the escaped replacement; continue normal startup!
@@ -59,15 +75,26 @@ pub fn try_relaunch_outside_job(isolated_data_root: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
+    let exe_str = exe.to_string_lossy().to_string();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cmdline = build_cmdline(&exe.to_string_lossy(), &args);
+    let app_cmdline = build_cmdline(&exe_str, &args);
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
 
-    // 1) Try Explorer-parented spawn (escapes non-breakaway nested jobs on Windows!).
-    if run_handshake(|token| spawn_with_explorer_parent(&cmdline, token)) {
+    let cmd_exe = std::env::var("SystemRoot")
+        .map(|r| format!(r"{r}\System32\cmd.exe"))
+        .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+    let broker_cmdline = format!("{} /d /s /v:off /c \"{app_cmdline}\"", quote_arg(&cmd_exe));
+
+    // 1) Try Explorer-parented hidden cmd.exe broker (escapes non-breakaway nested jobs).
+    if run_handshake(|token| {
+        spawn_with_explorer_parent(&cmd_exe, &broker_cmdline, cwd.as_deref(), token)
+    }) {
         return true;
     }
     // 2) Fallback: direct CREATE_BREAKAWAY_FROM_JOB.
-    if run_handshake(|token| spawn_breakaway(&cmdline, token)) {
+    if run_handshake(|token| spawn_breakaway(&exe_str, &app_cmdline, cwd.as_deref(), token)) {
         return true;
     }
     false
@@ -102,7 +129,8 @@ fn confirm_replacement(token: &str) -> bool {
         let Ok(ready) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ready_w.as_ptr())) else {
             return false;
         };
-        let Ok(accepted) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(acc_w.as_ptr())) else {
+        let Ok(accepted) = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(acc_w.as_ptr()))
+        else {
             let _ = CloseHandle(ready);
             return false;
         };
@@ -114,96 +142,177 @@ fn confirm_replacement(token: &str) -> bool {
     }
 }
 
-fn spawn_with_explorer_parent(cmdline: &str, token: &str) -> bool {
-    let class_w = wide("Shell_TrayWnd");
-    unsafe {
-        let Ok(tray) = FindWindowW(PCWSTR(class_w.as_ptr()), None) else {
-            return false;
-        };
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(tray, Some(&mut pid));
-        if pid == 0 {
-            return false;
-        }
-        let Ok(parent) = OpenProcess(PROCESS_CREATE_PROCESS, false, pid) else {
-            return false;
-        };
-
-        let mut size = 0usize;
-        let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
-        if size == 0 {
-            let _ = CloseHandle(parent);
-            return false;
-        }
-        let mut attr_buf = vec![0u8; size];
-        let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut _);
-        if InitializeProcThreadAttributeList(Some(attr_list), 1, None, &mut size).is_err() {
-            let _ = CloseHandle(parent);
-            return false;
-        }
-        let mut parent_val = parent;
-        let upd_ok = UpdateProcThreadAttribute(
-            attr_list,
-            0,
-            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
-            Some(&mut parent_val as *mut HANDLE as *const _),
-            std::mem::size_of::<HANDLE>(),
-            None,
-            None,
-        )
-        .is_ok();
-
-        let mut spawned = false;
-        if upd_ok {
-            std::env::set_var(RELAUNCH_ENV, token);
-            let mut si = STARTUPINFOEXW::default();
-            si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-            si.lpAttributeList = attr_list;
-            let mut pi = PROCESS_INFORMATION::default();
-            let mut cmd_w = wide(cmdline);
-            if CreateProcessW(
-                None,
-                Some(PWSTR(cmd_w.as_mut_ptr())),
-                None,
-                None,
-                false,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_PROCESS_GROUP,
-                None,
-                None,
-                &si.StartupInfo,
-                &mut pi,
-            )
-            .is_ok()
-            {
-                let _ = CloseHandle(pi.hThread);
-                let _ = CloseHandle(pi.hProcess);
-                spawned = true;
-            }
-            std::env::remove_var(RELAUNCH_ENV);
-        }
-        DeleteProcThreadAttributeList(attr_list);
-        let _ = CloseHandle(parent);
-        spawned
+fn build_unicode_env_block(token: &str) -> Vec<u16> {
+    // Windows requires a sorted UTF-16LE environment block ending in double NUL.
+    // Must be passed explicitly when using PROC_THREAD_ATTRIBUTE_PARENT_PROCESS; otherwise
+    // Windows copies Explorer's environment block and drops our handshake token!
+    let mut vars: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        vars.insert(k.to_ascii_uppercase(), (k, v));
     }
+    vars.insert(
+        RELAUNCH_ENV.to_ascii_uppercase(),
+        (RELAUNCH_ENV.to_string(), token.to_string()),
+    );
+    let mut block = Vec::new();
+    for (_, (k, v)) in vars {
+        let entry = format!("{k}={v}");
+        block.extend(OsStr::new(&entry).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
 }
 
-fn spawn_breakaway(cmdline: &str, token: &str) -> bool {
+fn find_explorer_pids_in_session() -> Vec<u32> {
+    let mut pids = Vec::new();
     unsafe {
-        std::env::set_var(RELAUNCH_ENV, token);
-        let mut si = STARTUPINFOEXW::default();
-        si.StartupInfo.cb = std::mem::size_of::<windows::Win32::System::Threading::STARTUPINFOW>() as u32;
+        let mut my_sid = 0u32;
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut my_sid);
+
+        // First check Shell_TrayWnd owner (primary desktop shell).
+        let class_w = wide("Shell_TrayWnd");
+        if let Ok(tray) = FindWindowW(PCWSTR(class_w.as_ptr()), None) {
+            let mut tray_pid = 0u32;
+            GetWindowThreadProcessId(tray, Some(&mut tray_pid));
+            if tray_pid != 0 {
+                pids.push(tray_pid);
+            }
+        }
+
+        // Also include any other explorer.exe in the same session as fallback.
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    let end = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                    if name.eq_ignore_ascii_case("explorer.exe") {
+                        let mut sid = u32::MAX;
+                        if ProcessIdToSessionId(entry.th32ProcessID, &mut sid) != 0
+                            && sid == my_sid
+                            && !pids.contains(&entry.th32ProcessID)
+                        {
+                            pids.push(entry.th32ProcessID);
+                        }
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+    pids
+}
+
+fn spawn_with_explorer_parent(
+    app_path: &str,
+    cmdline: &str,
+    cwd: Option<&str>,
+    token: &str,
+) -> bool {
+    let app_w = wide(app_path);
+    let cwd_w = cwd.map(wide);
+    let env_block = build_unicode_env_block(token);
+
+    for pid in find_explorer_pids_in_session() {
+        unsafe {
+            let Ok(parent) = OpenProcess(PROCESS_CREATE_PROCESS, false, pid) else {
+                continue;
+            };
+            let mut size = 0usize;
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+            if size == 0 {
+                let _ = CloseHandle(parent);
+                continue;
+            }
+            let mut attr_buf = vec![0u8; size];
+            let attr_list = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut _);
+            if InitializeProcThreadAttributeList(Some(attr_list), 1, None, &mut size).is_err() {
+                let _ = CloseHandle(parent);
+                continue;
+            }
+            let mut parent_val = parent;
+            let upd_ok = UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+                Some(&mut parent_val as *mut HANDLE as *const _),
+                std::mem::size_of::<HANDLE>(),
+                None,
+                None,
+            )
+            .is_ok();
+
+            let mut spawned = false;
+            if upd_ok {
+                let mut si = STARTUPINFOEXW::default();
+                si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+                si.lpAttributeList = attr_list;
+                let mut pi = PROCESS_INFORMATION::default();
+                let mut cmd_w = wide(cmdline);
+                if CreateProcessW(
+                    PCWSTR(app_w.as_ptr()),
+                    Some(PWSTR(cmd_w.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                    Some(env_block.as_ptr() as *const _),
+                    cwd_w.as_ref().map(|w| PCWSTR(w.as_ptr())).unwrap_or(PCWSTR::null()),
+                    &si.StartupInfo,
+                    &mut pi,
+                )
+                .is_ok()
+                {
+                    let _ = CloseHandle(pi.hThread);
+                    let _ = CloseHandle(pi.hProcess);
+                    spawned = true;
+                }
+            }
+            DeleteProcThreadAttributeList(attr_list);
+            let _ = CloseHandle(parent);
+            if spawned {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn spawn_breakaway(app_path: &str, cmdline: &str, cwd: Option<&str>, token: &str) -> bool {
+    let app_w = wide(app_path);
+    let cwd_w = cwd.map(wide);
+    let env_block = build_unicode_env_block(token);
+    unsafe {
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
         let mut pi = PROCESS_INFORMATION::default();
         let mut cmd_w = wide(cmdline);
         let ok = CreateProcessW(
-            None,
+            PCWSTR(app_w.as_ptr()),
             Some(PWSTR(cmd_w.as_mut_ptr())),
             None,
             None,
             false,
-            CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP,
-            None,
-            None,
-            &si.StartupInfo,
+            CREATE_BREAKAWAY_FROM_JOB
+                | CREATE_NEW_PROCESS_GROUP
+                | CREATE_UNICODE_ENVIRONMENT
+                | CREATE_NO_WINDOW,
+            Some(env_block.as_ptr() as *const _),
+            cwd_w.as_ref().map(|w| PCWSTR(w.as_ptr())).unwrap_or(PCWSTR::null()),
+            &si,
             &mut pi,
         )
         .is_ok();
@@ -211,24 +320,47 @@ fn spawn_breakaway(cmdline: &str, token: &str) -> bool {
             let _ = CloseHandle(pi.hThread);
             let _ = CloseHandle(pi.hProcess);
         }
-        std::env::remove_var(RELAUNCH_ENV);
         ok
     }
 }
 
-fn build_cmdline(exe: &str, args: &[String]) -> String {
-    let mut out = format!("\"{exe}\"");
-    for a in args {
-        out.push(' ');
-        if a.contains(' ') || a.contains('"') {
-            out.push('"');
-            out.push_str(&a.replace('"', "\\\""));
-            out.push('"');
-        } else {
-            out.push_str(a);
+fn quote_arg(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in value.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
         }
+        if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+            continue;
+        }
+        for _ in 0..backslashes {
+            out.push('\\');
+        }
+        backslashes = 0;
+        out.push(ch);
     }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
     out
+}
+
+fn build_cmdline(exe: &str, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(quote_arg(exe));
+    for a in args {
+        parts.push(quote_arg(a));
+    }
+    parts.join(" ")
 }
 
 /// Acquire single-instance mutex; if another instance exists, signal its activation event and return None.

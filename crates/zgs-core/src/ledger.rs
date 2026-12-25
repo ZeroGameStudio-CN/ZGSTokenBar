@@ -211,22 +211,22 @@ pub struct UnifiedTokenSummary {
 
 pub struct UnifiedTokenLedger {
     paths: AppPaths,
-    codex_index: Option<CodexTokenUsageIndex>,
     codex_write_protected: bool,
-    ext_state: Option<ExternalProviderLedgerState>,
     ext_write_protected: bool,
     cached_summary: UnifiedTokenSummary,
+    last_codex_sig: Option<(u64, i64)>,
+    last_ext_sig: Option<(u64, i64)>,
 }
 
 impl UnifiedTokenLedger {
     pub fn new(paths: AppPaths) -> Self {
         let mut ledger = Self {
             paths,
-            codex_index: None,
             codex_write_protected: false,
-            ext_state: None,
             ext_write_protected: false,
             cached_summary: UnifiedTokenSummary::default(),
+            last_codex_sig: None,
+            last_ext_sig: None,
         };
         ledger.load_snapshot();
         ledger
@@ -236,96 +236,80 @@ impl UnifiedTokenLedger {
         &self.cached_summary
     }
 
-    /// Read existing on-disk ledgers without modifying anything.
+    /// Read existing on-disk ledgers without modifying anything, then drop DOM immediately
+    /// so large ledger JSON files do not remain resident in RAM.
     pub fn load_snapshot(&mut self) -> UnifiedTokenSummary {
-        self.ensure_loaded();
-        self.cached_summary = self.build_summary();
+        let codex = self.read_codex_index();
+        let ext = self.read_ext_state();
+        self.cached_summary = build_summary_from(codex.as_ref(), ext.as_ref());
         self.cached_summary.clone()
     }
 
-    /// Incrementally refresh both Codex and External (AGY/Claude/Grok) ledgers under cross-process locks.
+    /// Incrementally refresh both Codex and External (AGY/Claude/Grok) ledgers under cross-process locks,
+    /// skipping full index deserialization when no recent session file has changed.
     pub fn refresh(&mut self, now: DateTime<Utc>) -> UnifiedTokenSummary {
-        self.ensure_loaded();
-        self.refresh_codex(now);
-        self.refresh_external(now);
-        self.cached_summary = self.build_summary();
+        let codex_updated = self.refresh_codex(now);
+        let ext_updated = self.refresh_external(now);
+        if codex_updated || ext_updated || self.cached_summary.all_time_total == 0 {
+            let codex = self.read_codex_index();
+            let ext = self.read_ext_state();
+            self.cached_summary = build_summary_from(codex.as_ref(), ext.as_ref());
+        }
         self.cached_summary.clone()
     }
 
-    fn ensure_loaded(&mut self) {
-        if self.codex_index.is_none() && !self.codex_write_protected {
-            let p = self.paths.codex_ledger_path();
-            if p.exists() {
-                match fs::read(&p)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<CodexTokenUsageIndex>(&b).ok())
-                {
-                    Some(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
-                        self.codex_index = Some(idx);
-                    }
-                    _ => {
-                        // Future schema or temporarily unreadable -> protect on-disk ledger!
-                        self.codex_write_protected = true;
-                    }
-                }
-            } else {
-                self.codex_index = Some(CodexTokenUsageIndex::default());
-            }
+    fn read_codex_index(&mut self) -> Option<CodexTokenUsageIndex> {
+        if self.codex_write_protected {
+            return None;
         }
-        if self.ext_state.is_none() && !self.ext_write_protected {
-            let p = self.paths.external_ledger_path();
-            if p.exists() {
-                match fs::read(&p)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<ExternalProviderLedgerState>(&b).ok())
-                {
-                    Some(st) if st.schema_version == EXTERNAL_LEDGER_SCHEMA => {
-                        self.ext_state = Some(st);
-                    }
-                    _ => {
-                        self.ext_write_protected = true;
-                    }
-                }
-            } else {
-                self.ext_state = Some(ExternalProviderLedgerState::default());
+        let p = self.paths.codex_ledger_path();
+        if !p.exists() {
+            return Some(CodexTokenUsageIndex::default());
+        }
+        match fs::read(&p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<CodexTokenUsageIndex>(&b).ok())
+        {
+            Some(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
+                Some(idx)
+            }
+            _ => {
+                self.codex_write_protected = true;
+                None
             }
         }
     }
 
-    fn refresh_codex(&mut self, now: DateTime<Utc>) {
-        if self.codex_write_protected {
-            return;
+    fn read_ext_state(&mut self) -> Option<ExternalProviderLedgerState> {
+        if self.ext_write_protected {
+            return None;
         }
-        let ledger_path = self.paths.codex_ledger_path();
-        let Ok(_lock) = FileLock::acquire(&ledger_path, std::time::Duration::from_secs(3)) else {
-            return;
-        };
-        // Reload latest from disk under lock so we never clobber concurrent writers.
-        if ledger_path.exists() {
-            match fs::read(&ledger_path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<CodexTokenUsageIndex>(&b).ok())
-            {
-                Some(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
-                    self.codex_index = Some(idx);
-                }
-                _ => return,
+        let p = self.paths.external_ledger_path();
+        if !p.exists() {
+            return Some(ExternalProviderLedgerState::default());
+        }
+        match fs::read(&p)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ExternalProviderLedgerState>(&b).ok())
+        {
+            Some(st) if st.schema_version == EXTERNAL_LEDGER_SCHEMA => Some(st),
+            _ => {
+                self.ext_write_protected = true;
+                None
             }
         }
-        let Some(index) = self.codex_index.as_mut() else {
-            return;
-        };
+    }
 
-        let mut by_key: HashMap<String, CodexFileIndex> = index
-            .files
-            .drain(..)
-            .map(|f| (f.key.clone(), f))
-            .collect();
-
-        // Scan recent Codex sessions (last 14 days) incrementally.
+    fn refresh_codex(&mut self, now: DateTime<Utc>) -> bool {
+        if self.codex_write_protected {
+            return false;
+        }
+        // Scan recent Codex session metadata first; skip parsing the multi-MB index if nothing changed!
         let homes = self.paths.discover_codex_homes();
         let cutoff = now - Duration::days(14);
         let mut discovered: HashMap<String, (PathBuf, std::time::SystemTime, u64)> = HashMap::new();
+        let mut total_len = 0u64;
+        let mut max_ticks = 0i64;
         for home in homes {
             collect_recent_jsonl(&home.join("sessions"), cutoff, 4, &mut |p, mt, len| {
                 if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
@@ -339,6 +323,29 @@ impl UnifiedTokenLedger {
                 }
             });
         }
+        for (_, mt, len) in discovered.values() {
+            total_len = total_len.saturating_add(*len);
+            max_ticks = max_ticks.max(system_time_to_dotnet_ticks(*mt));
+        }
+        let sig = (total_len, max_ticks);
+        if self.last_codex_sig == Some(sig) {
+            return false;
+        }
+
+        let ledger_path = self.paths.codex_ledger_path();
+        let Ok(_lock) = FileLock::acquire(&ledger_path, std::time::Duration::from_secs(3)) else {
+            return false;
+        };
+        let mut index = match self.read_codex_index() {
+            Some(i) => i,
+            None => return false,
+        };
+
+        let mut by_key: HashMap<String, CodexFileIndex> = index
+            .files
+            .drain(..)
+            .map(|f| (f.key.clone(), f))
+            .collect();
 
         let mut changed = false;
         let baseline_cutoff = index.historical_baseline_at;
@@ -371,40 +378,25 @@ impl UnifiedTokenLedger {
         index.files = files;
 
         if changed {
-            if let Ok(bytes) = serde_json::to_vec(index) {
+            if let Ok(bytes) = serde_json::to_vec(&index) {
                 let _ = atomic_write_unlocked(&ledger_path, &bytes);
             }
         }
+        self.last_codex_sig = Some(sig);
+        changed
     }
 
-    fn refresh_external(&mut self, now: DateTime<Utc>) {
+    fn refresh_external(&mut self, now: DateTime<Utc>) -> bool {
         if self.ext_write_protected {
-            return;
+            return false;
         }
-        let ledger_path = self.paths.external_ledger_path();
-        let Ok(_lock) = FileLock::acquire(&ledger_path, std::time::Duration::from_secs(3)) else {
-            return;
-        };
-        if ledger_path.exists() {
-            if let Some(st) = fs::read(&ledger_path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<ExternalProviderLedgerState>(&b).ok())
-            {
-                if st.schema_version == EXTERNAL_LEDGER_SCHEMA {
-                    self.ext_state = Some(st);
-                } else {
-                    return;
-                }
-            }
-        }
-        let Some(state) = self.ext_state.as_mut() else {
-            return;
-        };
-
-        let mut changed = false;
         let cutoff = now - Duration::days(90);
+        let mut agy_files = Vec::new();
+        let mut claude_files = Vec::new();
+        let mut grok_files = Vec::new();
+        let mut total_len = 0u64;
+        let mut max_ticks = 0i64;
 
-        // AGY transcripts
         if let Ok(entries) = fs::read_dir(self.paths.agy_dir.join("brain")) {
             for entry in entries.flatten() {
                 let p = entry
@@ -421,59 +413,19 @@ impl UnifiedTokenLedger {
                     if dt < cutoff {
                         continue;
                     }
-                    let key = p.to_string_lossy().to_string();
                     let ticks = system_time_to_dotnet_ticks(mt);
-                    if state
-                        .files
-                        .get(&key)
-                        .is_some_and(|e| e.length == meta.len() as i64 && e.last_write_utc_ticks == ticks)
-                    {
-                        continue;
-                    }
-                    if let Some((by_day, by_cache)) = parse_agy_file_ledger(&p) {
-                        state.files.insert(
-                            key,
-                            ExternalFileEntry {
-                                provider: PROVIDER_AGY.into(),
-                                length: meta.len() as i64,
-                                last_write_utc_ticks: ticks,
-                                by_day,
-                                by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
-                            },
-                        );
-                        changed = true;
-                    }
+                    total_len = total_len.saturating_add(meta.len());
+                    max_ticks = max_ticks.max(ticks);
+                    agy_files.push((p, meta.len() as i64, ticks));
                 }
             }
         }
-
-        // Claude project JSONL files
         collect_recent_jsonl(&self.paths.claude_dir.join("projects"), cutoff, 2, &mut |p, mt, len| {
-            let key = p.to_string_lossy().to_string();
             let ticks = system_time_to_dotnet_ticks(mt);
-            if state
-                .files
-                .get(&key)
-                .is_some_and(|e| e.length == len as i64 && e.last_write_utc_ticks == ticks)
-            {
-                return;
-            }
-            if let Some((by_day, by_cache)) = parse_claude_file_ledger(&p) {
-                state.files.insert(
-                    key,
-                    ExternalFileEntry {
-                        provider: PROVIDER_CLAUDE.into(),
-                        length: len as i64,
-                        last_write_utc_ticks: ticks,
-                        by_day,
-                        by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
-                    },
-                );
-                changed = true;
-            }
+            total_len = total_len.saturating_add(len);
+            max_ticks = max_ticks.max(ticks);
+            claude_files.push((p, len as i64, ticks));
         });
-
-        // Grok sessions
         if let Ok(entries) = fs::read_dir(self.paths.grok_dir.join("sessions")) {
             for entry in entries.flatten() {
                 let p = entry.path().join("usage.json");
@@ -486,41 +438,113 @@ impl UnifiedTokenLedger {
                     if dt < cutoff {
                         continue;
                     }
-                    let key = p.to_string_lossy().to_string();
                     let ticks = system_time_to_dotnet_ticks(mt);
-                    if state
-                        .files
-                        .get(&key)
-                        .is_some_and(|e| e.length == meta.len() as i64 && e.last_write_utc_ticks == ticks)
-                    {
-                        continue;
-                    }
-                    if let Some((by_day, by_cache)) = parse_grok_usage_ledger(&p, dt) {
-                        state.files.insert(
-                            key,
-                            ExternalFileEntry {
-                                provider: PROVIDER_GROK.into(),
-                                length: meta.len() as i64,
-                                last_write_utc_ticks: ticks,
-                                by_day,
-                                by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
-                            },
-                        );
-                        changed = true;
-                    }
+                    total_len = total_len.saturating_add(meta.len());
+                    max_ticks = max_ticks.max(ticks);
+                    grok_files.push((p, meta.len() as i64, ticks, dt));
                 }
+            }
+        }
+        let sig = (total_len, max_ticks);
+        if self.last_ext_sig == Some(sig) {
+            return false;
+        }
+
+        let ledger_path = self.paths.external_ledger_path();
+        let Ok(_lock) = FileLock::acquire(&ledger_path, std::time::Duration::from_secs(3)) else {
+            return false;
+        };
+        let mut state = match self.read_ext_state() {
+            Some(s) => s,
+            None => return false,
+        };
+        let mut changed = false;
+
+        for (p, len, ticks) in agy_files {
+            let key = p.to_string_lossy().to_string();
+            if state
+                .files
+                .get(&key)
+                .is_some_and(|e| e.length == len && e.last_write_utc_ticks == ticks)
+            {
+                continue;
+            }
+            if let Some((by_day, by_cache)) = parse_agy_file_ledger(&p) {
+                state.files.insert(
+                    key,
+                    ExternalFileEntry {
+                        provider: PROVIDER_AGY.into(),
+                        length: len,
+                        last_write_utc_ticks: ticks,
+                        by_day,
+                        by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
+                    },
+                );
+                changed = true;
+            }
+        }
+        for (p, len, ticks) in claude_files {
+            let key = p.to_string_lossy().to_string();
+            if state
+                .files
+                .get(&key)
+                .is_some_and(|e| e.length == len && e.last_write_utc_ticks == ticks)
+            {
+                continue;
+            }
+            if let Some((by_day, by_cache)) = parse_claude_file_ledger(&p) {
+                state.files.insert(
+                    key,
+                    ExternalFileEntry {
+                        provider: PROVIDER_CLAUDE.into(),
+                        length: len,
+                        last_write_utc_ticks: ticks,
+                        by_day,
+                        by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
+                    },
+                );
+                changed = true;
+            }
+        }
+        for (p, len, ticks, dt) in grok_files {
+            let key = p.to_string_lossy().to_string();
+            if state
+                .files
+                .get(&key)
+                .is_some_and(|e| e.length == len && e.last_write_utc_ticks == ticks)
+            {
+                continue;
+            }
+            if let Some((by_day, by_cache)) = parse_grok_usage_ledger(&p, dt) {
+                state.files.insert(
+                    key,
+                    ExternalFileEntry {
+                        provider: PROVIDER_GROK.into(),
+                        length: len,
+                        last_write_utc_ticks: ticks,
+                        by_day,
+                        by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
+                    },
+                );
+                changed = true;
             }
         }
 
         if changed {
             state.updated_at = now;
-            if let Ok(bytes) = serde_json::to_vec(state) {
+            if let Ok(bytes) = serde_json::to_vec(&state) {
                 let _ = atomic_write_unlocked(&ledger_path, &bytes);
             }
         }
+        self.last_ext_sig = Some(sig);
+        changed
     }
+}
 
-    fn build_summary(&self) -> UnifiedTokenSummary {
+fn build_summary_from(
+    codex_index: Option<&CodexTokenUsageIndex>,
+    ext_state: Option<&ExternalProviderLedgerState>,
+) -> UnifiedTokenSummary {
         let today = Local::now().date_naive();
         let today_str = today.format("%Y-%m-%d").to_string();
         let week_start = today - Duration::days(6);
@@ -535,7 +559,7 @@ impl UnifiedTokenLedger {
 
         // 1) Codex total (100% matching CodexTokenUsageReader.BuildSummary!)
         let mut codex_total = 0i64;
-        if let Some(idx) = &self.codex_index {
+        if let Some(idx) = codex_index {
             let mut sum_files = 0i64;
             let mut sum_baseline_delta = 0i64;
             let mut codex_in = 0i64;
@@ -613,7 +637,7 @@ impl UnifiedTokenLedger {
         }
 
         // 2) External providers (AGY, Grok, Claude)
-        if let Some(ext) = &self.ext_state {
+        if let Some(ext) = ext_state {
             for entry in ext.files.values() {
                 for (day_str, &tok) in &entry.by_day {
                     if tok <= 0 {
@@ -760,7 +784,6 @@ impl UnifiedTokenLedger {
             periods,
             heatmap_84d: heatmap,
         }
-    }
 }
 
 fn scan_codex_file_totals(

@@ -96,14 +96,12 @@ impl SharedAppState {
             .map(|b| sha256_hex(&b));
         let engine = QuotaEngine::new(paths.clone());
         let quota = engine.load_cached();
-        let ledger = UnifiedTokenLedger::new(paths.clone());
-        let tokens = ledger.summary().clone();
         Self {
             paths,
             build_id,
             settings,
             quota,
-            tokens,
+            tokens: UnifiedTokenSummary::default(),
             live_rate: LiveOutputRate::default(),
             turns: Vec::new(),
             scanned_bytes: 0,
@@ -352,11 +350,16 @@ pub fn spawn_background_runtime(
         }
     });
 
-    // 4) Token ledger incremental refresh loop (every 30s)
+    // 4) Token ledger incremental refresh loop (every 30s, delayed 5s after startup to avoid double-parse)
     let ledger_state = state.clone();
     rt.spawn(async move {
         let paths = ledger_state.read().unwrap().paths.clone();
         let mut ledger = UnifiedTokenLedger::new(paths);
+        if let Ok(mut s) = ledger_state.write() {
+            s.tokens = ledger.summary().clone();
+        }
+        notify_main(main_hwnd_raw, WM_STATE_UPDATED);
+        tokio::time::sleep(Duration::from_secs(5)).await;
         loop {
             let summary = ledger.refresh(Utc::now());
             if let Ok(mut s) = ledger_state.write() {
