@@ -1431,14 +1431,14 @@ impl PreviewRenderer {
             .as_ref()
             .and_then(|v| v.get("slots"))
             .and_then(|s| s.as_array())
-            .map(|a| a.len().min(4))
+            .map(|a| a.len().min(5))
             .unwrap_or(0);
         let queued = router
             .verify_overview
             .as_ref()
             .and_then(|v| v.get("queued"))
             .and_then(|q| q.as_array())
-            .map(|a| a.len().min(3))
+            .map(|a| a.len().min(4))
             .unwrap_or(0);
         let active_runs = router
             .active_views
@@ -1451,7 +1451,7 @@ impl PreviewRenderer {
             h += 18.0 + active_runs as f32 * 18.0;
         }
         if slots > 0 {
-            h += 18.0 + slots as f32 * 19.0;
+            h += 18.0 + slots as f32 * 20.0;
         }
         if queued > 0 {
             h += 18.0 + queued as f32 * 18.0;
@@ -1459,7 +1459,7 @@ impl PreviewRenderer {
             h += 24.0;
         }
         h += 26.0; // footer
-        (292, (h.ceil() as i32).clamp(112, 290))
+        (316, (h.ceil() as i32).clamp(112, 336))
     }
 
     /// Dedicated instant (<4ms) Native D2D Router Hover Preview Card — zero WebView2 boot latency!
@@ -1674,6 +1674,32 @@ impl PreviewRenderer {
                     rgba(255, 118, 118, 0.92),
                 );
             } else {
+                let now_epoch = Utc::now().timestamp_millis() as f64 / 1000.0;
+                // Map slotId -> active verify task (displayName, phase, startedAt)
+                let mut active_by_slot: HashMap<&str, (&str, &str, Option<f64>)> = HashMap::new();
+                if let Some(act_arr) = router
+                    .verify_overview
+                    .as_ref()
+                    .and_then(|v| v.get("active"))
+                    .and_then(|a| a.as_array())
+                {
+                    for a in act_arr {
+                        if let Some(sid) = a.get("slotId").and_then(|v| v.as_str()) {
+                            let task = a
+                                .get("displayName")
+                                .or_else(|| a.get("sourceTaskId"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let phase = a.get("phase").and_then(|v| v.as_str()).unwrap_or("");
+                            let started = a
+                                .get("startedAt")
+                                .or_else(|| a.get("createdAt"))
+                                .and_then(|v| v.as_f64());
+                            active_by_slot.insert(sid, (task, phase, started));
+                        }
+                    }
+                }
+
                 // Active Editor tasks
                 let active_runs: Vec<&serde_json::Value> = router
                     .active_views
@@ -1707,11 +1733,17 @@ impl PreviewRenderer {
                             .or_else(|| cur.get("task"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("running");
-                        let phase = cur
-                            .get("phase")
-                            .or_else(|| cur.get("state"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("running");
+                        let elapsed_txt = cur
+                            .get("startedAt")
+                            .and_then(|v| v.as_f64())
+                            .map(|st| fmt_elapsed_short((now_epoch - st).max(0.0)))
+                            .unwrap_or_else(|| {
+                                cur.get("phase")
+                                    .or_else(|| cur.get("state"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("running")
+                                    .to_string()
+                            });
                         draw_text(
                             rt,
                             &format!("{proj} · {task}"),
@@ -1719,17 +1751,17 @@ impl PreviewRenderer {
                             D2D_RECT_F {
                                 left: 13.0,
                                 top: y,
-                                right: lw - 76.0,
+                                right: lw - 82.0,
                                 bottom: y + 15.0,
                             },
                             rgba(232, 238, 248, 0.96),
                         );
                         draw_text(
                             rt,
-                            phase,
+                            &elapsed_txt,
                             &self.font_row_r,
                             D2D_RECT_F {
-                                left: lw - 80.0,
+                                left: lw - 86.0,
                                 top: y,
                                 right: lw - 13.0,
                                 bottom: y + 15.0,
@@ -1740,7 +1772,7 @@ impl PreviewRenderer {
                     }
                 }
 
-                // Verify slots
+                // Verify slots (with live elapsed running duration & active task!)
                 let slots = router
                     .verify_overview
                     .as_ref()
@@ -1761,7 +1793,8 @@ impl PreviewRenderer {
                             rgba(148, 163, 184, 0.88),
                         );
                         y += 16.0;
-                        for s in arr.iter().take(4) {
+                        for s in arr.iter().take(5) {
+                            let sid = s.get("slotId").and_then(|v| v.as_str()).unwrap_or("");
                             let lbl = s
                                 .get("displayLabel")
                                 .or_else(|| s.get("slotId"))
@@ -1771,47 +1804,77 @@ impl PreviewRenderer {
                                 .get("state")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("idle");
-                            let pend = s.get("pendingCount").and_then(|v| v.as_i64()).unwrap_or(0);
-                            let st_col = match st {
-                                "running" | "busy" | "verifying" => rgba(52, 220, 150, 0.98),
-                                "cleanup" => rgba(252, 196, 64, 0.96),
-                                _ => rgba(148, 163, 184, 0.90),
+                            let is_busy = matches!(
+                                st,
+                                "running" | "busy" | "verifying" | "leased" | "cleanup"
+                            );
+                            let act_info = active_by_slot.get(sid).copied();
+                            let task_hint = act_info
+                                .map(|(t, _, _)| t)
+                                .filter(|t| !t.is_empty())
+                                .or_else(|| {
+                                    s.get("pkgAffinity")
+                                        .and_then(|p| p.get("taskId"))
+                                        .and_then(|v| v.as_str())
+                                        .filter(|_| is_busy)
+                                });
+                            let left_lbl = match task_hint {
+                                Some(t) if !t.is_empty() => format!("{lbl} · {t}"),
+                                _ => lbl.to_string(),
+                            };
+                            let started = act_info
+                                .and_then(|(_, _, st_ts)| st_ts)
+                                .or_else(|| s.get("leasedAt").and_then(|v| v.as_f64()));
+                            let right_s = if is_busy {
+                                match started {
+                                    Some(ts) => {
+                                        let dur = fmt_elapsed_short((now_epoch - ts).max(0.0));
+                                        if zh { format!("已跑 {dur}") } else { dur }
+                                    }
+                                    None => st.to_string(),
+                                }
+                            } else if zh {
+                                "空闲".to_string()
+                            } else {
+                                st.to_string()
+                            };
+                            let st_col = if st == "cleanup" {
+                                rgba(252, 196, 64, 0.96)
+                            } else if is_busy {
+                                rgba(52, 220, 150, 0.98)
+                            } else {
+                                rgba(148, 163, 184, 0.78)
                             };
                             draw_text(
                                 rt,
-                                lbl,
+                                &left_lbl,
                                 &self.font_row,
                                 D2D_RECT_F {
                                     left: 13.0,
                                     top: y,
-                                    right: lw - 96.0,
+                                    right: lw - 86.0,
                                     bottom: y + 16.0,
                                 },
                                 rgba(226, 232, 240, 0.95),
                             );
-                            let right_s = if pend > 0 {
-                                format!("{st} · p:{pend}")
-                            } else {
-                                st.to_string()
-                            };
                             draw_text(
                                 rt,
                                 &right_s,
                                 &self.font_row_r,
                                 D2D_RECT_F {
-                                    left: lw - 102.0,
+                                    left: lw - 92.0,
                                     top: y,
                                     right: lw - 13.0,
                                     bottom: y + 16.0,
                                 },
                                 st_col,
                             );
-                            y += 19.0;
+                            y += 20.0;
                         }
                     }
                 }
 
-                // Waiting queue top items
+                // Waiting queue top items (with live wait duration!)
                 let queued = router
                     .verify_overview
                     .as_ref()
@@ -1832,7 +1895,7 @@ impl PreviewRenderer {
                             rgba(148, 163, 184, 0.88),
                         );
                         y += 16.0;
-                        for q in qarr.iter().take(3) {
+                        for q in qarr.iter().take(4) {
                             let target = q
                                 .get("repoBranchKey")
                                 .or_else(|| q.get("target"))
@@ -1844,17 +1907,36 @@ impl PreviewRenderer {
                                 .or_else(|| q.get("task"))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            let kind = q
-                                .get("verifyKind")
-                                .or_else(|| q.get("phase"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
                             let left_txt = if !target.is_empty() && !task.is_empty() {
                                 format!("{target} · {task}")
                             } else if !task.is_empty() {
                                 task.to_string()
                             } else {
                                 target.to_string()
+                            };
+                            let wait_secs = q
+                                .get("createdAt")
+                                .or_else(|| q.get("updatedAt"))
+                                .and_then(|v| v.as_f64())
+                                .map(|c| (now_epoch - c).max(0.0));
+                            let (wait_txt, wait_col) = match wait_secs {
+                                Some(w) => {
+                                    let d = fmt_elapsed_short(w);
+                                    let txt = if zh { format!("等 {d}") } else { format!("wait {d}") };
+                                    let col = if w >= 600.0 {
+                                        rgba(252, 196, 64, 0.96)
+                                    } else {
+                                        rgba(96, 165, 250, 0.94)
+                                    };
+                                    (txt, col)
+                                }
+                                None => (
+                                    q.get("verifyKind")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    rgba(96, 165, 250, 0.92),
+                                ),
                             };
                             draw_text(
                                 rt,
@@ -1863,22 +1945,22 @@ impl PreviewRenderer {
                                 D2D_RECT_F {
                                     left: 13.0,
                                     top: y,
-                                    right: lw - 72.0,
+                                    right: lw - 76.0,
                                     bottom: y + 15.0,
                                 },
                                 rgba(226, 232, 240, 0.92),
                             );
                             draw_text(
                                 rt,
-                                kind,
+                                &wait_txt,
                                 &self.font_row_r,
                                 D2D_RECT_F {
-                                    left: lw - 76.0,
+                                    left: lw - 80.0,
                                     top: y,
                                     right: lw - 13.0,
                                     bottom: y + 15.0,
                                 },
-                                rgba(96, 165, 250, 0.92),
+                                wait_col,
                             );
                             y += 18.0;
                         }
@@ -1900,9 +1982,9 @@ impl PreviewRenderer {
             }
 
             let footer = if zh {
-                "点击打开完整 Router 队列与历史面板"
+                "点击打开完整 Router 实时看板"
             } else {
-                "Click to open full Router queue & history board"
+                "Click to open live Router board"
             };
             draw_text(
                 rt,
@@ -2927,6 +3009,17 @@ fn load_icon_bitmaps(rt: &ID2D1DCRenderTarget) -> HashMap<&'static str, ID2D1Bit
         }
     }
     map
+}
+
+fn fmt_elapsed_short(secs: f64) -> String {
+    let s = secs.max(0.0).floor() as i64;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    }
 }
 
 fn fmt_bytes_short(b: f64) -> String {

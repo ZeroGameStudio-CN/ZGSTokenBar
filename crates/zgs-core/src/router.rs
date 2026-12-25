@@ -268,7 +268,13 @@ impl RouterClient {
             .and_then(|c| c.get("queued"))
             .and_then(|q| q.as_i64())
             .unwrap_or(0);
-        let verify_running = verify_res
+        let verify_active = verify_res
+            .as_ref()
+            .and_then(|v| v.get("active"))
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.len() as i64)
+            .unwrap_or(0);
+        let verify_running_slots = verify_res
             .as_ref()
             .and_then(|v| v.get("slots"))
             .and_then(|s| s.as_array())
@@ -277,12 +283,13 @@ impl RouterClient {
                     .filter(|s| {
                         matches!(
                             s.get("state").and_then(|x| x.as_str()),
-                            Some("running" | "busy" | "verifying" | "cleanup")
+                            Some("running" | "busy" | "verifying" | "cleanup" | "leased")
                         )
                     })
                     .count() as i64
             })
             .unwrap_or(0);
+        let verify_running = verify_active.max(verify_running_slots);
 
         let total_queued = editor_queued + verify_queued;
         let total_running = running_count + verify_running;

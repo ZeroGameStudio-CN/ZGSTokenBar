@@ -180,26 +180,38 @@ html, body {
 .amber { color: var(--amber); }
 .danger { color: var(--danger); }
 
-/* Heatmap & Weekly Bars */
+/* Unified Activity Heatmaps (12w / 30d) & 7-Day Bars */
 .heatmap {
   display: grid; grid-template-columns: repeat(12, 1fr); grid-auto-flow: column;
   grid-template-rows: repeat(7, 1fr); gap: 3px; height: 68px;
 }
+.heatmap-30d {
+  display: grid; grid-template-columns: repeat(10, 1fr);
+  grid-template-rows: repeat(3, 1fr); gap: 4px; height: 68px;
+}
 .hcell {
-  border-radius: 2.5px; background: var(--tray); cursor: pointer;
+  border-radius: 3px; background: var(--tray); cursor: pointer;
   transition: transform .08s;
 }
-.hcell:hover { outline: 1px solid var(--hero); transform: scale(1.15); }
-.week-bars {
-  display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px;
-  align-items: end; height: 68px; padding-top: 4px;
+.hcell:hover { outline: 1px solid var(--hero); transform: scale(1.12); }
+.day-bars {
+  display: grid; grid-template-columns: repeat(7, 1fr); gap: 5px;
+  height: 68px; padding-top: 2px;
 }
-.wbar-col {
-  height: 100%; display: flex; align-items: flex-end; cursor: pointer;
-  background: var(--tray); border-radius: 3px; overflow: hidden;
+.dbar-item {
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  height: 100%; cursor: pointer;
 }
-.wbar-col:hover { outline: 1px solid var(--hero); }
-.wbar-fill { width: 100%; border-radius: 3px 3px 0 0; opacity: 0.85; transition: height .18s; }
+.dbar-track {
+  flex: 1; width: 100%; display: flex; align-items: flex-end;
+  background: var(--tray); border-radius: 4px; overflow: hidden;
+  border: 1px solid transparent;
+}
+.dbar-item:hover .dbar-track { border-color: var(--border-hi); }
+.dbar-item.dbar-focus .dbar-track { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent-soft); }
+.dbar-fill { width: 100%; border-radius: 3px 3px 0 0; transition: height .18s, opacity .15s; }
+.dbar-lbl { font-size: 9px; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1; }
+.dbar-item.dbar-focus .dbar-lbl { color: var(--hero); font-weight: 700; }
 .heat-tip { font-size: 10.5px; color: var(--secondary); min-height: 15px; }
 
 /* Sessions & Model Speeds */

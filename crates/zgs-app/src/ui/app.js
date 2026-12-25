@@ -116,6 +116,25 @@
     const mi = String(d.getMinutes()).padStart(2, '0');
     return `${mm}-${dd} ${hh}:${mi}`;
   }
+  function fmtDur(secs) {
+    if (secs == null || !isFinite(secs) || secs < 0) return '—';
+    const s = Math.floor(secs);
+    if (s < 60) return `${s}s`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
+    return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m`;
+  }
+  function fmtClockTs(ts) {
+    if (ts == null) return '—';
+    const d = typeof ts === 'number' ? new Date(ts > 1e12 ? ts : ts * 1000) : new Date(ts);
+    if (isNaN(d.getTime())) return '—';
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+  }
+  function elapsedFromTs(ts) {
+    if (ts == null) return null;
+    const ms = typeof ts === 'number' ? (ts > 1e12 ? ts : ts * 1000) : Date.parse(ts);
+    if (!isFinite(ms)) return null;
+    return Math.max(0, (Date.now() - ms) / 1000);
+  }
   function fmtAgo(iso) {
     if (!iso) return '';
     const secs = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
@@ -279,22 +298,15 @@
         <div class="topbar">
           <span class="status-dot" id="r-dot"></span>
           <span class="title" id="r-title">Router</span>
+          <span class="badge gen" id="r-running">${t('运行', 'Running')} 0</span>
           <span class="badge" id="r-queued">${t('排队', 'Queued')} 0</span>
-          <span class="badge" id="r-running">${t('运行', 'Running')} 0</span>
-          <div class="pills" id="r-scope-pills">
-            <button class="pill" data-rscope="today">${t('今日', 'Today')}</button>
-            <button class="pill" data-rscope="all">${t('全部', 'All')}</button>
-          </div>
-          <div class="pills" id="r-mode-pills">
-            <button class="pill" data-rmode="overview">${t('概览', 'Overview')}</button>
-            <button class="pill" data-rmode="history">${t('历史', 'History')}</button>
-          </div>
+          <span class="card-sub" id="r-clock"></span>
           <div class="spacer"></div>
+          <input class="search-input" id="routerSearch" style="width:165px" placeholder="${t('筛选槽位 / 任务 / 分支...', 'Filter slots / tasks...')}" value="${esc(S.routerSearch)}">
           ${sharedTopbarRight('router')}
         </div>
         <div class="body-scroll" id="r-scroll">
           <div class="chip-bar" id="r-projects"></div>
-          <div id="r-active-section"></div>
           <div class="card">
             <div class="card-head">
               <span class="card-title" id="r-slots-title">${t('验证槽位池', 'Verify Slots')}</span>
@@ -302,17 +314,8 @@
             </div>
             <div class="cards-grid" id="r-slots-grid"></div>
           </div>
+          <div id="r-active-section"></div>
           <div id="r-queue-card"></div>
-          <div class="card">
-            <div class="card-head">
-              <span class="card-title" id="r-recent-title">${t('近期记录', 'Recent Runs')}</span>
-              <div style="display:flex;gap:6px;align-items:center">
-                <button class="tiny-btn" data-act="loadRouterHistory" id="r-reload-hist">${t('拉取历史', 'Load History')}</button>
-                <input class="search-input" id="routerSearch" style="width:190px" placeholder="${t('搜索历史记录...', 'Search history...')}" value="${esc(S.routerSearch)}">
-              </div>
-            </div>
-            <div id="r-recent-body"></div>
-          </div>
         </div>`;
       return;
     }
@@ -380,24 +383,18 @@
 
           <div class="card" style="flex:1;min-height:0">
             <div class="card-head">
-              <span class="card-title">${t('12周用量活动', '12-Week Activity')}</span>
-              <div style="display:flex;gap:4px">
-                <div class="pills" id="u-grain-pills">
-                  <button class="pill" data-grain="daily">${t('日', 'D')}</button>
-                  <button class="pill" data-grain="weekly">${t('周', 'W')}</button>
-                </div>
-                <div class="pills" id="u-period-pills">
-                  <button class="pill" data-period="today">${t('本日', '1d')}</button>
-                  <button class="pill" data-period="week">${t('近7天', '7d')}</button>
-                  <button class="pill" data-period="30d">30d</button>
-                  <button class="pill" data-period="all">${t('总量', 'All')}</button>
-                </div>
+              <span class="card-title" id="u-act-title">${t('用量活动', 'Usage Activity')}</span>
+              <div class="pills" id="u-period-pills">
+                <button class="pill" data-period="today" title="${t('本日', 'Today')}">${t('日', '1d')}</button>
+                <button class="pill" data-period="week" title="${t('近7天', 'Last 7 days')}">${t('周', '7d')}</button>
+                <button class="pill" data-period="30d" title="${t('近30天', 'Last 30 days')}">${t('月', '30d')}</button>
+                <button class="pill" data-period="all" title="${t('总量 / 12周', 'All-time / 12w')}">${t('总', 'All')}</button>
               </div>
             </div>
             <div id="u-activity-viz"></div>
             <div class="heat-tip" id="u-heat-tip"></div>
             <div class="split-strip">
-              <div class="split-cell"><span class="muted">${t('周期合计', 'Period')}</span><span class="val" id="u-period-tot">—</span></div>
+              <div class="split-cell"><span class="muted" id="u-period-lbl">${t('周期合计', 'Period')}</span><span class="val" id="u-period-tot">—</span></div>
               <div class="split-cell"><span class="muted">${t('缓存命中', 'Cache')}</span><span class="val accent" id="u-period-hit">—</span></div>
             </div>
             <div id="u-period-breakdown"></div>
@@ -675,9 +672,21 @@
     document.querySelectorAll('#u-period-pills .pill').forEach(p => {
       p.classList.toggle('active', p.dataset.period === S.period);
     });
-    document.querySelectorAll('#u-grain-pills .pill').forEach(p => {
-      p.classList.toggle('active', p.dataset.grain === S.grain);
-    });
+
+    const titleMap = {
+      today: t('今日用量活动', 'Today Activity'),
+      week: t('近7天用量活动', '7-Day Activity'),
+      '30d': t('近30天用量活动', '30-Day Activity'),
+      all: t('总量与12周活动', 'All-Time & 12-Week'),
+    };
+    const lblMap = {
+      today: t('今日合计', 'Today'),
+      week: t('近7天合计', '7-Day'),
+      '30d': t('近30天合计', '30-Day'),
+      all: t('累计总量', 'All-Time'),
+    };
+    setText($('u-act-title'), titleMap[S.period] || t('用量活动', 'Usage Activity'));
+    setText($('u-period-lbl'), lblMap[S.period] || t('周期合计', 'Period'));
 
     const periodRows = (token.periods && token.periods[S.period]) || [];
     const scopedRows = scope ? periodRows.filter(r => r.providerId === scope) : periodRows;
@@ -689,7 +698,7 @@
     setText($('u-period-tot'), fmtTok(periodTotal));
     setText($('u-period-hit'), periodHit != null ? periodHit.toFixed(1) + '%' : '—');
 
-    // Period Provider Breakdown Bar (restores legacy per-provider share visualization!)
+    // Period Provider Breakdown Bar (synchronized with selected period)
     const brkEl = $('u-period-breakdown');
     if (brkEl) {
       if (!scope && periodRows.length > 0 && periodTotal > 0) {
@@ -705,41 +714,67 @@
       }
     }
 
-    // Heatmap (daily 84 cells) OR Weekly 12-bar chart (grain === 'weekly')!
+    // Unified Activity Visualization synced 1:1 with selected period (日 / 周 / 月 / 总)!
     const hDays = token.heatmap84d || [];
-    const hVals = hDays.map(day => scope ? ((day.byProvider && day.byProvider[scope]) || 0) : (day.total || 0));
-    const hSum = hVals.reduce((a, b) => a + b, 0);
+    const dayVal = day => scope ? ((day.byProvider && day.byProvider[scope]) || 0) : (day.total || 0);
     const vizEl = $('u-activity-viz');
+    let defaultTip = '';
     if (vizEl) {
-      if (S.grain === 'weekly') {
-        const weeks = [];
-        for (let w = 0; w < 12; w++) {
-          const slice = hVals.slice(w * 7, w * 7 + 7);
-          const sum = slice.reduce((a, b) => a + b, 0);
-          const d0 = hDays[w * 7]?.date || '';
-          const d1 = hDays[Math.min(hDays.length - 1, w * 7 + 6)]?.date || '';
-          weeks.push({ sum, label: `${d0.slice(5)} ~ ${d1.slice(5)}` });
-        }
-        const wMax = Math.max(1, ...weeks.map(x => x.sum));
-        vizEl.innerHTML = `<div class="week-bars">${weeks.map(wk => {
-          const pct = Math.max(4, Math.round((wk.sum / wMax) * 100));
-          return `<div class="wbar-col" data-hdate="${esc(wk.label)}" data-hval="${wk.sum}"><div class="wbar-fill" style="height:${pct}%;background:${accent}"></div></div>`;
+      if (S.period === 'today' || S.period === 'week') {
+        const last7 = hDays.slice(-7);
+        const vals = last7.map(dayVal);
+        const max7 = Math.max(1, ...vals);
+        const sum7 = vals.reduce((a, b) => a + b, 0);
+        const isTodayOnly = S.period === 'today';
+        vizEl.innerHTML = `<div class="day-bars">${last7.map((day, i) => {
+          const v = vals[i];
+          const isLast = i === last7.length - 1;
+          const pct = v > 0 ? Math.max(6, Math.round((v / max7) * 100)) : 0;
+          const op = isTodayOnly ? (isLast ? 1 : 0.28) : 0.90;
+          const dLbl = (day.date || '').slice(5);
+          return `<div class="dbar-item ${isTodayOnly && isLast ? 'dbar-focus' : ''}" data-hdate="${esc(day.date)}" data-hval="${v}">
+            <div class="dbar-track"><div class="dbar-fill" style="height:${pct}%;background:${accent};opacity:${op}"></div></div>
+            <span class="dbar-lbl">${esc(dLbl)}</span>
+          </div>`;
         }).join('')}</div>`;
+        const todayV = vals[vals.length - 1] || 0;
+        const avg7 = Math.round(sum7 / Math.max(1, last7.length));
+        defaultTip = isTodayOnly
+          ? `${t('今日', 'Today')} ${fmtTok(todayV)} · ${t('近7天日均', '7d avg')} ${fmtTok(avg7)}`
+          : `${t('近7天日均', '7d avg')} ${fmtTok(avg7)} · ${t('峰值', 'Peak')} ${fmtTok(Math.max(0, ...vals))}`;
+      } else if (S.period === '30d') {
+        const last30 = hDays.slice(-30);
+        const vals = last30.map(dayVal);
+        const max30 = Math.max(1, ...vals);
+        const sum30 = vals.reduce((a, b) => a + b, 0);
+        const activeDays = vals.filter(v => v > 0).length;
+        vizEl.innerHTML = `<div class="heatmap-30d">${last30.map((day, idx) => {
+          const v = vals[idx];
+          const level = v <= 0 ? 0 : Math.min(4, Math.ceil(Math.sqrt(v / max30) * 4));
+          const alpha = [0.06, 0.28, 0.52, 0.76, 1.0][level];
+          const bg = level === 0 ? 'var(--tray)' : accent;
+          const op = level === 0 ? 1 : alpha;
+          return `<div class="hcell" style="background:${bg};opacity:${op}" data-hdate="${esc(day.date)}" data-hval="${v}"></div>`;
+        }).join('')}</div>`;
+        defaultTip = `${t('近30天日均', '30d avg')} ${fmtTok(Math.round(sum30 / Math.max(1, last30.length)))} · ${t('活跃', 'Active')} ${activeDays}/${last30.length}${t('天', 'd')}`;
       } else {
-        const hMax = Math.max(1, ...hVals);
+        const vals = hDays.map(dayVal);
+        const hMax = Math.max(1, ...vals);
+        const hSum = vals.reduce((a, b) => a + b, 0);
         vizEl.innerHTML = `<div class="heatmap">${hDays.map((day, idx) => {
-          const v = hVals[idx];
+          const v = vals[idx];
           const level = v <= 0 ? 0 : Math.min(4, Math.ceil(Math.sqrt(v / hMax) * 4));
           const alpha = [0.06, 0.25, 0.48, 0.74, 1.0][level];
           const bg = level === 0 ? 'var(--tray)' : accent;
           const op = level === 0 ? 1 : alpha;
           return `<div class="hcell" style="background:${bg};opacity:${op}" data-hdate="${esc(day.date)}" data-hval="${v}"></div>`;
         }).join('')}</div>`;
+        defaultTip = `${t('12周日均', '12w day avg')} ${fmtTok(Math.round(hSum / Math.max(1, hDays.length)))} · ${t('周均', 'Wk avg')} ${fmtTok(Math.round(hSum / 12))}`;
       }
     }
     const tip = $('u-heat-tip');
     if (tip && !tip.dataset.hovering) {
-      tip.textContent = `${t('日均', 'Day avg')} ${fmtTok(Math.round(hSum / 84))} · ${t('周均', 'Wk avg')} ${fmtTok(Math.round(hSum / 12))}`;
+      tip.textContent = defaultTip;
     }
 
     // API Equivalent USD Estimate (Codex pricing catalog)
@@ -924,31 +959,22 @@
     const r = rd.router || {};
     const v = r.verifyOverview || {};
     const slots = v.slots || [];
+    const vActive = v.active || [];
     const vQueue = v.queued || [];
-    const vRecent = rd.historyMode && (rd.historyItems || []).length > 0 ? rd.historyItems : (v.recent || []);
     const projs = r.projects || [];
     const activeViews = r.activeViews || [];
     if (rd.projectKey) S.routerProject = rd.projectKey;
-    S.routerHistoryMode = !!rd.historyMode;
-    S.routerDetailsMode = !!rd.detailsMode;
 
     const dot = $('r-dot');
-    if (dot) dot.style.background = r.available ? (r.state === 'running' ? '#5bd4aa' : '#60a5fa') : '#f87171';
-    setText($('r-title'), `Router · ${r.available ? r.state : t('未连接', 'Offline')}`);
-    setText($('r-queued'), `${t('排队', 'Queued')} ${r.queuedCount ?? 0}`);
-    setText($('r-running'), `${t('运行', 'Running')} ${r.runningCount ?? 0}`);
-    document.querySelectorAll('#r-scope-pills .pill').forEach(p => {
-      p.classList.toggle('active', p.dataset.rscope === S.routerScope);
-    });
-    document.querySelectorAll('#r-mode-pills .pill').forEach(p => {
-      const m = S.routerHistoryMode ? 'history' : 'overview';
-      p.classList.toggle('active', p.dataset.rmode === m);
-    });
-    const relBtn = $('r-reload-hist');
-    if (relBtn) {
-      relBtn.disabled = !!rd.historyLoading;
-      setText(relBtn, rd.historyLoading ? t('加载中...', 'Loading...') : t('拉取历史', 'Load History'));
-    }
+    if (dot) dot.style.background = r.available ? (r.state === 'running' ? '#34dc96' : '#60a5fa') : '#ff6363';
+    const stateZh = !r.available ? t('未连接', 'Offline')
+      : r.state === 'running' ? t('运行中', 'Running')
+      : r.state === 'queued' ? t('排队中', 'Queued')
+      : r.state === 'idle' ? t('空闲', 'Idle') : r.state;
+    setText($('r-title'), `Router · ${stateZh}`);
+    setText($('r-running'), `${t('运行', 'Run')} ${r.runningCount ?? 0}`);
+    setText($('r-queued'), `${t('排队', 'Queue')} ${r.queuedCount ?? 0}`);
+    setText($('r-clock'), fmtClockTs(Date.now()));
 
     const projBar = $('r-projects');
     if (projBar) {
@@ -958,22 +984,7 @@
         : '';
     }
 
-    // Active running Editor tasks (activeViews[].current)
-    const activeRuns = activeViews.filter(av => av.current && typeof av.current === 'object');
-    const actEl = $('r-active-section');
-    if (actEl) {
-      actEl.innerHTML = activeRuns.length > 0 ? `<div class="card">
-        <div class="card-title">${t('正在执行', 'Currently Running')} (${activeRuns.length})</div>
-        <table><thead><tr><th>${t('项目', 'Project')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th></tr></thead>
-        <tbody>${activeRuns.map(av => {
-          const cur = av.current;
-          return `<tr><td><b>${esc(av.projectName || av.project || '')}</b></td><td>${esc(cur.displayName || cur.task || cur.requestId || '')}</td><td class="accent">${esc(cur.phase || cur.state || 'running')}</td></tr>`;
-        }).join('')}</tbody></table>
-      </div>` : '';
-    }
-
     const q = S.routerSearch.trim().toLowerCase();
-    const todayLocal = localDateStr(new Date());
     const matchFilter = (item) => {
       if (S.routerProject !== 'all') {
         const pObj = projs.find(p => p.key === S.routerProject);
@@ -987,29 +998,22 @@
         if (!sMatch.includes(S.routerSlot.toLowerCase())) return false;
       }
       if (q) {
-        const hay = `${item.displayName || ''} ${item.task || ''} ${item.slotLabel || ''} ${item.repoBranchKey || ''} ${item.outcome || ''} ${item.verifyKind || ''}`.toLowerCase();
+        const hay = `${item.displayName || ''} ${item.task || ''} ${item.sourceTaskId || ''} ${item.slotLabel || ''} ${item.slotId || ''} ${item.repoBranchKey || ''} ${item.phase || ''} ${item.verifyKind || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     };
 
-    const filteredQueue = vQueue.filter(matchFilter);
-    const filteredRecent = vRecent.filter(it => {
-      if (!matchFilter(it)) return false;
-      if (S.routerScope === 'today') {
-        const ts = it.finishedAt || it.startedAt || it.completedAt || it.submittedAt;
-        if (typeof ts === 'number' && ts > 1e9) {
-          if (localDateStr(new Date(ts * 1000)) !== todayLocal) return false;
-        } else if (typeof ts === 'string') {
-          const d = localDateStr(new Date(ts));
-          if (d && d !== todayLocal) return false;
-        }
-      }
-      return true;
-    });
+    // Map slotId -> active verify task
+    const activeBySlot = new Map();
+    for (const a of vActive) {
+      if (a && a.slotId) activeBySlot.set(a.slotId, a);
+    }
 
     setText($('r-slots-title'), `${t('验证槽位池', 'Verify Slots')} (${slots.length})`);
-    setText($('r-slots-sub'), S.routerSlot ? `${t('已按槽位筛选', 'Filtered')}: ${S.routerSlot} (${t('再点取消', 'click to clear')})` : `${projs.length} ${t('个项目 · 点击槽位筛选', 'projects · click slot')}`);
+    setText($('r-slots-sub'), S.routerSlot
+      ? `${t('已按槽位筛选', 'Filtered')}: ${S.routerSlot} (${t('再点取消', 'click to clear')})`
+      : `${projs.length} ${t('个项目 · 点击槽位筛选', 'projects · click slot')}`);
     const slotsGrid = $('r-slots-grid');
     if (slotsGrid) {
       slotsGrid.innerHTML = slots.length === 0
@@ -1017,43 +1021,96 @@
         : slots.map(s => {
             const sid = s.slotId || s.displayLabel || '';
             const selected = S.routerSlot && S.routerSlot === sid;
+            const st = s.state || 'idle';
+            const busy = ['running', 'busy', 'verifying', 'leased', 'cleanup'].includes(st);
+            const act = activeBySlot.get(sid);
+            const startedTs = act?.startedAt || s.leasedAt || null;
+            const elapsed = busy ? elapsedFromTs(startedTs) : null;
+            const hbSec = elapsedFromTs(s.heartbeatAt);
+            const taskLbl = act?.displayName || (busy ? s.pkgAffinity?.taskId : '') || '';
+            const ramStr = s.editorRamMb ? ` · ${(s.editorRamMb / 1024).toFixed(1)}G` : '';
+            const hbStr = hbSec != null ? ` · ${t('心跳', 'hb')} ${fmtDur(hbSec)}${t('前', ' ago')}` : '';
+            const stBadge = busy ? (elapsed != null ? `${t('已跑', 'Run')} ${fmtDur(elapsed)}` : st) : t('空闲', 'idle');
             return `<div class="card slot-card ${selected ? 'slot-active' : ''}" data-rslot="${esc(sid)}">
               <div class="card-head">
-                <b>${esc(s.displayLabel || s.slotId)}</b>
-                <span class="badge ${s.state === 'running' || s.state === 'verifying' ? 'gen' : ''}">${esc(s.state || 'idle')}</span>
+                <b class="trunc">${esc(s.displayLabel || s.slotId)}</b>
+                <span class="badge ${busy ? 'gen' : ''}">${esc(stBadge)}</span>
               </div>
-              <div class="card-sub">${esc(s.editorMode || '')} · cs:${s.loadedChangeset ?? '—'} · pending:${s.pendingCount ?? 0}</div>
+              ${taskLbl ? `<div class="trunc" style="font-size:11px;color:var(--primary)">${esc(taskLbl)}${act?.phase ? ` <span class="muted">· ${esc(act.phase)}</span>` : ''}</div>` : ''}
+              <div class="card-sub trunc">${esc(s.editorModeActive || s.editorMode || '')} · cs:${s.loadedChangeset ?? '—'}${ramStr}${hbStr}</div>
             </div>`;
           }).join('');
     }
 
-    const qCard = $('r-queue-card');
-    if (qCard) {
-      qCard.innerHTML = filteredQueue.length ? `<div class="card">
-        <div class="card-title">${t('等待队列', 'Waiting Queue')} (${filteredQueue.length})</div>
-        <table><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段/类型', 'Kind')}</th></tr></thead>
-        <tbody>${filteredQueue.slice(0, 25).map(item => `<tr>
-          <td>${esc(item.priority ?? '')}</td><td>${esc(item.repoBranchKey || item.target || item.project || '')}</td>
-          <td>${esc(item.displayName || item.task || item.sourceTaskId || '')}</td><td class="muted">${esc(item.verifyKind || item.reasonCode || item.reason || item.phase || '')}</td>
-        </tr>`).join('')}</tbody></table>
+    // Active runs (verify active + direct editor current) with live elapsed time & start clock!
+    const allActive = [];
+    for (const a of vActive.filter(matchFilter)) {
+      allActive.push({
+        raw: a,
+        slot: a.slotId || a.repoBranchKey || '',
+        task: a.displayName || a.sourceTaskId || '',
+        phase: a.phase || a.verifyKind || 'running',
+        startedAt: a.startedAt || a.createdAt,
+      });
+    }
+    for (const av of activeViews) {
+      if (av.current && typeof av.current === 'object') {
+        const cur = av.current;
+        allActive.push({
+          raw: cur,
+          slot: av.projectName || av.project || 'Editor',
+          task: cur.displayName || cur.task || cur.requestId || '',
+          phase: cur.phase || cur.state || 'running',
+          startedAt: cur.startedAt || cur.submittedAt,
+        });
+      }
+    }
+
+    const filteredQueue = vQueue.filter(matchFilter);
+    S._lastRouterRecords = [...allActive.map(x => x.raw), ...filteredQueue];
+
+    const actEl = $('r-active-section');
+    if (actEl) {
+      actEl.innerHTML = allActive.length > 0 ? `<div class="card">
+        <div class="card-head">
+          <span class="card-title">${t('正在执行', 'Currently Running')} (${allActive.length})</span>
+          <span class="card-sub">${t('点击行查看 JSON 详情', 'Click row for JSON')}</span>
+        </div>
+        <table><thead><tr><th>${t('槽位/项目', 'Slot')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th><th>${t('开始时间', 'Started')}</th><th style="text-align:right">${t('已运行', 'Elapsed')}</th></tr></thead>
+        <tbody>${allActive.map((item, idx) => {
+          const el = elapsedFromTs(item.startedAt);
+          return `<tr style="cursor:pointer" data-rjson="${idx}">
+            <td><b>${esc(item.slot)}</b></td>
+            <td class="trunc">${esc(item.task)}</td>
+            <td class="muted">${esc(item.phase)}</td>
+            <td class="muted">${fmtClockTs(item.startedAt)}</td>
+            <td style="text-align:right" class="accent val">${fmtDur(el)}</td>
+          </tr>`;
+        }).join('')}</tbody></table>
       </div>` : '';
     }
 
-    setText($('r-recent-title'), `${S.routerHistoryMode ? t('历史记录', 'History') : t('近期记录', 'Recent Runs')} (${filteredRecent.length})`);
-    const recBody = $('r-recent-body');
-    if (recBody) {
-      S._lastRouterRecords = filteredRecent;
-      recBody.innerHTML = `<table><thead><tr><th>${t('结果', 'Outcome')}</th><th>${t('任务', 'Task')}</th><th>${t('槽位', 'Slot')}</th><th>${t('耗时', 'Dur')}</th></tr></thead>
-      <tbody>${filteredRecent.slice(0, 50).map((it, idx) => {
-        const dur = it.executionSeconds != null ? Number(it.executionSeconds)
-          : (it.finishedAt && it.startedAt ? (Number(it.finishedAt) - Number(it.startedAt)) : null);
-        return `<tr style="cursor:pointer" data-rjson="${idx}">
-          <td><span class="badge ${it.outcome === 'completed' || it.outcome === 'success' ? 'gen' : ''}">${esc(it.outcome || it.status || '')}</span></td>
-          <td>${esc(it.displayName || it.task || it.id || '')}</td>
-          <td class="muted">${esc(it.slotLabel || it.slotId || '')}</td>
-          <td class="muted">${dur != null && isFinite(dur) && dur >= 0 ? dur.toFixed(1) + 's' : '—'}</td>
-        </tr>`;
-      }).join('') || `<tr><td colspan="4" class="muted">${t('暂无记录', 'No records')}</td></tr>`}</tbody></table>`;
+    const qCard = $('r-queue-card');
+    if (qCard) {
+      const baseIdx = allActive.length;
+      qCard.innerHTML = filteredQueue.length ? `<div class="card">
+        <div class="card-head">
+          <span class="card-title">${t('等待队列', 'Waiting Queue')} (${filteredQueue.length})</span>
+          <span class="card-sub">${t('按入队与优先级排序 · 点击查看详情', 'Click row for JSON')}</span>
+        </div>
+        <table><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务', 'Task')}</th><th>${t('入队', 'Queued')}</th><th style="text-align:right">${t('已等待', 'Wait')}</th></tr></thead>
+        <tbody>${filteredQueue.slice(0, 40).map((item, idx) => {
+          const wait = elapsedFromTs(item.createdAt || item.updatedAt);
+          const waitCls = wait != null && wait >= 600 ? 'amber val' : 'val';
+          return `<tr style="cursor:pointer" data-rjson="${baseIdx + idx}">
+            <td><span class="badge">${esc(item.priority ?? '')}</span></td>
+            <td class="muted">${esc(item.repoBranchKey || item.target || item.project || '')}</td>
+            <td class="trunc">${esc(item.displayName || item.task || item.sourceTaskId || '')}</td>
+            <td class="muted">${fmtClockTs(item.createdAt || item.updatedAt)}</td>
+            <td style="text-align:right" class="${waitCls}">${fmtDur(wait)}</td>
+          </tr>`;
+        }).join('')}</tbody></table>
+      </div>` : `<div class="card"><div class="muted" style="text-align:center;padding:12px 0">${t('当前无等待排队任务', 'No tasks in waiting queue')}</div></div>`;
     }
   }
 
@@ -1421,7 +1478,7 @@
   });
 
   document.addEventListener('mouseover', e => {
-    const hc = e.target.closest('.hcell,.wbar-col');
+    const hc = e.target.closest('.hcell,.wbar-col,.dbar-item');
     if (hc) {
       const tip = $('u-heat-tip');
       if (tip) {
@@ -1432,7 +1489,7 @@
   });
 
   document.addEventListener('mouseout', e => {
-    const hc = e.target.closest('.hcell,.wbar-col');
+    const hc = e.target.closest('.hcell,.wbar-col,.dbar-item');
     if (hc && !hc.contains(e.relatedTarget)) {
       const tip = $('u-heat-tip');
       if (tip) {
@@ -1488,6 +1545,13 @@
   }
   // Keep global hook for Node simulation / fallback tests
   window.__ZGS_UPDATE__ = applyMessage;
+
+  // Smooth 1s local elapsed/wait ticker ONLY while Router live view is active
+  setInterval(() => {
+    if (S.mountedView === 'router' && S.parts.router && S.modalJson == null) {
+      patchRouter();
+    }
+  }, 1000);
 
   post('ready');
 })();
