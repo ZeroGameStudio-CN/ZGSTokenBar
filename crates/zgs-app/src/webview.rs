@@ -11,17 +11,18 @@ use webview2_com::{
     WebMessageReceivedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HWND_TOPMOST, PostMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WM_APP,
+    GetClientRect, HWND_TOPMOST, PostMessageW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WM_APP,
 };
 use windows::core::{HSTRING, PCWSTR};
 use zgs_core::ipc::UiBounds;
 use zgs_core::paths::appdata_local;
 
 pub const WM_WEBVIEW_MESSAGE: u32 = WM_APP + 20;
-pub const WM_WEBVIEW_READY: u32 = WM_APP + 21;
 
 const UI_HTML_TEMPLATE: &str = include_str!("ui/index.html");
 const UI_CSS: &str = include_str!("ui/style.css");
@@ -33,8 +34,11 @@ pub fn bundled_html() -> String {
         .replace("/*__INLINE_JS__*/", UI_JS)
 }
 
-#[derive(Default)]
 struct InnerWebView {
+    visible: bool,
+    pinned: bool,
+    active_view: String,
+    hidden_since: Option<Instant>,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     initializing: bool,
@@ -42,15 +46,29 @@ struct InnerWebView {
     last_payload: Option<String>,
 }
 
+impl Default for InnerWebView {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            pinned: false,
+            active_view: "usage".into(),
+            hidden_since: None,
+            controller: None,
+            webview: None,
+            initializing: false,
+            ready: false,
+            last_payload: None,
+        }
+    }
+}
+
 /// Shared lazy-initialized WebView2 floating panel with 60-second idle reclamation.
-/// Keeps idle RAM at ~10 MB when closed while rendering a crisp SPA when opened!
+/// Every method drops its `RefCell` borrow BEFORE calling Win32 APIs (`SetWindowPos`,
+/// `ShowWindow`, `SetForegroundWindow`, `CreateCoreWebView2EnvironmentWithOptions`)
+/// so synchronous Win32 `WndProc` re-entrancy (`WM_SIZE`, `WM_ACTIVATE`) can NEVER panic.
 pub struct WebPanelHost {
     pub hwnd: HWND,
     pub main_hwnd: HWND,
-    pub visible: bool,
-    pub pinned: bool,
-    pub active_view: String,
-    hidden_since: Option<Instant>,
     inner: Rc<RefCell<InnerWebView>>,
     pending_messages: Rc<RefCell<Vec<String>>>,
 }
@@ -60,32 +78,53 @@ impl WebPanelHost {
         Self {
             hwnd: panel_hwnd,
             main_hwnd,
-            visible: false,
-            pinned: false,
-            active_view: "usage".into(),
-            hidden_since: None,
             inner: Rc::new(RefCell::new(InnerWebView::default())),
             pending_messages: Rc::new(RefCell::new(Vec::new())),
         }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.inner.try_borrow().map(|i| i.visible).unwrap_or(false)
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.inner.try_borrow().map(|i| i.pinned).unwrap_or(false)
+    }
+
+    pub fn set_pinned(&self, pinned: bool) {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
+            i.pinned = pinned;
+        }
+    }
+
+    pub fn active_view(&self) -> String {
+        self.inner
+            .try_borrow()
+            .map(|i| i.active_view.clone())
+            .unwrap_or_else(|_| "usage".into())
     }
 
     pub fn take_messages(&self) -> Vec<String> {
         std::mem::take(&mut *self.pending_messages.borrow_mut())
     }
 
-    pub fn show(&mut self, view: &str, anchor: UiBounds, dpi: u32, payload_json: String, pin: bool) {
-        self.active_view = view.to_string();
-        if pin {
-            self.pinned = true;
-        }
-        self.visible = true;
-        self.hidden_since = None;
+    pub fn show(&self, view: &str, anchor: UiBounds, dpi: u32, payload_json: String, pin: bool) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.active_view = view.to_string();
+            if pin {
+                inner.pinned = true;
+            }
+            inner.visible = true;
+            inner.hidden_since = None;
+            inner.last_payload = Some(payload_json.clone());
+        } // <-- borrow dropped BEFORE Win32 calls!
 
         let (logical_w, logical_h) = match view {
             "router" => (720, 560),
             "settings" => (580, 520),
             "quota" => (620, 480),
-            _ => (690, 540), // usage
+            _ => (690, 540),
         };
         let scale = (dpi as f32 / 96.0).max(1.0);
         let w = (logical_w as f32 * scale).round() as i32;
@@ -112,21 +151,32 @@ impl WebPanelHost {
         self.push_payload(payload_json);
     }
 
-    pub fn hide(&mut self) {
-        if !self.visible {
-            return;
-        }
-        self.visible = false;
-        self.pinned = false;
-        self.hidden_since = Some(Instant::now());
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+    pub fn hide(&self) {
+        let was_visible = {
+            let mut inner = self.inner.borrow_mut();
+            if !inner.visible {
+                false
+            } else {
+                inner.visible = false;
+                inner.pinned = false;
+                inner.hidden_since = Some(Instant::now());
+                true
+            }
+        }; // <-- borrow dropped BEFORE ShowWindow!
+        if was_visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
     }
 
     pub fn resize_controller(&self) {
-        let inner = self.inner.borrow();
-        if let Some(ctrl) = &inner.controller {
+        let ctrl = self
+            .inner
+            .try_borrow()
+            .ok()
+            .and_then(|i| i.controller.clone());
+        if let Some(ctrl) = ctrl {
             let mut rc = RECT::default();
             unsafe {
                 if GetClientRect(self.hwnd, &mut rc).is_ok() {
@@ -137,13 +187,20 @@ impl WebPanelHost {
     }
 
     pub fn push_payload(&self, payload_json: String) {
-        let mut inner = self.inner.borrow_mut();
-        inner.last_payload = Some(payload_json.clone());
-        if !inner.ready {
-            return;
-        }
-        if let Some(wv) = &inner.webview {
-            let script = HSTRING::from(format!("window.__ZGS_UPDATE__&&window.__ZGS_UPDATE__({payload_json});"));
+        let wv = {
+            let Ok(mut inner) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            inner.last_payload = Some(payload_json.clone());
+            if !inner.ready {
+                return;
+            }
+            inner.webview.clone()
+        }; // <-- borrow dropped BEFORE ExecuteScript!
+        if let Some(wv) = wv {
+            let script = HSTRING::from(format!(
+                "window.__ZGS_UPDATE__&&window.__ZGS_UPDATE__({payload_json});"
+            ));
             unsafe {
                 let _ = wv.ExecuteScript(&script, None);
             }
@@ -152,7 +209,9 @@ impl WebPanelHost {
 
     pub fn on_js_ready(&self) {
         let latest = {
-            let mut inner = self.inner.borrow_mut();
+            let Ok(mut inner) = self.inner.try_borrow_mut() else {
+                return;
+            };
             inner.ready = true;
             inner.last_payload.clone()
         };
@@ -161,30 +220,39 @@ impl WebPanelHost {
         }
     }
 
-    /// Reclaim WebView2 renderer child process after 60s of hidden idle time -> RAM returns to ~10 MB!
-    pub fn maybe_reclaim_idle(&mut self) {
-        if self.visible {
-            return;
-        }
-        let Some(since) = self.hidden_since else { return };
-        if since.elapsed().as_secs() < 60 {
-            return;
-        }
-        let mut inner = self.inner.borrow_mut();
-        if let Some(ctrl) = inner.controller.take() {
+    /// Reclaim WebView2 renderer child process after 60s of hidden idle time -> minimal RAM!
+    pub fn maybe_reclaim_idle(&self) {
+        let ctrl = {
+            let Ok(mut inner) = self.inner.try_borrow_mut() else {
+                return;
+            };
+            if inner.visible {
+                return;
+            }
+            let Some(since) = inner.hidden_since else {
+                return;
+            };
+            if since.elapsed().as_secs() < 60 {
+                return;
+            }
+            inner.webview = None;
+            inner.initializing = false;
+            inner.ready = false;
+            inner.hidden_since = None;
+            inner.controller.take()
+        };
+        if let Some(ctrl) = ctrl {
             unsafe {
                 let _ = ctrl.Close();
             }
         }
-        inner.webview = None;
-        inner.initializing = false;
-        inner.ready = false;
-        self.hidden_since = None;
     }
 
     fn ensure_initialized(&self) {
         {
-            let mut inner = self.inner.borrow_mut();
+            let Ok(mut inner) = self.inner.try_borrow_mut() else {
+                return;
+            };
             if inner.webview.is_some() || inner.initializing {
                 return;
             }
@@ -202,11 +270,15 @@ impl WebPanelHost {
         let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |res, env_opt: Option<ICoreWebView2Environment>| {
                 if res.is_err() {
-                    inner_rc.borrow_mut().initializing = false;
+                    if let Ok(mut i) = inner_rc.try_borrow_mut() {
+                        i.initializing = false;
+                    }
                     return Ok(());
                 }
                 let Some(env) = env_opt else {
-                    inner_rc.borrow_mut().initializing = false;
+                    if let Ok(mut i) = inner_rc.try_borrow_mut() {
+                        i.initializing = false;
+                    }
                     return Ok(());
                 };
                 let inner_rc2 = inner_rc.clone();
@@ -214,11 +286,15 @@ impl WebPanelHost {
                 let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                     move |res2, ctrl_opt: Option<ICoreWebView2Controller>| {
                         if res2.is_err() {
-                            inner_rc2.borrow_mut().initializing = false;
+                            if let Ok(mut i) = inner_rc2.try_borrow_mut() {
+                                i.initializing = false;
+                            }
                             return Ok(());
                         }
                         let Some(ctrl) = ctrl_opt else {
-                            inner_rc2.borrow_mut().initializing = false;
+                            if let Ok(mut i) = inner_rc2.try_borrow_mut() {
+                                i.initializing = false;
+                            }
                             return Ok(());
                         };
                         unsafe {
@@ -252,10 +328,11 @@ impl WebPanelHost {
                                 let html = HSTRING::from(bundled_html());
                                 let _ = wv.NavigateToString(&html);
 
-                                let mut inner = inner_rc2.borrow_mut();
-                                inner.controller = Some(ctrl);
-                                inner.webview = Some(wv);
-                                inner.initializing = false;
+                                if let Ok(mut inner) = inner_rc2.try_borrow_mut() {
+                                    inner.controller = Some(ctrl);
+                                    inner.webview = Some(wv);
+                                    inner.initializing = false;
+                                }
                             }
                         }
                         Ok(())
@@ -293,11 +370,17 @@ fn place_above_anchor(anchor: UiBounds, w: i32, h: i32) -> (i32, i32) {
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             mi.rcWork
         } else {
-            RECT { left: 0, top: 0, right: 1920, bottom: 1040 }
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            }
         }
     };
     let gap = 8;
-    let x = (anchor.x + anchor.width / 2 - w / 2).clamp(work.left + 8, (work.right - w - 8).max(work.left + 8));
+    let x = (anchor.x + anchor.width / 2 - w / 2)
+        .clamp(work.left + 8, (work.right - w - 8).max(work.left + 8));
     let above_y = anchor.y - h - gap;
     let y = if above_y >= work.top + 8 {
         above_y

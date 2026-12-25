@@ -81,6 +81,70 @@ fn codex_historical_baseline_ledger_preserves_exact_total() {
 }
 
 #[test]
+fn codex_ledger_uses_case_sensitive_key_and_deduplicates_lowercase_entries() {
+    let dir = temp_dir("ledger-case");
+    let mut paths = AppPaths::for_data_dir(dir.join("data"));
+    paths.codex_home = dir.join("codex");
+    paths.cockpit_dir = dir.join("cockpit-empty");
+    paths.agy_dir = dir.join("agy-empty");
+    paths.claude_dir = dir.join("claude-empty");
+    paths.grok_dir = dir.join("grok-empty");
+    paths.bridge_registry = dir.join("missing.json");
+
+    let sess_dir = paths.codex_home.join("sessions").join("2026").join("12").join("25");
+    fs::create_dir_all(&sess_dir).unwrap();
+    let filename = "rollout-2026-12-25T06-00-00-01a2abe8-0000-0000-0000-000000000001.jsonl";
+    let file_path = sess_dir.join(filename);
+    let now = Utc::now();
+    let ts = now.format("%Y-%m-%dT%H:%M:%SZ");
+    let line = format!(
+        "{{\"timestamp\":\"{ts}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":50000,\"input_tokens\":45000,\"cached_input_tokens\":30000,\"output_tokens\":5000}},\"last_token_usage\":{{\"total_tokens\":50000,\"input_tokens\":45000,\"cached_input_tokens\":30000,\"output_tokens\":5000}}}}}}}}\n"
+    );
+    fs::write(&file_path, &line).unwrap();
+    let file_len = fs::metadata(&file_path).unwrap().len() as i64;
+
+    let orig_key = zgs_core::paths::sha256_hex(filename.as_bytes());
+    let low_key = zgs_core::paths::sha256_hex(filename.to_ascii_lowercase().as_bytes());
+    assert_ne!(orig_key, low_key);
+
+    let index_json = json!({
+        "schemaVersion": 9,
+        "historicalBaselineTokens": 100000,
+        "historicalBaselineAt": "2026-01-01T00:00:00Z",
+        "files": [
+            {
+                "key": orig_key,
+                "length": file_len,
+                "lastWriteTimeUtcTicks": 1,
+                "hasTokenData": true,
+                "totalTokens": 50000,
+                "lastTotalTokens": 50000,
+                "accountingVersion": 2,
+                "baselineTokens": 0,
+                "spendAccountingVersion": 1
+            },
+            {
+                "key": low_key,
+                "length": file_len,
+                "lastWriteTimeUtcTicks": 1,
+                "hasTokenData": true,
+                "totalTokens": 50000,
+                "lastTotalTokens": 50000,
+                "accountingVersion": 2,
+                "baselineTokens": 0
+            }
+        ]
+    });
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::write(paths.codex_ledger_path(), serde_json::to_vec(&index_json).unwrap()).unwrap();
+
+    let mut ledger = UnifiedTokenLedger::new(paths.clone());
+    let summary = ledger.refresh(now);
+    assert_eq!(summary.codex_total, 150_000);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn dpapi_and_cockpit_aes_gcm_round_trip() {
     let secret = b"synthetic-test-secret-payload";
     let enc = dpapi_protect(secret).unwrap();

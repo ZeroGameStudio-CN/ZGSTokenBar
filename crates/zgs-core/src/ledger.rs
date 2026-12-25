@@ -304,26 +304,30 @@ impl UnifiedTokenLedger {
         if self.codex_write_protected {
             return false;
         }
-        // Scan recent Codex session metadata first; skip parsing the multi-MB index if nothing changed!
+        // Scan recent Codex sessions & archived_sessions using exact original-case filename SHA-256
+        // (100% compatible with legacy .NET `CodexTokenUsageReader.SessionFileKey`).
         let homes = self.paths.discover_codex_homes();
-        let cutoff = now - Duration::days(14);
-        let mut discovered: HashMap<String, (PathBuf, std::time::SystemTime, u64)> = HashMap::new();
+        let cutoff = now - Duration::days(15);
+        let mut discovered: HashMap<String, (String, PathBuf, std::time::SystemTime, u64)> =
+            HashMap::new();
         let mut total_len = 0u64;
         let mut max_ticks = 0i64;
         for home in homes {
-            collect_recent_jsonl(&home.join("sessions"), cutoff, 4, &mut |p, mt, len| {
-                if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
-                    let key = sha256_hex(name.to_ascii_lowercase().as_bytes());
-                    match discovered.get(&key) {
-                        Some(prev) if prev.2 >= len => {}
-                        _ => {
-                            discovered.insert(key, (p, mt, len));
+            for folder in ["sessions", "archived_sessions"] {
+                collect_recent_jsonl(&home.join(folder), cutoff, 4, &mut |p, mt, len| {
+                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
+                        let key = sha256_hex(name.as_bytes());
+                        match discovered.get(&key) {
+                            Some(prev) if prev.3 >= len => {}
+                            _ => {
+                                discovered.insert(key, (name, p, mt, len));
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
         }
-        for (_, mt, len) in discovered.values() {
+        for (_, _, mt, len) in discovered.values() {
             total_len = total_len.saturating_add(*len);
             max_ticks = max_ticks.max(system_time_to_dotnet_ticks(*mt));
         }
@@ -349,12 +353,29 @@ impl UnifiedTokenLedger {
 
         let mut changed = false;
         let baseline_cutoff = index.historical_baseline_at;
-        for (key, (path, mtime, len)) in discovered {
+        for (key, (name, path, mtime, len)) in discovered {
+            // Reconcile any accidental lowercase-hashed duplicate from earlier build.
+            let lower_key = sha256_hex(name.to_ascii_lowercase().as_bytes());
+            if lower_key != key {
+                if let Some(dup) = by_key.get(&lower_key) {
+                    let is_rust_dup = !dup.extra.contains_key("spendAccountingVersion");
+                    if is_rust_dup {
+                        let removed = by_key.remove(&lower_key).unwrap();
+                        if !by_key.contains_key(&key) {
+                            let mut rekeyed = removed;
+                            rekeyed.key = key.clone();
+                            by_key.insert(key.clone(), rekeyed);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+
             let ticks = system_time_to_dotnet_ticks(mtime);
             if let Some(prev) = by_key.get(&key) {
                 if prev.accounting_version == CODEX_ACCOUNTING_VERSION
+                    && prev.has_token_data
                     && prev.length == len as i64
-                    && prev.last_write_time_utc_ticks == ticks
                     && (baseline_cutoff.is_none() || prev.baseline_tokens.is_some())
                 {
                     continue;
@@ -794,6 +815,77 @@ fn scan_codex_file_totals(
     previous: Option<&CodexFileIndex>,
     historical_baseline_at: Option<DateTime<Utc>>,
 ) -> Option<CodexFileIndex> {
+    // Fast incremental path: when a previously accounted file grew, add only the positive
+    // counter delta since `previous.last_total_tokens` (preserving fork-deduped totals & metadata).
+    if let Some(prev) = previous {
+        if prev.accounting_version == CODEX_ACCOUNTING_VERSION
+            && prev.has_token_data
+            && length >= prev.length
+            && (historical_baseline_at.is_none() || prev.baseline_tokens.is_some())
+        {
+            if let Some((latest_total, latest_in, latest_cached, latest_day)) =
+                read_latest_codex_counters(path)
+            {
+                let d_all = if latest_total >= prev.last_total_tokens {
+                    latest_total - prev.last_total_tokens
+                } else {
+                    latest_total
+                };
+                let d_in = prev
+                    .last_input_tokens
+                    .map(|pi| if latest_in >= pi { latest_in - pi } else { latest_in })
+                    .unwrap_or(0);
+                let d_cached = prev
+                    .last_cached_input_tokens
+                    .map(|pc| if latest_cached >= pc { latest_cached - pc } else { latest_cached })
+                    .unwrap_or(0);
+                let d_out = d_all.saturating_sub(d_in).max(0);
+                let mut updated = prev.clone();
+                updated.length = length;
+                updated.last_write_time_utc_ticks = ticks;
+                updated.total_tokens = updated.total_tokens.saturating_add(d_all);
+                updated.last_total_tokens = latest_total;
+                if let Some(i) = updated.input_tokens {
+                    updated.input_tokens = Some(i.saturating_add(d_in));
+                }
+                if let Some(c) = updated.cached_input_tokens {
+                    updated.cached_input_tokens = Some(c.saturating_add(d_cached));
+                }
+                updated.last_input_tokens = Some(latest_in);
+                updated.last_cached_input_tokens = Some(latest_cached);
+                if let Some(day) = latest_day {
+                    if updated.latest_local_date.as_deref() == Some(day.as_str()) {
+                        updated.latest_day_tokens = updated.latest_day_tokens.saturating_add(d_all);
+                    } else {
+                        updated.latest_local_date = Some(day.clone());
+                        updated.latest_day_tokens = d_all;
+                    }
+                    if d_all > 0 {
+                        let list = updated.daily_model_usage.get_or_insert_with(Vec::new);
+                        if let Some(row) = list.iter_mut().rev().find(|r| r.local_date == day) {
+                            row.input_tokens = row.input_tokens.saturating_add(d_in);
+                            row.cached_input_tokens = row.cached_input_tokens.saturating_add(d_cached);
+                            row.output_tokens = row.output_tokens.saturating_add(d_out);
+                        } else {
+                            list.push(CodexDailyModelUsage {
+                                local_date: day,
+                                model: None,
+                                pricing_tier: "standard".into(),
+                                is_long_context: false,
+                                input_tokens: d_in,
+                                cached_input_tokens: d_cached,
+                                output_tokens: d_out,
+                                unattributed_tokens: 0,
+                                cache_write_input_tokens: 0,
+                            });
+                        }
+                    }
+                }
+                return Some(updated);
+            }
+        }
+    }
+
     let file = File::open(path).ok()?;
     let reader = BufReader::with_capacity(64 * 1024, file);
 
@@ -925,6 +1017,43 @@ fn scan_codex_file_totals(
         baseline_tokens,
         extra,
     })
+}
+
+fn read_latest_codex_counters(path: &Path) -> Option<(i64, i64, i64, Option<String>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let tail = len.min(512 * 1024);
+    let _ = f.seek(SeekFrom::Start(len - tail));
+    let mut buf = Vec::with_capacity(tail as usize);
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        if !line.contains("\"token_count\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let payload = v.get("payload").unwrap_or(&v);
+        if v.get("type").and_then(|x| x.as_str()) != Some("event_msg")
+            || payload.get("type").and_then(|x| x.as_str()) != Some("token_count")
+        {
+            continue;
+        }
+        let Some(tot) = payload.get("info").and_then(|i| i.get("total_token_usage")) else {
+            continue;
+        };
+        let Some(t_all) = json_i64(tot, "total_tokens") else {
+            continue;
+        };
+        let t_in = json_i64(tot, "input_tokens").unwrap_or(0);
+        let t_cached = json_i64(tot, "cached_input_tokens").unwrap_or(0);
+        let day = parse_ts(v.get("timestamp"))
+            .map(|ts| ts.with_timezone(&Local).format("%Y-%m-%d").to_string());
+        return Some((t_all, t_in, t_cached, day));
+    }
+    None
 }
 
 fn parse_agy_file_ledger(
