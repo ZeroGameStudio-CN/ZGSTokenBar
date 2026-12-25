@@ -1057,16 +1057,21 @@ fn merge_cockpit_cards(
             let windows: Vec<QuotaWindow> = if fresh {
                 acc.windows
                     .iter()
-                    .filter(|w| w.resets_at.is_none_or(|r| r > now))
-                    .map(|w| QuotaWindow {
-                        label: w.label.clone(),
-                        used_percent: w.used_percent,
-                        resets_at: w.resets_at,
-                        duration_seconds: infer_window_duration_secs(&w.label),
-                        unlimited: w.unlimited,
-                        previous_reset: None,
-                        pace_hint: None,
-                        pace: None,
+                    .map(|w| {
+                        let expired = w.resets_at.is_some_and(|r| r <= now);
+                        QuotaWindow {
+                            label: w.label.clone(),
+                            // If a short window (e.g. Gemini · 5h) already passed its reset timestamp,
+                            // preserve the window at 100% remaining (0% used) instead of dropping it
+                            // so dual concentric rings (7d outer + 5h inner) stay intact!
+                            used_percent: if expired { Some(0.0) } else { w.used_percent },
+                            resets_at: if expired { None } else { w.resets_at },
+                            duration_seconds: infer_window_duration_secs(&w.label),
+                            unlimited: w.unlimited,
+                            previous_reset: None,
+                            pace_hint: None,
+                            pace: None,
+                        }
                     })
                     .collect()
             } else {
@@ -1361,5 +1366,49 @@ mod tests {
         assert!(hint_ok.contains("重置时余"), "unexpected hint: {hint_ok}");
         let hint_deplete = compute_pace_hint(&card.windows[1], now).unwrap();
         assert!(hint_deplete.contains("耗尽"), "unexpected hint: {hint_deplete}");
+    }
+
+    #[test]
+    fn cockpit_expired_5h_window_resets_to_100_instead_of_vanishing() {
+        let now = Utc::now();
+        let saved = accounts::CockpitSavedAccounts {
+            synced_at: now,
+            platforms: vec![accounts::CockpitSavedPlatform {
+                id: "antigravity".into(),
+                accounts: vec![accounts::CockpitSavedAccount {
+                    id: "agy-test-1".into(),
+                    label: "u***r@gmail.com".into(),
+                    identity_hash: None,
+                    name_hash: None,
+                    plan: Some("Google AI Ultra".into()),
+                    quota_status: "available".into(),
+                    sampled_at: Some(now - ChronoDuration::hours(2)),
+                    windows: vec![
+                        accounts::CockpitSavedWindow {
+                            id: "Gemini · 7d".into(),
+                            label: "Gemini · 7d".into(),
+                            used_percent: Some(8.0),
+                            resets_at: Some(now + ChronoDuration::days(3)),
+                            unlimited: false,
+                        },
+                        accounts::CockpitSavedWindow {
+                            id: "Gemini · 5h".into(),
+                            label: "Gemini · 5h".into(),
+                            used_percent: Some(31.0),
+                            resets_at: Some(now - ChronoDuration::minutes(30)),
+                            unlimited: false,
+                        },
+                    ],
+                }],
+            }],
+        };
+        let mut cards = Vec::new();
+        merge_cockpit_cards(&mut cards, Some(&saved), now);
+        assert_eq!(cards.len(), 1);
+        let (p, s) = cards[0].select_primary_and_secondary("7d", "Gemini Models");
+        assert_eq!(p.unwrap().label, "Gemini · 7d");
+        assert_eq!(p.unwrap().remaining_percent(), Some(92.0));
+        assert_eq!(s.unwrap().label, "Gemini · 5h");
+        assert_eq!(s.unwrap().remaining_percent(), Some(100.0));
     }
 }

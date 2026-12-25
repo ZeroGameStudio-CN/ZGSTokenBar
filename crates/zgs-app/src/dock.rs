@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, ULW_ALPHA, UpdateLa
 use windows::core::w;
 use windows_numerics::Vector2;
 use zgs_core::providers::QuotaWindow;
+use zgs_core::sysmetrics::SystemMetricsSnapshot;
 
 use crate::state::{DockRenderModel, DockRingItem};
 
@@ -1416,6 +1417,395 @@ impl PreviewRenderer {
         (286, (h.ceil() as i32).clamp(112, 310))
     }
 
+    pub fn logical_size_system() -> (i32, i32) {
+        (278, 224)
+    }
+
+    /// Dedicated instant (<4ms) Native D2D System Metrics Hover Card (`C M D G N`),
+    /// completely separate from the `tok/s` Usage board!
+    pub fn paint_system(
+        &mut self,
+        hwnd: HWND,
+        dpi: u32,
+        sys: &SystemMetricsSnapshot,
+        palette: &str,
+        zh: bool,
+    ) {
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(hwnd, &mut rc).is_err() {
+                return;
+            }
+        }
+        let pw = (rc.right - rc.left).max(1) as u32;
+        let ph = (rc.bottom - rc.top).max(1) as u32;
+
+        if self.rt.is_none() {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi as f32,
+                dpiY: dpi as f32,
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            if let Ok(rt) = unsafe { self.d2d.CreateDCRenderTarget(&props) } {
+                self.icons = load_icon_bitmaps(&rt);
+                self.rt = Some(rt);
+            } else {
+                return;
+            }
+        }
+
+        let scale = (dpi as f32 / 96.0).max(1.0);
+        let lw = pw as f32 / scale;
+        let lh = ph as f32 / scale;
+
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return;
+            }
+            if !self.surface.ensure(screen_dc, pw, ph) {
+                let _ = ReleaseDC(None, screen_dc);
+                return;
+            }
+            let bind_rc = RECT {
+                left: 0,
+                top: 0,
+                right: pw as i32,
+                bottom: ph as i32,
+            };
+            let draw_ok = if let Some(rt) = self.rt.as_ref() {
+                if rt.BindDC(self.surface.mem_dc, &bind_rc).is_ok() {
+                    rt.SetDpi(dpi as f32, dpi as f32);
+                    rt.BeginDraw();
+                    rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !draw_ok {
+                let _ = ReleaseDC(None, screen_dc);
+                self.rt = None;
+                self.icons.clear();
+                return;
+            }
+
+            let rt = self.rt.as_ref().unwrap();
+            let card = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 1.0,
+                    top: 1.0,
+                    right: lw - 1.0,
+                    bottom: lh - 1.0,
+                },
+                radiusX: 11.0,
+                radiusY: 11.0,
+            };
+            let (mut bg_top, mut bg_bot, border_col) = palette_gradient(palette);
+            bg_top.a = 0.97;
+            bg_bot.a = 0.98;
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: bg_top,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: bg_bot,
+                },
+            ];
+            if let Ok(sc) =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: 0.0, Y: 1.0 },
+                    endPoint: Vector2 { X: 0.0, Y: lh - 1.0 },
+                };
+                if let Ok(grad) = rt.CreateLinearGradientBrush(&props, None, &sc) {
+                    rt.FillRoundedRectangle(&card, &grad);
+                }
+            } else if let Ok(bg) = rt.CreateSolidColorBrush(&bg_bot, None) {
+                rt.FillRoundedRectangle(&card, &bg);
+            }
+            if let Ok(bd) = rt.CreateSolidColorBrush(&border_col, None) {
+                rt.DrawRoundedRectangle(&card, &bd, 1.0, None);
+            }
+
+            // Header
+            let mut y = 11.0f32;
+            if let Ok(dot) = rt.CreateSolidColorBrush(&rgba(52, 220, 150, 1.0), None) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: 17.0,
+                            Y: y + 8.5,
+                        },
+                        radiusX: 3.5,
+                        radiusY: 3.5,
+                    },
+                    &dot,
+                );
+            }
+            draw_text(
+                rt,
+                if zh { "本机性能监控" } else { "System Metrics" },
+                &self.font_title,
+                D2D_RECT_F {
+                    left: 26.0,
+                    top: y,
+                    right: lw - 70.0,
+                    bottom: y + 17.0,
+                },
+                rgba(247, 248, 250, 1.0),
+            );
+            draw_text(
+                rt,
+                if zh { "1s 实时" } else { "Live 1s" },
+                &self.font_row_r,
+                D2D_RECT_F {
+                    left: lw - 80.0,
+                    top: y + 1.0,
+                    right: lw - 13.0,
+                    bottom: y + 16.0,
+                },
+                rgba(148, 163, 184, 0.85),
+            );
+            y += 23.0;
+
+            if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.09), None) {
+                rt.DrawLine(
+                    Vector2 { X: 12.0, Y: y },
+                    Vector2 { X: lw - 12.0, Y: y },
+                    &div,
+                    1.0,
+                    None,
+                );
+            }
+            y += 8.0;
+
+            let net_speed = format!(
+                "↓ {}/s · ↑ {}/s",
+                fmt_bytes_short(sys.net_rx_bps.unwrap_or(0.0)),
+                fmt_bytes_short(sys.net_tx_bps.unwrap_or(0.0))
+            );
+            let cpu_val = match (sys.cpu_percent, sys.logical_cpus) {
+                (Some(v), c) if c > 0 => format!("{v:.0}% · {c}T"),
+                (Some(v), _) => format!("{v:.0}%"),
+                _ => "—".into(),
+            };
+            let mem_val = match (sys.memory_percent, sys.memory_total_bytes) {
+                (Some(v), tot) if tot > 0 => format!(
+                    "{v:.0}% · {:.1}/{:.0} GB",
+                    sys.memory_used_bytes as f64 / 1_073_741_824.0,
+                    tot as f64 / 1_073_741_824.0
+                ),
+                (Some(v), _) => format!("{v:.0}%"),
+                _ => "—".into(),
+            };
+            let rows: [(&str, &str, Option<f64>, String); 5] = [
+                ("C", "CPU", sys.cpu_percent, cpu_val),
+                ("M", if zh { "内存" } else { "RAM" }, sys.memory_percent, mem_val),
+                (
+                    "D",
+                    if zh { "磁盘" } else { "Disk" },
+                    sys.disk_percent,
+                    sys.disk_percent
+                        .map(|v| format!("{v:.0}%"))
+                        .unwrap_or_else(|| "—".into()),
+                ),
+                (
+                    "G",
+                    "GPU",
+                    sys.gpu_percent,
+                    sys.gpu_percent
+                        .map(|v| format!("{v:.0}%"))
+                        .unwrap_or_else(|| "—".into()),
+                ),
+                (
+                    "N",
+                    if zh { "网络" } else { "Net" },
+                    sys.net_util_percent,
+                    net_speed,
+                ),
+            ];
+
+            let track_w = lw - 26.0;
+            for (tag, name, pct, val_str) in rows {
+                let col = pct.map(load_color).unwrap_or(rgba(148, 163, 184, 0.55));
+                // Compact letter tag pill (C / M / D / G / N)
+                let badge = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 13.0,
+                        top: y + 1.0,
+                        right: 27.0,
+                        bottom: y + 14.5,
+                    },
+                    radiusX: 3.5,
+                    radiusY: 3.5,
+                };
+                let mut bg_tag = col;
+                bg_tag.a = 0.20;
+                if let Ok(tb) = rt.CreateSolidColorBrush(&bg_tag, None) {
+                    rt.FillRoundedRectangle(&badge, &tb);
+                }
+                draw_text(
+                    rt,
+                    tag,
+                    &self.font_footer,
+                    badge.rect,
+                    col,
+                );
+                draw_text(
+                    rt,
+                    name,
+                    &self.font_row,
+                    D2D_RECT_F {
+                        left: 32.0,
+                        top: y,
+                        right: 92.0,
+                        bottom: y + 15.0,
+                    },
+                    rgba(226, 232, 240, 0.95),
+                );
+                draw_text(
+                    rt,
+                    &val_str,
+                    &self.font_row_r,
+                    D2D_RECT_F {
+                        left: 88.0,
+                        top: y,
+                        right: lw - 13.0,
+                        bottom: y + 15.0,
+                    },
+                    rgba(247, 248, 250, 0.98),
+                );
+                y += 17.5;
+
+                // Load progress bar
+                let track = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 13.0,
+                        top: y,
+                        right: 13.0 + track_w,
+                        bottom: y + 5.0,
+                    },
+                    radiusX: 2.5,
+                    radiusY: 2.5,
+                };
+                if let Ok(tb) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10), None) {
+                    rt.FillRoundedRectangle(&track, &tb);
+                }
+                if let Some(v) = pct {
+                    let fw = (track_w * (v as f32 / 100.0).clamp(0.0, 1.0))
+                        .max(if v > 0.2 { 4.0 } else { 0.0 });
+                    if fw > 0.0 {
+                        let fill = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: 13.0,
+                                top: y,
+                                right: 13.0 + fw,
+                                bottom: y + 5.0,
+                            },
+                            radiusX: 2.5,
+                            radiusY: 2.5,
+                        };
+                        if let Ok(fb) = rt.CreateSolidColorBrush(&col, None) {
+                            rt.FillRoundedRectangle(&fill, &fb);
+                        }
+                    }
+                }
+                y += 11.5;
+            }
+
+            // Network cumulative total line
+            let tot = sys.net_total_rx_bytes.saturating_add(sys.net_total_tx_bytes);
+            let tot_line = if zh {
+                format!(
+                    "累计流量 {}（↓ {} · ↑ {}）",
+                    fmt_bytes_short(tot as f64),
+                    fmt_bytes_short(sys.net_total_rx_bytes as f64),
+                    fmt_bytes_short(sys.net_total_tx_bytes as f64)
+                )
+            } else {
+                format!(
+                    "Total {} (↓ {} · ↑ {})",
+                    fmt_bytes_short(tot as f64),
+                    fmt_bytes_short(sys.net_total_rx_bytes as f64),
+                    fmt_bytes_short(sys.net_total_tx_bytes as f64)
+                )
+            };
+            draw_text(
+                rt,
+                &tot_line,
+                &self.font_small,
+                D2D_RECT_F {
+                    left: 13.0,
+                    top: y + 1.0,
+                    right: lw - 13.0,
+                    bottom: y + 15.0,
+                },
+                rgba(148, 163, 184, 0.88),
+            );
+
+            // Footer
+            let footer = if zh {
+                "点击打开资源与吞吐详情 · 移至 tok/s 查看吞吐"
+            } else {
+                "Click for usage board · Hover tok/s for throughput"
+            };
+            draw_text(
+                rt,
+                footer,
+                &self.font_footer,
+                D2D_RECT_F {
+                    left: 8.0,
+                    top: lh - 21.0,
+                    right: lw - 8.0,
+                    bottom: lh - 5.0,
+                },
+                rgba(130, 142, 162, 0.82),
+            );
+
+            let end_ok = rt.EndDraw(None, None).is_ok();
+            if end_ok {
+                let sz = SIZE {
+                    cx: pw as i32,
+                    cy: ph as i32,
+                };
+                let src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    Some(screen_dc),
+                    None,
+                    Some(&sz),
+                    Some(self.surface.mem_dc),
+                    Some(&src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+            } else {
+                self.rt = None;
+                self.icons.clear();
+            }
+            let _ = ReleaseDC(None, screen_dc);
+        }
+    }
+
     pub fn paint(&mut self, hwnd: HWND, dpi: u32, ring: &DockRingItem, palette: &str, zh: bool) {
         let mut rc = RECT::default();
         unsafe {
@@ -2011,6 +2401,23 @@ fn load_icon_bitmaps(rt: &ID2D1DCRenderTarget) -> HashMap<&'static str, ID2D1Bit
     map
 }
 
+fn fmt_bytes_short(b: f64) -> String {
+    let units = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b.max(0.0);
+    let mut i = 0;
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if v >= 100.0 {
+        format!("{v:.0} {}", units[i])
+    } else if v >= 10.0 {
+        format!("{v:.1} {}", units[i])
+    } else {
+        format!("{v:.2} {}", units[i])
+    }
+}
+
 fn decode_png_to_d2d(rt: &ID2D1DCRenderTarget, bytes: &[u8]) -> Option<ID2D1Bitmap> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -2019,23 +2426,40 @@ fn decode_png_to_d2d(rt: &ID2D1DCRenderTarget, bytes: &[u8]) -> Option<ID2D1Bitm
     let info = reader.next_frame(&mut buf).ok()?;
     let w = info.width;
     let h = info.height;
+    let cx = (w as f32 - 1.0) * 0.5;
+    let cy = (h as f32 - 1.0) * 0.5;
+    let rad = (w.min(h) as f32) * 0.5 - 0.5;
     let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-    match info.color_type {
-        png::ColorType::Rgba => {
-            for px in buf[..info.buffer_size()].chunks_exact(4) {
-                let a = px[3] as u32;
-                bgra.push(((px[2] as u32 * a) / 255) as u8);
-                bgra.push(((px[1] as u32 * a) / 255) as u8);
-                bgra.push(((px[0] as u32 * a) / 255) as u8);
-                bgra.push(px[3]);
-            }
-        }
-        png::ColorType::Rgb => {
-            for px in buf[..info.buffer_size()].chunks_exact(3) {
-                bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
-            }
-        }
+    let src_bpp = match info.color_type {
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::Rgb => 3usize,
         _ => return None,
+    };
+    let slice = &buf[..info.buffer_size()];
+    for y in 0..h {
+        let dy = y as f32 - cy;
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            // Smooth 1px anti-aliased circular clip so square provider icons (Codex, Grok)
+            // render as clean circular medallions inside the dual concentric rings!
+            let dist = (dx * dx + dy * dy).sqrt();
+            let mask = (rad - dist + 0.5).clamp(0.0, 1.0);
+            let idx = ((y * w + x) as usize) * src_bpp;
+            let r = slice[idx] as f32;
+            let g = slice[idx + 1] as f32;
+            let b = slice[idx + 2] as f32;
+            let a_src = if src_bpp == 4 {
+                slice[idx + 3] as f32
+            } else {
+                255.0
+            };
+            let a = (a_src * mask).round().clamp(0.0, 255.0);
+            let af = a / 255.0;
+            bgra.push((b * af).round().clamp(0.0, 255.0) as u8);
+            bgra.push((g * af).round().clamp(0.0, 255.0) as u8);
+            bgra.push((r * af).round().clamp(0.0, 255.0) as u8);
+            bgra.push(a as u8);
+        }
     }
     let props = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT {

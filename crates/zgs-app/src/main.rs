@@ -81,6 +81,7 @@ struct InteractionState {
     press_bounds: UiBounds,
     preview_visible: bool,
     preview_card_key: Option<String>,
+    preview_system: bool,
     preview_anchor: UiBounds,
     sent_revs: DomainRevs,
 }
@@ -433,6 +434,7 @@ fn show_ring_preview(ctx: &UiThreadContext, ring_idx: usize) {
     if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
         inter.preview_visible = true;
         inter.preview_card_key = Some(ring.card_key.clone());
+        inter.preview_system = false;
         inter.preview_anchor = ring_anchor;
         inter.leave_started = None;
     }
@@ -454,6 +456,68 @@ fn show_ring_preview(ctx: &UiThreadContext, ring_idx: usize) {
     }
 }
 
+/// Show instant (<4ms) Native D2D System Metrics hover card anchored above C/M/D/G/N bars,
+/// distinct from the `tok/s` Usage board!
+fn show_system_preview(ctx: &UiThreadContext) {
+    let (sys, palette, zh) = {
+        let s = ctx.state.read().unwrap();
+        (
+            s.system.clone(),
+            s.settings.background_palette.clone(),
+            s.settings.locale.to_ascii_lowercase().starts_with("zh"),
+        )
+    };
+
+    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
+        hide_panel(ctx);
+    }
+
+    let dock_bounds = get_window_screen_bounds(ctx.dock_hwnd);
+    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let sys_anchor = ctx
+        .renderer
+        .try_borrow()
+        .ok()
+        .and_then(|r| r.layout.zone_rect(DockHitZone::System))
+        .map(|(l, r)| UiBounds {
+            x: dock_bounds.x + (l * scale).round() as i32,
+            y: dock_bounds.y,
+            width: ((r - l) * scale).round() as i32,
+            height: dock_bounds.height,
+        })
+        .unwrap_or(dock_bounds);
+
+    let (lw, lh) = PreviewRenderer::logical_size_system();
+    let pw = (lw as f32 * scale).round() as i32;
+    let ph = (lh as f32 * scale).round() as i32;
+    let (x, y, w, h) = place_popup_near_anchor(sys_anchor, pw, ph, (8.0 * scale).round() as i32);
+
+    if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+        inter.preview_visible = true;
+        inter.preview_card_key = None;
+        inter.preview_system = true;
+        inter.preview_anchor = sys_anchor;
+        inter.leave_started = None;
+    }
+
+    unsafe {
+        let _ = SetWindowPos(
+            ctx.preview_hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
+    }
+    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+        pr.paint_system(ctx.preview_hwnd, dpi, &sys, &palette, zh);
+    }
+}
+
 fn hide_preview(ctx: &UiThreadContext) {
     let was = ctx
         .interaction
@@ -462,6 +526,7 @@ fn hide_preview(ctx: &UiThreadContext) {
             let v = i.preview_visible;
             i.preview_visible = false;
             i.preview_card_key = None;
+            i.preview_system = false;
             v
         })
         .unwrap_or(false);
@@ -619,7 +684,12 @@ fn on_hover_dwell_fired(ctx: &UiThreadContext) {
                 show_ring_preview(ctx, idx);
             }
         }
-        DockHitZone::Router | DockHitZone::System | DockHitZone::Rate => {
+        DockHitZone::System => {
+            if !ctx.panel.is_pinned() {
+                show_system_preview(ctx);
+            }
+        }
+        DockHitZone::Router | DockHitZone::Rate => {
             if let Some(view) = zone_to_panel_view(zone) {
                 if !ctx.panel.is_visible()
                     || (!ctx.panel.is_pinned() && ctx.panel.active_view() != view)
@@ -773,7 +843,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     .coords
                     .state_dirty
                     .store(false, Ordering::Release);
-                let (hovered, pressed, preview_vis, preview_key) = ctx
+                let (hovered, pressed, preview_vis, preview_key, preview_sys) = ctx
                     .interaction
                     .try_borrow()
                     .map(|i| {
@@ -782,9 +852,10 @@ unsafe extern "system" fn dock_wnd_proc(
                             i.pressed_zone,
                             i.preview_visible,
                             i.preview_card_key.clone(),
+                            i.preview_system,
                         )
                     })
-                    .unwrap_or((None, None, false, None));
+                    .unwrap_or((None, None, false, None, false));
                 let model = ctx
                     .state
                     .read()
@@ -804,9 +875,11 @@ unsafe extern "system" fn dock_wnd_proc(
                 } else {
                     push_dock_frame(&ctx);
                 }
-                // Refresh live native preview if currently open
+                // Refresh live native preview if currently open (ring OR 1s live system metrics!)
                 if preview_vis {
-                    if let Some(key) = preview_key {
+                    if preview_sys {
+                        show_system_preview(&ctx);
+                    } else if let Some(key) = preview_key {
                         if let Some(idx) = model.visible_rings.iter().position(|r| r.card_key == key)
                         {
                             show_ring_preview(&ctx, idx);
@@ -1028,8 +1101,10 @@ unsafe extern "system" fn dock_wnd_proc(
                         if Some(z) != dismissed {
                             match z {
                                 DockHitZone::Ring(idx) => {
-                                    if preview_vis && !ctx.panel.is_pinned() {
-                                        // Instant in-place swap across rings (< 4ms)!
+                                    if (preview_vis || ctx.panel.is_visible())
+                                        && !ctx.panel.is_pinned()
+                                    {
+                                        // Instant in-place swap across rings / from unpinned panels (< 4ms)!
                                         show_ring_preview(&ctx, idx);
                                     } else if !ctx.panel.is_pinned() {
                                         unsafe {
@@ -1042,7 +1117,24 @@ unsafe extern "system" fn dock_wnd_proc(
                                         }
                                     }
                                 }
-                                DockHitZone::Router | DockHitZone::System | DockHitZone::Rate => {
+                                DockHitZone::System => {
+                                    // Dedicated instant Native D2D System Metrics card — NEVER shares tok/s hover!
+                                    if (preview_vis || ctx.panel.is_visible())
+                                        && !ctx.panel.is_pinned()
+                                    {
+                                        show_system_preview(&ctx);
+                                    } else if !ctx.panel.is_pinned() {
+                                        unsafe {
+                                            let _ = SetTimer(
+                                                Some(hwnd),
+                                                TIMER_HOVER_DWELL,
+                                                HOVER_DWELL_MS,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                                DockHitZone::Router | DockHitZone::Rate => {
                                     if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
                                         if let Some(view) = zone_to_panel_view(z) {
                                             if ctx.panel.active_view() != view {
