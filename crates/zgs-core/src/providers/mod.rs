@@ -12,9 +12,10 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::activity::{jwt_claim_string, jwt_openai_account_id};
 use crate::paths::{
-    AppPaths, FileLock, atomic_write_unlocked, codex_account_selector, mask_email, sha256_hex,
-    stable_card_key,
+    AppPaths, FileLock, atomic_write_unlocked, codex_account_selector, hash_usage_identity,
+    mask_email, sha256_hex, stable_card_key,
 };
 use crate::providers::strategy::{
     CodexResetCards, PaceInfo, compute_pace_info, lookup_previous_reset, update_codex_reset_history,
@@ -71,6 +72,8 @@ pub struct QuotaCard {
     pub active: bool,
     pub account_hint: Option<String>,
     pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_hash: Option<String>,
     pub source: String,
     pub windows: Vec<QuotaWindow>,
     pub balance_text: Option<String>,
@@ -227,6 +230,24 @@ impl QuotaEngine {
         }
         // Merge Cockpit cached accounts (AGY, Grok, Copilot, Cursor).
         let now = Utc::now();
+        // Hydrate missing identity_hash on legacy cached Codex cards from local auth/vault
+        // so live in-use filtering works immediately on cold start before HTTP refresh!
+        let codex_hashes: HashMap<String, String> = collect_codex_credentials(&self.paths)
+            .into_iter()
+            .filter_map(|c| {
+                let h = hash_usage_identity(c.email.as_deref())?;
+                Some((c.selector, h))
+            })
+            .collect();
+        for c in &mut cards {
+            if c.provider == "codex" && c.identity_hash.is_none() {
+                if let Some(sel) = c.selector.as_deref() {
+                    if let Some(h) = codex_hashes.get(sel) {
+                        c.identity_hash = Some(h.clone());
+                    }
+                }
+            }
+        }
         let cockpit = accounts::load_cockpit_saved(&self.paths);
         merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
         enrich_cards_with_history_and_pace(&self.paths, &mut cards, now);
@@ -324,6 +345,7 @@ impl QuotaEngine {
                 active: true,
                 account_hint: None,
                 selector: None,
+                identity_hash: None,
                 source: "api".into(),
                 windows: Vec::new(),
                 balance_text: Some(bal.clone()),
@@ -418,7 +440,9 @@ impl QuotaEngine {
         if token.trim().is_empty() {
             return Vec::new();
         }
-        let email = oauth.get("email").and_then(|v| v.as_str()).map(mask_email);
+        let raw_email = oauth.get("email").and_then(|v| v.as_str());
+        let email = raw_email.map(mask_email);
+        let id_hash = hash_usage_identity(raw_email);
         let plan = oauth
             .get("subscriptionType")
             .or_else(|| oauth.get("rateLimitTier"))
@@ -446,6 +470,7 @@ impl QuotaEngine {
                 active: true,
                 account_hint: email,
                 selector: None,
+                identity_hash: id_hash,
                 source: "oauth".into(),
                 windows: Vec::new(),
                 balance_text: None,
@@ -492,6 +517,7 @@ impl QuotaEngine {
             active: true,
             account_hint: email,
             selector: None,
+            identity_hash: id_hash,
             source: "oauth".into(),
             windows,
             balance_text: None,
@@ -525,6 +551,7 @@ impl QuotaEngine {
         if windows.is_empty() {
             return None;
         }
+        let raw_email = val.get("email").and_then(|v| v.as_str());
         Some(QuotaCard {
             key: "antigravity.local".into(),
             provider: "antigravity".into(),
@@ -532,8 +559,9 @@ impl QuotaEngine {
             badge: val.get("tier").and_then(|v| v.as_str()).map(|s| s.to_string()),
             accent: "#739df5".into(),
             active: true,
-            account_hint: val.get("email").and_then(|v| v.as_str()).map(mask_email),
+            account_hint: raw_email.map(mask_email),
             selector: None,
+            identity_hash: hash_usage_identity(raw_email),
             source: "agy-cli".into(),
             windows,
             balance_text: None,
@@ -583,7 +611,8 @@ impl QuotaEngine {
             accent: "#94c5ff".into(),
             active: true,
             account_hint: local_selector.clone(),
-            selector: local_selector,
+            selector: local_selector.clone(),
+            identity_hash: hash_usage_identity(local_selector.as_deref()),
             source: "api".into(),
             windows: vec![QuotaWindow {
                 label: "7d".into(),
@@ -694,16 +723,24 @@ fn read_codex_auth_file(path: &PathBuf, active: bool) -> Option<CodexCred> {
     if access.is_empty() {
         return None;
     }
+    let id_token = tokens
+        .get("id_token")
+        .or_else(|| v.get("id_token"))
+        .and_then(|x| x.as_str());
     let account_id = tokens
         .get("account_id")
         .or_else(|| v.get("account_id"))
         .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
+        .map(|s| s.to_string())
+        .or_else(|| jwt_openai_account_id(id_token))
+        .or_else(|| jwt_openai_account_id(Some(&access)));
     let email = tokens
         .get("email")
         .or_else(|| v.get("email"))
         .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
+        .map(|s| s.to_string())
+        .or_else(|| jwt_claim_string(id_token, "email"))
+        .or_else(|| jwt_claim_string(Some(&access), "email"));
     let seed = account_id
         .as_deref()
         .map(|id| format!("interactive:{id}"))
@@ -745,6 +782,7 @@ async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>
                 active: cred.active,
                 account_hint: cred.email.as_deref().map(mask_email),
                 selector: Some(cred.selector),
+                identity_hash: hash_usage_identity(cred.email.as_deref()),
                 source: cred.source,
                 windows: Vec::new(),
                 balance_text: None,
@@ -765,6 +803,7 @@ async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>
             active: cred.active,
             account_hint: cred.email.as_deref().map(mask_email),
             selector: Some(cred.selector),
+            identity_hash: hash_usage_identity(cred.email.as_deref()),
             source: cred.source,
             windows: Vec::new(),
             balance_text: None,
@@ -812,6 +851,7 @@ async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>
         active: cred.active,
         account_hint: cred.email.as_deref().map(mask_email),
         selector: Some(cred.selector),
+        identity_hash: hash_usage_identity(cred.email.as_deref()),
         source: cred.source,
         windows,
         balance_text: None,
@@ -1021,6 +1061,10 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
         active,
         account_hint: item.get("accountHint").and_then(|v| v.as_str()).map(|s| s.to_string()),
         selector,
+        identity_hash: item
+            .get("identityHash")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
         source: "cache".into(),
         windows,
         balance_text: item.get("balanceText").and_then(|v| v.as_str()).map(|s| s.to_string()),
@@ -1083,9 +1127,10 @@ fn merge_cockpit_cards(
                 label: acc.label.clone(),
                 badge: acc.plan.clone(),
                 accent: accent.into(),
-                active: !windows.is_empty(),
+                active: false,
                 account_hint: Some(acc.label.clone()),
                 selector: None,
+                identity_hash: acc.identity_hash.clone(),
                 source: "cockpit-cache".into(),
                 windows,
                 balance_text: None,
@@ -1301,6 +1346,7 @@ mod tests {
             active: true,
             account_hint: None,
             selector: None,
+            identity_hash: None,
             source: "cockpit-cache".into(),
             windows: Vec::new(),
             balance_text: None,
@@ -1327,6 +1373,7 @@ mod tests {
             active: true,
             account_hint: None,
             selector: None,
+            identity_hash: None,
             source: "cockpit-cache".into(),
             windows: vec![
                 QuotaWindow {

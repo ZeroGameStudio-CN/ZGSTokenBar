@@ -25,21 +25,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer,
-    LoadCursorW, MSG, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXDRAG,
-    SM_CYDRAG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_VISIBLE,
+    GetCursorPos, GetMessageW, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZEALL,
+    IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXDRAG, SM_CYDRAG, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
 use zgs_core::ipc::UiBounds;
 use zgs_core::paths::AppPaths;
 use zgs_core::providers::accounts::manage_codex_accounts;
 
-use crate::dock::{DockHitZone, DockRenderer, PreviewRenderer};
+use crate::dock::{BlockDropTarget, DockHitZone, DockRenderer, PreviewRenderer};
 use crate::state::{
     DomainRevs, ImportPreviewState, SharedAppState, UiCommand, WM_STATE_UPDATED, WM_UI_COMMAND,
     handle_webview_message, notify_state_dirty, spawn_background_runtime, trigger_quota_refresh,
@@ -49,8 +49,9 @@ use crate::taskbar::{
     sync_dock_window, taskbar_screen_rect, window_dpi,
 };
 use crate::tray::{
-    CMD_QUIT, CMD_QUOTA, CMD_REFRESH, CMD_ROUTER, CMD_SETTINGS, CMD_STRATEGY, CMD_TOGGLE_COLLAPSE,
-    CMD_TOGGLE_DOCK, CMD_USAGE, TrayIcon, WM_TRAY_CALLBACK, pick_codex_json_files,
+    CMD_MOVE_BLOCK_LEFT, CMD_MOVE_BLOCK_RIGHT, CMD_QUIT, CMD_QUOTA, CMD_REFRESH, CMD_ROUTER,
+    CMD_SETTINGS, CMD_STRATEGY, CMD_TOGGLE_COLLAPSE, CMD_TOGGLE_DOCK, CMD_TOGGLE_OVERFLOW,
+    CMD_USAGE, TrayIcon, WM_TRAY_CALLBACK, pick_codex_json_files,
 };
 use crate::webview::{WM_WEBVIEW_MESSAGE, WebPanelHost, place_popup_near_anchor};
 
@@ -68,6 +69,31 @@ const TIMER_PREWARM_WEBVIEW: usize = 5;
 const HOVER_DWELL_MS: u32 = 180;
 const HOVER_LEAVE_GRACE_MS: u128 = 220;
 
+#[derive(Debug, Clone)]
+enum ActiveDrag {
+    /// Whole-bar move along taskbar or pull-out to floating desktop (from left grip / frame / gaps).
+    Window {
+        started: bool,
+        press_screen: (i32, i32),
+        press_bounds: UiBounds,
+    },
+    /// Module block reorder drag (from pressing directly on a dock module block).
+    Block {
+        block_id: String,
+        press_client: (f32, f32),
+        started: bool,
+        drop: Option<BlockDropTarget>,
+    },
+}
+
+impl ActiveDrag {
+    fn is_started(&self) -> bool {
+        match self {
+            Self::Window { started, .. } | Self::Block { started, .. } => *started,
+        }
+    }
+}
+
 #[derive(Default)]
 struct InteractionState {
     hovered_zone: Option<DockHitZone>,
@@ -76,10 +102,7 @@ struct InteractionState {
     hover_card_key: Option<String>,
     leave_started: Option<Instant>,
     tracking_mouse: bool,
-    mouse_down: bool,
-    dragging: bool,
-    press_screen: (i32, i32),
-    press_bounds: UiBounds,
+    active_drag: Option<ActiveDrag>,
     preview_visible: bool,
     preview_hidden_since: Option<Instant>,
     preview_rect: Option<(i32, i32, i32, i32)>,
@@ -88,6 +111,40 @@ struct InteractionState {
     preview_router: bool,
     preview_anchor: UiBounds,
     sent_revs: DomainRevs,
+}
+
+impl InteractionState {
+    fn is_dragging(&self) -> bool {
+        self.active_drag.as_ref().is_some_and(ActiveDrag::is_started)
+    }
+
+    fn is_mouse_down(&self) -> bool {
+        self.active_drag.is_some()
+    }
+
+    fn drag_render_params(&self) -> (Option<DockHitZone>, Option<DockHitZone>, Option<String>, Option<f32>, bool) {
+        let (drag_blk, guide_x, drag_win) = match &self.active_drag {
+            Some(ActiveDrag::Block {
+                block_id,
+                started: true,
+                drop,
+                ..
+            }) => (
+                Some(block_id.clone()),
+                drop.as_ref().map(|d| d.guide_x),
+                false,
+            ),
+            Some(ActiveDrag::Window { started: true, .. }) => (None, None, true),
+            _ => (None, None, false),
+        };
+        (
+            self.hovered_zone,
+            self.pressed_zone,
+            drag_blk,
+            guide_x,
+            drag_win,
+        )
+    }
 }
 
 /// UI thread context held via `Rc` (never outer `RefCell`) so re-entrant Win32 `WndProc`
@@ -120,7 +177,10 @@ fn zone_to_panel_view(zone: DockHitZone) -> Option<&'static str> {
         DockHitZone::Ring(_) => Some("quota"),
         DockHitZone::Router => Some("router"),
         DockHitZone::System | DockHitZone::Rate => Some("usage"),
-        DockHitZone::CollapseToggle | DockHitZone::Overflow | DockHitZone::Background => None,
+        DockHitZone::MoveHandle
+        | DockHitZone::CollapseToggle
+        | DockHitZone::Overflow
+        | DockHitZone::Background => None,
     }
 }
 
@@ -283,11 +343,11 @@ fn main() {
 }
 
 fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
-    let (hovered, pressed) = ctx
+    let (hovered, pressed, drag_blk, guide_x, drag_win) = ctx
         .interaction
         .try_borrow()
-        .map(|i| (i.hovered_zone, i.pressed_zone))
-        .unwrap_or((None, None));
+        .map(|i| i.drag_render_params())
+        .unwrap_or((None, None, None, None, false));
     let (model, docked, embed, dock_x, win_x, win_y) = {
         let s = ctx.state.read().unwrap();
         let custom_x = s
@@ -297,7 +357,7 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
             .and_then(|v| v.as_i64())
             .map(|x| x as i32);
         (
-            s.dock_model_with_interaction(hovered, pressed),
+            s.dock_model_with_drag(hovered, pressed, drag_blk, guide_x, drag_win),
             s.settings.taskbar_docked,
             s.settings.embed_in_taskbar,
             custom_x,
@@ -382,16 +442,16 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
 }
 
 fn push_dock_frame(ctx: &UiThreadContext) {
-    let (hovered, pressed) = ctx
+    let (hovered, pressed, drag_blk, guide_x, drag_win) = ctx
         .interaction
         .try_borrow()
-        .map(|i| (i.hovered_zone, i.pressed_zone))
-        .unwrap_or((None, None));
+        .map(|i| i.drag_render_params())
+        .unwrap_or((None, None, None, None, false));
     let model = ctx
         .state
         .read()
         .unwrap()
-        .dock_model_with_interaction(hovered, pressed);
+        .dock_model_with_drag(hovered, pressed, drag_blk, guide_x, drag_win);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
         r.paint(ctx.dock_hwnd, dpi, &model);
@@ -792,7 +852,7 @@ fn on_hover_dwell_fired(ctx: &UiThreadContext) {
         let Ok(inter) = ctx.interaction.try_borrow() else {
             return;
         };
-        if inter.dragging || inter.mouse_down {
+        if inter.is_dragging() || inter.is_mouse_down() {
             return;
         }
         let z = inter.hovered_zone;
@@ -836,7 +896,7 @@ fn on_leave_check_tick(ctx: &UiThreadContext) {
     let (preview_vis, dragging) = ctx
         .interaction
         .try_borrow()
-        .map(|i| (i.preview_visible, i.dragging))
+        .map(|i| (i.preview_visible, i.is_dragging()))
         .unwrap_or((false, false));
     if dragging {
         return;
@@ -916,11 +976,33 @@ fn spawn_codex_import_picker(ctx: &UiThreadContext) {
 
 fn reset_drag_state(ctx: &UiThreadContext) {
     if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
-        inter.mouse_down = false;
-        inter.dragging = false;
+        inter.active_drag = None;
         inter.pressed_zone = None;
     }
     push_dock_frame(ctx);
+}
+
+fn commit_dock_block_move(ctx: &UiThreadContext, block_id: &str, before_id: Option<&str>) {
+    let changed_snap = {
+        let mut s = ctx.state.write().unwrap();
+        let ch = s.settings.move_dock_block(block_id, before_id).unwrap_or(false);
+        if ch {
+            s.ui_revision += 1;
+            s.revs.settings += 1;
+            Some((s.paths.clone(), s.settings.clone()))
+        } else {
+            None
+        }
+    };
+    if let Some((paths, snap)) = changed_snap {
+        ctx.rt_handle.spawn_blocking(move || {
+            let _ = snap.save(&paths);
+        });
+        sync_placement(ctx, true);
+        push_panel_incremental_patch(ctx);
+    } else {
+        push_dock_frame(ctx);
+    }
 }
 
 unsafe extern "system" fn dock_wnd_proc(
@@ -949,15 +1031,21 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_SETCURSOR => {
             if let Some(ctx) = current_ctx() {
-                let interactive = ctx
+                let cursor_id = ctx
                     .interaction
                     .try_borrow()
                     .ok()
-                    .and_then(|i| i.hovered_zone)
-                    .is_some_and(|z| z.is_interactive());
+                    .map(|i| match &i.active_drag {
+                        Some(ActiveDrag::Block { started: true, .. }) => IDC_SIZEWE,
+                        Some(ActiveDrag::Window { started: true, .. }) => IDC_SIZEALL,
+                        _ => match i.hovered_zone {
+                            Some(z) if z.is_interactive() => IDC_HAND,
+                            _ => IDC_SIZEALL,
+                        },
+                    })
+                    .unwrap_or(IDC_ARROW);
                 unsafe {
-                    if let Ok(cur) = LoadCursorW(None, if interactive { IDC_HAND } else { IDC_ARROW })
-                    {
+                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
                         SetCursor(Some(cur));
                         return LRESULT(1);
                     }
@@ -973,25 +1061,28 @@ unsafe extern "system" fn dock_wnd_proc(
                     .coords
                     .state_dirty
                     .store(false, Ordering::Release);
-                let (hovered, pressed, preview_vis, preview_key, preview_sys, preview_router) = ctx
+                let (
+                    (hovered, pressed, drag_blk, guide_x, drag_win),
+                    preview_vis,
+                    preview_key,
+                    preview_sys,
+                    preview_router,
+                ) = ctx
                     .interaction
                     .try_borrow()
                     .map(|i| {
                         (
-                            i.hovered_zone,
-                            i.pressed_zone,
+                            i.drag_render_params(),
                             i.preview_visible,
                             i.preview_card_key.clone(),
                             i.preview_system,
                             i.preview_router,
                         )
                     })
-                    .unwrap_or((None, None, false, None, false, false));
-                let model = ctx
-                    .state
-                    .read()
-                    .unwrap()
-                    .dock_model_with_interaction(hovered, pressed);
+                    .unwrap_or(((None, None, None, None, false), false, None, false, false));
+                let model = ctx.state.read().unwrap().dock_model_with_drag(
+                    hovered, pressed, drag_blk, guide_x, drag_win,
+                );
                 let target_w = DockRenderer::logical_width(&model);
                 let cur_lw = ctx
                     .taskbar
@@ -1001,7 +1092,12 @@ unsafe extern "system" fn dock_wnd_proc(
                             as i32
                     })
                     .unwrap_or(0);
-                if (target_w - cur_lw).abs() >= 4 {
+                let dragging = ctx
+                    .interaction
+                    .try_borrow()
+                    .map(|i| i.is_dragging())
+                    .unwrap_or(false);
+                if !dragging && (target_w - cur_lw).abs() >= 4 {
                     sync_placement(&ctx, true);
                 } else {
                     push_dock_frame(&ctx);
@@ -1119,72 +1215,132 @@ unsafe extern "system" fn dock_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             if let Some(ctx) = current_ctx() {
-                let (is_down, was_dragging, press_screen, press_bounds) = {
-                    let inter = ctx.interaction.borrow();
-                    (
-                        inter.mouse_down,
-                        inter.dragging,
-                        inter.press_screen,
-                        inter.press_bounds,
-                    )
-                };
-                if is_down {
-                    let mut pt = POINT::default();
-                    unsafe {
-                        let _ = GetCursorPos(&mut pt);
-                    }
-                    let dx = pt.x - press_screen.0;
-                    let dy = pt.y - press_screen.1;
+                let drag_snapshot = ctx.interaction.borrow().active_drag.clone();
+                if let Some(drag) = drag_snapshot {
+                    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+                    let scale = (dpi.max(96) as f32) / 96.0;
                     let drag_x = unsafe { GetSystemMetrics(SM_CXDRAG).max(6) };
                     let drag_y = unsafe { GetSystemMetrics(SM_CYDRAG).max(6) };
-                    let now_dragging = was_dragging || dx.abs() >= drag_x || dy.abs() >= drag_y;
-                    if now_dragging {
-                        if !was_dragging {
+
+                    match drag {
+                        ActiveDrag::Block {
+                            block_id,
+                            press_client,
+                            started,
+                            drop: prev_drop,
+                        } => {
+                            let dx = (x - press_client.0).abs();
+                            let dy = (y - press_client.1).abs();
+                            let thresh_x = (drag_x as f32).max(6.0 * scale);
+                            let thresh_y = (drag_y as f32).max(6.0 * scale);
+                            if !started && dx < thresh_x && dy < thresh_y {
+                                return LRESULT(0);
+                            }
+                            if !started {
+                                unsafe {
+                                    let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
+                                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEWE) {
+                                        SetCursor(Some(cur));
+                                    }
+                                }
+                                hide_preview(&ctx);
+                                hide_panel(&ctx);
+                            }
+                            let drop = ctx
+                                .renderer
+                                .try_borrow()
+                                .ok()
+                                .and_then(|r| {
+                                    r.layout.find_block_drop(
+                                        &block_id,
+                                        x / scale,
+                                        y / scale,
+                                        DOCK_LOGICAL_HEIGHT as f32,
+                                    )
+                                });
+                            let changed = !started || drop != prev_drop;
                             {
                                 let mut inter = ctx.interaction.borrow_mut();
-                                inter.dragging = true;
                                 inter.pressed_zone = None;
+                                inter.hovered_zone = None;
+                                inter.active_drag = Some(ActiveDrag::Block {
+                                    block_id,
+                                    press_client,
+                                    started: true,
+                                    drop,
+                                });
                             }
+                            if changed {
+                                push_dock_frame(&ctx);
+                            }
+                            return LRESULT(0);
+                        }
+                        ActiveDrag::Window {
+                            started,
+                            press_screen,
+                            press_bounds,
+                        } => {
+                            let mut pt = POINT::default();
                             unsafe {
-                                let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
+                                let _ = GetCursorPos(&mut pt);
                             }
-                            hide_preview(&ctx);
-                            hide_panel(&ctx);
-                        }
-                        let new_x = press_bounds.x + dx;
-                        let new_y = press_bounds.y + dy;
-                        let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
-                        let snap_dist = ((44.0 * dpi.max(96) as f32) / 96.0).round() as i32;
-                        let tb_rect = taskbar_screen_rect();
-                        let near_taskbar = tb_rect.is_some_and(|tb| {
-                            let dist_y = if new_y + press_bounds.height < tb.y {
-                                tb.y - (new_y + press_bounds.height)
-                            } else if new_y > tb.y + tb.height {
-                                new_y - (tb.y + tb.height)
-                            } else {
-                                0
-                            };
-                            dist_y <= snap_dist
-                        });
-                        {
-                            let mut s = ctx.state.write().unwrap();
-                            if near_taskbar {
-                                s.settings.taskbar_docked = true;
-                                s.settings
-                                    .extra
-                                    .insert("dockTaskbarX".into(), serde_json::json!(new_x));
-                            } else {
-                                s.settings.taskbar_docked = false;
-                                s.settings.window_x = Some(new_x);
-                                s.settings.window_y = Some(new_y);
+                            let dx = pt.x - press_screen.0;
+                            let dy = pt.y - press_screen.1;
+                            if !started && dx.abs() < drag_x && dy.abs() < drag_y {
+                                return LRESULT(0);
                             }
-                            s.revs.settings += 1;
+                            if !started {
+                                {
+                                    let mut inter = ctx.interaction.borrow_mut();
+                                    inter.pressed_zone = None;
+                                    inter.active_drag = Some(ActiveDrag::Window {
+                                        started: true,
+                                        press_screen,
+                                        press_bounds,
+                                    });
+                                }
+                                unsafe {
+                                    let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
+                                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
+                                        SetCursor(Some(cur));
+                                    }
+                                }
+                                hide_preview(&ctx);
+                                hide_panel(&ctx);
+                            }
+                            let new_x = press_bounds.x + dx;
+                            let new_y = press_bounds.y + dy;
+                            let snap_dist = ((44.0 * dpi.max(96) as f32) / 96.0).round() as i32;
+                            let tb_rect = taskbar_screen_rect();
+                            let near_taskbar = tb_rect.is_some_and(|tb| {
+                                let dist_y = if new_y + press_bounds.height < tb.y {
+                                    tb.y - (new_y + press_bounds.height)
+                                } else if new_y > tb.y + tb.height {
+                                    new_y - (tb.y + tb.height)
+                                } else {
+                                    0
+                                };
+                                dist_y <= snap_dist
+                            });
+                            {
+                                let mut s = ctx.state.write().unwrap();
+                                if near_taskbar {
+                                    s.settings.taskbar_docked = true;
+                                    s.settings
+                                        .extra
+                                        .insert("dockTaskbarX".into(), serde_json::json!(new_x));
+                                } else {
+                                    s.settings.taskbar_docked = false;
+                                    s.settings.window_x = Some(new_x);
+                                    s.settings.window_y = Some(new_y);
+                                }
+                                s.revs.settings += 1;
+                            }
+                            // Skip synchronous 120ms Explorer probe during active drag!
+                            sync_placement(&ctx, true);
+                            return LRESULT(0);
                         }
-                        // Skip synchronous 120ms Explorer probe during active drag!
-                        sync_placement(&ctx, true);
-                        return LRESULT(0);
                     }
-                    return LRESULT(0);
                 }
 
                 // Hover zone tracking (with per-ring precision!)
@@ -1347,19 +1503,51 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
                 let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
                 let scale = (dpi.max(96) as f32) / 96.0;
-                let pressed = ctx
+                let lx = x / scale;
+                let ly = y / scale;
+                let (pressed, block_id, block_count) = ctx
                     .renderer
                     .try_borrow()
-                    .map(|r| r.hit_test(x / scale, y / scale))
-                    .unwrap_or(DockHitZone::Background);
+                    .map(|r| {
+                        let z = r.hit_test(lx, ly);
+                        let bid = r.layout.block_at(lx, ly).map(String::from);
+                        let cnt = r.layout.blocks.iter().filter(|b| b.right > b.left).count();
+                        (z, bid, cnt)
+                    })
+                    .unwrap_or((DockHitZone::Background, None, 0));
                 let bounds = get_window_screen_bounds(hwnd);
+
+                // Separate module block reordering from whole-bar dragging:
+                // - Pressing on the left grip handle, blank margins, dividers, or when <2 blocks -> move whole bar.
+                // - Pressing directly on a dock module block (accounts/router/system/rate) -> reorder that module block.
+                let drag = match block_id {
+                    Some(bid)
+                        if block_count >= 2
+                            && !matches!(
+                                pressed,
+                                DockHitZone::MoveHandle
+                                    | DockHitZone::CollapseToggle
+                                    | DockHitZone::Background
+                            ) =>
+                    {
+                        ActiveDrag::Block {
+                            block_id: bid,
+                            press_client: (x, y),
+                            started: false,
+                            drop: None,
+                        }
+                    }
+                    _ => ActiveDrag::Window {
+                        started: false,
+                        press_screen: (pt.x, pt.y),
+                        press_bounds: bounds,
+                    },
+                };
+
                 {
                     let mut inter = ctx.interaction.borrow_mut();
-                    inter.mouse_down = true;
-                    inter.dragging = false;
-                    inter.pressed_zone = (pressed != DockHitZone::Background).then_some(pressed);
-                    inter.press_screen = (pt.x, pt.y);
-                    inter.press_bounds = bounds;
+                    inter.active_drag = Some(drag);
+                    inter.pressed_zone = pressed.is_interactive().then_some(pressed);
                 }
                 push_dock_frame(&ctx);
             }
@@ -1368,37 +1556,62 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            // CRITICAL: Extract (was_dragging, pressed_zone) BEFORE calling ReleaseCapture(),
+            // CRITICAL: Extract (active_drag, pressed_zone) BEFORE calling ReleaseCapture(),
             // because Win32 ReleaseCapture() synchronously dispatches WM_CAPTURECHANGED which resets drag state!
             let state_opt = current_ctx().map(|ctx| {
-                let (was_dragging, pressed_zone) = {
+                let (active_drag, pressed_zone) = {
                     let mut inter = ctx.interaction.borrow_mut();
-                    inter.mouse_down = false;
-                    let d = inter.dragging;
+                    let d = inter.active_drag.take();
                     let pz = inter.pressed_zone.take();
-                    inter.dragging = false;
                     (d, pz)
                 };
-                (ctx, was_dragging, pressed_zone)
+                (ctx, active_drag, pressed_zone)
             });
             unsafe {
                 let _ = ReleaseCapture();
             }
-            if let Some((ctx, was_dragging, pressed_zone)) = state_opt {
-                push_dock_frame(&ctx);
-                if was_dragging {
-                    let (paths, snap) = {
-                        let s = ctx.state.read().unwrap();
-                        (s.paths.clone(), s.settings.clone())
-                    };
-                    ctx.rt_handle.spawn_blocking(move || {
-                        let _ = snap.save(&paths);
-                    });
-                    return LRESULT(0);
-                }
-
+            if let Some((ctx, active_drag, pressed_zone)) = state_opt {
                 let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
                 let scale = (dpi.max(96) as f32) / 96.0;
+
+                if let Some(drag) = active_drag {
+                    match drag {
+                        ActiveDrag::Block {
+                            block_id,
+                            started: true,
+                            ..
+                        } => {
+                            let final_drop = ctx.renderer.try_borrow().ok().and_then(|r| {
+                                r.layout.find_block_drop(
+                                    &block_id,
+                                    x / scale,
+                                    y / scale,
+                                    DOCK_LOGICAL_HEIGHT as f32,
+                                )
+                            });
+                            if let Some(drop) = final_drop {
+                                commit_dock_block_move(&ctx, &block_id, drop.before_id.as_deref());
+                            } else {
+                                push_dock_frame(&ctx);
+                            }
+                            return LRESULT(0);
+                        }
+                        ActiveDrag::Window { started: true, .. } => {
+                            push_dock_frame(&ctx);
+                            let (paths, snap) = {
+                                let s = ctx.state.read().unwrap();
+                                (s.paths.clone(), s.settings.clone())
+                            };
+                            ctx.rt_handle.spawn_blocking(move || {
+                                let _ = snap.save(&paths);
+                            });
+                            return LRESULT(0);
+                        }
+                        _ => {}
+                    }
+                }
+                push_dock_frame(&ctx);
+
                 let release_zone = ctx
                     .renderer
                     .try_borrow()
@@ -1479,6 +1692,20 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_KEYDOWN => {
+            if wparam.0 as u16 == VK_ESCAPE.0 {
+                if let Some(ctx) = current_ctx() {
+                    if ctx.interaction.borrow().active_drag.is_some() {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                        reset_drag_state(&ctx);
+                        return LRESULT(0);
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             if let Some(ctx) = current_ctx() {
                 reset_drag_state(&ctx);
@@ -1486,7 +1713,9 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            show_tray_menu(hwnd);
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            show_tray_menu(hwnd, Some((x, y)));
             LRESULT(0)
         }
         WM_TRAY_CALLBACK => {
@@ -1500,7 +1729,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                 }
             } else if ev == WM_RBUTTONUP {
-                show_tray_menu(hwnd);
+                show_tray_menu(hwnd, None);
             }
             LRESULT(0)
         }
@@ -1548,7 +1777,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         if rel {
                             i.preview_hidden_since = None;
                         }
-                        (i.dragging, rel)
+                        (i.is_dragging(), rel)
                     })
                     .unwrap_or((false, false));
                 if !dragging {
@@ -1648,7 +1877,7 @@ unsafe extern "system" fn preview_wnd_proc(
         WM_RBUTTONUP => {
             if let Some(ctx) = current_ctx() {
                 hide_preview(&ctx);
-                show_tray_menu(ctx.dock_hwnd);
+                show_tray_menu(ctx.dock_hwnd, None);
             }
             LRESULT(0)
         }
@@ -1656,19 +1885,68 @@ unsafe extern "system" fn preview_wnd_proc(
     }
 }
 
-fn show_tray_menu(hwnd: HWND) {
+fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
     let Some(ctx) = current_ctx() else { return };
     hide_preview(&ctx);
-    let (zh, collapsed, docked) = {
+    let (zh, collapsed, docked, overflow_expanded) = {
         let s = ctx.state.read().unwrap();
         (
             s.settings.locale.starts_with("zh"),
             s.settings.mini_provider_area_collapsed,
             s.settings.taskbar_docked,
+            s.settings.glass_dock_expanded,
         )
     };
-    let cmd = TrayIcon::show_context_menu(hwnd, zh, collapsed, docked);
+    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let block_move_ctx: Option<(String, Option<String>, Option<Option<String>>)> =
+        client_pt.and_then(|(cx, cy)| {
+            let r = ctx.renderer.try_borrow().ok()?;
+            let id = r.layout.block_at(cx / scale, cy / scale)?.to_string();
+            let blocks: Vec<&str> = r
+                .layout
+                .blocks
+                .iter()
+                .filter(|b| b.right > b.left)
+                .map(|b| b.id.as_str())
+                .collect();
+            if blocks.len() < 2 {
+                return None;
+            }
+            let idx = blocks.iter().position(|&b| b == id)?;
+            let left_before = (idx > 0).then(|| blocks[idx - 1].to_string());
+            let right_before = (idx + 1 < blocks.len())
+                .then(|| blocks.get(idx + 2).map(|s| (*s).to_string()));
+            Some((id, left_before, right_before))
+        });
+
+    let can_left = block_move_ctx
+        .as_ref()
+        .is_some_and(|(_, left, _)| left.is_some());
+    let can_right = block_move_ctx
+        .as_ref()
+        .is_some_and(|(_, _, right)| right.is_some());
+
+    let cmd = TrayIcon::show_context_menu(
+        hwnd,
+        zh,
+        collapsed,
+        docked,
+        overflow_expanded,
+        can_left,
+        can_right,
+    );
     match cmd {
+        CMD_MOVE_BLOCK_LEFT => {
+            if let Some((id, Some(before), _)) = block_move_ctx {
+                commit_dock_block_move(&ctx, &id, Some(&before));
+            }
+        }
+        CMD_MOVE_BLOCK_RIGHT => {
+            if let Some((id, _, Some(before_opt))) = block_move_ctx {
+                commit_dock_block_move(&ctx, &id, before_opt.as_deref());
+            }
+        }
         CMD_USAGE => open_panel(&ctx, "usage", true, true, None),
         CMD_QUOTA => open_panel(&ctx, "quota", true, true, None),
         CMD_STRATEGY => open_panel(&ctx, "quota", true, true, Some("__strategy__".into())),
@@ -1676,6 +1954,19 @@ fn show_tray_menu(hwnd: HWND) {
         CMD_SETTINGS => open_panel(&ctx, "settings", true, true, None),
         CMD_REFRESH => {
             trigger_quota_refresh(ctx.state.clone(), hwnd.0 as isize, &ctx.rt_handle, true);
+        }
+        CMD_TOGGLE_OVERFLOW => {
+            let (paths, snap) = {
+                let mut s = ctx.state.write().unwrap();
+                s.settings.glass_dock_expanded = !s.settings.glass_dock_expanded;
+                s.revs.settings += 1;
+                (s.paths.clone(), s.settings.clone())
+            };
+            ctx.rt_handle.spawn_blocking(move || {
+                let _ = snap.save(&paths);
+            });
+            sync_placement(&ctx, true);
+            push_panel_incremental_patch(&ctx);
         }
         CMD_TOGGLE_COLLAPSE => {
             let (paths, snap) = {

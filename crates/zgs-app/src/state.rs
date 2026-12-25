@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use zgs_core::PRODUCT_VERSION;
+use zgs_core::activity::{UsageActivitySnapshot, detect_usage_activity};
 use zgs_core::ipc::{
     ApiRequestEnvelope, ApiResponseEnvelope, UiBounds, WindowInspection,
     current_session_pipe_name, spawn_pipe_server,
@@ -62,6 +63,7 @@ pub struct DockRingItem {
     pub secondary_remaining_percent: Option<f64>,
     pub pace_warning: bool,
     pub has_error: bool,
+    pub in_use: bool,
     pub windows: Vec<QuotaWindow>,
     pub reset_cards: Option<CodexResetCards>,
     pub captured_at: Option<DateTime<Utc>>,
@@ -78,6 +80,10 @@ pub struct DockRenderModel {
     pub pressed_zone: Option<DockHitZone>,
     pub visible_rings: Vec<DockRingItem>,
     pub hidden_ring_count: usize,
+    pub overflow_urgent: bool,
+    pub dragging_block_id: Option<String>,
+    pub block_drop_guide_x: Option<f32>,
+    pub dragging_window: bool,
     pub router_enabled: bool,
     pub router_state: String,
     pub router_queued: i64,
@@ -166,6 +172,7 @@ pub struct SharedAppState {
     pub paths: AppPaths,
     pub build_id: Option<String>,
     pub settings: AppSettings,
+    pub activity: UsageActivitySnapshot,
     pub quota: QuotaSnapshot,
     pub codex_advice: Vec<CodexAccountAdvice>,
     pub codex_accounts_cache: Vec<CodexAccountRow>,
@@ -204,10 +211,16 @@ impl SharedAppState {
         let engine = QuotaEngine::new(paths.clone());
         let quota = engine.load_cached();
         let codex_advice = recommend_codex_accounts(&quota.cards, Utc::now());
+        let activity = if paths.isolated_data_root {
+            UsageActivitySnapshot::default()
+        } else {
+            detect_usage_activity(&paths)
+        };
         Self {
             paths,
             build_id,
             settings,
+            activity,
             quota,
             codex_advice,
             codex_accounts_cache: Vec::new(),
@@ -261,20 +274,74 @@ impl SharedAppState {
     }
 
     pub fn dock_model(&self) -> DockRenderModel {
-        self.dock_model_with_interaction(None, None)
+        self.dock_model_with_drag(None, None, None, None, false)
     }
 
-    pub fn dock_model_with_interaction(
+    pub fn dock_model_with_drag(
         &self,
         hovered_zone: Option<DockHitZone>,
         pressed_zone: Option<DockHitZone>,
+        dragging_block_id: Option<String>,
+        block_drop_guide_x: Option<f32>,
+        dragging_window: bool,
     ) -> DockRenderModel {
         let max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
-        let collapsed_cap = max_rings.min(4);
+        let (in_use_rings, unused_rings) = self.partition_eligible_dock_rings();
+        let (collapsed_visible, collapsed_hidden) =
+            select_collapsed_rings(&in_use_rings, &unused_rings, max_rings);
+        let collapsed_hidden_count = collapsed_hidden.len();
+
+        let (visible_rings, hidden_ring_count, overflow_urgent, show_collapse_overflow) =
+            if !self.settings.use_taskbar_rings {
+                (Vec::new(), 0, false, false)
+            } else if self.settings.glass_dock_expanded {
+                let mut all_vis: Vec<DockRingItem> =
+                    Vec::with_capacity(in_use_rings.len() + unused_rings.len());
+                all_vis.extend(in_use_rings.into_iter().map(|(item, _)| item));
+                all_vis.extend(unused_rings.into_iter().map(|(item, _)| item));
+                // Show `<` collapse chip whenever collapsing would fold at least one idle/overflow ring.
+                (all_vis, 0, false, collapsed_hidden_count > 0)
+            } else {
+                let urgent = collapsed_hidden.iter().any(|(_, u)| *u);
+                (collapsed_visible, collapsed_hidden_count, urgent, false)
+            };
+
+        DockRenderModel {
+            collapsed: self.settings.mini_provider_area_collapsed,
+            show_collapse_overflow,
+            palette: self.settings.background_palette.clone(),
+            block_order: self.settings.dock_block_order.clone(),
+            hovered_zone,
+            pressed_zone,
+            visible_rings,
+            hidden_ring_count,
+            overflow_urgent,
+            dragging_block_id,
+            block_drop_guide_x,
+            dragging_window,
+            router_enabled: self.settings.is_module_enabled(MODULE_ROUTER, false),
+            router_state: if self.router.available {
+                self.router.state.clone()
+            } else {
+                "unavailable".into()
+            },
+            router_queued: self.router.queued_count,
+            show_system: self.settings.is_module_enabled(MODULE_SYSTEM_METRICS, true),
+            cpu_pct: self.system.cpu_percent,
+            mem_pct: self.system.memory_percent,
+            disk_pct: self.system.disk_percent,
+            gpu_pct: self.system.gpu_percent,
+            net_pct: self.system.net_util_percent,
+            tok_per_sec: self.live_rate.total_tok_s,
+        }
+    }
+
+    fn partition_eligible_dock_rings(&self) -> (Vec<(DockRingItem, bool)>, Vec<(DockRingItem, bool)>) {
         let codex_tiers = self.settings.visible_tiers("codex");
         let agy_tiers = self.settings.visible_tiers("antigravity");
 
-        let mut eligible = Vec::new();
+        let mut in_use_rings = Vec::new();
+        let mut unused_rings = Vec::new();
         for card in &self.quota.cards {
             if !self.settings.is_provider_card_enabled(&card.provider) {
                 continue;
@@ -310,81 +377,42 @@ impl SharedAppState {
             let pace_warning = primary_w
                 .and_then(|w| w.pace.as_ref())
                 .is_some_and(|p| p.status != "safe");
-            if rem.is_some() || card.active {
-                let has_usage_or_alert =
-                    rem.is_some_and(|r| r < 99.5) || pace_warning || card.error.is_some();
-                eligible.push((
-                    DockRingItem {
-                        card_key: card.key.clone(),
-                        provider: card.provider.clone(),
-                        label: card.label.clone(),
-                        badge: card.badge.clone(),
-                        account_hint: card.account_hint.clone(),
-                        accent: card.accent.clone(),
-                        remaining_percent: rem,
-                        secondary_remaining_percent: sec_rem,
-                        pace_warning,
-                        has_error: card.error.is_some(),
-                        windows: filtered_windows,
-                        reset_cards: card.reset_cards.clone(),
-                        captured_at: card.captured_at,
-                        error: card.error.clone(),
-                    },
-                    has_usage_or_alert,
-                ));
+            let in_use = self.activity.is_card_in_use(card);
+            if rem.is_some() || card.active || in_use {
+                let urgent = rem.is_some_and(|r| r < 20.0) || card.error.is_some();
+                let item = DockRingItem {
+                    card_key: card.key.clone(),
+                    provider: card.provider.clone(),
+                    label: card.label.clone(),
+                    badge: card.badge.clone(),
+                    account_hint: card.account_hint.clone(),
+                    accent: card.accent.clone(),
+                    remaining_percent: rem,
+                    secondary_remaining_percent: sec_rem,
+                    pace_warning,
+                    has_error: card.error.is_some(),
+                    in_use,
+                    windows: filtered_windows,
+                    reset_cards: card.reset_cards.clone(),
+                    captured_at: card.captured_at,
+                    error: card.error.clone(),
+                };
+                if in_use {
+                    in_use_rings.push((item, urgent));
+                } else {
+                    unused_rings.push((item, urgent));
+                }
             }
         }
+        (in_use_rings, unused_rings)
+    }
 
-        let total_eligible = eligible.len();
-        let (visible_rings, hidden_ring_count, show_collapse_overflow) =
-            if !self.settings.use_taskbar_rings {
-                (Vec::new(), 0, false)
-            } else if self.settings.glass_dock_expanded {
-                let mut vis: Vec<DockRingItem> = eligible.into_iter().map(|(item, _)| item).collect();
-                let hidden = vis.len().saturating_sub(max_rings);
-                vis.truncate(max_rings);
-                let show_collapse = hidden == 0 && total_eligible > 1;
-                (vis, hidden, show_collapse)
-            } else {
-                let mut primary = Vec::new();
-                let mut overflow = Vec::new();
-                for (item, important) in eligible {
-                    if important && primary.len() < collapsed_cap {
-                        primary.push(item);
-                    } else {
-                        overflow.push(item);
-                    }
-                }
-                if primary.is_empty() && !overflow.is_empty() {
-                    primary.push(overflow.remove(0));
-                }
-                (primary, overflow.len(), false)
-            };
-
-        DockRenderModel {
-            collapsed: self.settings.mini_provider_area_collapsed,
-            show_collapse_overflow,
-            palette: self.settings.background_palette.clone(),
-            block_order: self.settings.dock_block_order.clone(),
-            hovered_zone,
-            pressed_zone,
-            visible_rings,
-            hidden_ring_count,
-            router_enabled: self.settings.is_module_enabled(MODULE_ROUTER, false),
-            router_state: if self.router.available {
-                self.router.state.clone()
-            } else {
-                "unavailable".into()
-            },
-            router_queued: self.router.queued_count,
-            show_system: self.settings.is_module_enabled(MODULE_SYSTEM_METRICS, true),
-            cpu_pct: self.system.cpu_percent,
-            mem_pct: self.system.memory_percent,
-            disk_pct: self.system.disk_percent,
-            gpu_pct: self.system.gpu_percent,
-            net_pct: self.system.net_util_percent,
-            tok_per_sec: self.live_rate.total_tok_s,
-        }
+    pub fn collapsed_overflow_stats(&self) -> (usize, usize) {
+        let max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
+        let (in_use_rings, unused_rings) = self.partition_eligible_dock_rings();
+        let in_use_count = in_use_rings.len();
+        let (_, collapsed_hidden) = select_collapsed_rings(&in_use_rings, &unused_rings, max_rings);
+        (in_use_count, collapsed_hidden.len())
     }
 
     /// Build a view-scoped versioned JSON patch containing ONLY the active view's changed domains
@@ -476,6 +504,7 @@ impl SharedAppState {
                             "dockId": did,
                             "hidden": hidden,
                             "dockStatus": dock_status,
+                            "inUse": self.activity.is_card_in_use(c),
                         }),
                     )
                 })
@@ -715,6 +744,49 @@ fn normalize_tier_name(badge: &str) -> &'static str {
     } else {
         "other"
     }
+}
+
+fn select_collapsed_rings(
+    in_use: &[(DockRingItem, bool)],
+    unused: &[(DockRingItem, bool)],
+    max_rings: usize,
+) -> (Vec<DockRingItem>, Vec<(DockRingItem, bool)>) {
+    if in_use.len() <= max_rings {
+        let vis = in_use.iter().map(|(item, _)| item.clone()).collect();
+        let hidden = unused.to_vec();
+        return (vis, hidden);
+    }
+    let mut selected = vec![false; in_use.len()];
+    let mut picked = 0usize;
+    for (i, (item, _)) in in_use.iter().enumerate() {
+        if picked >= max_rings {
+            break;
+        }
+        if item.remaining_percent.is_none_or(|r| r > 0.0) {
+            selected[i] = true;
+            picked += 1;
+        }
+    }
+    for (i, _) in in_use.iter().enumerate() {
+        if picked >= max_rings {
+            break;
+        }
+        if !selected[i] {
+            selected[i] = true;
+            picked += 1;
+        }
+    }
+    let mut vis = Vec::with_capacity(picked);
+    let mut hidden = Vec::with_capacity(in_use.len() - picked + unused.len());
+    for (i, entry) in in_use.iter().enumerate() {
+        if selected[i] {
+            vis.push(entry.0.clone());
+        } else {
+            hidden.push(entry.clone());
+        }
+    }
+    hidden.extend(unused.iter().cloned());
+    (vis, hidden)
 }
 
 pub fn push_ui_command(state: &Arc<RwLock<SharedAppState>>, main_hwnd_raw: isize, cmd: UiCommand) {
@@ -962,10 +1034,15 @@ pub fn spawn_background_runtime(
                     let snap = scanner.refresh(&p, Utc::now());
                     let speeds = compute_model_speeds(&snap.turns);
                     let metrics = sys.sample();
-                    (scanner, sys, snap, speeds, metrics)
+                    let activity = if p.isolated_data_root {
+                        None
+                    } else {
+                        Some(detect_usage_activity(&p))
+                    };
+                    (scanner, sys, snap, speeds, metrics, activity)
                 })
                 .await;
-            let Ok((scanner, sys, snap, speeds, metrics)) = res else {
+            let Ok((scanner, sys, snap, speeds, metrics, activity_opt)) = res else {
                 break;
             };
             worker = Some((scanner, sys));
@@ -976,6 +1053,12 @@ pub fn spawn_background_runtime(
                 s.model_speeds = speeds;
                 s.scanned_bytes = snap.scanned_bytes;
                 s.system = metrics;
+                if let Some(act) = activity_opt {
+                    if s.activity != act {
+                        s.activity = act;
+                        s.revs.quota += 1;
+                    }
+                }
                 s.revs.live += 1;
                 s.window.panel_visible && s.window.panel_view == "usage"
             };
@@ -1313,12 +1396,13 @@ async fn handle_ipc_request(
                 s.pending_commands.push(UiCommand::SyncPlacement);
                 notify_main_raw(main_hwnd, WM_UI_COMMAND);
             }
-            let model = s.dock_model();
+            let (in_use_count, hidden_when_collapsed) = s.collapsed_overflow_stats();
             let resp = json!({
                 "provider": provider,
                 "visibleTiers": s.settings.visible_tiers(provider),
                 "overflowMode": if s.settings.glass_dock_expanded { "inline-expanded" } else { "collapsed" },
-                "hiddenWhenCollapsed": model.hidden_ring_count,
+                "inUseCount": in_use_count,
+                "hiddenWhenCollapsed": hidden_when_collapsed,
             });
             drop(s);
             if changed {
@@ -1918,4 +2002,95 @@ pub fn handle_webview_message(
         _ => {}
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use zgs_core::providers::QuotaCard;
+
+    fn test_card(key: &str, provider: &str, used: f64, source: &str, id_hash: Option<&str>) -> QuotaCard {
+        QuotaCard {
+            key: key.into(),
+            provider: provider.into(),
+            label: key.into(),
+            badge: Some("Pro".into()),
+            accent: "#739df5".into(),
+            active: source != "cockpit-cache",
+            account_hint: None,
+            selector: Some(key.into()),
+            identity_hash: id_hash.map(String::from),
+            source: source.into(),
+            windows: vec![QuotaWindow {
+                label: "7d".into(),
+                used_percent: Some(used),
+                resets_at: None,
+                duration_seconds: 604_800,
+                unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
+                pace: None,
+            }],
+            balance_text: None,
+            reset_cards: None,
+            captured_at: None,
+            attempted_at: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn collapsed_dock_shows_only_in_use_accounts_and_folds_unused_into_overflow() {
+        let tmp = std::env::temp_dir().join(format!("zgs-state-test-{}", uuid::Uuid::new_v4().simple()));
+        let paths = AppPaths::for_data_dir(tmp.clone());
+        let mut s = SharedAppState::new(paths);
+        s.settings.glass_dock_expanded = false;
+        s.settings.glass_dock_max_rings = 6;
+        s.quota.cards = vec![
+            test_card("codex.active", "codex", 10.0, "local", Some("h_codex_1")),
+            test_card("codex.idle", "codex", 65.0, "cockpit", Some("h_codex_2")),
+            test_card("cockpit:antigravity:a1", "antigravity", 0.0, "cockpit-cache", Some("h_agy_1")),
+            test_card("cockpit:antigravity:a2", "antigravity", 85.0, "cockpit-cache", Some("h_agy_2")),
+            test_card("grok.local", "grok", 50.0, "api", Some("h_grok")),
+        ];
+        s.activity = UsageActivitySnapshot {
+            provider_active: [
+                ("codex".into(), Some(true)),
+                ("antigravity".into(), Some(true)),
+                ("grok".into(), Some(false)),
+            ]
+            .into_iter()
+            .collect(),
+            active_antigravity_identities: Some(["h_agy_1".into()].into_iter().collect()),
+            active_codex_selectors: Some(["codex.active".into()].into_iter().collect()),
+            active_codex_identities: HashSet::new(),
+            active_grok_identities: HashSet::new(),
+        };
+
+        // Collapsed: ONLY codex.active (90% rem) & agy a1 (100% rem!) stay visible;
+        // unused accounts with partial usage (codex.idle 35%, agy a2 15%, grok 50%) collapse into +3!
+        let m = s.dock_model();
+        let vis_keys: Vec<&str> = m.visible_rings.iter().map(|r| r.card_key.as_str()).collect();
+        assert_eq!(vis_keys, vec!["codex.active", "cockpit:antigravity:a1"]);
+        assert_eq!(m.hidden_ring_count, 3);
+        assert!(m.overflow_urgent, "agy a2 has 15% remaining so +3 chip should flag urgent");
+        assert!(!m.show_collapse_overflow);
+
+        // When ZERO accounts are in use, collapsed dock shows 0 rings and +5 (never forces an unused ring!)
+        s.activity.provider_active.insert("codex".into(), Some(false));
+        s.activity.provider_active.insert("antigravity".into(), Some(false));
+        let m_none = s.dock_model();
+        assert!(m_none.visible_rings.is_empty());
+        assert_eq!(m_none.hidden_ring_count, 5);
+
+        // Expanded: shows all 5 accounts inline and exposes `<` collapse chip!
+        s.settings.glass_dock_expanded = true;
+        let m_exp = s.dock_model();
+        assert_eq!(m_exp.visible_rings.len(), 5);
+        assert_eq!(m_exp.hidden_ring_count, 0);
+        assert!(m_exp.show_collapse_overflow);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -933,7 +933,7 @@
               : t('已隐藏 · 恢复', 'Hidden');
             return `<div class="card ${isHidden ? 'card-dim' : ''} ${isFocused ? 'card-focus' : ''}">
               <div class="card-head">
-                <span class="trunc"><span class="dot" style="background:${esc(c.accent)}"></span> <b style="color:var(--hero)">${esc(c.label)}</b> ${c.badge ? `<span class="badge">${esc(c.badge)}</span>` : ''}</span>
+                <span class="trunc"><span class="dot" style="background:${esc(c.accent)}"></span> <b style="color:var(--hero)">${esc(c.label)}</b> ${cm.inUse ? `<span class="badge" style="color:#4ade80;border-color:rgba(74,222,128,.35)">${t('在用', 'Active')}</span>` : ''} ${c.badge ? `<span class="badge">${esc(c.badge)}</span>` : ''}</span>
                 ${dockId ? `<button class="tiny-btn ${isHidden ? 'muted' : ''}" data-toggle-hide="${esc(dockId)}" data-card-key="${esc(c.key)}" data-provider="${esc(c.provider)}" data-next-hidden="${isHidden ? '0' : '1'}">${statusLbl}</button>` : ''}
               </div>
               <div class="card-head">
@@ -1190,13 +1190,13 @@
         <div class="card-title">${t('外观与任务栏 Dock', 'Appearance & Taskbar Dock')}</div>
         <div class="setting-row"><span>${t('嵌入任务栏', 'Embed in taskbar')}</span>
           <input type="checkbox" ${s.embedInTaskbar ? 'checked' : ''} data-set-bool="embedInTaskbar"></div>
-        <div class="setting-row"><span>${t('停靠任务栏（支持直接拖动切换悬浮/吸附）', 'Dock to taskbar (drag to float/snap)')}</span>
+        <div class="setting-row"><span>${t('停靠任务栏（拖动左侧手柄或空白处可整体移动/悬浮）', 'Dock to taskbar (drag left grip or frame to move/float)')}</span>
           <input type="checkbox" ${s.taskbarDocked !== false ? 'checked' : ''} data-set-bool="taskbarDocked"></div>
         <div class="setting-row"><span>${t('显示任务栏额度环', 'Show taskbar quota rings')}</span>
           <input type="checkbox" ${s.useTaskbarRings !== false ? 'checked' : ''} data-set-bool="useTaskbarRings"></div>
-        <div class="setting-row"><span>${t('精简收缩模式（仅保留总吞吐与 Router 点）', 'Compact collapsed dock')}</span>
+        <div class="setting-row"><span>${t('精简模式（仅保留总吞吐与 Router）', 'Compact mode (rate & Router only)')}</span>
           <input type="checkbox" ${s.miniProviderAreaCollapsed ? 'checked' : ''} data-set-bool="miniProviderAreaCollapsed"></div>
-        <div class="setting-row"><span>${t('展开溢出额度环（关闭时自动折叠空闲账号为 +N）', 'Expand overflow rings')}</span>
+        <div class="setting-row"><span>${t('展开全部账号（关闭时仅显示在用账号，闲置账号收缩为 +N）', 'Expand all accounts (off = active only, idle collapsed to +N)')}</span>
           <input type="checkbox" ${s.glassDockExpanded ? 'checked' : ''} data-set-bool="glassDockExpanded"></div>
         <div class="setting-row"><span>${t('任务栏最多显示额度环数', 'Max visible taskbar rings')}</span>
           <input type="number" min="1" max="12" value="${s.glassDockMaxRings ?? 8}" data-set="glassDockMaxRings" style="width:70px"></div>
@@ -1231,7 +1231,7 @@
             <option value="All" ${agyGroup === 'All' ? 'selected' : ''}>${t('全部（取最低余量）', 'All (lowest)')}</option>
           </select></div>
         <div class="setting-row">
-          <span>${t('任务栏区块顺序', 'Dock block order')}</span>
+          <span>${t('任务栏区块顺序（也可直接在任务栏左键拖动各模块换位）', 'Dock block order (or left-drag blocks directly on the dock)')}</span>
           <div class="block-order-row">
             ${order.map((blk, i) => `<span class="order-chip">
               ${i > 0 ? `<button class="ord-btn" data-move-blk="${blk}" data-move-before="${order[i - 1]}" title="${t('左移', 'Move left')}">‹</button>` : ''}

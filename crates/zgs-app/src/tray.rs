@@ -22,6 +22,9 @@ pub const CMD_TOGGLE_COLLAPSE: u32 = 1006;
 pub const CMD_TOGGLE_DOCK: u32 = 1007;
 pub const CMD_SETTINGS: u32 = 1008;
 pub const CMD_QUIT: u32 = 1009;
+pub const CMD_MOVE_BLOCK_LEFT: u32 = 1010;
+pub const CMD_MOVE_BLOCK_RIGHT: u32 = 1011;
+pub const CMD_TOGGLE_OVERFLOW: u32 = 1012;
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -84,13 +87,36 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_context_menu(hwnd: HWND, zh: bool, collapsed: bool, docked: bool) -> u32 {
+    pub fn show_context_menu(
+        hwnd: HWND,
+        zh: bool,
+        collapsed: bool,
+        docked: bool,
+        overflow_expanded: bool,
+        can_move_left: bool,
+        can_move_right: bool,
+    ) -> u32 {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return 0 };
             let add = |id: u32, label: &str| {
                 let w: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
                 let _ = AppendMenuW(menu, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
             };
+            if can_move_left || can_move_right {
+                if can_move_left {
+                    add(
+                        CMD_MOVE_BLOCK_LEFT,
+                        if zh { "区块左移" } else { "Move block left" },
+                    );
+                }
+                if can_move_right {
+                    add(
+                        CMD_MOVE_BLOCK_RIGHT,
+                        if zh { "区块右移" } else { "Move block right" },
+                    );
+                }
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            }
             add(CMD_USAGE, if zh { "实时吞吐与用量" } else { "Live Throughput & Usage" });
             add(CMD_QUOTA, if zh { "账号额度总览" } else { "Account Quotas" });
             add(CMD_STRATEGY, if zh { "Codex 使用建议" } else { "Codex Usage Strategy" });
@@ -98,13 +124,27 @@ impl TrayIcon {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             add(CMD_REFRESH, if zh { "立即刷新额度" } else { "Refresh Quotas" });
             add(
+                CMD_TOGGLE_OVERFLOW,
+                if overflow_expanded {
+                    if zh {
+                        "收缩闲置账号（仅显示在用）"
+                    } else {
+                        "Collapse idle accounts (active only)"
+                    }
+                } else if zh {
+                    "展开全部账号"
+                } else {
+                    "Expand all accounts"
+                },
+            );
+            add(
                 CMD_TOGGLE_COLLAPSE,
                 if collapsed {
-                    if zh { "展开任务栏 Dock" } else { "Expand Dock" }
+                    if zh { "退出精简模式" } else { "Exit Compact Mode" }
                 } else if zh {
-                    "收缩任务栏 Dock"
+                    "精简模式（仅保留速率）"
                 } else {
-                    "Collapse Dock"
+                    "Compact Mode (Rate Only)"
                 },
             );
             add(

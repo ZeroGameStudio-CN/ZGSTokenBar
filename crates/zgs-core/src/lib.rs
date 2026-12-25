@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod dpapi;
 pub mod ipc;
 pub mod ledger;

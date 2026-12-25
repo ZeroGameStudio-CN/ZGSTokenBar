@@ -51,6 +51,7 @@ const ICON_DEEPSEEK: &[u8] = include_bytes!("../../../assets/icons/deepseek-whal
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DockHitZone {
+    MoveHandle,
     CollapseToggle,
     Ring(usize),
     Overflow,
@@ -62,8 +63,14 @@ pub enum DockHitZone {
 
 impl DockHitZone {
     pub fn is_interactive(self) -> bool {
-        !matches!(self, Self::Background)
+        !matches!(self, Self::Background | Self::MoveHandle)
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockDropTarget {
+    pub before_id: Option<String>,
+    pub guide_x: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,12 +86,15 @@ pub struct HitRect {
 pub struct BlockLayout {
     pub id: String,
     pub left: f32,
+    pub top: f32,
     pub right: f32,
+    pub bottom: f32,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct DockLayout {
     pub logical_width: i32,
+    pub move_handle_rect: Option<(f32, f32)>,
     pub collapse_rect: Option<(f32, f32)>,
     pub blocks: Vec<BlockLayout>,
     pub ring_rects: Vec<(usize, f32, f32)>,
@@ -98,63 +108,82 @@ impl DockLayout {
     pub fn compute(model: &DockRenderModel, logical_height: f32) -> Self {
         let mut layout = Self::default();
         let lh = logical_height;
+        let blk_top = 3.0f32;
+        let blk_bot = (lh - 3.0).max(blk_top + 8.0);
 
-        if model.collapsed {
-            let mut x = 5.0f32;
-            let tog_l = x;
-            let tog_r = tog_l + 18.0;
-            layout.collapse_rect = Some((tog_l, tog_r));
-            layout.hit_zones.push(HitRect {
-                zone: DockHitZone::CollapseToggle,
-                left: 0.0,
-                top: 0.0,
-                right: tog_r + 2.0,
-                bottom: lh,
-            });
-            x = tog_r + 3.0;
-            if model.router_enabled {
-                let r_l = x;
-                let r_r = x + 20.0;
-                layout.blocks.push(BlockLayout {
-                    id: "router".into(),
-                    left: r_l,
-                    right: r_r,
-                });
-                layout.hit_zones.push(HitRect {
-                    zone: DockHitZone::Router,
-                    left: r_l,
-                    top: 0.0,
-                    right: r_r,
-                    bottom: lh,
-                });
-                x = r_r + 3.0;
-            }
-            let rate_l = x;
-            let rate_r = rate_l + 44.0;
-            layout.blocks.push(BlockLayout {
-                id: "rate".into(),
-                left: rate_l,
-                right: rate_r,
-            });
-            layout.hit_zones.push(HitRect {
-                zone: DockHitZone::Rate,
-                left: rate_l,
-                top: 0.0,
-                right: rate_r + 6.0,
-                bottom: lh,
-            });
-            layout.logical_width = (rate_r + 6.0).ceil() as i32;
-            return layout;
-        }
+        // Subtle dedicated left grip for whole-bar dragging (separated from module block dragging).
+        let grip_l = 3.0f32;
+        let grip_r = 13.0f32;
+        layout.move_handle_rect = Some((grip_l, grip_r));
+        layout.hit_zones.push(HitRect {
+            zone: DockHitZone::MoveHandle,
+            left: 0.0,
+            top: 0.0,
+            right: grip_r + 1.0,
+            bottom: lh,
+        });
 
-        // Expanded dock: NO left « arrow clutter — clean glass pill padding directly into blocks!
-        let mut x = 7.0f32;
-        let mut drew_any_block = false;
         let order: Vec<&str> = if model.block_order.is_empty() {
             vec!["accounts", "router", "system", "rate"]
         } else {
             model.block_order.iter().map(|s| s.as_str()).collect()
         };
+
+        if model.collapsed {
+            let mut x = grip_r + 2.0;
+            let tog_l = x;
+            let tog_r = tog_l + 18.0;
+            layout.collapse_rect = Some((tog_l, tog_r));
+            layout.hit_zones.push(HitRect {
+                zone: DockHitZone::CollapseToggle,
+                left: tog_l,
+                top: blk_top,
+                right: tog_r,
+                bottom: blk_bot,
+            });
+            x = tog_r + 4.0;
+            let mut drew_any = false;
+            for block in order {
+                let width = match block {
+                    "router" if model.router_enabled => 22.0,
+                    "rate" => 44.0,
+                    _ => continue,
+                };
+                if drew_any {
+                    layout.dividers.push(x + 3.0);
+                    x += 6.0;
+                }
+                drew_any = true;
+                let b_left = x;
+                let b_right = x + width;
+                let zone = if block == "router" {
+                    DockHitZone::Router
+                } else {
+                    DockHitZone::Rate
+                };
+                layout.hit_zones.push(HitRect {
+                    zone,
+                    left: b_left,
+                    top: blk_top,
+                    right: b_right,
+                    bottom: blk_bot,
+                });
+                layout.blocks.push(BlockLayout {
+                    id: block.to_string(),
+                    left: b_left,
+                    top: blk_top,
+                    right: b_right,
+                    bottom: blk_bot,
+                });
+                x = b_right;
+            }
+            layout.logical_width = (x + 7.0).ceil().max(96.0) as i32;
+            return layout;
+        }
+
+        // Expanded dock: clean left grip followed directly by reorderable module blocks.
+        let mut x = grip_r + 3.0;
+        let mut drew_any_block = false;
 
         for block in order {
             let has_content = match block {
@@ -172,8 +201,8 @@ impl DockLayout {
                 continue;
             }
             if drew_any_block {
-                layout.dividers.push(x + 3.0);
-                x += 7.0;
+                layout.dividers.push(x + 4.0);
+                x += 8.0;
             }
             drew_any_block = true;
             let b_left = x;
@@ -187,24 +216,28 @@ impl DockLayout {
                         layout.hit_zones.push(HitRect {
                             zone: DockHitZone::Ring(idx),
                             left: rl,
-                            top: 0.0,
+                            top: blk_top,
                             right: rr,
-                            bottom: lh,
+                            bottom: blk_bot,
                         });
                         x = rr;
                     }
                     if model.hidden_ring_count > 0 || model.show_collapse_overflow {
-                        let cl = x + 2.0;
-                        let cr = cl + 20.0;
+                        let cl = if model.visible_rings.is_empty() {
+                            x
+                        } else {
+                            x + 2.0
+                        };
+                        let cr = cl + 22.0;
                         layout.overflow_rect = Some((cl, cr));
                         layout.hit_zones.push(HitRect {
                             zone: DockHitZone::Overflow,
-                            left: cl - 1.0,
-                            top: 0.0,
-                            right: cr + 2.0,
-                            bottom: lh,
+                            left: cl,
+                            top: blk_top,
+                            right: cr,
+                            bottom: blk_bot,
                         });
-                        x = cr + 2.0;
+                        x = cr;
                     }
                 }
                 "router" => {
@@ -212,9 +245,9 @@ impl DockLayout {
                     layout.hit_zones.push(HitRect {
                         zone: DockHitZone::Router,
                         left: b_left,
-                        top: 0.0,
+                        top: blk_top,
                         right: rr,
-                        bottom: lh,
+                        bottom: blk_bot,
                     });
                     x = rr;
                 }
@@ -224,9 +257,9 @@ impl DockLayout {
                     layout.hit_zones.push(HitRect {
                         zone: DockHitZone::System,
                         left: b_left,
-                        top: 0.0,
+                        top: blk_top,
                         right: sr,
-                        bottom: lh,
+                        bottom: blk_bot,
                     });
                     x = sr;
                 }
@@ -236,9 +269,9 @@ impl DockLayout {
                     layout.hit_zones.push(HitRect {
                         zone: DockHitZone::Rate,
                         left: b_left,
-                        top: 0.0,
-                        right: rr + 4.0,
-                        bottom: lh,
+                        top: blk_top,
+                        right: rr,
+                        bottom: blk_bot,
                     });
                     x = rr;
                 }
@@ -247,11 +280,13 @@ impl DockLayout {
             layout.blocks.push(BlockLayout {
                 id: block.to_string(),
                 left: b_left,
+                top: blk_top,
                 right: x,
+                bottom: blk_bot,
             });
         }
 
-        layout.logical_width = (x + 7.0).ceil().max(96.0) as i32;
+        layout.logical_width = (x + 8.0).ceil().max(108.0) as i32;
         layout
     }
 
@@ -266,6 +301,79 @@ impl DockLayout {
             }
         }
         DockHitZone::Background
+    }
+
+    pub fn block_at(&self, logical_x: f32, logical_y: f32) -> Option<&str> {
+        for blk in &self.blocks {
+            if blk.right > blk.left
+                && logical_x >= blk.left
+                && logical_x <= blk.right
+                && logical_y >= blk.top
+                && logical_y <= blk.bottom
+            {
+                return Some(blk.id.as_str());
+            }
+        }
+        None
+    }
+
+    /// Resolve insertion drop target when dragging a dock module block horizontally across neighbors.
+    /// Returns `None` if released outside the dock or back in the block's current slot.
+    pub fn find_block_drop(
+        &self,
+        block_id: &str,
+        logical_x: f32,
+        logical_y: f32,
+        logical_height: f32,
+    ) -> Option<BlockDropTarget> {
+        if logical_x < 0.0
+            || logical_y < 0.0
+            || logical_x >= self.logical_width as f32
+            || logical_y >= logical_height
+        {
+            return None;
+        }
+        let mut found_source = false;
+        let mut current_next_id: Option<&str> = None;
+        let mut insertion: Option<BlockDropTarget> = None;
+        let mut last_right = 0.0f32;
+        let min_guide = self
+            .move_handle_rect
+            .map(|(_, r)| r + 2.0)
+            .unwrap_or(4.0);
+
+        for blk in &self.blocks {
+            if blk.right <= blk.left {
+                continue;
+            }
+            if blk.id == block_id {
+                found_source = true;
+                continue;
+            }
+            if found_source && current_next_id.is_none() {
+                current_next_id = Some(blk.id.as_str());
+            }
+            let mid = (blk.left + blk.right) * 0.5;
+            if insertion.is_none() && logical_x < mid {
+                insertion = Some(BlockDropTarget {
+                    before_id: Some(blk.id.clone()),
+                    guide_x: (blk.left - 4.0).max(min_guide),
+                });
+            }
+            last_right = blk.right;
+        }
+
+        if !found_source {
+            return None;
+        }
+        let candidate = insertion.unwrap_or_else(|| BlockDropTarget {
+            before_id: None,
+            guide_x: (last_right + 4.0).min((self.logical_width as f32) - 4.0),
+        });
+        if candidate.before_id.as_deref() == current_next_id {
+            return None;
+        }
+        Some(candidate)
     }
 
     pub fn zone_rect(&self, target: DockHitZone) -> Option<(f32, f32)> {
@@ -598,6 +706,65 @@ impl DockRenderer {
                 }
             };
 
+            // Subtle whole-bar drag grip (2x3 dots on left edge — separated from module reordering)
+            if let Some((gl, gr)) = layout.move_handle_rect {
+                let grip_active =
+                    model.dragging_window || model.hovered_zone == Some(DockHitZone::MoveHandle);
+                if grip_active {
+                    let gpill = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: gl,
+                            top: 5.0,
+                            right: gr,
+                            bottom: lh - 5.0,
+                        },
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    };
+                    let fill_a = if model.dragging_window { 0.16 } else { 0.08 };
+                    if let Ok(gb) = rt.CreateSolidColorBrush(&rgba(148, 184, 255, fill_a), None) {
+                        rt.FillRoundedRectangle(&gpill, &gb);
+                    }
+                }
+                let dot_col = if model.dragging_window {
+                    rgba(148, 184, 255, 0.92)
+                } else if model.hovered_zone == Some(DockHitZone::MoveHandle) {
+                    rgba(226, 232, 240, 0.68)
+                } else {
+                    rgba(203, 213, 225, 0.28)
+                };
+                if let Ok(db) = rt.CreateSolidColorBrush(&dot_col, None) {
+                    let mx = (gl + gr) * 0.5;
+                    for dx in [-1.8f32, 1.8f32] {
+                        for dy in [-5.0f32, 0.0f32, 5.0f32] {
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 {
+                                        X: mx + dx,
+                                        Y: cy + dy,
+                                    },
+                                    radiusX: 1.0,
+                                    radiusY: 1.0,
+                                },
+                                &db,
+                            );
+                        }
+                    }
+                }
+                if let Ok(sep) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None) {
+                    rt.DrawLine(
+                        Vector2 { X: gr + 1.5, Y: 10.0 },
+                        Vector2 {
+                            X: gr + 1.5,
+                            Y: lh - 10.0,
+                        },
+                        &sep,
+                        0.75,
+                        None,
+                    );
+                }
+            }
+
             // Compact-only vector expand chevron (ONLY rendered when collapsed == true!)
             if let Some((tog_l, tog_r)) = layout.collapse_rect {
                 let chip = D2D1_ROUNDED_RECT {
@@ -646,6 +813,25 @@ impl DockRenderer {
 
             // Render every block in layout order
             for blk in &layout.blocks {
+                // Visual highlight around the module currently being dragged to reorder
+                if model.dragging_block_id.as_deref() == Some(blk.id.as_str()) {
+                    let drect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: blk.left,
+                            top: blk.top,
+                            right: blk.right,
+                            bottom: blk.bottom,
+                        },
+                        radiusX: 7.5,
+                        radiusY: 7.5,
+                    };
+                    if let Ok(fb) = rt.CreateSolidColorBrush(&rgba(122, 162, 247, 0.18), None) {
+                        rt.FillRoundedRectangle(&drect, &fb);
+                    }
+                    if let Ok(eb) = rt.CreateSolidColorBrush(&rgba(148, 184, 255, 0.68), None) {
+                        rt.DrawRoundedRectangle(&drect, &eb, 1.15, None);
+                    }
+                }
                 match blk.id.as_str() {
                     "accounts" => {
                         for &(idx, rl, rr) in &layout.ring_rects {
@@ -667,6 +853,7 @@ impl DockRenderer {
                                 radiusX: chip_h / 2.0,
                                 radiusY: chip_h / 2.0,
                             };
+                            let urgent_chip = model.hidden_ring_count > 0 && model.overflow_urgent;
                             let bg_alpha = if model.pressed_zone == Some(DockHitZone::Overflow) {
                                 0.28
                             } else if model.hovered_zone == Some(DockHitZone::Overflow) {
@@ -674,23 +861,32 @@ impl DockRenderer {
                             } else {
                                 0.12
                             };
-                            if let Ok(fill) =
-                                rt.CreateSolidColorBrush(&rgba(255, 255, 255, bg_alpha), None)
-                            {
+                            let fill_col = if urgent_chip {
+                                rgba(236, 107, 126, bg_alpha + 0.10)
+                            } else {
+                                rgba(255, 255, 255, bg_alpha)
+                            };
+                            let edge_col = if urgent_chip {
+                                rgba(236, 107, 126, 0.65)
+                            } else {
+                                rgba(255, 255, 255, 0.18)
+                            };
+                            if let Ok(fill) = rt.CreateSolidColorBrush(&fill_col, None) {
                                 rt.FillRoundedRectangle(&chip, &fill);
                             }
-                            if let Ok(edge) =
-                                rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.18), None)
-                            {
-                                rt.DrawRoundedRectangle(&chip, &edge, 0.75, None);
+                            if let Ok(edge) = rt.CreateSolidColorBrush(&edge_col, None) {
+                                rt.DrawRoundedRectangle(&chip, &edge, 0.8, None);
                             }
                             if model.hidden_ring_count > 0 {
                                 let lbl: Vec<u16> = format!("+{}", model.hidden_ring_count)
                                     .encode_utf16()
                                     .collect();
-                                if let Ok(txt) =
-                                    rt.CreateSolidColorBrush(&rgba(244, 247, 252, 0.96), None)
-                                {
+                                let txt_col = if urgent_chip {
+                                    rgba(255, 214, 220, 0.98)
+                                } else {
+                                    rgba(244, 247, 252, 0.96)
+                                };
+                                if let Ok(txt) = rt.CreateSolidColorBrush(&txt_col, None) {
                                     rt.DrawText(
                                         &lbl,
                                         &self.font_badge,
@@ -913,6 +1109,46 @@ impl DockRenderer {
                         }
                     }
                     _ => {}
+                }
+            }
+
+            // Crisp emerald vertical drop insertion guide when reordering a dock module block
+            if let Some(gx) = model.block_drop_guide_x {
+                let top_y = 5.5f32;
+                let bot_y = lh - 5.5;
+                if let Ok(glow) = rt.CreateSolidColorBrush(&rgba(74, 222, 128, 0.28), None) {
+                    rt.DrawLine(
+                        Vector2 { X: gx, Y: top_y },
+                        Vector2 { X: gx, Y: bot_y },
+                        &glow,
+                        5.0,
+                        &self.stroke_round,
+                    );
+                }
+                if let Ok(core) = rt.CreateSolidColorBrush(&rgba(74, 222, 128, 0.96), None) {
+                    rt.DrawLine(
+                        Vector2 { X: gx, Y: top_y },
+                        Vector2 { X: gx, Y: bot_y },
+                        &core,
+                        2.0,
+                        &self.stroke_round,
+                    );
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: gx, Y: top_y },
+                            radiusX: 2.1,
+                            radiusY: 2.1,
+                        },
+                        &core,
+                    );
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: gx, Y: bot_y },
+                            radiusX: 2.1,
+                            radiusY: 2.1,
+                        },
+                        &core,
+                    );
                 }
             }
 
@@ -2934,6 +3170,10 @@ fn compute_dock_frame_sig(model: &DockRenderModel, pw: u32, ph: u32, dpi: u32) -
     model.hovered_zone.hash(&mut h);
     model.pressed_zone.hash(&mut h);
     model.hidden_ring_count.hash(&mut h);
+    model.overflow_urgent.hash(&mut h);
+    model.dragging_block_id.hash(&mut h);
+    model.block_drop_guide_x.map(|v| (v * 2.0).round() as i32).hash(&mut h);
+    model.dragging_window.hash(&mut h);
     model.router_enabled.hash(&mut h);
     model.router_state.hash(&mut h);
     model.router_queued.hash(&mut h);
@@ -2952,6 +3192,7 @@ fn compute_dock_frame_sig(model: &DockRenderModel, pw: u32, ph: u32, dpi: u32) -
         r.secondary_remaining_percent.map(|v| v.round() as i32).hash(&mut h);
         r.pace_warning.hash(&mut h);
         r.has_error.hash(&mut h);
+        r.in_use.hash(&mut h);
     }
     h.finish()
 }
@@ -3343,12 +3584,17 @@ mod tests {
                 secondary_remaining_percent: Some(80.0),
                 pace_warning: false,
                 has_error: false,
+                in_use: true,
                 error: None,
                 captured_at: None,
                 windows: Vec::new(),
                 reset_cards: None,
             }],
             hidden_ring_count: 0,
+            overflow_urgent: false,
+            dragging_block_id: None,
+            block_drop_guide_x: None,
+            dragging_window: false,
             router_enabled: true,
             router_state: "queued".into(),
             router_queued: 12,
@@ -3365,12 +3611,21 @@ mod tests {
     }
 
     #[test]
-    fn expanded_dock_omits_left_collapse_arrow_and_hits_all_blocks() {
+    fn expanded_dock_exposes_move_handle_blocks_and_drop_targets() {
         let layout = DockLayout::compute(&sample_model(false), 40.0);
         assert!(layout.collapse_rect.is_none(), "expanded dock must not draw left arrow");
-        assert_eq!(layout.hit_test(20.0, 20.0), DockHitZone::Ring(0));
+        let (gl, gr) = layout.move_handle_rect.expect("left move grip present");
+        assert_eq!(layout.hit_test((gl + gr) / 2.0, 20.0), DockHitZone::MoveHandle);
+        assert_eq!(layout.block_at((gl + gr) / 2.0, 20.0), None, "move handle must not belong to a module block");
+        assert_eq!(layout.hit_test(40.0, 1.0), DockHitZone::Background, "top frame margin drags whole bar");
+
+        let acct_blk = layout.blocks.iter().find(|b| b.id == "accounts").unwrap();
+        assert_eq!(layout.hit_test(acct_blk.left + 12.0, 20.0), DockHitZone::Ring(0));
+        assert_eq!(layout.block_at(acct_blk.left + 12.0, 20.0), Some("accounts"));
         let (ol, or) = layout.overflow_rect.expect("overflow chip present");
         assert_eq!(layout.hit_test((ol + or) / 2.0, 20.0), DockHitZone::Overflow);
+        assert_eq!(layout.block_at((ol + or) / 2.0, 20.0), Some("accounts"));
+
         let router_blk = layout.blocks.iter().find(|b| b.id == "router").unwrap();
         assert!((router_blk.right - router_blk.left - 28.0).abs() < 0.01);
         assert_eq!(layout.hit_test((router_blk.left + router_blk.right) / 2.0, 20.0), DockHitZone::Router);
@@ -3379,6 +3634,21 @@ mod tests {
         let rate_blk = layout.blocks.iter().find(|b| b.id == "rate").unwrap();
         assert!((rate_blk.right - rate_blk.left - 44.0).abs() < 0.01);
         assert_eq!(layout.hit_test((rate_blk.left + rate_blk.right) / 2.0, 20.0), DockHitZone::Rate);
+
+        // Dragging "rate" before "accounts" resolves insertion before "accounts"
+        let drop_first = layout
+            .find_block_drop("rate", acct_blk.left + 4.0, 20.0, 40.0)
+            .expect("drop before accounts");
+        assert_eq!(drop_first.before_id.as_deref(), Some("accounts"));
+        // Dropping "rate" back at its current end slot is a no-op
+        assert!(layout.find_block_drop("rate", rate_blk.left + 10.0, 20.0, 40.0).is_none());
+        // Dragging outside the dock cancels the move
+        assert!(layout.find_block_drop("rate", acct_blk.left + 4.0, -5.0, 40.0).is_none());
+        // Dragging "accounts" past "rate" moves it to the end (before_id = None)
+        let drop_end = layout
+            .find_block_drop("accounts", rate_blk.right - 2.0, 20.0, 40.0)
+            .expect("drop at end");
+        assert_eq!(drop_end.before_id, None);
     }
 
     #[test]

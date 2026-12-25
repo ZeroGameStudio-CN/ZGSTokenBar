@@ -512,6 +512,7 @@ mod tests {
             active: false,
             account_hint: None,
             selector: Some(key.into()),
+            identity_hash: None,
             source: "cockpit".into(),
             windows: vec![
                 QuotaWindow {
