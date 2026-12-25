@@ -255,6 +255,43 @@
     </div>`;
   }
 
+  // ═══════════════════════════════════════════════════════════════════════
+  // SHARED UI COMPONENT PRIMITIVES (One system for Usage/Quota/Router/Settings)
+  // ═══════════════════════════════════════════════════════════════════════
+
+  function uiBanner(tone, contentHtml, rightHtml = '') {
+    const cls = tone ? `banner banner-${tone}` : 'banner';
+    return `<div class="${cls}"><div class="min-0">${contentHtml}</div>${rightHtml}</div>`;
+  }
+
+  function uiEmpty(text) {
+    return `<div class="empty-state">${esc(text)}</div>`;
+  }
+
+  function uiSegBar(segments) {
+    if (!segments || !segments.length) return '';
+    return `<div class="bar-rail">${segments.map(s =>
+      `<div class="bar-seg" style="width:${s.pct}%;background:${s.color}"${s.title ? ` title="${esc(s.title)}"` : ''}></div>`
+    ).join('')}</div>`;
+  }
+
+  function uiViewBar(titleHtml, leftHtml = '', rightHtml = '') {
+    return `<div class="view-bar">${titleHtml}${leftHtml}<div class="spacer"></div>${rightHtml}</div>`;
+  }
+
+  function uiModal({ bgKey, title, headerRight = '', body, footer = '', compact = false }) {
+    return `<div class="modal-bg" data-modal-bg="${esc(bgKey)}">
+      <div class="modal${compact ? ' modal-sm' : ''}">
+        <div class="card-head">
+          <b class="text-hero">${esc(title)}</b>
+          <div class="row shrink-0">${headerRight}</div>
+        </div>
+        ${body}
+        ${footer ? `<div class="card-head">${footer}</div>` : ''}
+      </div>
+    </div>`;
+  }
+
   function renderModal() {
     let host = $('zgs-modal-host');
     if (!host) {
@@ -265,55 +302,50 @@
     const imp = S.parts.accounts?.importPreview;
     if (imp && imp.open) {
       const rows = imp.accounts || [];
-      setHtml(host, `<div class="modal-bg" data-modal-bg="import">
-        <div class="modal">
-          <div class="card-head">
-            <b>${t('导入 Codex 账号预览', 'Import Codex Accounts Preview')}</b>
-            <button class="close-btn" data-act="cancelCodexImport">✕</button>
-          </div>
-          ${imp.error ? `<div class="danger">${esc(imp.error)}</div>` : ''}
+      setHtml(host, uiModal({
+        bgKey: 'import',
+        title: t('导入 Codex 账号预览', 'Import Codex Accounts Preview'),
+        headerRight: `<button class="close-btn" data-act="cancelCodexImport">✕</button>`,
+        body: `
+          ${imp.error ? uiBanner('danger', esc(imp.error)) : ''}
           <div class="card-sub">${t(`已解析 ${imp.fileCount} 个文件，发现 ${rows.length} 个账号`, `Parsed ${imp.fileCount} file(s), ${rows.length} account(s)`)}${imp.skipped > 0 ? ` · ${t(`跳过 ${imp.skipped} 条无效项`, `${imp.skipped} skipped`)}` : ''}</div>
           <div class="import-list">
             ${rows.length === 0
-              ? `<div class="muted" style="padding:16px;text-align:center">${t('未在所选文件中发现有效 Codex 登录', 'No valid Codex logins found')}</div>`
-              : rows.map(a => `<label class="setting-row" style="cursor:pointer">
-                  <div>
+              ? uiEmpty(t('未在所选文件中发现有效 Codex 登录', 'No valid Codex logins found'))
+              : rows.map(a => `<label class="setting-row clickable">
+                  <div class="row-sm min-0">
                     <input type="checkbox" class="imp-chk" value="${esc(a.id)}" ${a.imported ? '' : 'checked'}>
-                    <b>${esc(a.label)}</b>
+                    <b class="trunc">${esc(a.label)}</b>
                     ${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''}
                     ${a.imported ? `<span class="badge">${t('已存在', 'Imported')}</span>` : ''}
                   </div>
-                  <span class="muted" style="font-size:10px">${esc(a.id)}</span>
+                  <span class="muted text-xs shrink-0">${esc(a.id)}</span>
                 </label>`).join('')}
-          </div>
-          <div class="card-head" style="margin-top:4px">
-            <button class="btn" data-act="cancelCodexImport">${t('取消', 'Cancel')}</button>
-            <div style="display:flex;gap:6px">
-              <button class="btn" data-act="confirmCodexImportAll" ${rows.length === 0 ? 'disabled' : ''}>${t('全部导入', 'Import All')}</button>
-              <button class="btn primary" data-act="confirmCodexImportSelected" ${rows.length === 0 ? 'disabled' : ''}>${t('导入所选', 'Import Selected')}</button>
-            </div>
-          </div>
-        </div>
-      </div>`);
+          </div>`,
+        footer: `
+          <button class="btn" data-act="cancelCodexImport">${t('取消', 'Cancel')}</button>
+          <div class="row shrink-0">
+            <button class="btn" data-act="confirmCodexImportAll" ${rows.length === 0 ? 'disabled' : ''}>${t('全部导入', 'Import All')}</button>
+            <button class="btn primary" data-act="confirmCodexImportSelected" ${rows.length === 0 ? 'disabled' : ''}>${t('导入所选', 'Import Selected')}</button>
+          </div>`,
+      }));
       return;
     }
 
     if (S.routerConfirm) {
       const c = S.routerConfirm;
-      setHtml(host, `<div class="modal-bg" data-modal-bg="rconfirm">
-        <div class="modal" style="width:420px">
-          <div class="card-head">
-            <b>${t('确认执行 Router 控制操作', 'Confirm Router Control')}</b>
-            <button class="close-btn" data-act="cancelRouterConfirm">✕</button>
-          </div>
-          <div style="font-size:11.5px;color:var(--primary)">${esc(c.summary)}</div>
-          <div class="card-sub">${t('将向本机 Router 发送控制指令，请确认目标任务无误。', 'This will send a live control request to local Router.')}</div>
-          <div class="card-head" style="margin-top:6px">
-            <button class="btn" data-act="cancelRouterConfirm">${t('取消', 'Cancel')}</button>
-            <button class="btn primary" data-act="confirmRouterControl">${t('确认执行', 'Confirm')}</button>
-          </div>
-        </div>
-      </div>`);
+      setHtml(host, uiModal({
+        bgKey: 'rconfirm',
+        title: t('确认执行 Router 控制操作', 'Confirm Router Control'),
+        compact: true,
+        headerRight: `<button class="close-btn" data-act="cancelRouterConfirm">✕</button>`,
+        body: `
+          <div class="text-body">${esc(c.summary)}</div>
+          <div class="card-sub">${t('将向本机 Router 发送控制指令，请确认目标任务无误。', 'This will send a live control request to local Router.')}</div>`,
+        footer: `
+          <button class="btn" data-act="cancelRouterConfirm">${t('取消', 'Cancel')}</button>
+          <button class="btn primary" data-act="confirmRouterControl">${t('确认执行', 'Confirm')}</button>`,
+      }));
       return;
     }
 
@@ -326,19 +358,16 @@
         [t('排队 / 占用', 'Queue / Occupied'), `${rec.queueSeconds != null ? fmtSlotDur(rec.queueSeconds) : '—'} / ${rec.occupiedSeconds != null ? fmtSlotDur(rec.occupiedSeconds) : (rec.executionSeconds != null ? fmtSlotDur(rec.executionSeconds) : '—')}`],
         [t('等待 / 阻塞原因', 'Reason / Error'), rec.waitingReason || rec.dirtySummary || rec.lastError || rec.error],
       ].filter(([, v]) => v != null && String(v).trim() !== '' && String(v) !== '— / —') : [];
-      setHtml(host, `<div class="modal-bg" data-modal-bg="json">
-        <div class="modal">
-          <div class="card-head">
-            <b>${t('任务记录详情', 'Record Detail')}</b>
-            <div style="display:flex;gap:6px;align-items:center">
-              <button class="btn" data-act="copyModal">${S.copyStatus || t('复制 JSON', 'Copy JSON')}</button>
-              <button class="close-btn" data-act="closeModal">✕</button>
-            </div>
-          </div>
+      setHtml(host, uiModal({
+        bgKey: 'json',
+        title: t('任务记录详情', 'Record Detail'),
+        headerRight: `
+          <button class="btn" data-act="copyModal">${S.copyStatus || t('复制 JSON', 'Copy JSON')}</button>
+          <button class="close-btn" data-act="closeModal">✕</button>`,
+        body: `
           ${summaryRows.length ? `<div class="detail-kv">${summaryRows.map(([k, v]) => `<div><span class="muted">${esc(k)}:</span> <b>${esc(String(v))}</b></div>`).join('')}</div>` : ''}
-          <pre>${esc(S.modalJson)}</pre>
-        </div>
-      </div>`);
+          <pre>${esc(S.modalJson)}</pre>`,
+      }));
       return;
     }
     setHtml(host, '');
@@ -383,14 +412,13 @@
     setText($('top-meta'), '');
     if (view === 'quota') {
       body.innerHTML = `
-        <div class="view-bar">
-          <span class="title" id="q-title">${t('账号额度总览', 'Account Quotas')}</span>
-          <div class="pills" id="q-filters"></div>
-          <div class="spacer"></div>
-          <span class="card-sub" id="q-updated"></span>
+        ${uiViewBar(
+          `<span class="title" id="q-title">${t('账号额度总览', 'Account Quotas')}</span>`,
+          `<div class="pills" id="q-filters"></div>`,
+          `<span class="card-sub shrink-0" id="q-updated"></span>
           <button class="btn" id="btn-refresh-quota" data-act="refreshQuota">${t('刷新', 'Refresh')}</button>
-          <button class="btn" id="btn-sync-cockpit" data-act="syncCockpit">${t('同步', 'Sync')}</button>
-        </div>
+          <button class="btn" id="btn-sync-cockpit" data-act="syncCockpit">${t('同步', 'Sync')}</button>`
+        )}
         <div class="body-scroll" id="q-scroll">
           <div id="q-focus-bar"></div>
           <div id="q-strategy-banner"></div>
@@ -401,9 +429,9 @@
 
     if (view === 'router') {
       body.innerHTML = `
-        <div class="view-bar">
-          <span class="title" id="r-title">Router</span>
-          <span class="badge gen" id="r-running">${t('运行', 'Run')} 0</span>
+        ${uiViewBar(
+          `<span class="title trunc" id="r-title">Router</span>`,
+          `<span class="badge gen" id="r-running">${t('运行', 'Run')} 0</span>
           <span class="badge" id="r-queued">${t('排队', 'Queue')} 0</span>
           <div class="pills" id="r-scope-pills">
             <button class="pill" data-rscope="today">${t('今日', 'Today')}</button>
@@ -412,20 +440,19 @@
           <div class="pills" id="r-mode-pills">
             <button class="pill" data-rmode="live">${t('实时', 'Live')}</button>
             <button class="pill" data-rmode="history">${t('历史', 'History')}</button>
-          </div>
-          <div class="spacer"></div>
-          <button class="tiny-btn" data-act="exportRouterCsv" title="${t('导出当前项目历史 CSV', 'Export CSV')}">CSV</button>
-          <span class="card-sub" id="r-clock"></span>
-          <input class="search-input" id="routerSearch" style="width:140px" placeholder="${t('筛选槽位 / 任务 / 分支...', 'Filter slots / tasks...')}" value="${esc(S.routerSearch)}">
-        </div>
+          </div>`,
+          `<button class="tiny-btn" data-act="exportRouterCsv" title="${t('导出当前项目历史 CSV', 'Export CSV')}">CSV</button>
+          <span class="card-sub shrink-0 tnum" id="r-clock"></span>
+          <input class="search-input search-inline" id="routerSearch" placeholder="${t('筛选槽位 / 任务...', 'Filter slots / tasks...')}" value="${esc(S.routerSearch)}">`
+        )}
         <div class="body-scroll" id="r-scroll">
-          <div id="r-banner"></div>
+          <div class="col" id="r-banner"></div>
           <div class="chip-bar" id="r-projects"></div>
           <div class="card" id="r-occ-card"></div>
           <div class="card">
             <div class="card-head">
               <span class="card-title" id="r-slots-title">${t('验证槽位池', 'Verify Slots')}</span>
-              <span class="card-sub" id="r-slots-sub"></span>
+              <span class="card-sub trunc" id="r-slots-sub"></span>
             </div>
             <div class="cards-grid" id="r-slots-grid"></div>
           </div>
@@ -438,9 +465,7 @@
 
     if (view === 'settings') {
       body.innerHTML = `
-        <div class="view-bar">
-          <span class="title">${t('设置与模块管理', 'Settings & Modules')}</span>
-        </div>
+        ${uiViewBar(`<span class="title">${t('设置与模块管理', 'Settings & Modules')}</span>`)}
         <div class="body-scroll" id="s-scroll">
           <div class="card" id="s-dock-card"></div>
           <div class="card" id="s-general-card"></div>
@@ -454,24 +479,23 @@
     // Default: Usage View
     const allProvs = ['codex', 'agy', 'grok', 'claude'];
     body.innerHTML = `
-      <div class="view-bar">
-        <span class="title">${t('实时吞吐与用量', 'Live Throughput & Usage')}</span>
-        <div class="pills" id="u-scope-pills">
+      ${uiViewBar(
+        `<span class="title">${t('实时吞吐与用量', 'Live Throughput & Usage')}</span>`,
+        `<div class="pills" id="u-scope-pills">
           <button class="pill" data-scope="">${t('全部', 'All')}</button>
           ${allProvs.map(id => `<button class="pill" data-scope="${id}"><span class="dot" style="background:${PROV_COLORS[id]}"></span>${PROV_NAMES[id]}</button>`).join('')}
-        </div>
-        <div class="spacer"></div>
-      </div>
+        </div>`
+      )}
       <div class="body-grid">
-        <div class="col col-left">
+        <div class="col col-scroll">
           <div class="card">
             <div class="card-head">
-              <span class="card-title" id="u-rate-title">${t('30秒真实总吞吐', '30s True Throughput')}</span>
-              <span class="card-sub">${t('剔除工具耗时 · 滑动窗口', 'LLM only · Sliding window')}</span>
+              <span class="card-title trunc" id="u-rate-title">${t('30秒真实总吞吐', '30s True Throughput')}</span>
+              <span class="card-sub shrink-0">${t('剔除工具耗时 · 滑动窗口', 'LLM only · Sliding window')}</span>
             </div>
             <div class="hero-row">
               <div><span class="hero-num" id="u-hero-num">—</span><span class="hero-unit">tok/s</span></div>
-              <span class="card-sub">${t('累计', 'Total')} <b style="color:var(--hero)" id="u-all-total">—</b></span>
+              <span class="card-sub">${t('累计', 'Total')} <b class="text-hero tnum" id="u-all-total">—</b></span>
             </div>
             <div class="spark-wrap">
               <svg class="spark-svg" viewBox="0 0 270 40" preserveAspectRatio="none">
@@ -494,8 +518,8 @@
 
           <div class="card">
             <div class="card-head">
-              <span class="card-title" id="u-act-title">${t('用量与 API 等效总计', 'Usage & API-Equiv Total')}</span>
-              <div style="display:flex;align-items:center;gap:4px">
+              <span class="card-title trunc" id="u-act-title">${t('用量与 API 等效总计', 'Usage & API-Equiv Total')}</span>
+              <div class="row-sm shrink-0">
                 <div class="pills" id="u-grain-pills" style="display:none">
                   <button class="pill" data-grain="daily" title="${t('按日热力图', 'Daily heatmap')}">${t('按日', 'Day')}</button>
                   <button class="pill" data-grain="weekly" title="${t('按周柱状图', 'Weekly bars')}">${t('按周', 'Wk')}</button>
@@ -518,15 +542,15 @@
           <div class="card">
             <div class="card-head">
               <span class="card-title">${t('本机资源与网络', 'System & Network')}</span>
-              <span class="card-sub" id="u-sys-top">CPU — · RAM —</span>
+              <span class="card-sub tnum" id="u-sys-top">CPU — · RAM —</span>
             </div>
-            <div class="card-head" style="font-size:10.5px">
-              <span class="muted" id="u-sys-io">Disk — · GPU —</span>
-              <span class="muted" id="u-net-meta"></span>
+            <div class="card-head text-sm tnum">
+              <span class="muted trunc" id="u-sys-io">Disk — · GPU —</span>
+              <span class="muted shrink-0" id="u-net-meta"></span>
             </div>
-            <div class="card-head" style="font-size:11px">
-              <span style="color:#7dd3fc" id="u-net-rx">↓ —</span>
-              <span style="color:#a78bfa" id="u-net-tx">↑ —</span>
+            <div class="card-head text-body tnum">
+              <span class="text-rx" id="u-net-rx">↓ —</span>
+              <span class="text-tx" id="u-net-tx">↑ —</span>
               <span class="muted" id="u-net-tot"></span>
             </div>
             <div id="u-top-procs"></div>
@@ -536,16 +560,16 @@
         <div class="col">
           <div class="card sessions-card">
             <div class="card-head">
-              <span class="card-title" id="u-sess-title">${t('活跃与近期会话', 'Active & Recent Chats')}</span>
-              <span class="card-sub">${t('点击会话展开详情 · 主值=纯模型速', 'Click row for details · Main=LLM')}</span>
+              <span class="card-title trunc" id="u-sess-title">${t('活跃与近期会话', 'Active & Recent Chats')}</span>
+              <span class="card-sub shrink-0">${t('点击会话展开详情 · 主值=纯模型速', 'Click row for details · Main=LLM')}</span>
             </div>
             <input class="search-input" id="sessSearch" placeholder="${t('按标题 / 模型 / 项目筛选...', 'Filter by title / model / project...')}" value="${esc(S.search)}">
             <div class="sess-list" id="u-sess-list"></div>
           </div>
           <div class="card model-speed-card" id="u-model-card" style="display:none">
             <div class="card-head">
-              <span class="card-title">${t('模型 × 思考档位速度对比（加权）', 'Model × Effort Speed (Weighted)')}</span>
-              <span class="card-sub">${t('总输出 ÷ 总模型耗时', 'Total out / LLM sec')}</span>
+              <span class="card-title trunc">${t('模型 × 思考档位速度对比（加权）', 'Model × Effort Speed (Weighted)')}</span>
+              <span class="card-sub shrink-0">${t('总输出 ÷ 总模型耗时', 'Total out / LLM sec')}</span>
             </div>
             <div class="mini-table-wrap" id="u-model-table"></div>
           </div>
@@ -637,8 +661,15 @@
 
     // System & Network (includes Disk R/W, all-engine GPU, NIC count + since, and Top 5 grouped processes!)
     setText($('u-sys-top'), `CPU ${sys.cpuPercent != null ? sys.cpuPercent.toFixed(0) + '%' : '—'} · RAM ${sys.memoryPercent != null ? sys.memoryPercent.toFixed(0) + '%' : '—'}`);
+    const fmtRateShort = (b) => {
+      const v = Math.max(0, b || 0);
+      if (v >= 1024 * 1024 * 1024) return `${(v / (1024 * 1024 * 1024)).toFixed(1)}G`;
+      if (v >= 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)}M`;
+      if (v >= 1024) return `${(v / 1024).toFixed(0)}K`;
+      return `${Math.round(v)}B`;
+    };
     const diskIo = sys.diskPercent != null
-      ? `Disk ${sys.diskPercent.toFixed(0)}%${(sys.diskReadBps != null || sys.diskWriteBps != null) ? ` (R ${fmtBytes(sys.diskReadBps || 0)}/s · W ${fmtBytes(sys.diskWriteBps || 0)}/s)` : ''}`
+      ? `Disk ${sys.diskPercent.toFixed(0)}%${(sys.diskReadBps != null || sys.diskWriteBps != null) ? ` (R${fmtRateShort(sys.diskReadBps)}/W${fmtRateShort(sys.diskWriteBps)})` : ''}`
       : 'Disk —';
     const gpuIo = sys.gpuPercent != null
       ? `GPU ${sys.gpuPercent.toFixed(0)}%${sys.gpuTopEngine ? ` ${sys.gpuTopEngine}` : ''}`
@@ -681,13 +712,13 @@
         mc.style.display = 'none';
       } else {
         mc.style.display = '';
-        const mtHtml = `<table>
-          <thead><tr><th>${t('模型 / 档位', 'Model / Effort')}</th><th style="text-align:right">${t('样本', 'N')}</th><th style="text-align:right">${t('纯模型均速', 'LLM Avg')}</th><th style="text-align:right">${t('峰值', 'Max')}</th></tr></thead>
+        const mtHtml = `<table class="data-table">
+          <thead><tr><th>${t('模型 / 档位', 'Model / Effort')}</th><th class="num">${t('样本', 'N')}</th><th class="num">${t('纯模型均速', 'LLM Avg')}</th><th class="num">${t('峰值', 'Max')}</th></tr></thead>
           <tbody>${modelSpeeds.slice(0, 6).map(m => `<tr>
             <td class="trunc" title="${esc(m.model)}">${esc(m.model)}${m.effort ? ` <span class="badge">${esc(m.effort)}</span>` : ''}</td>
-            <td style="text-align:right" class="muted">${m.samples}</td>
-            <td style="text-align:right" class="val">${m.avgLlmTokS != null ? m.avgLlmTokS.toFixed(1) : (m.avgTurnTokS != null ? m.avgTurnTokS.toFixed(1) : '—')}</td>
-            <td style="text-align:right" class="accent">${m.maxLlmTokS != null ? m.maxLlmTokS.toFixed(1) : '—'}</td>
+            <td class="num muted">${m.samples}</td>
+            <td class="num val">${m.avgLlmTokS != null ? m.avgLlmTokS.toFixed(1) : (m.avgTurnTokS != null ? m.avgTurnTokS.toFixed(1) : '—')}</td>
+            <td class="num accent">${m.maxLlmTokS != null ? m.maxLlmTokS.toFixed(1) : '—'}</td>
           </tr>`).join('')}</tbody></table>`;
         const prevMtScroll = mt.scrollTop;
         if (setHtml(mt, mtHtml)) mt.scrollTop = prevMtScroll;
@@ -700,7 +731,7 @@
     if (filtered.length === 0) {
       if (listEl.dataset.empty !== '1') {
         listEl.dataset.empty = '1';
-        listEl.innerHTML = `<div class="muted" style="text-align:center;padding:24px 0">${t('暂无匹配会话', 'No matching sessions')}</div>`;
+        listEl.innerHTML = uiEmpty(t('暂无匹配会话', 'No matching sessions'));
       }
       return;
     }
@@ -805,9 +836,9 @@
         ${subSpd ? `<div class="speed-sub">${subSpd}</div>` : ''}
       </div>
     </div>
-    <div class="sess-bot muted" style="font-size:10.5px">
+    <div class="sess-bot muted text-sm">
       <span class="trunc">${esc(turn.model || '—')}${turn.effort ? ' · ' + esc(turn.effort) : ''}${projChip}</span>
-      <span style="flex-shrink:0">${inOut}${ttft}${cacheStr}</span>
+      <span class="shrink-0">${inOut}${ttft}${cacheStr}</span>
     </div>${detailHtml}`;
   }
 
@@ -872,18 +903,23 @@
       const partialNote = grand.costPartial
         ? t('含少量无公开价模型，用 + 标示下界估算', 'Includes unpriced models (+ lower-bound estimate)')
         : t('基于各平台官方公开 API 单价、长上下文及缓存价表估算', 'Estimated from official published API, long-context & cache rates');
+      const grandSegs = periodRows.length > 0 && grand.tokens > 0
+        ? periodRows.map(r => ({
+            pct: (r.sharePercent || 0).toFixed(1),
+            color: PROV_COLORS[r.providerId] || DEFAULT_ACCENT,
+            title: `${r.displayName} ${fmtTok(r.tokens)} (${(r.sharePercent || 0).toFixed(0)}%)`,
+          }))
+        : [];
       const grandHtml = `<div class="grand-box">
         <div class="grand-head">
-          <span class="grand-lbl">${t('全 Agent 合并总计', 'All-Agent Combined')} · ${esc(periodTag)}</span>
-          <span class="muted" style="font-size:10px">${t('缓存', 'Cache')} <b style="color:var(--accent)">${grandHit != null ? grandHit.toFixed(1) + '%' : '—'}</b></span>
+          <span class="grand-lbl trunc">${t('全 Agent 合并总计', 'All-Agent Combined')} · ${esc(periodTag)}</span>
+          <span class="muted text-xs shrink-0">${t('缓存', 'Cache')} <b class="accent">${grandHit != null ? grandHit.toFixed(1) + '%' : '—'}</b></span>
         </div>
         <div class="grand-nums">
-          <span class="grand-tok">${fmtTok(grand.tokens)} <span class="muted" style="font-size:10px;font-weight:500">tok</span></span>
+          <span class="grand-tok">${fmtTok(grand.tokens)} <span class="muted text-xs">tok</span></span>
           <span class="grand-usd" title="${esc(partialNote)}">${grand.usdEstimate != null ? '≈' : ''}${fmtUsd(grand.usdEstimate, grand.costPartial)}</span>
         </div>
-        ${periodRows.length > 0 && grand.tokens > 0 ? `<div class="bar-rail" style="margin-top:2px">${periodRows.map(r =>
-          `<div class="bar-seg" style="width:${(r.sharePercent || 0).toFixed(1)}%;background:${PROV_COLORS[r.providerId] || DEFAULT_ACCENT}" title="${esc(r.displayName)} ${fmtTok(r.tokens)} (${(r.sharePercent || 0).toFixed(0)}%)"></div>`
-        ).join('')}</div>` : ''}
+        ${uiSegBar(grandSegs)}
       </div>`;
       setHtml(grandEl, grandHtml);
     }
@@ -937,7 +973,7 @@
               </div>
             </div>`;
           }).join('')}</div>`
-        : `<div class="muted" style="font-size:10.5px;text-align:center;padding:4px 0">${t('当前周期暂无用量记录', 'No usage in selected period')}</div>`;
+        : uiEmpty(t('当前周期暂无用量记录', 'No usage in selected period'));
       setHtml(agentEl, rowsHtml);
     }
 
@@ -1074,10 +1110,11 @@
     if (focusEl) {
       if (focusKey && focusKey !== '__strategy__') {
         const fc = cards.find(c => c.key === focusKey);
-        setHtml(focusEl, fc ? `<div class="focus-bar">
-          <span>${t('已聚焦账号：', 'Focused: ')}<b>${esc(fc.label)}</b> ${fc.accountHint ? `<span class="muted">(${esc(fc.accountHint)})</span>` : ''}</span>
-          <button class="tiny-btn" data-act="clearFocusCard">${t('取消聚焦', 'Clear focus')}</button>
-        </div>` : '');
+        setHtml(focusEl, fc ? uiBanner(
+          'accent',
+          `${t('已聚焦账号：', 'Focused: ')}<b class="text-hero">${esc(fc.label)}</b>${fc.accountHint ? ` <span class="muted">(${esc(fc.accountHint)})</span>` : ''}`,
+          `<button class="tiny-btn" data-act="clearFocusCard">${t('取消聚焦', 'Clear focus')}</button>`
+        ) : '');
       } else {
         setHtml(focusEl, '');
       }
@@ -1094,12 +1131,12 @@
         const reason = zh() ? top.reasonZh : top.reasonEn;
         const rowsHtml = S.strategyExpanded ? `<div class="strat-list">${advice.map(a => `
           <div class="strat-row">
-            <span>${a.priority ? `<span class="badge gen">#${a.priority}</span>` : `<span class="badge">${esc(a.state)}</span>`} <b>${esc(a.label)}</b> ${a.badge ? `<span class="badge">${esc(a.badge)}</span>` : ''}</span>
-            <span class="muted" style="font-size:10.5px">5h ${a.rem5h != null ? a.rem5h.toFixed(0) + '%' : '—'} · 7d ${a.rem7d != null ? a.rem7d.toFixed(0) + '%' : '—'} · ${esc(zh() ? a.reasonZh : a.reasonEn)}</span>
+            <span class="row-sm min-0">${a.priority ? `<span class="badge gen">#${a.priority}</span>` : `<span class="badge">${esc(a.state)}</span>`}<b class="trunc">${esc(a.label)}</b>${a.badge ? `<span class="badge">${esc(a.badge)}</span>` : ''}</span>
+            <span class="muted text-sm shrink-0 tnum">5h ${a.rem5h != null ? a.rem5h.toFixed(0) + '%' : '—'} · 7d ${a.rem7d != null ? a.rem7d.toFixed(0) + '%' : '—'} · ${esc(zh() ? a.reasonZh : a.reasonEn)}</span>
           </div>`).join('')}</div>` : '';
-        setHtml(stratEl, `<div class="card strategy-card">
+        setHtml(stratEl, `<div class="card card-accent">
           <div class="card-head">
-            <span><span class="badge gen">${t('Codex 推荐', 'Codex Pick')}</span> <b style="color:var(--hero)">${esc(top.label)}</b> ${top.badge ? `<span class="badge">${esc(top.badge)}</span>` : ''} · 5h <b>${top.rem5h != null ? top.rem5h.toFixed(0) + '%' : '—'}</b> · 7d <b>${top.rem7d != null ? top.rem7d.toFixed(0) + '%' : '—'}</b></span>
+            <span class="row-sm min-0 tnum"><span class="badge gen">${t('Codex 推荐', 'Codex Pick')}</span><b class="text-hero trunc">${esc(top.label)}</b>${top.badge ? `<span class="badge">${esc(top.badge)}</span>` : ''}<span class="shrink-0">· 5h <b>${top.rem5h != null ? top.rem5h.toFixed(0) + '%' : '—'}</b> · 7d <b>${top.rem7d != null ? top.rem7d.toFixed(0) + '%' : '—'}</b></span></span>
             <button class="tiny-btn" data-act="toggleStrategy">${S.strategyExpanded ? t('收起排序', 'Hide') : `${t('查看全部排序', 'All')} (${advice.length})`}</button>
           </div>
           <div class="card-sub">${esc(reason)}</div>
@@ -1154,7 +1191,7 @@
     const grid = $('q-grid');
     if (grid) {
       const gridHtml = shown.length === 0
-        ? `<div class="muted">${t('暂无符合条件的账号额度', 'No matching quota accounts')}</div>`
+        ? uiEmpty(t('暂无符合条件的账号额度', 'No matching quota accounts'))
         : shown.map(c => {
             const cm = meta[c.key] || {};
             const isHidden = !!cm.hidden;
@@ -1172,26 +1209,34 @@
               ? (c.windows || []).find(w => !shownLabels.has(w.label) && !w.unlimited && w.usedPercent != null && (100 - w.usedPercent) <= 20)
               : null;
             const subExpired = c.subscriptionActiveUntil && Date.parse(c.subscriptionActiveUntil) <= Date.now();
-            const subBadge = c.subscriptionActiveUntil
-              ? `<span class="badge ${subExpired ? 'danger' : ''}">${subExpired ? t('订阅已到期', 'Expired') : `${t('续费', 'Renew')} ${fmtLocalShort(c.subscriptionActiveUntil)}`}</span>`
-              : '';
-            const credBadge = c.creditsBalance != null && c.creditsBalance > 0
-              ? `<span class="badge gen">Credits $${c.creditsBalance.toFixed(2)}</span>`
-              : '';
+            const metaBadges = [];
+            if (c.subscriptionActiveUntil) {
+              metaBadges.push(`<span class="badge ${subExpired ? 'danger' : ''}">${subExpired ? t('订阅已到期', 'Expired') : `${t('续费', 'Renew')} ${fmtLocalShort(c.subscriptionActiveUntil)}`}</span>`);
+            }
+            if (c.creditsBalance != null && c.creditsBalance > 0) {
+              metaBadges.push(`<span class="badge gen">Credits $${c.creditsBalance.toFixed(2)}</span>`);
+            }
+            if (c.resetCards && c.resetCards.availableCount > 0) {
+              metaBadges.push(`<span class="badge gen">🎫 ${t(`可用 ${c.resetCards.availableCount} 张重置卡`, `${c.resetCards.availableCount} reset card(s)`)}${c.resetCards.nextExpiry ? ` · ${t('到期', 'exp')} ${fmtReset(c.resetCards.nextExpiry)}` : ''}</span>`);
+            }
             return `<div class="card ${isHidden ? 'card-dim' : ''} ${isFocused ? 'card-focus' : ''}">
               <div class="card-head">
-                <span class="trunc"><span class="dot" style="background:${esc(c.accent)}"></span> <b style="color:var(--hero)">${esc(c.label)}</b> ${cm.inUse ? `<span class="badge" style="color:#4ade80;border-color:rgba(74,222,128,.35)">${t('在用', 'Active')}</span>` : ''} ${c.badge ? `<span class="badge">${esc(c.badge)}</span>` : ''}</span>
+                <div class="row-sm min-0">
+                  <span class="dot" style="background:${esc(c.accent)}"></span>
+                  <b class="text-hero trunc">${esc(c.label)}</b>
+                  ${cm.inUse ? `<span class="badge ok">${t('在用', 'Active')}</span>` : ''}
+                  ${c.badge ? `<span class="badge">${esc(c.badge)}</span>` : ''}
+                </div>
                 ${dockId ? `<button class="tiny-btn ${isHidden ? 'muted' : ''}" data-toggle-hide="${esc(dockId)}" data-card-key="${esc(c.key)}" data-provider="${esc(c.provider)}" data-next-hidden="${isHidden ? '0' : '1'}">${statusLbl}</button>` : ''}
               </div>
               <div class="card-head">
                 <span class="card-sub trunc">${esc(c.accountHint || c.source)}</span>
-                ${c.capturedAt ? `<span class="card-sub">${fmtAgo(c.capturedAt)}</span>` : ''}
+                ${c.capturedAt ? `<span class="card-sub shrink-0">${fmtAgo(c.capturedAt)}</span>` : ''}
               </div>
-              ${(subBadge || credBadge) ? `<div style="display:flex;flex-wrap:wrap;gap:4px">${subBadge}${credBadge}</div>` : ''}
-              ${c.resetCards && c.resetCards.availableCount > 0 ? `<div class="badge gen" style="align-self:flex-start">🎫 ${t(`可用 ${c.resetCards.availableCount} 张重置卡`, `${c.resetCards.availableCount} reset card(s)`)}${c.resetCards.nextExpiry ? ` · ${t('到期', 'exp')} ${fmtReset(c.resetCards.nextExpiry)}` : ''}</div>` : ''}
-              ${otherLow ? `<div class="amber" style="font-size:10px">⚠ ${t('其他分组低余量', 'Other group low')}: ${esc(otherLow.label)} ${(100 - otherLow.usedPercent).toFixed(0)}%</div>` : ''}
-              ${c.balanceText ? `<div class="hero-num" style="font-size:20px">${esc(c.balanceText)}</div>` : ''}
-              ${c.error ? `<div class="danger" style="font-size:11px">⚠ ${esc(c.error)}</div>` : ''}
+              ${metaBadges.length ? `<div class="chip-bar">${metaBadges.join('')}</div>` : ''}
+              ${otherLow ? `<div class="amber text-xs">⚠ ${t('其他分组低余量', 'Other group low')}: ${esc(otherLow.label)} ${(100 - otherLow.usedPercent).toFixed(0)}%</div>` : ''}
+              ${c.balanceText ? `<div class="hero-num hero-md">${esc(c.balanceText)}</div>` : ''}
+              ${c.error ? `<div class="danger text-body">⚠ ${esc(c.error)}</div>` : ''}
               ${shownWins.map(w => {
                 const rem = w.unlimited ? 100 : (w.usedPercent != null ? Math.max(0, Math.min(100, 100 - w.usedPercent)) : null);
                 const healthyCol = PROV_COLORS[c.provider] || c.accent || DEFAULT_ACCENT;
@@ -1200,14 +1245,14 @@
                 const paceTxt = paceObj ? (zh() ? paceObj.labelZh : paceObj.labelEn) : (w.paceHint || '');
                 const paceCls = paceObj ? ((paceObj.status === 'exhausted' || paceObj.status === 'weekly_blocked') ? 'danger' : paceObj.status === 'warning' ? 'amber' : 'muted') : 'muted';
                 return `<div class="q-win">
-                  <div class="card-head" style="font-size:11px">
-                    <span>${esc(w.label)}</span>
-                    <span><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${fmtReset(w.resetsAt)}</span></span>
+                  <div class="card-head text-body tnum">
+                    <span class="trunc">${esc(w.label)}</span>
+                    <span class="shrink-0"><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${fmtReset(w.resetsAt)}</span></span>
                   </div>
                   <div class="prog-track"><div class="prog-fill" style="width:${rem ?? 0}%;background:${col}"></div></div>
                   ${(paceTxt || w.previousReset) ? `<div class="win-meta">
-                    <span class="${paceCls}">${esc(paceTxt)}</span>
-                    ${w.previousReset ? `<span class="muted">${t('上轮余', 'Prev')} ${w.previousReset.remainingPercent.toFixed(0)}% (${fmtLocalShort(w.previousReset.capturedAt)})</span>` : ''}
+                    <span class="${paceCls} trunc">${esc(paceTxt)}</span>
+                    ${w.previousReset ? `<span class="muted shrink-0">${t('上轮余', 'Prev')} ${w.previousReset.remainingPercent.toFixed(0)}% (${fmtLocalShort(w.previousReset.capturedAt)})</span>` : ''}
                   </div>` : ''}
                 </div>`;
               }).join('')}
@@ -1283,12 +1328,12 @@
       p.classList.toggle('active', (p.dataset.rmode === 'history') === S.routerHistoryMode);
     });
 
-    // Offline / Stale & Verify Admission Banner
+    // Offline / Stale & Verify Admission Banner (uses unified banner + chip-bar primitives)
     const bannerEl = $('r-banner');
     if (bannerEl) {
       const parts = [];
       if (!r.available && r.stale) {
-        parts.push(`<div class="r-warn-bar">⚠ ${t('Router 服务暂时断连，以下为最后有效只读状态（控制已禁用）', 'Router offline — showing last-good read-only state')}</div>`);
+        parts.push(uiBanner('danger', `⚠ ${t('Router 服务暂时断连，以下为最后有效只读状态（控制已禁用）', 'Router offline — showing last-good read-only state')}`));
       }
       if (adm || (vCounts.blockedSlots > 0) || (vCounts.gateWaiting > 0) || (branchLocks.length > 0)) {
         const chips = [];
@@ -1303,7 +1348,7 @@
         if (vCounts.cleanupWaiting > 0) chips.push(`<span class="amber">${t('待清理', 'Clean Wait')} ${vCounts.cleanupWaiting}</span>`);
         if (branchLocks.length > 0) chips.push(`${t('分支锁', 'Branch Locks')} ${branchLocks.length}`);
         if (chips.length) {
-          parts.push(`<div class="r-adm-bar">${chips.map(c => `<span class="badge">${c}</span>`).join('')}</div>`);
+          parts.push(`<div class="chip-bar">${chips.map(c => `<span class="badge">${c}</span>`).join('')}</div>`);
         }
       }
       setHtml(bannerEl, parts.join(''));
@@ -1356,18 +1401,18 @@
         </div>`;
       } else if (sum.occupied > 0) {
         occHtml = `<div class="card-head">
-          <span class="card-title">${t('槽位占用时间', 'Slot Occupancy')} · ${esc(rangeLbl)} <span class="badge">${esc(scopeTag)}</span></span>
-          <span class="card-sub">${sum.total} ${t('条', 'runs')} · <span style="color:var(--ok)">${t('成功', 'OK')} ${sum.completed}</span> · <span class="${sum.failed > 0 ? 'danger' : 'muted'}">${t('失败', 'Fail')} ${sum.failed}</span>${sum.cancelled > 0 ? ` · ${t('取消', 'Cancel')} ${sum.cancelled}` : ''}</span>
+          <span class="card-title trunc">${t('槽位占用时间', 'Slot Occupancy')} · ${esc(rangeLbl)} <span class="badge">${esc(scopeTag)}</span></span>
+          <span class="card-sub shrink-0">${sum.total} ${t('条', 'runs')} · <span class="text-ok">${t('成功', 'OK')} ${sum.completed}</span> · <span class="${sum.failed > 0 ? 'danger' : 'muted'}">${t('失败', 'Fail')} ${sum.failed}</span>${sum.cancelled > 0 ? ` · ${t('取消', 'Cancel')} ${sum.cancelled}` : ''}</span>
         </div>
         <div class="occ-kpi-row">
           <span class="occ-kpi"><span class="muted">${t('总占用', 'Total')}</span><span class="occ-kpi-hero">${fmtSlotDur(sum.occupied)}</span></span>
           ${sum.avg != null ? `<span class="occ-kpi"><span class="muted">${t('均占', 'Avg')}</span><span class="val">${fmtSlotDur(sum.avg)}</span></span>` : ''}
-          ${histMeta.overlapSavedSeconds > 1 ? `<span class="occ-kpi"><span class="muted">${t('并行省', 'Saved')}</span><span class="val" style="color:var(--ok)">${fmtSlotDur(histMeta.overlapSavedSeconds)}</span></span>` : ''}
+          ${histMeta.overlapSavedSeconds > 1 ? `<span class="occ-kpi"><span class="muted">${t('并行省', 'Saved')}</span><span class="val text-ok">${fmtSlotDur(histMeta.overlapSavedSeconds)}</span></span>` : ''}
           ${histMeta.avgReadyToDispatchSeconds != null ? `<span class="occ-kpi"><span class="muted">${t('就绪→派发', 'Ready→Disp')}</span><span class="val">${fmtSlotDur(histMeta.avgReadyToDispatchSeconds)}</span></span>` : ''}
           ${sum.zeroCli > 0 ? `<button class="tiny-btn" data-rcat="script_no_cli" title="${t('筛选未见 CLI 脚本任务', 'Filter zero-CLI script runs')}">${t('未见 CLI', 'No CLI')} ${sum.zeroCli}</button>` : ''}
           ${segs.map(s => `<span class="occ-kpi"><span class="dot" style="background:${s.col}"></span><span class="muted">${s.k}</span><span class="val">${fmtSlotDur(s.v)}</span><span class="muted">${pctStr(s.v)}</span></span>`).join('')}
         </div>
-        <div class="bar-rail">${segs.map(s => `<div class="bar-seg" style="width:${((s.v / denom) * 100).toFixed(2)}%;background:${s.col}" title="${esc(s.k)} ${fmtSlotDur(s.v)} (${pctStr(s.v)})"></div>`).join('')}</div>
+        ${uiSegBar(segs.map(s => ({ pct: ((s.v / denom) * 100).toFixed(2), color: s.col, title: `${s.k} ${fmtSlotDur(s.v)} (${pctStr(s.v)})` })))}
         ${recentChips ? `<div class="occ-days-strip">${recentChips}</div>` : ''}`;
       } else {
         const allHint = allSum && allSum.occupied > 0
@@ -1447,7 +1492,7 @@
                 <b class="trunc">${esc(x.lbl)}</b>
                 <span class="badge ${badgeCls}"${badgeAttr}>${esc(stText)}</span>
               </div>
-              ${x.taskLbl ? `<div class="trunc" style="font-size:11px;color:${x.alert ? 'var(--danger)' : 'var(--primary)'}">${esc(x.taskLbl)}${x.act?.phase ? ` <span class="muted">· ${esc(x.act.phase)}</span>` : ''}</div>` : ''}
+              ${x.taskLbl ? `<div class="trunc text-body ${x.alert ? 'danger' : ''}">${esc(x.taskLbl)}${x.act?.phase ? ` <span class="muted">· ${esc(x.act.phase)}</span>` : ''}</div>` : ''}
               <div class="card-sub trunc">${esc(x.mode)} · cs:${x.cs}${x.ramStr}${hbSpan}</div>
             </div>`;
           }).join('');
@@ -1504,14 +1549,14 @@
           <span class="card-title">${t('正在执行', 'Currently Running')} (${allActive.length})</span>
           <span class="card-sub">${canControl ? t('已固定 · 可执行停止/取消', 'Pinned · Controls unlocked') : t('点击行查看详情 · 固定后可控制', 'Click for detail · Pin to control')}</span>
         </div>
-        <table><thead><tr><th>${t('槽位/项目', 'Slot')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th><th>${t('开始', 'Start')}</th><th style="text-align:right">${t('已运行', 'Elapsed')}</th><th></th></tr></thead>
-        <tbody>${allActive.map((item, idx) => `<tr style="cursor:pointer" data-rjson="${idx}">
+        <table class="data-table"><thead><tr><th>${t('槽位/项目', 'Slot')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th><th>${t('开始', 'Start')}</th><th class="num">${t('已运行', 'Elapsed')}</th><th></th></tr></thead>
+        <tbody>${allActive.map((item, idx) => `<tr class="clickable" data-rjson="${idx}">
             <td><b>${esc(item.slot)}</b></td>
             <td class="trunc">${esc(item.task)}</td>
             <td class="muted">${esc(item.phase)}</td>
-            <td class="muted">${fmtClockTs(item.startedAt)}</td>
-            <td style="text-align:right" class="accent val"${item.startedAt != null ? ` data-rts="${item.startedAt}" data-rkind="run"` : ''}>—</td>
-            <td style="text-align:right;white-space:nowrap">${item.direct && item.requestId ? `<button class="tiny-btn danger" ${canControl ? '' : 'disabled'} data-rctrl="cancel" data-rctrl-proj="${esc(item.projectKey)}" data-rctrl-req="${esc(item.requestId)}" data-rctrl-lbl="${esc(item.task)}" title="${canControl ? t('请求取消当前任务', 'Cancel task') : t('请先固定面板', 'Pin panel first')}">${t('取消', 'Cancel')}</button>` : ''}</td>
+            <td class="muted tnum">${fmtClockTs(item.startedAt)}</td>
+            <td class="num accent val"${item.startedAt != null ? ` data-rts="${item.startedAt}" data-rkind="run"` : ''}>—</td>
+            <td class="actions">${item.direct && item.requestId ? `<button class="tiny-btn danger" ${canControl ? '' : 'disabled'} data-rctrl="cancel" data-rctrl-proj="${esc(item.projectKey)}" data-rctrl-req="${esc(item.requestId)}" data-rctrl-lbl="${esc(item.task)}" title="${canControl ? t('请求取消当前任务', 'Cancel task') : t('请先固定面板', 'Pin panel first')}">${t('取消', 'Cancel')}</button>` : ''}</td>
           </tr>`).join('')}</tbody></table>
       </div>` : '';
       setHtml(actEl, actHtml, actSig);
@@ -1529,23 +1574,23 @@
           <span class="card-title">${t('等待队列', 'Waiting Queue')} (${filteredQueue.length})</span>
           <span class="card-sub">${t('点击行查看详情', 'Click row for detail')}</span>
         </div>
-        <table><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务 / 等待原因', 'Task / Wait Reason')}</th><th>${t('入队', 'Queued')}</th><th style="text-align:right">${t('已等待', 'Wait')}</th><th></th></tr></thead>
+        <table class="data-table"><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务 / 等待原因', 'Task / Wait Reason')}</th><th>${t('入队', 'Queued')}</th><th class="num">${t('已等待', 'Wait')}</th><th></th></tr></thead>
         <tbody>${shownQ.map((item, idx) => {
           const ts = item.createdAt || item.updatedAt;
           const reqId = item.requestId || item.id || '';
           const pk = item.projectKey || item.project || '';
           const qv = item.queueVersion || '';
-          const reason = item.waitingReason ? ` <span class="amber" style="font-size:10px">· ${esc(item.waitingReason)}</span>` : '';
-          return `<tr style="cursor:pointer" data-rjson="${baseIdx + idx}">
+          const reason = item.waitingReason ? ` <span class="amber text-xs">· ${esc(item.waitingReason)}</span>` : '';
+          return `<tr class="clickable" data-rjson="${baseIdx + idx}">
             <td><span class="badge">${esc(item.priority ?? (item._direct ? 'Dir' : ''))}</span></td>
             <td class="muted">${esc(item.repoBranchKey || item.projectName || item.target || item.project || '')}</td>
             <td class="trunc">${esc(item.displayName || item.task || item.sourceTaskId || '')}${reason}</td>
-            <td class="muted">${fmtClockTs(ts)}</td>
-            <td style="text-align:right" class="val"${ts != null ? ` data-rts="${ts}" data-rkind="wait"` : ''}>—</td>
-            <td style="text-align:right;white-space:nowrap">${item._direct && reqId ? `<button class="tiny-btn" ${canControl ? '' : 'disabled'} data-rctrl="move_top" data-rctrl-proj="${esc(pk)}" data-rctrl-req="${esc(reqId)}" data-rctrl-qv="${esc(qv)}" data-rctrl-lbl="${esc(item.displayName || item.task || reqId)}">${t('置顶', 'Top')}</button> <button class="tiny-btn danger" ${canControl ? '' : 'disabled'} data-rctrl="cancel_queued" data-rctrl-proj="${esc(pk)}" data-rctrl-req="${esc(reqId)}" data-rctrl-qv="${esc(qv)}" data-rctrl-lbl="${esc(item.displayName || item.task || reqId)}">${t('取消', 'Cancel')}</button>` : ''}</td>
+            <td class="muted tnum">${fmtClockTs(ts)}</td>
+            <td class="num val"${ts != null ? ` data-rts="${ts}" data-rkind="wait"` : ''}>—</td>
+            <td class="actions">${item._direct && reqId ? `<button class="tiny-btn" ${canControl ? '' : 'disabled'} data-rctrl="move_top" data-rctrl-proj="${esc(pk)}" data-rctrl-req="${esc(reqId)}" data-rctrl-qv="${esc(qv)}" data-rctrl-lbl="${esc(item.displayName || item.task || reqId)}">${t('置顶', 'Top')}</button> <button class="tiny-btn danger" ${canControl ? '' : 'disabled'} data-rctrl="cancel_queued" data-rctrl-proj="${esc(pk)}" data-rctrl-req="${esc(reqId)}" data-rctrl-qv="${esc(qv)}" data-rctrl-lbl="${esc(item.displayName || item.task || reqId)}">${t('取消', 'Cancel')}</button>` : ''}</td>
           </tr>`;
         }).join('')}</tbody></table>
-      </div>` : `<div class="card"><div class="muted" style="text-align:center;padding:12px 0">${t('当前无等待排队任务', 'No tasks in waiting queue')}</div></div>`);
+      </div>` : `<div class="card">${uiEmpty(t('当前无等待排队任务', 'No tasks in waiting queue'))}</div>`);
       setHtml(qCard, qHtml, qSig);
     }
 
@@ -1562,8 +1607,8 @@
       const hHtml = !S.routerHistoryMode ? '' : `<div class="card">
         <div class="card-head">
           <span class="card-title">${t('历史记录', 'History')} (${totalH})</span>
-          <div style="display:flex;align-items:center;gap:5px">
-            <select data-rfilter="category" style="font-size:10.5px;padding:1px 4px">
+          <div class="row-sm shrink-0">
+            <select class="input-sm" data-rfilter="category">
               <option value="all" ${S.routerCategory === 'all' ? 'selected' : ''}>${t('全部类型', 'All Types')}</option>
               <option value="compile" ${S.routerCategory === 'compile' ? 'selected' : ''}>Compile</option>
               <option value="editmode" ${S.routerCategory === 'editmode' ? 'selected' : ''}>EditMode</option>
@@ -1571,20 +1616,20 @@
               <option value="script" ${S.routerCategory === 'script' ? 'selected' : ''}>Script</option>
               <option value="script_no_cli" ${S.routerCategory === 'script_no_cli' ? 'selected' : ''}>${t('未见 CLI', 'No CLI')}</option>
             </select>
-            <select data-rfilter="outcome" style="font-size:10.5px;padding:1px 4px">
+            <select class="input-sm" data-rfilter="outcome">
               <option value="all" ${S.routerOutcome === 'all' ? 'selected' : ''}>${t('全部结果', 'All Outcomes')}</option>
               <option value="completed" ${S.routerOutcome === 'completed' ? 'selected' : ''}>${t('成功', 'Completed')}</option>
               <option value="failed" ${S.routerOutcome === 'failed' ? 'selected' : ''}>${t('失败', 'Failed')}</option>
               <option value="cancelled" ${S.routerOutcome === 'cancelled' ? 'selected' : ''}>${t('取消', 'Cancelled')}</option>
             </select>
             <button class="tiny-btn" data-rpage="prev" ${hasPrev ? '' : 'disabled'}>‹</button>
-            <span class="muted" style="font-size:10px">${off + 1}-${Math.min(totalH, off + shownH.length)}</span>
+            <span class="muted text-xs tnum">${off + 1}-${Math.min(totalH, off + shownH.length)}</span>
             <button class="tiny-btn" data-rpage="next" ${hasNext ? '' : 'disabled'}>›</button>
           </div>
         </div>
         ${shownH.length === 0
-          ? `<div class="muted" style="text-align:center;padding:14px 0">${rd.historyLoading ? t('正在读取历史记录...', 'Loading history...') : t('当前范围内暂无历史记录', 'No history records in scope')}</div>`
-          : `<table><thead><tr><th>${t('结果', 'Outcome')}</th><th>${t('槽位', 'Slot')}</th><th>${t('任务', 'Task')}</th><th style="text-align:right">${t('排队', 'Queue')}</th><th style="text-align:right">${t('占用', 'Occupied')}</th><th style="text-align:right">${t('时间', 'Time')}</th></tr></thead>
+          ? uiEmpty(rd.historyLoading ? t('正在读取历史记录...', 'Loading history...') : t('当前范围内暂无历史记录', 'No history records in scope'))
+          : `<table class="data-table"><thead><tr><th>${t('结果', 'Outcome')}</th><th>${t('槽位', 'Slot')}</th><th>${t('任务', 'Task')}</th><th class="num">${t('排队', 'Queue')}</th><th class="num">${t('占用', 'Occupied')}</th><th class="num">${t('时间', 'Time')}</th></tr></thead>
             <tbody>${shownH.map((it, idx) => {
               const out = it.outcome || it.status || '';
               const outCls = (out === 'completed' || out === 'success') ? 'gen' : (out === 'failed' ? 'danger' : '');
@@ -1592,13 +1637,13 @@
                 : (it.executionSeconds != null ? Number(it.executionSeconds) : null);
               const qSec = it.queueSeconds != null ? Number(it.queueSeconds) : null;
               const ts = it.createdLocal || it.createdAt || it.finishedAt;
-              return `<tr style="cursor:pointer" data-rjson="${idx}">
+              return `<tr class="clickable" data-rjson="${idx}">
                 <td><span class="badge ${outCls}">${esc(out)}</span></td>
                 <td class="muted">${esc(it.slotId || it.slotLabel || it.projectName || '')}</td>
                 <td class="trunc">${esc(it.displayName || it.task || it.sourceTaskId || it.id || '')}</td>
-                <td style="text-align:right" class="muted">${qSec != null ? fmtSlotDur(qSec) : '—'}</td>
-                <td style="text-align:right" class="accent val">${occ != null ? fmtSlotDur(occ) : '—'}</td>
-                <td style="text-align:right" class="muted">${fmtClockTs(ts)}</td>
+                <td class="num muted">${qSec != null ? fmtSlotDur(qSec) : '—'}</td>
+                <td class="num accent val">${occ != null ? fmtSlotDur(occ) : '—'}</td>
+                <td class="num muted">${fmtClockTs(ts)}</td>
               </tr>`;
             }).join('')}</tbody></table>`}
       </div>`;
@@ -1638,7 +1683,7 @@
         .filter((v, idx, arr) => v && arr.findIndex(x => x.toLowerCase() === v.toLowerCase()) === idx);
       const isEnLocale = (s.locale || '').toLowerCase().startsWith('en');
       setHtml(dockCard, `
-        ${sd.settingsWriteProtected ? `<div class="danger" style="font-size:11px;padding:6px 8px;border:1px solid rgba(236,107,126,0.4);border-radius:6px;background:rgba(236,107,126,0.08)">⚠ ${t('检测到原 settings.json 损坏或版本更高，已自动备份并进入只读保护，修改不会被写回磁盘。', 'Original settings.json was unreadable or newer schema; backed up and write-protected.')}</div>` : ''}
+        ${sd.settingsWriteProtected ? uiBanner('danger', `⚠ ${t('检测到原 settings.json 损坏或版本更高，已自动备份并进入只读保护，修改不会被写回磁盘。', 'Original settings.json was unreadable or newer schema; backed up and write-protected.')}`) : ''}
         <div class="card-title">${t('外观与任务栏 Dock', 'Appearance & Taskbar Dock')}</div>
         <div class="setting-row"><span>${t('嵌入任务栏', 'Embed in taskbar')}</span>
           <input type="checkbox" ${s.embedInTaskbar ? 'checked' : ''} data-set-bool="embedInTaskbar"></div>
@@ -1653,7 +1698,7 @@
         <div class="setting-row"><span>${t('展开全部账号（关闭时仅显示在用账号，闲置账号收缩为 +N）', 'Expand all accounts (off = active only, idle collapsed to +N)')}</span>
           <input type="checkbox" ${s.glassDockExpanded ? 'checked' : ''} data-set-bool="glassDockExpanded"></div>
         <div class="setting-row"><span>${t('任务栏最多显示额度环数', 'Max visible taskbar rings')}</span>
-          <input type="number" min="1" max="12" value="${s.glassDockMaxRings ?? 8}" data-set="glassDockMaxRings" style="width:70px"></div>
+          <input class="input-num" type="number" min="1" max="12" value="${s.glassDockMaxRings ?? 8}" data-set="glassDockMaxRings"></div>
         <div class="setting-row"><span>${t('任务栏主题色板', 'Taskbar palette')}</span>
           <select data-set="backgroundPalette">
             ${['midnight', 'navy', 'plum', 'graphite', 'slate', 'obsidian', 'frost'].map(p => `<option value="${p}" ${palette === p ? 'selected' : ''}>${p[0].toUpperCase() + p.slice(1)}</option>`).join('')}
@@ -1725,7 +1770,7 @@
         <div class="setting-row"><span>${t('界面语言', 'Language')}</span>
           <select data-set="locale"><option value="zh-CN" ${!isEnLocale ? 'selected' : ''}>简体中文</option><option value="en-US" ${isEnLocale ? 'selected' : ''}>English</option></select></div>
         <div class="setting-row"><span>${t('刷新间隔（分钟）', 'Refresh interval (min)')}</span>
-          <input type="number" min="1" max="60" value="${s.refreshMinutes ?? 5}" data-set="refreshMinutes" style="width:70px"></div>
+          <input class="input-num" type="number" min="1" max="60" value="${s.refreshMinutes ?? 5}" data-set="refreshMinutes"></div>
         <div class="setting-row"><span>${t('启用额度里程碑提醒（25% / 50% / 75% / 90% / 100%）', 'Enable quota milestone alerts (25%/50%/75%/90%/100%)')}</span>
           <input type="checkbox" ${s.enableAlerts ? 'checked' : ''} data-set-bool="enableAlerts"></div>
         <div class="setting-row"><span>${t('启用界面动效与过渡', 'Enable UI animations')}</span>
@@ -1745,7 +1790,7 @@
           <button class="btn primary" data-act="syncCockpit" ${op.syncBusy ? 'disabled' : ''}>${op.syncBusy ? t('同步中...', 'Syncing...') : t('同步本机 Cockpit 账号', 'Sync Cockpit accounts')}</button>
         </div>
         ${mods.map(m => `<div class="setting-row">
-          <div><b>${esc(m.displayName)}</b> <span class="muted" style="font-size:10px">${esc(m.id)}</span></div>
+          <div><b>${esc(m.displayName)}</b> <span class="muted text-xs">${esc(m.id)}</span></div>
           <input type="checkbox" ${m.enabled ? 'checked' : ''} data-mod="${esc(m.id)}">
         </div>`).join('')}
       `);
@@ -1760,11 +1805,11 @@
           <span class="card-sub">ZGSTokenBar v${esc(S.version)} · Rust + Win32/D2D + WebView2</span>
         </div>
         ${upd ? `<div class="setting-row">
-          <div><b>${t('发现新版本', 'Update available')} ${esc(upd.tagName || upd.version || '')}</b> <span class="muted" style="font-size:10px">${t('GitHub Release 官方安装包', 'Official GitHub Release')}</span></div>
+          <div><b>${t('发现新版本', 'Update available')} ${esc(upd.tagName || upd.version || '')}</b> <span class="muted text-xs">${t('GitHub Release 官方安装包', 'Official GitHub Release')}</span></div>
           <button class="btn primary" data-act="openUpdateUrl">${t('查看更新', 'View release')}</button>
         </div>` : ''}
         <div class="card-head">
-          <span class="card-sub" style="user-select:text">${esc(S.dataDirectory)}</span>
+          <span class="card-sub selectable">${esc(S.dataDirectory)}</span>
           <button class="btn" data-act="quitApp">${t('退出应用', 'Quit')}</button>
         </div>
       `);
@@ -1788,12 +1833,12 @@
       </div>
       <div class="card-sub">${t('凭据使用本机 Windows DPAPI 加密存储，面板仅展示脱敏标签', 'Credentials encrypted via Windows DPAPI')}</div>
       ${list.length === 0
-        ? `<div class="muted" style="font-size:11px;padding:4px 0">${t('暂无额外 Codex 账号，点击上方「导入 JSON 备份」或「同步 Cockpit」添加', 'No extra Codex accounts yet')}</div>`
+        ? uiEmpty(t('暂无额外 Codex 账号，点击上方「导入 JSON 备份」或「同步 Cockpit」添加', 'No extra Codex accounts yet'))
         : list.map(a => {
             const confirming = S.confirmRemoveId === a.id;
             return `<div class="setting-row">
-              <div><b>${esc(a.label)}</b> ${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''} <span class="muted" style="font-size:10px">${esc(a.source || '')}</span></div>
-              <div style="display:flex;gap:4px">
+              <div class="row-sm min-0"><b class="trunc">${esc(a.label)}</b>${a.plan ? `<span class="badge">${esc(a.plan)}</span>` : ''}<span class="muted text-xs">${esc(a.source || '')}</span></div>
+              <div class="row-sm shrink-0">
                 ${confirming
                   ? `<button class="tiny-btn danger" data-confirm-remove="${esc(a.id)}">${t('确认移除', 'Confirm')}</button><button class="tiny-btn" data-act="cancelRemove">${t('取消', 'Cancel')}</button>`
                   : `<button class="tiny-btn danger" data-ask-remove="${esc(a.id)}">${t('移除', 'Remove')}</button>`}
@@ -2122,7 +2167,8 @@
     if (e.key === 'Escape') {
       const imp = S.parts.accounts?.importPreview;
       if (imp && imp.open) { post('cancelCodexImport'); }
-      else if (S.modalJson != null) { S.modalJson = null; S.copyStatus = ''; renderModal(); }
+      else if (S.routerConfirm) { S.routerConfirm = null; renderModal(); }
+      else if (S.modalJson != null) { S.modalRecord = null; S.modalJson = null; S.copyStatus = ''; renderModal(); }
       else post('hide');
     }
   });
