@@ -1,40 +1,80 @@
+use std::time::Instant;
+
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    ScreenToClient,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Accessibility::{
+    AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomationElement,
+    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
+    UIA_ControlTypePropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
+    UIA_ProcessIdPropertyId,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GA_PARENT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, HWND_TOP, HWND_TOPMOST, IsHungAppWindow, IsWindow,
-    IsWindowVisible, SM_REMOTESESSION, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetParent,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_NULL, WS_CHILD, WS_EX_LAYERED,
+    FindWindowExW, FindWindowW, GA_PARENT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOP, HWND_TOPMOST, IsHungAppWindow, IsIconic, IsWindow,
+    IsWindowVisible, SM_REMOTESESSION, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
+    SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_NULL, WS_CHILD, WS_EX_LAYERED,
     WS_EX_NOPARENTNOTIFY, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 use zgs_core::ipc::UiBounds;
 
 #[derive(Debug, Clone)]
+pub struct TaskbarCandidate {
+    pub hwnd: HWND,
+    pub rect: RECT,
+    pub monitor_rect: RECT,
+    pub monitor_key: String,
+    pub dpi: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OccupancyCache {
+    tray_hwnd: isize,
+    tb_rect: (i32, i32, i32, i32),
+    captured_at: Instant,
+    occupied: Vec<(i32, i32)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct TaskbarHostState {
     pub embedded: bool,
+    pub fullscreen_hidden: bool,
     pub status: String,
     pub last_failure: Option<String>,
     pub remote_session: bool,
     pub dpi: u32,
     pub saved_styles: Option<(isize, isize)>,
     pub taskbar_hwnd: HWND,
+    pub monitor_key: Option<String>,
+    pub max_clear_logical_width: Option<i32>,
     pub last_bounds: UiBounds,
+    occupancy_cache: Option<OccupancyCache>,
 }
 
 impl Default for TaskbarHostState {
     fn default() -> Self {
         Self {
             embedded: false,
+            fullscreen_hidden: false,
             status: "floating".into(),
             last_failure: None,
             remote_session: false,
             dpi: 96,
             saved_styles: None,
             taskbar_hwnd: HWND::default(),
+            monitor_key: None,
+            max_clear_logical_width: None,
             last_bounds: UiBounds::default(),
+            occupancy_cache: None,
         }
     }
 }
@@ -43,16 +83,118 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-pub fn find_primary_taskbar() -> Option<HWND> {
-    let cls = wide("Shell_TrayWnd");
+fn monitor_rect_for_window(hwnd: HWND) -> RECT {
     unsafe {
-        let hwnd = FindWindowW(PCWSTR(cls.as_ptr()), None).ok()?;
-        if !hwnd.0.is_null() && IsWindowVisible(hwnd).as_bool() {
-            Some(hwnd)
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcMonitor
         } else {
-            None
+            RECT::default()
         }
     }
+}
+
+fn monitor_rect_for_point(x: i32, y: i32) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            RECT::default()
+        }
+    }
+}
+
+fn make_monitor_key(r: RECT) -> String {
+    format!("{},{},{}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+/// Discover primary `Shell_TrayWnd` and all visible secondary monitor taskbars (`Shell_SecondaryTrayWnd`).
+pub fn find_all_taskbars() -> Vec<TaskbarCandidate> {
+    let mut out = Vec::new();
+    let push_if_valid = |out: &mut Vec<TaskbarCandidate>, hwnd: HWND, is_primary: bool| {
+        if hwnd.0.is_null() || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect).is_err() } {
+            return;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w <= 100 || h <= 24 {
+            return;
+        }
+        let mon = monitor_rect_for_window(hwnd);
+        let dpi = window_dpi(hwnd);
+        out.push(TaskbarCandidate {
+            hwnd,
+            rect,
+            monitor_rect: mon,
+            monitor_key: make_monitor_key(mon),
+            dpi,
+            is_primary,
+        });
+    };
+
+    let pri_cls = wide("Shell_TrayWnd");
+    if let Ok(h) = unsafe { FindWindowW(PCWSTR(pri_cls.as_ptr()), None) } {
+        push_if_valid(&mut out, h, true);
+    }
+
+    let sec_cls = wide("Shell_SecondaryTrayWnd");
+    let mut prev: Option<HWND> = None;
+    for _ in 0..16 {
+        let next = unsafe { FindWindowExW(None, prev, PCWSTR(sec_cls.as_ptr()), None).ok() };
+        let Some(h) = next.filter(|h| !h.0.is_null()) else {
+            break;
+        };
+        push_if_valid(&mut out, h, false);
+        prev = Some(h);
+    }
+    out
+}
+
+/// Find the taskbar (primary or secondary) whose horizontal band is within `snap_dist` px of the dragged rect.
+pub fn find_taskbar_near_rect(x: i32, y: i32, width: i32, height: i32, snap_dist: i32) -> Option<TaskbarCandidate> {
+    let cx = x + width / 2;
+    let mut best: Option<(i32, TaskbarCandidate)> = None;
+    for tb in find_all_taskbars() {
+        if cx < tb.rect.left - snap_dist || cx > tb.rect.right + snap_dist {
+            continue;
+        }
+        let dist_y = if y + height < tb.rect.top {
+            tb.rect.top - (y + height)
+        } else if y > tb.rect.bottom {
+            y - tb.rect.bottom
+        } else {
+            0
+        };
+        if dist_y <= snap_dist {
+            if best.as_ref().is_none_or(|(d, _)| dist_y < *d) {
+                best = Some((dist_y, tb));
+            }
+        }
+    }
+    best.map(|(_, tb)| tb)
+}
+
+pub fn select_taskbar(preferred_monitor_key: Option<&str>) -> Option<TaskbarCandidate> {
+    let all = find_all_taskbars();
+    if let Some(key) = preferred_monitor_key.filter(|k| !k.trim().is_empty()) {
+        if let Some(found) = all.iter().find(|t| t.monitor_key == key) {
+            return Some(found.clone());
+        }
+    }
+    all.into_iter().next()
 }
 
 pub fn is_taskbar_responsive(tray: HWND) -> bool {
@@ -84,73 +226,309 @@ pub fn window_dpi(hwnd: HWND) -> u32 {
     }
 }
 
-pub fn compute_dock_placement(
-    logical_width: i32,
-    logical_height: i32,
-    want_embed: bool,
-    custom_x: Option<i32>,
-    check_responsive: bool,
-) -> Option<(HWND, UiBounds, u32, bool)> {
-    let tray = find_primary_taskbar()?;
-    let dpi = window_dpi(tray);
-    let scale = dpi as f32 / 96.0;
-    let phys_w = ((logical_width as f32) * scale).round() as i32;
-    let mut tb_rect = RECT::default();
-    unsafe {
-        GetWindowRect(tray, &mut tb_rect).ok()?;
+/// Detect whether a fullscreen application/video/game occupies `monitor_rect`.
+pub fn is_monitor_fullscreen(own_hwnd: HWND, monitor_rect: RECT) -> bool {
+    if monitor_rect.right <= monitor_rect.left || monitor_rect.bottom <= monitor_rect.top {
+        return false;
     }
-    let tb_w = tb_rect.right - tb_rect.left;
-    let tb_h = tb_rect.bottom - tb_rect.top;
-    if tb_w <= 100 || tb_h <= 24 {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null()
+            || fg == own_hwnd
+            || !IsWindowVisible(fg).as_bool()
+            || IsIconic(fg).as_bool()
+        {
+            return false;
+        }
+        let mut fg_pid = 0u32;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid == std::process::id() {
+            return false;
+        }
+        let mut cls_buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..len]);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) {
+            return false;
+        }
+        let fg_mon = monitor_rect_for_window(fg);
+        if fg_mon.left != monitor_rect.left
+            || fg_mon.top != monitor_rect.top
+            || fg_mon.right != monitor_rect.right
+            || fg_mon.bottom != monitor_rect.bottom
+        {
+            return false;
+        }
+        let mut fg_rc = RECT::default();
+        if GetWindowRect(fg, &mut fg_rc).is_err() {
+            return false;
+        }
+        let covers_monitor = fg_rc.left <= monitor_rect.left
+            && fg_rc.top <= monitor_rect.top
+            && fg_rc.right >= monitor_rect.right
+            && fg_rc.bottom >= monitor_rect.bottom;
+        if covers_monitor {
+            return true;
+        }
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Probe horizontal occupied bands `(left, right)` on a taskbar using Win11 UIAutomation
+/// (with fast Win32 child-window fallback) so the dock never overlaps Start, pinned app icons, or TrayNotifyWnd.
+fn probe_taskbar_occupied(tray: HWND, tb_rect: RECT) -> Vec<(i32, i32)> {
+    let mut occupied = Vec::new();
+    let tray_notify_cls = wide("TrayNotifyWnd");
+    unsafe {
+        if let Ok(h) = FindWindowExW(Some(tray), None, PCWSTR(tray_notify_cls.as_ptr()), None) {
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_ok() && r.right > r.left {
+                occupied.push((r.left.max(tb_rect.left), r.right.min(tb_rect.right)));
+            }
+        }
+    }
+
+    if let Some(uia_bands) = probe_taskbar_uia_occupied(tray, tb_rect) {
+        occupied.extend(uia_bands);
+    } else {
+        // Fallback to classic Win32 child classes (Start / MSTaskListWClass / ReBarWindow32)
+        for cls_name in ["Start", "TrayButton", "MSTaskSwWClass"] {
+            let w = wide(cls_name);
+            unsafe {
+                if let Ok(h) = FindWindowExW(Some(tray), None, PCWSTR(w.as_ptr()), None) {
+                    let mut r = RECT::default();
+                    if IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() {
+                        let l = r.left.max(tb_rect.left);
+                        let ri = r.right.min(tb_rect.right);
+                        // Ignore full-width container wrappers (>85% of taskbar width)
+                        if ri > l && (ri - l) < ((tb_rect.right - tb_rect.left) * 85 / 100) {
+                            occupied.push((l, ri));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    merge_intervals(occupied)
+}
+
+fn probe_taskbar_uia_occupied(tray: HWND, tb_rect: RECT) -> Option<Vec<(i32, i32)>> {
+    let mut shell_pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(tray, Some(&mut shell_pid));
+    }
+    if shell_pid == 0 {
         return None;
     }
-    let phys_h = (((logical_height as f32) * scale).round() as i32)
-        .min(tb_h - 4)
-        .max(24);
-    let y = tb_rect.top + (tb_h - phys_h) / 2;
+    unsafe {
+        let uia: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let req = uia.CreateCacheRequest().ok()?;
+        let raw_cond = uia.RawViewCondition().ok()?;
+        req.SetTreeFilter(&raw_cond).ok()?;
+        req.SetTreeScope(TreeScope_Subtree).ok()?;
+        req.SetAutomationElementMode(AutomationElementMode_None).ok()?;
+        for prop in [
+            UIA_ProcessIdPropertyId,
+            UIA_AutomationIdPropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_IsKeyboardFocusablePropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_BoundingRectanglePropertyId,
+        ] {
+            req.AddProperty(prop).ok()?;
+        }
+        let root = uia.ElementFromHandleBuildCache(tray, &req).ok()?;
+        let mut remaining = 256usize;
+        let mut apps: Option<(i32, i32)> = None;
+        let mut start_seen = false;
+        let mut bands = Vec::new();
+        walk_uia_taskbar(
+            &root,
+            shell_pid as i32,
+            tb_rect,
+            0,
+            &mut remaining,
+            &mut apps,
+            &mut start_seen,
+            &mut bands,
+        );
+        if let Some(a) = apps {
+            bands.push(a);
+        }
+        (start_seen || !bands.is_empty()).then_some(bands)
+    }
+}
 
-    let tray_notify_cls = wide("TrayNotifyWnd");
-    let notify_rect = unsafe {
-        FindWindowExW(Some(tray), None, PCWSTR(tray_notify_cls.as_ptr()), None)
-            .ok()
-            .and_then(|h| {
-                let mut r = RECT::default();
-                GetWindowRect(h, &mut r).ok().map(|_| r)
-            })
-    };
-
-    let margin = (6.0 * scale).round() as i32;
-    let max_right = notify_rect
-        .map(|r| r.left - margin)
-        .unwrap_or(tb_rect.right - margin);
-    let clamped_w = phys_w.min((max_right - tb_rect.left - margin).max(96));
-    let min_x = tb_rect.left + margin;
-    let max_x = (max_right - clamped_w).max(min_x);
-    let x = match custom_x {
-        Some(cx) => cx.clamp(min_x, max_x),
-        None => {
-            if tb_w >= clamped_w * 3 {
-                min_x
-            } else {
-                max_x
+#[allow(clippy::too_many_arguments)]
+unsafe fn walk_uia_taskbar(
+    elem: &IUIAutomationElement,
+    shell_pid: i32,
+    tb_rect: RECT,
+    depth: usize,
+    remaining: &mut usize,
+    apps: &mut Option<(i32, i32)>,
+    start_seen: &mut bool,
+    bands: &mut Vec<(i32, i32)>,
+) {
+    if depth > 12 || *remaining == 0 {
+        return;
+    }
+    *remaining -= 1;
+    unsafe {
+        let Ok(pid) = elem.CachedProcessId() else {
+            return;
+        };
+        if pid != shell_pid {
+            return;
+        }
+        let offscreen = elem.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+        let auto_id = elem
+            .CachedAutomationId()
+            .map(|b| b.to_string())
+            .unwrap_or_default();
+        let ctrl_type = elem.CachedControlType().map(|c| c.0).unwrap_or(0);
+        let focusable = elem
+            .CachedIsKeyboardFocusable()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        let is_target = focusable
+            || matches!(
+                ctrl_type,
+                50000 | 50002 | 50003 | 50004 | 50005 | 50011 | 50013 | 50019 | 50031
+            );
+        if !offscreen && (is_target || matches!(auto_id.as_str(), "TaskbarFrameRepeater" | "StartButton")) {
+            if let Ok(r) = elem.CachedBoundingRectangle() {
+                let l = r.left.max(tb_rect.left);
+                let ri = r.right.min(tb_rect.right);
+                let t = r.top.max(tb_rect.top);
+                let b = r.bottom.min(tb_rect.bottom);
+                if ri > l && b > t {
+                    if auto_id == "TaskbarFrameRepeater" {
+                        *apps = Some(match *apps {
+                            Some((al, ar)) => (al.min(l), ar.max(ri)),
+                            None => (l, ri),
+                        });
+                    } else if auto_id == "StartButton" {
+                        *start_seen = true;
+                        bands.push((l, ri));
+                    } else if (ri - l) < ((tb_rect.right - tb_rect.left) * 85 / 100) {
+                        bands.push((l, ri));
+                    }
+                }
             }
+        }
+        let Ok(children) = elem.GetCachedChildren() else {
+            return;
+        };
+        let Ok(len) = children.Length() else { return };
+        for i in 0..len {
+            if *remaining == 0 {
+                break;
+            }
+            if let Ok(child) = children.GetElement(i) {
+                walk_uia_taskbar(
+                    &child,
+                    shell_pid,
+                    tb_rect,
+                    depth + 1,
+                    remaining,
+                    apps,
+                    start_seen,
+                    bands,
+                );
+            }
+        }
+    }
+}
+
+fn merge_intervals(mut intervals: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    intervals.retain(|(l, r)| r > l);
+    intervals.sort_by_key(|&(l, _)| l);
+    let mut merged: Vec<(i32, i32)> = Vec::new();
+    for (l, r) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if l <= last.1 + 4 {
+                last.1 = last.1.max(r);
+                continue;
+            }
+        }
+        merged.push((l, r));
+    }
+    merged
+}
+
+/// Pure horizontal gap solver: avoids occupied taskbar spans (`Start`, app buttons, `TrayNotifyWnd`)
+/// and returns `(chosen_x, max_clear_gap_px)`.
+pub fn pick_clear_x(
+    tb_left: i32,
+    tb_right: i32,
+    occupied: &[(i32, i32)],
+    margin: i32,
+    phys_w: i32,
+    custom_x: Option<i32>,
+) -> (i32, i32) {
+    let mut gaps: Vec<(i32, i32)> = Vec::new();
+    let mut cursor = tb_left + margin;
+    let right_limit = (tb_right - margin).max(cursor);
+
+    for &(ol, or) in occupied {
+        let gap_r = (ol - margin).min(right_limit);
+        if gap_r > cursor {
+            gaps.push((cursor, gap_r));
+        }
+        cursor = cursor.max(or + margin);
+    }
+    if right_limit > cursor {
+        gaps.push((cursor, right_limit));
+    }
+
+    let max_gap = gaps.iter().map(|(l, r)| r - l).max().unwrap_or(0);
+    if gaps.is_empty() {
+        let fallback_x = custom_x
+            .unwrap_or(tb_left + margin)
+            .clamp(tb_left + margin, (tb_right - margin - phys_w).max(tb_left + margin));
+        return (fallback_x, 0);
+    }
+
+    let fitting: Vec<(i32, i32)> = gaps.iter().copied().filter(|(l, r)| r - l >= phys_w).collect();
+    let pool = if !fitting.is_empty() { &fitting } else { &gaps };
+
+    let chosen_gap = match custom_x {
+        Some(cx) => *pool
+            .iter()
+            .min_by_key(|&&(l, r)| {
+                let max_start = (r - phys_w).max(l);
+                let clamped = cx.clamp(l, max_start);
+                (clamped - cx).abs()
+            })
+            .unwrap(),
+        None => {
+            // Default to the widest clear gap (usually left of centered icons on Win11!).
+            *pool.iter().max_by_key(|&&(l, r)| r - l).unwrap()
         }
     };
 
-    let bounds = UiBounds {
-        x,
-        y,
-        width: clamped_w,
-        height: phys_h,
+    let (gl, gr) = chosen_gap;
+    let max_start = (gr - phys_w).max(gl);
+    let x = match custom_x {
+        Some(cx) => cx.clamp(gl, max_start),
+        None => gl,
     };
-    let can_embed = want_embed
-        && !is_remote_session()
-        && (!check_responsive || is_taskbar_responsive(tray));
-    Some((tray, bounds, dpi, can_embed))
+    (x, max_gap)
 }
 
-/// Synchronize dock window parenting & bounds into `Shell_TrayWnd` (or floating desktop overlay).
-/// Uses actual window DPI in floating mode so multi-monitor setups scale crisply.
+/// Synchronize dock window parenting, multi-monitor taskbar placement, occupancy avoidance,
+/// and fullscreen auto-hide.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_dock_window(
     dock_hwnd: HWND,
     state: &mut TaskbarHostState,
@@ -158,20 +536,27 @@ pub fn sync_dock_window(
     logical_height: i32,
     taskbar_docked: bool,
     want_embed: bool,
+    preferred_monitor_key: Option<&str>,
     window_x: Option<i32>,
     window_y: Option<i32>,
     skip_responsive_probe: bool,
+    is_dragging: bool,
 ) {
     state.remote_session = is_remote_session();
+
     if !taskbar_docked {
+        let x = window_x.unwrap_or(120);
+        let y = window_y.unwrap_or(120);
+        let mon = monitor_rect_for_point(x, y);
         let dpi = window_dpi(dock_hwnd);
         state.dpi = dpi;
+        state.max_clear_logical_width = None;
         let scale = dpi as f32 / 96.0;
         let phys_w = ((logical_width as f32) * scale).round() as i32;
         let phys_h = ((logical_height as f32) * scale).round() as i32;
         let bounds = UiBounds {
-            x: window_x.unwrap_or(120),
-            y: window_y.unwrap_or(120),
+            x,
+            y,
             width: phys_w,
             height: phys_h,
         };
@@ -180,40 +565,124 @@ pub fn sync_dock_window(
         }
         state.embedded = false;
         state.status = "floating".into();
-        if bounds_changed(state.last_bounds, bounds) {
+
+        if !is_dragging && is_monitor_fullscreen(dock_hwnd, mon) {
+            if !state.fullscreen_hidden {
+                unsafe {
+                    let _ = ShowWindow(dock_hwnd, SW_HIDE);
+                }
+                state.fullscreen_hidden = true;
+            }
+            return;
+        }
+        let was_hidden = state.fullscreen_hidden;
+        state.fullscreen_hidden = false;
+        if was_hidden || bounds_changed(state.last_bounds, bounds) {
             place_topmost(dock_hwnd, bounds);
         }
         state.last_bounds = bounds;
         return;
     }
 
-    let already_embedded =
-        state.embedded && unsafe { GetAncestor(dock_hwnd, GA_PARENT) == state.taskbar_hwnd };
-    let probe = !skip_responsive_probe && !already_embedded;
-
-    let Some((tray, bounds, dpi, can_embed)) =
-        compute_dock_placement(logical_width, logical_height, want_embed, window_x, probe)
-    else {
+    let Some(tb) = select_taskbar(preferred_monitor_key) else {
         state.status = "taskbar-unavailable".into();
         return;
     };
+    let tray = tb.hwnd;
+    let dpi = tb.dpi;
+    let scale = dpi as f32 / 96.0;
+    let tb_rect = tb.rect;
+    let tb_h = tb_rect.bottom - tb_rect.top;
+    let phys_w = ((logical_width as f32) * scale).round() as i32;
+    let phys_h = (((logical_height as f32) * scale).round() as i32)
+        .min(tb_h - 4)
+        .max(24);
+    let y = tb_rect.top + (tb_h - phys_h) / 2;
+    let margin = (6.0 * scale).round() as i32;
+
+    // Refresh taskbar occupancy at most once every 3s (and reuse cache during active drags!)
+    let rect_key = (tb_rect.left, tb_rect.top, tb_rect.right, tb_rect.bottom);
+    let cache_valid = state.occupancy_cache.as_ref().is_some_and(|c| {
+        c.tray_hwnd == tray.0 as isize
+            && c.tb_rect == rect_key
+            && (is_dragging || skip_responsive_probe || c.captured_at.elapsed().as_secs() < 3)
+    });
+    if !cache_valid {
+        let occupied = probe_taskbar_occupied(tray, tb_rect);
+        state.occupancy_cache = Some(OccupancyCache {
+            tray_hwnd: tray.0 as isize,
+            tb_rect: rect_key,
+            captured_at: Instant::now(),
+            occupied,
+        });
+    }
+    let occupied = state
+        .occupancy_cache
+        .as_ref()
+        .map(|c| c.occupied.as_slice())
+        .unwrap_or(&[]);
+    let (x, max_clear_px) = pick_clear_x(
+        tb_rect.left,
+        tb_rect.right,
+        occupied,
+        margin,
+        phys_w,
+        window_x,
+    );
+    let clamped_w = phys_w.min((tb_rect.right - tb_rect.left - margin * 2).max(96));
+    state.max_clear_logical_width = (max_clear_px >= 96)
+        .then_some(((max_clear_px as f32) / scale).floor() as i32);
+
+    let bounds = UiBounds {
+        x,
+        y,
+        width: clamped_w,
+        height: phys_h,
+    };
+
+    let already_embedded =
+        state.embedded && unsafe { GetAncestor(dock_hwnd, GA_PARENT) == tray };
+    let probe = !skip_responsive_probe && !already_embedded;
+    let can_embed = want_embed
+        && !state.remote_session
+        && (!probe || is_taskbar_responsive(tray));
+
     state.dpi = dpi;
     state.taskbar_hwnd = tray;
+    state.monitor_key = Some(tb.monitor_key);
 
     if can_embed {
+        if state.embedded && !already_embedded {
+            detach_child(dock_hwnd, state);
+        }
         let already_parent = unsafe { GetAncestor(dock_hwnd, GA_PARENT) == tray };
         if !already_parent {
             if let Err(reason) = attach_child(dock_hwnd, tray, state) {
                 state.embedded = false;
                 state.status = "overlay:embed-unavailable".into();
                 state.last_failure = Some(reason);
+                if !is_dragging && is_monitor_fullscreen(dock_hwnd, tb.monitor_rect) {
+                    if !state.fullscreen_hidden {
+                        unsafe {
+                            let _ = ShowWindow(dock_hwnd, SW_HIDE);
+                        }
+                        state.fullscreen_hidden = true;
+                    }
+                    return;
+                }
+                state.fullscreen_hidden = false;
                 place_topmost(dock_hwnd, bounds);
                 state.last_bounds = bounds;
                 return;
             }
         }
         state.embedded = true;
-        state.status = "embedded".into();
+        state.fullscreen_hidden = false;
+        state.status = if tb.is_primary {
+            "embedded".into()
+        } else {
+            "embedded:secondary".into()
+        };
         state.last_failure = None;
         if !already_parent || bounds_changed(state.last_bounds, bounds) {
             place_child(dock_hwnd, tray, bounds);
@@ -230,7 +699,18 @@ pub fn sync_dock_window(
         } else {
             "overlay:unresponsive".into()
         };
-        if bounds_changed(state.last_bounds, bounds) {
+        if !is_dragging && is_monitor_fullscreen(dock_hwnd, tb.monitor_rect) {
+            if !state.fullscreen_hidden {
+                unsafe {
+                    let _ = ShowWindow(dock_hwnd, SW_HIDE);
+                }
+                state.fullscreen_hidden = true;
+            }
+            return;
+        }
+        let was_hidden = state.fullscreen_hidden;
+        state.fullscreen_hidden = false;
+        if was_hidden || bounds_changed(state.last_bounds, bounds) {
             place_topmost(dock_hwnd, bounds);
         }
     }
@@ -346,6 +826,27 @@ pub fn is_window_actually_visible(hwnd: HWND) -> bool {
     unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
 }
 
-pub fn taskbar_screen_rect() -> Option<UiBounds> {
-    find_primary_taskbar().map(get_window_screen_bounds)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_clear_x_avoids_centered_app_icons_and_tray() {
+        // 1920px Win11 centered taskbar: app icons at [720..1200], tray at [1680..1920]
+        let occupied = [(720, 1200), (1680, 1920)];
+        let (x_default, max_gap) = pick_clear_x(0, 1920, &occupied, 6, 300, None);
+        assert_eq!(max_gap, 708);
+        assert!(x_default >= 6 && x_default + 300 <= 714, "x={x_default} must stay left of app icons");
+
+        // Dragging right into the occupied app icon band clamps cleanly into the nearest clear gap
+        let (x_clamped, _) = pick_clear_x(0, 1920, &occupied, 6, 300, Some(900));
+        assert!(
+            (x_clamped + 300 <= 714) || (x_clamped >= 1206 && x_clamped + 300 <= 1674),
+            "clamped x={x_clamped} overlapped app icons or tray"
+        );
+
+        // Dragging into the right gap [1206..1674] stays right between apps and tray
+        let (x_right, _) = pick_clear_x(0, 1920, &occupied, 6, 300, Some(1300));
+        assert_eq!(x_right, 1300);
+    }
 }

@@ -298,6 +298,135 @@ fn parse_codex_login_obj(obj: &Value, cockpit_linked: bool) -> Option<ImportedCo
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct CockpitCodexSnapshot {
+    pub account_id: String,
+    pub email: Option<String>,
+    pub plan: Option<String>,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub raw_quota_data: Option<Value>,
+    pub usage_updated_at: Option<DateTime<Utc>>,
+    pub reset_credits_available: Option<i32>,
+    pub reset_credits_next_expiry: Option<DateTime<Utc>>,
+}
+
+/// CAS-guarded OAuth token rotation into `codex-imports.v1.dpapi`.
+/// Only writes if the stored account still matches `prev_access` / `prev_refresh` so concurrent
+/// rotations by another process are never clobbered.
+pub fn save_codex_token_rotation(
+    paths: &AppPaths,
+    account_id: &str,
+    prev_access: &str,
+    prev_refresh: &str,
+    new_access: &str,
+    new_refresh: Option<&str>,
+) -> bool {
+    if account_id.trim().is_empty() || new_access.trim().is_empty() {
+        return false;
+    }
+    let vault = paths.codex_imports_path();
+    let Ok(_lock) = FileLock::acquire(&vault, std::time::Duration::from_secs(3)) else {
+        return false;
+    };
+    let Ok(mut rows) = read_imported_codex(paths) else {
+        return false;
+    };
+    let Some(entry) = rows.get_mut(account_id) else {
+        return false;
+    };
+    if entry.cockpit_linked
+        || entry.access_token != prev_access
+        || entry.refresh_token != prev_refresh
+    {
+        return false;
+    }
+    entry.access_token = new_access.trim().to_string();
+    if let Some(nr) = new_refresh.map(str::trim).filter(|s| !s.is_empty()) {
+        entry.refresh_token = nr.to_string();
+    }
+    entry.updated_at = Some(Utc::now());
+    entry.export_fingerprint = Some(sha256_hex(
+        format!("{}\0{}\0{}", entry.account_id, entry.access_token, entry.refresh_token).as_bytes(),
+    ));
+    write_imported_codex(paths, &rows).is_ok()
+}
+
+/// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes)
+/// including cached `quota.raw_data` snapshots for offline/401 fallback.
+pub fn read_cockpit_codex_snapshots(paths: &AppPaths) -> HashMap<String, CockpitCodexSnapshot> {
+    let index_path = paths.cockpit_dir.join("codex_accounts.json");
+    let accounts_dir = paths.cockpit_dir.join("codex_accounts");
+    let Some(key_bytes) = read_cockpit_storage_key(&paths.cockpit_dir) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = fs::read_to_string(&index_path) else {
+        return HashMap::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return HashMap::new();
+    };
+    let Some(arr) = val.get("accounts").and_then(|v| v.as_array()) else {
+        return HashMap::new();
+    };
+    let mut out: HashMap<String, CockpitCodexSnapshot> = HashMap::new();
+    for entry in arr {
+        let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let file = accounts_dir.join(format!("{id}.json"));
+        let Ok(enc_raw) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(env) = serde_json::from_str::<Value>(&enc_raw) else {
+            continue;
+        };
+        let Some(dec) = decrypt_cockpit_envelope(&key_bytes, &env) else {
+            continue;
+        };
+        if dec.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+            || dec.get("revoked").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let Some(login) = parse_codex_login_obj(&dec, true) else {
+            continue;
+        };
+        let usage_updated_at = parse_ts(dec.get("usage_updated_at"));
+        let quota_obj = dec.get("quota");
+        let raw_quota_data = quota_obj
+            .and_then(|q| q.get("raw_data"))
+            .filter(|v| v.is_object())
+            .cloned();
+        let reset_credits_available = quota_obj
+            .and_then(|q| q.get("reset_credits_available"))
+            .and_then(|v| v.as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|&n| n >= 0);
+        let reset_credits_next_expiry =
+            parse_ts(quota_obj.and_then(|q| q.get("reset_credits_next_expires_at")));
+        let snap = CockpitCodexSnapshot {
+            account_id: login.account_id.clone(),
+            email: login.email,
+            plan: login.plan,
+            access_token: login.access_token,
+            refresh_token: login.refresh_token,
+            raw_quota_data,
+            usage_updated_at,
+            reset_credits_available,
+            reset_credits_next_expiry,
+        };
+        let replace = match out.get(&login.account_id) {
+            None => true,
+            Some(prev) => snap.usage_updated_at > prev.usage_updated_at,
+        };
+        if replace {
+            out.insert(login.account_id, snap);
+        }
+    }
+    out
+}
+
 /// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes).
 pub fn read_cockpit_codex_library(paths: &AppPaths) -> Vec<ImportedCodexLogin> {
     let index_path = paths.cockpit_dir.join("codex_accounts.json");

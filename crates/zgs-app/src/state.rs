@@ -31,6 +31,7 @@ use zgs_core::settings::{
     provider_module_id,
 };
 use zgs_core::sysmetrics::{SystemMetricsSampler, SystemMetricsSnapshot};
+use zgs_core::updates::{ReleaseUpdateInfo, check_latest_release};
 
 use crate::dock::{DockHitZone, DockLayout};
 
@@ -48,6 +49,7 @@ pub enum UiCommand {
     SyncPlacement,
     ShowBalloon(QuotaAlertEvent),
     PickCodexImportFiles,
+    OpenUrl(String),
     Quit,
 }
 
@@ -61,6 +63,8 @@ pub struct DockRingItem {
     pub accent: String,
     pub remaining_percent: Option<f64>,
     pub secondary_remaining_percent: Option<f64>,
+    pub expected_remaining_percent: Option<f64>,
+    pub account_index: Option<usize>,
     pub pace_warning: bool,
     pub has_error: bool,
     pub in_use: bool,
@@ -192,6 +196,8 @@ pub struct SharedAppState {
     pub focus_card_key: Option<String>,
     pub import_preview: ImportPreviewState,
     pub operation: OperationStatus,
+    pub available_update: Option<ReleaseUpdateInfo>,
+    pub adaptive_ring_cap: Option<usize>,
     pub window: WindowRuntimeSnapshot,
     pub revs: DomainRevs,
     pub ui_revision: i64,
@@ -240,6 +246,8 @@ impl SharedAppState {
             focus_card_key: None,
             import_preview: ImportPreviewState::default(),
             operation: OperationStatus::default(),
+            available_update: None,
+            adaptive_ring_cap: None,
             window: WindowRuntimeSnapshot {
                 dpi: 96,
                 ..Default::default()
@@ -276,6 +284,10 @@ impl SharedAppState {
         self.dock_model_with_drag(None, None, None, None, false)
     }
 
+    pub fn dock_model_for_cap(&self, cap_override: Option<usize>) -> DockRenderModel {
+        self.build_dock_model(None, None, None, None, false, cap_override)
+    }
+
     pub fn dock_model_with_drag(
         &self,
         hovered_zone: Option<DockHitZone>,
@@ -284,7 +296,31 @@ impl SharedAppState {
         block_drop_guide_x: Option<f32>,
         dragging_window: bool,
     ) -> DockRenderModel {
-        let max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
+        self.build_dock_model(
+            hovered_zone,
+            pressed_zone,
+            dragging_block_id,
+            block_drop_guide_x,
+            dragging_window,
+            self.adaptive_ring_cap,
+        )
+    }
+
+    fn build_dock_model(
+        &self,
+        hovered_zone: Option<DockHitZone>,
+        pressed_zone: Option<DockHitZone>,
+        dragging_block_id: Option<String>,
+        block_drop_guide_x: Option<f32>,
+        dragging_window: bool,
+        cap_override: Option<usize>,
+    ) -> DockRenderModel {
+        let mut max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
+        if self.settings.taskbar_docked && !self.settings.glass_dock_expanded {
+            if let Some(cap) = cap_override {
+                max_rings = max_rings.min(cap);
+            }
+        }
         let (in_use_rings, unused_rings) = self.partition_eligible_dock_rings();
         let (collapsed_visible, collapsed_hidden) =
             select_collapsed_rings(&in_use_rings, &unused_rings, max_rings);
@@ -338,9 +374,10 @@ impl SharedAppState {
     fn partition_eligible_dock_rings(&self) -> (Vec<(DockRingItem, bool)>, Vec<(DockRingItem, bool)>) {
         let codex_tiers = self.settings.visible_tiers("codex");
         let agy_tiers = self.settings.visible_tiers("antigravity");
+        let now = Utc::now();
 
-        let mut in_use_rings = Vec::new();
-        let mut unused_rings = Vec::new();
+        let mut eligible: Vec<(DockRingItem, bool, bool)> = Vec::new();
+        let mut provider_counts: BTreeMap<String, usize> = BTreeMap::new();
         for card in &self.quota.cards {
             if !self.settings.is_provider_card_enabled(&card.provider) {
                 continue;
@@ -375,12 +412,24 @@ impl SharedAppState {
                 .collect();
             let rem = primary_w.and_then(|w| w.remaining_percent());
             let sec_rem = secondary_w.and_then(|w| w.remaining_percent());
+            let expected_remaining_percent = primary_w.and_then(|w| {
+                if rem.is_none_or(|r| r <= 0.0) || w.duration_seconds <= 0 {
+                    return None;
+                }
+                let resets = w.resets_at?;
+                let secs_left = (resets - now).num_seconds();
+                if secs_left <= 0 {
+                    return None;
+                }
+                Some(((secs_left as f64) / (w.duration_seconds as f64) * 100.0).clamp(0.0, 100.0))
+            });
             let pace_warning = primary_w
                 .and_then(|w| w.pace.as_ref())
                 .is_some_and(|p| p.status != "safe");
             let in_use = self.activity.is_card_in_use(card);
             if rem.is_some() || card.active || in_use {
                 let urgent = rem.is_some_and(|r| r < 20.0) || card.error.is_some();
+                *provider_counts.entry(card.provider.clone()).or_default() += 1;
                 let item = DockRingItem {
                     card_key: card.key.clone(),
                     provider: card.provider.clone(),
@@ -390,6 +439,8 @@ impl SharedAppState {
                     accent: card.accent.clone(),
                     remaining_percent: rem,
                     secondary_remaining_percent: sec_rem,
+                    expected_remaining_percent,
+                    account_index: None,
                     pace_warning,
                     has_error: card.error.is_some(),
                     in_use,
@@ -398,11 +449,23 @@ impl SharedAppState {
                     captured_at: card.captured_at,
                     error: card.error.clone(),
                 };
-                if in_use {
-                    in_use_rings.push((item, urgent));
-                } else {
-                    unused_rings.push((item, urgent));
-                }
+                eligible.push((item, urgent, in_use));
+            }
+        }
+
+        let mut seen_by_provider: BTreeMap<String, usize> = BTreeMap::new();
+        let mut in_use_rings = Vec::new();
+        let mut unused_rings = Vec::new();
+        for (mut item, urgent, in_use) in eligible {
+            if provider_counts.get(&item.provider).copied().unwrap_or(0) > 1 {
+                let idx = seen_by_provider.entry(item.provider.clone()).or_default();
+                *idx += 1;
+                item.account_index = Some(*idx);
+            }
+            if in_use {
+                in_use_rings.push((item, urgent));
+            } else {
+                unused_rings.push((item, urgent));
             }
         }
         (in_use_rings, unused_rings)
@@ -557,6 +620,7 @@ impl SharedAppState {
                         "codexVisibleTiers": self.settings.visible_tiers("codex"),
                         "agyVisibleTiers": self.settings.visible_tiers("antigravity"),
                         "modules": self.settings.list_modules(),
+                        "availableUpdate": self.available_update,
                     }
                 }),
             );
@@ -1179,6 +1243,51 @@ pub fn spawn_background_runtime(
         }
     });
 
+    // 6) Non-blocking GitHub Release update checker (15s after start, then every 12h; skipped in isolated tests)
+    let upd_state = state.clone();
+    rt.spawn(async move {
+        if upd_state.read().unwrap().paths.isolated_data_root {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        let mut notified_tag: Option<String> = None;
+        loop {
+            if let Some(info) = check_latest_release().await {
+                let should_notify = notified_tag.as_deref() != Some(info.tag_name.as_str());
+                let (enable_alerts, zh) = {
+                    let mut s = upd_state.write().unwrap();
+                    let changed = s.available_update.as_ref() != Some(&info);
+                    s.available_update = Some(info.clone());
+                    if changed {
+                        s.revs.settings += 1;
+                    }
+                    (s.settings.enable_alerts, s.settings.locale.starts_with("zh"))
+                };
+                notify_state_dirty(&upd_state, main_hwnd_raw);
+                if should_notify {
+                    notified_tag = Some(info.tag_name.clone());
+                    if enable_alerts {
+                        let ev = QuotaAlertEvent {
+                            title: if zh {
+                                format!("ZGSTokenBar 发现新版本 {}", info.tag_name)
+                            } else {
+                                format!("ZGSTokenBar {} available", info.tag_name)
+                            },
+                            body: if zh {
+                                format!("当前 v{PRODUCT_VERSION}，可在「设置 → 关于」查看更新。")
+                            } else {
+                                format!("Current v{PRODUCT_VERSION}. Open Settings → About to view release.")
+                            },
+                            warning: false,
+                        };
+                        push_ui_command(&upd_state, main_hwnd_raw, UiCommand::ShowBalloon(ev));
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
+        }
+    });
+
     rt
 }
 
@@ -1558,6 +1667,18 @@ pub fn handle_webview_message(
     match action {
         "hide" => return Some(UiCommand::HidePanel),
         "quitApp" => return Some(UiCommand::Quit),
+        "openUpdateUrl" => {
+            let url = state
+                .read()
+                .ok()
+                .and_then(|s| s.available_update.as_ref().map(|u| u.page_url.clone()))
+                .filter(|u| {
+                    u.starts_with("https://github.com/ZeroGameStudio-CN/ZGSTokenBar/releases/")
+                });
+            if let Some(u) = url {
+                return Some(UiCommand::OpenUrl(u));
+            }
+        }
         "refreshQuota" => {
             trigger_quota_refresh(state.clone(), main_hwnd, rt, true);
         }
@@ -1952,6 +2073,11 @@ pub fn handle_webview_message(
                             s.settings.enable_alerts = b;
                         }
                     }
+                    "autoRefreshClaudeOAuth" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.auto_refresh_claude_oauth = b;
+                        }
+                    }
                     "enableAnimations" => {
                         if let Some(b) = val.as_bool() {
                             s.settings.enable_animations = b;
@@ -2116,6 +2242,38 @@ mod tests {
         assert_eq!(m_exp.visible_rings.len(), 5);
         assert_eq!(m_exp.hidden_ring_count, 0);
         assert!(m_exp.show_collapse_overflow);
+
+        // Multi-account index badges: Codex (2 eligible) -> Some(1), Some(2); AGY (2 eligible) -> Some(1), Some(2); Grok (1 eligible) -> None!
+        let codex_indices: Vec<Option<usize>> = m_exp
+            .visible_rings
+            .iter()
+            .filter(|r| r.provider == "codex")
+            .map(|r| r.account_index)
+            .collect();
+        assert_eq!(codex_indices, vec![Some(1), Some(2)]);
+        let grok_idx = m_exp
+            .visible_rings
+            .iter()
+            .find(|r| r.provider == "grok")
+            .unwrap()
+            .account_index;
+        assert_eq!(grok_idx, None);
+
+        // Adaptive ring cap clamps collapsed taskbar rings while preserving overflow count
+        s.settings.glass_dock_expanded = false;
+        s.settings.taskbar_docked = true;
+        s.activity.provider_active.insert("codex".into(), Some(true));
+        s.activity.provider_active.insert("antigravity".into(), Some(true));
+        s.adaptive_ring_cap = Some(1);
+        let m_capped = s.dock_model();
+        assert_eq!(m_capped.visible_rings.len(), 1);
+        assert_eq!(m_capped.hidden_ring_count, 4);
+
+        // Expected remaining pace tick: 50% time remaining on 7d window -> ~50.0%
+        s.quota.cards[0].windows[0].resets_at = Some(Utc::now() + chrono::Duration::seconds(302_400));
+        let m_pace = s.dock_model();
+        let exp = m_pace.visible_rings[0].expected_remaining_percent.unwrap();
+        assert!((exp - 50.0).abs() < 1.0, "expected ~50%, got {exp}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

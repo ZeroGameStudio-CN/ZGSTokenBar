@@ -279,7 +279,7 @@ impl QuotaEngine {
             },
             async {
                 if settings.is_module_enabled(MODULE_CLAUDE, true) {
-                    self.fetch_claude(now).await
+                    self.fetch_claude(settings, now).await
                 } else {
                     Vec::new()
                 }
@@ -399,10 +399,11 @@ impl QuotaEngine {
         let mut set = tokio::task::JoinSet::new();
         for (idx, cred) in creds.into_iter().enumerate() {
             let client = self.client.clone();
+            let paths = self.paths.clone();
             let permit_sem = sem.clone();
             set.spawn(async move {
                 let _permit = permit_sem.acquire_owned().await.ok();
-                (idx, fetch_single_codex(&client, cred, now).await)
+                (idx, fetch_single_codex(&client, &paths, cred, now).await)
             });
         }
         let mut indexed = Vec::new();
@@ -423,7 +424,7 @@ impl QuotaEngine {
 
     // ─────────────────────────── CLAUDE ───────────────────────────
 
-    async fn fetch_claude(&self, now: DateTime<Utc>) -> Vec<QuotaCard> {
+    async fn fetch_claude(&self, settings: &AppSettings, now: DateTime<Utc>) -> Vec<QuotaCard> {
         let cred_path = self.paths.claude_dir.join(".credentials.json");
         let Ok(raw) = fs::read_to_string(&cred_path) else {
             return Vec::new();
@@ -434,12 +435,20 @@ impl QuotaEngine {
         let Some(oauth) = val.get("claudeAiOauth") else {
             return Vec::new();
         };
-        let Some(token) = oauth.get("accessToken").and_then(|v| v.as_str()) else {
+        let Some(mut token) = oauth
+            .get("accessToken")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
             return Vec::new();
         };
-        if token.trim().is_empty() {
-            return Vec::new();
-        }
+        let mut refresh_tok = oauth
+            .get("refreshToken")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let expires_at = parse_ts(oauth.get("expiresAt"));
         let raw_email = oauth.get("email").and_then(|v| v.as_str());
         let email = raw_email.map(mask_email);
         let id_hash = hash_usage_identity(raw_email);
@@ -449,17 +458,51 @@ impl QuotaEngine {
             .and_then(|v| v.as_str())
             .map(clean_claude_plan);
 
-        let resp = self
-            .client
-            .get("https://api.anthropic.com/api/oauth/usage")
-            .header("Authorization", format!("Bearer {token}"))
-            .header("anthropic-version", "2023-06-01")
-            .header("anthropic-beta", "oauth-2025-04-20")
-            .header("User-Agent", "claude-code/1.0")
-            .send()
-            .await;
+        let refresh_allowed = settings.auto_refresh_claude_oauth
+            && !self.paths.isolated_data_root
+            && refresh_tok.is_some();
+        let mut tried_refresh = false;
+        if refresh_allowed
+            && expires_at.is_some_and(|exp| exp <= now + chrono::Duration::seconds(60))
+        {
+            tried_refresh = true;
+            if let Some(rt) = refresh_tok.as_deref() {
+                if let Some((new_acc, new_rt)) =
+                    refresh_claude_oauth(&self.client, &cred_path, &token, rt).await
+                {
+                    token = new_acc;
+                    if new_rt.is_some() {
+                        refresh_tok = new_rt;
+                    }
+                }
+            }
+        }
 
-        let Ok(resp) = resp else { return Vec::new() };
+        let send_usage = |tok: &str| {
+            self.client
+                .get("https://api.anthropic.com/api/oauth/usage")
+                .header("Authorization", format!("Bearer {tok}"))
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "oauth-2025-04-20")
+                .header("User-Agent", "claude-code/1.0")
+                .send()
+        };
+
+        let Ok(mut resp) = send_usage(&token).await else {
+            return Vec::new();
+        };
+        if resp.status().as_u16() == 401 && refresh_allowed && !tried_refresh {
+            if let Some(rt) = refresh_tok.as_deref() {
+                if let Some((new_acc, _)) =
+                    refresh_claude_oauth(&self.client, &cred_path, &token, rt).await
+                {
+                    token = new_acc;
+                    if let Ok(r2) = send_usage(&token).await {
+                        resp = r2;
+                    }
+                }
+            }
+        }
         if !resp.status().is_success() {
             return vec![QuotaCard {
                 key: "claude.account".into(),
@@ -670,6 +713,12 @@ struct CodexCred {
     email: Option<String>,
     plan: Option<String>,
     access_token: String,
+    refresh_token: Option<String>,
+    client_id: String,
+    auth_file: Option<PathBuf>,
+    imported: bool,
+    cockpit_linked: bool,
+    cockpit_snapshot: Option<accounts::CockpitCodexSnapshot>,
     active: bool,
     source: String,
 }
@@ -677,13 +726,28 @@ struct CodexCred {
 fn collect_codex_credentials(paths: &AppPaths) -> Vec<CodexCred> {
     let mut out = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut cockpit_snaps = accounts::read_cockpit_codex_snapshots(paths);
 
     // 1) Interactive bridge homes + default ~/.codex
     for home in paths.discover_codex_homes() {
         let auth_path = home.join("auth.json");
-        if let Some(c) = read_codex_auth_file(&auth_path, true) {
+        if let Some(mut c) = read_codex_auth_file(&auth_path, true) {
             let dedup = c.account_id.clone().unwrap_or_else(|| c.key.clone());
             if seen_ids.insert(dedup) {
+                if let Some(aid) = c.account_id.as_deref() {
+                    if let Some(snap) = cockpit_snaps.remove(aid) {
+                        if c.plan.is_none() {
+                            c.plan = snap.plan.clone();
+                        }
+                        if c.email.is_none() {
+                            c.email = snap.email.clone();
+                        }
+                        if is_token_fresher(&snap.access_token, &c.access_token) {
+                            c.access_token = snap.access_token.clone();
+                        }
+                        c.cockpit_snapshot = Some(snap);
+                    }
+                }
                 out.push(c);
             }
         }
@@ -694,13 +758,44 @@ fn collect_codex_credentials(paths: &AppPaths) -> Vec<CodexCred> {
         for login in saved.into_values() {
             if seen_ids.insert(login.account_id.clone()) {
                 let sel = codex_account_selector(&login.account_id);
+                let snap = cockpit_snaps.remove(&login.account_id);
+                let mut access_token = login.access_token;
+                let mut plan = login.plan;
+                let mut email = login.email;
+                if let Some(s) = snap.as_ref() {
+                    if plan.is_none() {
+                        plan = s.plan.clone();
+                    }
+                    if email.is_none() {
+                        email = s.email.clone();
+                    }
+                    if is_token_fresher(&s.access_token, &access_token) {
+                        access_token = s.access_token.clone();
+                    }
+                }
+                let refresh_token = if login.cockpit_linked {
+                    // Cockpit owns token rotation for cockpit-linked accounts; read fresh tokens from Cockpit snapshots.
+                    None
+                } else {
+                    Some(login.refresh_token).filter(|s| !s.trim().is_empty())
+                };
                 out.push(CodexCred {
                     key: stable_card_key(&format!("interactive:{}", login.account_id)),
                     selector: sel,
                     account_id: Some(login.account_id),
-                    email: login.email,
-                    plan: login.plan,
-                    access_token: login.access_token,
+                    email,
+                    plan,
+                    access_token,
+                    refresh_token,
+                    client_id: if login.client_id.trim().is_empty() {
+                        "app_EMoamEEZ73f0CkXaXp7hrann".into()
+                    } else {
+                        login.client_id
+                    },
+                    auth_file: None,
+                    imported: !login.cockpit_linked,
+                    cockpit_linked: login.cockpit_linked,
+                    cockpit_snapshot: snap,
                     active: false,
                     source: if login.cockpit_linked { "cockpit" } else { "imported" }.into(),
                 });
@@ -723,6 +818,13 @@ fn read_codex_auth_file(path: &PathBuf, active: bool) -> Option<CodexCred> {
     if access.is_empty() {
         return None;
     }
+    let refresh = tokens
+        .get("refresh_token")
+        .or_else(|| tokens.get("refreshToken"))
+        .or_else(|| v.get("refresh_token"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let id_token = tokens
         .get("id_token")
         .or_else(|| v.get("id_token"))
@@ -756,23 +858,65 @@ fn read_codex_auth_file(path: &PathBuf, active: bool) -> Option<CodexCred> {
         email,
         plan: None,
         access_token: access,
+        refresh_token: refresh,
+        client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
+        auth_file: Some(path.clone()),
+        imported: false,
+        cockpit_linked: false,
+        cockpit_snapshot: None,
         active,
         source: "local".into(),
     })
 }
 
-async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>) -> Option<QuotaCard> {
-    let mut req = client
-        .get("https://chatgpt.com/backend-api/wham/usage")
-        .header("Authorization", format!("Bearer {}", cred.access_token))
-        .header("Accept", "application/json")
-        .header("User-Agent", "codex-cli");
-    if let Some(aid) = &cred.account_id {
-        req = req.header("ChatGPT-Account-Id", aid);
+async fn fetch_single_codex(
+    client: &Client,
+    paths: &AppPaths,
+    mut cred: CodexCred,
+    now: DateTime<Utc>,
+) -> Option<QuotaCard> {
+    let can_refresh = !paths.isolated_data_root
+        && !cred.cockpit_linked
+        && cred.refresh_token.as_deref().is_some_and(|s| !s.is_empty());
+    let mut tried_refresh = false;
+    if can_refresh && jwt_expiry(&cred.access_token).is_some_and(|exp| exp <= now + chrono::Duration::seconds(60)) {
+        tried_refresh = true;
+        refresh_codex_cred(client, paths, &mut cred).await;
     }
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
+
+    let send_usage = |c: &CodexCred| {
+        let mut req = client
+            .get("https://chatgpt.com/backend-api/wham/usage")
+            .header("Authorization", format!("Bearer {}", c.access_token))
+            .header("Accept", "application/json")
+            .header("User-Agent", "codex-cli");
+        if let Some(aid) = &c.account_id {
+            req = req.header("ChatGPT-Account-Id", aid);
+        }
+        req.send()
+    };
+
+    let mut resp_res = send_usage(&cred).await;
+    if let Ok(r) = &resp_res {
+        if r.status().as_u16() == 401 && can_refresh && !tried_refresh {
+            if refresh_codex_cred(client, paths, &mut cred).await {
+                resp_res = send_usage(&cred).await;
+            }
+        }
+    }
+
+    let resp = match resp_res {
+        Ok(r) if r.status().is_success() => r,
+        other => {
+            let err_msg = match other {
+                Ok(r) => format!("HTTP {}", r.status().as_u16()),
+                Err(e) => e.to_string(),
+            };
+            // Fallback to fresh local Cockpit decrypted Codex quota snapshot (within 7 days)
+            // so Cockpit-managed / expired-token accounts still show accurate quota windows!
+            if let Some(card) = build_codex_card_from_cockpit_snapshot(&cred, now) {
+                return Some(card);
+            }
             return Some(QuotaCard {
                 key: cred.key,
                 provider: "codex".into(),
@@ -789,58 +933,17 @@ async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>
                 reset_cards: None,
                 captured_at: None,
                 attempted_at: Some(now),
-                error: Some(e.to_string()),
+                error: Some(err_msg),
             });
         }
     };
-    if !resp.status().is_success() {
-        return Some(QuotaCard {
-            key: cred.key,
-            provider: "codex".into(),
-            label: "Codex".into(),
-            badge: cred.plan,
-            accent: "#45bfa3".into(),
-            active: cred.active,
-            account_hint: cred.email.as_deref().map(mask_email),
-            selector: Some(cred.selector),
-            identity_hash: hash_usage_identity(cred.email.as_deref()),
-            source: cred.source,
-            windows: Vec::new(),
-            balance_text: None,
-            reset_cards: None,
-            captured_at: None,
-            attempted_at: Some(now),
-            error: Some(format!("HTTP {}", resp.status().as_u16())),
-        });
-    }
     let body: Value = resp.json().await.ok()?;
-    let source = body.get("rate_limit_status").unwrap_or(&body);
-    let rl = source.get("rate_limit").unwrap_or(source);
-    let plan = source
-        .get("plan_type")
-        .or_else(|| body.get("plan_type"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| cred.plan.clone());
-
-    let mut reset_cards = parse_reset_cards_from_usage(source).or_else(|| parse_reset_cards_from_usage(&body));
+    let (plan, mut reset_cards, windows) = parse_codex_usage_payload(&body, cred.plan.clone());
     if reset_cards.as_ref().is_some_and(|rc| rc.available_count > 0 && rc.next_expiry.is_none()) {
         if let Some(detail) = fetch_codex_reset_credits_detail(client, &cred).await {
             reset_cards = Some(detail);
         }
     }
-
-    let mut windows = Vec::new();
-    for key in ["primary_window", "primary", "secondary_window", "secondary"] {
-        if let Some(w) = rl.get(key) {
-            if let Some(parsed) = parse_codex_window(w) {
-                if !windows.iter().any(|x: &QuotaWindow| x.label == parsed.label) {
-                    windows.push(parsed);
-                }
-            }
-        }
-    }
-    windows.sort_by_key(|w| w.duration_seconds);
 
     Some(QuotaCard {
         key: cred.key,
@@ -860,6 +963,291 @@ async fn fetch_single_codex(client: &Client, cred: CodexCred, now: DateTime<Utc>
         attempted_at: Some(now),
         error: None,
     })
+}
+
+fn parse_codex_usage_payload(
+    body: &Value,
+    fallback_plan: Option<String>,
+) -> (Option<String>, Option<CodexResetCards>, Vec<QuotaWindow>) {
+    let source = body.get("rate_limit_status").unwrap_or(body);
+    let rl = source.get("rate_limit").unwrap_or(source);
+    let plan = source
+        .get("plan_type")
+        .or_else(|| body.get("plan_type"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or(fallback_plan);
+    let reset_cards =
+        parse_reset_cards_from_usage(source).or_else(|| parse_reset_cards_from_usage(body));
+    let mut windows = Vec::new();
+    for key in ["primary_window", "primary", "secondary_window", "secondary"] {
+        if let Some(w) = rl.get(key) {
+            if let Some(parsed) = parse_codex_window(w) {
+                if !windows.iter().any(|x: &QuotaWindow| x.label == parsed.label) {
+                    windows.push(parsed);
+                }
+            }
+        }
+    }
+    windows.sort_by_key(|w| w.duration_seconds);
+    (plan, reset_cards, windows)
+}
+
+fn build_codex_card_from_cockpit_snapshot(
+    cred: &CodexCred,
+    now: DateTime<Utc>,
+) -> Option<QuotaCard> {
+    let snap = cred.cockpit_snapshot.as_ref()?;
+    let captured_at = snap.usage_updated_at?;
+    let age = now - captured_at;
+    if age > chrono::Duration::days(7) || age < chrono::Duration::minutes(-5) {
+        return None;
+    }
+    let raw = snap.raw_quota_data.as_ref()?;
+    if let Some(raw_aid) = raw.get("account_id").and_then(|v| v.as_str()) {
+        if raw_aid != snap.account_id {
+            return None;
+        }
+    }
+    let (plan, mut reset_cards, mut windows) =
+        parse_codex_usage_payload(raw, cred.plan.clone().or_else(|| snap.plan.clone()));
+    if windows.is_empty() {
+        return None;
+    }
+    // Reset expired windows cleanly to 0% used so stale 5h windows don't look permanently depleted.
+    for w in &mut windows {
+        if w.resets_at.is_some_and(|r| r <= now) {
+            w.used_percent = Some(0.0);
+            w.resets_at = None;
+        }
+    }
+    if reset_cards.is_none() {
+        if let Some(avail) = snap.reset_credits_available {
+            reset_cards = Some(CodexResetCards {
+                available_count: avail,
+                applicable_count: None,
+                next_expiry: snap
+                    .reset_credits_next_expiry
+                    .filter(|&e| e > now && avail > 0),
+            });
+        }
+    }
+    Some(QuotaCard {
+        key: cred.key.clone(),
+        provider: "codex".into(),
+        label: "Codex".into(),
+        badge: plan,
+        accent: "#45bfa3".into(),
+        active: cred.active,
+        account_hint: cred.email.as_deref().map(mask_email),
+        selector: Some(cred.selector.clone()),
+        identity_hash: hash_usage_identity(cred.email.as_deref()),
+        source: "cockpit-snapshot".into(),
+        windows,
+        balance_text: None,
+        reset_cards,
+        captured_at: Some(captured_at),
+        attempted_at: Some(now),
+        error: None,
+    })
+}
+
+fn jwt_expiry(token: &str) -> Option<DateTime<Utc>> {
+    use base64::Engine as _;
+    let payload_b64 = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .ok()?;
+    let val: Value = serde_json::from_slice(&bytes).ok()?;
+    let exp = val.get("exp").and_then(|v| v.as_i64())?;
+    DateTime::from_timestamp(exp, 0)
+}
+
+fn is_token_fresher(candidate: &str, current: &str) -> bool {
+    if candidate.trim().is_empty() || candidate == current {
+        return false;
+    }
+    match (jwt_expiry(candidate), jwt_expiry(current)) {
+        (Some(c), Some(cur)) => c > cur,
+        _ => false,
+    }
+}
+
+async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexCred) -> bool {
+    let Some(prev_refresh) = cred.refresh_token.clone().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let prev_access = cred.access_token.clone();
+    let resp = match client
+        .post("https://auth.openai.com/oauth/token")
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", prev_refresh.as_str()),
+            ("client_id", cred.client_id.as_str()),
+        ])
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return false,
+    };
+    let Ok(body) = resp.json::<Value>().await else {
+        return false;
+    };
+    let Some(new_access) = body
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    else {
+        return false;
+    };
+    let new_refresh = body
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let new_id = body
+        .get("id_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if cred.imported {
+        if let Some(aid) = cred.account_id.as_deref() {
+            let _ = accounts::save_codex_token_rotation(
+                paths,
+                aid,
+                &prev_access,
+                &prev_refresh,
+                &new_access,
+                new_refresh.as_deref(),
+            );
+        }
+    } else if let Some(auth_path) = cred.auth_file.as_ref() {
+        let _ = persist_local_codex_auth_rotation(
+            auth_path,
+            &prev_access,
+            &prev_refresh,
+            &new_access,
+            new_refresh.as_deref(),
+            new_id,
+        );
+    }
+
+    cred.access_token = new_access;
+    if let Some(nr) = new_refresh {
+        cred.refresh_token = Some(nr);
+    }
+    true
+}
+
+fn persist_local_codex_auth_rotation(
+    auth_path: &PathBuf,
+    prev_access: &str,
+    prev_refresh: &str,
+    new_access: &str,
+    new_refresh: Option<&str>,
+    new_id: Option<&str>,
+) -> bool {
+    let Ok(_lock) = FileLock::acquire(auth_path, Duration::from_secs(3)) else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(auth_path) else {
+        return false;
+    };
+    let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let target = if root.get("tokens").is_some_and(|v| v.is_object()) {
+        root.get_mut("tokens").and_then(|v| v.as_object_mut())
+    } else {
+        root.as_object_mut()
+    };
+    let Some(obj) = target else {
+        return false;
+    };
+    let cur_acc = obj.get("access_token").and_then(|v| v.as_str()).unwrap_or("");
+    let cur_ref = obj.get("refresh_token").and_then(|v| v.as_str()).unwrap_or("");
+    if cur_acc != prev_access || cur_ref != prev_refresh {
+        return false;
+    }
+    obj.insert("access_token".into(), Value::String(new_access.to_string()));
+    if let Some(nr) = new_refresh {
+        obj.insert("refresh_token".into(), Value::String(nr.to_string()));
+    }
+    if let Some(id) = new_id {
+        obj.insert("id_token".into(), Value::String(id.to_string()));
+    }
+    if let Some(root_obj) = root.as_object_mut() {
+        root_obj.insert("last_refresh".into(), Value::String(Utc::now().to_rfc3339()));
+    }
+    let Ok(bytes) = serde_json::to_vec_pretty(&root) else {
+        return false;
+    };
+    atomic_write_unlocked(auth_path, &bytes).is_ok()
+}
+
+async fn refresh_claude_oauth(
+    client: &Client,
+    cred_path: &PathBuf,
+    prev_access: &str,
+    prev_refresh: &str,
+) -> Option<(String, Option<String>)> {
+    let resp = client
+        .post("https://platform.claude.com/v1/oauth/token")
+        .json(&serde_json::json!({
+            "grant_type": "refresh_token",
+            "refresh_token": prev_refresh,
+            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    let new_access = body
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let new_refresh = body
+        .get("refresh_token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let expires_in = body.get("expires_in").and_then(|v| v.as_i64());
+
+    if let Ok(_lock) = FileLock::acquire(cred_path, Duration::from_secs(3)) {
+        if let Ok(raw) = fs::read_to_string(cred_path) {
+            if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
+                if let Some(oauth) = root.get_mut("claudeAiOauth").and_then(|v| v.as_object_mut()) {
+                    let cur_acc = oauth.get("accessToken").and_then(|v| v.as_str()).unwrap_or("");
+                    let cur_ref = oauth.get("refreshToken").and_then(|v| v.as_str()).unwrap_or("");
+                    if cur_acc == prev_access && cur_ref == prev_refresh {
+                        oauth.insert("accessToken".into(), Value::String(new_access.clone()));
+                        if let Some(nr) = &new_refresh {
+                            oauth.insert("refreshToken".into(), Value::String(nr.clone()));
+                        }
+                        if let Some(secs) = expires_in.filter(|&s| s > 0) {
+                            let exp_ms = (Utc::now() + chrono::Duration::seconds(secs)).timestamp_millis();
+                            oauth.insert("expiresAt".into(), Value::Number(exp_ms.into()));
+                        }
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+                            let _ = atomic_write_unlocked(cred_path, &bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((new_access, new_refresh))
 }
 
 fn parse_reset_cards_from_usage(root: &Value) -> Option<CodexResetCards> {
@@ -1457,5 +1845,105 @@ mod tests {
         assert_eq!(p.unwrap().remaining_percent(), Some(92.0));
         assert_eq!(s.unwrap().label, "Gemini · 5h");
         assert_eq!(s.unwrap().remaining_percent(), Some(100.0));
+    }
+
+    #[test]
+    fn jwt_expiry_and_cockpit_codex_snapshot_fallback() {
+        use base64::Engine as _;
+        let mk_jwt = |exp: i64| {
+            let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+            let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(format!(r#"{{"exp":{exp}}}"#));
+            format!("{hdr}.{pay}.sig")
+        };
+        let old_tok = mk_jwt(1_700_000_000);
+        let new_tok = mk_jwt(1_800_000_000);
+        assert_eq!(jwt_expiry(&old_tok).unwrap().timestamp(), 1_700_000_000);
+        assert!(is_token_fresher(&new_tok, &old_tok));
+        assert!(!is_token_fresher(&old_tok, &new_tok));
+
+        let now = Utc::now();
+        let cred = CodexCred {
+            key: "codex:acc-1".into(),
+            selector: "acc-1".into(),
+            source: "cockpit".into(),
+            active: false,
+            imported: true,
+            cockpit_linked: true,
+            auth_file: None,
+            access_token: old_tok,
+            refresh_token: Some("rt-old".into()),
+            client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
+            account_id: Some("acc-1".into()),
+            email: Some("dev@example.com".into()),
+            plan: Some("pro".into()),
+            cockpit_snapshot: Some(accounts::CockpitCodexSnapshot {
+                account_id: "acc-1".into(),
+                email: Some("dev@example.com".into()),
+                plan: Some("pro".into()),
+                access_token: String::new(),
+                refresh_token: String::new(),
+                usage_updated_at: Some(now - ChronoDuration::hours(2)),
+                raw_quota_data: Some(serde_json::json!({
+                    "account_id": "acc-1",
+                    "plan_type": "pro",
+                    "rate_limit": {
+                        "primary_window": {
+                            "limit_window_seconds": 18000,
+                            "used_percent": 45.0,
+                            "reset_at": (now - ChronoDuration::minutes(10)).timestamp()
+                        },
+                        "secondary_window": {
+                            "limit_window_seconds": 604800,
+                            "used_percent": 22.0,
+                            "reset_at": (now + ChronoDuration::days(4)).timestamp()
+                        }
+                    }
+                })),
+                reset_credits_available: Some(2),
+                reset_credits_next_expiry: Some(now + ChronoDuration::days(10)),
+            }),
+        };
+        let card = build_codex_card_from_cockpit_snapshot(&cred, now)
+            .expect("valid Cockpit snapshot builds card");
+        assert_eq!(card.source, "cockpit-snapshot");
+        assert_eq!(card.windows.len(), 2);
+        // Expired 5h window resets cleanly to 0% used (100% remaining); active 7d stays 22% used
+        assert_eq!(card.windows[0].label, "5h");
+        assert_eq!(card.windows[0].used_percent, Some(0.0));
+        assert_eq!(card.windows[1].label, "7d");
+        assert_eq!(card.windows[1].used_percent, Some(22.0));
+        assert_eq!(card.reset_cards.as_ref().unwrap().available_count, 2);
+
+        // CAS guard on local auth.json rotation refuses stale overwrite
+        let tmp = std::env::temp_dir().join(format!("zgs-cas-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let auth_p = tmp.join("auth.json");
+        std::fs::write(
+            &auth_p,
+            r#"{"tokens":{"access_token":"cur-acc","refresh_token":"cur-ref"}}"#,
+        )
+        .unwrap();
+        assert!(!persist_local_codex_auth_rotation(
+            &auth_p,
+            "stale-acc",
+            "cur-ref",
+            "next-acc",
+            Some("next-ref"),
+            None
+        ));
+        assert!(persist_local_codex_auth_rotation(
+            &auth_p,
+            "cur-acc",
+            "cur-ref",
+            "next-acc",
+            Some("next-ref"),
+            None
+        ));
+        let updated: Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_p).unwrap()).unwrap();
+        assert_eq!(updated["tokens"]["access_token"], "next-acc");
+        assert_eq!(updated["tokens"]["refresh_token"], "next-ref");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

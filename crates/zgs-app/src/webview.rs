@@ -412,88 +412,57 @@ impl WebPanelHost {
         latest
     }
 
-    /// Two-stage memory management for hidden WebView2 popup:
-    /// 1) After 2s (silent pre-warm) or 6s (after close): set `MemoryUsageTargetLevel(LOW)` +
-    ///    `ICoreWebView2_3::TrySuspend()` (freezes renderer CPU to 0%, trims RAM, <25ms Resume!).
-    /// 2) After 180s (3 min) continuously hidden: close controller so all `msedgewebview2.exe`
-    ///    processes exit completely (0 MB WebView2 RAM!). Native D2D hovers still respond in <4ms!
+    /// Zero-cold-restart memory management for hidden WebView2 popup:
+    /// After 2s (silent pre-warm) or 6s (after close): set `MemoryUsageTargetLevel(LOW)` +
+    /// `ICoreWebView2_3::TrySuspend()` (freezes renderer CPU to 0%, trims working set, and
+    /// resumes in <25ms on click without ever hitting a 500ms Chromium cold boot again!).
     pub fn maybe_suspend_or_reclaim_idle(&self) {
-        enum Action {
-            None,
-            Suspend(ICoreWebView2, u64),
-            Reclaim(ICoreWebView2Controller),
-        }
-
-        let action = {
+        let suspend_target = {
             let Ok(mut inner) = self.inner.try_borrow_mut() else {
                 return;
             };
             if inner.visible {
-                Action::None
+                None
             } else if let Some(since) = inner.hidden_since {
                 let elapsed = since.elapsed().as_secs();
-                if elapsed >= 180 {
-                    inner.generation = inner.generation.wrapping_add(1);
-                    inner.webview = None;
-                    inner.lifecycle = Lifecycle::Cold;
-                    inner.hidden_since = None;
-                    inner.suspended = false;
-                    inner.suspend_in_flight = false;
-                    inner.never_shown = true;
-                    match inner.controller.take() {
-                        Some(c) => Action::Reclaim(c),
-                        None => Action::None,
+                let suspend_after = if inner.never_shown { 2 } else { 6 };
+                if elapsed >= suspend_after
+                    && inner.lifecycle == Lifecycle::Ready
+                    && !inner.suspended
+                    && !inner.suspend_in_flight
+                {
+                    if let Some(wv) = inner.webview.clone() {
+                        inner.suspend_in_flight = true;
+                        Some((wv, inner.generation))
+                    } else {
+                        None
                     }
                 } else {
-                    let suspend_after = if inner.never_shown { 2 } else { 6 };
-                    if elapsed >= suspend_after
-                        && inner.lifecycle == Lifecycle::Ready
-                        && !inner.suspended
-                        && !inner.suspend_in_flight
-                    {
-                        if let Some(wv) = inner.webview.clone() {
-                            inner.suspend_in_flight = true;
-                            Action::Suspend(wv, inner.generation)
-                        } else {
-                            Action::None
-                        }
-                    } else {
-                        Action::None
-                    }
+                    None
                 }
             } else {
-                Action::None
+                None
             }
         };
 
-        match action {
-            Action::None => {}
-            Action::Suspend(wv, generation) => {
-                set_memory_level(&wv, true);
-                if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
-                    let inner_rc = self.inner.clone();
-                    let handler = TrySuspendCompletedHandler::create(Box::new(move |res, ok| {
-                        if let Ok(mut i) = inner_rc.try_borrow_mut() {
-                            if i.generation == generation {
-                                i.suspend_in_flight = false;
-                                if res.is_ok() && ok && !i.visible {
-                                    i.suspended = true;
-                                }
+        if let Some((wv, generation)) = suspend_target {
+            set_memory_level(&wv, true);
+            if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                let inner_rc = self.inner.clone();
+                let handler = TrySuspendCompletedHandler::create(Box::new(move |res, ok| {
+                    if let Ok(mut i) = inner_rc.try_borrow_mut() {
+                        if i.generation == generation {
+                            i.suspend_in_flight = false;
+                            if res.is_ok() && ok && !i.visible {
+                                i.suspended = true;
                             }
                         }
-                        trim_process_memory();
-                        Ok(())
-                    }));
-                    let call_ok = unsafe { wv3.TrySuspend(&handler).is_ok() };
-                    if !call_ok {
-                        if let Ok(mut i) = self.inner.try_borrow_mut() {
-                            if i.generation == generation {
-                                i.suspend_in_flight = false;
-                            }
-                        }
-                        trim_process_memory();
                     }
-                } else {
+                    trim_process_memory();
+                    Ok(())
+                }));
+                let call_ok = unsafe { wv3.TrySuspend(&handler).is_ok() };
+                if !call_ok {
                     if let Ok(mut i) = self.inner.try_borrow_mut() {
                         if i.generation == generation {
                             i.suspend_in_flight = false;
@@ -501,11 +470,11 @@ impl WebPanelHost {
                     }
                     trim_process_memory();
                 }
-            }
-            Action::Reclaim(ctrl) => {
-                unsafe {
-                    let _ = ctrl.SetIsVisible(false);
-                    let _ = ctrl.Close();
+            } else {
+                if let Ok(mut i) = self.inner.try_borrow_mut() {
+                    if i.generation == generation {
+                        i.suspend_in_flight = false;
+                    }
                 }
                 trim_process_memory();
             }
@@ -691,6 +660,20 @@ fn resume_webview(wv: &ICoreWebView2) {
     if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
         unsafe {
             let _ = wv3.Resume();
+        }
+    }
+}
+
+impl Drop for WebPanelHost {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.webview = None;
+            if let Some(ctrl) = inner.controller.take() {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(false);
+                    let _ = ctrl.Close();
+                }
+            }
         }
     }
 }

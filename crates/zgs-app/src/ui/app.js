@@ -1196,6 +1196,8 @@
           <input type="checkbox" ${s.useTaskbarRings !== false ? 'checked' : ''} data-set-bool="useTaskbarRings"></div>
         <div class="setting-row"><span>${t('精简模式（仅保留总吞吐与 Router）', 'Compact mode (rate & Router only)')}</span>
           <input type="checkbox" ${s.miniProviderAreaCollapsed ? 'checked' : ''} data-set-bool="miniProviderAreaCollapsed"></div>
+        <div class="setting-row"><span>${t('Claude OAuth 自动续期', 'Auto-refresh Claude OAuth')}</span>
+          <input type="checkbox" ${s.autoRefreshClaudeOAuth ? 'checked' : ''} data-set-bool="autoRefreshClaudeOAuth"></div>
         <div class="setting-row"><span>${t('展开全部账号（关闭时仅显示在用账号，闲置账号收缩为 +N）', 'Expand all accounts (off = active only, idle collapsed to +N)')}</span>
           <input type="checkbox" ${s.glassDockExpanded ? 'checked' : ''} data-set-bool="glassDockExpanded"></div>
         <div class="setting-row"><span>${t('任务栏最多显示额度环数', 'Max visible taskbar rings')}</span>
@@ -1294,11 +1296,16 @@
 
     const aboutCard = $('s-about-card');
     if (aboutCard) {
+      const upd = sd.availableUpdate || null;
       setHtml(aboutCard, `
         <div class="card-head">
           <span class="card-title">${t('关于', 'About')}</span>
           <span class="card-sub">ZGSTokenBar v${esc(S.version)} · Rust + Win32/D2D + WebView2</span>
         </div>
+        ${upd ? `<div class="setting-row">
+          <div><b>${t('发现新版本', 'Update available')} ${esc(upd.tagName || upd.version || '')}</b> <span class="muted" style="font-size:10px">${t('GitHub Release 官方安装包', 'Official GitHub Release')}</span></div>
+          <button class="btn primary" data-act="openUpdateUrl">${t('查看更新', 'View release')}</button>
+        </div>` : ''}
         <div class="card-head">
           <span class="card-sub" style="user-select:text">${esc(S.dataDirectory)}</span>
           <button class="btn" data-act="quitApp">${t('退出应用', 'Quit')}</button>

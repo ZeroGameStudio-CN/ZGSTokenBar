@@ -9,5 +9,6 @@ pub mod router;
 pub mod scanner;
 pub mod settings;
 pub mod sysmetrics;
+pub mod updates;
 
 pub const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
