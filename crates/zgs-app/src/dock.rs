@@ -41,6 +41,7 @@ const ICON_DEEPSEEK: &[u8] = include_bytes!("../../../assets/icons/deepseek-whal
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockHitZone {
+    CollapseToggle,
     Accounts,
     Overflow,
     Router,
@@ -117,8 +118,16 @@ impl DockRenderer {
     }
 
     pub fn logical_width(model: &DockRenderModel) -> i32 {
+        if model.collapsed {
+            let router_w = if model.router_enabled { 20 } else { 0 };
+            return (24 + router_w + 62).max(96);
+        }
         let rings = model.visible_rings.len() as i32;
-        let overflow_w = if model.hidden_ring_count > 0 { 30 } else { 0 };
+        let overflow_w = if model.hidden_ring_count > 0 || model.show_collapse_overflow {
+            30
+        } else {
+            0
+        };
         let accounts_w = if rings > 0 || overflow_w > 0 {
             rings * 34 + overflow_w + 10
         } else {
@@ -127,7 +136,7 @@ impl DockRenderer {
         let router_w = if model.router_enabled { 46 } else { 0 };
         let sys_w = if model.show_system { 42 } else { 0 };
         let rate_w = 64;
-        (12 + accounts_w + router_w + sys_w + rate_w).max(120)
+        (26 + accounts_w + router_w + sys_w + rate_w).max(132)
     }
 
     pub fn hit_test(&self, logical_x: f32, logical_y: f32) -> Option<DockHitZone> {
@@ -212,16 +221,17 @@ impl DockRenderer {
                     // Transparent corners so UpdateLayeredWindow blends smoothly into Win11 taskbar!
                     rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
 
-                    // Frosted translucent rounded glass pill backdrop
+                    // Frosted translucent rounded glass pill backdrop honoring user backgroundPalette
                     let pill = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F { left: 0.75, top: 1.0, right: lw - 0.75, bottom: lh - 1.0 },
                         radiusX: 9.0,
                         radiusY: 9.0,
                     };
-                    if let Ok(bg) = rt.CreateSolidColorBrush(&rgba(20, 23, 32, 0.90), None) {
+                    let (bg_col, border_col) = palette_colors(&model.palette);
+                    if let Ok(bg) = rt.CreateSolidColorBrush(&bg_col, None) {
                         rt.FillRoundedRectangle(&pill, &bg);
                     }
-                    if let Ok(border) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.14), None) {
+                    if let Ok(border) = rt.CreateSolidColorBrush(&border_col, None) {
                         rt.DrawRoundedRectangle(&pill, &border, 1.0, None);
                     }
                     true
@@ -244,9 +254,109 @@ impl DockRenderer {
 
             let rt = self.rt.as_ref().unwrap();
 
-            let mut x = 8.0f32;
+            let mut x = 6.0f32;
             let cy = lh / 2.0;
 
+            // 0) Compact collapse/expand toggle chevron (« / »)
+            let tog_l = x;
+            let tog_r = tog_l + 16.0;
+            if model.hovered_zone == Some(DockHitZone::CollapseToggle) {
+                let hr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: tog_l, top: 6.0, right: tog_r, bottom: lh - 6.0 },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                if let Ok(hb) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None) {
+                    rt.FillRoundedRectangle(&hr, &hb);
+                }
+            }
+            let chevron: Vec<u16> = (if model.collapsed { "»" } else { "«" }).encode_utf16().collect();
+            if let Ok(tb) = rt.CreateSolidColorBrush(&rgba(168, 178, 196, 0.85), None) {
+                rt.DrawText(
+                    &chevron,
+                    &self.font_badge,
+                    &D2D_RECT_F { left: tog_l, top: 0.0, right: tog_r, bottom: lh },
+                    &tb,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.hit_zones.push(HitRect {
+                zone: DockHitZone::CollapseToggle,
+                left: 0.0,
+                top: 0.0,
+                right: tog_r + 2.0,
+                bottom: lh,
+            });
+            x = tog_r + 3.0;
+
+            if model.collapsed {
+                // Ultra-compact collapsed pill: [»] [Router dot] [live tok/s]
+                if model.router_enabled {
+                    let dot_col = match model.router_state.as_str() {
+                        "running" => rgba(91, 212, 170, 1.0),
+                        "queued" => rgba(96, 165, 250, 1.0),
+                        "idle" => rgba(148, 163, 184, 0.7),
+                        _ => rgba(248, 113, 113, 0.9),
+                    };
+                    if let Ok(b) = rt.CreateSolidColorBrush(&dot_col, None) {
+                        rt.FillEllipse(
+                            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                                point: Vector2 { X: x + 6.0, Y: cy },
+                                radiusX: 4.0,
+                                radiusY: 4.0,
+                            },
+                            &b,
+                        );
+                    }
+                    self.hit_zones.push(HitRect {
+                        zone: DockHitZone::Router,
+                        left: x,
+                        top: 0.0,
+                        right: x + 14.0,
+                        bottom: lh,
+                    });
+                    x += 16.0;
+                }
+                let rate_left = x;
+                let rate_right = (lw - 6.0).max(rate_left + 44.0);
+                let active = model.tok_per_sec.is_some_and(|v| v > 0.05);
+                let rate_txt: Vec<u16> = match model.tok_per_sec {
+                    Some(v) if v >= 100.0 => format!("{:.0}", v).encode_utf16().collect(),
+                    Some(v) if v > 0.0 => format!("{:.1}", v).encode_utf16().collect(),
+                    Some(_) => "0.0".encode_utf16().collect(),
+                    None => "—".encode_utf16().collect(),
+                };
+                let rate_col = if active { rgba(124, 232, 192, 1.0) } else { rgba(162, 172, 190, 0.78) };
+                if let Ok(rb) = rt.CreateSolidColorBrush(&rate_col, None) {
+                    rt.DrawText(
+                        &rate_txt,
+                        &self.font_rate,
+                        &D2D_RECT_F { left: rate_left, top: 3.0, right: rate_right, bottom: cy + 5.0 },
+                        &rb,
+                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                let unit_txt: Vec<u16> = "tok/s".encode_utf16().collect();
+                if let Ok(ub) = rt.CreateSolidColorBrush(&rgba(148, 163, 184, 0.75), None) {
+                    rt.DrawText(
+                        &unit_txt,
+                        &self.font_unit,
+                        &D2D_RECT_F { left: rate_left, top: cy + 3.0, right: rate_right, bottom: lh - 2.0 },
+                        &ub,
+                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                self.hit_zones.push(HitRect {
+                    zone: DockHitZone::Rate,
+                    left: rate_left,
+                    top: 0.0,
+                    right: lw,
+                    bottom: lh,
+                });
+            } else {
             // 1) Account Quota Rings
             let acc_left = x;
             for ring in &model.visible_rings {
@@ -333,8 +443,8 @@ impl DockRenderer {
                 });
             }
 
-            // +N overflow chip
-            if model.hidden_ring_count > 0 {
+            // +N overflow expand OR ‹ collapse chip
+            if model.hidden_ring_count > 0 || model.show_collapse_overflow {
                 let chip_l = x + 1.0;
                 let chip_r = chip_l + 24.0;
                 let chip = D2D1_ROUNDED_RECT {
@@ -342,11 +452,16 @@ impl DockRenderer {
                     radiusX: 5.0,
                     radiusY: 5.0,
                 };
-                if let Ok(fill) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None) {
+                let bg_alpha = if model.hovered_zone == Some(DockHitZone::Overflow) { 0.18 } else { 0.08 };
+                if let Ok(fill) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, bg_alpha), None) {
                     rt.FillRoundedRectangle(&chip, &fill);
                 }
-                let lbl: Vec<u16> = format!("+{}", model.hidden_ring_count).encode_utf16().collect();
-                if let Ok(txt) = rt.CreateSolidColorBrush(&rgba(226, 232, 240, 0.9), None) {
+                let lbl: Vec<u16> = if model.hidden_ring_count > 0 {
+                    format!("+{}", model.hidden_ring_count).encode_utf16().collect()
+                } else {
+                    "‹".encode_utf16().collect()
+                };
+                if let Ok(txt) = rt.CreateSolidColorBrush(&rgba(226, 232, 240, 0.92), None) {
                     rt.DrawText(
                         &lbl,
                         &self.font_badge,
@@ -524,6 +639,7 @@ impl DockRenderer {
                 right: lw,
                 bottom: lh,
             });
+            }
 
             let end_ok = rt.EndDraw(None, None).is_ok();
             if end_ok {
@@ -664,6 +780,16 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
         g: g as f32 / 255.0,
         b: b as f32 / 255.0,
         a,
+    }
+}
+
+fn palette_colors(palette: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+    match palette.trim().to_ascii_lowercase().as_str() {
+        "midnight" => (rgba(15, 20, 34, 0.92), rgba(147, 197, 253, 0.16)),
+        "slate" => (rgba(28, 33, 44, 0.90), rgba(255, 255, 255, 0.15)),
+        "obsidian" => (rgba(10, 11, 14, 0.94), rgba(255, 255, 255, 0.12)),
+        "frost" => (rgba(36, 42, 54, 0.80), rgba(255, 255, 255, 0.22)),
+        _ => (rgba(20, 23, 32, 0.90), rgba(255, 255, 255, 0.14)), // graphite
     }
 }
 

@@ -469,12 +469,12 @@ async fn cmd_mini(args: &[String], opts: &CliOpts) -> i32 {
             unary(&format!("mini overflow {mode}"), "ui.dock.accountDisplay", Some(json!({"openOverflow": open})), opts).await
         }
         "collapse" | "expand" | "toggle" => {
-            let collapsed = match sub.as_str() {
-                "collapse" => true,
-                "expand" => false,
-                _ => true,
+            let params = match sub.as_str() {
+                "collapse" => json!({"collapsed": true, "expectedUiRevision": 0}),
+                "expand" => json!({"collapsed": false, "expectedUiRevision": 0}),
+                _ => json!({"toggle": true, "expectedUiRevision": 0}),
             };
-            unary(&format!("mini {sub}"), "ui.mini.setCollapsed", Some(json!({"collapsed": collapsed, "expectedUiRevision": 0})), opts).await
+            unary(&format!("mini {sub}"), "ui.mini.setCollapsed", Some(params), opts).await
         }
         "move" => {
             let Some(area) = args.get(1) else {

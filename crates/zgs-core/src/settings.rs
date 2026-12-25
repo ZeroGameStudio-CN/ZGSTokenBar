@@ -13,6 +13,10 @@ pub const MODULE_SYSTEM_METRICS: &str = "zgstokenbar.metrics.system";
 pub const MODULE_CLAUDE: &str = "zgstokenbar.provider.claude";
 pub const MODULE_CODEX: &str = "zgstokenbar.provider.codex";
 pub const MODULE_CODEX_LOCAL: &str = "zgstokenbar.usage.codex-local";
+pub const MODULE_ANTIGRAVITY: &str = "zgstokenbar.provider.antigravity-local";
+pub const MODULE_GROK: &str = "zgstokenbar.provider.grok-local";
+pub const MODULE_COPILOT: &str = "zgstokenbar.provider.copilot";
+pub const MODULE_CURSOR: &str = "zgstokenbar.provider.cursor";
 pub const MODULE_ROUTER: &str = "zgstokenbar.monitor.router";
 pub const MODULE_DEEPSEEK: &str = "zgstokenbar.provider.ai-gateway";
 
@@ -26,6 +30,10 @@ pub const ALL_MODULES: &[(&str, &str, bool, bool)] = &[
     (MODULE_CLAUDE, "Claude", true, false),
     (MODULE_CODEX, "Codex", true, false),
     (MODULE_CODEX_LOCAL, "Codex Local Usage", true, false),
+    (MODULE_ANTIGRAVITY, "Antigravity (AGY)", true, false),
+    (MODULE_GROK, "Grok", true, false),
+    (MODULE_COPILOT, "GitHub Copilot", false, false),
+    (MODULE_CURSOR, "Cursor", false, false),
     (MODULE_ROUTER, "Router", false, false),
     (MODULE_DEEPSEEK, "DeepSeek Harness", false, false),
 ];
@@ -119,7 +127,7 @@ pub struct AppSettings {
     pub enabled_providers: Vec<String>,
     #[serde(default = "default_refresh_minutes")]
     pub refresh_minutes: i32,
-    #[serde(default)]
+    #[serde(default, rename = "autoRefreshClaudeOAuth")]
     pub auto_refresh_claude_oauth: bool,
     #[serde(default)]
     pub open_at_login: bool,
@@ -137,6 +145,8 @@ pub struct AppSettings {
     pub embed_in_taskbar: bool,
     #[serde(default)]
     pub enable_ai_gateway_balance: bool,
+    #[serde(default)]
+    pub mini_provider_area_collapsed: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     pub dock_block_order: Vec<String>,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -195,6 +205,7 @@ impl Default for AppSettings {
             enable_animations: true,
             embed_in_taskbar: true,
             enable_ai_gateway_balance: false,
+            mini_provider_area_collapsed: false,
             dock_block_order: DEFAULT_DOCK_BLOCK_ORDER.iter().map(|s| (*s).to_string()).collect(),
             usage_provider_order: Vec::new(),
             usage_breakdown_period: "week".to_string(),
@@ -270,7 +281,9 @@ impl AppSettings {
     }
 
     pub fn normalize(&mut self) {
+        self.extra.remove("autoRefreshClaudeOauth");
         self.refresh_minutes = self.refresh_minutes.clamp(1, 60);
+        self.glass_dock_max_rings = self.glass_dock_max_rings.clamp(1, 12);
         self.usage_breakdown_period = normalize_period(&self.usage_breakdown_period)
             .unwrap_or("week")
             .to_string();
@@ -286,6 +299,44 @@ impl AppSettings {
             .to_string();
         if self.dock_block_order.is_empty() {
             self.dock_block_order = DEFAULT_DOCK_BLOCK_ORDER.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+
+    pub fn is_provider_card_enabled(&self, provider: &str) -> bool {
+        match provider {
+            "codex" => self.is_module_enabled(MODULE_CODEX, true),
+            "claude" => self.is_module_enabled(MODULE_CLAUDE, true),
+            "antigravity" => self.is_module_enabled(MODULE_ANTIGRAVITY, true),
+            "grok" => self.is_module_enabled(MODULE_GROK, true),
+            "copilot" => self.is_module_enabled(MODULE_COPILOT, false),
+            "cursor" => self.is_module_enabled(MODULE_CURSOR, false),
+            "deepseek" => self.is_module_enabled(MODULE_DEEPSEEK, false),
+            _ => true,
+        }
+    }
+
+    /// Check if a dock item is explicitly hidden in `hiddenDockItems` (supports both
+    /// legacy .NET `zgstokenbar.provider.<p>` / `<p>:account:<sha16>` IDs and raw card keys).
+    pub fn is_dock_item_hidden(&self, provider: &str, card_key: &str, dock_id: &str, selector: Option<&str>) -> bool {
+        if self.hidden_dock_items.is_empty() {
+            return false;
+        }
+        let mod_id = provider_module_id(provider);
+        self.hidden_dock_items.iter().any(|h| {
+            h.eq_ignore_ascii_case(mod_id)
+                || h.eq_ignore_ascii_case(provider)
+                || h.eq_ignore_ascii_case(card_key)
+                || h.eq_ignore_ascii_case(dock_id)
+                || selector.is_some_and(|sel| h.eq_ignore_ascii_case(sel))
+                || h.strip_prefix("zgstokenbar.provider.")
+                    .is_some_and(|rest| rest.eq_ignore_ascii_case(provider))
+        })
+    }
+
+    pub fn set_dock_item_hidden(&mut self, item_id: &str, hidden: bool) {
+        self.hidden_dock_items.retain(|h| !h.eq_ignore_ascii_case(item_id));
+        if hidden && !item_id.trim().is_empty() {
+            self.hidden_dock_items.push(item_id.to_string());
         }
     }
 
@@ -389,6 +440,19 @@ impl AppSettings {
             "routerHistoryScope": self.router_history_scope,
             "refreshMinutes": self.refresh_minutes,
         })
+    }
+}
+
+pub fn provider_module_id(provider: &str) -> &'static str {
+    match provider {
+        "codex" => MODULE_CODEX,
+        "claude" => MODULE_CLAUDE,
+        "antigravity" => MODULE_ANTIGRAVITY,
+        "grok" => MODULE_GROK,
+        "copilot" => MODULE_COPILOT,
+        "cursor" => MODULE_CURSOR,
+        "deepseek" => MODULE_DEEPSEEK,
+        _ => "zgstokenbar.provider.other",
     }
 }
 
@@ -507,5 +571,52 @@ pub fn apply_startup_registration(enabled: bool, exe_path: &Path) {
             let _ = RegDeleteValueW(hkey, PCWSTR(name.as_ptr()));
         }
         let _ = RegCloseKey(hkey);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_migration_and_hidden_dock_items() {
+        let raw = r#"{
+            "schemaVersion": 1,
+            "backgroundPalette": "midnight",
+            "antigravityPrimaryGroup": "Gemini Models",
+            "dockRingWindowMode": "7d",
+            "glassDockMaxRings": 8,
+            "glassDockExpanded": true,
+            "miniProviderAreaCollapsed": false,
+            "autoRefreshClaudeOAuth": true,
+            "autoRefreshClaudeOauth": false,
+            "hiddenDockItems": [
+                "zgstokenbar.provider.copilot",
+                "zgstokenbar.provider.grok-local:account:1751cf90c6faf7bf"
+            ],
+            "pluginEnabled": {
+                "zgstokenbar.provider.copilot": false,
+                "zgstokenbar.monitor.router": true
+            }
+        }"#;
+        let mut s: AppSettings = serde_json::from_str(raw).unwrap();
+        s.normalize();
+        assert_eq!(s.background_palette, "midnight");
+        assert_eq!(s.antigravity_primary_group, "Gemini Models");
+        assert_eq!(s.dock_ring_window_mode, "7d");
+        assert_eq!(s.glass_dock_max_rings, 8);
+        assert!(s.glass_dock_expanded);
+        assert!(!s.mini_provider_area_collapsed);
+        assert!(s.auto_refresh_claude_oauth);
+        assert!(!s.extra.contains_key("autoRefreshClaudeOauth"));
+        assert!(!s.is_provider_card_enabled("copilot"));
+        assert!(s.is_dock_item_hidden(
+            "grok",
+            "cockpit:grok:c370b187-aa24-4e6d-9a31-a32992e75d82",
+            "zgstokenbar.provider.grok-local:account:1751cf90c6faf7bf",
+            None
+        ));
+        assert!(s.is_dock_item_hidden("copilot", "cockpit:copilot:abc", "x", None));
+        assert!(!s.is_dock_item_hidden("codex", "codex.1", "zgstokenbar.provider.codex:account:0000", None));
     }
 }

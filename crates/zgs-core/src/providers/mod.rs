@@ -11,10 +11,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::paths::{
-    AppPaths, atomic_write_locked, codex_account_selector, mask_email, stable_card_key,
+    AppPaths, atomic_write_locked, codex_account_selector, mask_email, sha256_hex, stable_card_key,
 };
 use crate::scanner::parse_ts;
-use crate::settings::{AppSettings, MODULE_CLAUDE, MODULE_CODEX, MODULE_DEEPSEEK};
+use crate::settings::{AppSettings, MODULE_CLAUDE, MODULE_CODEX, MODULE_DEEPSEEK, provider_module_id};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviousResetInfo {
+    pub remaining_percent: f64,
+    pub captured_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +32,10 @@ pub struct QuotaWindow {
     pub duration_seconds: i64,
     #[serde(default)]
     pub unlimited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_reset: Option<PreviousResetInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_hint: Option<String>,
 }
 
 impl QuotaWindow {
@@ -56,33 +67,80 @@ pub struct QuotaCard {
 }
 
 impl QuotaCard {
+    /// Canonical Dock item ID matching legacy .NET `hiddenDockItems` (`{module}:account:{sha16}`).
+    pub fn dock_item_id(&self) -> String {
+        let mod_id = provider_module_id(&self.provider);
+        let cockpit_prefix = format!("cockpit:{}:", self.provider);
+        let raw_id: std::borrow::Cow<'_, str> = if let Some(rest) = self.key.strip_prefix(&cockpit_prefix) {
+            std::borrow::Cow::Owned(format!("cockpit:{rest}"))
+        } else if self.key == "grok.local" {
+            std::borrow::Cow::Borrowed("grok")
+        } else if self.key == "antigravity.local" {
+            std::borrow::Cow::Borrowed("antigravity")
+        } else {
+            std::borrow::Cow::Borrowed(self.selector.as_deref().unwrap_or(&self.key))
+        };
+        let h = sha256_hex(raw_id.as_bytes());
+        format!("{mod_id}:account:{}", &h[..16])
+    }
+
     pub fn primary_remaining(&self, window_mode: &str) -> Option<f64> {
+        self.primary_remaining_for(window_mode, "")
+    }
+
+    pub fn primary_remaining_for(&self, window_mode: &str, agy_primary_group: &str) -> Option<f64> {
         if self.windows.is_empty() {
             return None;
         }
-        let pick = match window_mode {
-            "5h" | "short" => self
-                .windows
-                .iter()
-                .find(|w| w.label.contains("5h"))
-                .or_else(|| self.windows.first()),
-            "7d" | "1w" | "long" => self
-                .windows
-                .iter()
-                .find(|w| w.label.contains("7d") || w.label.contains("1w"))
-                .or_else(|| self.windows.last()),
-            _ => {
-                // "smart": pick the lowest remaining window so tightest bottleneck is visible on dock!
-                self.windows
-                    .iter()
-                    .filter(|w| w.remaining_percent().is_some())
-                    .min_by(|a, b| {
-                        a.remaining_percent()
-                            .unwrap_or(100.0)
-                            .total_cmp(&b.remaining_percent().unwrap_or(100.0))
-                    })
-                    .or_else(|| self.windows.first())
+        // Filter Antigravity windows to user's configured primary group (e.g. "Gemini Models" / "Claude/GPT") when matched.
+        let group_token = if self.provider == "antigravity" && !agy_primary_group.trim().is_empty() {
+            let g = agy_primary_group.to_ascii_lowercase();
+            if g.contains("gemini") || g.contains("argon") {
+                Some("gemini")
+            } else if g.contains("claude") || g.contains("gpt") {
+                Some("claude")
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        let pool: Vec<&QuotaWindow> = match group_token {
+            Some(tok) => {
+                let matched: Vec<&QuotaWindow> = self
+                    .windows
+                    .iter()
+                    .filter(|w| w.label.to_ascii_lowercase().contains(tok))
+                    .collect();
+                if matched.is_empty() {
+                    self.windows.iter().collect()
+                } else {
+                    matched
+                }
+            }
+            None => self.windows.iter().collect(),
+        };
+        let pick = match window_mode {
+            "5h" | "short" => pool
+                .iter()
+                .copied()
+                .find(|w| w.label.contains("5h"))
+                .or_else(|| pool.first().copied()),
+            "7d" | "1w" | "long" => pool
+                .iter()
+                .copied()
+                .find(|w| w.label.contains("7d") || w.label.contains("1w"))
+                .or_else(|| pool.last().copied()),
+            _ => pool
+                .iter()
+                .copied()
+                .filter(|w| w.remaining_percent().is_some())
+                .min_by(|a, b| {
+                    a.remaining_percent()
+                        .unwrap_or(100.0)
+                        .total_cmp(&b.remaining_percent().unwrap_or(100.0))
+                })
+                .or_else(|| pool.first().copied()),
         };
         pick.and_then(|w| w.remaining_percent())
     }
@@ -127,11 +185,13 @@ impl QuotaEngine {
             }
         }
         // Merge Cockpit cached accounts (AGY, Grok, Copilot, Cursor).
+        let now = Utc::now();
         let cockpit = accounts::load_cockpit_saved(&self.paths);
-        merge_cockpit_cards(&mut cards, cockpit.as_ref(), Utc::now());
+        merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
+        enrich_cards_with_history_and_pace(&self.paths, &mut cards, now);
         QuotaSnapshot {
             cards,
-            captured_at: Utc::now(),
+            captured_at: now,
             deepseek_balance: None,
         }
     }
@@ -197,7 +257,8 @@ impl QuotaEngine {
             });
         }
 
-        // Persist updated quota cache while preserving existing `codexResetHistory` if present!
+        // Enrich with previousReset history + pace forecasts and persist cache cleanly.
+        enrich_cards_with_history_and_pace(&self.paths, &mut cards, now);
         self.save_quota_cache(&cards, now);
 
         QuotaSnapshot {
@@ -319,6 +380,8 @@ impl QuotaEngine {
                 resets_at: parse_ts(fh.get("resets_at")),
                 duration_seconds: 5 * 3600,
                 unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
             });
         }
         if let Some(sd) = body.get("seven_day") {
@@ -328,6 +391,8 @@ impl QuotaEngine {
                 resets_at: parse_ts(sd.get("resets_at")),
                 duration_seconds: 7 * 86400,
                 unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
             });
         }
         vec![QuotaCard {
@@ -429,6 +494,8 @@ impl QuotaEngine {
                 resets_at,
                 duration_seconds: 7 * 86400,
                 unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
             }],
             balance_text: None,
             captured_at: Some(now),
@@ -684,6 +751,8 @@ fn parse_codex_window(w: &Value) -> Option<QuotaWindow> {
         resets_at,
         duration_seconds: secs,
         unlimited: false,
+        previous_reset: None,
+        pace_hint: None,
     })
 }
 
@@ -738,6 +807,8 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
                         resets_at: resets,
                         duration_seconds: dur,
                         unlimited: w.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false),
+                        previous_reset: None,
+                        pace_hint: None,
                     })
                 })
                 .collect()
@@ -792,8 +863,10 @@ fn merge_cockpit_cards(
                         label: w.label.clone(),
                         used_percent: w.used_percent,
                         resets_at: w.resets_at,
-                        duration_seconds: 0,
+                        duration_seconds: infer_window_duration_secs(&w.label),
                         unlimited: w.unlimited,
+                        previous_reset: None,
+                        pace_hint: None,
                     })
                     .collect()
             } else {
@@ -847,8 +920,10 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
                     label: name.to_string(),
                     used_percent: used,
                     resets_at: parse_ts(m.get("resetTime").or_else(|| m.get("reset_time")).or_else(|| m.get("resetsAt"))),
-                    duration_seconds: 0,
+                    duration_seconds: infer_window_duration_secs(name),
                     unlimited: false,
+                    previous_reset: None,
+                    pace_hint: None,
                 });
             }
         }
@@ -902,6 +977,128 @@ fn find_string_recursive(val: &Value, keys: &[&str]) -> Option<String> {
     }
 }
 
+/// Enrich quota windows with recorded `previousReset` from `quota-cache.json` and cycle pace forecasts,
+/// and sort Codex accounts Pro -> Plus -> Free -> remaining descending.
+fn enrich_cards_with_history_and_pace(paths: &AppPaths, cards: &mut [QuotaCard], now: DateTime<Utc>) {
+    let reset_history: BTreeMap<String, Value> = fs::read_to_string(paths.quota_cache_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
+        .map(|m| m.into_iter().collect())
+        .unwrap_or_default();
+
+    for card in cards.iter_mut() {
+        let sel = card.selector.as_deref().unwrap_or(&card.key);
+        for w in &mut card.windows {
+            if w.duration_seconds <= 0 {
+                w.duration_seconds = infer_window_duration_secs(&w.label);
+            }
+            // Attach previousReset for Codex windows
+            if card.provider == "codex" && w.previous_reset.is_none() {
+                let prefix = format!("{sel}\0{}\0", w.label);
+                let found = reset_history
+                    .iter()
+                    .find(|(k, _)| k.starts_with(&prefix))
+                    .and_then(|(_, v)| v.get("previousReset"));
+                if let Some(pr) = found {
+                    if let (Some(rem), Some(at)) = (
+                        pr.get("remainingPercent").and_then(|v| v.as_f64()),
+                        parse_ts(pr.get("capturedAt")),
+                    ) {
+                        w.previous_reset = Some(PreviousResetInfo {
+                            remaining_percent: rem,
+                            captured_at: at,
+                        });
+                    }
+                }
+            }
+            // Compute cycle pace forecast
+            w.pace_hint = compute_pace_hint(w, now);
+        }
+    }
+
+    // Group Codex Pro -> Plus -> Other -> Free, then highest remaining quota first.
+    cards.sort_by(|a, b| {
+        let prov_ord = |p: &str| match p {
+            "codex" => 0,
+            "claude" => 1,
+            "antigravity" => 2,
+            "grok" => 3,
+            "cursor" => 4,
+            "copilot" => 5,
+            _ => 6,
+        };
+        let tier_ord = |badge: Option<&str>| match badge.unwrap_or("").to_ascii_lowercase().as_str() {
+            s if s.contains("ultra") => 0,
+            s if s.contains("pro") || s.contains("max") => 1,
+            s if s.contains("plus") => 2,
+            s if s.contains("free") => 4,
+            _ => 3,
+        };
+        prov_ord(&a.provider)
+            .cmp(&prov_ord(&b.provider))
+            .then_with(|| tier_ord(a.badge.as_deref()).cmp(&tier_ord(b.badge.as_deref())))
+            .then_with(|| {
+                b.primary_remaining("smart")
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.primary_remaining("smart").unwrap_or(-1.0))
+            })
+            .then_with(|| a.key.cmp(&b.key))
+    });
+}
+
+fn infer_window_duration_secs(label: &str) -> i64 {
+    let l = label.to_ascii_lowercase();
+    if l.contains("5h") {
+        18_000
+    } else if l.contains("7d") || l.contains("1w") {
+        604_800
+    } else if l.contains("30d") {
+        2_592_000
+    } else if l.contains("1d") || l.contains("24h") {
+        86_400
+    } else {
+        0
+    }
+}
+
+fn compute_pace_hint(w: &QuotaWindow, now: DateTime<Utc>) -> Option<String> {
+    if w.unlimited {
+        return None;
+    }
+    let used = w.used_percent?;
+    let resets_at = w.resets_at?;
+    let dur = w.duration_seconds;
+    if dur <= 0 || resets_at <= now {
+        return None;
+    }
+    let rem_secs = (resets_at - now).num_seconds() as f64;
+    let elapsed_secs = (dur as f64 - rem_secs).max(0.0);
+    if used >= 99.5 {
+        return Some("已耗尽 · 等待重置".into());
+    }
+    if used < 1.0 || elapsed_secs < 300.0 {
+        return None;
+    }
+    let burn_per_sec = used / elapsed_secs;
+    let projected_total_used = used + burn_per_sec * rem_secs;
+    if projected_total_used < 100.0 {
+        let left_at_reset = (100.0 - projected_total_used).clamp(0.0, 99.0);
+        Some(format!("按均速重置时余 {:.0}%", left_at_reset))
+    } else {
+        let rem_pct = (100.0 - used).max(0.0);
+        let secs_to_empty = rem_pct / burn_per_sec;
+        let hrs = secs_to_empty / 3600.0;
+        if hrs < 1.0 {
+            Some(format!("按均速约 {:.0}m 耗尽", (secs_to_empty / 60.0).max(1.0)))
+        } else if hrs < 48.0 {
+            Some(format!("按均速约 {:.1}h 耗尽", hrs))
+        } else {
+            Some(format!("按均速约 {:.1}d 耗尽", hrs / 24.0))
+        }
+    }
+}
+
 /// Build per-provider account count summary matching `window inspect --json` `dockAccountCounts`.
 pub fn dock_account_counts(cards: &[QuotaCard]) -> BTreeMap<String, usize> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -918,4 +1115,78 @@ pub fn dock_account_counts(cards: &[QuotaCard]) -> BTreeMap<String, usize> {
         *counts.entry(key.to_string()).or_default() += 1;
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    #[test]
+    fn dock_item_id_matches_legacy_cockpit_grok_hash() {
+        let card = QuotaCard {
+            key: "cockpit:grok:c370b187-aa24-4e6d-9a31-a32992e75d82".into(),
+            provider: "grok".into(),
+            label: "Grok".into(),
+            badge: None,
+            accent: "#38bdf8".into(),
+            active: true,
+            account_hint: None,
+            selector: None,
+            source: "cockpit-cache".into(),
+            windows: Vec::new(),
+            balance_text: None,
+            captured_at: None,
+            error: None,
+        };
+        assert_eq!(
+            card.dock_item_id(),
+            "zgstokenbar.provider.grok-local:account:1751cf90c6faf7bf"
+        );
+    }
+
+    #[test]
+    fn antigravity_primary_group_and_pace_hint() {
+        let now = Utc::now();
+        let card = QuotaCard {
+            key: "cockpit:antigravity:a1".into(),
+            provider: "antigravity".into(),
+            label: "AGY".into(),
+            badge: Some("Google AI Ultra".into()),
+            accent: "#60a5fa".into(),
+            active: true,
+            account_hint: None,
+            selector: None,
+            source: "cockpit-cache".into(),
+            windows: vec![
+                QuotaWindow {
+                    label: "Gemini Pro".into(),
+                    used_percent: Some(20.0),
+                    resets_at: Some(now + ChronoDuration::hours(3)),
+                    duration_seconds: 18_000,
+                    unlimited: false,
+                    previous_reset: None,
+                    pace_hint: None,
+                },
+                QuotaWindow {
+                    label: "Claude / GPT".into(),
+                    used_percent: Some(70.0),
+                    resets_at: Some(now + ChronoDuration::hours(3)),
+                    duration_seconds: 18_000,
+                    unlimited: false,
+                    previous_reset: None,
+                    pace_hint: None,
+                },
+            ],
+            balance_text: None,
+            captured_at: Some(now),
+            error: None,
+        };
+        assert_eq!(card.primary_remaining_for("smart", "Gemini Models"), Some(80.0));
+        assert_eq!(card.primary_remaining_for("smart", "Claude/GPT"), Some(30.0));
+        let hint_ok = compute_pace_hint(&card.windows[0], now).unwrap();
+        assert!(hint_ok.contains("重置时余"), "unexpected hint: {hint_ok}");
+        let hint_deplete = compute_pace_hint(&card.windows[1], now).unwrap();
+        assert!(hint_deplete.contains("耗尽"), "unexpected hint: {hint_deplete}");
+    }
 }

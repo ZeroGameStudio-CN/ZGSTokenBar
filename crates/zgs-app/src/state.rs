@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ use zgs_core::settings::{
 };
 use zgs_core::sysmetrics::{SystemMetricsSampler, SystemMetricsSnapshot};
 
+use crate::dock::DockHitZone;
+
 pub const WM_STATE_UPDATED: u32 = WM_APP + 1;
 pub const WM_UI_COMMAND: u32 = WM_APP + 2;
 
@@ -44,6 +47,10 @@ pub struct DockRingItem {
 
 #[derive(Debug, Clone, Default)]
 pub struct DockRenderModel {
+    pub collapsed: bool,
+    pub show_collapse_overflow: bool,
+    pub palette: String,
+    pub hovered_zone: Option<DockHitZone>,
     pub visible_rings: Vec<DockRingItem>,
     pub hidden_ring_count: usize,
     pub router_enabled: bool,
@@ -82,6 +89,7 @@ pub struct SharedAppState {
     pub system: SystemMetricsSnapshot,
     pub router: RouterOverview,
     pub window: WindowRuntimeSnapshot,
+    pub router_project_key: String,
     pub ui_revision: i64,
     pub config_revision: i64,
     pub pending_commands: Vec<UiCommand>,
@@ -108,6 +116,7 @@ impl SharedAppState {
             system: SystemMetricsSnapshot::default(),
             router: RouterOverview::default(),
             window: WindowRuntimeSnapshot { dpi: 96, ..Default::default() },
+            router_project_key: "all".into(),
             ui_revision: 1,
             config_revision: 1,
             pending_commands: Vec::new(),
@@ -115,12 +124,29 @@ impl SharedAppState {
     }
 
     pub fn dock_model(&self) -> DockRenderModel {
+        self.dock_model_with_hover(None)
+    }
+
+    pub fn dock_model_with_hover(&self, hovered_zone: Option<DockHitZone>) -> DockRenderModel {
         let max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
+        let collapsed_cap = max_rings.min(4);
         let codex_tiers = self.settings.visible_tiers("codex");
         let agy_tiers = self.settings.visible_tiers("antigravity");
 
-        let mut all_rings = Vec::new();
+        let mut eligible = Vec::new();
         for card in &self.quota.cards {
+            if !self.settings.is_provider_card_enabled(&card.provider) {
+                continue;
+            }
+            let dock_id = card.dock_item_id();
+            if self.settings.is_dock_item_hidden(
+                &card.provider,
+                &card.key,
+                &dock_id,
+                card.selector.as_deref(),
+            ) {
+                continue;
+            }
             if let Some(badge) = &card.badge {
                 let tier = normalize_tier_name(badge);
                 if card.provider == "codex" && !codex_tiers.iter().any(|t| t == tier) {
@@ -136,21 +162,55 @@ impl SharedAppState {
                 .get(&card.provider)
                 .map(|s| s.as_str())
                 .unwrap_or(&self.settings.dock_ring_window_mode);
-            let rem = card.primary_remaining(mode);
+            let rem = card.primary_remaining_for(mode, &self.settings.antigravity_primary_group);
             if rem.is_some() || card.active {
-                all_rings.push(DockRingItem {
-                    provider: card.provider.clone(),
-                    accent: card.accent.clone(),
-                    remaining_percent: rem,
-                });
+                let has_usage_or_alert = rem.is_some_and(|r| r < 99.5) || card.error.is_some();
+                eligible.push((
+                    DockRingItem {
+                        provider: card.provider.clone(),
+                        accent: card.accent.clone(),
+                        remaining_percent: rem,
+                    },
+                    has_usage_or_alert,
+                ));
             }
         }
-        let hidden = all_rings.len().saturating_sub(max_rings);
-        all_rings.truncate(max_rings);
+
+        let total_eligible = eligible.len();
+        let (visible_rings, hidden_ring_count, show_collapse_overflow) =
+            if !self.settings.use_taskbar_rings {
+                (Vec::new(), 0, false)
+            } else if self.settings.glass_dock_expanded {
+                let mut vis: Vec<DockRingItem> = eligible.into_iter().map(|(item, _)| item).collect();
+                let hidden = vis.len().saturating_sub(max_rings);
+                vis.truncate(max_rings);
+                let show_collapse = hidden == 0 && total_eligible > 1;
+                (vis, hidden, show_collapse)
+            } else {
+                // Collapsed smart row: keep accounts with active usage/warning up to min(4, max_rings);
+                // collapse healthy 100%-idle or extra accounts into the +N chip!
+                let mut primary = Vec::new();
+                let mut overflow = Vec::new();
+                for (item, important) in eligible {
+                    if important && primary.len() < collapsed_cap {
+                        primary.push(item);
+                    } else {
+                        overflow.push(item);
+                    }
+                }
+                if primary.is_empty() && !overflow.is_empty() {
+                    primary.push(overflow.remove(0));
+                }
+                (primary, overflow.len(), false)
+            };
 
         DockRenderModel {
-            visible_rings: all_rings,
-            hidden_ring_count: hidden,
+            collapsed: self.settings.mini_provider_area_collapsed,
+            show_collapse_overflow,
+            palette: self.settings.background_palette.clone(),
+            hovered_zone,
+            visible_rings,
+            hidden_ring_count,
             router_enabled: self.settings.is_module_enabled(MODULE_ROUTER, false),
             router_state: if self.router.available {
                 self.router.state.clone()
@@ -167,19 +227,95 @@ impl SharedAppState {
     }
 
     pub fn webview_payload(&self, view: &str, pinned: bool) -> String {
+        // Compute Model x Effort speed summary from completed recent turns.
+        let mut model_groups: BTreeMap<(String, String), (usize, f64, f64, f64, usize)> = BTreeMap::new();
+        for t in &self.turns {
+            if !t.completed || t.output_tokens <= 0 {
+                continue;
+            }
+            let Some(m) = t.model.as_deref().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let eff = t.effort.clone().unwrap_or_default();
+            let entry = model_groups
+                .entry((m.to_string(), eff))
+                .or_insert((0, 0.0, 0.0, 0.0, 0));
+            if let Some(llm) = t.last_response_tok_s.filter(|v| v.is_finite() && *v > 0.0) {
+                entry.0 += 1;
+                entry.1 += llm;
+                if llm > entry.2 {
+                    entry.2 = llm;
+                }
+            }
+            if let Some(avg) = t.turn_avg_tok_s.filter(|v| v.is_finite() && *v > 0.0) {
+                entry.3 += avg;
+                entry.4 += 1;
+            }
+        }
+        let mut model_speeds: Vec<Value> = model_groups
+            .into_iter()
+            .filter(|(_, (cnt, _, _, _, tcnt))| *cnt > 0 || *tcnt > 0)
+            .map(|((model, effort), (cnt, sum_llm, max_llm, sum_turn, tcnt))| {
+                json!({
+                    "model": model,
+                    "effort": effort,
+                    "samples": cnt.max(tcnt),
+                    "avgLlmTokS": if cnt > 0 { Some(sum_llm / cnt as f64) } else { None },
+                    "maxLlmTokS": if cnt > 0 { Some(max_llm) } else { None },
+                    "avgTurnTokS": if tcnt > 0 { Some(sum_turn / tcnt as f64) } else { None },
+                })
+            })
+            .collect();
+        model_speeds.sort_by(|a, b| {
+            b["samples"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["samples"].as_u64().unwrap_or(0))
+        });
+        model_speeds.truncate(12);
+
+        // Per-card dock IDs & hidden status so Quota/Settings UI can toggle any account ring.
+        let card_meta: BTreeMap<String, Value> = self
+            .quota
+            .cards
+            .iter()
+            .map(|c| {
+                let did = c.dock_item_id();
+                let hidden = self.settings.is_dock_item_hidden(
+                    &c.provider,
+                    &c.key,
+                    &did,
+                    c.selector.as_deref(),
+                );
+                (c.key.clone(), json!({ "dockId": did, "hidden": hidden }))
+            })
+            .collect();
+
+        // Codex imported/Cockpit roster for Settings -> Modules & Accounts.
+        let codex_roster = manage_codex_accounts(&self.paths, "list", &[], &[], false, 0, false)
+            .ok()
+            .map(|r| json!(r.accounts))
+            .unwrap_or_else(|| json!([]));
+
         let val = json!({
             "version": PRODUCT_VERSION,
             "dataDirectory": self.paths.data_dir,
             "view": view,
             "pinned": pinned,
             "settings": self.settings,
+            "codexVisibleTiers": self.settings.visible_tiers("codex"),
+            "agyVisibleTiers": self.settings.visible_tiers("antigravity"),
             "modules": self.settings.list_modules(),
+            "cardMeta": card_meta,
+            "codexAccounts": codex_roster,
+            "modelSpeeds": model_speeds,
             "liveRate": self.live_rate,
             "tokens": self.tokens,
             "turns": self.turns,
             "quota": self.quota,
             "system": self.system,
             "router": self.router,
+            "routerProjectKey": self.router_project_key,
         });
         serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())
     }
@@ -233,7 +369,7 @@ impl SharedAppState {
             displayed_token_total: self.tokens.all_time_total,
             settings_visible: self.window.panel_visible && self.window.panel_view == "settings",
             router_visible: self.window.panel_visible && self.window.panel_view == "router",
-            router_project_key: "all".into(),
+            router_project_key: self.router_project_key.clone(),
             displayed_router_queued_count: self.router.available.then_some(self.router.queued_count),
             displayed_router_state: Some(self.router.state.clone()),
             visible_codex_account_count: visible_codex,
@@ -453,7 +589,7 @@ async fn handle_ipc_request(
             ApiResponseEnvelope::ok(
                 rid,
                 json!({
-                    "collapsed": false,
+                    "collapsed": s.settings.mini_provider_area_collapsed,
                     "taskbarDocked": s.settings.taskbar_docked,
                     "bounds": s.window.bounds,
                     "anchor": "left",
@@ -462,6 +598,23 @@ async fn handle_ipc_request(
                     "dockBlocks": s.settings.dock_block_order.iter().map(|b| json!({"blockId": b, "bounds": s.window.bounds})).collect::<Vec<_>>(),
                 }),
             )
+        }
+        "ui.mini.setCollapsed" => {
+            let toggle = params.get("toggle").and_then(|v| v.as_bool()).unwrap_or(false);
+            let collapsed = {
+                let mut s = state.write().unwrap();
+                let next = if toggle {
+                    !s.settings.mini_provider_area_collapsed
+                } else {
+                    params.get("collapsed").and_then(|v| v.as_bool()).unwrap_or(false)
+                };
+                s.settings.mini_provider_area_collapsed = next;
+                let _ = s.settings.save(&s.paths);
+                s.ui_revision += 1;
+                next
+            };
+            push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
+            ApiResponseEnvelope::ok(rid, json!({ "collapsed": collapsed }))
         }
         "ui.dock.accountDisplay" => {
             let provider = params.get("provider").and_then(|v| v.as_str()).unwrap_or("codex");
@@ -474,19 +627,14 @@ async fn handle_ipc_request(
             if let Some(open) = params.get("openOverflow").and_then(|v| v.as_bool()) {
                 s.settings.glass_dock_expanded = open;
                 let _ = s.settings.save(&s.paths);
-                if open {
-                    s.pending_commands.push(UiCommand::OpenPanel { view: "quota".into(), pin: true });
-                    notify_main(main_hwnd, WM_UI_COMMAND);
-                } else {
-                    s.pending_commands.push(UiCommand::HidePanel);
-                    notify_main(main_hwnd, WM_UI_COMMAND);
-                }
+                s.pending_commands.push(UiCommand::SyncPlacement);
+                notify_main(main_hwnd, WM_UI_COMMAND);
             }
             let model = s.dock_model();
             let resp = json!({
                 "provider": provider,
                 "visibleTiers": s.settings.visible_tiers(provider),
-                "overflowMode": if s.settings.glass_dock_expanded { "expanded" } else { "collapsed" },
+                "overflowMode": if s.settings.glass_dock_expanded { "inline-expanded" } else { "collapsed" },
                 "hiddenWhenCollapsed": model.hidden_ring_count,
             });
             drop(s);
@@ -495,6 +643,11 @@ async fn handle_ipc_request(
         }
         "ui.router.setVisible" => {
             let visible = params.get("visible").and_then(|v| v.as_bool()).unwrap_or(true);
+            if let Some(pk) = params.get("projectKey").and_then(|v| v.as_str()) {
+                if let Ok(mut s) = state.write() {
+                    s.router_project_key = if pk.trim().is_empty() { "all".into() } else { pk.to_string() };
+                }
+            }
             if visible {
                 push_ui_command(&state, main_hwnd, UiCommand::OpenPanel { view: "router".into(), pin: true });
             } else {
@@ -597,16 +750,64 @@ pub fn handle_webview_message(
             let paths = state.read().unwrap().paths.clone();
             let st2 = state.clone();
             rt.spawn(async move {
-                if sync_cockpit_accounts(&paths).await.is_ok() {
-                    let settings = st2.read().unwrap().settings.clone();
+                let _ = sync_cockpit_accounts(&paths).await;
+                let _ = manage_codex_accounts(&paths, "sync", &[], &[], true, 0, true);
+                let settings = st2.read().unwrap().settings.clone();
+                let engine = QuotaEngine::new(paths);
+                let snap = engine.refresh_all(&settings).await;
+                if let Ok(mut s) = st2.write() {
+                    s.quota = snap;
+                }
+                notify_main(main_hwnd, WM_STATE_UPDATED);
+            });
+        }
+        "removeCodexAccount" => {
+            if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                let paths = state.read().unwrap().paths.clone();
+                let _ = manage_codex_accounts(&paths, "remove", &[], &[id.to_string()], false, 0, true);
+                let settings = state.read().unwrap().settings.clone();
+                let st2 = state.clone();
+                rt.spawn(async move {
                     let engine = QuotaEngine::new(paths);
                     let snap = engine.refresh_all(&settings).await;
                     if let Ok(mut s) = st2.write() {
                         s.quota = snap;
                     }
                     notify_main(main_hwnd, WM_STATE_UPDATED);
-                }
-            });
+                });
+            }
+        }
+        "toggleHideCard" => {
+            if let (Some(dock_id), Some(hidden)) = (
+                v.get("dockId").and_then(|x| x.as_str()),
+                v.get("hidden").and_then(|x| x.as_bool()),
+            ) {
+                let mut s = state.write().unwrap();
+                s.settings.set_dock_item_hidden(dock_id, hidden);
+                let _ = s.settings.save(&s.paths);
+                notify_main(main_hwnd, WM_STATE_UPDATED);
+                return Some(UiCommand::SyncPlacement);
+            }
+        }
+        "clearHiddenItems" => {
+            let mut s = state.write().unwrap();
+            s.settings.hidden_dock_items.clear();
+            let _ = s.settings.save(&s.paths);
+            notify_main(main_hwnd, WM_STATE_UPDATED);
+            return Some(UiCommand::SyncPlacement);
+        }
+        "setTiers" => {
+            if let (Some(prov), Some(arr)) = (
+                v.get("provider").and_then(|x| x.as_str()),
+                v.get("tiers").and_then(|x| x.as_array()),
+            ) {
+                let tiers: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+                let mut s = state.write().unwrap();
+                s.settings.set_visible_tiers(prov, tiers);
+                let _ = s.settings.save(&s.paths);
+                notify_main(main_hwnd, WM_STATE_UPDATED);
+                return Some(UiCommand::SyncPlacement);
+            }
         }
         "setModule" => {
             if let (Some(id), Some(en)) = (
@@ -641,6 +842,11 @@ pub fn handle_webview_message(
                         s.settings.usage_board_light_theme = b;
                     }
                 }
+                "routerHistoryScope" => {
+                    if let Some(x) = val.as_str() {
+                        s.settings.router_history_scope = x.to_string();
+                    }
+                }
                 "locale" => {
                     if let Some(x) = val.as_str() {
                         s.settings.locale = x.to_string();
@@ -649,6 +855,58 @@ pub fn handle_webview_message(
                 "refreshMinutes" => {
                     if let Some(n) = val.as_i64() {
                         s.settings.refresh_minutes = (n as i32).clamp(1, 60);
+                    }
+                }
+                "glassDockMaxRings" => {
+                    if let Some(n) = val.as_i64() {
+                        s.settings.glass_dock_max_rings = (n as i32).clamp(1, 12);
+                        placement_changed = true;
+                    }
+                }
+                "glassDockExpanded" => {
+                    if let Some(b) = val.as_bool() {
+                        s.settings.glass_dock_expanded = b;
+                        placement_changed = true;
+                    }
+                }
+                "miniProviderAreaCollapsed" => {
+                    if let Some(b) = val.as_bool() {
+                        s.settings.mini_provider_area_collapsed = b;
+                        placement_changed = true;
+                    }
+                }
+                "useTaskbarRings" => {
+                    if let Some(b) = val.as_bool() {
+                        s.settings.use_taskbar_rings = b;
+                        placement_changed = true;
+                    }
+                }
+                "enableAlerts" => {
+                    if let Some(b) = val.as_bool() {
+                        s.settings.enable_alerts = b;
+                    }
+                }
+                "enableAnimations" => {
+                    if let Some(b) = val.as_bool() {
+                        s.settings.enable_animations = b;
+                    }
+                }
+                "backgroundPalette" => {
+                    if let Some(x) = val.as_str() {
+                        s.settings.background_palette = x.to_string();
+                        placement_changed = true;
+                    }
+                }
+                "antigravityPrimaryGroup" => {
+                    if let Some(x) = val.as_str() {
+                        s.settings.antigravity_primary_group = x.to_string();
+                        placement_changed = true;
+                    }
+                }
+                "taskbarDocked" => {
+                    if let Some(b) = val.as_bool() {
+                        s.settings.taskbar_docked = b;
+                        placement_changed = true;
                     }
                 }
                 "embedInTaskbar" => {
@@ -670,6 +928,7 @@ pub fn handle_webview_message(
                 "dockRingWindowMode" => {
                     if let Some(x) = val.as_str() {
                         s.settings.dock_ring_window_mode = x.to_string();
+                        placement_changed = true;
                     }
                 }
                 _ => {}

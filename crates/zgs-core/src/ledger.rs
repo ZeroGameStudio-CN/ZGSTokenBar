@@ -203,6 +203,12 @@ pub struct UnifiedTokenSummary {
     pub today_total: i64,
     pub day_average_84d: i64,
     pub week_average_12w: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub today_usd_estimate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yesterday_usd_estimate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_30d_usd_estimate: Option<f64>,
     /// Breakdowns keyed by "today", "week", "30d", "all".
     pub periods: BTreeMap<String, Vec<ProviderTokenShare>>,
     /// 84-day (12-week) calendar series ending today.
@@ -567,10 +573,17 @@ fn build_summary_from(
     ext_state: Option<&ExternalProviderLedgerState>,
 ) -> UnifiedTokenSummary {
         let today = Local::now().date_naive();
+        let yesterday = today - Duration::days(1);
         let today_str = today.format("%Y-%m-%d").to_string();
         let week_start = today - Duration::days(6);
         let month_start = today - Duration::days(29);
         let heat_start = today - Duration::days(83);
+        let mut usd_today = 0.0f64;
+        let mut usd_yesterday = 0.0f64;
+        let mut usd_30d = 0.0f64;
+        let mut any_priced_today = false;
+        let mut any_priced_yesterday = false;
+        let mut any_priced_30d = false;
 
         // Per-provider daily totals & cache counters
         let mut by_prov_day: HashMap<String, BTreeMap<NaiveDate, i64>> = HashMap::new();
@@ -627,6 +640,19 @@ fn build_summary_from(
                                 c.input = c.input.saturating_add(d.input_tokens);
                                 c.cached_read = c.cached_read.saturating_add(d.cached_input_tokens);
                                 c.cache_write = c.cache_write.saturating_add(d.cache_write_input_tokens);
+                            }
+                            if let Some(cost) = estimate_model_usd(d) {
+                                if nd == today {
+                                    usd_today += cost;
+                                    any_priced_today = true;
+                                } else if nd == yesterday {
+                                    usd_yesterday += cost;
+                                    any_priced_yesterday = true;
+                                }
+                                if nd >= month_start && nd <= today {
+                                    usd_30d += cost;
+                                    any_priced_30d = true;
+                                }
                             }
                         }
                     }
@@ -802,9 +828,45 @@ fn build_summary_from(
             today_total,
             day_average_84d: heat_sum / 84,
             week_average_12w: heat_sum / 12,
+            today_usd_estimate: any_priced_today.then_some(usd_today),
+            yesterday_usd_estimate: any_priced_yesterday.then_some(usd_yesterday),
+            last_30d_usd_estimate: any_priced_30d.then_some(usd_30d),
             periods,
             heatmap_84d: heatmap,
         }
+}
+
+/// API-equivalent USD estimate from dated official per-MTok prices (input, cached_input, output).
+fn estimate_model_usd(d: &CodexDailyModelUsage) -> Option<f64> {
+    let m = d.model.as_deref()?.to_ascii_lowercase();
+    let (in_p, cache_p, out_p): (f64, f64, f64) = if m.contains("astra") || m.contains("gpt-6") {
+        if m.contains("luna") || m.contains("mini") {
+            (0.40, 0.04, 1.60)
+        } else if m.contains("sol") {
+            (1.50, 0.15, 10.0)
+        } else {
+            (2.50, 0.25, 15.0)
+        }
+    } else if m.contains("gpt-5") || m.contains("codex") {
+        if m.contains("mini") || m.contains("nano") {
+            (0.25, 0.025, 2.00)
+        } else {
+            (1.25, 0.125, 10.0)
+        }
+    } else if m.contains("o3") || m.contains("o4") {
+        (2.00, 0.50, 8.00)
+    } else {
+        return None;
+    };
+    let mult = match d.pricing_tier.to_ascii_lowercase().as_str() {
+        "fast" | "priority" => 2.0,
+        "flex" | "batch" => 0.5,
+        _ => 1.0,
+    };
+    let uncached = d.input_tokens.saturating_sub(d.cached_input_tokens).max(0) as f64;
+    let cached = d.cached_input_tokens.max(0) as f64;
+    let out = d.output_tokens.max(0) as f64;
+    Some(((uncached * in_p + cached * cache_p + out * out_p) / 1_000_000.0) * mult)
 }
 
 fn scan_codex_file_totals(

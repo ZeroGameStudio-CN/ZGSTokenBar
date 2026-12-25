@@ -84,12 +84,11 @@ pub fn window_dpi(hwnd: HWND) -> u32 {
     }
 }
 
-/// Compute ideal clear slot inside the primary taskbar (left of the centered Win11 app icons
-/// or left of the system tray `TrayNotifyWnd`), returning physical screen bounds + taskbar DPI.
 pub fn compute_dock_placement(
     logical_width: i32,
     logical_height: i32,
     want_embed: bool,
+    custom_x: Option<i32>,
 ) -> Option<(HWND, UiBounds, u32, bool)> {
     let tray = find_primary_taskbar()?;
     let dpi = window_dpi(tray);
@@ -107,7 +106,7 @@ pub fn compute_dock_placement(
     let phys_h = (((logical_height as f32) * scale).round() as i32).min(tb_h - 4).max(24);
     let y = tb_rect.top + (tb_h - phys_h) / 2;
 
-    // Locate TrayNotifyWnd (right system tray) and ReBarWindow32 / MSTaskSwWClass if present.
+    // Locate TrayNotifyWnd (right system tray)
     let tray_notify_cls = wide("TrayNotifyWnd");
     let notify_rect = unsafe {
         FindWindowExW(Some(tray), None, PCWSTR(tray_notify_cls.as_ptr()), None)
@@ -118,39 +117,76 @@ pub fn compute_dock_placement(
             })
     };
 
-    // Place cleanly at the left edge of the primary taskbar (Windows 11 centered taskbar clear zone)
-    // when wide enough, otherwise snug left of TrayNotifyWnd.
     let margin = (6.0 * scale).round() as i32;
     let max_right = notify_rect
         .map(|r| r.left - margin)
         .unwrap_or(tb_rect.right - margin);
-    let x = if tb_w >= phys_w * 3 {
-        tb_rect.left + margin
-    } else {
-        (max_right - phys_w).max(tb_rect.left + margin)
+    let clamped_w = phys_w.min((max_right - tb_rect.left - margin).max(96));
+    let min_x = tb_rect.left + margin;
+    let max_x = (max_right - clamped_w).max(min_x);
+    let x = match custom_x {
+        Some(cx) => cx.clamp(min_x, max_x),
+        None => {
+            if tb_w >= clamped_w * 3 {
+                min_x
+            } else {
+                max_x
+            }
+        }
     };
 
     let bounds = UiBounds {
         x,
         y,
-        width: phys_w.min((max_right - tb_rect.left - margin).max(120)),
+        width: clamped_w,
         height: phys_h,
     };
     let can_embed = want_embed && !is_remote_session() && is_taskbar_responsive(tray);
     Some((tray, bounds, dpi, can_embed))
 }
 
-/// Synchronize dock window parenting & bounds into `Shell_TrayWnd` (or top-level overlay on RDP/fallback).
+/// Synchronize dock window parenting & bounds into `Shell_TrayWnd` (or floating desktop overlay).
 pub fn sync_dock_window(
     dock_hwnd: HWND,
     state: &mut TaskbarHostState,
     logical_width: i32,
     logical_height: i32,
+    taskbar_docked: bool,
     want_embed: bool,
+    window_x: Option<i32>,
+    window_y: Option<i32>,
 ) {
     state.remote_session = is_remote_session();
+    if !taskbar_docked {
+        let dpi = find_primary_taskbar().map(window_dpi).unwrap_or(state.dpi.max(96));
+        state.dpi = dpi;
+        let scale = dpi as f32 / 96.0;
+        let phys_w = ((logical_width as f32) * scale).round() as i32;
+        let phys_h = ((logical_height as f32) * scale).round() as i32;
+        let bounds = UiBounds {
+            x: window_x.unwrap_or(120),
+            y: window_y.unwrap_or(120),
+            width: phys_w,
+            height: phys_h,
+        };
+        if state.embedded {
+            detach_child(dock_hwnd, state);
+        }
+        state.embedded = false;
+        state.status = "floating".into();
+        if state.last_bounds.x != bounds.x
+            || state.last_bounds.y != bounds.y
+            || state.last_bounds.width != bounds.width
+            || state.last_bounds.height != bounds.height
+        {
+            place_topmost(dock_hwnd, bounds);
+        }
+        state.last_bounds = bounds;
+        return;
+    }
+
     let Some((tray, bounds, dpi, can_embed)) =
-        compute_dock_placement(logical_width, logical_height, want_embed)
+        compute_dock_placement(logical_width, logical_height, want_embed, window_x)
     else {
         state.status = "taskbar-unavailable".into();
         return;
@@ -301,4 +337,8 @@ pub fn get_window_screen_bounds(hwnd: HWND) -> UiBounds {
         }
     }
     UiBounds::default()
+}
+
+pub fn taskbar_screen_rect() -> Option<UiBounds> {
+    find_primary_taskbar().map(get_window_screen_bounds)
 }

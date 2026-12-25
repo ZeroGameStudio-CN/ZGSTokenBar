@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, HWND_TOPMOST, PostMessageW, SW_HIDE, SW_SHOW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WM_APP,
+    GetClientRect, GetWindowRect, HWND_TOPMOST, PostMessageW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SetForegroundWindow, SetWindowPos, ShowWindow, WM_APP,
 };
 use windows::core::{HSTRING, PCWSTR};
 use zgs_core::ipc::UiBounds;
@@ -108,7 +108,33 @@ impl WebPanelHost {
         std::mem::take(&mut *self.pending_messages.borrow_mut())
     }
 
-    pub fn show(&self, view: &str, anchor: UiBounds, dpi: u32, payload_json: String, pin: bool) {
+    pub fn screen_bounds(&self) -> Option<UiBounds> {
+        if !self.is_visible() {
+            return None;
+        }
+        let mut r = RECT::default();
+        unsafe {
+            if GetWindowRect(self.hwnd, &mut r).is_ok() {
+                return Some(UiBounds {
+                    x: r.left,
+                    y: r.top,
+                    width: r.right - r.left,
+                    height: r.bottom - r.top,
+                });
+            }
+        }
+        None
+    }
+
+    pub fn show(
+        &self,
+        view: &str,
+        anchor: UiBounds,
+        dpi: u32,
+        payload_json: String,
+        pin: bool,
+        activate: bool,
+    ) {
         {
             let mut inner = self.inner.borrow_mut();
             inner.active_view = view.to_string();
@@ -122,9 +148,9 @@ impl WebPanelHost {
 
         let (logical_w, logical_h) = match view {
             "router" => (780, 560),
-            "settings" => (600, 540),
-            "quota" => (660, 500),
-            _ => (760, 560),
+            "settings" => (640, 560),
+            "quota" => (680, 520),
+            _ => (780, 580),
         };
         let scale = (dpi as f32 / 96.0).max(1.0);
         let desired_w = (logical_w as f32 * scale).round() as i32;
@@ -139,10 +165,12 @@ impl WebPanelHost {
                 y,
                 w,
                 h,
-                Default::default(),
+                if activate { Default::default() } else { SWP_NOACTIVATE },
             );
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.hwnd);
+            let _ = ShowWindow(self.hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            if activate {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
         }
         self.resize_controller();
         self.ensure_initialized();
