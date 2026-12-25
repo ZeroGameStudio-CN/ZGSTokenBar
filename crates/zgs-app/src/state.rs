@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
 use serde_json::{Value, json};
@@ -24,7 +24,7 @@ use zgs_core::providers::strategy::{
 };
 use zgs_core::providers::{QuotaEngine, QuotaSnapshot, QuotaWindow, dock_account_counts};
 use zgs_core::rate::LiveOutputRate;
-use zgs_core::router::{RouterClient, RouterOverview};
+use zgs_core::router::{RouterClient, RouterDayBucket, RouterOverview};
 use zgs_core::scanner::{ConversationTurn, UnifiedConversationScanner};
 use zgs_core::settings::{
     AppSettings, MODULE_ROUTER, MODULE_SYSTEM_METRICS, apply_startup_registration,
@@ -188,6 +188,8 @@ pub struct SharedAppState {
     pub system: SystemMetricsSnapshot,
     pub router: RouterOverview,
     pub router_project_key: String,
+    pub router_slot_id: String,
+    pub router_scoped_days: Vec<RouterDayBucket>,
     pub router_history_mode: bool,
     pub router_details_mode: bool,
     pub router_history_items: Vec<Value>,
@@ -238,6 +240,8 @@ impl SharedAppState {
             system: SystemMetricsSnapshot::default(),
             router: RouterOverview::default(),
             router_project_key: "all".into(),
+            router_slot_id: String::new(),
+            router_scoped_days: Vec::new(),
             router_history_mode: false,
             router_details_mode: false,
             router_history_items: Vec::new(),
@@ -593,13 +597,17 @@ impl SharedAppState {
         }
         if need_router && self.revs.router != sent.router {
             sent.router = self.revs.router;
+            let today_date = Local::now().format("%Y-%m-%d").to_string();
             parts.insert(
                 "router".into(),
                 json!({
                     "rev": self.revs.router,
                     "value": {
                         "router": self.router,
+                        "todayDate": today_date,
                         "projectKey": self.router_project_key,
+                        "slotId": self.router_slot_id,
+                        "scopedDays": self.router_scoped_days,
                         "historyMode": self.router_history_mode,
                         "detailsMode": self.router_details_mode,
                         "historyItems": self.router_history_items,
@@ -989,13 +997,14 @@ pub fn trigger_quota_refresh(
     });
 }
 
-/// On-demand async Router history fetch with sequence cancellation (never stalls 2s overview loop!).
+/// On-demand async Router history & scoped occupation fetch with sequence cancellation
+/// (never stalls 2s overview loop!).
 pub fn trigger_router_history_fetch(
     state: Arc<RwLock<SharedAppState>>,
     main_hwnd: isize,
     rt: &tokio::runtime::Handle,
 ) {
-    let (coords, scope, project_key) = {
+    let (coords, scope, project_key, slot_id, projects, supports_verify) = {
         let mut s = state.write().unwrap();
         s.router_history_loading = true;
         s.revs.router += 1;
@@ -1003,6 +1012,9 @@ pub fn trigger_router_history_fetch(
             s.coords.clone(),
             s.settings.router_history_scope.clone(),
             s.router_project_key.clone(),
+            s.router_slot_id.clone(),
+            s.router.projects.clone(),
+            s.router.verify_overview.is_some(),
         )
     };
     let seq = coords.router_hist_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1013,35 +1025,28 @@ pub fn trigger_router_history_fetch(
         let day = if scope == "today" {
             Local::now().format("%Y-%m-%d").to_string()
         } else {
-            String::new()
+            "all".to_string()
         };
-        let res = if project_key != "all" {
-            client.read_project_history(&project_key, &day, "", 0, 100).await
-        } else {
-            client
-                .read_verify_history(&scope, &day, "", 0, 100)
-                .await
-        };
+        let slot_opt = (!slot_id.trim().is_empty()).then_some(slot_id.as_str());
+        let (items, total, merged_days) = client
+            .fetch_scoped_history(&projects, supports_verify, &project_key, slot_opt, &day, 80)
+            .await;
         if coords.router_hist_seq.load(Ordering::Acquire) != seq {
             return; // superseded by newer query!
         }
         if let Ok(mut s) = state.write() {
             s.router_history_loading = false;
-            if let Ok(val) = res {
-                let items = val
-                    .get("items")
-                    .or_else(|| val.get("records"))
-                    .or_else(|| val.get("recent"))
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let total = val
-                    .get("total")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as usize)
-                    .unwrap_or(items.len());
-                s.router_history_items = items;
-                s.router_history_total = total;
+            s.router_history_items = items;
+            s.router_history_total = total;
+            let is_filtered =
+                !s.router_slot_id.trim().is_empty() || s.router_project_key != "all";
+            if is_filtered {
+                s.router_scoped_days = merged_days;
+            } else {
+                s.router_scoped_days.clear();
+                if !merged_days.is_empty() {
+                    s.router.history_days = merged_days;
+                }
             }
             s.revs.router += 1;
         }
@@ -1142,11 +1147,15 @@ pub fn spawn_background_runtime(
         }
     });
 
-    // 3) Router monitor loop (every 2s when enabled; clears stale state when disabled)
+    // 3) Router monitor loop (every 2s when enabled; caches daily occupied-time buckets by revision)
     let router_state = state.clone();
+    let rt_router = rt.handle().clone();
     rt.spawn(async move {
         let client = RouterClient::default();
         let mut was_enabled = false;
+        let mut cached_days: Vec<RouterDayBucket> = Vec::new();
+        let mut last_hist_sig = String::new();
+        let mut last_days_at: Option<Instant> = None;
         loop {
             let enabled = router_state
                 .read()
@@ -1155,16 +1164,66 @@ pub fn spawn_background_runtime(
                 .is_module_enabled(MODULE_ROUTER, false);
             if enabled {
                 was_enabled = true;
-                let ov = client.poll_overview().await;
-                if let Ok(mut s) = router_state.write() {
+                let mut ov = client.poll_overview().await;
+                let mut hist_changed = false;
+                if ov.available {
+                    let verify_rev = ov
+                        .verify_overview
+                        .as_ref()
+                        .and_then(|v| v.get("historyRevision"))
+                        .map(|x| x.to_string())
+                        .unwrap_or_default();
+                    let recorded_sum: i64 = ov
+                        .projects
+                        .iter()
+                        .filter_map(|p| p.get("recorded").and_then(|v| v.as_i64()))
+                        .sum();
+                    let today = Local::now().format("%Y-%m-%d").to_string();
+                    let sig = format!("{verify_rev}|{recorded_sum}|{today}");
+                    let stale_days = last_days_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                    if cached_days.is_empty() || sig != last_hist_sig || stale_days {
+                        let fresh = client
+                            .fetch_all_history_days(&ov.projects, ov.verify_overview.is_some())
+                            .await;
+                        if !fresh.is_empty() {
+                            cached_days = fresh;
+                        }
+                        hist_changed = sig != last_hist_sig;
+                        last_hist_sig = sig;
+                        last_days_at = Some(Instant::now());
+                    }
+                    ov.history_days = cached_days.clone();
+                } else {
+                    cached_days.clear();
+                    last_hist_sig.clear();
+                    last_days_at = None;
+                }
+                let need_scoped_refresh = if let Ok(mut s) = router_state.write() {
                     s.router = ov;
                     s.revs.router += 1;
+                    hist_changed
+                        && s.window.panel_visible
+                        && s.window.panel_view == "router"
+                        && (s.router_history_mode
+                            || !s.router_slot_id.is_empty()
+                            || s.router_project_key != "all")
+                } else {
+                    false
+                };
+                if need_scoped_refresh {
+                    trigger_router_history_fetch(router_state.clone(), main_hwnd_raw, &rt_router);
                 }
                 notify_state_dirty(&router_state, main_hwnd_raw);
             } else if was_enabled {
                 was_enabled = false;
+                cached_days.clear();
+                last_hist_sig.clear();
+                last_days_at = None;
                 if let Ok(mut s) = router_state.write() {
                     s.router = RouterOverview::default();
+                    s.router_slot_id.clear();
+                    s.router_scoped_days.clear();
                     s.router_history_items.clear();
                     s.router_history_total = 0;
                     s.revs.router += 1;
@@ -1950,14 +2009,41 @@ pub fn handle_webview_message(
         }
         "selectRouterProject" => {
             if let Some(pk) = v.get("projectKey").and_then(|x| x.as_str()) {
-                {
+                let is_all = pk.trim().is_empty() || pk.eq_ignore_ascii_case("all");
+                let need_fetch = {
                     let mut s = state.write().unwrap();
-                    s.router_project_key = if pk.trim().is_empty() { "all".into() } else { pk.to_string() };
+                    s.router_project_key = if is_all { "all".into() } else { pk.to_string() };
+                    if is_all && s.router_slot_id.is_empty() {
+                        s.router_scoped_days.clear();
+                    }
                     s.revs.router += 1;
+                    !is_all || !s.router_slot_id.is_empty() || s.router_history_mode
+                };
+                if need_fetch {
+                    trigger_router_history_fetch(state.clone(), main_hwnd, rt);
                 }
-                trigger_router_history_fetch(state.clone(), main_hwnd, rt);
                 notify_state_dirty(state, main_hwnd);
             }
+        }
+        "selectRouterSlot" => {
+            let sid = v
+                .get("slotId")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let need_fetch = {
+                let mut s = state.write().unwrap();
+                s.router_slot_id = sid.to_string();
+                if sid.is_empty() && s.router_project_key == "all" {
+                    s.router_scoped_days.clear();
+                }
+                s.revs.router += 1;
+                !sid.is_empty() || s.router_project_key != "all" || s.router_history_mode
+            };
+            if need_fetch {
+                trigger_router_history_fetch(state.clone(), main_hwnd, rt);
+            }
+            notify_state_dirty(state, main_hwnd);
         }
         "setRouterViewMode" => {
             {

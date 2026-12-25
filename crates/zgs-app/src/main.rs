@@ -44,6 +44,7 @@ use crate::dock::{BlockDropTarget, DockHitZone, DockRenderer, PreviewRenderer};
 use crate::state::{
     DomainRevs, ImportPreviewState, SharedAppState, UiCommand, WM_STATE_UPDATED, WM_UI_COMMAND,
     handle_webview_message, notify_state_dirty, spawn_background_runtime, trigger_quota_refresh,
+    trigger_router_history_fetch,
 };
 use crate::taskbar::{
     TaskbarHostState, detach_child, find_taskbar_near_rect, get_window_screen_bounds,
@@ -268,8 +269,8 @@ fn main() {
             WS_POPUP,
             100,
             100,
-            286,
-            160,
+            PreviewRenderer::UNIFIED_LOGICAL_WIDTH,
+            PreviewRenderer::UNIFIED_LOGICAL_HEIGHT,
             None,
             None,
             Some(hinst.into()),
@@ -284,8 +285,8 @@ fn main() {
             WS_POPUP,
             100,
             100,
-            780,
-            560,
+            800,
+            580,
             None,
             None,
             Some(hinst.into()),
@@ -654,23 +655,11 @@ fn show_ring_preview(ctx: &UiThreadContext, ring_idx: usize) {
     let dock_bounds = get_window_screen_bounds(ctx.dock_hwnd);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     let scale = (dpi.max(96) as f32) / 96.0;
-    let ring_anchor = ctx
-        .renderer
-        .try_borrow()
-        .ok()
-        .and_then(|r| r.layout.zone_rect(DockHitZone::Ring(ring_idx)))
-        .map(|(l, r)| UiBounds {
-            x: dock_bounds.x + (l * scale).round() as i32,
-            y: dock_bounds.y,
-            width: ((r - l) * scale).round() as i32,
-            height: dock_bounds.height,
-        })
-        .unwrap_or(dock_bounds);
 
-    let (lw, lh) = PreviewRenderer::logical_size(&ring);
+    let (lw, lh) = PreviewRenderer::unified_logical_size();
     let pw = (lw as f32 * scale).round() as i32;
     let ph = (lh as f32 * scale).round() as i32;
-    let (x, y, w, h) = place_popup_near_anchor(ring_anchor, pw, ph, (8.0 * scale).round() as i32);
+    let (x, y, w, h) = place_popup_near_anchor(dock_bounds, pw, ph, (8.0 * scale).round() as i32);
 
     let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
         let was_vis = inter.preview_visible;
@@ -682,7 +671,7 @@ fn show_ring_preview(ctx: &UiThreadContext, ring_idx: usize) {
         inter.preview_system = false;
         inter.preview_router = false;
         inter.preview_rate = false;
-        inter.preview_anchor = ring_anchor;
+        inter.preview_anchor = dock_bounds;
         inter.leave_started = None;
         (!was_vis || !same_rect, !was_vis)
     } else {
@@ -729,23 +718,11 @@ fn show_system_preview(ctx: &UiThreadContext) {
     let dock_bounds = get_window_screen_bounds(ctx.dock_hwnd);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     let scale = (dpi.max(96) as f32) / 96.0;
-    let sys_anchor = ctx
-        .renderer
-        .try_borrow()
-        .ok()
-        .and_then(|r| r.layout.zone_rect(DockHitZone::System))
-        .map(|(l, r)| UiBounds {
-            x: dock_bounds.x + (l * scale).round() as i32,
-            y: dock_bounds.y,
-            width: ((r - l) * scale).round() as i32,
-            height: dock_bounds.height,
-        })
-        .unwrap_or(dock_bounds);
 
-    let (lw, lh) = PreviewRenderer::logical_size_system();
+    let (lw, lh) = PreviewRenderer::unified_logical_size();
     let pw = (lw as f32 * scale).round() as i32;
     let ph = (lh as f32 * scale).round() as i32;
-    let (x, y, w, h) = place_popup_near_anchor(sys_anchor, pw, ph, (8.0 * scale).round() as i32);
+    let (x, y, w, h) = place_popup_near_anchor(dock_bounds, pw, ph, (8.0 * scale).round() as i32);
 
     let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
         let was_vis = inter.preview_visible;
@@ -757,7 +734,7 @@ fn show_system_preview(ctx: &UiThreadContext) {
         inter.preview_system = true;
         inter.preview_router = false;
         inter.preview_rate = false;
-        inter.preview_anchor = sys_anchor;
+        inter.preview_anchor = dock_bounds;
         inter.leave_started = None;
         (!was_vis || !same_rect, !was_vis)
     } else {
@@ -785,13 +762,14 @@ fn show_system_preview(ctx: &UiThreadContext) {
     }
 }
 
-/// Show instant (<4ms) Native D2D Router hover preview anchored above the Router glyph,
+/// Show instant (<4ms) Native D2D Router hover preview anchored above the dock,
 /// completely eliminating Chromium/WebView2 cold-start stutter on first Router hover!
 fn show_router_preview(ctx: &UiThreadContext) {
-    let (router, palette, zh) = {
+    let (router, router_scope, palette, zh) = {
         let s = ctx.state.read().unwrap();
         (
             s.router.clone(),
+            s.settings.router_history_scope.clone(),
             s.settings.background_palette.clone(),
             s.settings.locale.to_ascii_lowercase().starts_with("zh"),
         )
@@ -804,24 +782,11 @@ fn show_router_preview(ctx: &UiThreadContext) {
     let dock_bounds = get_window_screen_bounds(ctx.dock_hwnd);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     let scale = (dpi.max(96) as f32) / 96.0;
-    let router_anchor = ctx
-        .renderer
-        .try_borrow()
-        .ok()
-        .and_then(|r| r.layout.zone_rect(DockHitZone::Router))
-        .map(|(l, r)| UiBounds {
-            x: dock_bounds.x + (l * scale).round() as i32,
-            y: dock_bounds.y,
-            width: ((r - l) * scale).round() as i32,
-            height: dock_bounds.height,
-        })
-        .unwrap_or(dock_bounds);
 
-    let (lw, lh) = PreviewRenderer::logical_size_router(&router);
+    let (lw, lh) = PreviewRenderer::unified_logical_size();
     let pw = (lw as f32 * scale).round() as i32;
     let ph = (lh as f32 * scale).round() as i32;
-    let (x, y, w, h) =
-        place_popup_near_anchor(router_anchor, pw, ph, (8.0 * scale).round() as i32);
+    let (x, y, w, h) = place_popup_near_anchor(dock_bounds, pw, ph, (8.0 * scale).round() as i32);
 
     let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
         let was_vis = inter.preview_visible;
@@ -833,7 +798,7 @@ fn show_router_preview(ctx: &UiThreadContext) {
         inter.preview_system = false;
         inter.preview_router = true;
         inter.preview_rate = false;
-        inter.preview_anchor = router_anchor;
+        inter.preview_anchor = dock_bounds;
         inter.leave_started = None;
         (!was_vis || !same_rect, !was_vis)
     } else {
@@ -857,7 +822,7 @@ fn show_router_preview(ctx: &UiThreadContext) {
         }
     }
     if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
-        pr.paint_router(ctx.preview_hwnd, dpi, &router, &palette, zh);
+        pr.paint_router(ctx.preview_hwnd, dpi, &router, &router_scope, &palette, zh);
     }
 }
 
@@ -886,23 +851,11 @@ fn show_rate_preview(ctx: &UiThreadContext) {
     let dock_bounds = get_window_screen_bounds(ctx.dock_hwnd);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     let scale = (dpi.max(96) as f32) / 96.0;
-    let rate_anchor = ctx
-        .renderer
-        .try_borrow()
-        .ok()
-        .and_then(|r| r.layout.zone_rect(DockHitZone::Rate))
-        .map(|(l, r)| UiBounds {
-            x: dock_bounds.x + (l * scale).round() as i32,
-            y: dock_bounds.y,
-            width: ((r - l) * scale).round() as i32,
-            height: dock_bounds.height,
-        })
-        .unwrap_or(dock_bounds);
 
-    let (lw, lh) = PreviewRenderer::logical_size_rate(&rate);
+    let (lw, lh) = PreviewRenderer::unified_logical_size();
     let pw = (lw as f32 * scale).round() as i32;
     let ph = (lh as f32 * scale).round() as i32;
-    let (x, y, w, h) = place_popup_near_anchor(rate_anchor, pw, ph, (8.0 * scale).round() as i32);
+    let (x, y, w, h) = place_popup_near_anchor(dock_bounds, pw, ph, (8.0 * scale).round() as i32);
 
     let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
         let was_vis = inter.preview_visible;
@@ -914,7 +867,7 @@ fn show_rate_preview(ctx: &UiThreadContext) {
         inter.preview_system = false;
         inter.preview_router = false;
         inter.preview_rate = true;
-        inter.preview_anchor = rate_anchor;
+        inter.preview_anchor = dock_bounds;
         inter.leave_started = None;
         (!was_vis || !same_rect, !was_vis)
     } else {
@@ -988,13 +941,17 @@ fn open_panel(
     } else {
         DomainRevs::default()
     };
-    let (payload, light) = {
+    let (payload, light, need_router_hist) = {
         let mut s = ctx.state.write().unwrap();
         if focus_card_key.is_some() || view != "quota" {
             s.focus_card_key = focus_card_key;
             s.revs.quota += 1;
         }
         let light = s.settings.usage_board_light_theme;
+        let need_rh = view == "router"
+            && (s.router_history_mode
+                || (!s.router_slot_id.is_empty() && s.router_scoped_days.is_empty())
+                || (s.router_project_key != "all" && s.router_scoped_days.is_empty()));
         let json = s
             .build_webview_patch(view, pin, &mut sent, true)
             .unwrap_or_else(|| "{}".into());
@@ -1002,8 +959,11 @@ fn open_panel(
             inter.sent_revs = sent;
             inter.leave_started = None;
         }
-        (json, light)
+        (json, light, need_rh)
     };
+    if need_router_hist {
+        trigger_router_history_fetch(ctx.state.clone(), ctx.dock_hwnd.0 as isize, &ctx.rt_handle);
+    }
     let anchor = get_window_screen_bounds(ctx.dock_hwnd);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     ctx.panel.show(view, anchor, dpi, payload, pin, activate, light);

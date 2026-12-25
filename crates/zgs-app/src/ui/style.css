@@ -65,13 +65,91 @@ html, body {
 .topbar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 8px;
+  height: 40px;
+  padding: 0 10px;
   border-bottom: 1px solid var(--border);
-  background: linear-gradient(180deg, rgba(255,255,255,0.03), transparent);
+  background: linear-gradient(180deg, rgba(255,255,255,0.035), transparent);
   flex-shrink: 0;
   min-width: 0;
   overflow: hidden;
+}
+.view-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.view-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255,255,255,0.015);
+  flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.nav-tabs {
+  gap: 3px;
+  padding: 2px 3px;
+}
+.nav-tab {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 10px;
+}
+.top-meta {
+  min-width: 0;
+  max-width: 240px;
+}
+.occ-kpi-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.occ-kpi {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+.occ-kpi-hero {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.occ-days-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 2px;
+}
+.occ-day-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--tile);
+  border: 1px solid var(--border);
+  font-size: 10px;
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
+.occ-day-chip.today {
+  border-color: rgba(122,162,247,0.42);
+  color: var(--hero);
+}
+.occ-day-chip b {
+  color: var(--hero);
+  font-weight: 600;
 }
 .status-dot {
   width: 7px; height: 7px; border-radius: 50%;

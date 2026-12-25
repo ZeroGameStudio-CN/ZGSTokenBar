@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
@@ -39,7 +39,7 @@ use windows_numerics::Vector2;
 use zgs_core::ledger::UnifiedTokenSummary;
 use zgs_core::providers::QuotaWindow;
 use zgs_core::rate::LiveOutputRate;
-use zgs_core::router::RouterOverview;
+use zgs_core::router::{RouterDurationSummary, RouterOverview};
 use zgs_core::sysmetrics::SystemMetricsSnapshot;
 
 use crate::state::{DockRenderModel, DockRingItem};
@@ -378,6 +378,7 @@ impl DockLayout {
         Some(candidate)
     }
 
+    #[allow(dead_code)]
     pub fn zone_rect(&self, target: DockHitZone) -> Option<(f32, f32)> {
         self.hit_zones
             .iter()
@@ -1694,41 +1695,23 @@ impl PreviewRenderer {
         }
     }
 
-    pub fn logical_size(ring: &DockRingItem) -> (i32, i32) {
-        let win_count = ring.windows.len().min(4);
-        let mut h: f32 = 58.0; // header + account hint
-        if win_count == 0 {
-            h += 28.0;
-        } else {
-            for w in ring.windows.iter().take(4) {
-                h += 32.0;
-                if w.pace.is_some() || w.previous_reset.is_some() {
-                    h += 14.0;
-                }
-            }
-        }
-        if ring.reset_cards.as_ref().is_some_and(|rc| rc.available_count > 0) {
-            h += 18.0;
-        }
-        if ring.error.is_some() {
-            h += 18.0;
-        }
-        h += 26.0; // footer
-        (286, (h.ceil() as i32).clamp(112, 310))
+    pub const UNIFIED_LOGICAL_WIDTH: i32 = 328;
+    pub const UNIFIED_LOGICAL_HEIGHT: i32 = 286;
+
+    pub fn unified_logical_size() -> (i32, i32) {
+        (Self::UNIFIED_LOGICAL_WIDTH, Self::UNIFIED_LOGICAL_HEIGHT)
+    }
+
+    pub fn logical_size(_ring: &DockRingItem) -> (i32, i32) {
+        Self::unified_logical_size()
     }
 
     pub fn logical_size_system() -> (i32, i32) {
-        (278, 224)
+        Self::unified_logical_size()
     }
 
-    pub fn logical_size_rate(rate: &LiveOutputRate) -> (i32, i32) {
-        let prov_rows = rate.providers.len().min(4);
-        let h = 46.0 // header
-            + 56.0 // 60s sparkline box
-            + if prov_rows > 0 { 16.0 + prov_rows as f32 * 19.0 } else { 24.0 }
-            + 26.0 // today / all-time tokens strip
-            + 24.0; // footer
-        (316, (h.ceil() as i32).clamp(176, 286))
+    pub fn logical_size_rate(_rate: &LiveOutputRate) -> (i32, i32) {
+        Self::unified_logical_size()
     }
 
     /// Dedicated instant (<4ms) Native D2D Live Throughput (`tok/s`) Hover Card —
@@ -1927,7 +1910,7 @@ impl PreviewRenderer {
             let chart_l = 13.0f32;
             let chart_r = lw - 13.0;
             let chart_t = y;
-            let chart_h = 46.0f32;
+            let chart_h = 62.0f32;
             let chart_b = chart_t + chart_h;
             let chart_box = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -2096,20 +2079,20 @@ impl PreviewRenderer {
                     },
                     rgba(148, 163, 184, 0.78),
                 );
-                y += 22.0;
             }
 
-            // Today / All-time Token Ledger strip
+            // Today / All-time Token Ledger strip anchored cleanly above footer
+            let foot_y = lh - 24.0;
+            let ledger_y = foot_y - 26.0;
             if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None) {
                 rt.DrawLine(
-                    Vector2 { X: 13.0, Y: y },
-                    Vector2 { X: lw - 13.0, Y: y },
+                    Vector2 { X: 13.0, Y: ledger_y - 4.0 },
+                    Vector2 { X: lw - 13.0, Y: ledger_y - 4.0 },
                     &div,
                     0.8,
                     None,
                 );
             }
-            y += 5.0;
             let usd_part = tokens
                 .today_usd_estimate
                 .filter(|&u| u > 0.005)
@@ -2136,15 +2119,14 @@ impl PreviewRenderer {
                 &self.font_small,
                 D2D_RECT_F {
                     left: 13.0,
-                    top: y,
+                    top: ledger_y + 1.0,
                     right: lw - 13.0,
-                    bottom: y + 15.0,
+                    bottom: ledger_y + 17.0,
                 },
                 rgba(203, 213, 225, 0.92),
             );
 
             // Footer
-            let foot_y = lh - 22.0;
             if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.07), None) {
                 rt.DrawLine(
                     Vector2 { X: 12.0, Y: foot_y },
@@ -2198,52 +2180,18 @@ impl PreviewRenderer {
         }
     }
 
-    pub fn logical_size_router(router: &RouterOverview) -> (i32, i32) {
-        if !router.available {
-            return (278, 108);
-        }
-        let slots = router
-            .verify_overview
-            .as_ref()
-            .and_then(|v| v.get("slots"))
-            .and_then(|s| s.as_array())
-            .map(|a| a.len().min(5))
-            .unwrap_or(0);
-        let queued = router
-            .verify_overview
-            .as_ref()
-            .and_then(|v| v.get("queued"))
-            .and_then(|q| q.as_array())
-            .map(|a| a.len().min(4))
-            .unwrap_or(0);
-        let active_runs = router
-            .active_views
-            .iter()
-            .filter(|av| av.get("current").is_some_and(|c| c.is_object()))
-            .count()
-            .min(2);
-        let mut h = 50.0f32; // header + divider
-        if active_runs > 0 {
-            h += 18.0 + active_runs as f32 * 18.0;
-        }
-        if slots > 0 {
-            h += 18.0 + slots as f32 * 20.0;
-        }
-        if queued > 0 {
-            h += 18.0 + queued as f32 * 18.0;
-        } else if slots == 0 && active_runs == 0 {
-            h += 24.0;
-        }
-        h += 26.0; // footer
-        (316, (h.ceil() as i32).clamp(112, 336))
+    pub fn logical_size_router(_router: &RouterOverview) -> (i32, i32) {
+        Self::unified_logical_size()
     }
 
-    /// Dedicated instant (<4ms) Native D2D Router Hover Preview Card — zero WebView2 boot latency!
+    /// Dedicated instant (<4ms) Native D2D Router Hover Preview Card — zero WebView2 boot latency,
+    /// unified dimensions, and live slot occupation summary!
     pub fn paint_router(
         &mut self,
         hwnd: HWND,
         dpi: u32,
         router: &RouterOverview,
+        router_scope: &str,
         palette: &str,
         zh: bool,
     ) {
@@ -2255,7 +2203,8 @@ impl PreviewRenderer {
         }
         let pw = (rc.right - rc.left).max(1) as u32;
         let ph = (rc.bottom - rc.top).max(1) as u32;
-        let sig = compute_router_preview_sig(router, pw, ph, dpi, palette, zh);
+        let today_str = Local::now().format("%Y-%m-%d").to_string();
+        let sig = compute_router_preview_sig(router, router_scope, &today_str, pw, ph, dpi, palette, zh);
         if sig == self.last_sig && sig != 0 {
             return;
         }
@@ -2435,6 +2384,9 @@ impl PreviewRenderer {
             }
             y += 7.0;
 
+            let foot_y = lh - 24.0;
+            let content_max_y = foot_y - 4.0;
+
             if !router.available {
                 let err = router.error.as_deref().unwrap_or(if zh {
                     "Router 本地服务未启动 (127.0.0.1:18761)"
@@ -2447,13 +2399,238 @@ impl PreviewRenderer {
                     &self.font_sub,
                     D2D_RECT_F {
                         left: 13.0,
-                        top: y,
+                        top: y + 6.0,
                         right: lw - 13.0,
-                        bottom: y + 26.0,
+                        bottom: y + 32.0,
                     },
                     rgba(236, 107, 126, 0.94),
                 );
             } else {
+                // Occupied Time summary card (matches RouterHistoryMetricsStrip: 总占用 / 均占 / 执行 / 清理 / 准备 / 未拆分)
+                let dur_sum =
+                    RouterDurationSummary::from_days(&router.history_days, router_scope, &today_str);
+                let all_sum = if dur_sum.occupied_seconds <= 0.0
+                    && router_scope.eq_ignore_ascii_case("today")
+                {
+                    Some(RouterDurationSummary::from_days(&router.history_days, "all", &today_str))
+                } else {
+                    None
+                };
+                let scope_lbl = if router_scope.eq_ignore_ascii_case("today") {
+                    if zh { "今日总占用" } else { "Today Occupied" }
+                } else if zh {
+                    "全部总占用"
+                } else {
+                    "All Occupied"
+                };
+
+                let box_t = y;
+                let box_h = 48.0f32;
+                let box_b = box_t + box_h;
+                let occ_box = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 12.0,
+                        top: box_t,
+                        right: lw - 12.0,
+                        bottom: box_b,
+                    },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                if let Ok(ob) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.045), None) {
+                    rt.FillRoundedRectangle(&occ_box, &ob);
+                }
+                if let Ok(oe) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.09), None) {
+                    rt.DrawRoundedRectangle(&occ_box, &oe, 0.75, None);
+                }
+
+                if dur_sum.occupied_seconds > 0.0 {
+                    let occ_txt = format!(
+                        "{scope_lbl} {}",
+                        fmt_slot_duration(dur_sum.occupied_seconds)
+                    );
+                    draw_text(
+                        rt,
+                        &occ_txt,
+                        &self.font_row,
+                        D2D_RECT_F {
+                            left: 20.0,
+                            top: box_t + 4.0,
+                            right: lw - 122.0,
+                            bottom: box_t + 19.0,
+                        },
+                        rgba(148, 197, 255, 1.0),
+                    );
+                    let rhs_occ = match dur_sum.avg_occupied_seconds {
+                        Some(avg) => {
+                            if zh {
+                                format!("均占 {} · {}条", fmt_slot_duration(avg), dur_sum.total)
+                            } else {
+                                format!("avg {} · {}", fmt_slot_duration(avg), dur_sum.total)
+                            }
+                        }
+                        None => {
+                            if zh {
+                                format!("{} 条", dur_sum.total)
+                            } else {
+                                format!("{} runs", dur_sum.total)
+                            }
+                        }
+                    };
+                    draw_text(
+                        rt,
+                        &rhs_occ,
+                        &self.font_row_r,
+                        D2D_RECT_F {
+                            left: lw - 134.0,
+                            top: box_t + 4.0,
+                            right: lw - 20.0,
+                            bottom: box_t + 19.0,
+                        },
+                        rgba(226, 232, 240, 0.92),
+                    );
+
+                    // Stacked proportional occupancy rail
+                    let rail_l = 20.0f32;
+                    let rail_w = lw - 40.0;
+                    let rail_t = box_t + 22.0;
+                    let rail_b = rail_t + 5.0;
+                    let rail = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: rail_l,
+                            top: rail_t,
+                            right: rail_l + rail_w,
+                            bottom: rail_b,
+                        },
+                        radiusX: 2.5,
+                        radiusY: 2.5,
+                    };
+                    if let Ok(rb) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10), None) {
+                        rt.FillRoundedRectangle(&rail, &rb);
+                    }
+                    let denom = (dur_sum.editor_active_seconds
+                        + dur_sum.cleanup_seconds
+                        + dur_sum.other_seconds
+                        + dur_sum.unmeasured_seconds)
+                        .max(dur_sum.occupied_seconds)
+                        .max(1.0);
+                    let segs = [
+                        (
+                            if zh { "执行" } else { "Exec" },
+                            dur_sum.editor_active_seconds,
+                            rgba(76, 195, 168, 0.96),
+                        ),
+                        (
+                            if zh { "清理" } else { "Clean" },
+                            dur_sum.cleanup_seconds,
+                            rgba(230, 181, 102, 0.96),
+                        ),
+                        (
+                            if zh { "准备" } else { "Prep" },
+                            dur_sum.other_seconds,
+                            rgba(122, 162, 247, 0.96),
+                        ),
+                        (
+                            if zh { "未拆分" } else { "Other" },
+                            dur_sum.unmeasured_seconds,
+                            rgba(148, 163, 184, 0.72),
+                        ),
+                    ];
+                    let mut sx = rail_l;
+                    let mut legend_parts: Vec<String> = Vec::new();
+                    for (lbl, secs, col) in segs {
+                        if secs <= 0.05 {
+                            continue;
+                        }
+                        let frac = (secs / denom).clamp(0.0, 1.0) as f32;
+                        let sw = (rail_w * frac).min((rail_l + rail_w - sx).max(0.0));
+                        if sw >= 1.5 {
+                            let seg_r = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: sx,
+                                    top: rail_t,
+                                    right: sx + sw,
+                                    bottom: rail_b,
+                                },
+                                radiusX: 2.0,
+                                radiusY: 2.0,
+                            };
+                            if let Ok(sb) = rt.CreateSolidColorBrush(&col, None) {
+                                rt.FillRoundedRectangle(&seg_r, &sb);
+                            }
+                            sx += sw;
+                        }
+                        let pct = (secs / denom * 100.0).round() as i64;
+                        legend_parts.push(format!("{lbl} {} ({pct}%)", fmt_slot_duration(secs)));
+                    }
+                    let legend_line = if legend_parts.is_empty() {
+                        if zh {
+                            format!("成功 {} · 失败 {}", dur_sum.completed, dur_sum.failed)
+                        } else {
+                            format!("OK {} · Fail {}", dur_sum.completed, dur_sum.failed)
+                        }
+                    } else {
+                        legend_parts.join(" · ")
+                    };
+                    draw_text(
+                        rt,
+                        &legend_line,
+                        &self.font_small,
+                        D2D_RECT_F {
+                            left: 20.0,
+                            top: box_t + 30.0,
+                            right: lw - 20.0,
+                            bottom: box_b - 3.0,
+                        },
+                        rgba(186, 198, 218, 0.90),
+                    );
+                } else {
+                    let empty_title = if zh {
+                        format!("{scope_lbl} 0s")
+                    } else {
+                        format!("{scope_lbl} 0s")
+                    };
+                    draw_text(
+                        rt,
+                        &empty_title,
+                        &self.font_row,
+                        D2D_RECT_F {
+                            left: 20.0,
+                            top: box_t + 6.0,
+                            right: lw - 20.0,
+                            bottom: box_t + 22.0,
+                        },
+                        rgba(148, 163, 184, 0.92),
+                    );
+                    let hint = match all_sum.filter(|a| a.occupied_seconds > 0.0) {
+                        Some(a) if zh => format!(
+                            "今日暂无已结束任务 · 累计总占用 {}（{}条）",
+                            fmt_slot_duration(a.occupied_seconds),
+                            a.total
+                        ),
+                        Some(a) => format!(
+                            "No finished runs today · All-time {} ({} runs)",
+                            fmt_slot_duration(a.occupied_seconds),
+                            a.total
+                        ),
+                        None if zh => "暂无历史占用时长统计".into(),
+                        None => "No slot occupancy history yet".into(),
+                    };
+                    draw_text(
+                        rt,
+                        &hint,
+                        &self.font_small,
+                        D2D_RECT_F {
+                            left: 20.0,
+                            top: box_t + 25.0,
+                            right: lw - 20.0,
+                            bottom: box_b - 5.0,
+                        },
+                        rgba(148, 163, 184, 0.80),
+                    );
+                }
+                y = box_b + 7.0;
+
                 let now_epoch = Utc::now().timestamp_millis() as f64 / 1000.0;
                 // Map slotId -> active verify task (displayName, phase, startedAt)
                 let mut active_by_slot: HashMap<&str, (&str, &str, Option<f64>)> = HashMap::new();
@@ -2480,14 +2657,14 @@ impl PreviewRenderer {
                     }
                 }
 
-                // Active Editor tasks
+                // Active Editor tasks (direct core)
                 let active_runs: Vec<&serde_json::Value> = router
                     .active_views
                     .iter()
                     .filter(|av| av.get("current").is_some_and(|c| c.is_object()))
                     .take(2)
                     .collect();
-                if !active_runs.is_empty() {
+                if !active_runs.is_empty() && y + 32.0 <= content_max_y {
                     draw_text(
                         rt,
                         if zh { "正在执行" } else { "Active" },
@@ -2496,12 +2673,15 @@ impl PreviewRenderer {
                             left: 13.0,
                             top: y,
                             right: lw - 13.0,
-                            bottom: y + 14.0,
+                            bottom: y + 13.0,
                         },
                         rgba(148, 163, 184, 0.88),
                     );
-                    y += 16.0;
+                    y += 15.0;
                     for av in active_runs {
+                        if y + 17.0 > content_max_y {
+                            break;
+                        }
                         let cur = av.get("current").unwrap();
                         let proj = av
                             .get("projectName")
@@ -2531,7 +2711,7 @@ impl PreviewRenderer {
                             D2D_RECT_F {
                                 left: 13.0,
                                 top: y,
-                                right: lw - 82.0,
+                                right: lw - 84.0,
                                 bottom: y + 15.0,
                             },
                             rgba(232, 238, 248, 0.96),
@@ -2541,39 +2721,76 @@ impl PreviewRenderer {
                             &elapsed_txt,
                             &self.font_row_r,
                             D2D_RECT_F {
-                                left: lw - 86.0,
+                                left: lw - 88.0,
                                 top: y,
                                 right: lw - 13.0,
                                 bottom: y + 15.0,
                             },
                             rgba(76, 195, 168, 0.98),
                         );
-                        y += 18.0;
+                        y += 17.0;
                     }
+                    y += 3.0;
                 }
 
-                // Verify slots (with live elapsed running duration & active task!)
+                // Determine waiting queue presence so we reserve vertical rows cleanly inside fixed card height
+                let queued = router
+                    .verify_overview
+                    .as_ref()
+                    .and_then(|v| v.get("queued"))
+                    .and_then(|q| q.as_array());
+                let queue_len = queued.map(|q| q.len()).unwrap_or(0);
+                let queue_reserve = if queue_len > 0 { 52.0f32 } else { 0.0f32 };
+
+                // Verify slots (busy/running slots prioritized first, strictly bounded inside card!)
                 let slots = router
                     .verify_overview
                     .as_ref()
                     .and_then(|v| v.get("slots"))
                     .and_then(|s| s.as_array());
                 if let Some(arr) = slots {
-                    if !arr.is_empty() {
+                    if !arr.is_empty() && y + 32.0 <= content_max_y - queue_reserve {
+                        let mut ordered: Vec<&serde_json::Value> = arr.iter().collect();
+                        ordered.sort_by_key(|s| {
+                            let st = s.get("state").and_then(|v| v.as_str()).unwrap_or("idle");
+                            let busy = matches!(
+                                st,
+                                "running" | "busy" | "verifying" | "leased" | "cleanup"
+                            );
+                            if busy { 0u8 } else { 1u8 }
+                        });
+                        let max_slot_rows = (((content_max_y - queue_reserve - y - 15.0) / 18.0)
+                            .floor() as usize)
+                            .clamp(1, 5);
+                        let shown_slots = ordered.len().min(max_slot_rows);
+                        let slot_hdr = if ordered.len() > shown_slots {
+                            format!(
+                                "{} ({}/{})",
+                                if zh { "验证槽位" } else { "Verify Slots" },
+                                shown_slots,
+                                ordered.len()
+                            )
+                        } else {
+                            format!(
+                                "{} ({})",
+                                if zh { "验证槽位" } else { "Verify Slots" },
+                                ordered.len()
+                            )
+                        };
                         draw_text(
                             rt,
-                            &format!("{} ({})", if zh { "验证槽位" } else { "Verify Slots" }, arr.len()),
+                            &slot_hdr,
                             &self.font_small,
                             D2D_RECT_F {
                                 left: 13.0,
                                 top: y,
                                 right: lw - 13.0,
-                                bottom: y + 14.0,
+                                bottom: y + 13.0,
                             },
                             rgba(148, 163, 184, 0.88),
                         );
-                        y += 16.0;
-                        for s in arr.iter().take(5) {
+                        y += 15.0;
+                        for s in ordered.into_iter().take(shown_slots) {
                             let sid = s.get("slotId").and_then(|v| v.as_str()).unwrap_or("");
                             let lbl = s
                                 .get("displayLabel")
@@ -2632,8 +2849,8 @@ impl PreviewRenderer {
                                 D2D_RECT_F {
                                     left: 13.0,
                                     top: y,
-                                    right: lw - 86.0,
-                                    bottom: y + 16.0,
+                                    right: lw - 88.0,
+                                    bottom: y + 15.0,
                                 },
                                 rgba(226, 232, 240, 0.95),
                             );
@@ -2645,37 +2862,38 @@ impl PreviewRenderer {
                                     left: lw - 92.0,
                                     top: y,
                                     right: lw - 13.0,
-                                    bottom: y + 16.0,
+                                    bottom: y + 15.0,
                                 },
                                 st_col,
                             );
-                            y += 20.0;
+                            y += 18.0;
                         }
+                        y += 3.0;
                     }
                 }
 
-                // Waiting queue top items (with live wait duration!)
-                let queued = router
-                    .verify_overview
-                    .as_ref()
-                    .and_then(|v| v.get("queued"))
-                    .and_then(|q| q.as_array());
+                // Waiting queue top items (strictly bounded above footer!)
                 if let Some(qarr) = queued {
-                    if !qarr.is_empty() {
+                    if !qarr.is_empty() && y + 30.0 <= content_max_y {
                         draw_text(
                             rt,
-                            &format!("{} ({})", if zh { "等待队列" } else { "Waiting Queue" }, qarr.len()),
+                            &format!(
+                                "{} ({})",
+                                if zh { "等待队列" } else { "Waiting Queue" },
+                                qarr.len()
+                            ),
                             &self.font_small,
                             D2D_RECT_F {
                                 left: 13.0,
                                 top: y,
                                 right: lw - 13.0,
-                                bottom: y + 14.0,
+                                bottom: y + 13.0,
                             },
                             rgba(148, 163, 184, 0.88),
                         );
-                        y += 16.0;
-                        for q in qarr.iter().take(4) {
+                        y += 15.0;
+                        let max_q_rows = (((content_max_y - y) / 17.0).floor() as usize).clamp(1, 4);
+                        for q in qarr.iter().take(max_q_rows) {
                             let target = q
                                 .get("repoBranchKey")
                                 .or_else(|| q.get("target"))
@@ -2725,7 +2943,7 @@ impl PreviewRenderer {
                                 D2D_RECT_F {
                                     left: 13.0,
                                     top: y,
-                                    right: lw - 76.0,
+                                    right: lw - 78.0,
                                     bottom: y + 15.0,
                                 },
                                 rgba(226, 232, 240, 0.92),
@@ -2735,17 +2953,17 @@ impl PreviewRenderer {
                                 &wait_txt,
                                 &self.font_row_r,
                                 D2D_RECT_F {
-                                    left: lw - 80.0,
+                                    left: lw - 82.0,
                                     top: y,
                                     right: lw - 13.0,
                                     bottom: y + 15.0,
                                 },
                                 wait_col,
                             );
-                            y += 18.0;
+                            y += 17.0;
                         }
                     }
-                } else if router.queued_count == 0 && router.running_count == 0 {
+                } else if router.queued_count == 0 && router.running_count == 0 && y + 18.0 <= content_max_y {
                     draw_text(
                         rt,
                         if zh { "当前无运行或排队任务" } else { "No running or queued tasks" },
@@ -2761,6 +2979,15 @@ impl PreviewRenderer {
                 }
             }
 
+            if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.07), None) {
+                rt.DrawLine(
+                    Vector2 { X: 12.0, Y: foot_y },
+                    Vector2 { X: lw - 12.0, Y: foot_y },
+                    &div,
+                    0.8,
+                    None,
+                );
+            }
             let footer = if zh {
                 "点击打开完整 Router 实时看板"
             } else {
@@ -2772,9 +2999,9 @@ impl PreviewRenderer {
                 &self.font_footer,
                 D2D_RECT_F {
                     left: 8.0,
-                    top: lh - 21.0,
+                    top: foot_y + 3.0,
                     right: lw - 8.0,
-                    bottom: lh - 5.0,
+                    bottom: lh - 4.0,
                 },
                 rgba(130, 142, 162, 0.82),
             );
@@ -3091,10 +3318,10 @@ impl PreviewRenderer {
                         left: 13.0,
                         top: y,
                         right: 13.0 + track_w,
-                        bottom: y + 5.0,
+                        bottom: y + 5.5,
                     },
-                    radiusX: 2.5,
-                    radiusY: 2.5,
+                    radiusX: 2.75,
+                    radiusY: 2.75,
                 };
                 if let Ok(tb) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10), None) {
                     rt.FillRoundedRectangle(&track, &tb);
@@ -3108,20 +3335,31 @@ impl PreviewRenderer {
                                 left: 13.0,
                                 top: y,
                                 right: 13.0 + fw,
-                                bottom: y + 5.0,
+                                bottom: y + 5.5,
                             },
-                            radiusX: 2.5,
-                            radiusY: 2.5,
+                            radiusX: 2.75,
+                            radiusY: 2.75,
                         };
                         if let Ok(fb) = rt.CreateSolidColorBrush(&col, None) {
                             rt.FillRoundedRectangle(&fill, &fb);
                         }
                     }
                 }
-                y += 11.5;
+                y += 16.5;
             }
 
-            // Network cumulative total line
+            // Network cumulative total line anchored cleanly above footer
+            let foot_y = lh - 24.0;
+            let tot_y = foot_y - 26.0;
+            if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None) {
+                rt.DrawLine(
+                    Vector2 { X: 13.0, Y: tot_y - 4.0 },
+                    Vector2 { X: lw - 13.0, Y: tot_y - 4.0 },
+                    &div,
+                    0.8,
+                    None,
+                );
+            }
             let tot = sys.net_total_rx_bytes.saturating_add(sys.net_total_tx_bytes);
             let tot_line = if zh {
                 format!(
@@ -3144,14 +3382,23 @@ impl PreviewRenderer {
                 &self.font_small,
                 D2D_RECT_F {
                     left: 13.0,
-                    top: y + 1.0,
+                    top: tot_y + 1.0,
                     right: lw - 13.0,
-                    bottom: y + 15.0,
+                    bottom: tot_y + 17.0,
                 },
-                rgba(148, 163, 184, 0.88),
+                rgba(186, 198, 218, 0.90),
             );
 
             // Footer
+            if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.07), None) {
+                rt.DrawLine(
+                    Vector2 { X: 12.0, Y: foot_y },
+                    Vector2 { X: lw - 12.0, Y: foot_y },
+                    &div,
+                    0.8,
+                    None,
+                );
+            }
             let footer = if zh {
                 "点击打开资源与吞吐详情 · 移至 tok/s 查看吞吐"
             } else {
@@ -3163,9 +3410,9 @@ impl PreviewRenderer {
                 &self.font_footer,
                 D2D_RECT_F {
                     left: 8.0,
-                    top: lh - 21.0,
+                    top: foot_y + 3.0,
                     right: lw - 8.0,
-                    bottom: lh - 5.0,
+                    bottom: lh - 4.0,
                 },
                 rgba(130, 142, 162, 0.82),
             );
@@ -3289,9 +3536,24 @@ impl PreviewRenderer {
                 radiusX: 11.0,
                 radiusY: 11.0,
             };
-            let (mut bg_col, border_col) = palette_colors(palette);
-            bg_col.a = 0.96;
-            if let Ok(bg) = rt.CreateSolidColorBrush(&bg_col, None) {
+            let (mut bg_top, mut bg_bot, border_col) = palette_gradient(palette);
+            bg_top.a = 0.97;
+            bg_bot.a = 0.98;
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: bg_top },
+                D2D1_GRADIENT_STOP { position: 1.0, color: bg_bot },
+            ];
+            if let Ok(sc) =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: 0.0, Y: 1.0 },
+                    endPoint: Vector2 { X: 0.0, Y: lh - 1.0 },
+                };
+                if let Ok(grad) = rt.CreateLinearGradientBrush(&props, None, &sc) {
+                    rt.FillRoundedRectangle(&card, &grad);
+                }
+            } else if let Ok(bg) = rt.CreateSolidColorBrush(&bg_bot, None) {
                 rt.FillRoundedRectangle(&card, &bg);
             }
             if let Ok(bd) = rt.CreateSolidColorBrush(&border_col, None) {
@@ -3381,6 +3643,9 @@ impl PreviewRenderer {
             }
             y += 7.0;
 
+            let foot_y = lh - 24.0;
+            let content_max_y = foot_y - 4.0;
+            let compact_rows = ring.windows.len() >= 4;
             if ring.windows.is_empty() {
                 let msg = if zh {
                     "暂无窗口额度数据"
@@ -3402,11 +3667,15 @@ impl PreviewRenderer {
                 y += 24.0;
             } else {
                 for (w_idx, w) in ring.windows.iter().take(4).enumerate() {
+                    if y + 28.0 > content_max_y {
+                        break;
+                    }
                     y = self.draw_preview_window(
                         rt,
                         &ring.provider,
                         w,
                         w_idx > 0,
+                        compact_rows,
                         lw,
                         y,
                         accent_col,
@@ -3417,7 +3686,7 @@ impl PreviewRenderer {
             }
 
             if let Some(rc) = &ring.reset_cards {
-                if rc.available_count > 0 {
+                if rc.available_count > 0 && y + 16.0 <= content_max_y {
                     let txt = if zh {
                         format!("🎫 可用 {} 张重置卡", rc.available_count)
                     } else {
@@ -3440,22 +3709,33 @@ impl PreviewRenderer {
             }
 
             if let Some(err) = &ring.error {
-                let txt = format!("⚠ {err}");
-                draw_text(
-                    rt,
-                    &txt,
-                    &self.font_small,
-                    D2D_RECT_F {
-                        left: 13.0,
-                        top: y,
-                        right: lw - 13.0,
-                        bottom: y + 15.0,
-                    },
-                    rgba(236, 107, 126, 0.96),
-                );
+                if y + 16.0 <= content_max_y {
+                    let txt = format!("⚠ {err}");
+                    draw_text(
+                        rt,
+                        &txt,
+                        &self.font_small,
+                        D2D_RECT_F {
+                            left: 13.0,
+                            top: y,
+                            right: lw - 13.0,
+                            bottom: y + 15.0,
+                        },
+                        rgba(236, 107, 126, 0.96),
+                    );
+                }
             }
 
-            // Footer hint
+            // Footer divider + hint
+            if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.07), None) {
+                rt.DrawLine(
+                    Vector2 { X: 12.0, Y: foot_y },
+                    Vector2 { X: lw - 12.0, Y: foot_y },
+                    &div,
+                    0.8,
+                    None,
+                );
+            }
             let footer = if zh {
                 "点击查看全部额度与策略 · 移动鼠标切换账号"
             } else {
@@ -3467,9 +3747,9 @@ impl PreviewRenderer {
                 &self.font_footer,
                 D2D_RECT_F {
                     left: 8.0,
-                    top: lh - 22.0,
+                    top: foot_y + 3.0,
                     right: lw - 8.0,
-                    bottom: lh - 6.0,
+                    bottom: lh - 4.0,
                 },
                 rgba(130, 142, 162, 0.82),
             );
@@ -3514,6 +3794,7 @@ impl PreviewRenderer {
         provider: &str,
         w: &QuotaWindow,
         is_secondary: bool,
+        compact: bool,
         lw: f32,
         mut y: f32,
         accent: D2D1_COLOR_F,
@@ -3551,7 +3832,7 @@ impl PreviewRenderer {
             },
             rgba(247, 248, 250, 0.98),
         );
-        y += 18.0;
+        y += if compact { 16.5 } else { 18.5 };
 
         // Progress track + fill
         let track_w = lw - 26.0;
@@ -3588,7 +3869,7 @@ impl PreviewRenderer {
                 }
             }
         }
-        y += 11.0;
+        y += if compact { 9.5 } else { 12.0 };
 
         // Pace + previous reset meta line
         if w.pace.is_some() || w.previous_reset.is_some() {
@@ -3623,9 +3904,9 @@ impl PreviewRenderer {
                 },
                 col,
             );
-            y += 15.0;
+            y += if compact { 14.5 } else { 18.0 };
         } else {
-            y += 3.0;
+            y += if compact { 4.0 } else { 7.0 };
         }
         y
         }
@@ -3934,6 +4215,8 @@ fn fmt_tokens_short(n: i64) -> String {
 
 fn compute_router_preview_sig(
     router: &RouterOverview,
+    router_scope: &str,
+    today_str: &str,
     pw: u32,
     ph: u32,
     dpi: u32,
@@ -3948,11 +4231,17 @@ fn compute_router_preview_sig(
     dpi.hash(&mut h);
     palette.hash(&mut h);
     zh.hash(&mut h);
+    router_scope.hash(&mut h);
+    today_str.hash(&mut h);
     router.available.hash(&mut h);
     router.state.hash(&mut h);
     router.running_count.hash(&mut h);
     router.queued_count.hash(&mut h);
     router.error.hash(&mut h);
+    let dur = RouterDurationSummary::from_days(&router.history_days, router_scope, today_str);
+    dur.total.hash(&mut h);
+    (dur.occupied_seconds.round() as i64).hash(&mut h);
+    (dur.editor_active_seconds.round() as i64).hash(&mut h);
     if router.running_count > 0 || router.queued_count > 0 {
         Utc::now().timestamp().hash(&mut h);
     }
@@ -3989,6 +4278,34 @@ fn fmt_elapsed_short(secs: f64) -> String {
         format!("{}m {:02}s", s / 60, s % 60)
     } else {
         format!("{}h {:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+fn fmt_slot_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0s".into();
+    }
+    if secs < 10.0 {
+        return format!("{secs:.1}s");
+    }
+    let rounded = secs.round() as i64;
+    if rounded < 60 {
+        return format!("{rounded}s");
+    }
+    if rounded < 3600 {
+        let m = rounded / 60;
+        let rem = rounded % 60;
+        return if rem > 0 {
+            format!("{m}m{rem}s")
+        } else {
+            format!("{m}m")
+        };
+    }
+    let mins = (secs / 60.0).round() as i64;
+    if mins % 60 == 0 {
+        format!("{}h", mins / 60)
+    } else {
+        format!("{}h{}m", mins / 60, mins % 60)
     }
 }
 
@@ -4110,11 +4427,6 @@ fn palette_gradient(palette: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F)
     }
 }
 
-fn palette_colors(palette: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
-    let (_, bot, border) = palette_gradient(palette);
-    (bot, border)
-}
-
 fn parse_hex_color(hex: &str) -> D2D1_COLOR_F {
     let h = hex.trim_start_matches('#');
     if h.len() == 6 {
@@ -4224,5 +4536,15 @@ mod tests {
         let layout = DockLayout::compute(&sample_model(true), 40.0);
         let (tl, tr) = layout.collapse_rect.expect("collapsed dock needs expand chevron");
         assert_eq!(layout.hit_test((tl + tr) / 2.0, 20.0), DockHitZone::CollapseToggle);
+    }
+
+    #[test]
+    fn native_hover_previews_use_one_unified_size_across_all_views() {
+        let model = sample_model(false);
+        let unified = PreviewRenderer::unified_logical_size();
+        assert_eq!(PreviewRenderer::logical_size(&model.visible_rings[0]), unified);
+        assert_eq!(PreviewRenderer::logical_size_system(), unified);
+        assert_eq!(PreviewRenderer::logical_size_rate(&LiveOutputRate::default()), unified);
+        assert_eq!(PreviewRenderer::logical_size_router(&RouterOverview::default()), unified);
     }
 }

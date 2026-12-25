@@ -103,6 +103,7 @@ struct InnerWebView {
     never_shown: bool,
     suspended: bool,
     suspend_in_flight: bool,
+    last_rect: Option<(i32, i32, i32, i32)>,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
     lifecycle: Lifecycle,
@@ -122,6 +123,7 @@ impl InnerWebView {
             never_shown: true,
             suspended: false,
             suspend_in_flight: false,
+            last_rect: None,
             controller: None,
             webview: None,
             lifecycle: Lifecycle::Cold,
@@ -243,8 +245,11 @@ impl WebPanelHost {
         activate: bool,
         light_theme: bool,
     ) {
-        let (ctrl_opt, wv_opt, was_suspended, ready) = {
+        let (x, y, w, h) = compute_panel_rect(view, anchor, dpi);
+        let (ctrl_opt, wv_opt, was_suspended, ready, was_visible, same_rect) = {
             let mut inner = self.inner.borrow_mut();
+            let prev_vis = inner.visible;
+            let same_r = inner.last_rect == Some((x, y, w, h));
             inner.active_view = view.to_string();
             inner.light_theme = light_theme;
             if pin {
@@ -253,6 +258,7 @@ impl WebPanelHost {
             inner.visible = true;
             inner.never_shown = false;
             inner.hidden_since = None;
+            inner.last_rect = Some((x, y, w, h));
             let was_susp = inner.suspended || inner.suspend_in_flight;
             inner.suspended = false;
             inner.suspend_in_flight = false;
@@ -262,6 +268,8 @@ impl WebPanelHost {
                 inner.webview.clone(),
                 was_susp,
                 inner.lifecycle == Lifecycle::Ready,
+                prev_vis,
+                same_r,
             )
         };
 
@@ -272,29 +280,37 @@ impl WebPanelHost {
             set_memory_level(wv, false);
         }
 
-        let (x, y, w, h) = compute_panel_rect(view, anchor, dpi);
+        let need_move = !was_visible || !same_rect;
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                w,
-                h,
-                if activate { Default::default() } else { SWP_NOACTIVATE },
-            );
-            let _ = ShowWindow(self.hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            if need_move {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    x,
+                    y,
+                    w,
+                    h,
+                    if activate { Default::default() } else { SWP_NOACTIVATE },
+                );
+            }
+            if !was_visible {
+                let _ = ShowWindow(self.hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
+            }
             if activate {
                 let _ = SetForegroundWindow(self.hwnd);
             }
         }
         if let Some(ctrl) = ctrl_opt {
             apply_default_bg(&ctrl, light_theme);
-            unsafe {
-                let _ = ctrl.SetIsVisible(true);
+            if !was_visible {
+                unsafe {
+                    let _ = ctrl.SetIsVisible(true);
+                }
             }
         }
-        self.resize_controller();
+        if need_move {
+            self.resize_controller();
+        }
         self.ensure_initialized();
         if ready {
             self.post_json(payload_json);
@@ -307,6 +323,12 @@ impl WebPanelHost {
         }
         let view = self.active_view();
         let (x, y, w, h) = compute_panel_rect(&view, anchor, dpi);
+        if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            if inner.last_rect == Some((x, y, w, h)) {
+                return;
+            }
+            inner.last_rect = Some((x, y, w, h));
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -329,6 +351,7 @@ impl WebPanelHost {
             } else {
                 inner.visible = false;
                 inner.pinned = false;
+                inner.last_rect = None;
                 inner.hidden_since = Some(Instant::now());
                 (true, inner.controller.clone())
             }
@@ -701,16 +724,13 @@ fn apply_default_bg(ctrl: &ICoreWebView2Controller, light: bool) {
     }
 }
 
-pub fn compute_panel_rect(view: &str, anchor: UiBounds, dpi: u32) -> (i32, i32, i32, i32) {
-    let (logical_w, logical_h) = match view {
-        "router" => (800, 560),
-        "settings" => (660, 560),
-        "quota" => (700, 540),
-        _ => (800, 580),
-    };
+pub const PANEL_LOGICAL_WIDTH: i32 = 800;
+pub const PANEL_LOGICAL_HEIGHT: i32 = 580;
+
+pub fn compute_panel_rect(_view: &str, anchor: UiBounds, dpi: u32) -> (i32, i32, i32, i32) {
     let scale = (dpi as f32 / 96.0).max(1.0);
-    let desired_w = (logical_w as f32 * scale).round() as i32;
-    let desired_h = (logical_h as f32 * scale).round() as i32;
+    let desired_w = (PANEL_LOGICAL_WIDTH as f32 * scale).round() as i32;
+    let desired_h = (PANEL_LOGICAL_HEIGHT as f32 * scale).round() as i32;
     place_popup_near_anchor(anchor, desired_w, desired_h, (8.0 * scale).round() as i32)
 }
 
@@ -758,4 +778,25 @@ pub fn place_popup_near_anchor(
         (work.bottom - h - margin).max(work.top + margin)
     };
     (x, y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_rect_is_uniform_across_all_views() {
+        let anchor = UiBounds {
+            x: 100,
+            y: 1000,
+            width: 320,
+            height: 40,
+        };
+        let usage = compute_panel_rect("usage", anchor, 96);
+        assert_eq!(compute_panel_rect("quota", anchor, 96), usage);
+        assert_eq!(compute_panel_rect("router", anchor, 96), usage);
+        assert_eq!(compute_panel_rect("settings", anchor, 96), usage);
+        assert_eq!(usage.2, PANEL_LOGICAL_WIDTH);
+        assert_eq!(usage.3, PANEL_LOGICAL_HEIGHT);
+    }
 }
