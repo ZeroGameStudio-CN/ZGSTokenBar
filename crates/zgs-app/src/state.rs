@@ -387,18 +387,24 @@ impl SharedAppState {
         }
     }
 
-    /// Build a surgical versioned JSON patch containing ONLY domains whose revision advanced since
-    /// `sent` (or full snapshot when `full == true`). Never performs file I/O or DPAPI on UI thread!
+    /// Build a view-scoped versioned JSON patch containing ONLY the active view's changed domains
+    /// (plus lightweight `settings`/`operation`). Opening Router never serializes 48 usage turns,
+    /// 84-day heatmaps, or 15 quota cards on the UI thread!
     pub fn build_webview_patch(
         &self,
         view: &str,
         pinned: bool,
         sent: &mut DomainRevs,
-        full: bool,
+        force_send: bool,
     ) -> Option<String> {
         let mut parts = serde_json::Map::new();
+        let need_live = view == "usage";
+        let need_ledger = view == "usage";
+        let need_quota = view == "quota";
+        let need_router = view == "router";
+        let need_accounts = view == "settings";
 
-        if full || self.revs.live != sent.live {
+        if need_live && self.revs.live != sent.live {
             sent.live = self.revs.live;
             parts.insert(
                 "live".into(),
@@ -413,7 +419,7 @@ impl SharedAppState {
                 }),
             );
         }
-        if full || self.revs.ledger != sent.ledger {
+        if need_ledger && self.revs.ledger != sent.ledger {
             sent.ledger = self.revs.ledger;
             parts.insert(
                 "ledger".into(),
@@ -423,7 +429,7 @@ impl SharedAppState {
                 }),
             );
         }
-        if full || self.revs.quota != sent.quota || self.revs.settings != sent.settings {
+        if need_quota && (self.revs.quota != sent.quota || self.revs.settings != sent.settings) {
             let model = self.dock_model();
             let visible_keys: std::collections::HashSet<&str> = model
                 .visible_rings
@@ -488,7 +494,7 @@ impl SharedAppState {
                 }),
             );
         }
-        if full || self.revs.router != sent.router {
+        if need_router && self.revs.router != sent.router {
             sent.router = self.revs.router;
             parts.insert(
                 "router".into(),
@@ -506,7 +512,7 @@ impl SharedAppState {
                 }),
             );
         }
-        if full || self.revs.settings != sent.settings {
+        if self.revs.settings != sent.settings {
             sent.settings = self.revs.settings;
             parts.insert(
                 "settings".into(),
@@ -521,7 +527,7 @@ impl SharedAppState {
                 }),
             );
         }
-        if full || self.revs.accounts != sent.accounts {
+        if need_accounts && self.revs.accounts != sent.accounts {
             sent.accounts = self.revs.accounts;
             parts.insert(
                 "accounts".into(),
@@ -541,7 +547,7 @@ impl SharedAppState {
                 }),
             );
         }
-        if full || self.revs.operation != sent.operation {
+        if self.revs.operation != sent.operation {
             sent.operation = self.revs.operation;
             parts.insert(
                 "operation".into(),
@@ -560,11 +566,11 @@ impl SharedAppState {
             );
         }
 
-        if !full && parts.is_empty() {
+        if !force_send && parts.is_empty() {
             return None;
         }
         let msg = json!({
-            "type": if full { "snapshot" } else { "patch" },
+            "type": if force_send { "snapshot" } else { "patch" },
             "version": PRODUCT_VERSION,
             "dataDirectory": self.paths.data_dir,
             "view": view,

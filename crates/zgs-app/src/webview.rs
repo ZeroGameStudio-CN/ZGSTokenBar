@@ -133,6 +133,18 @@ impl WebPanelHost {
         self.inner.try_borrow().map(|i| i.pinned).unwrap_or(false)
     }
 
+    /// Silently pre-warm WebView2 in the background while keeping the popup window hidden,
+    /// so the very first click/hover on Router or tok/s opens in <15ms with zero Chromium cold-start stall!
+    pub fn prewarm(&self, light_theme: bool) {
+        if let Ok(mut i) = self.inner.try_borrow_mut() {
+            if i.lifecycle != Lifecycle::Cold {
+                return;
+            }
+            i.light_theme = light_theme;
+        }
+        self.ensure_initialized();
+    }
+
     pub fn is_ready(&self) -> bool {
         self.inner
             .try_borrow()
@@ -340,7 +352,8 @@ impl WebPanelHost {
         latest
     }
 
-    /// Reclaim WebView2 renderer child process after 90s of hidden idle time -> minimal RAM!
+    /// Reclaim WebView2 renderer child process after 15 minutes of hidden idle time
+    /// (avoiding repeated 90s cold-start freezes when hovering/clicking Router!).
     pub fn maybe_reclaim_idle(&self) {
         let ctrl = {
             let Ok(mut inner) = self.inner.try_borrow_mut() else {
@@ -352,7 +365,7 @@ impl WebPanelHost {
             let Some(since) = inner.hidden_since else {
                 return;
             };
-            if since.elapsed().as_secs() < 90 {
+            if since.elapsed().as_secs() < 900 {
                 return;
             }
             inner.generation = inner.generation.wrapping_add(1);

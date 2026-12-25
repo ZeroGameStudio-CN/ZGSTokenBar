@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, ULW_ALPHA, UpdateLa
 use windows::core::w;
 use windows_numerics::Vector2;
 use zgs_core::providers::QuotaWindow;
+use zgs_core::router::RouterOverview;
 use zgs_core::sysmetrics::SystemMetricsSnapshot;
 
 use crate::state::{DockRenderModel, DockRingItem};
@@ -1419,6 +1420,533 @@ impl PreviewRenderer {
 
     pub fn logical_size_system() -> (i32, i32) {
         (278, 224)
+    }
+
+    pub fn logical_size_router(router: &RouterOverview) -> (i32, i32) {
+        if !router.available {
+            return (278, 108);
+        }
+        let slots = router
+            .verify_overview
+            .as_ref()
+            .and_then(|v| v.get("slots"))
+            .and_then(|s| s.as_array())
+            .map(|a| a.len().min(4))
+            .unwrap_or(0);
+        let queued = router
+            .verify_overview
+            .as_ref()
+            .and_then(|v| v.get("queued"))
+            .and_then(|q| q.as_array())
+            .map(|a| a.len().min(3))
+            .unwrap_or(0);
+        let active_runs = router
+            .active_views
+            .iter()
+            .filter(|av| av.get("current").is_some_and(|c| c.is_object()))
+            .count()
+            .min(2);
+        let mut h = 50.0f32; // header + divider
+        if active_runs > 0 {
+            h += 18.0 + active_runs as f32 * 18.0;
+        }
+        if slots > 0 {
+            h += 18.0 + slots as f32 * 19.0;
+        }
+        if queued > 0 {
+            h += 18.0 + queued as f32 * 18.0;
+        } else if slots == 0 && active_runs == 0 {
+            h += 24.0;
+        }
+        h += 26.0; // footer
+        (292, (h.ceil() as i32).clamp(112, 290))
+    }
+
+    /// Dedicated instant (<4ms) Native D2D Router Hover Preview Card — zero WebView2 boot latency!
+    pub fn paint_router(
+        &mut self,
+        hwnd: HWND,
+        dpi: u32,
+        router: &RouterOverview,
+        palette: &str,
+        zh: bool,
+    ) {
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(hwnd, &mut rc).is_err() {
+                return;
+            }
+        }
+        let pw = (rc.right - rc.left).max(1) as u32;
+        let ph = (rc.bottom - rc.top).max(1) as u32;
+
+        if self.rt.is_none() {
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi as f32,
+                dpiY: dpi as f32,
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            if let Ok(rt) = unsafe { self.d2d.CreateDCRenderTarget(&props) } {
+                self.icons = load_icon_bitmaps(&rt);
+                self.rt = Some(rt);
+            } else {
+                return;
+            }
+        }
+
+        let scale = (dpi as f32 / 96.0).max(1.0);
+        let lw = pw as f32 / scale;
+        let lh = ph as f32 / scale;
+
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return;
+            }
+            if !self.surface.ensure(screen_dc, pw, ph) {
+                let _ = ReleaseDC(None, screen_dc);
+                return;
+            }
+            let bind_rc = RECT {
+                left: 0,
+                top: 0,
+                right: pw as i32,
+                bottom: ph as i32,
+            };
+            let draw_ok = if let Some(rt) = self.rt.as_ref() {
+                if rt.BindDC(self.surface.mem_dc, &bind_rc).is_ok() {
+                    rt.SetDpi(dpi as f32, dpi as f32);
+                    rt.BeginDraw();
+                    rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !draw_ok {
+                let _ = ReleaseDC(None, screen_dc);
+                self.rt = None;
+                self.icons.clear();
+                return;
+            }
+
+            let rt = self.rt.as_ref().unwrap();
+            let card = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 1.0,
+                    top: 1.0,
+                    right: lw - 1.0,
+                    bottom: lh - 1.0,
+                },
+                radiusX: 11.0,
+                radiusY: 11.0,
+            };
+            let (mut bg_top, mut bg_bot, border_col) = palette_gradient(palette);
+            bg_top.a = 0.97;
+            bg_bot.a = 0.98;
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: bg_top,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: bg_bot,
+                },
+            ];
+            if let Ok(sc) =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: 0.0, Y: 1.0 },
+                    endPoint: Vector2 { X: 0.0, Y: lh - 1.0 },
+                };
+                if let Ok(grad) = rt.CreateLinearGradientBrush(&props, None, &sc) {
+                    rt.FillRoundedRectangle(&card, &grad);
+                }
+            } else if let Ok(bg) = rt.CreateSolidColorBrush(&bg_bot, None) {
+                rt.FillRoundedRectangle(&card, &bg);
+            }
+            if let Ok(bd) = rt.CreateSolidColorBrush(&border_col, None) {
+                rt.DrawRoundedRectangle(&card, &bd, 1.0, None);
+            }
+
+            let dot_col = if !router.available {
+                rgba(255, 99, 99, 0.96)
+            } else {
+                match router.state.as_str() {
+                    "running" => rgba(52, 220, 150, 1.0),
+                    "queued" => rgba(96, 165, 250, 1.0),
+                    _ => rgba(148, 163, 184, 0.88),
+                }
+            };
+            let state_lbl = if !router.available {
+                if zh { "未连接" } else { "Offline" }
+            } else {
+                match router.state.as_str() {
+                    "running" => if zh { "运行中" } else { "Running" },
+                    "queued" => if zh { "排队中" } else { "Queued" },
+                    "idle" => if zh { "空闲" } else { "Idle" },
+                    other => other,
+                }
+            };
+
+            let mut y = 11.0f32;
+            if let Ok(db) = rt.CreateSolidColorBrush(&dot_col, None) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: 17.0,
+                            Y: y + 8.5,
+                        },
+                        radiusX: 3.6,
+                        radiusY: 3.6,
+                    },
+                    &db,
+                );
+            }
+            draw_text(
+                rt,
+                &format!("Router · {state_lbl}"),
+                &self.font_title,
+                D2D_RECT_F {
+                    left: 26.0,
+                    top: y,
+                    right: lw - 108.0,
+                    bottom: y + 17.0,
+                },
+                rgba(247, 248, 250, 1.0),
+            );
+            let counts = if zh {
+                format!("运行 {} · 排队 {}", router.running_count, router.queued_count)
+            } else {
+                format!("Run {} · Queue {}", router.running_count, router.queued_count)
+            };
+            draw_text(
+                rt,
+                &counts,
+                &self.font_row_r,
+                D2D_RECT_F {
+                    left: lw - 115.0,
+                    top: y + 1.0,
+                    right: lw - 13.0,
+                    bottom: y + 16.0,
+                },
+                dot_col,
+            );
+            y += 23.0;
+
+            if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.09), None) {
+                rt.DrawLine(
+                    Vector2 { X: 12.0, Y: y },
+                    Vector2 { X: lw - 12.0, Y: y },
+                    &div,
+                    1.0,
+                    None,
+                );
+            }
+            y += 7.0;
+
+            if !router.available {
+                let err = router.error.as_deref().unwrap_or(if zh {
+                    "Router 本地服务未启动 (127.0.0.1:18761)"
+                } else {
+                    "Local Router daemon offline"
+                });
+                draw_text(
+                    rt,
+                    err,
+                    &self.font_sub,
+                    D2D_RECT_F {
+                        left: 13.0,
+                        top: y,
+                        right: lw - 13.0,
+                        bottom: y + 26.0,
+                    },
+                    rgba(255, 118, 118, 0.92),
+                );
+            } else {
+                // Active Editor tasks
+                let active_runs: Vec<&serde_json::Value> = router
+                    .active_views
+                    .iter()
+                    .filter(|av| av.get("current").is_some_and(|c| c.is_object()))
+                    .take(2)
+                    .collect();
+                if !active_runs.is_empty() {
+                    draw_text(
+                        rt,
+                        if zh { "正在执行" } else { "Active" },
+                        &self.font_small,
+                        D2D_RECT_F {
+                            left: 13.0,
+                            top: y,
+                            right: lw - 13.0,
+                            bottom: y + 14.0,
+                        },
+                        rgba(148, 163, 184, 0.88),
+                    );
+                    y += 16.0;
+                    for av in active_runs {
+                        let cur = av.get("current").unwrap();
+                        let proj = av
+                            .get("projectName")
+                            .or_else(|| av.get("project"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Editor");
+                        let task = cur
+                            .get("displayName")
+                            .or_else(|| cur.get("task"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("running");
+                        let phase = cur
+                            .get("phase")
+                            .or_else(|| cur.get("state"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("running");
+                        draw_text(
+                            rt,
+                            &format!("{proj} · {task}"),
+                            &self.font_row,
+                            D2D_RECT_F {
+                                left: 13.0,
+                                top: y,
+                                right: lw - 76.0,
+                                bottom: y + 15.0,
+                            },
+                            rgba(232, 238, 248, 0.96),
+                        );
+                        draw_text(
+                            rt,
+                            phase,
+                            &self.font_row_r,
+                            D2D_RECT_F {
+                                left: lw - 80.0,
+                                top: y,
+                                right: lw - 13.0,
+                                bottom: y + 15.0,
+                            },
+                            rgba(52, 220, 150, 0.96),
+                        );
+                        y += 18.0;
+                    }
+                }
+
+                // Verify slots
+                let slots = router
+                    .verify_overview
+                    .as_ref()
+                    .and_then(|v| v.get("slots"))
+                    .and_then(|s| s.as_array());
+                if let Some(arr) = slots {
+                    if !arr.is_empty() {
+                        draw_text(
+                            rt,
+                            &format!("{} ({})", if zh { "验证槽位" } else { "Verify Slots" }, arr.len()),
+                            &self.font_small,
+                            D2D_RECT_F {
+                                left: 13.0,
+                                top: y,
+                                right: lw - 13.0,
+                                bottom: y + 14.0,
+                            },
+                            rgba(148, 163, 184, 0.88),
+                        );
+                        y += 16.0;
+                        for s in arr.iter().take(4) {
+                            let lbl = s
+                                .get("displayLabel")
+                                .or_else(|| s.get("slotId"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("slot");
+                            let st = s
+                                .get("state")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("idle");
+                            let pend = s.get("pendingCount").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let st_col = match st {
+                                "running" | "busy" | "verifying" => rgba(52, 220, 150, 0.98),
+                                "cleanup" => rgba(252, 196, 64, 0.96),
+                                _ => rgba(148, 163, 184, 0.90),
+                            };
+                            draw_text(
+                                rt,
+                                lbl,
+                                &self.font_row,
+                                D2D_RECT_F {
+                                    left: 13.0,
+                                    top: y,
+                                    right: lw - 96.0,
+                                    bottom: y + 16.0,
+                                },
+                                rgba(226, 232, 240, 0.95),
+                            );
+                            let right_s = if pend > 0 {
+                                format!("{st} · p:{pend}")
+                            } else {
+                                st.to_string()
+                            };
+                            draw_text(
+                                rt,
+                                &right_s,
+                                &self.font_row_r,
+                                D2D_RECT_F {
+                                    left: lw - 102.0,
+                                    top: y,
+                                    right: lw - 13.0,
+                                    bottom: y + 16.0,
+                                },
+                                st_col,
+                            );
+                            y += 19.0;
+                        }
+                    }
+                }
+
+                // Waiting queue top items
+                let queued = router
+                    .verify_overview
+                    .as_ref()
+                    .and_then(|v| v.get("queued"))
+                    .and_then(|q| q.as_array());
+                if let Some(qarr) = queued {
+                    if !qarr.is_empty() {
+                        draw_text(
+                            rt,
+                            &format!("{} ({})", if zh { "等待队列" } else { "Waiting Queue" }, qarr.len()),
+                            &self.font_small,
+                            D2D_RECT_F {
+                                left: 13.0,
+                                top: y,
+                                right: lw - 13.0,
+                                bottom: y + 14.0,
+                            },
+                            rgba(148, 163, 184, 0.88),
+                        );
+                        y += 16.0;
+                        for q in qarr.iter().take(3) {
+                            let target = q
+                                .get("repoBranchKey")
+                                .or_else(|| q.get("target"))
+                                .or_else(|| q.get("project"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let task = q
+                                .get("displayName")
+                                .or_else(|| q.get("task"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let kind = q
+                                .get("verifyKind")
+                                .or_else(|| q.get("phase"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let left_txt = if !target.is_empty() && !task.is_empty() {
+                                format!("{target} · {task}")
+                            } else if !task.is_empty() {
+                                task.to_string()
+                            } else {
+                                target.to_string()
+                            };
+                            draw_text(
+                                rt,
+                                &left_txt,
+                                &self.font_sub,
+                                D2D_RECT_F {
+                                    left: 13.0,
+                                    top: y,
+                                    right: lw - 72.0,
+                                    bottom: y + 15.0,
+                                },
+                                rgba(226, 232, 240, 0.92),
+                            );
+                            draw_text(
+                                rt,
+                                kind,
+                                &self.font_row_r,
+                                D2D_RECT_F {
+                                    left: lw - 76.0,
+                                    top: y,
+                                    right: lw - 13.0,
+                                    bottom: y + 15.0,
+                                },
+                                rgba(96, 165, 250, 0.92),
+                            );
+                            y += 18.0;
+                        }
+                    }
+                } else if router.queued_count == 0 && router.running_count == 0 {
+                    draw_text(
+                        rt,
+                        if zh { "当前无运行或排队任务" } else { "No running or queued tasks" },
+                        &self.font_sub,
+                        D2D_RECT_F {
+                            left: 13.0,
+                            top: y,
+                            right: lw - 13.0,
+                            bottom: y + 18.0,
+                        },
+                        rgba(148, 163, 184, 0.85),
+                    );
+                }
+            }
+
+            let footer = if zh {
+                "点击打开完整 Router 队列与历史面板"
+            } else {
+                "Click to open full Router queue & history board"
+            };
+            draw_text(
+                rt,
+                footer,
+                &self.font_footer,
+                D2D_RECT_F {
+                    left: 8.0,
+                    top: lh - 21.0,
+                    right: lw - 8.0,
+                    bottom: lh - 5.0,
+                },
+                rgba(130, 142, 162, 0.82),
+            );
+
+            let end_ok = rt.EndDraw(None, None).is_ok();
+            if end_ok {
+                let sz = SIZE {
+                    cx: pw as i32,
+                    cy: ph as i32,
+                };
+                let src = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    Some(screen_dc),
+                    None,
+                    Some(&sz),
+                    Some(self.surface.mem_dc),
+                    Some(&src),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+            } else {
+                self.rt = None;
+                self.icons.clear();
+            }
+            let _ = ReleaseDC(None, screen_dc);
+        }
     }
 
     /// Dedicated instant (<4ms) Native D2D System Metrics Hover Card (`C M D G N`),

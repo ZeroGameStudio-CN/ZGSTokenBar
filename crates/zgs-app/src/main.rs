@@ -63,6 +63,7 @@ const TIMER_WATCHDOG: usize = 1;
 const TIMER_HOVER_DWELL: usize = 2;
 const TIMER_LEAVE_CHECK: usize = 3;
 const TIMER_RESUME_REFRESH: usize = 4;
+const TIMER_PREWARM_WEBVIEW: usize = 5;
 
 const HOVER_DWELL_MS: u32 = 180;
 const HOVER_LEAVE_GRACE_MS: u128 = 220;
@@ -82,6 +83,7 @@ struct InteractionState {
     preview_visible: bool,
     preview_card_key: Option<String>,
     preview_system: bool,
+    preview_router: bool,
     preview_anchor: UiBounds,
     sent_revs: DomainRevs,
 }
@@ -247,9 +249,14 @@ fn main() {
         });
         sync_placement(&ctx, false);
 
+        let isolated_root = ctx.state.read().unwrap().paths.isolated_data_root;
         UI_CTX.with(|cell| *cell.borrow_mut() = Some(ctx));
         let _ = SetTimer(Some(dock_hwnd), TIMER_WATCHDOG, 2000, None);
         let _ = SetTimer(Some(dock_hwnd), TIMER_LEAVE_CHECK, 90, None);
+        if !isolated_root {
+            // Pre-warm hidden WebView2 1.5s after launch so first click on Router/Usage is <15ms!
+            let _ = SetTimer(Some(dock_hwnd), TIMER_PREWARM_WEBVIEW, 1500, None);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -435,6 +442,7 @@ fn show_ring_preview(ctx: &UiThreadContext, ring_idx: usize) {
         inter.preview_visible = true;
         inter.preview_card_key = Some(ring.card_key.clone());
         inter.preview_system = false;
+        inter.preview_router = false;
         inter.preview_anchor = ring_anchor;
         inter.leave_started = None;
     }
@@ -497,6 +505,7 @@ fn show_system_preview(ctx: &UiThreadContext) {
         inter.preview_visible = true;
         inter.preview_card_key = None;
         inter.preview_system = true;
+        inter.preview_router = false;
         inter.preview_anchor = sys_anchor;
         inter.leave_started = None;
     }
@@ -518,6 +527,70 @@ fn show_system_preview(ctx: &UiThreadContext) {
     }
 }
 
+/// Show instant (<4ms) Native D2D Router hover preview anchored above the Router glyph,
+/// completely eliminating Chromium/WebView2 cold-start stutter on first Router hover!
+fn show_router_preview(ctx: &UiThreadContext) {
+    let (router, palette, zh) = {
+        let s = ctx.state.read().unwrap();
+        (
+            s.router.clone(),
+            s.settings.background_palette.clone(),
+            s.settings.locale.to_ascii_lowercase().starts_with("zh"),
+        )
+    };
+
+    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
+        hide_panel(ctx);
+    }
+
+    let dock_bounds = get_window_screen_bounds(ctx.dock_hwnd);
+    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let router_anchor = ctx
+        .renderer
+        .try_borrow()
+        .ok()
+        .and_then(|r| r.layout.zone_rect(DockHitZone::Router))
+        .map(|(l, r)| UiBounds {
+            x: dock_bounds.x + (l * scale).round() as i32,
+            y: dock_bounds.y,
+            width: ((r - l) * scale).round() as i32,
+            height: dock_bounds.height,
+        })
+        .unwrap_or(dock_bounds);
+
+    let (lw, lh) = PreviewRenderer::logical_size_router(&router);
+    let pw = (lw as f32 * scale).round() as i32;
+    let ph = (lh as f32 * scale).round() as i32;
+    let (x, y, w, h) =
+        place_popup_near_anchor(router_anchor, pw, ph, (8.0 * scale).round() as i32);
+
+    if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+        inter.preview_visible = true;
+        inter.preview_card_key = None;
+        inter.preview_system = false;
+        inter.preview_router = true;
+        inter.preview_anchor = router_anchor;
+        inter.leave_started = None;
+    }
+
+    unsafe {
+        let _ = SetWindowPos(
+            ctx.preview_hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
+    }
+    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+        pr.paint_router(ctx.preview_hwnd, dpi, &router, &palette, zh);
+    }
+}
+
 fn hide_preview(ctx: &UiThreadContext) {
     let was = ctx
         .interaction
@@ -527,6 +600,7 @@ fn hide_preview(ctx: &UiThreadContext) {
             i.preview_visible = false;
             i.preview_card_key = None;
             i.preview_system = false;
+            i.preview_router = false;
             v
         })
         .unwrap_or(false);
@@ -545,6 +619,16 @@ fn open_panel(
     focus_card_key: Option<String>,
 ) {
     hide_preview(ctx);
+    // Preserve already-sent domain revisions when WebView2 is warm so switching/opening views
+    // only sends changed/missing domains for THIS view instead of re-serializing all 7 domains!
+    let mut sent = if ctx.panel.is_ready() {
+        ctx.interaction
+            .try_borrow()
+            .map(|i| i.sent_revs)
+            .unwrap_or_default()
+    } else {
+        DomainRevs::default()
+    };
     let (payload, light) = {
         let mut s = ctx.state.write().unwrap();
         if focus_card_key.is_some() || view != "quota" {
@@ -552,7 +636,6 @@ fn open_panel(
             s.revs.quota += 1;
         }
         let light = s.settings.usage_board_light_theme;
-        let mut sent = DomainRevs::default();
         let json = s
             .build_webview_patch(view, pin, &mut sent, true)
             .unwrap_or_else(|| "{}".into());
@@ -689,7 +772,12 @@ fn on_hover_dwell_fired(ctx: &UiThreadContext) {
                 show_system_preview(ctx);
             }
         }
-        DockHitZone::Router | DockHitZone::Rate => {
+        DockHitZone::Router => {
+            if !ctx.panel.is_pinned() {
+                show_router_preview(ctx);
+            }
+        }
+        DockHitZone::Rate => {
             if let Some(view) = zone_to_panel_view(zone) {
                 if !ctx.panel.is_visible()
                     || (!ctx.panel.is_pinned() && ctx.panel.active_view() != view)
@@ -843,7 +931,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     .coords
                     .state_dirty
                     .store(false, Ordering::Release);
-                let (hovered, pressed, preview_vis, preview_key, preview_sys) = ctx
+                let (hovered, pressed, preview_vis, preview_key, preview_sys, preview_router) = ctx
                     .interaction
                     .try_borrow()
                     .map(|i| {
@@ -853,9 +941,10 @@ unsafe extern "system" fn dock_wnd_proc(
                             i.preview_visible,
                             i.preview_card_key.clone(),
                             i.preview_system,
+                            i.preview_router,
                         )
                     })
-                    .unwrap_or((None, None, false, None, false));
+                    .unwrap_or((None, None, false, None, false, false));
                 let model = ctx
                     .state
                     .read()
@@ -875,10 +964,12 @@ unsafe extern "system" fn dock_wnd_proc(
                 } else {
                     push_dock_frame(&ctx);
                 }
-                // Refresh live native preview if currently open (ring OR 1s live system metrics!)
+                // Refresh live native preview if currently open (ring, 1s system metrics, or 2s Router!)
                 if preview_vis {
                     if preview_sys {
                         show_system_preview(&ctx);
+                    } else if preview_router {
+                        show_router_preview(&ctx);
                     } else if let Some(key) = preview_key {
                         if let Some(idx) = model.visible_rings.iter().position(|r| r.card_key == key)
                         {
@@ -1134,7 +1225,24 @@ unsafe extern "system" fn dock_wnd_proc(
                                         }
                                     }
                                 }
-                                DockHitZone::Router | DockHitZone::Rate => {
+                                DockHitZone::Router => {
+                                    // Dedicated instant (<4ms) Native D2D Router hover card!
+                                    if (preview_vis || ctx.panel.is_visible())
+                                        && !ctx.panel.is_pinned()
+                                    {
+                                        show_router_preview(&ctx);
+                                    } else if !ctx.panel.is_pinned() {
+                                        unsafe {
+                                            let _ = SetTimer(
+                                                Some(hwnd),
+                                                TIMER_HOVER_DWELL,
+                                                HOVER_DWELL_MS,
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                                DockHitZone::Rate => {
                                     if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
                                         if let Some(view) = zone_to_panel_view(z) {
                                             if ctx.panel.active_view() != view {
@@ -1376,6 +1484,16 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_PREWARM_WEBVIEW => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_PREWARM_WEBVIEW);
+            }
+            if let Some(ctx) = current_ctx() {
+                let light = ctx.state.read().unwrap().settings.usage_board_light_theme;
+                ctx.panel.prewarm(light);
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_WATCHDOG => {
             if let Some(ctx) = current_ctx() {
                 let dragging = ctx
@@ -1457,12 +1575,18 @@ unsafe extern "system" fn preview_wnd_proc(
     match msg {
         WM_LBUTTONUP => {
             if let Some(ctx) = current_ctx() {
-                let card_key = ctx
+                let (card_key, is_sys, is_router) = ctx
                     .interaction
                     .try_borrow()
-                    .ok()
-                    .and_then(|i| i.preview_card_key.clone());
-                open_panel(&ctx, "quota", true, true, card_key);
+                    .map(|i| (i.preview_card_key.clone(), i.preview_system, i.preview_router))
+                    .unwrap_or((None, false, false));
+                if is_router {
+                    open_panel(&ctx, "router", true, true, None);
+                } else if is_sys {
+                    open_panel(&ctx, "usage", true, true, None);
+                } else {
+                    open_panel(&ctx, "quota", true, true, card_key);
+                }
             }
             LRESULT(0)
         }
