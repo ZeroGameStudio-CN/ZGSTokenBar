@@ -110,27 +110,21 @@ impl QuotaCard {
             .and_then(|w| w.remaining_percent())
     }
 
-    pub fn select_primary_and_secondary<'a>(
-        &'a self,
-        window_mode: &str,
-        agy_primary_group: &str,
-    ) -> (Option<&'a QuotaWindow>, Option<&'a QuotaWindow>) {
-        if self.windows.is_empty() {
-            return (None, None);
+    /// Return windows filtered by `antigravityPrimaryGroup` for Antigravity cards
+    /// (e.g. `"Gemini Models"` returns ONLY Gemini 7d/5h windows, excluding Claude/GPT).
+    pub fn windows_for_group(&self, agy_primary_group: &str) -> Vec<&QuotaWindow> {
+        if self.provider != "antigravity" || agy_primary_group.trim().is_empty() {
+            return self.windows.iter().collect();
         }
-        let group_token = if self.provider == "antigravity" && !agy_primary_group.trim().is_empty() {
-            let g = agy_primary_group.to_ascii_lowercase();
-            if g.contains("gemini") || g.contains("argon") {
-                Some("gemini")
-            } else if g.contains("claude") || g.contains("gpt") {
-                Some("claude")
-            } else {
-                None
-            }
+        let g = agy_primary_group.to_ascii_lowercase();
+        let group_token = if g.contains("gemini") || g.contains("argon") {
+            Some("gemini")
+        } else if g.contains("claude") || g.contains("gpt") {
+            Some("claude")
         } else {
             None
         };
-        let pool: Vec<&QuotaWindow> = match group_token {
+        match group_token {
             Some(tok) => {
                 let matched: Vec<&QuotaWindow> = self
                     .windows
@@ -144,7 +138,18 @@ impl QuotaCard {
                 }
             }
             None => self.windows.iter().collect(),
-        };
+        }
+    }
+
+    pub fn select_primary_and_secondary<'a>(
+        &'a self,
+        window_mode: &str,
+        agy_primary_group: &str,
+    ) -> (Option<&'a QuotaWindow>, Option<&'a QuotaWindow>) {
+        if self.windows.is_empty() {
+            return (None, None);
+        }
+        let pool = self.windows_for_group(agy_primary_group);
         let primary = match window_mode {
             "5h" | "short" => pool
                 .iter()
@@ -167,9 +172,10 @@ impl QuotaCard {
                 })
                 .or_else(|| pool.first().copied()),
         };
+        // Secondary MUST ALSO come strictly from `pool` (e.g. Gemini 5h paired with Gemini 7d — NEVER Claude/GPT!)
         let secondary = primary.and_then(|p| {
-            self.windows
-                .iter()
+            pool.iter()
+                .copied()
                 .filter(|w| w.label != p.label && w.remaining_percent().is_some())
                 .min_by(|a, b| {
                     a.remaining_percent()
@@ -545,6 +551,11 @@ impl QuotaEngine {
         let raw = fs::read_to_string(auth_path).ok()?;
         let val: Value = serde_json::from_str(&raw).ok()?;
         let token = find_string_recursive(&val, &["access_token", "accessToken", "token"])?;
+        let local_selector = find_string_recursive(&val, &["email"]).or_else(|| {
+            val.as_object()
+                .and_then(|m| m.keys().next())
+                .cloned()
+        });
         let resp = self
             .client
             .get("https://cli-chat-proxy.grok.com/v1/billing?format=credits")
@@ -571,8 +582,8 @@ impl QuotaEngine {
             badge: None,
             accent: "#38bdf8".into(),
             active: true,
-            account_hint: None,
-            selector: None,
+            account_hint: local_selector.clone(),
+            selector: local_selector,
             source: "api".into(),
             windows: vec![QuotaWindow {
                 label: "7d".into(),
@@ -1342,6 +1353,10 @@ mod tests {
         };
         assert_eq!(card.primary_remaining_for("smart", "Gemini Models"), Some(80.0));
         assert_eq!(card.primary_remaining_for("smart", "Claude/GPT"), Some(30.0));
+        // Secondary for Gemini Models must NEVER leak Claude/GPT windows!
+        let (p, s) = card.select_primary_and_secondary("7d", "Gemini Models");
+        assert_eq!(p.unwrap().label, "Gemini Pro");
+        assert!(s.is_none(), "Claude/GPT leaked as secondary: {:?}", s);
         let hint_ok = compute_pace_hint(&card.windows[0], now).unwrap();
         assert!(hint_ok.contains("重置时余"), "unexpected hint: {hint_ok}");
         let hint_deplete = compute_pace_hint(&card.windows[1], now).unwrap();

@@ -85,6 +85,7 @@ pub struct DockRenderModel {
     pub cpu_pct: Option<f64>,
     pub mem_pct: Option<f64>,
     pub disk_pct: Option<f64>,
+    pub gpu_pct: Option<f64>,
     pub net_pct: Option<f64>,
     pub tok_per_sec: Option<f64>,
 }
@@ -299,6 +300,11 @@ impl SharedAppState {
             let mode = self.settings.ring_window_mode_for(&card.provider);
             let (primary_w, secondary_w) =
                 card.select_primary_and_secondary(mode, &self.settings.antigravity_primary_group);
+            let filtered_windows: Vec<QuotaWindow> = card
+                .windows_for_group(&self.settings.antigravity_primary_group)
+                .into_iter()
+                .cloned()
+                .collect();
             let rem = primary_w.and_then(|w| w.remaining_percent());
             let sec_rem = secondary_w.and_then(|w| w.remaining_percent());
             let pace_warning = primary_w
@@ -319,7 +325,7 @@ impl SharedAppState {
                         secondary_remaining_percent: sec_rem,
                         pace_warning,
                         has_error: card.error.is_some(),
-                        windows: card.windows.clone(),
+                        windows: filtered_windows,
                         reset_cards: card.reset_cards.clone(),
                         captured_at: card.captured_at,
                         error: card.error.clone(),
@@ -375,6 +381,7 @@ impl SharedAppState {
             cpu_pct: self.system.cpu_percent,
             mem_pct: self.system.memory_percent,
             disk_pct: self.system.disk_percent,
+            gpu_pct: self.system.gpu_percent,
             net_pct: self.system.net_util_percent,
             tok_per_sec: self.live_rate.total_tok_s,
         }

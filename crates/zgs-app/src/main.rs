@@ -1126,10 +1126,9 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            if let Some(ctx) = current_ctx() {
+            // CRITICAL: Extract (was_dragging, pressed_zone) BEFORE calling ReleaseCapture(),
+            // because Win32 ReleaseCapture() synchronously dispatches WM_CAPTURECHANGED which resets drag state!
+            let state_opt = current_ctx().map(|ctx| {
                 let (was_dragging, pressed_zone) = {
                     let mut inter = ctx.interaction.borrow_mut();
                     inter.mouse_down = false;
@@ -1138,9 +1137,14 @@ unsafe extern "system" fn dock_wnd_proc(
                     inter.dragging = false;
                     (d, pz)
                 };
+                (ctx, was_dragging, pressed_zone)
+            });
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if let Some((ctx, was_dragging, pressed_zone)) = state_opt {
                 push_dock_frame(&ctx);
                 if was_dragging {
-                    // Save position asynchronously off UI thread
                     let (paths, snap) = {
                         let s = ctx.state.read().unwrap();
                         (s.paths.clone(), s.settings.clone())
@@ -1159,7 +1163,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     .map(|r| r.hit_test(x / scale, y / scale))
                     .unwrap_or(DockHitZone::Background);
 
-                // Only fire click if release matches press target (never misfire on blank background!)
+                // Match press & release target (if cursor stayed inside the same interactive zone)
                 let Some(target) = pressed_zone.filter(|&p| p == release_zone) else {
                     return LRESULT(0);
                 };

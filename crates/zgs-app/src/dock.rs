@@ -4,17 +4,20 @@ use std::f32::consts::PI;
 use chrono::{DateTime, Utc};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap,
-    ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_GAMMA_2_2, D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget,
+    ID2D1Factory, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -79,7 +82,7 @@ pub struct BlockLayout {
 #[derive(Debug, Clone, Default)]
 pub struct DockLayout {
     pub logical_width: i32,
-    pub collapse_rect: (f32, f32),
+    pub collapse_rect: Option<(f32, f32)>,
     pub blocks: Vec<BlockLayout>,
     pub ring_rects: Vec<(usize, f32, f32)>,
     pub overflow_rect: Option<(f32, f32)>,
@@ -92,25 +95,23 @@ impl DockLayout {
     pub fn compute(model: &DockRenderModel, logical_height: f32) -> Self {
         let mut layout = Self::default();
         let lh = logical_height;
-        let mut x = 6.0f32;
-
-        // Always keep collapse toggle (« / ») pinned on the left.
-        let tog_l = x;
-        let tog_r = tog_l + 16.0;
-        layout.collapse_rect = (tog_l, tog_r);
-        layout.hit_zones.push(HitRect {
-            zone: DockHitZone::CollapseToggle,
-            left: 0.0,
-            top: 0.0,
-            right: tog_r + 2.0,
-            bottom: lh,
-        });
-        x = tog_r + 3.0;
 
         if model.collapsed {
+            let mut x = 5.0f32;
+            let tog_l = x;
+            let tog_r = tog_l + 18.0;
+            layout.collapse_rect = Some((tog_l, tog_r));
+            layout.hit_zones.push(HitRect {
+                zone: DockHitZone::CollapseToggle,
+                left: 0.0,
+                top: 0.0,
+                right: tog_r + 2.0,
+                bottom: lh,
+            });
+            x = tog_r + 3.0;
             if model.router_enabled {
                 let r_l = x;
-                let r_r = x + 16.0;
+                let r_r = x + 20.0;
                 layout.blocks.push(BlockLayout {
                     id: "router".into(),
                     left: r_l,
@@ -123,10 +124,10 @@ impl DockLayout {
                     right: r_r,
                     bottom: lh,
                 });
-                x = r_r + 2.0;
+                x = r_r + 3.0;
             }
             let rate_l = x;
-            let rate_r = rate_l + 60.0;
+            let rate_r = rate_l + 44.0;
             layout.blocks.push(BlockLayout {
                 id: "rate".into(),
                 left: rate_l,
@@ -143,6 +144,8 @@ impl DockLayout {
             return layout;
         }
 
+        // Expanded dock: NO left « arrow clutter — clean glass pill padding directly into blocks!
+        let mut x = 7.0f32;
         let mut drew_any_block = false;
         let order: Vec<&str> = if model.block_order.is_empty() {
             vec!["accounts", "router", "system", "rate"]
@@ -166,8 +169,8 @@ impl DockLayout {
                 continue;
             }
             if drew_any_block {
-                layout.dividers.push(x + 2.0);
-                x += 8.0;
+                layout.dividers.push(x + 3.0);
+                x += 7.0;
             }
             drew_any_block = true;
             let b_left = x;
@@ -176,7 +179,7 @@ impl DockLayout {
                 "accounts" => {
                     for idx in 0..model.visible_rings.len() {
                         let rl = x;
-                        let rr = x + 34.0;
+                        let rr = x + 32.0;
                         layout.ring_rects.push((idx, rl, rr));
                         layout.hit_zones.push(HitRect {
                             zone: DockHitZone::Ring(idx),
@@ -189,20 +192,20 @@ impl DockLayout {
                     }
                     if model.hidden_ring_count > 0 || model.show_collapse_overflow {
                         let cl = x + 2.0;
-                        let cr = cl + 24.0;
+                        let cr = cl + 20.0;
                         layout.overflow_rect = Some((cl, cr));
                         layout.hit_zones.push(HitRect {
                             zone: DockHitZone::Overflow,
-                            left: cl,
+                            left: cl - 1.0,
                             top: 0.0,
                             right: cr + 2.0,
                             bottom: lh,
                         });
-                        x = cr + 4.0;
+                        x = cr + 2.0;
                     }
                 }
                 "router" => {
-                    let rr = x + 38.0;
+                    let rr = x + 28.0;
                     layout.hit_zones.push(HitRect {
                         zone: DockHitZone::Router,
                         left: b_left,
@@ -213,8 +216,8 @@ impl DockLayout {
                     x = rr;
                 }
                 "system" => {
-                    let bars = if model.disk_pct.is_some() { 4 } else { 3 };
-                    let sr = x + (bars as f32 * 8.0) + 4.0;
+                    // Classic 5 columns: C M D G N (8.4 DIP each + 2 DIP padding = 44 DIP)
+                    let sr = x + 44.0;
                     layout.hit_zones.push(HitRect {
                         zone: DockHitZone::System,
                         left: b_left,
@@ -225,7 +228,8 @@ impl DockLayout {
                     x = sr;
                 }
                 "rate" => {
-                    let rr = x + 58.0;
+                    // Compact rate column matching legacy GlassDockPainter.DrawRate
+                    let rr = x + 44.0;
                     layout.hit_zones.push(HitRect {
                         zone: DockHitZone::Rate,
                         left: b_left,
@@ -244,7 +248,7 @@ impl DockLayout {
             });
         }
 
-        layout.logical_width = (x + 6.0).ceil().max(116.0) as i32;
+        layout.logical_width = (x + 7.0).ceil().max(96.0) as i32;
         layout
     }
 
@@ -363,7 +367,8 @@ pub struct DockRenderer {
     stroke_round: ID2D1StrokeStyle,
     font_rate: IDWriteTextFormat,
     font_unit: IDWriteTextFormat,
-    font_pct: IDWriteTextFormat,
+    font_chip: IDWriteTextFormat,
+    font_metric: IDWriteTextFormat,
     font_badge: IDWriteTextFormat,
     icons: HashMap<&'static str, ID2D1Bitmap>,
     pub layout: DockLayout,
@@ -379,6 +384,7 @@ impl DockRenderer {
                 &D2D1_STROKE_STYLE_PROPERTIES {
                     startCap: D2D1_CAP_STYLE_ROUND,
                     endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
                     ..Default::default()
                 },
                 None,
@@ -397,10 +403,11 @@ impl DockRenderer {
                 let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 Ok(f)
             };
-            let font_rate = mk_font(12.5, DWRITE_FONT_WEIGHT_BOLD)?;
-            let font_unit = mk_font(8.5, DWRITE_FONT_WEIGHT_REGULAR)?;
-            let font_pct = mk_font(8.5, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-            let font_badge = mk_font(9.5, DWRITE_FONT_WEIGHT_BOLD)?;
+            let font_rate = mk_font(11.5, DWRITE_FONT_WEIGHT_BOLD)?;
+            let font_unit = mk_font(7.5, DWRITE_FONT_WEIGHT_REGULAR)?;
+            let font_chip = mk_font(7.6, DWRITE_FONT_WEIGHT_BOLD)?;
+            let font_metric = mk_font(7.0, DWRITE_FONT_WEIGHT_BOLD)?;
+            let font_badge = mk_font(9.2, DWRITE_FONT_WEIGHT_BOLD)?;
             Ok(Self {
                 d2d,
                 _dwrite: dwrite,
@@ -409,7 +416,8 @@ impl DockRenderer {
                 stroke_round,
                 font_rate,
                 font_unit,
-                font_pct,
+                font_chip,
+                font_metric,
                 font_badge,
                 icons: HashMap::new(),
                 layout: DockLayout::default(),
@@ -508,7 +516,7 @@ impl DockRenderer {
             let rt = self.rt.as_ref().unwrap();
             let cy = lh / 2.0;
 
-            // Frosted translucent rounded glass pill honoring user backgroundPalette
+            // Frosted vertical-gradient rounded glass pill honoring user backgroundPalette
             let pill = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 0.75,
@@ -516,22 +524,52 @@ impl DockRenderer {
                     right: lw - 0.75,
                     bottom: lh - 1.0,
                 },
-                radiusX: 9.0,
-                radiusY: 9.0,
+                radiusX: 10.0,
+                radiusY: 10.0,
             };
-            let (bg_col, border_col) = palette_colors(&model.palette);
-            if let Ok(bg) = rt.CreateSolidColorBrush(&bg_col, None) {
+            let (bg_top, bg_bot, border_col) = palette_gradient(&model.palette);
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: bg_top,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: bg_bot,
+                },
+            ];
+            if let Ok(sc) =
+                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: 0.0, Y: 1.0 },
+                    endPoint: Vector2 { X: 0.0, Y: lh - 1.0 },
+                };
+                if let Ok(grad) = rt.CreateLinearGradientBrush(&props, None, &sc) {
+                    rt.FillRoundedRectangle(&pill, &grad);
+                }
+            } else if let Ok(bg) = rt.CreateSolidColorBrush(&bg_bot, None) {
                 rt.FillRoundedRectangle(&pill, &bg);
             }
             if let Ok(border) = rt.CreateSolidColorBrush(&border_col, None) {
                 rt.DrawRoundedRectangle(&pill, &border, 1.0, None);
             }
+            // Subtle top inner glass specular highlight
+            if let Ok(sheen) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None) {
+                rt.DrawLine(
+                    Vector2 { X: 10.0, Y: 1.8 },
+                    Vector2 { X: lw - 10.0, Y: 1.8 },
+                    &sheen,
+                    0.8,
+                    None,
+                );
+            }
 
             let draw_zone_hl = |l: f32, r: f32, zone: DockHitZone| {
                 let alpha = if model.pressed_zone == Some(zone) {
-                    0.20
+                    0.18
                 } else if model.hovered_zone == Some(zone) {
-                    0.11
+                    0.09
                 } else {
                     0.0
                 };
@@ -539,61 +577,65 @@ impl DockRenderer {
                     let hr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: l + 1.0,
-                            top: 3.5,
+                            top: 3.0,
                             right: (r - 1.0).max(l + 4.0),
-                            bottom: lh - 3.5,
+                            bottom: lh - 3.0,
                         },
-                        radiusX: 6.0,
-                        radiusY: 6.0,
+                        radiusX: 7.0,
+                        radiusY: 7.0,
                     };
                     if let Ok(hb) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, alpha), None) {
                         rt.FillRoundedRectangle(&hr, &hb);
                     }
-                    if model.hovered_zone == Some(zone) || model.pressed_zone == Some(zone) {
-                        if let Ok(ob) =
-                            rt.CreateSolidColorBrush(&rgba(255, 255, 255, alpha * 1.4), None)
-                        {
-                            rt.DrawRoundedRectangle(&hr, &ob, 0.75, None);
-                        }
+                    if let Ok(ob) =
+                        rt.CreateSolidColorBrush(&rgba(255, 255, 255, alpha * 1.35), None)
+                    {
+                        rt.DrawRoundedRectangle(&hr, &ob, 0.75, None);
                     }
                 }
             };
 
-            // 0) Collapse toggle chevron (« / »)
-            let (tog_l, tog_r) = layout.collapse_rect;
-            draw_zone_hl(tog_l - 1.0, tog_r + 1.0, DockHitZone::CollapseToggle);
-            let chevron: Vec<u16> = (if model.collapsed { "»" } else { "«" })
-                .encode_utf16()
-                .collect();
-            let tog_col = if model.hovered_zone == Some(DockHitZone::CollapseToggle) {
-                rgba(241, 245, 249, 0.98)
-            } else {
-                rgba(168, 178, 196, 0.82)
-            };
-            if let Ok(tb) = rt.CreateSolidColorBrush(&tog_col, None) {
-                rt.DrawText(
-                    &chevron,
-                    &self.font_badge,
-                    &D2D_RECT_F {
+            // Compact-only vector expand chevron (ONLY rendered when collapsed == true!)
+            if let Some((tog_l, tog_r)) = layout.collapse_rect {
+                let chip = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
                         left: tog_l,
-                        top: 0.0,
+                        top: cy - 8.5,
                         right: tog_r,
-                        bottom: lh,
+                        bottom: cy + 8.5,
                     },
-                    &tb,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
+                    radiusX: 8.5,
+                    radiusY: 8.5,
+                };
+                let bg_alpha = if model.pressed_zone == Some(DockHitZone::CollapseToggle) {
+                    0.26
+                } else if model.hovered_zone == Some(DockHitZone::CollapseToggle) {
+                    0.18
+                } else {
+                    0.10
+                };
+                if let Ok(fb) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, bg_alpha), None) {
+                    rt.FillRoundedRectangle(&chip, &fb);
+                }
+                let mx = (tog_l + tog_r) / 2.0;
+                draw_vector_chevron(
+                    rt,
+                    mx,
+                    cy,
+                    true,
+                    rgba(241, 245, 249, 0.94),
+                    &self.stroke_round,
                 );
             }
 
-            // Dividers
-            if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.11), None) {
+            // Hairline block dividers
+            if let Ok(div) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None) {
                 for &dx in &layout.dividers {
                     rt.DrawLine(
-                        Vector2 { X: dx, Y: 8.0 },
-                        Vector2 { X: dx, Y: lh - 8.0 },
+                        Vector2 { X: dx, Y: 8.5 },
+                        Vector2 { X: dx, Y: lh - 8.5 },
                         &div,
-                        1.0,
+                        0.9,
                         None,
                     );
                 }
@@ -605,150 +647,175 @@ impl DockRenderer {
                     "accounts" => {
                         for &(idx, rl, rr) in &layout.ring_rects {
                             if let Some(ring) = model.visible_rings.get(idx) {
-                                draw_zone_hl(rl, rr, DockHitZone::Ring(idx));
-                                self.draw_ring(rt, ring, rl, cy, model.hovered_zone == Some(DockHitZone::Ring(idx)));
+                                let hovered = model.hovered_zone == Some(DockHitZone::Ring(idx));
+                                let pressed = model.pressed_zone == Some(DockHitZone::Ring(idx));
+                                self.draw_ring(rt, ring, rl, rr - rl, cy, hovered, pressed);
                             }
                         }
                         if let Some((cl, cr)) = layout.overflow_rect {
+                            let chip_h = 17.0f32;
                             let chip = D2D1_ROUNDED_RECT {
                                 rect: D2D_RECT_F {
                                     left: cl,
-                                    top: cy - 9.0,
+                                    top: cy - chip_h / 2.0,
                                     right: cr,
-                                    bottom: cy + 9.0,
+                                    bottom: cy + chip_h / 2.0,
                                 },
-                                radiusX: 5.0,
-                                radiusY: 5.0,
+                                radiusX: chip_h / 2.0,
+                                radiusY: chip_h / 2.0,
                             };
                             let bg_alpha = if model.pressed_zone == Some(DockHitZone::Overflow) {
-                                0.24
+                                0.28
                             } else if model.hovered_zone == Some(DockHitZone::Overflow) {
-                                0.18
+                                0.21
                             } else {
-                                0.09
+                                0.12
                             };
                             if let Ok(fill) =
                                 rt.CreateSolidColorBrush(&rgba(255, 255, 255, bg_alpha), None)
                             {
                                 rt.FillRoundedRectangle(&chip, &fill);
                             }
-                            let lbl: Vec<u16> = if model.hidden_ring_count > 0 {
-                                format!("+{}", model.hidden_ring_count).encode_utf16().collect()
-                            } else {
-                                "‹".encode_utf16().collect()
-                            };
-                            if let Ok(txt) =
-                                rt.CreateSolidColorBrush(&rgba(232, 238, 248, 0.95), None)
+                            if let Ok(edge) =
+                                rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.18), None)
                             {
-                                rt.DrawText(
-                                    &lbl,
-                                    &self.font_badge,
-                                    &chip.rect,
-                                    &txt,
-                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                    DWRITE_MEASURING_MODE_NATURAL,
+                                rt.DrawRoundedRectangle(&chip, &edge, 0.75, None);
+                            }
+                            if model.hidden_ring_count > 0 {
+                                let lbl: Vec<u16> = format!("+{}", model.hidden_ring_count)
+                                    .encode_utf16()
+                                    .collect();
+                                if let Ok(txt) =
+                                    rt.CreateSolidColorBrush(&rgba(244, 247, 252, 0.96), None)
+                                {
+                                    rt.DrawText(
+                                        &lbl,
+                                        &self.font_badge,
+                                        &chip.rect,
+                                        &txt,
+                                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                        DWRITE_MEASURING_MODE_NATURAL,
+                                    );
+                                }
+                            } else {
+                                // Crisp D2D vector chevron (<) instead of ugly font glyph
+                                let mx = (cl + cr) / 2.0;
+                                draw_vector_chevron(
+                                    rt,
+                                    mx,
+                                    cy,
+                                    false,
+                                    rgba(236, 242, 250, 0.94),
+                                    &self.stroke_round,
                                 );
                             }
                         }
                     }
                     "router" => {
                         draw_zone_hl(blk.left, blk.right, DockHitZone::Router);
-                        let dot_col = match model.router_state.as_str() {
-                            "running" => rgba(91, 212, 170, 1.0),
-                            "queued" => rgba(96, 165, 250, 1.0),
-                            "idle" => rgba(148, 163, 184, 0.72),
-                            _ => rgba(248, 113, 113, 0.92),
-                        };
-                        if let Ok(b) = rt.CreateSolidColorBrush(&dot_col, None) {
-                            rt.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: Vector2 {
-                                        X: blk.left + 8.0,
-                                        Y: cy,
-                                    },
-                                    radiusX: 4.2,
-                                    radiusY: 4.2,
-                                },
-                                &b,
+                        let icon_s = if model.collapsed { 15.0 } else { 19.0 };
+                        let icon_l = blk.left + ((blk.right - blk.left) - icon_s) / 2.0;
+                        let icon_t = cy - icon_s / 2.0;
+                        self.draw_router_glyph(
+                            rt,
+                            icon_l,
+                            icon_t,
+                            icon_s,
+                            &model.router_state,
+                            bg_bot,
+                        );
+                        if !model.collapsed && model.router_queued > 0 {
+                            let q_txt = if model.router_queued > 99 {
+                                "99+".to_string()
+                            } else {
+                                format!("{}", model.router_queued)
+                            };
+                            self.draw_corner_chip(
+                                rt,
+                                (icon_l - 2.5).max(blk.left),
+                                cy + 15.0,
+                                &q_txt,
+                                false,
+                                model.hovered_zone == Some(DockHitZone::Router),
                             );
                         }
-                        if !model.collapsed {
-                            let q_str: Vec<u16> = if model.router_queued > 0 {
-                                if model.router_queued > 99 {
-                                    "99+".encode_utf16().collect()
-                                } else {
-                                    format!("{}", model.router_queued).encode_utf16().collect()
-                                }
-                            } else {
-                                "R".encode_utf16().collect()
+                    }
+                    "system" => {
+                        draw_zone_hl(blk.left, blk.right, DockHitZone::System);
+                        let cols: [(&str, Option<f64>); 5] = [
+                            ("C", model.cpu_pct),
+                            ("M", model.mem_pct),
+                            ("D", model.disk_pct),
+                            ("G", model.gpu_pct),
+                            ("N", model.net_pct),
+                        ];
+                        let pad = 1.0f32;
+                        let col_w = ((blk.right - blk.left) - pad * 2.0) / 5.0;
+                        let bar_w = 4.0f32;
+                        let bar_top = 5.5f32;
+                        let bar_h = 19.0f32;
+                        let lbl_top = bar_top + bar_h + 1.0;
+                        let lbl_bot = (lh - 3.5).max(lbl_top + 8.5);
+                        let track_brush =
+                            rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.16), None);
+                        let lbl_brush =
+                            rt.CreateSolidColorBrush(&rgba(176, 188, 206, 0.92), None);
+                        let dim_lbl = rt.CreateSolidColorBrush(&rgba(148, 163, 184, 0.48), None);
+                        for (i, (label, val)) in cols.iter().enumerate() {
+                            let col_x = blk.left + pad + i as f32 * col_w;
+                            let bar_x = col_x + (col_w - bar_w) / 2.0;
+                            let rail = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: bar_x,
+                                    top: bar_top,
+                                    right: bar_x + bar_w,
+                                    bottom: bar_top + bar_h,
+                                },
+                                radiusX: bar_w / 2.0,
+                                radiusY: bar_w / 2.0,
                             };
-                            if let Ok(txt) =
-                                rt.CreateSolidColorBrush(&rgba(235, 240, 248, 0.95), None)
-                            {
+                            if let Ok(rb) = &track_brush {
+                                rt.FillRoundedRectangle(&rail, rb);
+                            }
+                            if let Some(v) = *val {
+                                if v > 0.0 {
+                                    let fh = (bar_h * (v as f32 / 100.0).clamp(0.0, 1.0)).max(bar_w);
+                                    let fill = D2D1_ROUNDED_RECT {
+                                        rect: D2D_RECT_F {
+                                            left: bar_x,
+                                            top: bar_top + bar_h - fh,
+                                            right: bar_x + bar_w,
+                                            bottom: bar_top + bar_h,
+                                        },
+                                        radiusX: bar_w / 2.0,
+                                        radiusY: bar_w / 2.0,
+                                    };
+                                    if let Ok(fb) = rt.CreateSolidColorBrush(&load_color(v), None) {
+                                        rt.FillRoundedRectangle(&fill, &fb);
+                                    }
+                                }
+                            }
+                            let wide: Vec<u16> = label.encode_utf16().collect();
+                            let chosen = if val.is_some() { &lbl_brush } else { &dim_lbl };
+                            if let Ok(b) = chosen {
                                 rt.DrawText(
-                                    &q_str,
-                                    &self.font_badge,
+                                    &wide,
+                                    &self.font_metric,
                                     &D2D_RECT_F {
-                                        left: blk.left + 14.0,
-                                        top: cy - 9.0,
-                                        right: blk.right,
-                                        bottom: cy + 9.0,
+                                        left: col_x - 1.0,
+                                        top: lbl_top,
+                                        right: col_x + col_w + 1.0,
+                                        bottom: lbl_bot,
                                     },
-                                    &txt,
+                                    b,
                                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                                     DWRITE_MEASURING_MODE_NATURAL,
                                 );
                             }
                         }
                     }
-                    "system" => {
-                        draw_zone_hl(blk.left, blk.right, DockHitZone::System);
-                        let mut bars = vec![
-                            (model.cpu_pct.unwrap_or(0.0), rgba(96, 165, 250, 1.0)),
-                            (model.mem_pct.unwrap_or(0.0), rgba(167, 150, 248, 1.0)),
-                        ];
-                        if let Some(d) = model.disk_pct {
-                            bars.push((d, rgba(232, 185, 92, 1.0)));
-                        }
-                        bars.push((model.net_pct.unwrap_or(0.0), rgba(91, 212, 170, 1.0)));
-                        let bar_h = lh - 14.0;
-                        let bar_top = 7.0;
-                        let mut bx = blk.left + 3.0;
-                        for (pct, col) in bars {
-                            let rail = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: bx,
-                                    top: bar_top,
-                                    right: bx + 4.5,
-                                    bottom: bar_top + bar_h,
-                                },
-                                radiusX: 2.0,
-                                radiusY: 2.0,
-                            };
-                            if let Ok(rb) =
-                                rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None)
-                            {
-                                rt.FillRoundedRectangle(&rail, &rb);
-                            }
-                            let fh = (bar_h * (pct as f32 / 100.0).clamp(0.08, 1.0)).max(2.0);
-                            let fill = D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: bx,
-                                    top: bar_top + bar_h - fh,
-                                    right: bx + 4.5,
-                                    bottom: bar_top + bar_h,
-                                },
-                                radiusX: 2.0,
-                                radiusY: 2.0,
-                            };
-                            if let Ok(fb) = rt.CreateSolidColorBrush(&col, None) {
-                                rt.FillRoundedRectangle(&fill, &fb);
-                            }
-                            bx += 8.0;
-                        }
-                    }
                     "rate" => {
-                        let rr = blk.right.min(lw - 4.0).max(blk.left + 44.0);
+                        let rr = blk.right.min(lw - 4.0).max(blk.left + 38.0);
                         draw_zone_hl(blk.left, rr, DockHitZone::Rate);
                         let active = model.tok_per_sec.is_some_and(|v| v > 0.05);
                         let rate_txt: Vec<u16> = match model.tok_per_sec {
@@ -757,36 +824,79 @@ impl DockRenderer {
                             Some(_) => "0.0".encode_utf16().collect(),
                             None => "—".encode_utf16().collect(),
                         };
+                        let num_rect = D2D_RECT_F {
+                            left: blk.left,
+                            top: 4.5,
+                            right: rr,
+                            bottom: cy + 3.5,
+                        };
+                        // Subtle emerald capsule glow behind active readout (legacy DrawRate)
+                        if active {
+                            let glow = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: blk.left + 2.5,
+                                    top: 6.5,
+                                    right: rr - 2.5,
+                                    bottom: cy + 2.0,
+                                },
+                                radiusX: 7.0,
+                                radiusY: 7.0,
+                            };
+                            if let Ok(gb) =
+                                rt.CreateSolidColorBrush(&rgba(52, 220, 150, 0.14), None)
+                            {
+                                rt.FillRoundedRectangle(&glow, &gb);
+                            }
+                        }
                         let rate_col = if active {
-                            rgba(124, 232, 192, 1.0)
+                            rgba(248, 250, 252, 1.0)
                         } else {
-                            rgba(162, 172, 190, 0.80)
+                            rgba(162, 174, 194, 0.76)
                         };
                         if let Ok(rb) = rt.CreateSolidColorBrush(&rate_col, None) {
                             rt.DrawText(
                                 &rate_txt,
                                 &self.font_rate,
-                                &D2D_RECT_F {
-                                    left: blk.left,
-                                    top: 3.0,
-                                    right: rr,
-                                    bottom: cy + 4.5,
-                                },
+                                &num_rect,
                                 &rb,
                                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                                 DWRITE_MEASURING_MODE_NATURAL,
                             );
                         }
+                        // Tiny live emerald pulse dot beside "tok/s"
+                        let unit_top = cy + 2.0;
+                        let unit_bot = lh - 4.0;
+                        let unit_cy = (unit_top + unit_bot) / 2.0;
+                        if active {
+                            let dot_x = (blk.left + rr) / 2.0 - 15.5;
+                            if dot_x >= blk.left + 2.5 {
+                                if let Ok(db) =
+                                    rt.CreateSolidColorBrush(&rgba(52, 220, 150, 0.92), None)
+                                {
+                                    rt.FillEllipse(
+                                        &D2D1_ELLIPSE {
+                                            point: Vector2 {
+                                                X: dot_x,
+                                                Y: unit_cy + 0.3,
+                                            },
+                                            radiusX: 1.5,
+                                            radiusY: 1.5,
+                                        },
+                                        &db,
+                                    );
+                                }
+                            }
+                        }
                         let unit: Vec<u16> = "tok/s".encode_utf16().collect();
-                        if let Ok(ub) = rt.CreateSolidColorBrush(&rgba(136, 148, 168, 0.9), None) {
+                        if let Ok(ub) = rt.CreateSolidColorBrush(&rgba(148, 163, 184, 0.88), None) {
                             rt.DrawText(
                                 &unit,
                                 &self.font_unit,
                                 &D2D_RECT_F {
-                                    left: blk.left,
-                                    top: cy + 2.5,
+                                    left: blk.left + if active { 4.0 } else { 0.0 },
+                                    top: unit_top,
                                     right: rr,
-                                    bottom: lh - 2.0,
+                                    bottom: unit_bot,
                                 },
                                 &ub,
                                 D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -834,156 +944,400 @@ impl DockRenderer {
         }
     }
 
+    /// Dual concentric quota ring (outer = primary window, inner = secondary window)
+    /// with semantic health-band colors (Emerald >30%, Gold 15-30%, Coral <=15%),
+    /// circular provider watermark inside, hover accent halo, and sleek corner % pill chip.
     unsafe fn draw_ring(
         &self,
         rt: &ID2D1DCRenderTarget,
         ring: &DockRingItem,
         left: f32,
+        slot_w: f32,
         cy: f32,
         hovered: bool,
+        pressed: bool,
     ) {
         unsafe {
-        let cx = left + 17.0;
-        let r_cy = cy + 3.5;
-        let rad = 11.0;
+            let cx = left + slot_w / 2.0;
+            let r_cy = cy - 0.5;
+            let outer_rad = 11.7f32;
+            let outer_stroke = 2.7f32;
 
-        // Subtle warm outer halo if pace warns of early depletion
-        if ring.pace_warning && !ring.has_error {
-            if let Ok(halo) = rt.CreateSolidColorBrush(&rgba(232, 185, 92, 0.35), None) {
-                rt.DrawEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 { X: cx, Y: r_cy },
-                        radiusX: rad + 2.2,
-                        radiusY: rad + 2.2,
-                    },
-                    &halo,
-                    1.0,
-                    None,
-                );
-            }
-        }
-
-        // Track
-        let track_alpha = if hovered { 0.22 } else { 0.13 };
-        if let Ok(track) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, track_alpha), None) {
-            rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: Vector2 { X: cx, Y: r_cy },
-                    radiusX: rad,
-                    radiusY: rad,
-                },
-                &track,
-                2.3,
-                None,
-            );
-        }
-
-        // Progress Arc + % label (or muted "—" when unknown)
-        if let Some(rem) = ring.remaining_percent {
-            let frac = (rem / 100.0).clamp(0.0, 1.0) as f32;
-            let col = if rem <= 10.0 {
-                rgba(248, 113, 113, 1.0)
-            } else if rem <= 30.0 {
-                rgba(232, 185, 92, 1.0)
-            } else {
-                parse_hex_color(&ring.accent)
-            };
-            if let Ok(arc_brush) = rt.CreateSolidColorBrush(&col, None) {
-                if frac >= 0.995 {
+            // Soft radial hover / press halo around ring (legacy GlassDockPainter.DrawItem)
+            if hovered || pressed {
+                let mut halo_col = parse_hex_color(&ring.accent);
+                halo_col.a = if pressed { 0.42 } else { 0.28 };
+                if let Ok(hb) = rt.CreateSolidColorBrush(&halo_col, None) {
                     rt.DrawEllipse(
                         &D2D1_ELLIPSE {
                             point: Vector2 { X: cx, Y: r_cy },
-                            radiusX: rad,
-                            radiusY: rad,
+                            radiusX: outer_rad + 2.4,
+                            radiusY: outer_rad + 2.4,
                         },
-                        &arc_brush,
-                        2.5,
+                        &hb,
+                        2.0,
                         None,
                     );
-                } else if frac > 0.01 {
-                    draw_arc(&self.d2d, rt, cx, r_cy, rad, frac, &arc_brush, &self.stroke_round);
                 }
-            }
-            let pct_str: Vec<u16> = format!("{:.0}%", rem).encode_utf16().collect();
-            let pct_col = if hovered {
-                rgba(248, 250, 252, 1.0)
-            } else {
-                rgba(226, 232, 240, 0.92)
-            };
-            if let Ok(txt) = rt.CreateSolidColorBrush(&pct_col, None) {
-                rt.DrawText(
-                    &pct_str,
-                    &self.font_pct,
-                    &D2D_RECT_F {
-                        left: cx - 16.0,
-                        top: 1.0,
-                        right: cx + 16.0,
-                        bottom: 11.5,
-                    },
-                    &txt,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
-        } else {
-            let dash: Vec<u16> = "—".encode_utf16().collect();
-            if let Ok(txt) = rt.CreateSolidColorBrush(&rgba(148, 163, 184, 0.72), None) {
-                rt.DrawText(
-                    &dash,
-                    &self.font_pct,
-                    &D2D_RECT_F {
-                        left: cx - 14.0,
-                        top: 1.0,
-                        right: cx + 14.0,
-                        bottom: 11.5,
-                    },
-                    &txt,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
-        }
-
-        // Official provider icon inside ring
-        if let Some(bmp) = self.icons.get(ring.provider.as_str()) {
-            let s = 12.0;
-            rt.DrawBitmap(
-                bmp,
-                Some(&D2D_RECT_F {
-                    left: cx - s / 2.0,
-                    top: r_cy - s / 2.0,
-                    right: cx + s / 2.0,
-                    bottom: r_cy + s / 2.0,
-                }),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
-        }
-
-        // Secondary window constraint indicator dot (bottom-right of ring) when secondary window is tight
-        if let Some(sec) = ring.secondary_remaining_percent {
-            if sec <= 30.0 {
-                let dcol = if sec <= 10.0 {
-                    rgba(248, 113, 113, 1.0)
-                } else {
-                    rgba(232, 185, 92, 1.0)
-                };
-                if let Ok(db) = rt.CreateSolidColorBrush(&dcol, None) {
+                let wash_alpha = if pressed { 0.16 } else { 0.09 };
+                if let Ok(wb) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, wash_alpha), None) {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
-                            point: Vector2 {
-                                X: cx + 9.0,
-                                Y: r_cy + 9.0,
-                            },
-                            radiusX: 2.6,
-                            radiusY: 2.6,
+                            point: Vector2 { X: cx, Y: r_cy },
+                            radiusX: outer_rad + 1.5,
+                            radiusY: outer_rad + 1.5,
                         },
-                        &db,
+                        &wb,
                     );
                 }
             }
+
+            // Subtle warm pace-warning halo when primary window depletes before reset
+            if ring.pace_warning && !ring.has_error && !hovered {
+                if let Ok(halo) = rt.CreateSolidColorBrush(&rgba(252, 196, 64, 0.32), None) {
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: cx, Y: r_cy },
+                            radiusX: outer_rad + 2.3,
+                            radiusY: outer_rad + 2.3,
+                        },
+                        &halo,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+
+            // Outer ring track
+            let track_alpha = if hovered { 0.24 } else { 0.18 };
+            if let Ok(track) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, track_alpha), None) {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: cx, Y: r_cy },
+                        radiusX: outer_rad,
+                        radiusY: outer_rad,
+                    },
+                    &track,
+                    outer_stroke,
+                    None,
+                );
+            }
+
+            // Outer ring progress arc (semantic health band: Emerald / Gold / Coral)
+            if let Some(rem) = ring.remaining_percent {
+                let frac = (rem / 100.0).clamp(0.0, 1.0) as f32;
+                let col = band_color(Some(rem));
+                if let Ok(arc_brush) = rt.CreateSolidColorBrush(&col, None) {
+                    if frac >= 0.995 {
+                        rt.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { X: cx, Y: r_cy },
+                                radiusX: outer_rad,
+                                radiusY: outer_rad,
+                            },
+                            &arc_brush,
+                            outer_stroke,
+                            None,
+                        );
+                    } else if frac > 0.005 {
+                        draw_arc(
+                            &self.d2d,
+                            rt,
+                            cx,
+                            r_cy,
+                            outer_rad,
+                            frac,
+                            outer_stroke,
+                            &arc_brush,
+                            &self.stroke_round,
+                        );
+                    }
+                }
+            }
+
+            // Inner concentric ring (secondary quota window — e.g. 5h inside 7d!)
+            let has_inner = ring.secondary_remaining_percent.is_some();
+            if let Some(sec) = ring.secondary_remaining_percent {
+                let inner_stroke = 1.5f32;
+                let inner_rad = outer_rad - (outer_stroke * 0.5 + inner_stroke * 0.5 + 1.35);
+                if inner_rad > 3.5 {
+                    if let Ok(itrk) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.13), None) {
+                        rt.DrawEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { X: cx, Y: r_cy },
+                                radiusX: inner_rad,
+                                radiusY: inner_rad,
+                            },
+                            &itrk,
+                            inner_stroke,
+                            None,
+                        );
+                    }
+                    let s_frac = (sec / 100.0).clamp(0.0, 1.0) as f32;
+                    let mut scol = band_color(Some(sec));
+                    scol.a = 0.90;
+                    if let Ok(ib) = rt.CreateSolidColorBrush(&scol, None) {
+                        if s_frac >= 0.995 {
+                            rt.DrawEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 { X: cx, Y: r_cy },
+                                    radiusX: inner_rad,
+                                    radiusY: inner_rad,
+                                },
+                                &ib,
+                                inner_stroke,
+                                None,
+                            );
+                        } else if s_frac > 0.005 {
+                            draw_arc(
+                                &self.d2d,
+                                rt,
+                                cx,
+                                r_cy,
+                                inner_rad,
+                                s_frac,
+                                inner_stroke,
+                                &ib,
+                                &self.stroke_round,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Official provider icon centered inside ring (sized cleanly for inner ring)
+            if let Some(bmp) = self.icons.get(ring.provider.as_str()) {
+                let s = if has_inner { 10.6 } else { 12.6 };
+                rt.DrawBitmap(
+                    bmp,
+                    Some(&D2D_RECT_F {
+                        left: cx - s / 2.0,
+                        top: r_cy - s / 2.0,
+                        right: cx + s / 2.0,
+                        bottom: r_cy + s / 2.0,
+                    }),
+                    0.96,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+
+            // Sleek bottom-left corner % pill chip (legacy GlassDockPainter.DrawChip style)
+            let (chip_txt, critical) = match ring.remaining_percent {
+                Some(rem) => (format!("{:.0}%", rem), rem <= 15.0),
+                None => ("—".to_string(), false),
+            };
+            self.draw_corner_chip(rt, left + 0.5, cy + 16.0, &chip_txt, critical, hovered);
         }
+    }
+
+    /// Unified dock small-number pill chip (used for ring % and Router queue count).
+    unsafe fn draw_corner_chip(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        left: f32,
+        bottom: f32,
+        text: &str,
+        critical: bool,
+        hovered: bool,
+    ) {
+        unsafe {
+            let char_count = text.chars().count().max(1) as f32;
+            let width = (char_count * 4.8 + 5.5).clamp(14.0, 27.0);
+            let height = 11.2f32;
+            let pill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left,
+                    top: bottom - height,
+                    right: left + width,
+                    bottom,
+                },
+                radiusX: height / 2.0,
+                radiusY: height / 2.0,
+            };
+            if let Ok(bg) = rt.CreateSolidColorBrush(&rgba(10, 12, 18, 0.82), None) {
+                rt.FillRoundedRectangle(&pill, &bg);
+            }
+            let edge_col = if critical {
+                rgba(255, 99, 99, 0.72)
+            } else {
+                rgba(255, 255, 255, if hovered { 0.42 } else { 0.26 })
+            };
+            if let Ok(eb) = rt.CreateSolidColorBrush(&edge_col, None) {
+                rt.DrawRoundedRectangle(&pill, &eb, 0.75, None);
+            }
+            let txt_col = if critical {
+                rgba(255, 118, 118, 1.0)
+            } else {
+                rgba(244, 247, 252, 0.96)
+            };
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            if let Ok(tb) = rt.CreateSolidColorBrush(&txt_col, None) {
+                rt.DrawText(
+                    &wide,
+                    &self.font_chip,
+                    &D2D_RECT_F {
+                        left: pill.rect.left,
+                        top: pill.rect.top - 0.5,
+                        right: pill.rect.right,
+                        bottom: pill.rect.bottom + 0.5,
+                    },
+                    &tb,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    /// Authentic 1-to-3 branching vector Router glyph (direct D2D port of legacy RouterCardRenderer).
+    unsafe fn draw_router_glyph(
+        &self,
+        rt: &ID2D1DCRenderTarget,
+        left: f32,
+        top: f32,
+        s: f32,
+        state: &str,
+        surface_bg: D2D1_COLOR_F,
+    ) {
+        unsafe {
+            let dim = matches!(state, "offline" | "unknown");
+            let stroke_col = if dim {
+                rgba(100, 116, 139, 0.85)
+            } else {
+                rgba(203, 213, 225, 0.90)
+            };
+            let state_col = match state {
+                "running" => rgba(52, 220, 150, 1.0),
+                "queued" | "waiting" => rgba(96, 165, 250, 1.0),
+                "cleanup" => rgba(252, 196, 64, 1.0),
+                "idle" => rgba(148, 163, 184, 0.92),
+                _ => rgba(255, 99, 99, 0.95),
+            };
+            let active_idx: i32 = match state {
+                "running" => 1,
+                "cleanup" => 2,
+                "queued" | "waiting" => 0,
+                _ => -1,
+            };
+
+            let root = Vector2 {
+                X: left + s * 0.20,
+                Y: top + s * 0.50,
+            };
+            let fork = Vector2 {
+                X: left + s * 0.44,
+                Y: root.Y,
+            };
+            let out_x = left + s * 0.84;
+            let outs = [
+                Vector2 {
+                    X: out_x,
+                    Y: top + s * 0.18,
+                },
+                Vector2 {
+                    X: out_x,
+                    Y: top + s * 0.50,
+                },
+                Vector2 {
+                    X: out_x,
+                    Y: top + s * 0.82,
+                },
+            ];
+
+            let stroke_w = (s / 12.5).max(1.3);
+            let Ok(base_brush) = rt.CreateSolidColorBrush(&stroke_col, None) else {
+                return;
+            };
+            let Ok(active_brush) = rt.CreateSolidColorBrush(&state_col, None) else {
+                return;
+            };
+
+            for (i, &target) in outs.iter().enumerate() {
+                let is_active = i as i32 == active_idx;
+                let brush = if is_active { &active_brush } else { &base_brush };
+                let w = if is_active { stroke_w + 0.25 } else { stroke_w };
+                if let Ok(geo) = self.d2d.CreatePathGeometry() {
+                    if let Ok(sink) = geo.Open() {
+                        sink.BeginFigure(root, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLine(fork);
+                        if i == 1 {
+                            sink.AddLine(target);
+                        } else {
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: Vector2 {
+                                    X: fork.X + s * 0.16,
+                                    Y: fork.Y,
+                                },
+                                point2: Vector2 {
+                                    X: target.X - s * 0.20,
+                                    Y: target.Y,
+                                },
+                                point3: Vector2 {
+                                    X: target.X - s * 0.04,
+                                    Y: target.Y,
+                                },
+                            });
+                        }
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        let _ = sink.Close();
+                        rt.DrawGeometry(&geo, brush, w, &self.stroke_round);
+                    }
+                }
+            }
+
+            // Three output nodes
+            let out_r = (s * 0.09).max(1.4);
+            for (i, &target) in outs.iter().enumerate() {
+                let brush = if i as i32 == active_idx {
+                    &active_brush
+                } else {
+                    &base_brush
+                };
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: target,
+                        radiusX: out_r,
+                        radiusY: out_r,
+                    },
+                    brush,
+                );
+            }
+
+            // Root node with subtle surface knockout ring
+            let root_r = (s * 0.125).max(1.8);
+            if let Ok(ko) = rt.CreateSolidColorBrush(&surface_bg, None) {
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: root,
+                        radiusX: root_r + 1.0,
+                        radiusY: root_r + 1.0,
+                    },
+                    &ko,
+                );
+            }
+            if state == "unknown" {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: root,
+                        radiusX: root_r,
+                        radiusY: root_r,
+                    },
+                    &base_brush,
+                    stroke_w,
+                    None,
+                );
+            } else {
+                let root_brush = if dim { &base_brush } else { &active_brush };
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: root,
+                        radiusX: root_r,
+                        radiusY: root_r,
+                    },
+                    root_brush,
+                );
+            }
         }
     }
 }
@@ -1411,13 +1765,8 @@ impl PreviewRenderer {
         if let Some(r) = rem {
             let fill_w = (track_w * (r as f32 / 100.0).clamp(0.0, 1.0)).max(if r > 0.5 { 4.0 } else { 0.0 });
             if fill_w > 0.0 {
-                let col = if r <= 10.0 {
-                    rgba(248, 113, 113, 1.0)
-                } else if r <= 30.0 {
-                    rgba(232, 185, 92, 1.0)
-                } else {
-                    accent
-                };
+                let col = band_color(Some(r));
+                let _ = accent;
                 let fill = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: 13.0,
@@ -1536,6 +1885,7 @@ fn compute_dock_frame_sig(model: &DockRenderModel, pw: u32, ph: u32, dpi: u32) -
     model.cpu_pct.map(|v| v.round() as i32).hash(&mut h);
     model.mem_pct.map(|v| v.round() as i32).hash(&mut h);
     model.disk_pct.map(|v| v.round() as i32).hash(&mut h);
+    model.gpu_pct.map(|v| v.round() as i32).hash(&mut h);
     model.net_pct.map(|v| v.round() as i32).hash(&mut h);
     model.tok_per_sec.map(|v| (v * 10.0).round() as i64).hash(&mut h);
     for r in &model.visible_rings {
@@ -1557,6 +1907,7 @@ fn draw_arc(
     cy: f32,
     r: f32,
     frac: f32,
+    stroke_w: f32,
     brush: &ID2D1SolidColorBrush,
     stroke: &ID2D1StrokeStyle,
 ) {
@@ -1587,7 +1938,58 @@ fn draw_arc(
         });
         sink.EndFigure(D2D1_FIGURE_END_OPEN);
         let _ = sink.Close();
-        rt.DrawGeometry(&geo, brush, 2.5, stroke);
+        rt.DrawGeometry(&geo, brush, stroke_w, stroke);
+    }
+}
+
+/// Crisp D2D vector chevron (`<` when `point_right == false`, `>` when `true`).
+unsafe fn draw_vector_chevron(
+    rt: &ID2D1DCRenderTarget,
+    cx: f32,
+    cy: f32,
+    point_right: bool,
+    color: D2D1_COLOR_F,
+    stroke: &ID2D1StrokeStyle,
+) {
+    unsafe {
+        let Ok(b) = rt.CreateSolidColorBrush(&color, None) else {
+            return;
+        };
+        let dx = if point_right { 2.0 } else { -2.0 };
+        let tip = Vector2 { X: cx + dx, Y: cy };
+        let top = Vector2 {
+            X: cx - dx,
+            Y: cy - 3.3,
+        };
+        let bot = Vector2 {
+            X: cx - dx,
+            Y: cy + 3.3,
+        };
+        rt.DrawLine(top, tip, &b, 1.5, stroke);
+        rt.DrawLine(tip, bot, &b, 1.5, stroke);
+    }
+}
+
+/// Legacy GlassDockPainter semantic health-band color:
+/// Emerald (#34DC96) > 30%, Warm Gold (#FCC440) 15-30%, Coral Red (#FF6363) <= 15%, Slate unknown.
+fn band_color(remaining: Option<f64>) -> D2D1_COLOR_F {
+    match remaining {
+        Some(v) if v <= 15.0 => rgba(255, 99, 99, 1.0),
+        Some(v) if v <= 30.0 => rgba(252, 196, 64, 1.0),
+        Some(_) => rgba(52, 220, 150, 1.0),
+        None => rgba(203, 213, 225, 0.85),
+    }
+}
+
+/// Legacy GlassDockPainter system-bar load color:
+/// Coral Red > 80%, Warm Gold > 50%, Emerald <= 50%.
+fn load_color(value: f64) -> D2D1_COLOR_F {
+    if value > 80.0 {
+        rgba(255, 107, 107, 1.0)
+    } else if value > 50.0 {
+        rgba(252, 196, 64, 1.0)
+    } else {
+        rgba(52, 220, 150, 1.0)
     }
 }
 
@@ -1663,14 +2065,39 @@ fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
     }
 }
 
-fn palette_colors(palette: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+fn palette_gradient(palette: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
     match palette.trim().to_ascii_lowercase().as_str() {
-        "midnight" => (rgba(15, 20, 34, 0.92), rgba(147, 197, 253, 0.18)),
-        "slate" => (rgba(28, 33, 44, 0.90), rgba(255, 255, 255, 0.16)),
-        "obsidian" => (rgba(10, 11, 14, 0.94), rgba(255, 255, 255, 0.13)),
-        "frost" => (rgba(36, 42, 54, 0.82), rgba(255, 255, 255, 0.24)),
-        _ => (rgba(20, 23, 32, 0.90), rgba(255, 255, 255, 0.15)),
+        "midnight" => (
+            rgba(22, 29, 48, 0.96),
+            rgba(13, 17, 30, 0.97),
+            rgba(147, 197, 253, 0.22),
+        ),
+        "slate" => (
+            rgba(36, 43, 56, 0.94),
+            rgba(24, 29, 39, 0.96),
+            rgba(255, 255, 255, 0.19),
+        ),
+        "obsidian" => (
+            rgba(18, 20, 26, 0.97),
+            rgba(9, 10, 14, 0.98),
+            rgba(255, 255, 255, 0.16),
+        ),
+        "frost" => (
+            rgba(46, 54, 68, 0.88),
+            rgba(30, 36, 48, 0.90),
+            rgba(255, 255, 255, 0.28),
+        ),
+        _ => (
+            rgba(28, 32, 43, 0.95),
+            rgba(18, 21, 29, 0.97),
+            rgba(255, 255, 255, 0.18),
+        ),
     }
+}
+
+fn palette_colors(palette: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+    let (_, bot, border) = palette_gradient(palette);
+    (bot, border)
 }
 
 fn parse_hex_color(hex: &str) -> D2D1_COLOR_F {
@@ -1685,4 +2112,71 @@ fn parse_hex_color(hex: &str) -> D2D1_COLOR_F {
         }
     }
     rgba(91, 212, 170, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_model(collapsed: bool) -> DockRenderModel {
+        DockRenderModel {
+            collapsed,
+            show_collapse_overflow: true,
+            palette: "midnight".into(),
+            block_order: vec!["accounts".into(), "router".into(), "system".into(), "rate".into()],
+            visible_rings: vec![DockRingItem {
+                card_key: "agy.1".into(),
+                provider: "antigravity".into(),
+                label: "AGY".into(),
+                badge: Some("Ultra".into()),
+                account_hint: Some("a@b.com".into()),
+                accent: "#60a5fa".into(),
+                remaining_percent: Some(90.0),
+                secondary_remaining_percent: Some(80.0),
+                pace_warning: false,
+                has_error: false,
+                error: None,
+                captured_at: None,
+                windows: Vec::new(),
+                reset_cards: None,
+            }],
+            hidden_ring_count: 0,
+            router_enabled: true,
+            router_state: "queued".into(),
+            router_queued: 12,
+            show_system: true,
+            cpu_pct: Some(25.0),
+            mem_pct: Some(60.0),
+            disk_pct: Some(5.0),
+            gpu_pct: Some(15.0),
+            net_pct: Some(10.0),
+            tok_per_sec: Some(88.5),
+            hovered_zone: None,
+            pressed_zone: None,
+        }
+    }
+
+    #[test]
+    fn expanded_dock_omits_left_collapse_arrow_and_hits_all_blocks() {
+        let layout = DockLayout::compute(&sample_model(false), 40.0);
+        assert!(layout.collapse_rect.is_none(), "expanded dock must not draw left arrow");
+        assert_eq!(layout.hit_test(20.0, 20.0), DockHitZone::Ring(0));
+        let (ol, or) = layout.overflow_rect.expect("overflow chip present");
+        assert_eq!(layout.hit_test((ol + or) / 2.0, 20.0), DockHitZone::Overflow);
+        let router_blk = layout.blocks.iter().find(|b| b.id == "router").unwrap();
+        assert!((router_blk.right - router_blk.left - 28.0).abs() < 0.01);
+        assert_eq!(layout.hit_test((router_blk.left + router_blk.right) / 2.0, 20.0), DockHitZone::Router);
+        let sys_blk = layout.blocks.iter().find(|b| b.id == "system").unwrap();
+        assert!((sys_blk.right - sys_blk.left - 44.0).abs() < 0.01);
+        let rate_blk = layout.blocks.iter().find(|b| b.id == "rate").unwrap();
+        assert!((rate_blk.right - rate_blk.left - 44.0).abs() < 0.01);
+        assert_eq!(layout.hit_test((rate_blk.left + rate_blk.right) / 2.0, 20.0), DockHitZone::Rate);
+    }
+
+    #[test]
+    fn collapsed_dock_exposes_expand_chevron() {
+        let layout = DockLayout::compute(&sample_model(true), 40.0);
+        let (tl, tr) = layout.collapse_rect.expect("collapsed dock needs expand chevron");
+        assert_eq!(layout.hit_test((tl + tr) / 2.0, 20.0), DockHitZone::CollapseToggle);
+    }
 }

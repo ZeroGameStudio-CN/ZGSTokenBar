@@ -509,9 +509,10 @@
         : `<span class="card-sub">${t('当前 30s 内无已完成模型输出', 'No model output in last 30s')}</span>`;
     }
 
-    // System & Network (now includes Disk % when PDH available!)
+    // System & Network (includes Disk % and GPU % when PDH available!)
     const diskPart = sys.diskPercent != null ? ` · Disk ${sys.diskPercent.toFixed(0)}%` : '';
-    setText($('u-sys-top'), `CPU ${sys.cpuPercent != null ? sys.cpuPercent.toFixed(0) + '%' : '—'} · RAM ${sys.memoryPercent != null ? sys.memoryPercent.toFixed(0) + '%' : '—'}${diskPart}`);
+    const gpuPart = sys.gpuPercent != null ? ` · GPU ${sys.gpuPercent.toFixed(0)}%` : '';
+    setText($('u-sys-top'), `CPU ${sys.cpuPercent != null ? sys.cpuPercent.toFixed(0) + '%' : '—'} · RAM ${sys.memoryPercent != null ? sys.memoryPercent.toFixed(0) + '%' : '—'}${diskPart}${gpuPart}`);
     setText($('u-net-rx'), `↓ ${fmtBytes(sys.netRxBps)}/s`);
     setText($('u-net-tx'), `↑ ${fmtBytes(sys.netTxBps)}/s`);
     setText($('u-net-tot'), `${t('总计', 'Tot')} ${fmtBytes((sys.netTotalRxBytes || 0) + (sys.netTotalTxBytes || 0))}`);
@@ -846,6 +847,24 @@
       shown = [...shown].sort((a, b) => (a.key === focusKey ? -1 : b.key === focusKey ? 1 : 0));
     }
 
+    const agyGroup = (S.parts.settings?.settings?.antigravityPrimaryGroup || 'Gemini Models').toLowerCase();
+    const filterCardWindows = (c) => {
+      const wins = c.windows || [];
+      if (c.provider !== 'antigravity') return wins;
+      if (agyGroup.includes('gemini')) {
+        const g = wins.filter(w => (w.label || '').toLowerCase().includes('gemini'));
+        return g.length ? g : wins;
+      }
+      if (agyGroup.includes('claude') || agyGroup.includes('gpt')) {
+        const cg = wins.filter(w => {
+          const l = (w.label || '').toLowerCase();
+          return l.includes('claude') || l.includes('gpt');
+        });
+        return cg.length ? cg : wins;
+      }
+      return wins;
+    };
+
     const scrollEl = $('q-scroll');
     const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
     const grid = $('q-grid');
@@ -875,9 +894,9 @@
               ${c.resetCards && c.resetCards.availableCount > 0 ? `<div class="badge gen" style="align-self:flex-start">🎫 ${t(`可用 ${c.resetCards.availableCount} 张重置卡`, `${c.resetCards.availableCount} reset card(s)`)}${c.resetCards.nextExpiry ? ` · ${t('到期', 'exp')} ${fmtReset(c.resetCards.nextExpiry)}` : ''}</div>` : ''}
               ${c.balanceText ? `<div class="hero-num" style="font-size:20px">${esc(c.balanceText)}</div>` : ''}
               ${c.error ? `<div class="danger" style="font-size:11px">⚠ ${esc(c.error)}</div>` : ''}
-              ${(c.windows || []).map(w => {
+              ${filterCardWindows(c).map(w => {
                 const rem = w.unlimited ? 100 : (w.usedPercent != null ? Math.max(0, Math.min(100, 100 - w.usedPercent)) : null);
-                const col = rem == null ? '#64748b' : rem <= 10 ? '#f87171' : rem <= 30 ? '#e8b95c' : c.accent;
+                const col = rem == null ? '#64748b' : rem <= 15 ? '#ff6363' : rem <= 30 ? '#fcc440' : '#34dc96';
                 const paceObj = w.pace;
                 const paceTxt = paceObj ? (zh() ? paceObj.labelZh : paceObj.labelEn) : (w.paceHint || '');
                 const paceCls = paceObj ? (paceObj.status === 'exhausted' ? 'danger' : paceObj.status === 'warning' ? 'amber' : 'muted') : 'muted';
@@ -1246,7 +1265,7 @@
     }
     if (S.dirty.has('live')) patchUsageLive();
     if (S.dirty.has('ledger')) patchUsageLedger();
-    if (S.dirty.has('quota')) patchQuota();
+    if (S.dirty.has('quota') || (S.dirty.has('settings') && S.mountedView === 'quota')) patchQuota();
     if (S.dirty.has('router')) patchRouter();
     if (S.dirty.has('settings')) patchSettings();
     if (S.dirty.has('accounts')) patchAccounts();

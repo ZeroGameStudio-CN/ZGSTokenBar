@@ -57,6 +57,7 @@ pub struct SystemMetricsSampler {
     writer_id: String,
     last_net_save: Instant,
     pdh_disk: Option<PdhDiskSampler>,
+    pdh_gpu: Option<PdhGpuSampler>,
 }
 
 impl SystemMetricsSampler {
@@ -116,6 +117,7 @@ impl SystemMetricsSampler {
             writer_id,
             last_net_save: Instant::now(),
             pdh_disk: PdhDiskSampler::new(),
+            pdh_gpu: PdhGpuSampler::new(),
         }
     }
 
@@ -148,6 +150,7 @@ impl SystemMetricsSampler {
 
         let (mem_used, mem_total, mem_pct) = read_memory_status();
         let disk_percent = self.pdh_disk.as_mut().and_then(|d| d.sample());
+        let gpu_percent = self.pdh_gpu.as_mut().and_then(|g| g.sample());
         let logical_cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
@@ -225,7 +228,7 @@ impl SystemMetricsSampler {
             memory_used_bytes: mem_used,
             memory_total_bytes: mem_total,
             disk_percent,
-            gpu_percent: None,
+            gpu_percent,
             net_rx_bps,
             net_tx_bps,
             net_util_percent: net_util,
@@ -334,10 +337,24 @@ unsafe extern "system" {
         counter_type: *mut u32,
         value: *mut PdhFmtCounterValue,
     ) -> u32;
+    fn PdhGetFormattedCounterArrayW(
+        counter: isize,
+        format: u32,
+        buffer_size: *mut u32,
+        item_count: *mut u32,
+        item_buffer: *mut PdhFmtCounterValueItemW,
+    ) -> u32;
     fn PdhCloseQuery(query: isize) -> u32;
 }
 
+#[repr(C)]
+struct PdhFmtCounterValueItemW {
+    sz_name: *mut u16,
+    fmt_value: PdhFmtCounterValue,
+}
+
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+const PDH_MORE_DATA: u32 = 0x8000_07D2;
 
 struct PdhDiskSampler {
     query: isize,
@@ -400,6 +417,100 @@ impl PdhDiskSampler {
 }
 
 impl Drop for PdhDiskSampler {
+    fn drop(&mut self) {
+        if self.query != 0 {
+            unsafe {
+                let _ = PdhCloseQuery(self.query);
+            }
+        }
+    }
+}
+
+/// Lightweight Windows PDH GPU Engine 3D utilization sampler (fail-open `None`, zero extra deps).
+struct PdhGpuSampler {
+    query: isize,
+    counter: isize,
+    buf: Vec<u8>,
+}
+
+unsafe impl Send for PdhGpuSampler {}
+
+impl PdhGpuSampler {
+    fn new() -> Option<Self> {
+        let path: Vec<u16> = "\\GPU Engine(*engtype_3D)\\Utilization Percentage\0"
+            .encode_utf16()
+            .collect();
+        let mut query = 0isize;
+        let mut counter = 0isize;
+        unsafe {
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut query) != 0 || query == 0 {
+                return None;
+            }
+            if PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) != 0 || counter == 0 {
+                let _ = PdhCloseQuery(query);
+                return None;
+            }
+            let _ = PdhCollectQueryData(query);
+        }
+        Some(Self {
+            query,
+            counter,
+            buf: Vec::new(),
+        })
+    }
+
+    fn sample(&mut self) -> Option<f64> {
+        if self.query == 0 || self.counter == 0 {
+            return None;
+        }
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            let mut buf_size = self.buf.len() as u32;
+            let mut count = 0u32;
+            let mut status = PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buf_size,
+                &mut count,
+                if self.buf.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    self.buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW
+                },
+            );
+            if status == PDH_MORE_DATA && buf_size > 0 && buf_size <= 2 * 1024 * 1024 {
+                self.buf.resize(buf_size as usize, 0);
+                status = PdhGetFormattedCounterArrayW(
+                    self.counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut count,
+                    self.buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW,
+                );
+            }
+            if status != 0 || count == 0 {
+                return None;
+            }
+            let items = std::slice::from_raw_parts(
+                self.buf.as_ptr() as *const PdhFmtCounterValueItemW,
+                count as usize,
+            );
+            let mut sum = 0.0f64;
+            let mut any_valid = false;
+            for it in items {
+                if it.fmt_value.c_status == 0 && it.fmt_value.double_value.is_finite() {
+                    sum += it.fmt_value.double_value.max(0.0);
+                    any_valid = true;
+                }
+            }
+            any_valid.then(|| sum.clamp(0.0, 100.0))
+        }
+    }
+}
+
+impl Drop for PdhGpuSampler {
     fn drop(&mut self) {
         if self.query != 0 {
             unsafe {
