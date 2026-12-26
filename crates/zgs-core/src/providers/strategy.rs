@@ -761,6 +761,7 @@ mod tests {
             balance_text: None,
             credits_balance: None,
             subscription_active_until: None,
+            benefits: Default::default(),
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),

@@ -2,6 +2,7 @@
 use super::*;
 use serde_json::Value;
 use std::hash::{Hash, Hasher};
+use zgs_core::providers::{QuotaCard, QuotaWindow, strategy::CodexAccountAdvice};
 use zgs_core::rate::{provider_display_name, round_1dp};
 use zgs_core::scanner::ConversationTurn;
 
@@ -27,7 +28,7 @@ fn ink(rgb: u32, alpha: u8) -> D2D1_COLOR_F {
     rgba((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, alpha as f32 / 255.0)
 }
 
-#[derive(Hash, Clone, Copy)]
+#[derive(Hash, Clone, Copy, PartialEq, Eq)]
 enum Font {
     Title,
     Hero,
@@ -39,12 +40,92 @@ enum Font {
 }
 use Font::*;
 
-#[derive(Hash)]
+/// DirectWrite layouts are device-independent. Keep a small working set per
+/// font, keyed by the exact text and width so clipping and ellipsis stay correct.
+#[derive(Default)]
+pub(super) struct TextCache {
+    entries: HashMap<(Font, i32), HashMap<String, IDWriteTextLayout>>,
+    count: usize,
+}
+
+impl TextCache {
+    unsafe fn draw(
+        &mut self,
+        renderer: &PreviewRenderer,
+        rt: &ID2D1DCRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        font: Font,
+        text: &str,
+        x: i32,
+        y: i32,
+        width: i32,
+    ) {
+        if text.is_empty() || width <= 0 {
+            return;
+        }
+        let (fmt, half) = match font {
+            Title => (&renderer.font_title, 13),
+            Hero => (&renderer.font_hero, 23),
+            Body => (&renderer.font_row, 11),
+            Right => (&renderer.font_row_r, 11),
+            Small => (&renderer.font_small, 10),
+            Detail => (&renderer.font_detail, 10),
+            Number => (&renderer.font_number, 15),
+        };
+        if self.count >= 384 {
+            self.entries.clear();
+            self.count = 0;
+        }
+        let group = self.entries.entry((font, width)).or_default();
+        let layout = if let Some(layout) = group.get(text) {
+            layout
+        } else {
+            let wide: Vec<_> = text.encode_utf16().collect();
+            let Ok(layout) =
+                (unsafe { renderer.dwrite.CreateTextLayout(&wide, fmt, width as f32, (half * 2) as f32) })
+            else {
+                return;
+            };
+            self.count += 1;
+            group.entry(text.to_owned()).or_insert(layout)
+        };
+        unsafe {
+            rt.DrawTextLayout(
+                Vector2 { X: x as f32, Y: (y - half) as f32 },
+                layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    }
+}
+
+#[derive(Hash, Clone, PartialEq)]
 enum Item {
     Text(Font, u32, i32, i32, i32, String),
     Tile(i32, i32, i32, i32, i32, u32, u8),
     Icon(i32, i32, i32, String),
     Chart(Vec<i32>, Option<usize>),
+}
+
+impl Item {
+    fn bounds(&self) -> RECT {
+        let (x, y, w, h) = match *self {
+            Self::Text(face, _, x, y, w, _) => {
+                let half = match face {
+                    Hero => 23,
+                    Number => 15,
+                    Title => 13,
+                    _ => 11,
+                };
+                (x, y - half, w, 2 * half)
+            }
+            Self::Tile(x, y, w, h, _, _, _) => (x, y, w, h),
+            Self::Icon(x, y, size, _) => (x, y, size, size),
+            Self::Chart(..) => (24, 166, 250, 56),
+        };
+        RECT { left: x - 2, top: y - 2, right: x + w + 2, bottom: y + h + 2 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +181,7 @@ impl PreviewState {
     }
 
     pub fn scroll(&mut self, steps: isize, len: usize) -> bool {
-        if self.target != Some(PreviewTarget::Rate) {
+        if !matches!(self.target, Some(PreviewTarget::Rate | PreviewTarget::Quota(_))) {
             return false;
         }
         let old = self.offset;
@@ -135,10 +216,29 @@ impl PreviewState {
     }
 }
 
-#[derive(Hash)]
+#[derive(Hash, Clone)]
 pub(crate) struct PreviewCard(Vec<Item>, &'static str);
 
 impl PreviewCard {
+    /// Both the old and new bounds matter when text moves or a highlight goes away.
+    /// A changed item count or viewport conservatively repaints the full surface.
+    pub(super) fn damage(&self, old: &Self) -> Option<RECT> {
+        if old.0.len() != self.0.len() {
+            return None;
+        }
+        let mut result: Option<RECT> = None;
+        for (a, b) in old.0.iter().zip(&self.0).filter(|(a, b)| a != b) {
+            for r in [a.bounds(), b.bounds()] {
+                let total = result.get_or_insert(r);
+                total.left = total.left.min(r.left);
+                total.top = total.top.min(r.top);
+                total.right = total.right.max(r.right);
+                total.bottom = total.bottom.max(r.bottom);
+            }
+        }
+        result
+    }
+
     pub(super) fn signature(&self, w: u32, h: u32, dpi: u32, palette: &str) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (w, h, dpi, palette, self).hash(&mut hasher);
@@ -231,9 +331,9 @@ impl PreviewCard {
         c.line(20, 390, 600);
         c.text(Small, DIM, 22, 409, 380, footer);
         let action = match (ui.pinned, zh) {
-            (true, true) => "已固定 · 再点取消固定",
+            (true, true) => "已固定 · 点击外部关闭",
             (false, true) => "悬停看详情 · 单击固定",
-            (true, false) => "Pinned · Click to unpin",
+            (true, false) => "Pinned · Click outside to close",
             _ => "Hover for details · Click to pin",
         };
         c.text(Detail, BLUE, 406, 409, 211, action);
@@ -261,46 +361,40 @@ impl PreviewCard {
         self.tile(292, 80, 1, 281, 0, WHITE, 18);
     }
 
-    pub(super) unsafe fn draw(&self, renderer: &PreviewRenderer, rt: &ID2D1DCRenderTarget) {
+    pub(super) unsafe fn draw(
+        &self,
+        renderer: &PreviewRenderer,
+        rt: &ID2D1DCRenderTarget,
+        cache: &mut TextCache,
+        dirty: Option<RECT>,
+    ) {
         unsafe {
+            let Ok(brush) = rt.CreateSolidColorBrush(&ink(WHITE, 255), None) else { return };
             for item in &self.0 {
+                if let Some(clip) = dirty {
+                    let r = item.bounds();
+                    if r.right < clip.left || r.left > clip.right || r.bottom < clip.top || r.top > clip.bottom
+                    {
+                        continue;
+                    }
+                }
                 match item {
                     Item::Text(face, color, x, y, w, s) => {
-                        let (fmt, half) = match face {
-                            Title => (&renderer.font_title, 13),
-                            Hero => (&renderer.font_hero, 23),
-                            Body => (&renderer.font_row, 11),
-                            Right => (&renderer.font_row_r, 11),
-                            Small => (&renderer.font_small, 10),
-                            Detail => (&renderer.font_detail, 10),
-                            Number => (&renderer.font_number, 15),
-                        };
-                        draw_text(
-                            rt,
-                            s,
-                            fmt,
-                            D2D_RECT_F {
-                                left: *x as f32,
-                                top: (y - half) as f32,
-                                right: (x + w) as f32,
-                                bottom: (y + half) as f32,
-                            },
-                            ink(*color, 255),
-                        );
+                        brush.SetColor(&ink(*color, 255));
+                        cache.draw(renderer, rt, &brush, *face, s, *x, *y, *w);
                     }
                     Item::Tile(x, y, w, h, r, color, alpha) => {
-                        if let Ok(brush) = rt.CreateSolidColorBrush(&ink(*color, *alpha), None) {
-                            let rect = D2D_RECT_F {
-                                left: *x as f32,
-                                top: *y as f32,
-                                right: (x + w) as f32,
-                                bottom: (y + h) as f32,
-                            };
-                            rt.FillRoundedRectangle(
-                                &D2D1_ROUNDED_RECT { rect, radiusX: *r as f32, radiusY: *r as f32 },
-                                &brush,
-                            );
-                        }
+                        brush.SetColor(&ink(*color, *alpha));
+                        let rect = D2D_RECT_F {
+                            left: *x as f32,
+                            top: *y as f32,
+                            right: (x + w) as f32,
+                            bottom: (y + h) as f32,
+                        };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect, radiusX: *r as f32, radiusY: *r as f32 },
+                            &brush,
+                        );
                     }
                     Item::Icon(x, y, size, id) => {
                         if let Some(bmp) = renderer.icons.get(id.as_str()) {
@@ -439,9 +533,9 @@ impl PreviewCard {
                 "history",
                 MINT,
                 if zh {
-                    format!("{stamp}   ·   {age} 秒前的 30 秒均速    {v:.1} tok/s")
+                    format!("近 60 秒   ·   每秒采样    峰值 {:.1} tok/s", round_1dp(peak))
                 } else {
-                    format!("{stamp}   ·   30s average {age}s ago    {v:.1} tok/s")
+                    format!("Last 60s   ·   1s samples    Peak {:.1} tok/s", round_1dp(peak))
                 },
             );
         } else {
@@ -870,206 +964,423 @@ impl PreviewCard {
         c
     }
 
-    pub(crate) fn quota(r: &DockRingItem, ui: &PreviewState, zh: bool) -> Self {
+    pub(crate) fn quota(
+        card: &QuotaCard,
+        primary: Option<&QuotaWindow>,
+        in_use: bool,
+        tokens: &UnifiedTokenSummary,
+        advice: Option<&CodexAccountAdvice>,
+        ui: &PreviewState,
+        zh: bool,
+    ) -> Self {
         let now = Utc::now();
-        let color = if r.has_error || r.weekly_blocked {
-            ROSE
-        } else if r.pace_warning {
-            GOLD
+        let tint = accent(&card.provider);
+        let expired = card.subscription_active_until.is_some_and(|end| end <= now);
+        let blocked = primary.and_then(|w| w.pace.as_ref()).is_some_and(|p| p.status == "weekly_blocked");
+        let (state, ink) = if expired {
+            (if zh { "已到期" } else { "Expired" }, ROSE)
+        } else if card.error.is_some() {
+            (if zh { "更新异常" } else { "Error" }, ROSE)
+        } else if blocked {
+            (if zh { "周限额" } else { "Weekly cap" }, GOLD)
+        } else if in_use {
+            (if zh { "使用中" } else { "In use" }, MINT)
+        } else if card.active {
+            (if zh { "当前账号" } else { "Current" }, tint)
         } else {
-            accent(&r.provider)
+            (if zh { "备用" } else { "Standby" }, DIM)
         };
-        let age = r
-            .captured_at
-            .map(|at| at.with_timezone(&Local).format("%H:%M").to_string())
-            .unwrap_or_else(|| "—".into());
-        let mut c = Self::shell(
-            ui,
-            zh,
-            if zh { "账户额度" } else { "Account quota" },
-            &format!("{}  {age}", if zh { "上次更新" } else { "Updated" }),
-            match (r.has_error, r.weekly_blocked, r.in_use, zh) {
-                (true, _, _, true) => "更新异常",
-                (true, _, _, false) => "Error",
-                (_, true, _, true) => "周限额",
-                (_, true, _, false) => "Weekly limit",
-                (_, _, true, true) => "使用中",
-                (_, _, true, false) => "In use",
-                (_, _, _, true) => "备用",
-                _ => "Standby",
-            },
-            color,
-            &if let Some(err) = &r.error {
-                err.clone()
-            } else if let Some(cards) = &r.reset_cards {
+        let when = card.captured_at.map(|at| at.with_timezone(&Local).format("%m/%d %H:%M").to_string());
+        let source = match card.source.as_str() {
+            "cache" => {
                 if zh {
-                    format!("可用重置卡   {} 张", cards.available_count)
+                    "缓存"
                 } else {
-                    format!("{} reset cards available", cards.available_count)
+                    "Cached"
                 }
-            } else if zh {
-                "悬停查看各窗口的额度与重置时间".into()
-            } else {
-                "Hover a window to inspect quota and reset times".into()
-            },
+            }
+            "cockpit-snapshot" | "cockpit-cache" => "Cockpit",
+            "api" => "API",
+            _ => {
+                if zh {
+                    "更新"
+                } else {
+                    "Updated"
+                }
+            }
+        };
+        let stamp = when.map_or_else(
+            || if zh { "等待读数".to_owned() } else { "No reading yet".into() },
+            |at| format!("{source}  {at}"),
         );
+        let notes = card
+            .error
+            .as_deref()
+            .or_else(|| advice.map(|a| if zh { a.reason_zh.as_str() } else { a.reason_en.as_str() }))
+            .unwrap_or(if zh {
+                "悬停配额窗口查看用量与重置详情"
+            } else {
+                "Hover over a window for quota details"
+            });
+        let mut c =
+            Self::shell(ui, zh, if zh { "订阅与额度" } else { "Subscription" }, &stamp, state, ink, notes);
         c.split();
-        c.icon(&r.provider, 23, 80, 34);
-        c.text(Title, WHITE, 69, 86, 204, &r.label);
-        c.text(Small, DIM, 69, 107, 205, r.badge.as_deref().unwrap_or(&r.provider));
-        c.text(Small, TEXT, 23, 142, 253, r.account_hint.as_deref().unwrap_or("—"));
-        let rows = r.windows.len().clamp(3, 5) as i32;
-        let selected = r
+
+        // Preserve the user's primary ring choice but expose every reported group.
+        let count = card.windows.len();
+        let offset = ui.offset.min(count.saturating_sub(4));
+        let rows = count.clamp(2, 4) as i32;
+        let pitch = 268 / rows;
+        let selected = card
             .windows
             .iter()
-            .take(5)
+            .skip(offset)
+            .take(4)
             .enumerate()
-            .find(|(i, _)| ui.hit(310, 99 + *i as i32 * (280 / rows), 312, 280 / rows));
-        let selected_window = selected.map(|(_, w)| w);
-        let left = selected_window.map_or(r.remaining_percent, |w| w.remaining_percent());
-        let color = match left {
-            Some(n) if n <= 15. => ROSE,
-            Some(n) if n <= 30. => GOLD,
-            _ => color,
-        };
-        c.tile(21, 169, 257, 132, 11, color, 14);
-        c.text(
-            Small,
-            DIM,
-            36,
-            191,
-            222,
-            if let Some(w) = selected_window {
-                w.label.as_str()
-            } else if r.balance_text.is_some() && r.remaining_percent.is_none() {
-                if zh { "可用余额" } else { "Balance" }
-            } else if zh {
-                "主要窗口剩余"
-            } else {
-                "Primary remaining"
-            },
-        );
-        let remaining = if selected_window.is_some_and(|w| w.unlimited) {
-            "∞".to_owned()
+            .find(|(i, _)| ui.hit(309, 99 + *i as i32 * pitch, 315, pitch))
+            .map(|(_, w)| w);
+        let shown = selected.or(primary).or_else(|| card.windows.first());
+        let remaining = shown.and_then(QuotaWindow::remaining_percent);
+        let color = if expired || blocked { ROSE } else { quota_ink(remaining, tint) };
+        c.icon(&card.provider, 22, 73, 35);
+        c.text(Title, WHITE, 68, 81, 132, &card.label);
+        if let Some(plan) = card.badge.as_deref().filter(|p| !p.is_empty()) {
+            c.tile(196, 69, 81, 24, 7, tint, 29);
+            c.text(Right, tint, 199, 81, 69, plan);
+        }
+        c.text(Small, DIM, 68, 104, 208, card.account_hint.as_deref().unwrap_or("—"));
+        if ui.hit(14, 65, 271, 54) {
+            let sampled = card
+                .captured_at
+                .map(|t| t.with_timezone(&Local).format("%Y/%m/%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| "—".into());
+            c.inspect(
+                "account",
+                tint,
+                format!(
+                    "{}    {}    ·    {source}   {sampled}",
+                    card.label,
+                    card.badge.as_deref().unwrap_or("")
+                ),
+            );
+        }
+
+        // A reset is a quota boundary. Only an explicit subscription end date
+        // can drive the "active until" label and the expired state.
+        let plan_end = card.subscription_active_until;
+        let billing = &card.benefits;
+        let period = plan_end.or(billing.billing_end);
+        let label = if plan_end.is_none() && billing.billing_end.is_some() {
+            if zh { "计费周期" } else { "Billing cycle" }
+        } else if zh {
+            "订阅有效期"
         } else {
-            left.map(|v| format!("{v:.0}%"))
-                .or_else(|| r.balance_text.clone().filter(|_| selected.is_none()))
-                .unwrap_or_else(|| "—".into())
+            "Valid until"
         };
-        c.text(Hero, color, 35, 229, 225, remaining);
-        c.bar(36, 259, 226, 6, left, color);
-        if let Some(w) = selected_window {
-            let used = percent(w.used_percent);
-            c.text(Small, TEXT, 36, 282, 225, if zh { format!("已用 {used}") } else { format!("Used {used}") });
-        } else if let Some(expected) = r.expected_remaining_percent {
-            c.tile(36 + (expected.clamp(0., 100.) * 2.25).round() as i32, 256, 2, 12, 1, WHITE, 255);
+        let period_text = if let Some(end) = period {
+            let date = end.with_timezone(&Local).format("%Y/%m/%d").to_string();
+            let delta = end - now;
+            let days = (delta.num_seconds().max(0) + 86399) / 86400;
+            if let Some(from) = billing.billing_start.filter(|_| plan_end.is_none()) {
+                format!(
+                    "{} – {}",
+                    from.with_timezone(&Local).format("%m/%d"),
+                    end.with_timezone(&Local).format("%m/%d")
+                )
+            } else if delta <= chrono::Duration::zero() {
+                format!("{date}  ·  {}", if zh { "已结束" } else { "Ended" })
+            } else if days <= 1 {
+                let mins = delta.num_minutes().max(1);
+                format!("{date}  ·  {}h {}m", mins / 60, mins % 60)
+            } else if zh {
+                format!("{date}  ·  余 {days} 天")
+            } else {
+                format!("{date}  ·  {days}d left")
+            }
+        } else if zh {
+            "未提供".to_owned()
+        } else {
+            "Not reported".into()
+        };
+        c.text(Small, DIM, 22, 133, 80, label);
+        c.text(Right, if expired { ROSE } else { WHITE }, 103, 133, 174, period_text);
+        if ui.hit(14, 119, 272, 27) {
+            c.highlight(14, 120, 272, 26, tint);
+            let value = period
+                .map(|end| end.with_timezone(&Local).format("%Y/%m/%d %H:%M %:z").to_string())
+                .unwrap_or_else(|| {
+                    if zh { "服务方没有返回日期".to_string() } else { "No provider date".into() }
+                });
+            c.inspect("subscription", tint, format!("{label}    {value}"));
+        }
+
+        c.tile(20, 155, 259, 121, 11, color, 17);
+        let name = shown.map(|w| w.label.as_str()).unwrap_or(if zh { "可用余额" } else { "Balance" });
+        c.text(Body, TEXT, 34, 175, 157, name);
+        c.text(Detail, DIM, 193, 175, 72, if zh { "剩余" } else { "Remaining" });
+        let amount = if shown.is_some_and(|w| w.unlimited) {
+            "∞".to_string()
+        } else if let Some(rem) = remaining {
+            quota_percent(rem)
+        } else {
+            card.balance_text.clone().unwrap_or_else(|| "—".into())
+        };
+        c.text(if amount.len() <= 7 { Hero } else { Number }, color, 33, 208, 154, amount);
+        if let Some(window) = shown {
+            c.text(Right, WHITE, 175, 205, 90, fmt_reset_short(window.resets_at, now, zh));
+            if window.resets_at.is_some_and(|at| at - now >= chrono::Duration::minutes(1)) {
+                c.text(Detail, DIM, 167, 221, 98, if zh { "后重置" } else { "to reset" });
+            }
+            c.bar(35, 237, 229, 6, remaining, color);
+            let expected =
+                window.resets_at.filter(|_| window.duration_seconds > 0 && !window.unlimited).map(|t| {
+                    ((t - now).num_seconds() as f64 * 100.0 / window.duration_seconds as f64).clamp(0., 100.)
+                });
+            if let Some(p) = expected {
+                c.tile(35 + (p * 2.28).round() as i32, 234, 2, 12, 1, WHITE, 234);
+                c.text(
+                    Detail,
+                    DIM,
+                    138,
+                    259,
+                    126,
+                    if zh { format!("匀速应余 {p:.0}%") } else { format!("Pace {p:.0}%") },
+                );
+            }
             c.text(
                 Small,
                 TEXT,
-                36,
-                282,
-                225,
-                if zh {
-                    format!("按时间进度应余 {expected:.0}%")
+                35,
+                259,
+                102,
+                format!("{} {}", if zh { "已用" } else { "Used" }, percent(window.used_percent)),
+            );
+        }
+
+        let mut fields = Vec::with_capacity(4);
+        if card.provider == "codex" || (card.credits_balance.is_some() && card.balance_text.is_none()) {
+            let credits = if billing.credits_unlimited {
+                if zh { "不限".into() } else { "Unlimited".into() }
+            } else if let Some(n) = card.credits_balance {
+                format!("{n:.2}").trim_end_matches('0').trim_end_matches('.').to_owned()
+            } else {
+                match (billing.has_credits, zh) {
+                    (Some(false), _) => "0".into(),
+                    (Some(true), true) => "可用".into(),
+                    (Some(true), false) => "Available".into(),
+                    _ => "—".into(),
+                }
+            };
+            fields.push((if zh { "积分余额" } else { "Credits" }, credits, WHITE));
+        } else if let Some(balance) = card.balance_text.as_ref().filter(|_| shown.is_some()) {
+            fields.push((if zh { "余额" } else { "Balance" }, balance.clone(), WHITE));
+        }
+        if let Some(cards) = &card.reset_cards {
+            let n = cards.available_count;
+            let expiry = cards
+                .next_expiry
+                .filter(|_| n > 0)
+                .map(|t| {
+                    let date = t.with_timezone(&Local).format("%m/%d");
+                    if t <= now {
+                        if zh { "  ·  待刷新".into() } else { "  ·  Refresh".into() }
+                    } else if zh {
+                        format!("  ·  {date} 到期")
+                    } else {
+                        format!("  ·  exp {date}")
+                    }
+                })
+                .unwrap_or_default();
+            let value = if zh { format!("{n} 张{expiry}") } else { format!("{n}{expiry}") };
+            fields.push((if zh { "重置卡" } else { "Reset cards" }, value, if n > 0 { MINT } else { DIM }));
+        }
+        if let Some(priority) = advice.and_then(|a| a.priority) {
+            fields.push((if zh { "使用优先级" } else { "Priority" }, format!("#{priority}"), tint));
+        }
+        let id = if card.provider == "antigravity" { "agy" } else { &card.provider };
+        if let Some(usage) = tokens
+            .periods
+            .get("today")
+            .and_then(|rows| rows.iter().find(|row| row.provider_id == id || row.provider_id == card.provider))
+        {
+            fields.push((
+                if zh { "本平台今日" } else { "Provider today" },
+                format!("{} tok", fmt_tokens_short(usage.tokens)),
+                TEXT,
+            ));
+        }
+        if fields.len() < 3 && card.windows.len() > 1 && card.provider != "codex" {
+            if let Some((name, amount)) = card
+                .windows
+                .iter()
+                .filter_map(|w| w.remaining_percent().map(|n| (&w.label, n)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+            {
+                fields.push((
+                    if zh { "最低余量" } else { "Lowest left" },
+                    format!("{name}   {}", quota_percent(amount)),
+                    quota_ink(Some(amount), tint),
+                ));
+            }
+        }
+        if fields.len() < 2 {
+            if let Some(prev) = shown.and_then(|w| w.previous_reset.as_ref()) {
+                fields.push((
+                    if zh { "上轮剩余" } else { "Prev. left" },
+                    quota_percent(prev.remaining_percent),
+                    WHITE,
+                ));
+            }
+            if let Some(w) = shown.filter(|w| w.resets_at.is_some()) {
+                fields.push((if zh { "重置时间" } else { "Reset at" }, reset_local(w.resets_at), WHITE));
+            }
+        }
+        for (i, (label, value, col)) in fields.iter().take(4).enumerate() {
+            let y = 299 + i as i32 * 23;
+            if ui.hit(14, y - 11, 271, 23) {
+                c.highlight(14, y - 10, 271, 21, *col);
+                let extra = if let Some(rc) =
+                    card.reset_cards.as_ref().filter(|_| matches!(*label, "重置卡" | "Reset cards"))
+                {
+                    let n = rc.applicable_count.map(|n| n.to_string()).unwrap_or_else(|| "—".into());
+                    let date = reset_local(rc.next_expiry);
+                    if zh {
+                        format!("可用于主额度 {n} 张    ·    最近到期 {date}")
+                    } else {
+                        format!("Applicable {n}   ·   First expiry {date}")
+                    }
                 } else {
-                    format!("Expected remaining {expected:.0}%")
-                },
-            );
+                    format!("{label}   {value}")
+                };
+                c.inspect("benefits", *col, extra);
+            }
+            c.text(Small, DIM, 22, y, 105, *label);
+            c.text(Right, *col, 128, y, 149, value);
         }
-        if let Some(w) = selected_window.or_else(|| {
-            r.windows.iter().filter(|w| w.resets_at.is_some_and(|t| t > now)).min_by_key(|w| w.resets_at)
-        }) {
-            c.text(
-                Small,
-                DIM,
-                23,
-                332,
-                250,
-                match (zh, selected.is_some()) {
-                    (true, true) => "所选窗口重置",
-                    (false, true) => "Selected reset",
-                    (true, false) => "下次重置",
-                    _ => "Next reset",
-                },
-            );
-            c.text(Body, WHITE, 23, 355, 160, &w.label);
-            c.text(Right, color, 185, 355, 90, fmt_reset_short(w.resets_at, now, zh));
-        } else if let Some(balance) = &r.balance_text {
-            c.text(Body, TEXT, 23, 342, 251, balance);
-        }
-        c.text(Body, WHITE, 320, 81, 155, if zh { "配额窗口" } else { "Quota windows" });
-        c.text(Detail, DIM, 483, 81, 132, if zh { "剩余 / 重置时间" } else { "Left / resets" });
-        if r.windows.is_empty() {
+        c.text(Body, WHITE, 320, 82, 132, if zh { "配额窗口" } else { "Quota windows" });
+        c.text(
+            Detail,
+            DIM,
+            443,
+            82,
+            171,
+            if count > 4 {
+                if zh {
+                    format!("{}–{} / {count}   滚轮浏览", offset + 1, offset + 4)
+                } else {
+                    format!("{}–{} / {count}   Scroll", offset + 1, offset + 4)
+                }
+            } else if zh {
+                "剩余  /  重置时间".to_owned()
+            } else {
+                "Left  /  resets".into()
+            },
+        );
+        if count == 0 {
             c.text(
                 Body,
-                if r.has_error { ROSE } else { DIM },
+                if card.error.is_some() { ROSE } else { DIM },
                 320,
-                147,
+                138,
                 295,
-                r.error.as_deref().unwrap_or(if zh {
-                    "暂无窗口额度数据"
-                } else {
-                    "No quota data available"
-                }),
+                card.error.as_deref().unwrap_or(if zh { "暂无配额读数" } else { "No quota reading" }),
             );
         }
-        for (i, w) in r.windows.iter().take(5).enumerate() {
-            let y = 113 + i as i32 * (280 / rows);
+        for (i, w) in card.windows.iter().skip(offset).take(4).enumerate() {
+            let y = 113 + i as i32 * pitch;
             let rem = w.remaining_percent();
-            let tint = match rem {
-                Some(x) if x <= 15. => ROSE,
-                Some(x) if x <= 30. => GOLD,
-                _ => accent(&r.provider),
-            };
-            if selected.is_some_and(|(idx, _)| idx == i) {
-                c.highlight(310, y - 13, 312, 280 / rows - 3, tint);
-                let reset = w
-                    .resets_at
-                    .map(|at| at.with_timezone(&Local).format("%Y/%m/%d %H:%M").to_string())
-                    .unwrap_or_else(|| "—".into());
+            let chosen = selected.is_some_and(|s| std::ptr::eq(s, w));
+            let main = primary.is_some_and(|s| std::ptr::eq(s, w));
+            let col = quota_ink(rem, tint);
+            if chosen {
+                c.highlight(310, y - 12, 312, pitch - 3, col);
                 let prior = w
                     .previous_reset
                     .as_ref()
-                    .map(|p| format!("     {} {:.1}%", if zh { "上轮余" } else { "Prev" }, p.remaining_percent))
+                    .map(|pr| {
+                        format!(
+                            "    ·    {} {}   ({})",
+                            if zh { "上轮余" } else { "Prev" },
+                            quota_percent(pr.remaining_percent),
+                            reset_local(Some(pr.captured_at))
+                        )
+                    })
+                    .unwrap_or_default();
+                let projected = w
+                    .pace
+                    .as_ref()
+                    .and_then(|p| p.projected_remaining_percent)
+                    .map(|v| {
+                        format!("    ·    {} {}", if zh { "预计余" } else { "Forecast" }, quota_percent(v))
+                    })
                     .unwrap_or_default();
                 c.inspect(
                     "quota",
-                    tint,
-                    format!("{}     ·     {} {reset}{prior}", w.label, if zh { "重置" } else { "Resets" }),
+                    col,
+                    format!(
+                        "{}     {} {}{prior}{projected}",
+                        w.label,
+                        if zh { "重置" } else { "Resets" },
+                        reset_local(w.resets_at)
+                    ),
                 );
             }
-            c.text(Body, WHITE, 320, y, 211, &w.label);
-            c.text(Right, tint, 533, y, 82, if w.unlimited { "∞".into() } else { percent(rem) });
-            c.bar(320, y + 14, 295, 6, rem, tint);
-            let reset = w
-                .resets_at
-                .map(|at| at.with_timezone(&Local).format("%m/%d %H:%M").to_string())
-                .unwrap_or_else(|| "—".into());
-            c.text(Small, DIM, 320, y + 35, 141, reset);
-            c.text(Detail, TEXT, 463, y + 35, 152, fmt_reset_short(w.resets_at, now, zh));
-            if rows < 5 {
-                let mut hints = Vec::new();
-                if let Some(pace) = &w.pace {
-                    hints.push(if zh { pace.label_zh.clone() } else { pace.label_en.clone() });
-                } else if let Some(h) = &w.pace_hint {
-                    hints.push(h.clone())
+            let label = if main {
+                format!("{}  ·  {}", w.label, if zh { "主窗口" } else { "Primary" })
+            } else {
+                w.label.clone()
+            };
+            c.text(Body, if main || chosen { WHITE } else { TEXT }, 320, y, 208, label);
+            c.text(
+                Right,
+                col,
+                531,
+                y,
+                84,
+                if w.unlimited { "∞".into() } else { rem.map(quota_percent).unwrap_or_else(|| "—".into()) },
+            );
+            c.bar(320, y + 14, 295, 6, rem, col);
+            c.text(Small, DIM, 320, y + 35, 158, reset_local(w.resets_at));
+            c.text(Detail, TEXT, 478, y + 35, 137, fmt_reset_short(w.resets_at, now, zh));
+            if rows <= 3 {
+                let pace = w.pace.as_ref();
+                let msg = pace
+                    .map(|p| if zh { &p.label_zh } else { &p.label_en })
+                    .or(w.pace_hint.as_ref())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        format!("{} {}", if zh { "已用" } else { "Used" }, percent(w.used_percent))
+                    });
+                let warning = pace.is_some_and(|p| p.status != "safe");
+                c.text(Small, if warning { GOLD } else { DIM }, 320, y + 56, 295, msg);
+                if rows == 2 {
+                    let prev = w
+                        .previous_reset
+                        .as_ref()
+                        .map(|v| quota_percent(v.remaining_percent))
+                        .unwrap_or_else(|| "—".into());
+                    let forecast = pace
+                        .and_then(|p| p.projected_remaining_percent)
+                        .map(quota_percent)
+                        .unwrap_or_else(|| "—".into());
+                    c.tile(320, y + 73, 295, 28, 6, WHITE, 10);
+                    c.text(
+                        Small,
+                        TEXT,
+                        329,
+                        y + 87,
+                        135,
+                        format!("{}  {prev}", if zh { "上轮余" } else { "Prev" }),
+                    );
+                    c.text(
+                        Detail,
+                        if warning { GOLD } else { TEXT },
+                        462,
+                        y + 87,
+                        144,
+                        format!("{}  {forecast}", if zh { "预计重置时余" } else { "Forecast" }),
+                    );
                 }
-                if let Some(pr) = &w.previous_reset {
-                    hints.push(format!("{} {:.0}%", if zh { "上轮余" } else { "Prev" }, pr.remaining_percent));
-                }
-                if hints.is_empty() && rows == 3 {
-                    if let Some(used) = w.used_percent {
-                        hints.push(format!("{} {:.0}%", if zh { "已用" } else { "Used" }, used));
-                    }
-                }
-                c.text(
-                    Small,
-                    if w.pace.as_ref().is_some_and(|p| p.status != "safe") { GOLD } else { DIM },
-                    320,
-                    y + 53,
-                    295,
-                    hints.join("  ·  "),
-                );
             }
         }
         c
@@ -1360,6 +1671,23 @@ fn elapsed(value: &Value, now: f64) -> String {
 fn speed(v: Option<f64>) -> String {
     v.map(|n| format!("{}/s", fmt_bytes_short(n))).unwrap_or_else(|| "—".into())
 }
+fn quota_ink(v: Option<f64>, accent: u32) -> u32 {
+    match v {
+        None => DIM,
+        Some(n) if n <= 15. => ROSE,
+        Some(n) if n <= 30. => GOLD,
+        _ => accent,
+    }
+}
+
+fn quota_percent(v: f64) -> String {
+    if (v - v.round()).abs() < 0.0001 { format!("{v:.0}%") } else { format!("{v:.1}%") }
+}
+
+fn reset_local(at: Option<DateTime<Utc>>) -> String {
+    at.map(|t| t.with_timezone(&Local).format("%m/%d %H:%M").to_string()).unwrap_or_else(|| "—".into())
+}
+
 fn percent(v: Option<f64>) -> String {
     v.map(|n| format!("{n:.0}%")).unwrap_or_else(|| "—".into())
 }

@@ -25,7 +25,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -1695,11 +1695,15 @@ impl DockRenderer {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// NATIVE D2D INSTANT SINGLE-ACCOUNT HOVER PREVIEW (< 4ms, ZERO WEBVIEW COST!)
+// NATIVE D2D HOVER PREVIEWS
 // ═══════════════════════════════════════════════════════════════════════════
 
 pub struct PreviewRenderer {
     d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    text_cache: preview::TextCache,
+    previous: Option<(u32,u32,u32,String,PreviewCard)>,
+    recent: std::collections::VecDeque<(u64, CachedSurface)>,
     rt: Option<ID2D1DCRenderTarget>,
     surface: CachedSurface,
     icons: HashMap<&'static str, ID2D1Bitmap>,
@@ -1715,12 +1719,15 @@ pub struct PreviewRenderer {
 
 impl PreviewRenderer {
     pub fn invalidate(&mut self) {
+        self.previous = None;
+        self.recent.clear();
         self.last_sig = 0;
     }
 
     pub fn release_surface(&mut self) {
+        self.text_cache = preview::TextCache::default();
         self.surface.release();
-        self.last_sig = 0;
+        self.invalidate();
     }
 
     pub fn new() -> windows::core::Result<Self> {
@@ -1762,6 +1769,10 @@ impl PreviewRenderer {
                 font_row_r: mk(13.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
                 font_small: mk(11.5, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING)?,
                 font_detail: mk(11.5, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_TRAILING)?,
+                dwrite,
+                text_cache: preview::TextCache::default(),
+                previous: None,
+                recent: Default::default(),
                 last_sig: 0,
             })
         }
@@ -1799,7 +1810,35 @@ impl PreviewRenderer {
             let frame = PreviewCard::rate(&LiveOutputRate::default(), &UnifiedTokenSummary::default(),
                 &[], &PreviewState::default(), &SystemMetricsSnapshot::default(), true);
             self.present(hwnd, 96, "midnight", &frame);
-            self.release_surface();
+            self.surface.release();
+            self.invalidate();
+        }
+    }
+
+    fn publish(&mut self, hwnd: HWND, screen_dc: HDC, frame: &PreviewCard, sig: u64, dpi: u32, palette: &str) {
+        let (pw, ph) = (self.surface.width, self.surface.height);
+        unsafe {
+            let sz = SIZE { cx: pw as i32, cy: ph as i32 };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let published = UpdateLayeredWindow(
+                hwnd,
+                Some(screen_dc),
+                None,
+                Some(&sz),
+                Some(self.surface.mem_dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            self.last_sig = if published.is_ok() { sig } else { 0 };
+            self.previous=published.is_ok().then(||(pw,ph,dpi,palette.to_string(),frame.clone()));
         }
     }
 
@@ -1819,7 +1858,7 @@ impl PreviewRenderer {
 
         if self.rt.is_none() {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                r#type: windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -1839,25 +1878,67 @@ impl PreviewRenderer {
 
         let lw = Self::UNIFIED_LOGICAL_WIDTH as f32;
         let lh = Self::UNIFIED_LOGICAL_HEIGHT as f32;
-        let draw_dpi = 96.0 * (pw as f32 / lw).min(ph as f32 / lh);
+        let scale=(pw as f32 / lw).min(ph as f32 / lh);
+        let draw_dpi = 96.0 * scale;
+        // Align the bound DC origin on both grids. Fractional translations
+        // otherwise change DirectWrite's glyph snapping at 125/150 percent.
+        let dirty=self.previous.as_ref().and_then(|(w,h,d,p,old)| {
+            if *w == pw && *h == ph && *d==dpi && p==palette && self.last_sig!=0 {
+                frame.damage(old).filter(|_|(scale*8.).fract().abs()<0.0001).map(|mut r|{
+                    r.left=r.left.div_euclid(8)*8;
+                    r.top=r.top.div_euclid(8)*8;
+                    r
+                }).filter(|r| (r.right-r.left)*(r.bottom-r.top)<180_000)
+            } else {None}
+        });
         unsafe {
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
                 return;
             }
+            // Retain two recent full frames for back-and-forth switches. Rotate
+            // the DIBs instead of copying pixels. They are dropped on hide.
+            let same_size = self.surface.width == pw && self.surface.height == ph;
+            if !same_size || u64::from(pw)*u64::from(ph)*8 > 6*1024*1024 {
+                self.recent.clear();
+            } else if self.last_sig != 0 {
+                if let Some(i) = self.recent.iter().position(|(key,_)| *key == sig) {
+                    if let Some((_, mut cached)) = self.recent.remove(i) {
+                        std::mem::swap(&mut self.surface, &mut cached);
+                        self.recent.push_back((self.last_sig, cached));
+                        self.publish(hwnd,screen_dc,frame,sig,dpi,palette);
+                        let _=ReleaseDC(None,screen_dc);
+                        return;
+                    }
+                } else if dirty.is_none() {
+                    let mut next = if self.recent.len() == 2 {
+                        self.recent.pop_front().unwrap().1
+                    } else {
+                        CachedSurface::default()
+                    };
+                    if next.ensure(screen_dc,pw,ph) {
+                        std::mem::swap(&mut self.surface,&mut next);
+                        self.recent.push_back((self.last_sig,next));
+                        self.last_sig=0;
+                    }
+                }
+            }
             if !self.surface.ensure(screen_dc, pw, ph) {
                 let _ = ReleaseDC(None, screen_dc);
                 return;
             }
-            let bind_rc = RECT {
-                left: 0,
-                top: 0,
-                right: pw as i32,
-                bottom: ph as i32,
-            };
+            // Only bind the changed area. The rest of the premultiplied DIB stays intact.
+            let full=RECT {left:0,top:0,right:pw as i32,bottom:ph as i32};
+            let bind_rc=dirty.map(|r|RECT{
+                left:((r.left as f32*scale).floor() as i32).max(0),
+                top:((r.top as f32*scale).floor() as i32).max(0),
+                right:((r.right as f32*scale).ceil() as i32).min(pw as i32),
+                bottom:((r.bottom as f32*scale).ceil() as i32).min(ph as i32),
+            }).filter(|r| r.left<r.right && r.top<r.bottom).unwrap_or(full);
             let draw_ok = if let Some(rt) = self.rt.as_ref() {
                 if rt.BindDC(self.surface.mem_dc, &bind_rc).is_ok() {
                     rt.SetDpi(draw_dpi, draw_dpi);
+                    rt.SetTransform(&windows_numerics::Matrix3x2::translation(-(bind_rc.left as f32)/scale,-(bind_rc.top as f32)/scale));
                     rt.BeginDraw();
                     rt.Clear(Some(&rgba(0, 0, 0, 0.0)));
                     true
@@ -1871,6 +1952,7 @@ impl PreviewRenderer {
                 let _ = ReleaseDC(None, screen_dc);
                 self.rt = None;
                 self.icons.clear();
+                self.invalidate();
                 return;
             }
 
@@ -1907,58 +1989,19 @@ impl PreviewRenderer {
                 rt.DrawRoundedRectangle(&card, &bd, 1.0, None);
             }
 
-            frame.draw(self, rt);
+            let mut cache = std::mem::take(&mut self.text_cache);
+            frame.draw(self, rt, &mut cache, dirty);
+            self.text_cache = cache;
 
             let end_ok = rt.EndDraw(None, None).is_ok();
             if end_ok {
-                let sz = SIZE { cx: pw as i32, cy: ph as i32 };
-                let src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let published = UpdateLayeredWindow(
-                    hwnd,
-                    Some(screen_dc),
-                    None,
-                    Some(&sz),
-                    Some(self.surface.mem_dc),
-                    Some(&src),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
-                self.last_sig = if published.is_ok() { sig } else { 0 };
+                self.publish(hwnd, screen_dc, frame, sig, dpi, palette);
             } else {
                 self.rt = None;
                 self.icons.clear();
                 self.last_sig = 0;
             }
             let _ = ReleaseDC(None, screen_dc);
-        }
-    }
-}
-
-unsafe fn draw_text(
-    rt: &ID2D1DCRenderTarget,
-    text: &str,
-    fmt: &IDWriteTextFormat,
-    rect: D2D_RECT_F,
-    color: D2D1_COLOR_F,
-) {
-    unsafe {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        if let Ok(b) = rt.CreateSolidColorBrush(&color, None) {
-            rt.DrawText(
-                &wide,
-                fmt,
-                &rect,
-                &b,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
         }
     }
 }
@@ -2439,9 +2482,6 @@ mod tests {
             visible_rings: vec![DockRingItem {
                 card_key: "agy.1".into(),
                 provider: "antigravity".into(),
-                label: "AGY".into(),
-                badge: Some("Ultra".into()),
-                account_hint: Some("a@b.com".into()),
                 accent: "#60a5fa".into(),
                 remaining_percent: Some(90.0),
                 secondary_remaining_percent: Some(80.0),
@@ -2452,10 +2492,6 @@ mod tests {
                 balance_text: None,
                 expected_remaining_percent: Some(60.0),
                 account_index: None,
-                error: None,
-                captured_at: None,
-                windows: Vec::new(),
-                reset_cards: None,
             }],
             hidden_ring_count: 0,
             overflow_urgent: false,

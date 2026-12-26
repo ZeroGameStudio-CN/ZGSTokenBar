@@ -6,21 +6,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use zgs_core::ledger::{HeatmapDay, PeriodGrandTotal};
-use zgs_core::providers::QuotaWindow;
+use zgs_core::providers::{
+    PreviousResetInfo, QuotaCard, QuotaWindow,
+    strategy::{CodexResetCards, PaceInfo},
+};
 use zgs_core::router::RouterDayBucket;
 use zgs_core::sysmetrics::ProcessGroupMetric;
 
-fn check_frame(renderer: &PreviewRenderer, name: &str) {
-    assert_ne!(renderer.last_sig, 0, "{name}");
+fn pixels(renderer: &PreviewRenderer) -> Vec<u8> {
     let surface = &renderer.surface;
     let mut bmp = BITMAP::default();
     let size = std::mem::size_of::<BITMAP>() as i32;
-    let mut data = unsafe {
+    unsafe {
         assert_eq!(GetObjectW(surface.bitmap.into(), size, Some((&raw mut bmp).cast())), size);
         assert!(!bmp.bmBits.is_null());
         std::slice::from_raw_parts(bmp.bmBits.cast::<u8>(), (surface.width * surface.height * 4) as usize)
             .to_vec()
-    };
+    }
+}
+
+fn check_frame(renderer: &PreviewRenderer, name: &str) {
+    assert_ne!(renderer.last_sig, 0, "{name}");
+    let surface = &renderer.surface;
+    let mut data = pixels(renderer);
     assert!(data.chunks_exact(4).filter(|p| p[1] >= 140).count() > 250);
     let Some(dir) = std::env::var_os("ZGSTOKENBAR_PREVIEW_DIR") else {
         return;
@@ -44,10 +52,12 @@ fn check_frame(renderer: &PreviewRenderer, name: &str) {
 #[test]
 fn native_hover_frames() {
     let now = Utc::now();
-    let mut ring = tests::sample_model(false).visible_rings.remove(0);
-    ring.account_hint = Some("st***@example.com".into());
-    ring.captured_at = Some(now - chrono::Duration::minutes(3));
-    ring.remaining_percent = Some(72.0);
+    let mut ring: QuotaCard = serde_json::from_value(json!({
+        "provider":"antigravity","key":"agy.1","active":true,"source":"api",
+        "label":"AGY","badge":"Ultra","accountHint":"st***@example.com",
+        "accent":"#60a5fa","capturedAt":now - chrono::Duration::minutes(3),"windows":[]
+    }))
+    .unwrap();
     ring.windows = [
         ("Gemini Pro · 5h", 28.0, 5, 3),
         ("Gemini Flash · 5h", 12.0, 5, 2),
@@ -65,6 +75,33 @@ fn native_hover_frames() {
         pace: None,
     })
     .collect();
+    let mut codex = ring.clone();
+    codex.provider = "codex".into();
+    codex.key = "test-codex".into();
+    codex.label = "Codex · 1".into();
+    codex.badge = Some("Pro".into());
+    codex.subscription_active_until = Some(now + chrono::Duration::days(17));
+    codex.credits_balance = Some(127.5);
+    codex.reset_cards = Some(CodexResetCards {
+        available_count: 2,
+        applicable_count: Some(1),
+        next_expiry: Some(now + chrono::Duration::days(4)),
+    });
+    codex.windows.remove(1);
+    for (i, w) in codex.windows.iter_mut().enumerate() {
+        w.label = if i == 0 { "5h".into() } else { "7d".into() };
+        w.previous_reset = Some(PreviousResetInfo {
+            remaining_percent: if i == 0 { 23.8 } else { 0. },
+            captured_at: now - chrono::Duration::hours(1),
+        });
+        w.pace = Some(PaceInfo {
+            status: "safe".into(),
+            projected_remaining_percent: Some(if i == 0 { 19.5 } else { 8.2 }),
+            hours_to_empty: None,
+            label_zh: "按当前节奏可用至重置".into(),
+            label_en: "On track through reset".into(),
+        });
+    }
     let mut tokens = UnifiedTokenSummary {
         today_total: 82_100_000,
         all_time_total: 1_149_521_213_256,
@@ -84,6 +121,16 @@ fn native_hover_frames() {
             by_provider: Default::default(),
         })
         .collect();
+    tokens.periods.insert(
+        "today".into(),
+        vec![
+            serde_json::from_value(json!({
+                "providerId":"codex","displayName":"Codex","tokens":32400501,"sharePercent":39.5,
+                "inputTokens":28000000,"cacheReadTokens":24000000,"cacheWriteTokens":0,"cacheHitPercent":85.7
+            }))
+            .unwrap(),
+        ],
+    );
     let mut rate = LiveOutputRate {
         captured_at: now,
         total_tok_s: Some(186.4),
@@ -185,7 +232,7 @@ fn native_hover_frames() {
     };
     let (w, h) = PreviewRenderer::unified_logical_size();
     let mut renderer = PreviewRenderer::new().unwrap();
-    for (dpi, zh) in [(96, true), (144, false)] {
+    for (dpi, zh) in [(96, true), (120, true), (144, false)] {
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -203,6 +250,13 @@ fn native_hover_frames() {
             )
             .unwrap()
         };
+        if dpi == 96 {
+            // Register only on this hidden fixture HWND. No pointer injection.
+            let listener = crate::dismiss::PressListener::attach(hwnd).expect("listen on preview");
+            assert!(crate::dismiss::PressListener::attach(hwnd).is_none());
+            drop(listener);
+            drop(crate::dismiss::PressListener::attach(hwnd).expect("release on dismiss"));
+        }
         let dpi = dpi as u32;
         let palette = "midnight";
         renderer.warm(hwnd);
@@ -226,6 +280,9 @@ fn native_hover_frames() {
         })
         .collect::<Vec<_>>();
         let ui = PreviewState::default();
+        let quota = |card: &QuotaCard, interaction: &PreviewState| {
+            PreviewCard::quota(card, card.windows.first(), true, &tokens, None, interaction, zh)
+        };
         let signature = |offset| {
             PreviewCard::rate(&rate, &tokens, &turns, &PreviewState { offset, ..Default::default() }, &sys, zh)
                 .signature(640, 428, dpi, palette)
@@ -235,7 +292,12 @@ fn native_hover_frames() {
         for (name, frame) in [
             ("rate", PreviewCard::rate(&rate, &tokens, &turns, &ui, &sys, zh)),
             ("system", PreviewCard::system(&sys, &ui, zh)),
-            ("quota", PreviewCard::quota(&ring, &ui, zh)),
+            ("quota", quota(&ring, &ui)),
+            ("subscription", quota(&codex, &ui)),
+            (
+                "subscription-7d",
+                quota(&codex, &PreviewState { pointer: Some((380, 272)), pinned: true, ..Default::default() }),
+            ),
             ("router", PreviewCard::router(&router, "today", &ui, zh)),
         ] {
             let start = std::time::Instant::now();
@@ -245,19 +307,89 @@ fn native_hover_frames() {
         }
         let hovering = |x, y| PreviewState { pointer: Some((x, y)), pinned: true, ..Default::default() };
         for (kind, frame) in [
+            ("subscription", quota(&codex, &hovering(180, 133))),
+            ("benefits", quota(&codex, &hovering(231, 321))),
             ("history", PreviewCard::rate(&rate, &tokens, &turns, &hovering(156, 191), &sys, zh)),
             ("session", PreviewCard::rate(&rate, &tokens, &turns, &hovering(415, 164), &sys, zh)),
             ("provider", PreviewCard::rate(&rate, &tokens, &turns, &hovering(124, 302), &sys, zh)),
             ("day", PreviewCard::rate(&rate, &tokens, &turns, &hovering(389, 343), &sys, zh)),
             ("metric", PreviewCard::system(&sys, &hovering(140, 139), zh)),
             ("process", PreviewCard::system(&sys, &hovering(422, 156), zh)),
-            ("quota", PreviewCard::quota(&ring, &hovering(389, 222), zh)),
+            ("quota", quota(&ring, &hovering(389, 222))),
             ("task", PreviewCard::router(&router, "today", &hovering(377, 108), zh)),
             ("duration", PreviewCard::router(&router, "today", &hovering(55, 213), zh)),
         ] {
             assert_eq!(frame.detail(), kind);
             renderer.present(hwnd, dpi, palette, &frame);
             check_frame(&renderer, &format!("focus-{kind}-{dpi}"));
+        }
+
+        for (a, b) in [
+            (
+                PreviewCard::rate(&rate, &tokens, &turns, &hovering(34, 188), &sys, zh),
+                PreviewCard::rate(&rate, &tokens, &turns, &hovering(172, 188), &sys, zh),
+            ),
+            (quota(&codex, &hovering(380, 113)), quota(&codex, &hovering(380, 267))),
+            (
+                PreviewCard::system(&sys, &hovering(410, 122), zh),
+                PreviewCard::system(&sys, &hovering(411, 199), zh),
+            ),
+        ] {
+            renderer.present(hwnd, dpi, palette, &a);
+            renderer.present(hwnd, dpi, palette, &b);
+            let incremental = pixels(&renderer);
+            renderer.invalidate();
+            renderer.present(hwnd, dpi, palette, &b);
+            let full = pixels(&renderer);
+            let diff = incremental.iter().zip(&full).filter(|(x, y)| x.abs_diff(**y) > 2).count();
+            assert_eq!(diff, 0, "{dpi} DPI {:?} clipped vs full redraw", b.detail());
+        }
+        let full_quota = quota(&codex, &ui);
+        renderer.present(hwnd, dpi, palette, &full_quota);
+        let expected = pixels(&renderer);
+        renderer.present(hwnd, dpi, palette, &PreviewCard::system(&sys, &ui, zh));
+        renderer.present(hwnd, dpi, palette, &full_quota);
+        assert_eq!(pixels(&renderer).iter().zip(expected).filter(|(a, b)| **a != *b).count(), 0);
+        assert!(renderer.recent.len() <= 2);
+        renderer.invalidate();
+        assert!(renderer.recent.is_empty());
+        if std::env::var_os("ZGSTOKENBAR_HOVER_BENCH").is_some() {
+            // Fixed trajectory, no PNG encoding or first-frame startup in the timed section.
+            for scenario in ["chart", "same-row", "quota", "switch"] {
+                let mut times = Vec::new();
+                let mut repaints = 0;
+                for i in 0..104 {
+                    let start = std::time::Instant::now();
+                    let frame = match scenario {
+                        "chart" => PreviewCard::rate(
+                            &rate,
+                            &tokens,
+                            &turns,
+                            &hovering(31 + (i % 60) * 4, 191),
+                            &sys,
+                            zh,
+                        ),
+                        "same-row" => {
+                            PreviewCard::rate(&rate, &tokens, &turns, &hovering(358 + i, 112), &sys, zh)
+                        }
+                        "quota" => quota(&ring, &hovering(410, 120 + (i % 3) * 93)),
+                        _ if i % 2 == 0 => PreviewCard::rate(&rate, &tokens, &turns, &ui, &sys, zh),
+                        _ => PreviewCard::system(&sys, &ui, zh),
+                    };
+                    let prev = renderer.last_sig;
+                    renderer.present(hwnd, dpi, palette, &frame);
+                    let micros = start.elapsed().as_micros();
+                    if i >= 8 {
+                        repaints += usize::from(prev != renderer.last_sig);
+                        times.push(micros);
+                    }
+                }
+                times.sort_unstable();
+                eprintln!(
+                    "HOVER {scenario} {dpi} redraw={repaints} p50_us={} p95_us={} max_us={}",
+                    times[47], times[91], times[95]
+                );
+            }
         }
         unsafe { DestroyWindow(hwnd).unwrap() };
     }

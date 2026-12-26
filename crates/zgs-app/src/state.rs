@@ -19,10 +19,12 @@ use zgs_core::providers::accounts::{
     CodexAccountRow, list_cockpit_accounts, manage_codex_accounts, sync_cockpit_accounts,
 };
 use zgs_core::providers::strategy::{
-    CodexAccountAdvice, CodexResetCards, QuotaAlertEvent, QuotaMilestoneTracker,
+    CodexAccountAdvice, QuotaAlertEvent, QuotaMilestoneTracker,
     QuotaSnapshotStabilizer, recommend_codex_accounts,
 };
-use zgs_core::providers::{QuotaEngine, QuotaSnapshot, QuotaWindow, dock_account_counts};
+use zgs_core::providers::{QuotaEngine, QuotaSnapshot, dock_account_counts};
+#[cfg(test)]
+use zgs_core::providers::QuotaWindow;
 use zgs_core::rate::LiveOutputRate;
 use zgs_core::router::{RouterClient, RouterDayBucket, RouterHistoryMeta, RouterOverview};
 use zgs_core::scanner::{ConversationTurn, UnifiedConversationScanner};
@@ -58,9 +60,6 @@ pub enum UiCommand {
 pub struct DockRingItem {
     pub card_key: String,
     pub provider: String,
-    pub label: String,
-    pub badge: Option<String>,
-    pub account_hint: Option<String>,
     pub accent: String,
     pub remaining_percent: Option<f64>,
     pub secondary_remaining_percent: Option<f64>,
@@ -71,10 +70,6 @@ pub struct DockRingItem {
     pub has_error: bool,
     pub in_use: bool,
     pub balance_text: Option<String>,
-    pub windows: Vec<QuotaWindow>,
-    pub reset_cards: Option<CodexResetCards>,
-    pub captured_at: Option<DateTime<Utc>>,
-    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -567,11 +562,6 @@ impl SharedAppState {
             let mode = self.settings.ring_window_mode_for(&card.provider);
             let (primary_w, secondary_w) =
                 card.select_primary_and_secondary(mode, &self.settings.antigravity_primary_group);
-            let filtered_windows: Vec<QuotaWindow> = card
-                .windows_for_group(&self.settings.antigravity_primary_group)
-                .into_iter()
-                .cloned()
-                .collect();
             let rem = primary_w.and_then(|w| w.remaining_percent());
             let sec_rem = secondary_w.and_then(|w| w.remaining_percent());
             let expected_remaining_percent = primary_w.and_then(|w| {
@@ -588,7 +578,7 @@ impl SharedAppState {
             let pace_warning = primary_w
                 .and_then(|w| w.pace.as_ref())
                 .is_some_and(|p| p.status != "safe");
-            let weekly_blocked = filtered_windows.iter().any(|w| {
+            let weekly_blocked = card.windows_for_group(&self.settings.antigravity_primary_group).iter().any(|w| {
                 w.pace
                     .as_ref()
                     .is_some_and(|p| p.status == "weekly_blocked")
@@ -600,9 +590,6 @@ impl SharedAppState {
                 let item = DockRingItem {
                     card_key: card.key.clone(),
                     provider: card.provider.clone(),
-                    label: card.label.clone(),
-                    badge: card.badge.clone(),
-                    account_hint: card.account_hint.clone(),
                     accent: card.accent.clone(),
                     remaining_percent: rem,
                     secondary_remaining_percent: sec_rem,
@@ -613,10 +600,6 @@ impl SharedAppState {
                     has_error: card.error.is_some(),
                     in_use,
                     balance_text: card.balance_text.clone(),
-                    windows: filtered_windows,
-                    reset_cards: card.reset_cards.clone(),
-                    captured_at: card.captured_at,
-                    error: card.error.clone(),
                 };
                 eligible.push((item, urgent, in_use));
             }
@@ -878,16 +861,44 @@ impl SharedAppState {
             PreviewTarget::Router => PreviewCard::router(&self.router, &self.settings.router_history_scope, ui, zh),
             PreviewTarget::System => PreviewCard::system(&self.system, ui, zh),
             PreviewTarget::Quota(key) => {
-                let (used, other) = self.partition_eligible_dock_rings();
-                let (ring, _) = used.iter().chain(&other).find(|(ring, _)| &ring.card_key == key)?;
-                PreviewCard::quota(ring, ui, zh)
+                let card = self.quota.cards.iter().find(|c| c.key == *key)?;
+                if !self.settings.is_provider_card_enabled(&card.provider)
+                    || self.settings.is_dock_item_hidden(&card.provider, key, &card.dock_item_id(), card.selector.as_deref())
+                {
+                    return None;
+                }
+                let mode = self.settings.ring_window_mode_for(&card.provider);
+                let primary = card.select_primary_and_secondary(mode, &self.settings.antigravity_primary_group).0;
+                let advice = self.codex_advice.iter().find(|a| a.key == *key);
+                PreviewCard::quota(card, primary, self.activity.is_card_in_use(card), &self.tokens, advice, ui, zh)
             }
         })
     }
 
+    pub fn scroll_preview(&mut self, steps: isize) -> bool {
+        let count = match &self.preview.target {
+            Some(PreviewTarget::Rate) => self.turns.len(),
+            Some(PreviewTarget::Quota(key)) => self.quota.cards.iter()
+                .find(|c| &c.key == key).map_or(0, |c| c.windows.len()),
+            _ => return false,
+        };
+        self.preview.scroll(steps, count)
+    }
+
     fn preview_status(&self) -> Value {
         let (width, height) = PreviewRenderer::unified_logical_size();
+        // Report availability and window count, never account identities.
+        let quota = if let Some(PreviewTarget::Quota(key))=&self.preview.target {
+            self.quota.cards.iter().find(|c| &c.key == key).map(|c| json!({
+                "windows": c.windows.len(),
+                "hasExpiry": c.subscription_active_until.is_some(),
+                "hasBillingPeriod": c.benefits.billing_end.is_some(),
+                "hasCreditsInfo": c.credits_balance.is_some() || c.benefits.credits_unlimited || c.benefits.has_credits.is_some(),
+                "hasResetCardsInfo": c.reset_cards.is_some(),
+            }))
+        } else { None };
         json!({
+            "quota": quota,
             "view": self.preview.target.as_ref().map(PreviewTarget::name),
             "pinned": self.preview.pinned,
             "visible": self.window.preview_visible,
@@ -920,12 +931,26 @@ impl SharedAppState {
             }
             Some("unpin") => self.preview.pinned = false,
             Some("clear") => self.preview.pointer = None,
-            Some("hover") => {
+            Some("scroll") => {
+                let rows=params["rows"].as_i64().and_then(|n|i32::try_from(n).ok()).ok_or("Expected an integer row count.")?;
+                self.scroll_preview(rows as isize);
+            }
+            Some("hover" | "click") => {
                 if self.preview.target.is_none() { return Err("Pin a preview first."); }
                 let (width, height) = PreviewRenderer::unified_logical_size();
                 let coord = |k:&str| params[k].as_i64().and_then(|n|i32::try_from(n).ok()).ok_or("Invalid coordinates.");
-                let point = PreviewState::logical_point(coord("x")?,coord("y")?,width,height).ok_or("Point outside preview.")?;
-                self.preview.point(Some(point));
+                let point = PreviewState::logical_point(coord("x")?,coord("y")?,width,height);
+                if params["action"] == "click" {
+                    // Logical input only. No desktop mouse injection.
+                    if point.is_none() {
+                        self.preview=PreviewState::default();
+                    } else {
+                        self.preview.point(point);
+                        self.preview.click_card();
+                    }
+                } else {
+                    self.preview.point(Some(point.ok_or("Point outside preview.")?));
+                }
             }
             _ => return Err("Invalid preview action."),
         }
@@ -2793,6 +2818,7 @@ mod tests {
             balance_text: None,
             credits_balance: None,
             subscription_active_until: None,
+            benefits: Default::default(),
             reset_cards: None,
             captured_at: None,
             attempted_at: None,

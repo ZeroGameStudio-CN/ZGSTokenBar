@@ -39,3 +39,20 @@ test('usage chart, legend, and keyed session rows share display precision and pr
   assert.match(elements.get('u-rate-legend').innerHTML, /&lt;offline&gt;/);
   assert.equal(elements.get('u-hero-num').textContent, '—');
 });
+
+test('subscription badges retain reported zeroes, expiry and billing semantics', () => {
+  const page = { document: { addEventListener() {} }, window: {}, setInterval() {} };
+  const script = readFileSync('crates/zgs-app/src/ui/app.js', 'utf8');
+  vm.runInNewContext(script.replace("post('ready');", 'window.badges = quotaBenefitBadges;'), page);
+  const badges = page.window.badges({
+    provider: 'codex', creditsBalance: 0, subscriptionActiveUntil: '2020-03-15T01:00:00Z',
+    resetCards: { availableCount: 0, applicableCount: 0 },
+    benefits: { billingEnd: '2027-03-16T03:00:00Z' },
+  }).join(' ');
+  assert.match(badges, /积分 0/);
+  assert.match(badges, /订阅已到期 2020/);
+  assert.match(badges, /计费周期 2027/);
+  assert.match(badges, /重置卡 0 张/);
+  assert.equal(page.window.badges({ provider: 'codex' }).length, 0);
+  assert.match(page.window.badges({ benefits: { creditsUnlimited: true } }).join(' '), /不限/);
+});

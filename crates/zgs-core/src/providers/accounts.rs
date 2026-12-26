@@ -826,6 +826,8 @@ pub struct CockpitSavedAccount {
     pub name_hash: Option<String>,
     #[serde(default)]
     pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_active_until: Option<DateTime<Utc>>,
     #[serde(default)]
     pub quota_status: String,
     #[serde(default)]
@@ -984,6 +986,7 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
                     identity_hash: hash_usage_identity(email),
                     name_hash: hash_usage_identity(name),
                     plan: item.get("plan").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    subscription_active_until: super::subscription_until(item),
                     quota_status: "unavailable".into(),
                     sampled_at: None,
                     windows: Vec::new(),
@@ -998,6 +1001,7 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
                         saved_acc.sampled_at = parse_ts(quota.get("updatedAt"));
                         if let Some(data) = quota.get("data") {
                             saved_acc.windows = parse_cockpit_quota_windows(&pid, data);
+                            saved_acc.subscription_active_until = saved_acc.subscription_active_until.or_else(|| super::subscription_until(data));
                         }
                     }
                 }

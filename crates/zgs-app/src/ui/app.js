@@ -125,6 +125,40 @@
     if (hrs < 48) return `${hrs}h ${mins % 60}m`;
     return `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
   }
+  function quotaBenefitBadges(card) {
+    const badges = [];
+    const add = (text, css = '') => badges.push(`<span class="badge ${css}">${esc(text)}</span>`);
+    const date = iso => {
+      const d = new Date(iso);
+      return Number.isFinite(d.getTime()) ? `${d.getFullYear()}/${fmtLocalShort(iso).replace('-', '/')}` : '—';
+    };
+    const until = card.subscriptionActiveUntil;
+    const benefits = card.benefits || {};
+    if (until && Number.isFinite(Date.parse(until))) {
+      const expired = Date.parse(until) <= Date.now();
+      const label = expired ? t('订阅已到期', 'Expired') : t('订阅有效至', 'Valid until');
+      add(`${label} ${date(until)}`, expired ? 'danger' : '');
+    }
+    if (benefits.billingEnd) {
+      const span = benefits.billingStart ? `${date(benefits.billingStart)} – ` : '';
+      add(`${t('计费周期', 'Billing cycle')} ${span}${date(benefits.billingEnd)}`);
+    }
+    if (card.provider === 'codex' || !card.balanceText) {
+      const amount = benefits.creditsUnlimited ? t('不限', 'Unlimited')
+        : Number.isFinite(card.creditsBalance) ? String(card.creditsBalance)
+        : benefits.hasCredits === true ? t('可用', 'Available') : benefits.hasCredits === false ? '0' : null;
+      if (amount != null) add(`${t('积分', 'Credits')} ${amount}`, 'gen');
+    }
+    const resets = card.resetCards;
+    if (resets && Number.isFinite(resets.availableCount)) {
+      const parts = [t(`重置卡 ${resets.availableCount} 张`, `Reset cards ${resets.availableCount}`)];
+      if (resets.applicableCount != null) parts.push(t(`主额度可用 ${resets.applicableCount} 张`, `Applicable ${resets.applicableCount}`));
+      if (resets.availableCount > 0 && resets.nextExpiry) parts.push(`${t('到期', 'Exp.')} ${date(resets.nextExpiry)}`);
+      add(parts.join(' · '), resets.availableCount > 0 ? 'gen' : '');
+    }
+    return badges;
+  }
+
   function fmtLocalShort(iso) {
     if (!iso) return '';
     const d = new Date(iso);
@@ -1247,17 +1281,7 @@
             const otherLow = c.provider === 'antigravity'
               ? (c.windows || []).find(w => !shownLabels.has(w.label) && !w.unlimited && w.usedPercent != null && (100 - w.usedPercent) <= 20)
               : null;
-            const subExpired = c.subscriptionActiveUntil && Date.parse(c.subscriptionActiveUntil) <= Date.now();
-            const metaBadges = [];
-            if (c.subscriptionActiveUntil) {
-              metaBadges.push(`<span class="badge ${subExpired ? 'danger' : ''}">${subExpired ? t('订阅已到期', 'Expired') : `${t('续费', 'Renew')} ${fmtLocalShort(c.subscriptionActiveUntil)}`}</span>`);
-            }
-            if (c.creditsBalance != null && c.creditsBalance > 0) {
-              metaBadges.push(`<span class="badge gen">Credits $${c.creditsBalance.toFixed(2)}</span>`);
-            }
-            if (c.resetCards && c.resetCards.availableCount > 0) {
-              metaBadges.push(`<span class="badge gen">🎫 ${t(`可用 ${c.resetCards.availableCount} 张重置卡`, `${c.resetCards.availableCount} reset card(s)`)}${c.resetCards.nextExpiry ? ` · ${t('到期', 'exp')} ${fmtReset(c.resetCards.nextExpiry)}` : ''}</span>`);
-            }
+            const metaBadges = quotaBenefitBadges(c);
             return `<div class="card ${isHidden ? 'card-dim' : ''} ${isFocused ? 'card-focus' : ''}">
               <div class="card-head">
                 <div class="row-sm min-0">

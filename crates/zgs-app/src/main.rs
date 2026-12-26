@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod dismiss;
 mod dock;
 mod isolation;
 mod state;
@@ -23,7 +24,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_ESCAPE, VK_LBUTTON,
+    VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -34,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_INPUT, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
     WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -82,6 +83,7 @@ const TIMER_PREWARM_PREVIEW: usize = 5;
 const TIMER_ANIMATION: usize = 6;
 const TIMER_SESSION_SETTLE: usize = 7;
 const TIMER_FOREGROUND_SYNC: usize = 8;
+const TIMER_PREVIEW_FRAME: usize = 9;
 
 #[link(name = "wtsapi32")]
 unsafe extern "system" {
@@ -106,8 +108,8 @@ unsafe extern "system" fn foreground_win_event_proc(
     }
 }
 
-const HOVER_DWELL_MS: u32 = 180;
-const HOVER_LEAVE_GRACE_MS: u128 = 220;
+const HOVER_DWELL_MS: u32 = 85;
+const HOVER_LEAVE_GRACE_MS: u128 = 170;
 
 #[derive(Debug, Clone)]
 enum ActiveDrag {
@@ -146,6 +148,10 @@ struct InteractionState {
     preview_hidden_since: Option<Instant>,
     preview_rect: Option<(i32, i32, i32, i32)>,
     preview_tracking: bool,
+    preview_listener: Option<dismiss::PressListener>,
+    preview_painted_at: Option<Instant>,
+    preview_pending: bool,
+    fallback_pressed: bool,
     preview_press: Option<bool>,
     preview_anchor: UiBounds,
     anim_width: Option<f32>,
@@ -456,7 +462,7 @@ fn main() {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
         let _ = SetTimer(Some(broadcast_hwnd), TIMER_WATCHDOG, 2000, None);
-        let _ = SetTimer(Some(broadcast_hwnd), TIMER_LEAVE_CHECK, 90, None);
+        let _ = SetTimer(Some(broadcast_hwnd), TIMER_LEAVE_CHECK, 50, None);
         if !isolated_root {
             // Warm only the native preview. Management views initialize on explicit demand.
             let _ = SetTimer(Some(broadcast_hwnd), TIMER_PREWARM_PREVIEW, 1500, None);
@@ -743,7 +749,6 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
 
     // Paint frame and publish real block bounds & painted Codex ring count!
     if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
-        r.invalidate_cache();
         r.paint(dock_hwnd, tb_snap.0, &model);
     }
     let scale = (tb_snap.0.max(96) as f32) / 96.0;
@@ -847,7 +852,12 @@ fn refresh_preview(ctx: &UiThreadContext) {
         inter.preview_hidden_since = None;
         inter.preview_rect = Some((x, y, w, h));
         inter.preview_anchor = anchor;
-        if !was_vis { inter.leave_started = None; }
+        if !was_vis {
+            inter.leave_started = None;
+            inter.preview_listener = dismiss::PressListener::attach(ctx.preview_hwnd);
+            inter.fallback_pressed = false;
+        }
+        inter.preview_painted_at = Some(Instant::now());
         (!was_vis || !same_rect, !was_vis)
     };
     if need_move {
@@ -861,6 +871,47 @@ fn refresh_preview(ctx: &UiThreadContext) {
         let visible = is_window_actually_visible(ctx.preview_hwnd);
         ctx.state.write().unwrap().window.preview_visible = visible;
     }
+}
+
+// Coalesce pointer motion, not clicks. A single trailing frame uses the most
+// recent logical position. The popup doesn't need a new monitor lookup on move.
+fn paint_pointer_frame(ctx: &UiThreadContext, immediate: bool) {
+    {
+        let Ok(mut i) = ctx.interaction.try_borrow_mut() else { return };
+        if !i.preview_visible { return; }
+        if !immediate && i.preview_painted_at.is_some_and(|at| at.elapsed() < Duration::from_millis(10)) {
+            if !i.preview_pending {
+                i.preview_pending = unsafe {SetTimer(Some(ctx.preview_hwnd), TIMER_PREVIEW_FRAME, 10, None)} != 0;
+            }
+            if i.preview_pending { return; }
+        }
+        if i.preview_pending {
+            unsafe {let _ = KillTimer(Some(ctx.preview_hwnd),TIMER_PREVIEW_FRAME);}
+            i.preview_pending=false;
+        }
+        i.preview_painted_at=Some(Instant::now());
+    }
+    let (frame,palette) = {
+        let state = ctx.state.read().unwrap();
+        (state.preview_frame(),state.settings.background_palette.clone())
+    };
+    if let Some(frame)=frame {
+        let dpi=ctx.taskbar.try_borrow().map(|t|t.dpi).unwrap_or(96);
+        if let Ok(mut painter)=ctx.preview_renderer.try_borrow_mut() {
+            painter.present(ctx.preview_hwnd,dpi,&palette,&frame);
+        }
+    } else {
+        hide_preview(ctx);
+    }
+}
+
+fn dismiss_on_press(ctx:&UiThreadContext, point:POINT) {
+    let close=ctx.interaction.try_borrow().is_ok_and(|i| {
+        i.preview_visible && !i.is_mouse_down() && i.preview_rect.is_some_and(|(x,y,width,height)| {
+            dismiss::outside(point,UiBounds{x,y,width,height},i.preview_anchor)
+        })
+    });
+    if close { hide_preview(ctx); }
 }
 
 fn hide_preview(ctx: &UiThreadContext) {
@@ -878,6 +929,9 @@ fn hide_preview(ctx: &UiThreadContext) {
             i.preview_visible = false;
             i.preview_rect = None;
             i.preview_tracking = false;
+            i.preview_listener = None;
+            i.preview_painted_at = None;
+            i.preview_pending = false;
             i.preview_press = None;
             if v {
                 i.preview_hidden_since = Some(Instant::now());
@@ -890,6 +944,7 @@ fn hide_preview(ctx: &UiThreadContext) {
             pr.invalidate();
         }
         unsafe {
+            let _ = KillTimer(Some(ctx.preview_hwnd), TIMER_PREVIEW_FRAME);
             let _ = ShowWindow(ctx.preview_hwnd, SW_HIDE);
         }
     }
@@ -1069,7 +1124,23 @@ fn on_leave_check_tick(ctx: &UiThreadContext) {
         return;
     }
     let unpinned_panel = ctx.panel.is_visible() && !ctx.panel.is_pinned();
-    if preview_vis && ctx.state.read().unwrap().preview.pinned { return; }
+    if preview_vis {
+        // No replacement of another component's raw mouse registration. A
+        // simple down-edge check also covers desktops without raw input.
+        let press = ctx.interaction.try_borrow_mut().is_ok_and(|mut i| {
+            if i.preview_listener.is_some() { return false; }
+            let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter()
+                .any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0);
+            let edge=down && !i.fallback_pressed;
+            i.fallback_pressed=down;
+            edge
+        });
+        if press {
+            let mut pt=POINT::default();
+            if unsafe {GetCursorPos(&mut pt)}.is_ok() { dismiss_on_press(ctx,pt); }
+        }
+        if ctx.state.read().unwrap().preview.pinned {return;}
+    }
     if !preview_vis && !unpinned_panel {
         return;
     }
@@ -1997,6 +2068,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 // Separate module block reordering from whole-bar dragging:
                 // - Pressing on the left grip handle, blank margins, dividers, or when <2 blocks -> move whole bar.
                 // - Pressing directly on a dock module block (accounts/router/system/rate) -> reorder that module block.
+                if !is_preview_zone(pressed) { hide_preview(&ctx); }
                 let drag = match block_id {
                     Some(bid)
                         if block_count >= 2
@@ -2237,6 +2309,21 @@ unsafe extern "system" fn preview_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_INPUT => {
+            if let Some(point)=dismiss::press_position(lparam) {
+                if let Some(ctx)=current_ctx() { dismiss_on_press(&ctx,point); }
+            }
+            unsafe { DefWindowProcW(hwnd,msg,wparam,lparam) }
+        }
+        WM_TIMER if wparam.0==TIMER_PREVIEW_FRAME => {
+            unsafe { let _=KillTimer(Some(hwnd), TIMER_PREVIEW_FRAME); }
+            if let Some(ctx)=current_ctx() {
+                if ctx.interaction.try_borrow().is_ok_and(|i|i.preview_pending) {
+                    paint_pointer_frame(&ctx,true);
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSELEAVE => {
             if let Some(ctx) = current_ctx() {
                 let leaving = msg == WM_MOUSELEAVE;
@@ -2274,7 +2361,7 @@ unsafe extern "system" fn preview_wnd_proc(
                     if activate { s.preview.click_card(); }
                     changed || activate
                 };
-                if redraw { refresh_preview(&ctx); }
+                if redraw { paint_pointer_frame(&ctx,msg!=WM_MOUSEMOVE); }
             }
             LRESULT(0)
         }
@@ -2283,10 +2370,9 @@ unsafe extern "system" fn preview_wnd_proc(
                 let delta = (wparam.0 >> 16) as i16;
                 let redraw = {
                     let mut s = ctx.state.write().unwrap();
-                    let count = s.turns.len();
-                    s.preview.scroll(-isize::from(delta.signum()), count)
+                    s.scroll_preview(-isize::from(delta.signum()))
                 };
-                if redraw { refresh_preview(&ctx); }
+                if redraw { paint_pointer_frame(&ctx,msg!=WM_MOUSEMOVE); }
             }
             LRESULT(0)
         }

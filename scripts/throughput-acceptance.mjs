@@ -32,8 +32,13 @@ assert(commands.includes('window inspect'));
 assert(commands.some(command => command.startsWith('mini preview ')));
 writeFileSync(join(env.ZGSTOKENBAR_DATA_DIRECTORY, 'quota-cache.json'), JSON.stringify({
   cards: [{ key: 'codex.fixture', provider: 1, label: 'Codex', badge: 'pro', active: true,
-    capturedAt: new Date().toISOString(), windows: [{ label: '5h', usedPercent: 22,
-      duration: '05:00:00', resetsAt: new Date(Date.now() + 3600000).toISOString() }] }],
+    capturedAt: new Date().toISOString(), subscriptionActiveUntil: new Date(Date.now() + 86400000).toISOString(),
+    creditsBalance: 0, resetCards: { availableCount: 0, applicableCount: 0 },
+    windows: Array.from({ length: 6 }, (_, i) => ({
+      label: i === 0 ? '5h' : i === 1 ? '7d' : 'quota-' + i,
+      usedPercent: 22 + i, resetsAt: new Date(Date.now() + 3600000).toISOString(),
+      durationSeconds: i === 1 ? 604800 : 18000,
+    })) }],
 }));
 const sessions = join(env.CODEX_HOME, 'sessions');
 mkdirSync(sessions);
@@ -110,6 +115,22 @@ try {
     assert.equal(preview('clear').detail, 'overview');
   }
   assert.equal(call(['mini', 'preview', 'hover', '640', '428']).ok, false);
+  const quota = preview('pin', 'quota');
+  assert.equal(quota.quota.windows, 6);
+  assert.equal(quota.quota.hasExpiry, true);
+  assert.equal(quota.quota.hasCreditsInfo, true);
+  assert.equal(quota.quota.hasResetCardsInfo, true);
+  assert.equal(preview('hover', '125', '131').detail, 'subscription');
+  assert.equal(preview('hover', '128', '320').detail, 'benefits');
+  assert.equal(preview('scroll', '7').offset, 2);
+  assert.equal(preview('scroll', '-7').offset, 0);
+  assert.equal(preview('click', '100', '100').pinned, false);
+  assert.equal(preview('click', '100', '100').pinned, true);
+  assert.equal(preview('click', '-1', '213').view, null);
+  assert.equal(inspect().preview.pinned, false);
+  assert.equal(preview('pin', 'system').view, 'system');
+  assert.equal(preview('click', '330', '429').view, null);
+  preview('pin', 'rate');
   assert.equal(preview('unpin').pinned, false);
   assert.equal(preview('hide').view, null);
   assert.equal(inspect().preview.pinned, false);

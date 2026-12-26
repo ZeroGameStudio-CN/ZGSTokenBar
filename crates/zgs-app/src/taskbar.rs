@@ -44,7 +44,7 @@ struct OccupancyCache {
     occupied: Vec<(i32, i32)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct TaskbarHostState {
     pub embedded: bool,
     pub fullscreen_hidden: bool,
@@ -59,6 +59,7 @@ pub struct TaskbarHostState {
     pub last_bounds: UiBounds,
     pub hung_ticks: u8,
     occupancy_cache: Option<OccupancyCache>,
+    occupancy_refresh: Option<std::sync::mpsc::Receiver<OccupancyCache>>,
 }
 
 impl Default for TaskbarHostState {
@@ -77,6 +78,7 @@ impl Default for TaskbarHostState {
             last_bounds: UiBounds::default(),
             hung_ticks: 0,
             occupancy_cache: None,
+            occupancy_refresh: None,
         }
     }
 }
@@ -84,6 +86,7 @@ impl Default for TaskbarHostState {
 impl TaskbarHostState {
     pub fn invalidate_cache(&mut self) {
         self.occupancy_cache = None;
+        self.occupancy_refresh = None;
     }
 }
 
@@ -609,7 +612,7 @@ pub fn sync_dock_window(
     state.remote_session = is_remote_session();
     let remote_changed = prev_remote != state.remote_session;
     if remote_changed {
-        state.occupancy_cache = None;
+        state.invalidate_cache();
     }
 
     if !taskbar_docked {
@@ -680,21 +683,46 @@ pub fn sync_dock_window(
     let y = tb_rect.top + (tb_h - phys_h) / 2;
     let margin = (6.0 * scale).round() as i32;
 
-    // Refresh taskbar occupancy at most once every 3s (and reuse cache during active drags!)
+    // The first measurement and geometry changes require a matching snapshot.
+    // Revalidate a stable tray away from the UI message pump. UI Automation
+    // walks Explorer's subtree and can stall even when the taskbar is healthy.
     let rect_key = (tb_rect.left, tb_rect.top, tb_rect.right, tb_rect.bottom);
-    let cache_valid = state.occupancy_cache.as_ref().is_some_and(|c| {
-        c.tray_hwnd == tray.0 as isize
-            && c.tb_rect == rect_key
-            && (is_dragging || skip_responsive_probe || c.captured_at.elapsed().as_secs() < 3)
-    });
-    if !cache_valid {
-        let occupied = probe_taskbar_occupied(tray, tb_rect);
+    let tray_hwnd = tray.0 as isize;
+    let matches_tray = |c: &OccupancyCache| c.tray_hwnd == tray_hwnd && c.tb_rect == rect_key;
+    if !state.occupancy_cache.as_ref().is_some_and(matches_tray) {
+        state.invalidate_cache();
         state.occupancy_cache = Some(OccupancyCache {
-            tray_hwnd: tray.0 as isize,
+            tray_hwnd,
             tb_rect: rect_key,
+            occupied: probe_taskbar_occupied(tray, tb_rect),
             captured_at: Instant::now(),
-            occupied,
         });
+    } else if !is_dragging {
+        if let Some(rx) = &state.occupancy_refresh {
+            match rx.try_recv() {
+                Ok(next) => {
+                    if matches_tray(&next) {
+                        state.occupancy_cache = Some(next);
+                    }
+                    state.occupancy_refresh = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => state.occupancy_refresh = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !skip_responsive_probe && state.occupancy_refresh.is_none()
+            && state.occupancy_cache.as_ref().is_some_and(|c| c.captured_at.elapsed().as_secs() >= 3)
+        {
+            let (tx,rx) = std::sync::mpsc::sync_channel(1);
+            let launched = std::thread::Builder::new().name("tray-occupancy".into()).spawn(move || {
+                use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() { return; }
+                let occupied = probe_taskbar_occupied(HWND(tray_hwnd as *mut _), tb_rect);
+                unsafe { CoUninitialize(); }
+                let _ = tx.send(OccupancyCache { tray_hwnd, tb_rect:rect_key, occupied, captured_at:Instant::now() });
+            });
+            if launched.is_ok() { state.occupancy_refresh = Some(rx); }
+        }
     }
     let occupied = state
         .occupancy_cache

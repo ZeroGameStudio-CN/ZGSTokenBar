@@ -154,7 +154,7 @@ fn cmd_help(as_json: bool) -> i32 {
         "config prefs [options] (see config help)",
         "plugin list|enable <id>|disable <id>",
         "mini status|collapse|expand|toggle [area-id]",
-        "mini preview status|pin <rate|system|router|quota> [account]|hover <x> <y>|clear|unpin|hide",
+        "mini preview status|pin <rate|system|router|quota> [account]|hover <x> <y>|click <x> <y>|scroll <rows>|clear|unpin|hide",
         "mini overflow status|expand|collapse",
         "mini tiers <codex|antigravity> [--set <tiers|all|none>]",
         "mini move <dock-block-id> [before-dock-block-id]",
@@ -562,9 +562,10 @@ async fn cmd_mini(args: &[String], opts: &CliOpts) -> i32 {
                 ["pin", view @ ("rate" | "system" | "router" | "quota")] => json!({"action":"pin","view":view}),
                 ["pin","quota",n] if n.parse::<usize>().is_ok() =>
                     json!({"action":"pin","view":"quota","account":n.parse::<usize>().unwrap()}),
-                ["hover",x,y] => json!({"action":"hover","x":x.parse::<i32>().ok(),"y":y.parse::<i32>().ok()}),
+                [action @ ("hover" | "click"),x,y] => json!({"action":action,"x":x.parse::<i32>().ok(),"y":y.parse::<i32>().ok()}),
+                ["scroll",n] => json!({"action":"scroll","rows":n.parse::<i32>().ok()}),
                 _ => return emit_err(opts.json, "mini preview", "invalid_arguments",
-                    "Use mini preview status|pin <rate|system|router|quota> [account]|hover <x> <y>|clear|unpin|hide.", false, 2),
+                    "Use mini preview status|pin <rate|system|router|quota> [account]|hover <x> <y>|click <x> <y>|scroll <rows>|clear|unpin|hide.", false, 2),
             };
             unary("mini preview", "ui.mini.preview", Some(params), opts).await
         }

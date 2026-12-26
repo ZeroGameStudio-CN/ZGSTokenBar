@@ -84,6 +84,60 @@ impl QuotaWindow {
     }
 }
 
+/// Optional provider-reported benefits. A billing window, quota reset and
+/// subscription expiry have different meanings and are never substituted.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QuotaBenefits {
+    pub billing_start: Option<DateTime<Utc>>,
+    pub billing_end: Option<DateTime<Utc>>,
+    pub credits_unlimited: bool,
+    pub has_credits: Option<bool>,
+}
+
+impl QuotaBenefits {
+    fn is_empty(&self) -> bool { self == &Self::default() }
+
+    fn from_usage(payload: &Value) -> Self {
+        let root = payload.get("rate_limit_status").unwrap_or(payload);
+        let credits = root.get("credits").filter(|v|v.is_object()).or_else(||payload.get("credits"));
+        let mut details = Self {
+            credits_unlimited: credits.and_then(|v|v["unlimited"].as_bool()).unwrap_or(false),
+            has_credits: credits.and_then(|v|v["has_credits"].as_bool().or_else(||v["hasCredits"].as_bool())),
+            ..Default::default()
+        };
+        let period = root.get("currentPeriod")
+            .or_else(|| root.pointer("/config/currentPeriod"))
+            .or_else(|| root.get("billingCycle"))
+            .or_else(|| root.get("subscription").filter(|s|s["kind"]=="billing"));
+        let time = |fields:&[&str]| {
+            fields.iter().find_map(|field|parse_ts(period.and_then(|p|p.get(*field))))
+        };
+        details.billing_start = time(&["start","periodStart","billingPeriodStart"])
+            .or_else(||parse_ts(root.get("billingCycleStart"))).or_else(||parse_ts(root.get("billingPeriodStart")));
+        details.billing_end = time(&["end","periodEnd","billingPeriodEnd"])
+            .or_else(||parse_ts(root.get("billingCycleEnd"))).or_else(||parse_ts(root.get("billingPeriodEnd")));
+        if details.billing_start.zip(details.billing_end).is_some_and(|(s,e)|s>=e) {
+            details.billing_start=None;
+        }
+        details
+    }
+}
+
+fn credit_amount(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(||v.as_str()?.trim().parse().ok()).filter(|n|n.is_finite() && *n >= 0.)
+}
+
+fn subscription_until(payload:&Value) -> Option<DateTime<Utc>> {
+    let primary=payload.get("rate_limit_status").unwrap_or(payload);
+    [primary, payload].into_iter().find_map(|p| {
+        parse_ts(p.get("subscription_active_until"))
+            .or_else(||parse_ts(p.get("subscriptionActiveUntil")))
+            .or_else(||p.get("subscription").filter(|s|s["kind"]=="active-until")
+                .and_then(|s|parse_ts(s.get("end"))))
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaCard {
@@ -105,6 +159,8 @@ pub struct QuotaCard {
     pub credits_balance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_active_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "QuotaBenefits::is_empty")]
+    pub benefits: QuotaBenefits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_cards: Option<CodexResetCards>,
     pub captured_at: Option<DateTime<Utc>>,
@@ -432,6 +488,11 @@ impl QuotaEngine {
                         if !prev.windows.is_empty() {
                             card.windows = prev.windows.clone();
                             card.captured_at = prev.captured_at;
+                            if card.selector == prev.selector && card.identity_hash == prev.identity_hash {
+                                card.subscription_active_until = card.subscription_active_until.or(prev.subscription_active_until);
+                                card.credits_balance = card.credits_balance.or(prev.credits_balance);
+                                if card.benefits.is_empty() {card.benefits.clone_from(&prev.benefits);}
+                            }
                             if card.reset_cards.is_none() {
                                 card.reset_cards = prev.reset_cards.clone();
                             }
@@ -634,6 +695,7 @@ impl QuotaEngine {
                         balance_text: None,
                         credits_balance: None,
                         subscription_active_until: None,
+                        benefits: Default::default(),
                         reset_cards: None,
                         captured_at: None,
                         attempted_at: Some(now),
@@ -721,6 +783,7 @@ impl QuotaEngine {
                 balance_text: None,
                 credits_balance: None,
                 subscription_active_until: None,
+                benefits: Default::default(),
                 reset_cards: None,
                 captured_at: None,
                 attempted_at: Some(now),
@@ -774,7 +837,8 @@ impl QuotaEngine {
             windows,
             balance_text: None,
             credits_balance: None,
-            subscription_active_until: None,
+            subscription_active_until: subscription_until(&body),
+            benefits: QuotaBenefits::from_usage(&body),
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -833,7 +897,9 @@ impl QuotaEngine {
             windows,
             balance_text: None,
             credits_balance: None,
-            subscription_active_until: None,
+            subscription_active_until: val_opt.as_ref().and_then(|v| subscription_until(v)
+                .or_else(|| v.pointer("/command/data").and_then(subscription_until))),
+            benefits: val_opt.as_ref().map(|v|QuotaBenefits::from_usage(v.pointer("/command/data").unwrap_or(v))).unwrap_or_default(),
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -997,6 +1063,7 @@ impl QuotaEngine {
             balance_text: None,
             credits_balance: None,
             subscription_active_until: None,
+            benefits: Default::default(),
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1062,7 +1129,8 @@ impl QuotaEngine {
             }],
             balance_text: None,
             credits_balance: None,
-            subscription_active_until: None,
+            subscription_active_until: subscription_until(&body),
+            benefits: QuotaBenefits::from_usage(&body),
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1134,6 +1202,7 @@ impl QuotaEngine {
             balance_text: bal,
             credits_balance: None,
             subscription_active_until: None,
+            benefits: Default::default(),
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1183,6 +1252,7 @@ impl QuotaEngine {
             balance_text: Some(format!("${usd:.2}")),
             credits_balance: Some(usd),
             subscription_active_until: None,
+            benefits: Default::default(),
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1225,6 +1295,7 @@ impl QuotaEngine {
             balance_text: Some(format!("${rem:.2}")),
             credits_balance: Some(rem),
             subscription_active_until: None,
+            benefits: Default::default(),
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1329,6 +1400,7 @@ impl QuotaEngine {
             balance_text: Some(bal_txt),
             credits_balance: None,
             subscription_active_until: None,
+            benefits: Default::default(),
             reset_cards: None,
             captured_at: Some(cap_at),
             attempted_at: Some(now),
@@ -1569,6 +1641,7 @@ async fn fetch_single_codex(
                 balance_text: None,
                 credits_balance: None,
                 subscription_active_until: None,
+                benefits: Default::default(),
                 reset_cards: None,
                 captured_at: None,
                 attempted_at: Some(now),
@@ -1600,6 +1673,7 @@ async fn fetch_single_codex(
         balance_text: None,
         credits_balance,
         subscription_active_until: sub_until,
+        benefits: QuotaBenefits::from_usage(&body),
         reset_cards,
         captured_at: Some(now),
         attempted_at: Some(now),
@@ -1627,19 +1701,9 @@ fn parse_codex_usage_payload(
         .or(fallback_plan);
     let reset_cards =
         parse_reset_cards_from_usage(source).or_else(|| parse_reset_cards_from_usage(body));
-    let credits_balance = source
-        .get("credits")
-        .or_else(|| body.get("credits"))
-        .and_then(|c| {
-            c.get("balance")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
-        })
-        .filter(|v| v.is_finite() && *v > 0.0);
-    let sub_until = parse_ts(
-        source
-            .get("subscription_active_until")
-            .or_else(|| body.get("subscription_active_until")),
-    );
+    let credits_balance = source.pointer("/credits/balance").and_then(credit_amount)
+        .or_else(|| body.pointer("/credits/balance").and_then(credit_amount));
+    let sub_until = subscription_until(body);
     let mut windows = Vec::new();
     for key in ["primary_window", "primary", "secondary_window", "secondary"] {
         if let Some(w) = rl.get(key) {
@@ -1708,6 +1772,7 @@ fn build_codex_card_from_cockpit_snapshot(
         balance_text: None,
         credits_balance,
         subscription_active_until: sub_until,
+        benefits: QuotaBenefits::from_usage(raw),
         reset_cards,
         captured_at: Some(captured_at),
         attempted_at: Some(now),
@@ -2177,7 +2242,7 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
                         resets_at: resets,
                         duration_seconds: dur,
                         unlimited: w.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false),
-                        previous_reset: None,
+                        previous_reset: w.get("previousReset").and_then(|v|serde_json::from_value(v.clone()).ok()),
                         pace_hint: None,
                         pace: None,
                     })
@@ -2186,9 +2251,16 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
         })
         .unwrap_or_default();
 
-    let reset_cards = item
-        .get("resetCards")
-        .and_then(|v| serde_json::from_value::<CodexResetCards>(v.clone()).ok());
+    let reset_cards = item.get("resetCards").and_then(|v| {
+        serde_json::from_value::<CodexResetCards>(v.clone()).ok().or_else(|| {
+            let count = i32::try_from(crate::scanner::json_i64(v, "count")?).ok()?;
+            Some(CodexResetCards {
+                available_count: count,
+                applicable_count: crate::scanner::json_i64(v,"applicableCount").and_then(|n|i32::try_from(n).ok()),
+                next_expiry: parse_ts(v.get("nextExpiry")),
+            })
+        })
+    });
     Some(QuotaCard {
         key,
         provider,
@@ -2205,8 +2277,11 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
         source: "cache".into(),
         windows,
         balance_text: item.get("balanceText").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        credits_balance: item.get("creditsBalance").and_then(|v| v.as_f64()),
-        subscription_active_until: parse_ts(item.get("subscriptionActiveUntil")),
+        credits_balance: item.get("creditsBalance").and_then(credit_amount)
+            .or_else(||item.pointer("/credits/balance").and_then(credit_amount)),
+        subscription_active_until: subscription_until(item),
+        benefits: item.get("benefits").and_then(|v|serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(||QuotaBenefits::from_usage(item)),
         reset_cards,
         captured_at: parse_ts(item.get("capturedAt")),
         attempted_at: parse_ts(item.get("attemptedAt")),
@@ -2230,20 +2305,16 @@ fn merge_cockpit_cards(
         };
         for acc in &group.accounts {
             let key = format!("cockpit:{provider}:{}", acc.id);
-            if cards.iter().any(|c| c.key == key) {
-                continue;
-            }
-            // Deduplicate against local live cards of the same provider by identity_hash!
-            if let Some(ih) = acc.identity_hash.as_deref().filter(|s| !s.is_empty()) {
-                if cards.iter().any(|c| {
-                    c.provider == provider
-                        && c.source != "cockpit-cache"
-                        && c.identity_hash
-                            .as_deref()
-                            .is_some_and(|ch| ch.eq_ignore_ascii_case(ih))
-                }) {
-                    continue;
+            // Preserve the local reading. Only supplement missing subscription
+            // metadata when both provider and stable account identity match.
+            if let Some(card) = cards.iter_mut().find(|c| c.key == key ||
+                (c.provider == provider && c.source != "cockpit-cache"
+                && acc.identity_hash.as_deref().filter(|id| !id.is_empty())
+                    .zip(c.identity_hash.as_deref()).is_some_and(|(a,b)|a.eq_ignore_ascii_case(b)))) {
+                if card.subscription_active_until.is_none() && acc.subscription_active_until.is_some_and(|t| t>now) {
+                    card.subscription_active_until = acc.subscription_active_until;
                 }
+                continue;
             }
             let fresh = acc.quota_status == "available"
                 && acc
@@ -2283,7 +2354,8 @@ fn merge_cockpit_cards(
                 windows,
                 balance_text: None,
                 credits_balance: None,
-                subscription_active_until: None,
+                subscription_active_until: acc.subscription_active_until,
+                benefits: Default::default(),
                 reset_cards: None,
                 captured_at: acc.sampled_at,
                 attempted_at: acc.sampled_at,
@@ -2714,7 +2786,8 @@ fn parse_grok_billing_card(
         windows,
         balance_text: prepaid.map(|p| format!("${p:.2}")),
         credits_balance: prepaid,
-        subscription_active_until: None,
+        subscription_active_until: subscription_until(root),
+        benefits: QuotaBenefits::from_usage(root),
         reset_cards: None,
         captured_at: Some(now),
         attempted_at: Some(now),
@@ -2992,6 +3065,35 @@ mod tests {
     use chrono::Duration as ChronoDuration;
 
     #[test]
+    fn subscription_metadata_retains_zero_and_never_treats_a_reset_as_expiry() {
+        let until="2027-02-16T07:00:00Z";
+        let usage=serde_json::json!({"rate_limit_status":{"credits":{"balance":"0","has_credits":false}},
+            "subscriptionActiveUntil":until});
+        let (_,_,_,credits,expires)=parse_codex_usage_payload(&usage,None);
+        assert_eq!(credits, Some(0.));
+        assert_eq!(expires,parse_ts(usage.get("subscriptionActiveUntil")));
+        let mut old=serde_json::json!({"key":"c","provider":1,"label":"Codex",
+            "credits":{"balance":0,"unlimited":true},"subscription":{"end":until,"kind":"active-until"}});
+        old["resetCards"]=serde_json::json!({"count":0,"applicableCount":0});
+        let card=parse_cached_card(&old).unwrap();
+        assert_eq!(card.reset_cards.as_ref().unwrap().available_count,0);
+        assert!(card.benefits.credits_unlimited);
+        assert_eq!(card.credits_balance,Some(0.));
+        assert_eq!(card.subscription_active_until,expires);
+        let stored = serde_json::to_value(&card).unwrap();
+        assert_eq!(parse_cached_card(&stored).unwrap().benefits,card.benefits);
+        old["subscription"]["kind"]=serde_json::json!("billing");
+        let period=parse_cached_card(&old).unwrap();
+        assert_eq!(period.subscription_active_until,None);
+        assert_eq!(period.benefits.billing_end,expires);
+        old["subscription"]["kind"]=serde_json::json!("quota-reset");
+        let reset=parse_cached_card(&old).unwrap();
+        assert_eq!(reset.subscription_active_until,None);
+        assert_eq!(reset.benefits.billing_end,None);
+        assert_eq!(subscription_until(&serde_json::json!({"expiresAt":until,"resetsAt":until})),None);
+    }
+
+    #[test]
     fn dock_item_id_matches_legacy_cockpit_grok_hash() {
         let card = QuotaCard {
             key: "cockpit:grok:c370b187-aa24-4e6d-9a31-a32992e75d82".into(),
@@ -3008,6 +3110,7 @@ mod tests {
             balance_text: None,
             credits_balance: None,
             subscription_active_until: None,
+            benefits: Default::default(),
             reset_cards: None,
             captured_at: None,
             attempted_at: None,
@@ -3091,6 +3194,7 @@ mod tests {
             balance_text: None,
             credits_balance: None,
             subscription_active_until: None,
+            benefits: Default::default(),
             reset_cards: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -3121,6 +3225,7 @@ mod tests {
                     identity_hash: None,
                     name_hash: None,
                     plan: Some("Google AI Ultra".into()),
+                    subscription_active_until: Some(now+ChronoDuration::days(16)),
                     quota_status: "available".into(),
                     sampled_at: Some(now - ChronoDuration::hours(2)),
                     windows: vec![
@@ -3145,6 +3250,7 @@ mod tests {
         let mut cards = Vec::new();
         merge_cockpit_cards(&mut cards, Some(&saved), now);
         assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].subscription_active_until,Some(now+ChronoDuration::days(16)));
         let (p, s) = cards[0].select_primary_and_secondary("7d", "Gemini Models");
         assert_eq!(p.unwrap().label, "Gemini · 7d");
         assert_eq!(p.unwrap().remaining_percent(), Some(92.0));
