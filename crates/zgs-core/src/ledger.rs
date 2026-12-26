@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
@@ -333,6 +333,7 @@ pub struct UnifiedTokenLedger {
     last_summary_day: Option<NaiveDate>,
     last_codex_sig: Option<(u64, i64)>,
     last_ext_sig: Option<(u64, i64)>,
+    journals: HashMap<PathBuf, UsageJournal>,
 }
 
 impl UnifiedTokenLedger {
@@ -345,6 +346,7 @@ impl UnifiedTokenLedger {
             last_summary_day: None,
             last_codex_sig: None,
             last_ext_sig: None,
+            journals: HashMap::new(),
         };
         ledger.load_snapshot();
         ledger
@@ -367,8 +369,11 @@ impl UnifiedTokenLedger {
     /// Incrementally refresh both Codex and External (AGY/Claude/Grok) ledgers under cross-process locks,
     /// skipping full index deserialization when no recent session file has changed (unless local date rolled over).
     pub fn refresh(&mut self, now: DateTime<Utc>) -> UnifiedTokenSummary {
-        let codex_updated = self.refresh_codex(now);
-        let ext_updated = self.refresh_external(now);
+        self.refresh_enabled(now, [true; 4])
+    }
+    pub fn refresh_enabled(&mut self, now: DateTime<Utc>, enabled: [bool; 4]) -> UnifiedTokenSummary {
+        let codex_updated = enabled[0] && self.refresh_codex(now);
+        let ext_updated = enabled[1..].contains(&true) && self.refresh_external(now, enabled);
         let today = Local::now().date_naive();
         let day_changed = self.last_summary_day != Some(today);
         if codex_updated || ext_updated || day_changed || self.cached_summary.all_time_total == 0 {
@@ -458,7 +463,7 @@ impl UnifiedTokenLedger {
         let mut discovered: HashMap<String, (String, PathBuf, std::time::SystemTime, u64)> =
             HashMap::new();
         let mut total_len = 0u64;
-        let mut max_ticks = 0i64;
+        let mut stamp = 0i64;
         for home in homes {
             for folder in ["sessions", "archived_sessions"] {
                 collect_recent_jsonl(&home.join(folder), cutoff, None, 4, &mut |p, mt, len| {
@@ -474,11 +479,11 @@ impl UnifiedTokenLedger {
                 });
             }
         }
-        for (_, _, mt, len) in discovered.values() {
+        for (_, path, mt, len) in discovered.values() {
             total_len = total_len.saturating_add(*len);
-            max_ticks = max_ticks.max(system_time_to_dotnet_ticks(*mt));
+            stamp ^= file_stamp(path, *len, system_time_to_dotnet_ticks(*mt));
         }
-        let sig = (total_len, max_ticks);
+        let sig = (total_len, stamp);
         if self.last_codex_sig == Some(sig) {
             return false;
         }
@@ -533,7 +538,8 @@ impl UnifiedTokenLedger {
             if let Some(prev) = by_key.get(&key) {
                 if prev.accounting_version == CODEX_ACCOUNTING_VERSION
                     && prev.has_token_data
-                    && prev.length == len as i64
+                    && (prev.length > len as i64
+                        || (prev.length == len as i64 && prev.last_write_time_utc_ticks == ticks))
                     && (baseline_cutoff.is_none() || prev.baseline_tokens.is_some())
                 {
                     continue;
@@ -571,7 +577,7 @@ impl UnifiedTokenLedger {
         changed && save_ok
     }
 
-    fn refresh_external(&mut self, now: DateTime<Utc>) -> bool {
+    fn refresh_external(&mut self, now: DateTime<Utc>, enabled: [bool; 4]) -> bool {
         if self.ext_write_protected {
             return false;
         }
@@ -580,9 +586,11 @@ impl UnifiedTokenLedger {
         let mut claude_files = Vec::new();
         let mut grok_files: Vec<(PathBuf, i64, i64, DateTime<Utc>, bool)> = Vec::new();
         let mut total_len = 0u64;
-        let mut max_ticks = 0i64;
+        let mut stamp = 0i64;
 
-        if let Ok(entries) = fs::read_dir(self.paths.agy_dir.join("brain")) {
+        if enabled[1]
+            && let Ok(entries) = fs::read_dir(self.paths.agy_dir.join("brain"))
+        {
             for entry in entries.flatten() {
                 let p = entry
                     .path()
@@ -600,26 +608,30 @@ impl UnifiedTokenLedger {
                     }
                     let ticks = system_time_to_dotnet_ticks(mt);
                     total_len = total_len.saturating_add(meta.len());
-                    max_ticks = max_ticks.max(ticks);
+                    stamp ^= file_stamp(&p, meta.len(), ticks);
                     agy_files.push((p, meta.len() as i64, ticks));
                 }
             }
         }
-        collect_recent_jsonl(&self.paths.claude_dir.join("projects"), cutoff, None, 2, &mut |p, mt, len| {
-            let ticks = system_time_to_dotnet_ticks(mt);
-            total_len = total_len.saturating_add(len);
-            max_ticks = max_ticks.max(ticks);
-            claude_files.push((p, len as i64, ticks));
-        });
-        collect_grok_session_files(
-            &self.paths.grok_dir.join("sessions"),
-            cutoff,
-            3,
-            &mut grok_files,
-            &mut total_len,
-            &mut max_ticks,
-        );
-        let sig = (total_len, max_ticks);
+        if enabled[2] {
+            collect_recent_jsonl(&self.paths.claude_dir.join("projects"), cutoff, None, 2, &mut |p, mt, len| {
+                let ticks = system_time_to_dotnet_ticks(mt);
+                total_len = total_len.saturating_add(len);
+                stamp ^= file_stamp(&p, len, ticks);
+                claude_files.push((p, len as i64, ticks));
+            });
+        }
+        if enabled[3] {
+            collect_grok_session_files(
+                &self.paths.grok_dir.join("sessions"),
+                cutoff,
+                3,
+                &mut grok_files,
+                &mut total_len,
+                &mut stamp,
+            );
+        }
+        let sig = (total_len, stamp);
         if self.last_ext_sig == Some(sig) {
             return false;
         }
@@ -634,18 +646,30 @@ impl UnifiedTokenLedger {
         };
         let mut changed = false;
 
-        for (p, len, ticks) in agy_files {
+        for (provider, (p, len, ticks)) in agy_files
+            .into_iter()
+            .map(|f| (PROVIDER_AGY, f))
+            .chain(claude_files.into_iter().map(|f| (PROVIDER_CLAUDE, f)))
+        {
             let key = p.to_string_lossy().to_string();
             if state.files.get(&key).is_some_and(|e| {
-                e.length == len && e.last_write_utc_ticks == ticks && e.by_day_model.is_some()
+                e.length > len || (e.length == len && e.last_write_utc_ticks == ticks && e.by_day_model.is_some())
             }) {
                 continue;
             }
-            if let Some((by_day, by_cache, by_model)) = parse_agy_file_ledger(&p) {
+            let mut journal = self.journals.remove(&p).unwrap_or_default();
+            if let Some((by_day, by_cache, by_model)) = journal.read(&p, provider == PROVIDER_AGY, len as u64) {
+                // Only cache recently written, bounded journals; cold files need no resident map.
+                if self.journals.len() < 24 && journal.entries.len() <= 4096 && journal.aliases.len() <= 4096 {
+                    self.journals.insert(p, journal);
+                }
+                if by_day.is_empty() && state.files.contains_key(&key) {
+                    continue;
+                }
                 state.files.insert(
                     key,
                     ExternalFileEntry {
-                        provider: PROVIDER_AGY.into(),
+                        provider: provider.into(),
                         length: len,
                         last_write_utc_ticks: ticks,
                         by_day,
@@ -656,40 +680,36 @@ impl UnifiedTokenLedger {
                 changed = true;
             }
         }
-        for (p, len, ticks) in claude_files {
-            let key = p.to_string_lossy().to_string();
-            if state.files.get(&key).is_some_and(|e| {
-                e.length == len && e.last_write_utc_ticks == ticks && e.by_day_model.is_some()
-            }) {
-                continue;
-            }
-            if let Some((by_day, by_cache, by_model)) = parse_claude_file_ledger(&p) {
-                state.files.insert(
-                    key,
-                    ExternalFileEntry {
-                        provider: PROVIDER_CLAUDE.into(),
-                        length: len,
-                        last_write_utc_ticks: ticks,
-                        by_day,
-                        by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
-                        by_day_model: Some(by_model),
-                    },
-                );
-                changed = true;
-            }
-        }
+        let mut authoritative = std::collections::HashSet::new();
         for (p, len, ticks, dt, is_updates) in grok_files {
             let key = p.to_string_lossy().to_string();
-            if state.files.get(&key).is_some_and(|e| {
-                e.length == len && e.last_write_utc_ticks == ticks && e.by_day_model.is_some()
-            }) {
+            let dir = p.parent().unwrap_or(&p);
+            if is_updates && authoritative.contains(dir) {
                 continue;
             }
-            let parsed = if is_updates {
-                parse_grok_updates_ledger(&p, dt)
-            } else {
-                parse_grok_usage_ledger(&p, dt)
-            };
+            let alternate =
+                dir.join(if is_updates { "usage.json" } else { "updates.jsonl" }).to_string_lossy().into_owned();
+            if state.files.get(&key).is_some_and(|e| {
+                e.length == len
+                    && e.last_write_utc_ticks == ticks
+                    && !e.by_day.is_empty()
+                    && e.by_day_model.is_some()
+            }) {
+                if !is_updates {
+                    authoritative.insert(dir.to_path_buf());
+                }
+                changed |= state.files.remove(&alternate).is_some();
+                continue;
+            }
+            let parsed =
+                if is_updates { parse_grok_updates_ledger(&p, dt) } else { parse_grok_usage_ledger(&p, dt) };
+            if parsed.as_ref().is_none_or(|a| a.0.is_empty()) {
+                continue;
+            }
+            if !is_updates {
+                authoritative.insert(dir.to_path_buf());
+            }
+            state.files.remove(&alternate);
             if let Some((by_day, by_cache, by_model)) = parsed {
                 state.files.insert(
                     key,
@@ -722,47 +742,34 @@ impl UnifiedTokenLedger {
     }
 }
 
+fn file_stamp(path: &Path, length: u64, ticks: i64) -> i64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    (path, length, ticks).hash(&mut hasher);
+    hasher.finish() as i64
+}
+
 fn collect_grok_session_files(
     dir: &Path,
     cutoff: DateTime<Utc>,
     depth: usize,
     out: &mut Vec<(PathBuf, i64, i64, DateTime<Utc>, bool)>,
     total_len: &mut u64,
-    max_ticks: &mut i64,
+    stamp: &mut i64,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut has_usage = false;
-    let usage_p = dir.join("usage.json");
-    if let Ok(meta) = fs::metadata(&usage_p) {
-        if meta.is_file() && meta.len() > 0 {
-            has_usage = true;
-            if let Ok(mt) = meta.modified() {
-                let dt: DateTime<Utc> = mt.into();
-                if dt >= cutoff {
-                    let ticks = system_time_to_dotnet_ticks(mt);
-                    *total_len = total_len.saturating_add(meta.len());
-                    *max_ticks = (*max_ticks).max(ticks);
-                    out.push((usage_p, meta.len() as i64, ticks, dt, false));
-                }
-            }
-        }
-    }
-    if !has_usage {
-        let upd_p = dir.join("updates.jsonl");
-        if let Ok(meta) = fs::metadata(&upd_p) {
-            if meta.is_file() && meta.len() > 0 {
-                if let Ok(mt) = meta.modified() {
-                    let dt: DateTime<Utc> = mt.into();
-                    if dt >= cutoff {
-                        let ticks = system_time_to_dotnet_ticks(mt);
-                        *total_len = total_len.saturating_add(meta.len());
-                        *max_ticks = (*max_ticks).max(ticks);
-                        out.push((upd_p, meta.len() as i64, ticks, dt, true));
-                    }
-                }
-            }
+    for (name, is_updates) in [("usage.json", false), ("updates.jsonl", true)] {
+        let p = dir.join(name);
+        let Ok(meta) = fs::metadata(&p) else { continue };
+        let Ok(mt) = meta.modified() else { continue };
+        let dt: DateTime<Utc> = mt.into();
+        if meta.is_file() && meta.len() > 0 && dt >= cutoff {
+            let ticks = system_time_to_dotnet_ticks(mt);
+            *total_len = total_len.saturating_add(meta.len());
+            *stamp ^= file_stamp(&p, meta.len(), ticks);
+            out.push((p, meta.len() as i64, ticks, dt, is_updates));
         }
     }
     if depth == 0 {
@@ -771,7 +778,7 @@ fn collect_grok_session_files(
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            collect_grok_session_files(&p, cutoff, depth - 1, out, total_len, max_ticks);
+            collect_grok_session_files(&p, cutoff, depth - 1, out, total_len, stamp);
         }
     }
 }
@@ -1459,7 +1466,7 @@ fn session_id_from_filename(file_name: &str) -> Option<&str> {
     if stem.len() < 36 {
         return None;
     }
-    let cand = &stem[stem.len() - 36..];
+    let cand = stem.get(stem.len() - 36..)?;
     uuid::Uuid::parse_str(cand).ok().map(|_| cand)
 }
 
@@ -1470,7 +1477,7 @@ fn read_codex_fork_meta(path: &Path) -> Option<(String, Option<DateTime<Utc>>)> 
     if reader.read_line(&mut line).ok()? == 0 || line.len() > 256 * 1024 {
         return None;
     }
-    let v: Value = serde_json::from_str(&line).ok()?;
+    let v: Value = serde_json::from_str(line.trim_start_matches('\u{feff}')).ok()?;
     if v.get("type").and_then(|x| x.as_str()) != Some("session_meta") {
         return None;
     }
@@ -1497,11 +1504,11 @@ fn read_parent_baseline_at(path: &Path, forked_at: DateTime<Utc>) -> Option<(i64
     let file = File::open(path).ok()?;
     let reader = BufReader::with_capacity(64 * 1024, file);
     let mut best: Option<(i64, i64, i64, i64)> = None;
-    for line in reader.lines().flatten() {
+    for line in reader.lines().map_while(Result::ok) {
         if !line.contains("\"token_count\"") {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) else {
             continue;
         };
         let payload = v.get("payload").unwrap_or(&v);
@@ -1547,147 +1554,37 @@ fn scan_codex_file_totals(
     historical_baseline_at: Option<DateTime<Utc>>,
     session_paths: &HashMap<String, (PathBuf, u64)>,
 ) -> Option<CodexFileIndex> {
-    // Fast incremental path: when a previously accounted file grew, add only the positive
-    // counter delta since `previous.last_total_tokens` while preserving model, tier, and long-context!
-    if let Some(prev) = previous {
-        if prev.accounting_version == CODEX_ACCOUNTING_VERSION
-            && prev.has_token_data
-            && length >= prev.length
-            && (historical_baseline_at.is_none() || prev.baseline_tokens.is_some())
-        {
-            if let Some(tail) = read_latest_codex_counters(path) {
-                let d_all = if tail.total_tokens >= prev.last_total_tokens {
-                    tail.total_tokens - prev.last_total_tokens
-                } else {
-                    tail.total_tokens
-                };
-                let d_in = prev
-                    .last_input_tokens
-                    .map(|pi| {
-                        if tail.input_tokens >= pi {
-                            tail.input_tokens - pi
-                        } else {
-                            tail.input_tokens
-                        }
-                    })
-                    .unwrap_or(0);
-                let d_cached = prev
-                    .last_cached_input_tokens
-                    .map(|pc| {
-                        if tail.cached_input_tokens >= pc {
-                            tail.cached_input_tokens - pc
-                        } else {
-                            tail.cached_input_tokens
-                        }
-                    })
-                    .unwrap_or(0);
-                let d_cw = prev
-                    .spend_last_cache_write_input_tokens
-                    .map(|pw| {
-                        if tail.cache_write_tokens >= pw {
-                            tail.cache_write_tokens - pw
-                        } else {
-                            tail.cache_write_tokens
-                        }
-                    })
-                    .unwrap_or(tail.cache_write_tokens);
-                let d_out = d_all.saturating_sub(d_in).max(0);
-                let resolved_model = tail
-                    .model
-                    .or_else(|| prev.spend_current_model.clone())
-                    .or_else(|| {
-                        prev.daily_model_usage
-                            .as_ref()
-                            .and_then(|rows| rows.iter().rev().find_map(|r| r.model.clone()))
-                    });
-                let resolved_tier = tail
-                    .service_tier
-                    .or_else(|| prev.spend_current_service_tier.clone())
-                    .or_else(|| {
-                        prev.daily_model_usage
-                            .as_ref()
-                            .and_then(|rows| rows.last().map(|r| r.pricing_tier.clone()))
-                    })
-                    .unwrap_or_else(|| "standard".into());
-                let resolved_tier = normalize_service_tier(Some(&resolved_tier));
-                let is_lc = tail.last_turn_input_tokens > 272_000;
-
-                let mut updated = prev.clone();
-                updated.length = length;
-                updated.last_write_time_utc_ticks = ticks;
-                updated.total_tokens = updated.total_tokens.saturating_add(d_all);
-                updated.last_total_tokens = tail.total_tokens;
-                if let Some(i) = updated.input_tokens {
-                    updated.input_tokens = Some(i.saturating_add(d_in));
-                }
-                if let Some(c) = updated.cached_input_tokens {
-                    updated.cached_input_tokens = Some(c.saturating_add(d_cached));
-                }
-                updated.last_input_tokens = Some(tail.input_tokens);
-                updated.last_cached_input_tokens = Some(tail.cached_input_tokens);
-                updated.spend_current_model = resolved_model.clone();
-                updated.spend_current_service_tier = Some(resolved_tier.clone());
-                updated.spend_last_cache_write_input_tokens = Some(tail.cache_write_tokens);
-                if let Some(day) = tail.local_date {
-                    if updated.latest_local_date.as_deref() == Some(day.as_str()) {
-                        updated.latest_day_tokens = updated.latest_day_tokens.saturating_add(d_all);
-                        updated.latest_day_input_tokens =
-                            Some(updated.latest_day_input_tokens.unwrap_or(0).saturating_add(d_in));
-                        updated.latest_day_cached_input_tokens = Some(
-                            updated
-                                .latest_day_cached_input_tokens
-                                .unwrap_or(0)
-                                .saturating_add(d_cached),
-                        );
-                    } else {
-                        updated.latest_local_date = Some(day.clone());
-                        updated.latest_day_tokens = d_all;
-                        updated.latest_day_input_tokens = Some(d_in);
-                        updated.latest_day_cached_input_tokens = Some(d_cached);
-                    }
-                    if d_all > 0 {
-                        let list = updated.daily_model_usage.get_or_insert_with(Vec::new);
-                        if let Some(row) = list.iter_mut().rev().find(|r| {
-                            r.local_date == day
-                                && r.model == resolved_model
-                                && r.pricing_tier == resolved_tier
-                                && r.is_long_context == is_lc
-                        }) {
-                            row.input_tokens = row.input_tokens.saturating_add(d_in);
-                            row.cached_input_tokens =
-                                row.cached_input_tokens.saturating_add(d_cached);
-                            row.cache_write_input_tokens =
-                                row.cache_write_input_tokens.saturating_add(d_cw);
-                            row.output_tokens = row.output_tokens.saturating_add(d_out);
-                        } else {
-                            list.push(CodexDailyModelUsage {
-                                local_date: day,
-                                model: resolved_model,
-                                pricing_tier: resolved_tier,
-                                is_long_context: is_lc,
-                                input_tokens: d_in,
-                                cached_input_tokens: d_cached,
-                                output_tokens: d_out,
-                                unattributed_tokens: 0,
-                                cache_write_input_tokens: d_cw,
-                            });
-                        }
-                    }
-                }
-                return Some(updated);
-            }
+    // One accounting path for cold reads and every appended event. Resume only at
+    // a complete line with an authoritative cumulative counter, never in a replay.
+    let mut file = File::open(path).ok()?;
+    let prior = previous.filter(|p| {
+        p.accounting_version == CODEX_ACCOUNTING_VERSION
+            && p.has_token_data
+            && p.last_total_tokens > 0
+            && p.length > 0
+            && length > p.length
+            && p.spend_scanned_length == Some(p.length)
+            && p.daily_model_usage.is_some()
+            && (historical_baseline_at.is_none() || p.baseline_tokens.is_some())
+    });
+    let mut start = 0;
+    if let Some(p) = prior {
+        file.seek(SeekFrom::Start(p.length as u64 - 1)).ok()?;
+        let mut last = [0];
+        file.read_exact(&mut last).ok()?;
+        if last[0] == b'\n' {
+            start = p.length;
         }
     }
-
+    let prior = prior.filter(|_| start != 0);
+    file.seek(SeekFrom::Start(start as u64)).ok()?;
+    let reader = BufReader::with_capacity(64 * 1024, file.take((length - start) as u64));
     // Check fork/subagent metadata to prevent double-counting inherited parent tokens!
-    let fork_meta = read_codex_fork_meta(path);
+    let fork_meta = if prior.is_none() { read_codex_fork_meta(path) } else { None };
     let parent_inherited = fork_meta.as_ref().and_then(|(parent_id, forked_at)| {
         let (parent_path, _) = session_paths.get(&parent_id.to_ascii_lowercase())?;
         forked_at.and_then(|ts| read_parent_baseline_at(parent_path, ts))
     });
-
-    let file = File::open(path).ok()?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
 
     let mut total_tokens = 0i64;
     let mut tokens_before_cutoff = 0i64;
@@ -1706,22 +1603,60 @@ fn scan_codex_file_totals(
     let mut has_data = parent_inherited.is_some();
     let mut saw_any_token_event = false;
     let is_fork = fork_meta.is_some();
-    let mut fork_replay_cleared = !is_fork || parent_inherited.is_some();
+    let mut fork_replay_cleared = !is_fork;
+    let mut replay = None;
 
-    for line in reader.lines().flatten() {
-        if !line.contains("\"token_count\"")
+    if let Some(p) = prior {
+        has_data = true;
+        saw_any_token_event = true;
+        total_tokens = p.total_tokens;
+        input_tokens = p.input_tokens.unwrap_or(0);
+        cached_tokens = p.cached_input_tokens.unwrap_or(0);
+        last_total = p.last_total_tokens;
+        last_input = p.last_input_tokens.unwrap_or_default();
+        last_cached = p.last_cached_input_tokens.unwrap_or_default();
+        last_cw = p.spend_last_cache_write_input_tokens.unwrap_or_default();
+        current_model = p.spend_current_model.clone();
+        current_tier = p.spend_current_service_tier.clone().unwrap_or(current_tier);
+        for b in p.daily_model_usage.iter().flatten() {
+            let key = (b.local_date.clone(), b.model.clone(), b.pricing_tier.clone(), b.is_long_context);
+            let row = by_bucket.entry(key).or_default();
+            row.0 += b.input_tokens;
+            row.1 += b.cached_input_tokens;
+            row.2 += b.cache_write_input_tokens;
+            row.3 += b.output_tokens;
+            row.4 += b.unattributed_tokens;
+            let dt = by_day_totals.entry(b.local_date.clone()).or_default();
+            dt.0 += b.input_tokens + b.output_tokens + b.unattributed_tokens;
+            dt.1 += b.input_tokens;
+            dt.2 += b.cached_input_tokens;
+        }
+    }
+    let mut records = HashMap::new();
+    for (idx, line) in reader.lines().enumerate() {
+        let line = line.ok()?;
+        if !line.contains("\"token_usage_record\"")
+            && !line.contains("\"token_count\"")
             && !line.contains("\"turn_context\"")
             && !line.contains("\"inter_agent_communication_metadata\"")
         {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) else {
             continue;
         };
         let rtype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if rtype == "inter_agent_communication_metadata" {
             // Everything before this marker in a forked/subagent rollout is replayed parent history.
+            records.clear();
             if is_fork && !fork_replay_cleared {
+                if let Some((all, input, cached, cw)) = replay {
+                    last_total = all;
+                    last_input = input;
+                    last_cached = cached;
+                    last_cw = cw;
+                    has_data = true;
+                }
                 total_tokens = 0;
                 tokens_before_cutoff = 0;
                 input_tokens = 0;
@@ -1733,6 +1668,20 @@ fn scan_codex_file_totals(
             continue;
         }
         let payload = v.get("payload").unwrap_or(&v);
+        if rtype == "token_usage_record" && !saw_any_token_event {
+            if let (Some(ts), Some(usage)) = (parse_ts(v.get("timestamp")), payload.get("usage")) {
+                let id = payload["response_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("r:{s}"))
+                    .unwrap_or_else(|| format!("line:{idx}"));
+                let model = payload["model"].as_str().map(String::from).or_else(|| current_model.clone());
+                let numbers = ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens"]
+                    .map(|k| json_i64(usage, k).unwrap_or_default().max(0));
+                records.insert(id, (ts, model, current_tier.clone(), numbers));
+            }
+            continue;
+        }
         if rtype == "turn_context" {
             if let Some(m) = payload.get("model").and_then(|x| x.as_str()) {
                 current_model = Some(m.to_string());
@@ -1765,7 +1714,10 @@ fn scan_codex_file_totals(
             .unwrap_or(0);
 
         // If forked against a known parent baseline, skip replayed events at/below parent total.
-        if let Some((p_all, _, _, _)) = parent_inherited {
+        if !fork_replay_cleared {
+            replay = Some((t_all, t_in, t_cached, t_cw));
+        }
+        if let Some((p_all, _, _, _)) = parent_inherited.filter(|_| !fork_replay_cleared) {
             if t_all <= p_all {
                 saw_any_token_event = true;
                 last_total = last_total.max(t_all);
@@ -1837,6 +1789,39 @@ fn scan_codex_file_totals(
         last_cw = t_cw;
     }
 
+    if is_fork && !fork_replay_cleared && parent_inherited.is_none() {
+        return None;
+    }
+    // Records are a fallback for rollouts without cumulative counts. A later
+    // counter replaces the fallback by replaying that file from the beginning.
+    if !saw_any_token_event && !is_fork {
+        for (ts, model, tier, [input, cache, write, output]) in records.into_values() {
+            let total = input.saturating_add(output);
+            if total == 0 {
+                continue;
+            }
+            saw_any_token_event = true;
+            total_tokens = total_tokens.saturating_add(total);
+            input_tokens = input_tokens.saturating_add(input);
+            cached_tokens = cached_tokens.saturating_add(cache);
+            if historical_baseline_at.is_some_and(|cut| ts <= cut) {
+                tokens_before_cutoff += total;
+            }
+            let day = ts.with_timezone(&Local).date_naive().to_string();
+            let dt = by_day_totals.entry(day.clone()).or_default();
+            dt.0 += total;
+            dt.1 += input;
+            dt.2 += cache;
+            let row = by_bucket.entry((day, model, tier, input > 272_000)).or_default();
+            row.0 += input;
+            row.1 += cache;
+            row.2 += write;
+            row.3 += output;
+        }
+    }
+    if !saw_any_token_event && previous.is_some_and(|p| p.has_token_data) {
+        return None;
+    }
     let latest_local_date = by_day_totals.keys().next_back().cloned();
     let latest_day = latest_local_date
         .as_ref()
@@ -1896,277 +1881,163 @@ fn scan_codex_file_totals(
     })
 }
 
-struct CodexTailCounters {
-    total_tokens: i64,
-    input_tokens: i64,
-    cached_input_tokens: i64,
-    cache_write_tokens: i64,
-    last_turn_input_tokens: i64,
-    local_date: Option<String>,
-    model: Option<String>,
-    service_tier: Option<String>,
+type ExternalParsedLedger =
+    (BTreeMap<String, i64>, BTreeMap<String, ExternalDayCache>, Vec<ExternalDailyModelUsage>);
+
+#[derive(Default)]
+struct UsageJournal {
+    length: u64,
+    aliases: HashMap<String, String>,
+    entries: HashMap<String, (String, Option<String>, [i64; 4])>,
 }
-
-fn read_latest_codex_counters(path: &Path) -> Option<CodexTailCounters> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let tail = len.min(512 * 1024);
-    let _ = f.seek(SeekFrom::Start(len - tail));
-    let mut buf = Vec::with_capacity(tail as usize);
-    f.read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-
-    let mut found: Option<CodexTailCounters> = None;
-    let mut tail_model: Option<String> = None;
-    let mut tail_tier: Option<String> = None;
-
-    for line in text.lines().rev() {
-        if found.is_none() && line.contains("\"token_count\"") {
-            if let Ok(v) = serde_json::from_str::<Value>(line) {
-                let payload = v.get("payload").unwrap_or(&v);
-                if v.get("type").and_then(|x| x.as_str()) == Some("event_msg")
-                    && payload.get("type").and_then(|x| x.as_str()) == Some("token_count")
-                {
-                    if let Some(info) = payload.get("info") {
-                        if let Some(tot) = info.get("total_token_usage") {
-                            if let Some(t_all) = json_i64(tot, "total_tokens") {
-                                let t_in = json_i64(tot, "input_tokens").unwrap_or(0);
-                                let t_cached = json_i64(tot, "cached_input_tokens").unwrap_or(0);
-                                let t_cw = json_i64(tot, "cache_write_input_tokens")
-                                    .or_else(|| json_i64(tot, "cache_creation_input_tokens"))
-                                    .unwrap_or(0);
-                                let last_in = info
-                                    .get("last_token_usage")
-                                    .and_then(|l| json_i64(l, "input_tokens"))
-                                    .unwrap_or(0);
-                                let day = parse_ts(v.get("timestamp")).map(|ts| {
-                                    ts.with_timezone(&Local).format("%Y-%m-%d").to_string()
-                                });
-                                found = Some(CodexTailCounters {
-                                    total_tokens: t_all,
-                                    input_tokens: t_in,
-                                    cached_input_tokens: t_cached,
-                                    cache_write_tokens: t_cw,
-                                    last_turn_input_tokens: last_in,
-                                    local_date: day,
-                                    model: None,
-                                    service_tier: None,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        } else if (tail_model.is_none() || tail_tier.is_none()) && line.contains("\"turn_context\"")
-        {
-            if let Ok(v) = serde_json::from_str::<Value>(line) {
-                if v.get("type").and_then(|x| x.as_str()) == Some("turn_context") {
-                    let payload = v.get("payload").unwrap_or(&v);
-                    if tail_model.is_none() {
-                        tail_model = payload
-                            .get("model")
-                            .and_then(|x| x.as_str())
-                            .map(String::from);
-                    }
-                    if tail_tier.is_none() {
-                        tail_tier = payload
-                            .get("service_tier")
-                            .or_else(|| payload.get("serviceTier"))
-                            .and_then(|x| x.as_str())
-                            .map(String::from);
-                    }
-                }
+impl UsageJournal {
+    fn read(&mut self, path: &Path, agy: bool, length: u64) -> Option<ExternalParsedLedger> {
+        let mut file = File::open(path).ok()?;
+        if self.length > 0 {
+            let can_append = if length > self.length {
+                file.seek(SeekFrom::Start(self.length - 1)).ok()?;
+                let mut b = [0];
+                file.read_exact(&mut b).ok()?;
+                b[0] == b'\n'
+            } else {
+                false
+            };
+            if !can_append {
+                *self = Self::default();
+                file.rewind().ok()?;
             }
         }
-        if found.is_some() && tail_model.is_some() {
-            break;
-        }
-    }
-    if let Some(mut c) = found {
-        c.model = tail_model;
-        c.service_tier = tail_tier;
-        Some(c)
-    } else {
-        None
-    }
-}
-
-type ExternalParsedLedger = (
-    BTreeMap<String, i64>,
-    BTreeMap<String, ExternalDayCache>,
-    Vec<ExternalDailyModelUsage>,
-);
-
-fn parse_agy_file_ledger(path: &Path) -> Option<ExternalParsedLedger> {
-    let file = File::open(path).ok()?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
-    let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
-    let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
-    let mut by_bucket: BTreeMap<(String, Option<String>, bool), (i64, i64, i64, i64)> =
-        BTreeMap::new();
-
-    for line in reader.lines().flatten() {
-        if !line.contains("\"PLANNER_RESPONSE\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v.get("type").and_then(|x| x.as_str()) != Some("PLANNER_RESPONSE") {
-            continue;
-        }
-        let raw_in = json_i64(&v, "input_tokens").unwrap_or(0);
-        let cr = json_i64(&v, "cache_read_tokens").unwrap_or(0);
-        let cc = json_i64(&v, "cache_creation_tokens").unwrap_or(0);
-        let out = json_i64(&v, "output_tokens").unwrap_or(0);
-        let tot_in = raw_in.saturating_add(cr).saturating_add(cc);
-        let tot = tot_in.saturating_add(out);
-        if tot <= 0 {
-            continue;
-        }
-        let model = v
-            .get("model")
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let is_lc = tot_in > 200_000;
-        let day = parse_ts(v.get("created_at"))
-            .unwrap_or_else(Utc::now)
-            .with_timezone(&Local)
-            .format("%Y-%m-%d")
-            .to_string();
-        *by_day.entry(day.clone()).or_default() += tot;
-        if tot_in > 0 {
-            let c = by_cache.entry(day.clone()).or_default();
-            c.input = c.input.saturating_add(tot_in);
-            c.cached_read = c.cached_read.saturating_add(cr);
-            c.cache_write = c.cache_write.saturating_add(cc);
-        }
-        let b = by_bucket.entry((day, model, is_lc)).or_default();
-        b.0 = b.0.saturating_add(tot_in);
-        b.1 = b.1.saturating_add(cr);
-        b.2 = b.2.saturating_add(cc);
-        b.3 = b.3.saturating_add(out);
-    }
-    let by_model = by_bucket
-        .into_iter()
-        .map(|((local_date, model, is_long_context), (i, cr, cc, o))| ExternalDailyModelUsage {
-            local_date,
-            model,
-            is_long_context,
-            input_tokens: i,
-            cached_input_tokens: cr,
-            cache_write_input_tokens: cc,
-            output_tokens: o,
-            direct_usd: None,
-        })
-        .collect();
-    Some((by_day, by_cache, by_model))
-}
-
-fn parse_claude_file_ledger(path: &Path) -> Option<ExternalParsedLedger> {
-    let file = File::open(path).ok()?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
-    let mut by_key: HashMap<String, (String, Option<String>, i64, i64, i64, i64)> = HashMap::new();
-    let mut unkeyed_idx = 0usize;
-
-    for line in reader.lines().flatten() {
-        if !line.contains("\"assistant\"") || !line.contains("\"usage\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-        if v.get("type").and_then(|x| x.as_str()) != Some("assistant") {
-            continue;
-        }
-        let Some(msg) = v.get("message") else { continue };
-        let Some(u) = msg.get("usage") else { continue };
-        let model = msg
-            .get("model")
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        if model
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("<synthetic>"))
-        {
-            continue;
-        }
-        let raw_in = json_i64(u, "input_tokens").unwrap_or(0);
-        let cc = json_i64(u, "cache_creation_input_tokens").unwrap_or(0);
-        let cr = json_i64(u, "cache_read_input_tokens").unwrap_or(0);
-        let out = json_i64(u, "output_tokens").unwrap_or(0);
-        let tot = raw_in + cc + cr + out;
-        if tot <= 0 {
-            continue;
-        }
-        let day = parse_ts(v.get("timestamp"))
-            .unwrap_or_else(Utc::now)
-            .with_timezone(&Local)
-            .format("%Y-%m-%d")
-            .to_string();
-        let key = msg
-            .get("id")
-            .or_else(|| v.get("requestId"))
-            .and_then(|x| x.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                unkeyed_idx += 1;
-                format!("u-{unkeyed_idx}")
+        let mut reader = BufReader::with_capacity(64 * 1024, file.take(length - self.length));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let pos = self.length;
+            let size = reader.read_line(&mut line).ok()?;
+            if size == 0 {
+                break;
+            }
+            self.length += size as u64;
+            if !line.contains(if agy { "PLANNER_RESPONSE" } else { "\"usage\"" }) {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) else { continue };
+            let anon = || format!("line:{pos}");
+            let (key, msg, ts, values) = if agy {
+                if v["type"] != "PLANNER_RESPONSE" {
+                    continue;
+                }
+                (
+                    json_i64(&v, "step_index").map(|id| format!("step:{id}")).unwrap_or_else(anon),
+                    &v,
+                    v.get("created_at"),
+                    ["input_tokens", "cache_creation_tokens", "cache_read_tokens", "output_tokens"]
+                        .map(|k| json_i64(&v, k).unwrap_or_default()),
+                )
+            } else {
+                if v["type"] != "assistant" {
+                    continue;
+                }
+                let msg = &v["message"];
+                let Some(usage) = msg.get("usage") else { continue };
+                let mid = crate::scanner::non_empty_str(msg, "id");
+                let rid = crate::scanner::non_empty_str(&v, "requestId");
+                let prior = rid.and_then(|r| self.aliases.get(r)).cloned();
+                let key = mid.or(prior.as_deref()).or(rid).map(String::from).unwrap_or_else(anon);
+                if let Some(r) = rid {
+                    self.aliases.insert(r.into(), key.clone());
+                }
+                if let Some(old) = prior.filter(|p| p != &key) {
+                    if let Some(row) = self.entries.remove(&old) {
+                        let to = self.entries.entry(key.clone()).or_insert_with(|| row.clone());
+                        merge_counters(&mut to.2, row.2);
+                    }
+                }
+                (key, msg, v.get("timestamp"), crate::scanner::claude_usage(usage))
+            };
+            let model = crate::scanner::non_empty_str(msg, "model");
+            if model.is_some_and(|s| s.eq_ignore_ascii_case("<synthetic>")) || values.iter().all(|x| *x <= 0) {
+                continue;
+            }
+            let entry = self.entries.entry(key).or_insert_with(|| {
+                (parse_ts(ts).unwrap_or_else(Utc::now).with_timezone(&Local).date_naive().to_string(), None, [0; 4])
             });
-        let entry = by_key.entry(key).or_insert((day.clone(), model.clone(), 0, 0, 0, 0));
-        if tot >= entry.2 + entry.3 + entry.4 + entry.5 {
-            *entry = (day, model.or_else(|| entry.1.clone()), raw_in, cc, cr, out);
+            if let Some(m) = model {
+                entry.1 = Some(m.into());
+            }
+            if agy {
+                entry.2 = values.map(|n| n.max(0));
+            } else {
+                merge_counters(&mut entry.2, values);
+            }
         }
-    }
-
-    let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
-    let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
-    let mut by_bucket: BTreeMap<(String, Option<String>, bool), (i64, i64, i64, i64)> =
-        BTreeMap::new();
-    for (day, model, raw_in, cc, cr, out) in by_key.into_values() {
-        let tot_in = raw_in.saturating_add(cc).saturating_add(cr);
-        let tot = tot_in.saturating_add(out);
-        let is_lc = tot_in > 200_000;
-        *by_day.entry(day.clone()).or_default() += tot;
-        if tot_in > 0 {
-            let c = by_cache.entry(day.clone()).or_default();
-            c.input = c.input.saturating_add(tot_in);
-            c.cached_read = c.cached_read.saturating_add(cr);
-            c.cache_write = c.cache_write.saturating_add(cc);
+        if self.length != length {
+            return None;
         }
-        let b = by_bucket.entry((day, model, is_lc)).or_default();
-        b.0 = b.0.saturating_add(tot_in);
-        b.1 = b.1.saturating_add(cr);
-        b.2 = b.2.saturating_add(cc);
-        b.3 = b.3.saturating_add(out);
+        Some(self.totals())
     }
-    let by_model = by_bucket
-        .into_iter()
-        .map(|((local_date, model, is_long_context), (i, cr, cc, o))| ExternalDailyModelUsage {
-            local_date,
-            model,
-            is_long_context,
-            input_tokens: i,
-            cached_input_tokens: cr,
-            cache_write_input_tokens: cc,
-            output_tokens: o,
-            direct_usd: None,
-        })
-        .collect();
-    Some((by_day, by_cache, by_model))
+    fn totals(&self) -> ExternalParsedLedger {
+        let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
+        let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
+        let mut by_bucket: BTreeMap<(String, Option<String>, bool), (i64, i64, i64, i64)> = BTreeMap::new();
+        for (day, model, [raw_in, cc, cr, out]) in self.entries.values().cloned() {
+            let tot_in = raw_in.saturating_add(cc).saturating_add(cr);
+            let tot = tot_in.saturating_add(out);
+            let is_lc = tot_in > 200_000;
+            *by_day.entry(day.clone()).or_default() += tot;
+            if tot_in > 0 {
+                let c = by_cache.entry(day.clone()).or_default();
+                c.input = c.input.saturating_add(tot_in);
+                c.cached_read = c.cached_read.saturating_add(cr);
+                c.cache_write = c.cache_write.saturating_add(cc);
+            }
+            let b = by_bucket.entry((day, model, is_lc)).or_default();
+            b.0 = b.0.saturating_add(tot_in);
+            b.1 = b.1.saturating_add(cr);
+            b.2 = b.2.saturating_add(cc);
+            b.3 = b.3.saturating_add(out);
+        }
+        let by_model = by_bucket
+            .into_iter()
+            .map(|((local_date, model, is_long_context), (i, cr, cc, o))| ExternalDailyModelUsage {
+                local_date,
+                model,
+                is_long_context,
+                input_tokens: i,
+                cached_input_tokens: cr,
+                cache_write_input_tokens: cc,
+                output_tokens: o,
+                direct_usd: None,
+            })
+            .collect();
+        (by_day, by_cache, by_model)
+    }
+}
+fn merge_counters(prev: &mut [i64; 4], next: [i64; 4]) {
+    for (p, n) in prev.iter_mut().zip(next) {
+        *p = (*p).max(n);
+    }
 }
 
 fn parse_grok_usage_ledger(path: &Path, fallback_dt: DateTime<Utc>) -> Option<ExternalParsedLedger> {
     let raw = fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
+    if let Some(turns) = v.get("turns").and_then(Value::as_array) {
+        return grok_totals(turns.iter().map(|v| (v, None)), fallback_dt);
+    }
+    grok_totals(std::iter::once((v.get("session").unwrap_or(&v), None)), fallback_dt)
+}
+
+fn grok_totals<'a>(
+    records: impl Iterator<Item = (&'a Value, Option<DateTime<Utc>>)>,
+    fallback_dt: DateTime<Utc>,
+) -> Option<ExternalParsedLedger> {
     let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
     let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
     // (day, model) -> (in, cr, cc, out, direct_usd_sum, has_direct_usd)
     let mut by_bucket: BTreeMap<(String, Option<String>), (i64, i64, i64, i64, f64, bool)> =
         BTreeMap::new();
 
-    let mut add_node = |node: &Value| {
+    let mut add_node = |node: &Value, stamp: Option<DateTime<Utc>>| {
         let inp = json_i64(node, "inputTokens").unwrap_or(0);
         let cr = json_i64(node, "cachedReadTokens").unwrap_or(0);
         let cc = json_i64(node, "cacheCreationTokens").unwrap_or(0);
@@ -2195,6 +2066,7 @@ fn parse_grok_usage_ledger(path: &Path, fallback_dt: DateTime<Utc>) -> Option<Ex
             .map(|t| (t as f64) / 10_000_000_000.0);
         let day = parse_ts(node.get("endedAt"))
             .or_else(|| parse_ts(node.get("startedAt")))
+            .or(stamp)
             .unwrap_or(fallback_dt)
             .with_timezone(&Local)
             .format("%Y-%m-%d")
@@ -2217,12 +2089,8 @@ fn parse_grok_usage_ledger(path: &Path, fallback_dt: DateTime<Utc>) -> Option<Ex
         }
     };
 
-    if let Some(turns) = v.get("turns").and_then(|t| t.as_array()) {
-        for t in turns {
-            add_node(t);
-        }
-    } else if let Some(sess) = v.get("session") {
-        add_node(sess);
+    for (node, stamp) in records {
+        add_node(node, stamp);
     }
     let by_model = by_bucket
         .into_iter()
@@ -2246,73 +2114,28 @@ fn parse_grok_updates_ledger(
 ) -> Option<ExternalParsedLedger> {
     let file = File::open(path).ok()?;
     let reader = BufReader::with_capacity(64 * 1024, file);
-    let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
-    let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
-    let mut by_bucket: BTreeMap<(String, Option<String>), (i64, i64, i64, i64, f64, bool)> =
-        BTreeMap::new();
-
-    for line in reader.lines().flatten() {
-        if !line.contains("inputTokens") && !line.contains("totalTokens") {
+    let mut records = HashMap::new();
+    for (idx, line) in reader.lines().enumerate() {
+        let line = line.ok()?;
+        if !line.contains("Tokens") {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let node = v.get("usage").unwrap_or(&v);
-        let inp = json_i64(node, "inputTokens").unwrap_or(0);
-        let cr = json_i64(node, "cachedReadTokens").unwrap_or(0);
-        let cc = json_i64(node, "cacheCreationTokens").unwrap_or(0);
-        let out = json_i64(node, "outputTokens").unwrap_or(0);
-        let tot = json_i64(node, "totalTokens")
-            .unwrap_or_else(|| inp.saturating_add(out))
-            .max(inp.saturating_add(out));
-        if tot <= 0 {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let update = v.pointer("/params/update").unwrap_or(&v);
+        let node = update.get("usage").unwrap_or(update);
+        if node.get("totalTokens").is_none()
+            && node.get("outputTokens").is_none()
+            && node.get("inputTokens").is_none()
+        {
             continue;
         }
-        let model = node
-            .get("primaryModelId")
-            .or_else(|| v.get("model"))
-            .and_then(|x| x.as_str())
-            .map(String::from);
-        let ticks_usd = json_i64(node, "costUsdTicks")
-            .filter(|&t| t > 0)
-            .map(|t| (t as f64) / 10_000_000_000.0);
-        let day = parse_ts(v.get("timestamp").or_else(|| node.get("endedAt")))
-            .unwrap_or(fallback_dt)
-            .with_timezone(&Local)
-            .format("%Y-%m-%d")
-            .to_string();
-        *by_day.entry(day.clone()).or_default() += tot;
-        if inp > 0 {
-            let c = by_cache.entry(day.clone()).or_default();
-            c.input = c.input.saturating_add(inp);
-            c.cached_read = c.cached_read.saturating_add(cr);
-            c.cache_write = c.cache_write.saturating_add(cc);
-        }
-        let b = by_bucket.entry((day, model)).or_default();
-        b.0 = b.0.saturating_add(inp);
-        b.1 = b.1.saturating_add(cr);
-        b.2 = b.2.saturating_add(cc);
-        b.3 = b.3.saturating_add(tot.saturating_sub(inp).max(out));
-        if let Some(u) = ticks_usd {
-            b.4 += u;
-            b.5 = true;
-        }
+        let key = crate::scanner::non_empty_str(update, "responseId")
+            .map(|x| format!("r:{x}"))
+            .or_else(|| json_i64(update, "turnNumber").map(|x| format!("t:{x}")))
+            .unwrap_or_else(|| format!("line:{idx}"));
+        records.insert(key, (node.clone(), parse_ts(v.get("timestamp"))));
     }
-    let by_model = by_bucket
-        .into_iter()
-        .map(|((local_date, model), (i, cr, cc, o, usd, has_usd))| ExternalDailyModelUsage {
-            local_date,
-            model,
-            is_long_context: false,
-            input_tokens: i,
-            cached_input_tokens: cr,
-            cache_write_input_tokens: cc,
-            output_tokens: o,
-            direct_usd: has_usd.then_some(usd),
-        })
-        .collect();
-    Some((by_day, by_cache, by_model))
+    grok_totals(records.values().map(|(v, ts)| (v, *ts)), fallback_dt)
 }
 
 #[cfg(test)]

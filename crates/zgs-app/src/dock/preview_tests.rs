@@ -187,6 +187,8 @@ fn native_hover_frames() {
         net_total_rx_bytes: 182 << 30,
         net_total_tx_bytes: 37 << 30,
         net_since: Some(now - chrono::Duration::days(4)),
+        net_saved_at: Some(now),
+        net_save_failed: false,
         top_processes: ["Unity Editor", "Code", "Rust Analyzer", "WebView2", "Explorer"]
             .iter()
             .enumerate()
@@ -280,8 +282,83 @@ fn native_hover_frames() {
         })
         .collect::<Vec<_>>();
         let ui = PreviewState::default();
+        let turns: Vec<zgs_core::scanner::ConversationTurn> = turns;
+        let chats = (1..=9)
+            .map(|i| {
+                let mut t = turns[0].clone();
+                t.title = Some(format!("Chat {i}"));
+                t
+            })
+            .collect::<Vec<_>>();
+        let mut long_queue = router.clone();
+        long_queue.verify_overview =
+            Some(json!({"queued":(1..=20).map(|i|json!({"displayName":format!("Job {i}")})).collect::<Vec<_>>()}));
+        long_queue.queued_count = 20;
+        long_queue.verify_queued_count = 20;
+        let mut long_sys = sys.clone();
+        long_sys.top_processes = (1..=9)
+            .map(|i| {
+                let mut p = sys.top_processes[0].clone();
+                p.name = format!("Process {i}");
+                p
+            })
+            .collect();
+        let mut long_quota = ring.clone();
+        long_quota.windows = (1..=8)
+            .map(|i| {
+                let mut w = ring.windows[0].clone();
+                w.label = format!("Group {i}");
+                w
+            })
+            .collect();
+        for pinned in [false, true] {
+            for (name, target, cursor, last) in [
+                ("provider", PreviewTarget::Rate, (46, 270), "Chat 9"),
+                ("sessions", PreviewTarget::Rate, (403, 116), "Chat 9"),
+                ("processes", PreviewTarget::System, (403, 116), "Process 9"),
+                ("queue", PreviewTarget::Router, (403, 116), "Job 20"),
+                ("windows", PreviewTarget::Quota(ring.key.clone()), (403, 116), "Group 8"),
+            ] {
+                let mut state = PreviewState::default();
+                state.select(target.clone(), pinned);
+                state.point(Some(cursor));
+                let frame = |st: &PreviewState| match &target {
+                    PreviewTarget::Rate => PreviewCard::rate(&rate, &tokens, &chats, st, &sys, zh),
+                    PreviewTarget::System => PreviewCard::system(&long_sys, st, zh),
+                    PreviewTarget::Router => PreviewCard::router(&long_queue, "today", st, zh),
+                    PreviewTarget::Quota(_) => PreviewCard::quota(
+                        &long_quota,
+                        long_quota.windows.first(),
+                        true,
+                        &tokens,
+                        None,
+                        None,
+                        st,
+                        zh,
+                    ),
+                };
+                let first = frame(&state);
+                assert!(!first.contains_label(last));
+                renderer.present(hwnd, dpi, palette, &first);
+                let before = pixels(&renderer);
+                let v = first.viewport();
+                assert!(state.scroll(999, v.total, v.capacity));
+                let end = frame(&state);
+                assert_eq!(end.viewport().end(), v.total);
+                assert!(end.contains_label(last), "{name} missing last row");
+                renderer.present(hwnd, dpi, palette, &end);
+                assert!(before != pixels(&renderer));
+                if pinned {
+                    check_frame(&renderer, &format!("scroll-{name}-{dpi}"));
+                }
+                assert!(!state.scroll(1, v.total, v.capacity));
+                assert!(state.scroll(-999, v.total, v.capacity));
+                assert_eq!(state.pinned, pinned);
+                assert_eq!(state.offset, 0);
+            }
+        }
         let quota = |card: &QuotaCard, interaction: &PreviewState| {
-            PreviewCard::quota(card, card.windows.first(), true, &tokens, None, interaction, zh)
+            PreviewCard::quota(card, card.windows.first(), true, &tokens, None, None, interaction, zh)
         };
         let signature = |offset| {
             PreviewCard::rate(&rate, &tokens, &turns, &PreviewState { offset, ..Default::default() }, &sys, zh)
@@ -355,7 +432,7 @@ fn native_hover_frames() {
         assert!(renderer.recent.is_empty());
         if std::env::var_os("ZGSTOKENBAR_HOVER_BENCH").is_some() {
             // Fixed trajectory, no PNG encoding or first-frame startup in the timed section.
-            for scenario in ["chart", "same-row", "quota", "switch"] {
+            for scenario in ["chart", "same-row", "quota", "scroll", "switch"] {
                 let mut times = Vec::new();
                 let mut repaints = 0;
                 for i in 0..104 {
@@ -372,6 +449,11 @@ fn native_hover_frames() {
                         "same-row" => {
                             PreviewCard::rate(&rate, &tokens, &turns, &hovering(358 + i, 112), &sys, zh)
                         }
+                        "scroll" => PreviewCard::rate(
+                            &rate, &tokens, &chats,
+                            &PreviewState { offset: (i % 6) as usize, ..hovering(46, 270) },
+                            &sys, zh,
+                        ),
                         "quota" => quota(&ring, &hovering(410, 120 + (i % 3) * 93)),
                         _ if i % 2 == 0 => PreviewCard::rate(&rate, &tokens, &turns, &ui, &sys, zh),
                         _ => PreviewCard::system(&sys, &ui, zh),
@@ -384,6 +466,8 @@ fn native_hover_frames() {
                         times.push(micros);
                     }
                 }
+                if scenario == "same-row" { assert_eq!(repaints, 0); }
+                if scenario == "scroll" { assert_eq!(repaints, times.len()); }
                 times.sort_unstable();
                 eprintln!(
                     "HOVER {scenario} {dpi} redraw={repaints} p50_us={} p95_us={} max_us={}",
@@ -403,7 +487,7 @@ fn pin_stays_on_the_same_card_until_an_explicit_switch_or_close() {
     ui.point(Some((420, 115)));
     ui.click_card();
     assert!(ui.pinned);
-    assert!(ui.scroll(2, 8));
+    assert!(ui.scroll(2, 8, 4));
     assert!(!ui.select(PreviewTarget::System, false));
     assert_eq!(ui.offset, 2);
     assert!(ui.select(PreviewTarget::Rate, true));
@@ -420,4 +504,28 @@ fn pin_stays_on_the_same_card_until_an_explicit_switch_or_close() {
     assert_eq!(ui, PreviewState::default());
     assert_eq!(PreviewState::logical_point(320, 214, 320, 214), None);
     assert_eq!(PreviewState::logical_point(160, 107, 320, 214), Some((320, 214)));
+}
+
+#[test]
+fn wheel_precision_and_provider_positions_are_independent() {
+    let mut s = PreviewState::default();
+    s.select(PreviewTarget::Rate, false);
+    for _ in 0..3 {
+        assert_eq!(s.wheel(-30), 0);
+    }
+    assert_eq!(s.wheel(-30), 1);
+    assert_eq!(s.wheel(240), -2);
+    assert_eq!(s.wheel(-60), 0);
+    assert_eq!(s.wheel(60), 0);
+    assert_eq!(s.wheel(60), -1);
+    s.scroll(3, 8, 4);
+    s.scope(Some("agy".into()));
+    assert_eq!(s.offset, 0);
+    s.scroll(1, 5, 4);
+    s.scope(None);
+    assert_eq!(s.offset, 3);
+    s.scope(Some("agy".into()));
+    assert_eq!(s.offset, 1);
+    s.scroll(1, 4, 4);
+    assert_eq!(s.offset, 0);
 }

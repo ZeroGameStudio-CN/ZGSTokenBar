@@ -150,6 +150,9 @@ impl DockLayout {
             x = tog_r + 4.0;
             let mut drew_any = false;
             for block in order {
+                if model.area_layouts.get(block).is_some_and(|v| v.0) {
+                    continue;
+                }
                 let width = match block {
                     "router" if model.router_enabled => 22.0,
                     "rate" => 44.0,
@@ -192,6 +195,11 @@ impl DockLayout {
         let mut drew_any_block = false;
 
         for block in order {
+            let (folded, width) = model.area_layouts.get(block).copied().unwrap_or_default();
+            if folded {
+                continue;
+            }
+            let width = width.unwrap_or_default() as f32;
             let has_content = match block {
                 "accounts" => {
                     !model.visible_rings.is_empty()
@@ -247,7 +255,7 @@ impl DockLayout {
                     }
                 }
                 "router" => {
-                    let rr = x + 28.0;
+                    let rr = x + if width > 0.0 { width } else { 28.0 };
                     layout.hit_zones.push(HitRect {
                         zone: DockHitZone::Router,
                         left: b_left,
@@ -259,7 +267,7 @@ impl DockLayout {
                 }
                 "system" => {
                     // Classic 5 columns: C M D G N (8.4 DIP each + 2 DIP padding = 44 DIP)
-                    let sr = x + 44.0;
+                    let sr = x + width.max(44.0);
                     layout.hit_zones.push(HitRect {
                         zone: DockHitZone::System,
                         left: b_left,
@@ -271,7 +279,7 @@ impl DockLayout {
                 }
                 "rate" => {
                     // Compact rate column matching legacy GlassDockPainter.DrawRate
-                    let rr = x + 44.0;
+                    let rr = x + width.max(44.0);
                     layout.hit_zones.push(HitRect {
                         zone: DockHitZone::Rate,
                         left: b_left,
@@ -1785,26 +1793,6 @@ impl PreviewRenderer {
         (Self::UNIFIED_LOGICAL_WIDTH, Self::UNIFIED_LOGICAL_HEIGHT)
     }
 
-    #[allow(dead_code)]
-    pub fn logical_size(_ring: &DockRingItem) -> (i32, i32) {
-        Self::unified_logical_size()
-    }
-
-    #[allow(dead_code)]
-    pub fn logical_size_system() -> (i32, i32) {
-        Self::unified_logical_size()
-    }
-
-    #[allow(dead_code)]
-    pub fn logical_size_rate(_rate: &LiveOutputRate) -> (i32, i32) {
-        Self::unified_logical_size()
-    }
-
-    #[allow(dead_code)]
-    pub fn logical_size_router(_router: &RouterOverview) -> (i32, i32) {
-        Self::unified_logical_size()
-    }
-
     pub fn warm(&mut self, hwnd: HWND) {
         if self.rt.is_none() {
             let frame = PreviewCard::rate(&LiveOutputRate::default(), &UnifiedTokenSummary::default(),
@@ -2033,6 +2021,7 @@ fn compute_dock_frame_sig(model: &DockRenderModel, pw: u32, ph: u32, dpi: u32) -
     model.show_collapse_overflow.hash(&mut h);
     model.palette.hash(&mut h);
     model.block_order.hash(&mut h);
+    model.area_layouts.hash(&mut h);
     model.hovered_zone.hash(&mut h);
     model.pressed_zone.hash(&mut h);
     model.hidden_ring_count.hash(&mut h);
@@ -2478,6 +2467,7 @@ mod tests {
             collapsed,
             show_collapse_overflow: true,
             palette: "midnight".into(),
+            area_layouts: Default::default(),
             block_order: vec!["accounts".into(), "router".into(), "system".into(), "rate".into()],
             visible_rings: vec![DockRingItem {
                 card_key: "agy.1".into(),
@@ -2564,12 +2554,13 @@ mod tests {
 
     #[test]
     fn native_hover_previews_use_one_unified_size_across_all_views() {
-        let model = sample_model(false);
-        let unified = PreviewRenderer::unified_logical_size();
-        assert_eq!(PreviewRenderer::logical_size(&model.visible_rings[0]), unified);
-        assert_eq!(PreviewRenderer::logical_size_system(), unified);
-        assert_eq!(PreviewRenderer::logical_size_rate(&LiveOutputRate::default()), unified);
-        assert_eq!(PreviewRenderer::logical_size_router(&RouterOverview::default()), unified);
+        let (w, h) = PreviewRenderer::unified_logical_size();
+        assert_eq!((w, h), (640, 428));
+        for dpi in [96, 120, 144] {
+            let (pw, ph) = (w * dpi / 96, h * dpi / 96);
+            assert_eq!(PreviewState::logical_point(pw - 1, ph - 1, pw, ph), Some((w - 1, h - 1)));
+            assert_eq!(PreviewState::logical_point(pw, ph - 1, pw, ph), None);
+        }
     }
 
     #[test]

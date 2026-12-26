@@ -347,18 +347,16 @@ pub fn lookup_previous_reset(
     duration_ticks: i64,
 ) -> Option<PreviousResetInfo> {
     let exact = reset_history_key(selector, label, duration_ticks);
-    let entry = history.get(&exact).or_else(|| {
-        let prefix = format!("{selector}\0{label}\0");
-        history
-            .iter()
-            .find(|(k, _)| k.starts_with(&prefix))
-            .map(|(_, v)| v)
-    })?;
+    let entry = history.get(&exact)?;
     let pr = entry.get("previousReset")?;
-    Some(PreviousResetInfo {
-        remaining_percent: pr.get("remainingPercent")?.as_f64()?,
-        captured_at: parse_ts(pr.get("capturedAt"))?,
-    })
+    let remaining_percent = pr.get("remainingPercent")?.as_f64()?;
+    let captured_at = parse_ts(pr.get("capturedAt"))?;
+    if !(0.0..=100.0).contains(&remaining_percent)
+        || parse_ts(entry.get("capturedAt")).is_some_and(|ts| captured_at >= ts)
+    {
+        return None;
+    }
+    Some(PreviousResetInfo { remaining_percent, captured_at })
 }
 
 /// Update `codexResetHistory` in place from valid live Codex quota cards.
@@ -393,10 +391,33 @@ pub fn update_codex_reset_history(
             }
             let key = reset_history_key(sel, &w.label, ticks);
 
-            let prev_entry = history.get(&key).cloned();
-            let mut next_prev_reset = prev_entry
+            let plan = card.badge.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+            let prev_entry = history.get(&key);
+            if prev_entry.and_then(|v| parse_ts(v.get("capturedAt"))).is_some_and(|ts| ts >= captured_at) {
+                continue;
+            }
+            let prev_entry = prev_entry
+                .filter(|v| v["plan"].as_str().is_none_or(|p| p.eq_ignore_ascii_case(&plan)))
+                .filter(|v| {
+                    parse_ts(v.get("capturedAt"))
+                        .is_some_and(|ts| captured_at - ts <= Duration::seconds(ticks / 10_000_000))
+                })
+                .cloned();
+            let mut next_prev_reset =
+                prev_entry.as_ref().and_then(|e| e.get("previousReset")).cloned().or_else(|| {
+                    w.previous_reset
+                        .as_ref()
+                        .filter(|pr| {
+                            !history.contains_key(&key)
+                                && (0.0..=100.0).contains(&pr.remaining_percent)
+                                && pr.captured_at < captured_at
+                        })
+                        .map(|pr| json!(pr))
+                });
+            let mut refill = prev_entry
                 .as_ref()
-                .and_then(|e| e.get("previousReset"))
+                .and_then(|v| v.get("recentRefill"))
+                .filter(|v| parse_ts(v.get("at")).is_some_and(|ts| now - ts <= Duration::minutes(5)))
                 .cloned();
 
             if let Some(prev) = &prev_entry {
@@ -409,7 +430,16 @@ pub fn update_codex_reset_history(
                     // Window rolled to a newer cycle (>= 20 min later than old reset) after real usage.
                     let rolled_forward = resets_at > prev_resets + Duration::minutes(20);
                     let passed_deadline = captured_at >= prev_resets - Duration::minutes(5);
-                    if rolled_forward && passed_deadline && prev_used >= 1.0 {
+                    let refilled = used == 0.
+                        && prev_used >= 1.
+                        && captured_at - prev_cap <= Duration::minutes(15)
+                        && (resets_at > prev_resets || passed_deadline);
+                    if used == 0. && prev_used >= 1. && captured_at - prev_cap <= Duration::minutes(15) {
+                        refill = Some(
+                            json!({"at":captured_at,"before":{"remainingPercent":prev_rem,"capturedAt":prev_cap}}),
+                        );
+                    }
+                    if (rolled_forward && passed_deadline && prev_used >= 1.0) || refilled {
                         next_prev_reset = Some(json!({
                             "remainingPercent": (prev_rem * 10.0).round() / 10.0,
                             "capturedAt": prev_cap,
@@ -419,6 +449,10 @@ pub fn update_codex_reset_history(
             }
 
             let mut obj = Map::new();
+            if let Some(r) = refill {
+                obj.insert("recentRefill".into(), r);
+            }
+            obj.insert("plan".into(), json!(plan));
             obj.insert("remainingPercent".into(), json!((rem * 10.0).round() / 10.0));
             obj.insert("resetsAt".into(), json!(resets_at));
             obj.insert("capturedAt".into(), json!(captured_at));
@@ -427,6 +461,32 @@ pub fn update_codex_reset_history(
             }
             history.insert(key, Value::Object(obj));
         }
+    }
+    // Confirm simultaneous early refills only when observation intervals overlap
+    // for distinct accounts with the same quota window.
+    let candidates: Vec<_> = history
+        .iter()
+        .filter_map(|(key, value)| {
+            let (account, window) = key.split_once('\0')?;
+            let refill = value.get("recentRefill")?;
+            let at = parse_ts(refill.get("at"))?;
+            let before = refill.get("before")?;
+            let start = parse_ts(before.get("capturedAt"))?;
+            (start < at && at <= now && now - at <= Duration::minutes(5))
+                .then_some((account, window, start, at, key, before))
+        })
+        .collect();
+    let matches: Vec<_> = candidates
+        .iter()
+        .filter_map(|&(account, window, start, at, key, before)| {
+            candidates
+                .iter()
+                .any(|&(other, label, x, y, _, _)| account != other && window == label && start < y && x < at)
+                .then(|| (key.clone(), before.clone()))
+        })
+        .collect();
+    for (key, before) in matches {
+        history[&key]["previousReset"] = before;
     }
 }
 
@@ -783,6 +843,30 @@ mod tests {
         update_codex_reset_history(&mut hist, &[c2], now);
         let pr = lookup_previous_reset(&hist, "sel1", "7d", 604_800 * 10_000_000).unwrap();
         assert!((pr.remaining_percent - 60.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn previous_reset_obeys_plan_window_and_chronology() {
+        let now = Utc::now();
+        let reset = now + Duration::days(3);
+        let mut h = Map::new();
+        let a = mk_codex_card("a", 45., 25., reset, now - Duration::minutes(2));
+        let b = mk_codex_card("b", 33., 10., reset, now - Duration::minutes(2));
+        update_codex_reset_history(&mut h, &[a.clone(), b], now);
+        let c = mk_codex_card("a", 0., 0., reset, now);
+        let d = mk_codex_card("b", 0., 0., reset, now);
+        update_codex_reset_history(&mut h, &[c.clone(), d], now);
+        let ticks = window_duration_ticks("7d", 604800);
+        assert_eq!(lookup_previous_reset(&h, "a", "7d", ticks).unwrap().remaining_percent, 75.);
+        assert!(lookup_previous_reset(&h, "a", "7d", ticks + 10).is_none());
+        let state = h.clone();
+        update_codex_reset_history(&mut h, &[a], now);
+        assert_eq!(state, h);
+        let mut new = c;
+        new.badge = Some("changed".into());
+        new.captured_at = Some(now + Duration::minutes(1));
+        update_codex_reset_history(&mut h, &[new], now + Duration::minutes(1));
+        assert!(lookup_previous_reset(&h, "a", "7d", ticks).is_none());
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub struct DockRenderModel {
     pub show_collapse_overflow: bool,
     pub palette: String,
     pub block_order: Vec<String>,
+    pub area_layouts: BTreeMap<String, (bool, Option<i32>)>,
     pub hovered_zone: Option<DockHitZone>,
     pub pressed_zone: Option<DockHitZone>,
     pub visible_rings: Vec<DockRingItem>,
@@ -108,6 +109,8 @@ pub struct WindowRuntimeSnapshot {
     pub embedded: bool,
     pub embed_status: String,
     pub last_embed_failure: Option<String>,
+    pub last_detach_at: Option<chrono::DateTime<Utc>>,
+    pub last_detach_reason: Option<String>,
     pub remote_session: bool,
     pub panel_visible: bool,
     pub preview_visible: bool,
@@ -179,6 +182,35 @@ impl Default for RuntimeCoords {
     }
 }
 
+/// Session-only, observed usage. Never persist home names or attribute an
+/// entire platform's ledger to one subscription.
+#[derive(Default, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WindowSample {
+    #[serde(skip)]
+    cycle: String,
+    #[serde(skip)]
+    initial: f64,
+    #[serde(skip)]
+    last: f64,
+    pub observed: i64,
+    pub capacity: Option<i64>,
+}
+
+impl WindowSample {
+    fn record(&mut self, cycle: String, used: f64, delta: i64) {
+        if self.cycle != cycle || used < self.last {
+            *self = Self { cycle, initial: used, last: used, ..Default::default() };
+            return;
+        }
+        self.observed = self.observed.saturating_add(delta);
+        if used > self.last && used - self.initial >= 2.0 && self.observed > 0 {
+            self.capacity = Some((self.observed as f64 * 100. / (used - self.initial)).round() as i64);
+        }
+        self.last = used;
+    }
+}
+
 pub struct SharedAppState {
     pub paths: AppPaths,
     pub build_id: Option<String>,
@@ -186,6 +218,7 @@ pub struct SharedAppState {
     pub settings_write_protected: bool,
     pub last_topology_key: String,
     pub activity: UsageActivitySnapshot,
+    samples: BTreeMap<String, BTreeMap<String, WindowSample>>,
     pub quota: QuotaSnapshot,
     pub codex_advice: Vec<CodexAccountAdvice>,
     pub codex_accounts_cache: Vec<CodexAccountRow>,
@@ -215,6 +248,8 @@ pub struct SharedAppState {
     pub operation: OperationStatus,
     pub available_update: Option<ReleaseUpdateInfo>,
     pub adaptive_ring_cap: Option<usize>,
+    pub ring_offset: usize,
+    pub ring_wheel: i32,
     pub window: WindowRuntimeSnapshot,
     pub preview: PreviewState,
     pub revs: DomainRevs,
@@ -223,6 +258,8 @@ pub struct SharedAppState {
     pub pending_commands: Vec<UiCommand>,
     pub coords: Arc<RuntimeCoords>,
 }
+
+static SETTINGS_WRITER: Mutex<()> = Mutex::new(());
 
 impl SharedAppState {
     pub fn new(paths: AppPaths) -> Self {
@@ -267,6 +304,7 @@ impl SharedAppState {
             settings_write_protected,
             last_topology_key: String::new(),
             activity,
+            samples: Default::default(),
             quota,
             codex_advice,
             codex_accounts_cache: Vec::new(),
@@ -296,6 +334,8 @@ impl SharedAppState {
             operation: initial_op,
             available_update: None,
             adaptive_ring_cap: None,
+            ring_offset: 0,
+            ring_wheel: 0,
             preview: PreviewState::default(),
             window: WindowRuntimeSnapshot {
                 dpi: 96,
@@ -371,6 +411,7 @@ impl SharedAppState {
         while map.len() > 32 {
             let oldest = map
                 .iter()
+                .filter(|(k, v)| !k.starts_with("topology-v1:") && v.get("updatedAt").is_some())
                 .min_by_key(|(_, v)| v.get("updatedAt").and_then(|x| x.as_i64()).unwrap_or(0))
                 .map(|(k, _)| k.clone());
             match oldest {
@@ -475,31 +516,45 @@ impl SharedAppState {
                 max_rings = max_rings.min(cap);
             }
         }
+        let areas: BTreeMap<_, _> = zgs_core::settings::DEFAULT_DOCK_BLOCK_ORDER
+            .iter()
+            .map(|&id| (id.to_owned(), self.settings.mini_area(id)))
+            .collect();
+        let limit = areas["accounts"].1.map(|w| ((w - 24) / 32).max(1) as usize);
+        if let Some(cap) = limit {
+            max_rings = max_rings.min(cap);
+        }
         let (in_use_rings, unused_rings) = self.partition_eligible_dock_rings();
         let (collapsed_visible, collapsed_hidden) =
             select_collapsed_rings(&in_use_rings, &unused_rings, max_rings);
         let collapsed_hidden_count = collapsed_hidden.len();
 
-        let (visible_rings, hidden_ring_count, overflow_urgent, show_collapse_overflow) =
-            if !self.settings.use_taskbar_rings {
-                (Vec::new(), 0, false, false)
-            } else if self.settings.glass_dock_expanded {
-                let mut all_vis: Vec<DockRingItem> =
-                    Vec::with_capacity(in_use_rings.len() + unused_rings.len());
-                all_vis.extend(in_use_rings.into_iter().map(|(item, _)| item));
-                all_vis.extend(unused_rings.into_iter().map(|(item, _)| item));
-                // Show `<` collapse chip whenever collapsing would fold at least one idle/overflow ring.
-                (all_vis, 0, false, collapsed_hidden_count > 0)
-            } else {
-                let urgent = collapsed_hidden.iter().any(|(_, u)| *u);
-                (collapsed_visible, collapsed_hidden_count, urgent, false)
-            };
+        let (visible_rings, hidden_ring_count, overflow_urgent, show_collapse_overflow) = if !self
+            .settings
+            .use_taskbar_rings
+            || areas["accounts"].0
+        {
+            (Vec::new(), 0, false, false)
+        } else if self.settings.glass_dock_expanded {
+            let mut all_vis: Vec<DockRingItem> = Vec::with_capacity(in_use_rings.len() + unused_rings.len());
+            all_vis.extend(in_use_rings.into_iter().map(|(item, _)| item));
+            all_vis.extend(unused_rings.into_iter().map(|(item, _)| item));
+            // Show `<` collapse chip whenever collapsing would fold at least one idle/overflow ring.
+            let cap = cap_override.unwrap_or(12).min(limit.unwrap_or(12)).clamp(1, 12);
+            let start = self.ring_offset.min(all_vis.len().saturating_sub(cap));
+            let offscreen = all_vis.len() > cap;
+            (all_vis.into_iter().skip(start).take(cap).collect(), 0, false, collapsed_hidden_count > 0 || offscreen)
+        } else {
+            let urgent = collapsed_hidden.iter().any(|(_, u)| *u);
+            (collapsed_visible, collapsed_hidden_count, urgent, false)
+        };
 
         DockRenderModel {
             collapsed: self.settings.mini_provider_area_collapsed,
             show_collapse_overflow,
             palette: self.settings.background_palette.clone(),
             block_order: self.settings.dock_block_order.clone(),
+            area_layouts: areas,
             hovered_zone,
             pressed_zone,
             visible_rings,
@@ -623,6 +678,27 @@ impl SharedAppState {
         (in_use_rings, unused_rings)
     }
 
+    pub fn scroll_accounts(&mut self, rows: isize) -> bool {
+        if !self.settings.glass_dock_expanded {
+            return false;
+        }
+        let (used, idle) = self.partition_eligible_dock_rings();
+        let max = (used.len() + idle.len()).saturating_sub(self.dock_model().visible_rings.len());
+        let old = self.ring_offset.min(max);
+        self.ring_offset = old.saturating_add_signed(rows).min(max);
+        self.ring_offset != old
+    }
+
+    fn persist_draft(&mut self, draft: AppSettings) -> Result<(), String> {
+        if self.settings_write_protected {
+            return Err("Settings are write-protected.".into());
+        }
+        let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        self.settings = draft.save_merged(&self.paths).map_err(|e| e.to_string())?;
+        self.revs.settings += 1;
+        Ok(())
+    }
+
     pub fn collapsed_overflow_stats(&self) -> (usize, usize) {
         let max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
         let (in_use_rings, unused_rings) = self.partition_eligible_dock_rings();
@@ -725,6 +801,7 @@ impl SharedAppState {
                             "hidden": hidden,
                             "dockStatus": dock_status,
                             "inUse": self.activity.is_card_in_use(c),
+                            "windowSamples": self.samples.get(&c.key),
                         }),
                     )
                 })
@@ -842,6 +919,16 @@ impl SharedAppState {
         serde_json::to_string(&msg).ok()
     }
 
+    fn reset_history_page(&mut self) {
+        self.coords.router_hist_seq.fetch_add(1, Ordering::AcqRel);
+        self.router_history_offset = 0;
+        self.router_history_total = 0;
+        self.router_history_items.clear();
+        self.router_scoped_days.clear();
+        self.router_history_loading = false;
+        self.router_history_meta = Default::default();
+    }
+
     pub fn preview_target(&self, zone: DockHitZone) -> Option<PreviewTarget> {
         match zone {
             DockHitZone::Rate => Some(PreviewTarget::Rate),
@@ -870,27 +957,167 @@ impl SharedAppState {
                 let mode = self.settings.ring_window_mode_for(&card.provider);
                 let primary = card.select_primary_and_secondary(mode, &self.settings.antigravity_primary_group).0;
                 let advice = self.codex_advice.iter().find(|a| a.key == *key);
-                PreviewCard::quota(card, primary, self.activity.is_card_in_use(card), &self.tokens, advice, ui, zh)
+                PreviewCard::quota(
+                    card,
+                    primary,
+                    self.activity.is_card_in_use(card),
+                    &self.tokens,
+                    advice,
+                    self.samples.get(key),
+                    ui,
+                    zh,
+                )
             }
         })
     }
 
-    pub fn scroll_preview(&mut self, steps: isize) -> bool {
-        let count = match &self.preview.target {
-            Some(PreviewTarget::Rate) => self.turns.len(),
-            Some(PreviewTarget::Quota(key)) => self.quota.cards.iter()
-                .find(|c| &c.key == key).map_or(0, |c| c.windows.len()),
-            _ => return false,
+    pub fn point_preview(&mut self, point: Option<(i32, i32)>) -> bool {
+        let ui = &mut self.preview;
+        if !ui.point(point) {
+            return false;
+        }
+        if ui.drag.is_some() {
+            return true;
+        }
+        match ui.target {
+            Some(PreviewTarget::Rate) => {
+                // The corridor to the list keeps the hovered scope alive.
+                if point.is_none_or(|(x, y)| x < 285 || y < 56 || y >= 390) {
+                    let id = self
+                        .live_rate
+                        .providers
+                        .iter()
+                        .filter(|p| p.window_tok_s > 0. || p.generating + p.tools > 0)
+                        .take(4)
+                        .enumerate()
+                        .find(|(i, _)| ui.hit(14, 257 + *i as i32 * 30, 273, 30))
+                        .map(|(_, p)| p.provider_id.clone());
+                    ui.scope(id);
+                }
+            }
+            Some(PreviewTarget::System) => {
+                let sort = [0, 1, 3].iter().enumerate().position(|(i, row)| {
+                    ui.hit(432 + i as i32 * 62, 69, 62, 26) || ui.hit(14, 66 + row * 64, 272, 61)
+                });
+                if sort.is_some() || point.is_none_or(|(x, y)| x < 285 || y < 56 || y >= 285) {
+                    if sort != ui.sort {
+                        ui.offset = 0;
+                        ui.sort = sort;
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub fn drag_preview(&mut self, point: Option<(i32, i32)>, down: bool, up: bool) -> bool {
+        if !down && self.preview.drag.is_none() {
+            return false;
+        }
+        let Some(v) = self.preview_frame().map(|c| c.viewport()) else {
+            self.preview.drag = None;
+            return false;
         };
-        self.preview.scroll(steps, count)
+        if down {
+            if v.max() == 0 || !self.preview.hit(618, v.y, 19, v.h) {
+                return false;
+            }
+            let y = point.unwrap().1;
+            self.preview.drag = Some(if (v.top..v.top + v.thumb).contains(&y) { y - v.top } else { v.thumb / 2 });
+        }
+        if let (Some(dy), Some((_, y))) = (self.preview.drag, point) {
+            self.preview.offset = v.at(y - dy);
+        }
+        if up {
+            self.preview.drag = None;
+        }
+        true
+    }
+
+    pub fn scroll_preview(&mut self, steps: isize) -> bool {
+        if steps == 0 {
+            return false;
+        }
+        let Some(v) = self.preview_frame().map(|c| c.viewport()) else { return false };
+        self.preview.scroll(steps, v.total, v.capacity)
+    }
+
+    fn refresh_turns(&mut self, mut turns: Vec<ConversationTurn>, activity: Option<&UsageActivitySnapshot>) {
+        let mut increments = BTreeMap::<String, i64>::new();
+        let local_usage = self.settings.usage_sources()[0];
+        if let Some(snapshot) = activity {
+            for t in &mut turns {
+                let Some(home) = &t.codex_home else { continue };
+                let Some(sel) = snapshot.home_selectors.get(home) else { continue };
+                let Some(card) = self
+                    .quota
+                    .cards
+                    .iter()
+                    .find(|c| c.provider == "codex" && c.selector.as_ref() == Some(sel) && c.error.is_none())
+                else {
+                    continue;
+                };
+                t.instance_remaining_percent = card.primary_remaining(self.settings.ring_window_mode_for("codex"));
+                if self.activity.home_selectors.get(home) != Some(sel) {
+                    continue;
+                }
+                let Some(prev) = self.turns.iter().find(|p| {
+                    p.session_id == t.session_id && p.turn_id == t.turn_id && p.codex_home == t.codex_home
+                }) else {
+                    continue;
+                };
+                let delta = t.output_tokens.saturating_sub(prev.output_tokens).saturating_add(
+                    t.input_tokens.unwrap_or_default().saturating_sub(prev.input_tokens.unwrap_or_default()),
+                );
+                let n = increments.entry(card.key.clone()).or_default();
+                *n = n.saturating_add(delta.max(0));
+            }
+        }
+        self.samples.retain(|key, _| self.quota.cards.iter().any(|c| &c.key == key));
+        if !local_usage {
+            self.samples.clear();
+        }
+        for c in &self.quota.cards {
+            if c.provider != "codex" || c.error.is_some() || !local_usage {
+                continue;
+            }
+            let by_window = self.samples.entry(c.key.clone()).or_default();
+            by_window.retain(|label, _| c.windows.iter().any(|w| &w.label == label));
+            for w in &c.windows {
+                let (Some(reset), Some(used)) = (w.resets_at, w.used_percent) else { continue };
+                let cycle = format!("{:?}-{}-{reset}", c.badge, w.duration_seconds);
+                let delta = increments.get(&c.key).copied().unwrap_or_default();
+                by_window.entry(w.label.clone()).or_default().record(cycle, used, delta);
+            }
+        }
+        let ui = &mut self.preview;
+        if ui.target == Some(PreviewTarget::Rate) && ui.offset > 0 {
+            let keep =
+                |t: &&zgs_core::scanner::ConversationTurn| ui.provider.as_ref().is_none_or(|p| *p == t.provider_id);
+            if let Some(first) = self.turns.iter().filter(keep).nth(ui.offset) {
+                if let Some(idx) = turns
+                    .iter()
+                    .filter(keep)
+                    .position(|t| t.provider_id == first.provider_id && t.session_id == first.session_id)
+                {
+                    ui.offset = idx;
+                }
+            }
+            ui.offset = ui.offset.min(turns.iter().filter(keep).count().saturating_sub(4));
+        }
+        self.turns = turns;
     }
 
     fn preview_status(&self) -> Value {
         let (width, height) = PreviewRenderer::unified_logical_size();
         // Report availability and window count, never account identities.
-        let quota = if let Some(PreviewTarget::Quota(key))=&self.preview.target {
+        let frame = self.preview_frame();
+        let v = frame.as_ref().map(|f| f.viewport()).unwrap_or_default();
+        let quota = if let Some(PreviewTarget::Quota(key)) = &self.preview.target {
             self.quota.cards.iter().find(|c| &c.key == key).map(|c| json!({
                 "windows": c.windows.len(),
+                "windowSamples":self.samples.get(key),
                 "hasExpiry": c.subscription_active_until.is_some(),
                 "hasBillingPeriod": c.benefits.billing_end.is_some(),
                 "hasCreditsInfo": c.credits_balance.is_some() || c.benefits.credits_unlimited || c.benefits.has_credits.is_some(),
@@ -902,8 +1129,9 @@ impl SharedAppState {
             "view": self.preview.target.as_ref().map(PreviewTarget::name),
             "pinned": self.preview.pinned,
             "visible": self.window.preview_visible,
-            "detail": self.preview_frame().map(|card| card.detail()),
-            "offset": self.preview.offset,
+            "detail": frame.map(|card| card.detail()),
+            "offset": v.first, "totalRows":v.total,"visibleEnd":v.end(),"canScrollUp":v.first>0,
+            "canScrollDown":v.first<v.max(),"provider":self.preview.provider, "sort":self.preview.sort,
             "width": width, "height": height,
         })
     }
@@ -930,7 +1158,9 @@ impl SharedAppState {
                 self.preview.pinned = true;
             }
             Some("unpin") => self.preview.pinned = false,
-            Some("clear") => self.preview.pointer = None,
+            Some("clear") => {
+                self.point_preview(None);
+            }
             Some("scroll") => {
                 let rows=params["rows"].as_i64().and_then(|n|i32::try_from(n).ok()).ok_or("Expected an integer row count.")?;
                 self.scroll_preview(rows as isize);
@@ -945,11 +1175,11 @@ impl SharedAppState {
                     if point.is_none() {
                         self.preview=PreviewState::default();
                     } else {
-                        self.preview.point(point);
+                        self.point_preview(point);
                         self.preview.click_card();
                     }
                 } else {
-                    self.preview.point(Some(point.ok_or("Point outside preview.")?));
+                    self.point_preview(Some(point.ok_or("Point outside preview.")?));
                 }
             }
             _ => return Err("Invalid preview action."),
@@ -958,16 +1188,54 @@ impl SharedAppState {
     }
 
     pub fn window_inspection(&self) -> WindowInspection {
-        let exe = std::env::current_exe()
-            .ok()
-            .map(|p| p.to_string_lossy().to_string());
-        let visible_codex = self
-            .dock_model()
-            .visible_rings
-            .iter()
-            .filter(|r| r.provider == "codex")
-            .count();
+        let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string());
+        let visible_codex = self.dock_model().visible_rings.iter().filter(|r| r.provider == "codex").count();
+        let now = Utc::now();
+        let mut health = Vec::new();
+        if self.settings_write_protected {
+            health.push("settings_read_only");
+        }
+        if self.system.net_save_failed {
+            health.push("network_history_save_failed");
+        }
+        if self.router.stale {
+            health.push("router_stale");
+        }
+        if self.router_history_meta.incomplete {
+            health.push("router_history_incomplete");
+        }
+        if self.settings.taskbar_docked
+            && self.settings.embed_in_taskbar
+            && !self.window.embedded
+            && !self.window.remote_session
+            && !self.paths.isolated_data_root
+        {
+            health.push("taskbar_detached");
+        }
+        if self.quota.cards.iter().any(|c| c.error.is_some()) {
+            health.push("quota_unavailable");
+        }
+        if (now - self.live_rate.captured_at).num_seconds() > 30 {
+            health.push("usage_stale");
+        }
+        let diagnostics = json!({
+            "lastHealthCheckAt":now,"healthIssues":health,
+            "taskbarFitRingCap":self.adaptive_ring_cap,
+            "taskbarLastDetachAt":self.window.last_detach_at,"taskbarLastDetachReason":self.window.last_detach_reason,
+            "networkUtilizationPercent":self.system.net_util_percent,"networkCapturedAt":self.system.captured_at,
+            "networkHistorySince":self.system.net_since,"networkHistorySavedAt":self.system.net_saved_at,
+            "networkHistorySaveFailed":self.system.net_save_failed,
+            "estimatedOutputRateWindowSeconds":self.live_rate.window_seconds,
+            "routerObservedAt":self.router.observed_at,"routerSelectedSlot":self.router_slot_id,
+            "routerVerifyQueuedCount":self.router.verify_queued_count,"routerRecentCount":self.router_history_total,
+            "routerDetailsVisible":self.window.panel_visible && self.window.panel_view=="router" && self.router_details_mode,
+            "routerPage":if self.router_history_mode {"history"} else {"live"},
+            "routerHistoryOffset":self.router_history_offset,"routerHistoryIncomplete":self.router_history_meta.incomplete,
+            "routerStale":self.router.stale,"codexImportVisible":self.import_preview.open,
+            "pendingConversationCount":self.turns.iter().filter(|t| !t.completed && !t.interrupted && !t.stale).count()
+        });
         WindowInspection {
+            diagnostics: serde_json::from_value(diagnostics).unwrap_or_default(),
             running: true,
             process_id: std::process::id(),
             executable: exe,
@@ -1300,6 +1568,10 @@ pub fn trigger_quota_refresh(
             let err_cnt = snap.cards.iter().filter(|c| c.error.is_some()).count();
 
             if let Ok(mut s) = state.write() {
+                if s.preview.target.is_some() || s.window.panel_visible {
+                    let rank: BTreeMap<_, _> = s.quota.cards.iter().enumerate().map(|(i, c)| (&c.key, i)).collect();
+                    snap.cards.sort_by_key(|c| rank.get(&c.key).copied().unwrap_or(usize::MAX));
+                }
                 s.quota = snap;
                 s.codex_advice = advice;
                 s.revs.quota += 1;
@@ -1339,12 +1611,13 @@ pub fn trigger_router_history_fetch(
     main_hwnd: isize,
     rt: &tokio::runtime::Handle,
 ) {
-    let (coords, scope, project_key, slot_id, projects, supports_verify, category, outcome, query, offset) = {
+    let (coords, seq, scope, project_key, slot_id, projects, supports_verify, category, outcome, query, offset) = {
         let mut s = state.write().unwrap();
         s.router_history_loading = true;
         s.revs.router += 1;
         (
             s.coords.clone(),
+            s.coords.router_hist_seq.fetch_add(1, Ordering::AcqRel) + 1,
             s.settings.router_history_scope.clone(),
             s.router_project_key.clone(),
             s.router_slot_id.clone(),
@@ -1356,7 +1629,6 @@ pub fn trigger_router_history_fetch(
             s.router_history_offset,
         )
     };
-    let seq = coords.router_hist_seq.fetch_add(1, Ordering::AcqRel) + 1;
     notify_state_dirty(&state, main_hwnd);
 
     rt.spawn(async move {
@@ -1385,6 +1657,9 @@ pub fn trigger_router_history_fetch(
             return; // superseded by newer query!
         }
         if let Ok(mut s) = state.write() {
+            if coords.router_hist_seq.load(Ordering::Acquire) != seq {
+                return;
+            }
             s.router_history_loading = false;
             s.router_history_items = items;
             s.router_history_total = total;
@@ -1453,17 +1728,15 @@ pub fn spawn_background_runtime(
             };
             let p = paths.clone();
             let reset_sys = coords.reset_sys_baselines.swap(false, Ordering::AcqRel);
-            let sys_enabled = !inspect_only && fast_state
-                .read()
-                .unwrap()
-                .settings
-                .is_module_enabled(MODULE_SYSTEM_METRICS, true);
+            let sys_enabled =
+                !inspect_only && fast_state.read().unwrap().settings.is_module_enabled(MODULE_SYSTEM_METRICS, true);
+            let sources = fast_state.read().unwrap().settings.usage_sources();
             let res = rt_fast
                 .spawn_blocking(move || {
                     if reset_sys {
                         sys.reset_baselines();
                     }
-                    let snap = scanner.refresh(&p, Utc::now());
+                    let snap = scanner.refresh_enabled(&p, Utc::now(), sources);
                     let speeds = compute_model_speeds(&snap.turns);
                     let metrics = if sys_enabled {
                         Some(sys.sample())
@@ -1485,7 +1758,7 @@ pub fn spawn_background_runtime(
             let fast_tick = {
                 let mut s = fast_state.write().unwrap();
                 s.live_rate = snap.live_rate;
-                s.turns = snap.turns;
+                s.refresh_turns(snap.turns, activity_opt.as_ref());
                 s.model_speeds = speeds;
                 s.scanned_bytes = snap.scanned_bytes;
                 if let Some(metrics) = metrics_opt {
@@ -1525,6 +1798,7 @@ pub fn spawn_background_runtime(
         let mut cached_days: Vec<RouterDayBucket> = Vec::new();
         let mut last_hist_sig = String::new();
         let mut last_days_at: Option<Instant> = None;
+        let mut days_task: Option<tokio::task::JoinHandle<(String, Vec<RouterDayBucket>)>> = None;
         loop {
             let enabled = router_state
                 .read()
@@ -1534,8 +1808,18 @@ pub fn spawn_background_runtime(
             if enabled {
                 was_enabled = true;
                 let mut ov = client.poll_overview().await;
+                if !router_state.read().unwrap().settings.is_module_enabled(MODULE_ROUTER, false) {
+                    continue;
+                }
                 let mut hist_changed = false;
-                if ov.available {
+                if ov.available && !ov.stale {
+                    if days_task.as_ref().is_some_and(|job| job.is_finished()) {
+                        if let Ok((instance, days)) = days_task.take().unwrap().await {
+                            if instance == ov.instance_id {
+                                cached_days = days;
+                            }
+                        }
+                    }
                     let verify_rev = ov
                         .verify_overview
                         .as_ref()
@@ -1549,15 +1833,15 @@ pub fn spawn_background_runtime(
                         .sum();
                     let today = Local::now().format("%Y-%m-%d").to_string();
                     let sig = format!("{verify_rev}|{recorded_sum}|{today}");
-                    let stale_days = last_days_at
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
-                    if cached_days.is_empty() || sig != last_hist_sig || stale_days {
-                        let fresh = client
-                            .fetch_all_history_days(&ov.projects, ov.verify_overview.is_some())
-                            .await;
-                        if !fresh.is_empty() {
-                            cached_days = fresh;
-                        }
+                    let stale_days = last_days_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                    if (sig != last_hist_sig || stale_days) && days_task.is_none() {
+                        let c = client.clone();
+                        let instance = ov.instance_id.clone();
+                        let projects = ov.projects.clone();
+                        let verify = ov.verify_overview.is_some();
+                        days_task = Some(tokio::spawn(async move {
+                            (instance, c.fetch_all_history_days(&projects, verify).await)
+                        }));
                         hist_changed = sig != last_hist_sig;
                         last_hist_sig = sig;
                         last_days_at = Some(Instant::now());
@@ -1569,7 +1853,21 @@ pub fn spawn_background_runtime(
                     last_days_at = None;
                 }
                 let need_scoped_refresh = if let Ok(mut s) = router_state.write() {
-                    if ov.available {
+                    if ov.available && ov.stale {
+                        if s.router.instance_id == ov.instance_id {
+                            ov.observed_at = s.router.observed_at;
+                            if ov.verify_overview.is_none() {
+                                ov.verify_overview = s.router.verify_overview.take();
+                                ov.verify_queued_count = s.router.verify_queued_count;
+                                ov.queued_count += ov.verify_queued_count;
+                                ov.running_count += ov
+                                    .verify_overview
+                                    .as_ref()
+                                    .and_then(|v| v["active"].as_array())
+                                    .map_or(0, |a| a.len() as i64);
+                            }
+                            ov.history_days = s.router.history_days.clone();
+                        }
                         s.router = ov;
                     } else if s.router.available || s.router.verify_overview.is_some() || !s.router.projects.is_empty() {
                         // Retain last-good read-only slots/queue with stale/offline banner instead of blanking on transient failure!
@@ -1595,6 +1893,9 @@ pub fn spawn_background_runtime(
                 notify_state_dirty(&router_state, main_hwnd_raw);
             } else if was_enabled {
                 was_enabled = false;
+                if let Some(job) = days_task.take() {
+                    job.abort();
+                }
                 cached_days.clear();
                 last_hist_sig.clear();
                 last_days_at = None;
@@ -1640,9 +1941,10 @@ pub fn spawn_background_runtime(
             let Some(mut ledger) = ledger_opt.take() else {
                 break;
             };
+            let sources = ledger_state.read().unwrap().settings.usage_sources();
             let res = rt_ledger
                 .spawn_blocking(move || {
-                    let summary = ledger.refresh(Utc::now());
+                    let summary = ledger.refresh_enabled(Utc::now(), sources);
                     (ledger, summary)
                 })
                 .await;
@@ -1655,7 +1957,6 @@ pub fn spawn_background_runtime(
                 s.revs.ledger += 1;
             }
             notify_state_dirty(&ledger_state, main_hwnd_raw);
-            crate::webview::trim_process_memory();
             tokio::time::sleep(Duration::from_secs(30)).await;
         }
     });
@@ -1753,17 +2054,14 @@ pub fn spawn_background_runtime(
 
 /// Save settings asynchronously on blocking pool so UI thread never blocks on the 5s file lock.
 pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime::Handle, main_hwnd: isize) {
-    let (paths, snapshot, zh, write_protected) = {
+    let (zh, write_protected) = {
         let s = state.read().unwrap();
-        (
-            s.paths.clone(),
-            s.settings.clone(),
-            s.settings.locale.to_ascii_lowercase().starts_with("zh"),
-            s.settings_write_protected,
-        )
+        (s.settings.locale.to_ascii_lowercase().starts_with("zh"), s.settings_write_protected)
     };
     if write_protected {
         if let Ok(mut s) = state.write() {
+            s.settings = s.settings.committed();
+            s.revs.settings += 1;
             s.set_operation(
                 "saveSettings",
                 "error",
@@ -1779,8 +2077,39 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
     }
     let st2 = state.clone();
     rt.spawn_blocking(move || {
-        if let Err(e) = snapshot.save(&paths) {
+        // Share the IPC writer. Release the state lock during disk I/O, then check the revision.
+        let (saved, rev) = {
+            let s = st2.read().unwrap();
+            if s.settings_write_protected {
+                return;
+            }
+            let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+            let (paths, snapshot, rev) = (s.paths.clone(), s.settings.clone(), s.revs.settings);
+            drop(s);
+            let saved = snapshot.save_merged(&paths);
+            if !paths.isolated_data_root
+                && let Ok(merged) = &saved
+                && merged.open_at_login != snapshot.committed().open_at_login
+                && let Ok(exe) = std::env::current_exe()
+            {
+                apply_startup_registration(merged.open_at_login, &exe);
+            }
+            (saved, rev)
+        };
+        if let Ok(merged) = saved {
             if let Ok(mut s) = st2.write() {
+                if s.revs.settings == rev {
+                    s.settings = merged;
+                    s.revs.settings += 1;
+                }
+            }
+            notify_state_dirty(&st2, main_hwnd);
+        } else if let Err(e) = saved {
+            if let Ok(mut s) = st2.write() {
+                if s.revs.settings == rev {
+                    s.settings = s.settings.committed();
+                    s.revs.settings += 1;
+                }
                 s.set_operation(
                     "saveSettings",
                     "error",
@@ -1849,14 +2178,14 @@ async fn handle_ipc_request(
                 if s.settings_write_protected {
                     return ApiResponseEnvelope::err(rid, "settings_unavailable", "Settings are write-protected.", false);
                 }
-                if !s.settings.set_module_enabled(id, enabled) {
+                let mut draft = s.settings.clone();
+                if !draft.set_module_enabled(id, enabled) {
                     return ApiResponseEnvelope::err(rid, "plugin_not_found", "Module not found.", false);
                 }
-                if let Err(e) = s.settings.save(&s.paths) {
-                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e.to_string(), false);
+                if let Err(e) = s.persist_draft(draft) {
+                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
                 }
                 s.config_revision += 1;
-                s.revs.settings += 1;
                 s.settings.list_modules().into_iter().find(|m| m.id == id)
             };
             push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
@@ -1873,6 +2202,21 @@ async fn handle_ipc_request(
                     ApiResponseEnvelope::ok(rid, data)
                 }
                 Err(message) => ApiResponseEnvelope::err(rid, "invalid_arguments", message, false),
+            }
+        }
+        "ui.codex.history.export" => {
+            let (rows, at) = {
+                let s = state.read().unwrap();
+                if !s.settings.usage_sources()[0] {
+                    return ApiResponseEnvelope::err(rid, "data_unavailable", "Local usage disabled.", false);
+                }
+                (s.turns.clone(), s.live_rate.captured_at)
+            };
+            match zgs_core::history::retained_chunk(&params, rows, at) {
+                Ok(chunk) => ApiResponseEnvelope::ok(rid, chunk),
+                Err(code) => {
+                    ApiResponseEnvelope::err(rid, code, "Invalid or stale export request.", code == "data_changed")
+                }
             }
         }
         "ui.mini.get" => {
@@ -1909,10 +2253,37 @@ async fn handle_ipc_request(
                     "anchor": "left",
                     "uiRevision": s.ui_revision,
                     "dockBlockOrder": s.settings.dock_block_order,
-                    "areas": dock_blocks,
+                    "areas": zgs_core::settings::DEFAULT_DOCK_BLOCK_ORDER.iter().map(|&id|{
+                        let (collapsed,width)=s.settings.mini_area(id);
+                        let bounds=dock_blocks.iter().find(|v|v["blockId"]==id).map(|v|&v["bounds"]);
+                        json!({"areaId":id,"blockId":id,"collapsed":collapsed,"width":width,"bounds":bounds})
+                    }).collect::<Vec<_>>(),
+                    "accountOffset":s.ring_offset,
                     "dockBlocks": dock_blocks,
                 }),
             )
+        }
+        "ui.mini.setArea" => {
+            let response = {
+                let mut s = state.write().unwrap();
+                if params["expectedUiRevision"].as_i64().is_some_and(|n| n > 0 && n != s.ui_revision) {
+                    return ApiResponseEnvelope::err(rid, "state_conflict", "UI revision changed.", true);
+                }
+                let mut draft = s.settings.clone();
+                let mut resp = match draft.set_mini_area(&params) {
+                    Ok(v) => v,
+                    Err(e) => return ApiResponseEnvelope::err(rid, "invalid_arguments", e, false),
+                };
+                if let Err(e) = s.persist_draft(draft) {
+                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
+                }
+                s.ui_revision += 1;
+                resp["uiRevision"] = Value::from(s.ui_revision);
+                resp
+            };
+            push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
+            notify_state_dirty(&state, main_hwnd);
+            ApiResponseEnvelope::ok(rid, response)
         }
         "ui.mini.setCollapsed" => {
             let toggle = params.get("toggle").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1923,12 +2294,12 @@ async fn handle_ipc_request(
                 } else {
                     params.get("collapsed").and_then(|v| v.as_bool()).unwrap_or(false)
                 };
-                s.settings.mini_provider_area_collapsed = next;
-                if let Err(e) = s.settings.save(&s.paths) {
-                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e.to_string(), false);
+                let mut draft = s.settings.clone();
+                draft.mini_provider_area_collapsed = next;
+                if let Err(e) = s.persist_draft(draft) {
+                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
                 }
                 s.ui_revision += 1;
-                s.revs.settings += 1;
                 next
             };
             push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
@@ -1954,7 +2325,8 @@ async fn handle_ipc_request(
                         true,
                     );
                 }
-                let ch = match s.settings.move_dock_block(area_id, before_id) {
+                let mut draft = s.settings.clone();
+                let ch = match draft.move_dock_block(area_id, before_id) {
                     Ok(c) => c,
                     Err(code) => {
                         return ApiResponseEnvelope::err(
@@ -1966,16 +2338,10 @@ async fn handle_ipc_request(
                     }
                 };
                 if ch {
-                    if let Err(e) = s.settings.save(&s.paths) {
-                        return ApiResponseEnvelope::err(
-                            rid,
-                            "settings_unavailable",
-                            &e.to_string(),
-                            false,
-                        );
+                    if let Err(e) = s.persist_draft(draft) {
+                        return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
                     }
                     s.ui_revision += 1;
-                    s.revs.settings += 1;
                 }
                 (ch, s.settings.dock_block_order.clone(), s.ui_revision)
             };
@@ -1991,24 +2357,34 @@ async fn handle_ipc_request(
         "ui.dock.accountDisplay" => {
             let provider = params.get("provider").and_then(|v| v.as_str()).unwrap_or("codex");
             let mut s = state.write().unwrap();
+            let mut draft = s.settings.clone();
             let mut changed = false;
             if let Some(arr) = params.get("visibleTiers").and_then(|v| v.as_array()) {
                 let tiers: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
-                s.settings.set_visible_tiers(provider, tiers);
+                draft.set_visible_tiers(provider, tiers);
                 changed = true;
             }
             if let Some(open) = params.get("openOverflow").and_then(|v| v.as_bool()) {
-                s.settings.glass_dock_expanded = open;
+                draft.glass_dock_expanded = open;
+                if !open {
+                    s.ring_offset = 0;
+                }
                 changed = true;
             }
             if changed {
-                if let Err(e) = s.settings.save(&s.paths) {
-                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e.to_string(), false);
+                if let Err(e) = s.persist_draft(draft) {
+                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
                 }
                 s.ui_revision += 1;
-                s.revs.settings += 1;
                 s.pending_commands.push(UiCommand::SyncPlacement);
                 notify_main_raw(main_hwnd, WM_UI_COMMAND);
+            }
+            if let Some(n) = params["scrollRows"].as_i64() {
+                let moved = s.scroll_accounts(n as isize);
+                if moved {
+                    s.pending_commands.push(UiCommand::SyncPlacement);
+                    notify_main_raw(main_hwnd, WM_UI_COMMAND);
+                }
             }
             let (in_use_count, hidden_when_collapsed) = s.collapsed_overflow_stats();
             let vis_summary: Vec<Value> = s
@@ -2022,6 +2398,7 @@ async fn handle_ipc_request(
                 "visibleTiers": s.settings.visible_tiers(provider),
                 "overflowMode": if s.settings.glass_dock_expanded { "inline-expanded" } else { "collapsed" },
                 "inUseCount": in_use_count,
+                "accountOffset":s.ring_offset,
                 "hiddenWhenCollapsed": hidden_when_collapsed,
                 "visibleRings": vis_summary,
             });
@@ -2038,18 +2415,14 @@ async fn handle_ipc_request(
             {
                 let mut s = state.write().unwrap();
                 if let Some(pk) = params.get("projectKey").and_then(|v| v.as_str()) {
-                    s.router_project_key = if pk.trim().is_empty() {
-                        "all".into()
-                    } else {
-                        pk.to_string()
-                    };
+                    s.router_slot_id.clear();
+                    s.reset_history_page();
+                    s.router_project_key = if pk.trim().is_empty() { "all".into() } else { pk.to_string() };
                 }
                 if visible {
-                    if hist_req {
-                        s.router_history_mode = true;
-                    }
-                    if details_req {
-                        s.router_details_mode = true;
+                    if params.get("projectKey").is_none() {
+                        s.router_history_mode = hist_req;
+                        s.router_details_mode = details_req;
                     }
                 }
                 s.revs.router += 1;
@@ -2100,10 +2473,19 @@ async fn handle_ipc_request(
             let reload = params.get("reloadSettings").and_then(|v| v.as_bool()).unwrap_or(false);
             if reload {
                 let mut s = state.write().unwrap();
+                let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(loaded) = AppSettings::load_checked(&s.paths) {
                     s.settings = loaded;
                     s.settings_write_protected = false;
                     s.revs.settings += 1;
+                } else {
+                    s.settings_write_protected = true;
+                    return ApiResponseEnvelope::err(
+                        rid,
+                        "settings_unavailable",
+                        "Reload failed. Last good settings retained.",
+                        true,
+                    );
                 }
             }
             trigger_quota_refresh(state.clone(), main_hwnd, &rt, false);
@@ -2457,6 +2839,8 @@ pub fn handle_webview_message(
                 let is_all = pk.trim().is_empty() || pk.eq_ignore_ascii_case("all");
                 let need_fetch = {
                     let mut s = state.write().unwrap();
+                    s.reset_history_page();
+                    s.router_slot_id.clear();
                     s.router_project_key = if is_all { "all".into() } else { pk.to_string() };
                     if is_all && s.router_slot_id.is_empty() {
                         s.router_scoped_days.clear();
@@ -2478,6 +2862,7 @@ pub fn handle_webview_message(
                 .unwrap_or("");
             let need_fetch = {
                 let mut s = state.write().unwrap();
+                s.reset_history_page();
                 s.router_slot_id = sid.to_string();
                 if sid.is_empty() && s.router_project_key == "all" {
                     s.router_scoped_days.clear();
@@ -2520,7 +2905,9 @@ pub fn handle_webview_message(
                     s.router_history_query = q.to_string();
                 }
                 if let Some(off) = v.get("offset").and_then(|x| x.as_u64()) {
-                    s.router_history_offset = off as usize;
+                    let offset = off as usize;
+                    s.reset_history_page();
+                    s.router_history_offset = offset;
                 }
                 s.revs.router += 1;
             }
@@ -2557,12 +2944,70 @@ pub fn handle_webview_message(
                 .map(String::from);
             let position = v.get("position").and_then(|x| x.as_i64());
             let queued_only = v.get("queuedOnly").and_then(|x| x.as_bool()).unwrap_or(false);
-            let (instance_id, stale, zh) = {
+            let (instance_id, stale, zh, action, native_stop) = {
                 let s = state.read().unwrap();
+                let router = &s.router;
+                let mut action = ctrl_action.clone();
+                let mut stop = None;
+                let valid = if queued_only || ctrl_action == "move" {
+                    s.router_project_key == project_key
+                        && queue_version.as_ref().is_some_and(|v| !v.is_empty())
+                        && router.direct_queued.iter().any(|item| {
+                            item["projectKey"] == project_key
+                                && item["requestId"].as_str().or_else(|| item["id"].as_str())
+                                    == Some(request_id.as_str())
+                                && item["version"].as_str().or_else(|| item["queueVersion"].as_str())
+                                    == queue_version.as_deref()
+                                && match ctrl_action.as_str() {
+                                    "cancel" => queued_only && position.is_none(),
+                                    "move" => {
+                                        !queued_only
+                                            && position.is_some_and(|n| {
+                                                n > 0
+                                                    && (n == 1
+                                                        || item["rank"]
+                                                            .as_i64()
+                                                            .is_some_and(|rank| rank.abs_diff(n) == 1))
+                                            })
+                                    }
+                                    _ => false,
+                                }
+                        })
+                } else {
+                    position.is_none()
+                        && queue_version.is_none()
+                        && router.active_views.iter().any(|view| {
+                            if view["projectKey"] != project_key
+                                || !zgs_core::router::direct_view_active_request(view)
+                                    .is_some_and(|a| a["requestId"] == request_id)
+                            {
+                                return false;
+                            }
+                            match ctrl_action.as_str() {
+                                "cancel" | "release" => true,
+                                "stop" => {
+                                    let primary = &view["resourceRecovery"]["primary"];
+                                    let Some(qualified) = primary["action"].as_str().filter(|x| !x.is_empty())
+                                    else {
+                                        return false;
+                                    };
+                                    action = qualified.into();
+                                    stop =
+                                        primary["nativeStop"].as_str().filter(|n| !n.is_empty()).map(String::from);
+                                    stop.is_some()
+                                }
+                                _ => false,
+                            }
+                        })
+                };
+                let fresh =
+                    router.observed_at.is_some_and(|ts| (0..=10).contains(&(Utc::now() - ts).num_seconds()));
                 (
-                    s.router.instance_id.clone(),
-                    !s.router.available || s.router.stale,
+                    router.instance_id.clone(),
+                    !router.available || router.stale || !valid || !fresh || v["instanceId"] != router.instance_id,
                     s.settings.locale.to_ascii_lowercase().starts_with("zh"),
+                    action,
+                    stop,
                 )
             };
             if stale || instance_id.is_empty() || project_key.is_empty() || request_id.is_empty() || ctrl_action.is_empty() {
@@ -2584,14 +3029,15 @@ pub fn handle_webview_message(
             rt.spawn(async move {
                 let client = RouterClient::default();
                 let res = client
-                    .send_control(
+                    .send_qualified_control(
                         &instance_id,
                         &project_key,
                         &request_id,
-                        &ctrl_action,
+                        &action,
                         queue_version.as_deref(),
                         position,
                         queued_only,
+                        native_stop.as_deref(),
                     )
                     .await;
                 if let Ok(mut s) = st2.write() {
@@ -2650,6 +3096,19 @@ pub fn handle_webview_message(
             {
                 let mut s = state.write().unwrap();
                 match key {
+                    "usageBoardCollapsedLedgers" | "usageProviderOrder" => {
+                        let values = val
+                            .as_array()?
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>();
+                        let values = zgs_core::settings::normalize_provider_list(&values);
+                        if key == "usageProviderOrder" {
+                            s.settings.usage_provider_order = values;
+                        } else {
+                            s.settings.usage_board_collapsed_ledgers = values;
+                        }
+                    }
                     "usageSelectedProvider" => {
                         if let Some(x) = val.as_str() {
                             s.settings.usage_selected_provider = x.to_string();
@@ -2672,6 +3131,7 @@ pub fn handle_webview_message(
                     }
                     "routerHistoryScope" => {
                         if let Some(x) = val.as_str() {
+                            s.reset_history_page();
                             s.settings.router_history_scope = x.to_string();
                             reload_router_hist = true;
                         }
@@ -2753,11 +3213,6 @@ pub fn handle_webview_message(
                     "openAtLogin" => {
                         if let Some(b) = val.as_bool() {
                             s.settings.open_at_login = b;
-                            if !s.paths.isolated_data_root {
-                                if let Ok(exe) = std::env::current_exe() {
-                                    apply_startup_registration(b, &exe);
-                                }
-                            }
                         }
                     }
                     "dockRingWindowMode" => {
@@ -2827,6 +3282,20 @@ mod tests {
     }
 
     #[test]
+    fn observed_capacity_updates_only_with_usage_and_resets_with_window() {
+        let mut sample = WindowSample::default();
+        sample.record("a".into(), 25., 0);
+        sample.record("a".into(), 25., 900);
+        assert_eq!(sample.capacity, None);
+        sample.record("a".into(), 30., 100);
+        assert_eq!(sample.capacity, Some(20000));
+        sample.record("a".into(), 30., 1000);
+        assert_eq!(sample.capacity, Some(20000));
+        sample.record("b".into(), 0., 0);
+        assert_eq!((sample.observed, sample.capacity), (0, None));
+    }
+
+    #[test]
     fn collapsed_dock_shows_only_in_use_accounts_and_folds_unused_into_overflow() {
         let tmp = std::env::temp_dir().join(format!("zgs-state-test-{}", uuid::Uuid::new_v4().simple()));
         let paths = AppPaths::for_data_dir(tmp.clone());
@@ -2853,6 +3322,7 @@ mod tests {
             test_card("grok.local", "grok", 50.0, "api", Some("h_grok")),
         ];
         s.activity = UsageActivitySnapshot {
+            home_selectors: Default::default(),
             provider_active: [
                 ("codex".into(), Some(true)),
                 ("antigravity".into(), Some(true)),
@@ -2938,6 +3408,7 @@ mod tests {
             project_name: None,
             title: None,
             codex_home: None,
+            instance_remaining_percent: None,
             started_at: now - chrono::Duration::seconds(30),
             observed_at: now,
             input_tokens: Some(1000),

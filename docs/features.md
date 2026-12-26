@@ -6,10 +6,14 @@
 - Bundled DeepSeek Harness balance Provider with local credential discovery, no duplicate API-key entry, and account-bound cached fallback.
 - Codex multi-account display ordered by plan and remaining quota.
 - Local Codex token and cache-hit summaries plus Today, Yesterday, and 30-day API-equivalent USD estimates without conversation-content retention.
-- Recent Codex conversations use a paged table backed by bounded local turn summaries: model, new input, output, cache hits, estimated cost, average output tokens/s and recorded first-token latency. Project, state and timing details are available on hover. Average speed includes reasoning, tools and waiting; it is not streaming decode speed. Local measurements refresh incrementally every five seconds without rescanning the lifetime ledger. Cold starts read a complete recent turn directly; long turns catch up progressively. Prompts and responses are never retained.
+- Hover over a platform to filter the native session list. Move into the list to browse that platform. The tray usage page also offers model filtering, provider ordering, collapsible ledgers and a 30-day calendar breakdown.
+- Local Codex history export covers the latest retained turn per session, including archived rollouts. Date filters use the local start date. The monitor keeps its own smaller working set.
+- The quota view distinguishes the platform total from observed activity on a bound local Codex account. Capacity estimates require usage and percentage changes in the same window.
+- All native hover lists support the wheel, thumb dragging and click pinning. When the taskbar is narrow, scroll expanded account rings in place.
+- Router merges Direct and Verify history before applying the page offset. Partial outages mark the display stale and disable controls.
 - Exact known-model pricing accounts for uncached input, cache reads, cache writes, output, and proven long-context requests. Unknown or unsupported pricing remains visible as unpriced or as a partial `≈$…+` lower bound.
 - Local CPU, memory, disk, and GPU metrics.
 - Start-at-login registration.
-- Reorderable, collapsible, independently resizable Mini areas.
-- Typed built-in and process Provider contracts with strict validation.
-- Current-user named-pipe API and a single-file NativeAOT CLI.
+- Reorderable Mini blocks with per-block collapse and width preferences. Account width limits the number of visible rings.
+- Built-in providers with individual switches.
+- Current-user named-pipe API and a native Rust CLI.

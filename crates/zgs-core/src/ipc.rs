@@ -82,6 +82,8 @@ pub struct UiBounds {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowInspection {
+    #[serde(flatten)]
+    pub diagnostics: std::collections::BTreeMap<String, serde_json::Value>,
     pub running: bool,
     pub process_id: u32,
     pub executable: Option<String>,

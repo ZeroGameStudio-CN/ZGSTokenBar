@@ -4,7 +4,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zgs_core::PRODUCT_VERSION;
 use zgs_core::ipc::{ApiRequestEnvelope, current_session_pipe_name, invoke_pipe};
-use zgs_core::ledger::estimate_usage_usd;
 use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::{
     list_cockpit_accounts, manage_codex_accounts, sync_cockpit_accounts,
@@ -155,14 +154,15 @@ fn cmd_help(as_json: bool) -> i32 {
         "plugin list|enable <id>|disable <id>",
         "mini status|collapse|expand|toggle [area-id]",
         "mini preview status|pin <rate|system|router|quota> [account]|hover <x> <y>|click <x> <y>|scroll <rows>|clear|unpin|hide",
-        "mini overflow status|expand|collapse",
+        "mini width <accounts|rate|system|router> <logical-px>",
+        "mini overflow status|expand|collapse|scroll <rows>",
         "mini tiers <codex|antigravity> [--set <tiers|all|none>]",
         "mini move <dock-block-id> [before-dock-block-id]",
         "window inspect",
         "router show|hide|verify|history|details|projects|project <key|all>",
         "codex-accounts list|preview|sync|import|remove|quota|tiers|open (see codex-accounts help)",
         "cockpit-accounts sync|list [--platform <id>] [--offset <n>]",
-        "codex-usage export --output <new.csv> | summary",
+        "codex-usage export --output <new.csv> [--range retained|today|1d|7d|30d|all] [--sort recent|date|tokens|name|state|started|input|output|cache|cache-hit|cost|speed|first] [--ascending] [--model <model>] [--project <name>] [--search <text>] | summary",
         "version",
         "help",
     ];
@@ -238,27 +238,55 @@ async fn cmd_app(args: &[String], opts: &CliOpts) -> i32 {
                 return emit_ok(opts.json, "app status", res, msg.as_deref());
             }
             let paths = AppPaths::resolve();
-            let exe = find_running_app_pid();
-            let (running, pid, exe_path) = match exe {
-                Some((p, path)) => (true, Some(p), Some(path)),
-                None => (false, None, None),
-            };
-            let bid = exe_path.as_deref().and_then(file_sha256);
             emit_ok(
                 opts.json,
                 "app status",
-                json!({
-                    "running": running,
-                    "pid": pid,
-                    "executable": exe_path,
-                    "apiAvailable": false,
-                    "dataDirectory": paths.data_dir,
-                    "buildId": bid,
-                }),
-                Some(if running { "ZGSTokenBar is running." } else { "ZGSTokenBar is not running." }),
+                json!({"running":false,"pid":null,"executable":null,
+                "apiAvailable":false,"dataDirectory":paths.data_dir,"buildId":null}),
+                Some("No responding instance for this data root."),
             )
         }
-        "settings" => unary("app settings", "app.openSettings", None, opts).await,
+        "settings" => {
+            if args.len() != 1 {
+                return emit_err(opts.json, "app settings", "invalid_arguments", "Use app settings.", false, 2);
+            }
+            let resp = invoke_desktop("app.openSettings", None, opts).await;
+            if !resp.ok
+                && resp.error.as_ref().is_some_and(|e| e.code == "app_not_running")
+                && !AppPaths::resolve().isolated_data_root
+            {
+                if let Ok(exe) = std::env::current_exe() {
+                    let app = exe.with_file_name("ZGSTokenBar.exe");
+                    if app.is_file()
+                        && std::process::Command::new(&app)
+                            .arg("--settings")
+                            .stdin(std::process::Stdio::null())
+                            .spawn()
+                            .is_ok()
+                    {
+                        for _ in 0..30 {
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                            let check = invoke_desktop("window.inspect", None, opts).await;
+                            if check.result.is_some_and(|v| v["settingsVisible"] == true) {
+                                return emit_ok(
+                                    opts.json,
+                                    "app settings",
+                                    json!({"launched":true,"settingsVisible":true}),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if resp.ok {
+                return emit_ok(opts.json, "app settings", resp.result.unwrap_or_else(|| json!({})), None);
+            }
+            let Some(e) = resp.error else {
+                return emit_err(opts.json, "app settings", "invalid_response", "Missing response.", false, 3);
+            };
+            emit_err(opts.json, "app settings", &e.code, &e.message, true, 3)
+        }
         "refresh" => unary("app refresh", "app.requestRefresh", Some(json!({"reloadSettings": false})), opts).await,
         "quit" => unary("app quit", "app.requestExit", None, opts).await,
         _ => emit_err(opts.json, &format!("app {sub}"), "unknown_command", "Unknown app subcommand.", false, 2),
@@ -440,14 +468,6 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
                     return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
                 };
                 settings.open_at_login = b;
-                if !paths.isolated_data_root {
-                    if let Ok(cli_exe) = std::env::current_exe() {
-                        let app_exe = cli_exe.with_file_name("ZGSTokenBar.exe");
-                        if app_exe.is_file() {
-                            apply_startup_registration(b, &app_exe);
-                        }
-                    }
-                }
                 mutated = true;
             }
             "--alerts" => {
@@ -481,6 +501,16 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
     if mutated {
         if let Err(e) = settings.save(&paths) {
             return emit_err(opts.json, "config prefs", "settings_unavailable", &e.to_string(), false, 4);
+        }
+        if args.iter().any(|s| s == "--open-at-login") {
+            if !paths.isolated_data_root {
+                if let Ok(cli_exe) = std::env::current_exe() {
+                    let app_exe = cli_exe.with_file_name("ZGSTokenBar.exe");
+                    if app_exe.is_file() {
+                        apply_startup_registration(settings.open_at_login, &app_exe);
+                    }
+                }
+            }
         }
         if opts.profile == "desktop" {
             let sync = invoke_desktop("app.requestRefresh", Some(json!({"reloadSettings": true})), opts).await;
@@ -549,6 +579,38 @@ async fn cmd_mini(args: &[String], opts: &CliOpts) -> i32 {
     if sub == "tiers" {
         return cmd_mini_tiers(&args[1..], opts).await;
     }
+    if sub == "width" || (args.len() > 1 && matches!(sub.as_str(), "collapse" | "expand" | "toggle")) {
+        let fail = |e: &str| emit_err(opts.json, "mini", "invalid_arguments", e, false, 2);
+        let Some(id) = args.get(1).and_then(|k| zgs_core::settings::normalize_dock_block_id(k)) else {
+            return fail("Unknown Mini area.");
+        };
+        let params = match (sub.as_str(), args.len()) {
+            ("width", 3) => json!({"areaId":id,"width":args[2].parse::<i64>().ok()}),
+            ("collapse" | "expand" | "toggle", 2) => {
+                json!({"areaId":id,"toggle":sub=="toggle","collapsed":sub=="collapse"})
+            }
+            _ => return fail("Use mini width <area-id> <logical-px> or mini collapse|expand|toggle <area-id>."),
+        };
+        if let Err(e) = AppSettings::default().set_mini_area(&params) {
+            return fail(e);
+        }
+        if opts.profile == "headless" {
+            let paths = AppPaths::resolve();
+            let mut draft = match AppSettings::load_checked(&paths) {
+                Ok(s) => s,
+                Err(e) => return emit_err(opts.json, "mini", "settings_unavailable", &e.to_string(), false, 4),
+            };
+            let res = match draft.set_mini_area(&params) {
+                Ok(v) => v,
+                Err(e) => return fail(e),
+            };
+            if let Err(e) = draft.save(&paths) {
+                return emit_err(opts.json, "mini", "settings_unavailable", &e.to_string(), false, 4);
+            }
+            return emit_ok(opts.json, &format!("mini {sub}"), res, None);
+        }
+        return unary(&format!("mini {sub}"), "ui.mini.setArea", Some(params), opts).await;
+    }
     if opts.profile == "headless" {
         return emit_err(opts.json, "mini", "command_requires_desktop", "Mini commands require desktop profile.", false, 4);
     }
@@ -571,6 +633,17 @@ async fn cmd_mini(args: &[String], opts: &CliOpts) -> i32 {
         }
         "overflow" => {
             let mode = args.get(1).map(|s| s.as_str()).unwrap_or("status");
+            if mode == "scroll" && args.len() == 3 {
+                if let Ok(rows) = args[2].parse::<i32>() {
+                    return unary(
+                        "mini overflow scroll",
+                        "ui.dock.accountDisplay",
+                        Some(json!({"scrollRows":rows})),
+                        opts,
+                    )
+                    .await;
+                }
+            }
             if args.len() > 2 || !matches!(mode, "status" | "expand" | "collapse") {
                 return emit_err(opts.json, "mini overflow", "invalid_arguments", "Use mini overflow status|expand|collapse.", false, 2);
             }
@@ -892,7 +965,11 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
         let mut ledger = zgs_core::ledger::UnifiedTokenLedger::new(paths.clone());
         let summary = ledger.load_snapshot();
         let mut scanner = zgs_core::scanner::UnifiedConversationScanner::new();
-        let scan = scanner.refresh(&paths, chrono::Utc::now());
+        let scan = scanner.refresh_enabled(
+            &paths,
+            chrono::Utc::now(),
+            AppSettings::load_or_default(&paths).0.usage_sources(),
+        );
         return emit_ok(
             opts.json,
             "codex-usage summary",
@@ -922,6 +999,19 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
     let mut ascending = false;
     let mut i = 1;
     while i < args.len() {
+        let key = args[i].as_str();
+        if args[1..i].iter().any(|a| a == key)
+            || (key != "--ascending" && args.get(i + 1).is_none_or(|v| v.trim().is_empty() || v.starts_with("--")))
+        {
+            return emit_err(
+                opts.json,
+                "codex-usage export",
+                "invalid_arguments",
+                "Missing or repeated export option.",
+                false,
+                2,
+            );
+        }
         match args[i].as_str() {
             "--output" => {
                 i += 1;
@@ -971,120 +1061,34 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
             2,
         );
     }
+    let Some(query) = zgs_core::history::Query::new(&range, &sort_by, ascending, model_f, project_f, search_f)
+    else {
+        return emit_err(
+            opts.json,
+            "codex-usage export",
+            "invalid_arguments",
+            "Unknown export range or sort column.",
+            false,
+            2,
+        );
+    };
     let paths = AppPaths::resolve();
     let now = chrono::Utc::now();
-    let mut scanner = zgs_core::scanner::UnifiedConversationScanner::new();
-    let snap = scanner.refresh(&paths, now);
-    let cutoff = match range.as_str() {
-        "today" | "1d" => Some(now - chrono::Duration::days(1)),
-        "week" | "7d" => Some(now - chrono::Duration::days(7)),
-        "30d" | "month" => Some(now - chrono::Duration::days(30)),
-        _ => None,
-    };
-    let mut rows: Vec<_> = snap
-        .turns
-        .into_iter()
-        .filter(|t| {
-            if let Some(c) = cutoff {
-                if t.observed_at < c {
-                    return false;
-                }
-            }
-            if let Some(mf) = &model_f {
-                if !t.model.as_deref().unwrap_or("").to_ascii_lowercase().contains(mf) {
-                    return false;
-                }
-            }
-            if let Some(pf) = &project_f {
-                if !t.project_name.as_deref().unwrap_or("").to_ascii_lowercase().contains(pf) {
-                    return false;
-                }
-            }
-            if let Some(sf) = &search_f {
-                let hay = format!(
-                    "{} {} {} {}",
-                    t.title.as_deref().unwrap_or(""),
-                    t.model.as_deref().unwrap_or(""),
-                    t.project_name.as_deref().unwrap_or(""),
-                    t.session_id
-                )
-                .to_ascii_lowercase();
-                if !hay.contains(sf) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        let ord = match sort_by.as_str() {
-            "tokens" => (a.input_tokens.unwrap_or(0) + a.output_tokens)
-                .cmp(&(b.input_tokens.unwrap_or(0) + b.output_tokens)),
-            "speed" => a
-                .last_response_tok_s
-                .unwrap_or(0.0)
-                .total_cmp(&b.last_response_tok_s.unwrap_or(0.0)),
-            _ => a.observed_at.cmp(&b.observed_at),
-        };
-        if ascending { ord } else { ord.reverse() }
-    });
-
-    // RFC-4180 escaping + spreadsheet formula injection neutralization
-    let csv_esc = |raw: &str| -> String {
-        let safe = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
-            format!("'{raw}")
-        } else {
-            raw.to_string()
-        };
-        if safe.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", safe.replace('"', "\"\""))
-        } else {
-            safe
-        }
-    };
-    let mut csv = String::from("\u{FEFF}provider,session_id,turn_id,project,model,started_at,observed_at,input_tokens,cached_input_tokens,output_tokens,cache_hit_pct,estimated_usd,elapsed_s,last_llm_tok_s,turn_avg_tok_s,phase\n");
-    for t in &rows {
-        let inp = t.input_tokens.unwrap_or(0);
-        let cached = t.cached_input_tokens.unwrap_or(0);
-        let est_usd = estimate_usage_usd(
-            t.model.as_deref(),
-            "standard",
-            inp > 272_000,
-            inp,
-            cached,
-            0,
-            t.output_tokens,
-            None,
-        );
-        csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{}\n",
-            csv_esc(&t.provider_id),
-            csv_esc(&t.session_id),
-            csv_esc(&t.turn_id),
-            csv_esc(t.project_name.as_deref().unwrap_or("")),
-            csv_esc(t.model.as_deref().unwrap_or("")),
-            t.started_at.to_rfc3339(),
-            t.observed_at.to_rfc3339(),
-            inp,
-            cached,
-            t.output_tokens,
-            t.cache_hit_percent.map(|v| format!("{v:.1}")).unwrap_or_default(),
-            est_usd.map(|v| format!("{v:.4}")).unwrap_or_default(),
-            t.elapsed_seconds,
-            t.last_response_tok_s.map(|v| format!("{v:.2}")).unwrap_or_default(),
-            t.turn_avg_tok_s.map(|v| format!("{v:.2}")).unwrap_or_default(),
-            csv_esc(&t.phase),
-        ));
-    }
+    let result = query.export(zgs_core::scanner::UnifiedConversationScanner::codex_history(&paths, now), now);
     if let Err(e) = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&out_path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, csv.as_bytes()))
+        .and_then(|mut f| std::io::Write::write_all(&mut f, result.csv.as_bytes()))
     {
         return emit_err(opts.json, "codex-usage export", "io_error", &e.to_string(), false, 4);
     }
-    emit_ok(opts.json, "codex-usage export", json!({"output": out_path, "rows": rows.len()}), None)
+    emit_ok(
+        opts.json,
+        "codex-usage export",
+        json!({"output": out_path, "rows": result.rows,"scope":"codex","range":range,"sort":sort_by,"retention":"latest-turn-per-session","unpricedRows":result.unpriced}),
+        None,
+    )
 }
 
 fn file_sha256(path: &str) -> Option<String> {
@@ -1110,38 +1114,5 @@ fn process_executable(pid: u32) -> Option<String> {
         } else {
             None
         }
-    }
-}
-
-fn find_running_app_pid() -> Option<(u32, String)> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    };
-
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut found = None;
-        if Process32FirstW(snap, &mut entry).is_ok() {
-            loop {
-                let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-                if name.eq_ignore_ascii_case("ZGSTokenBar.exe") {
-                    if let Some(p) = process_executable(entry.th32ProcessID) {
-                        found = Some((entry.th32ProcessID, p));
-                        break;
-                    }
-                }
-                if Process32NextW(snap, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-        found
     }
 }

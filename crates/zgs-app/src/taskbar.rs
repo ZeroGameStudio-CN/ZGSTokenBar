@@ -1,4 +1,5 @@
 use std::time::Instant;
+pub(crate) mod legacy;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{

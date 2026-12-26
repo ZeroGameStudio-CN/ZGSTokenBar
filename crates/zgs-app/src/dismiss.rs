@@ -1,6 +1,8 @@
 //! Non-activating previews cannot rely on WM_ACTIVATE. Listen for button
 //! presses only while the preview is visible. Never capture, suppress or replay
-//! another window's input. Movement, wheel and button-up packets are ignored.
+//! another window's input. Movement and button-up packets are ignored.
+//! When Windows routes wheel events only to the foreground window, the visible
+//! preview accepts the local wheel delta only if the cursor hits the preview.
 use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRegisteredRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -52,7 +54,14 @@ fn is_press(flags: u32) -> bool {
     flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN) != 0
 }
 
-pub fn press_position(param: LPARAM) -> Option<POINT> {
+pub enum PreviewInput {
+    Press(POINT),
+    Wheel(POINT, i16),
+}
+pub fn preview_input(param: LPARAM) -> Option<PreviewInput> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MOUSEWHEEL_ROUTING_FOCUS, RI_MOUSE_WHEEL, SPI_GETMOUSEWHEELROUTING, SystemParametersInfoW,
+    };
     let mut input = RAWINPUT::default();
     let mut len = size_of::<RAWINPUT>() as u32;
     unsafe {
@@ -63,14 +72,23 @@ pub fn press_position(param: LPARAM) -> Option<POINT> {
             &mut len,
             size_of::<RAWINPUTHEADER>() as u32,
         );
-        if read == u32::MAX
-            || input.header.dwType != RIM_TYPEMOUSE.0
-            || !is_press(input.data.mouse.Anonymous.Anonymous.usButtonFlags as u32)
-        {
+        if read == u32::MAX || input.header.dwType != RIM_TYPEMOUSE.0 {
+            return None;
+        }
+        let buttons = input.data.mouse.Anonymous.Anonymous;
+        let flags = buttons.usButtonFlags as u32;
+        if !is_press(flags) && flags & RI_MOUSE_WHEEL == 0 {
             return None;
         }
         let pos = GetMessagePos();
-        Some(POINT { x: pos as i16 as i32, y: (pos >> 16) as i16 as i32 })
+        let point = POINT { x: pos as i16 as i32, y: (pos >> 16) as i16 as i32 };
+        if is_press(flags) {
+            return Some(PreviewInput::Press(point));
+        }
+        let mut routing = 0u32;
+        SystemParametersInfoW(SPI_GETMOUSEWHEELROUTING, 0, Some((&raw mut routing).cast()), Default::default())
+            .ok()?;
+        (routing == MOUSEWHEEL_ROUTING_FOCUS).then_some(PreviewInput::Wheel(point, buttons.usButtonData as i16))
     }
 }
 

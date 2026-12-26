@@ -562,3 +562,24 @@ body.light .sess-row:hover { background: rgba(15,23,42,0.03); }
   .search-inline { width: 98px; min-width: 68px; }
   .modal, .modal.modal-sm { overflow-y: auto; max-height: 92%; }
 }
+
+/* Scrollers own their viewport. Keep the rows at their natural height. */
+.sess-list > *, .proc-list > * { flex-shrink: 0; }
+#u-top-procs { max-height: 132px; overflow-y: auto; scrollbar-gutter: stable; }
+#u-scope-pills { overflow-x: auto; min-width: 0; }
+#u-scope-pills > * { flex-shrink: 0; }
+#u-model-table .selected-model { background: var(--tray); color: var(--accent); }
+#r-history-card .card-head { flex-wrap: wrap; }
+#r-history-card .row-sm { flex-wrap: wrap; max-width: 100%; }
+#r-scroll .card, .view-bar { overflow-x: auto; }
+.modal { overflow: auto; }
+.agent-r [hidden] { display: none; }
+#r-scroll .actions { display: flex; flex-wrap: wrap; gap: 3px; }
+@media (max-width: 520px) {
+  .body-grid { grid-template-columns: minmax(0, 1fr); overflow-y: auto; }
+  .body-grid > .col { overflow: visible; }
+  .sessions-card { min-height: 230px; }
+  .body-grid .card { flex-shrink: 0; }
+  .mini-table-wrap { flex: auto; }
+  .top-meta { display: none; }
+}

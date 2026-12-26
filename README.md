@@ -5,12 +5,12 @@ ZGSTokenBar is an open-source, local-first Windows taskbar companion written in 
 
 ## Highlights
 
-- **Ultra-light native Rust footprint**: ~2 MB self-contained GUI binary + ~1.5 MB CLI binary, Direct2D hardware-accelerated taskbar dock, and lazy WebView2 panel reclamation after 60 seconds of idle hide (~10 MB idle RAM).
-- **Accurate sliding-window `tok/s` engine**:
-  - True 30-second time-overlap throughput (`Σ(tokens × overlap / duration) / 30s`) where per-provider and per-session contributions strictly sum to the global total (eliminating 2×–4× non-overlapping rate inflation).
+- **Native taskbar and hover cards** use Direct2D. The WebView2 management panel loads on demand. Hover for details, click to pin, and click outside to dismiss. Scroll sessions, process groups, quota windows and Router jobs in either state.
+- **Live output** uses a 30-second sliding window.
+  - Each completed response contributes in proportion to its overlap with the window. The total includes separate measured and estimated contributions.
   - Separates per-session **Last-LLM decode speed** (excluding tool execution time via Codex `token_usage_record` and Grok `apiDurationMs`) from **30s window contribution** and **whole-turn average**.
-  - Live 60-second 1-second-resolution sparkline, 120s reasoning-model phase grace, incremental AGY transcript parsing (no 256 KiB tail truncation), and Claude out-of-order queue-event filtering.
-- **Full data compatibility**: Reads and updates `%APPDATA%\ZGSTokenBar` (`settings.json` v2, `codex-token-usage-index.json` schema 9 with `historicalBaselineTokens`, `provider-token-ledger-v1.json` schema 2, `quota-cache.json`, `codex-imports.v1.dpapi`, `cockpit-accounts.json`, and `network-traffic-history.json`) without migration or data loss.
+  - The estimate stays at full confidence for 120 seconds of silence and fades to zero by 180 seconds. A 240-second history supports the 60-point chart.
+- **Local data** uses `%APPDATA%\ZGSTokenBar` (`settings.json` v2, `codex-token-usage-index.json` schema 9 with `historicalBaselineTokens`, `provider-token-ledger-v1.json` schema 2, `quota-cache.json`, `codex-imports.v1.dpapi`, `cockpit-accounts.json`, and `network-traffic-history.json`).
 - **Multi-provider quota & account sync**: Built-in Codex (OAuth, interactive bridge, DPAPI vault, Cockpit), Claude, Antigravity (local + Cockpit), Grok, and DeepSeek balance monitoring with tier filtering (`free`, `plus`, `pro`, `ultra`, `other`) and `previousReset` tracking.
 - **Router v5 Live Board**: Direct Core + Verify Router v5 client (`http://127.0.0.1:18761`) with online verification slots, queues, searchable terminal history, and raw JSON detail modal.
 - **Local Named Pipe IPC & native CLI**: Session-scoped named pipe (`\\.\pipe\ZGSTokenBar.v1.s<sid>`, remote clients rejected) and `ZGSTokenBar.Cli.exe` with `--json` readback.

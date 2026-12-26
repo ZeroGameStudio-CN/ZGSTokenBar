@@ -31,6 +31,8 @@ const RUNNING_STALE_SECONDS: i64 = crate::rate::ACTIVE_PHASE_GRACE_SECONDS;
 /// line stays discarded until its newline, including across polling ticks.
 #[derive(Default)]
 struct JsonlCursor {
+    modified: Option<std::time::SystemTime>,
+    full_history: bool,
     offset: u64,
     partial: Vec<u8>,
     discarding: bool,
@@ -45,7 +47,7 @@ impl JsonlCursor {
     }
 
     fn read(&mut self, mut file: File, len: u64, mut line: impl FnMut(&[u8])) -> u64 {
-        if self.offset == 0 && len > BOOTSTRAP_TAIL_BYTES {
+        if !self.full_history && self.offset == 0 && len > BOOTSTRAP_TAIL_BYTES {
             let start = len - BOOTSTRAP_TAIL_BYTES;
             let mut prev = [0u8];
             if file.seek(SeekFrom::Start(start - 1)).is_err() || file.read_exact(&mut prev).is_err() {
@@ -89,7 +91,7 @@ impl JsonlCursor {
     }
 }
 
-fn non_empty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn non_empty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -296,6 +298,8 @@ pub struct ConversationTurn {
     pub project_name: Option<String>,
     pub title: Option<String>,
     pub codex_home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_remaining_percent: Option<f64>,
     pub started_at: DateTime<Utc>,
     pub observed_at: DateTime<Utc>,
     pub input_tokens: Option<i64>,
@@ -407,6 +411,7 @@ fn record_sample(
 /// Unified, bounded, incremental session log scanner for Codex, AGY, Claude Code, and Grok.
 /// Reads each active log incrementally from its byte offset (zero full-file rescans, tiny memory).
 pub struct UnifiedConversationScanner {
+    enabled: [bool; 4],
     codex: HashMap<PathBuf, CodexFileState>,
     agy: HashMap<PathBuf, AgyFileState>,
     claude: HashMap<PathBuf, ClaudeFileState>,
@@ -431,6 +436,7 @@ impl Default for UnifiedConversationScanner {
 impl UnifiedConversationScanner {
     pub fn new() -> Self {
         Self {
+            enabled: [true; 4],
             codex: HashMap::new(),
             agy: HashMap::new(),
             claude: HashMap::new(),
@@ -445,16 +451,55 @@ impl UnifiedConversationScanner {
         }
     }
 
+    /// Latest retained turn per Codex session. Stream files one at a time so
+    /// the live monitor's file count, age and tail limits never truncate exports.
+    pub fn codex_history(paths: &AppPaths, now: DateTime<Utc>) -> Vec<ConversationTurn> {
+        let mut sessions = std::collections::BTreeMap::new();
+        for home in paths.discover_codex_homes() {
+            for folder in ["sessions", "archived_sessions"] {
+                collect_recent_jsonl(&home.join(folder), DateTime::<Utc>::MIN_UTC, None, 4, &mut |p, _, len| {
+                    let id = codex_session_id(&p);
+                    if sessions.get(&id).is_none_or(|(_, _, size)| len > *size) {
+                        sessions.insert(id, (home.clone(), p.to_owned(), len));
+                    }
+                });
+            }
+        }
+        sessions
+            .into_iter()
+            .filter_map(|(id, (home, file, _))| {
+                let mut st = CodexFileState::new(id, home, "Codex".into());
+                st.cursor.full_history = true;
+                st.poll_file(&file, now);
+                st.to_turn(now)
+            })
+            .collect()
+    }
+
     pub fn refresh(&mut self, paths: &AppPaths, now: DateTime<Utc>) -> ScanSnapshot {
+        self.refresh_enabled(paths, now, [true; 4])
+    }
+
+    pub fn refresh_enabled(&mut self, paths: &AppPaths, now: DateTime<Utc>, enabled: [bool; 4]) -> ScanSnapshot {
         let mut turns = Vec::new();
         let mut samples = RateInputs::default();
         let mut live_sessions = Vec::new();
-
-        self.scan_codex(paths, now, &mut turns, &mut samples, &mut live_sessions);
-        self.scan_agy(paths, now, &mut turns, &mut samples, &mut live_sessions);
-        self.scan_claude(paths, now, &mut turns, &mut samples, &mut live_sessions);
-        self.scan_grok(paths, now, &mut turns, &mut samples, &mut live_sessions);
-
+        if self.enabled != enabled {
+            *self = Self::new();
+            self.enabled = enabled;
+        }
+        if enabled[0] {
+            self.scan_codex(paths, now, &mut turns, &mut samples, &mut live_sessions);
+        }
+        if enabled[1] {
+            self.scan_agy(paths, now, &mut turns, &mut samples, &mut live_sessions);
+        }
+        if enabled[2] {
+            self.scan_claude(paths, now, &mut turns, &mut samples, &mut live_sessions);
+        }
+        if enabled[3] {
+            self.scan_grok(paths, now, &mut turns, &mut samples, &mut live_sessions);
+        }
         let mut live_rate = compute_rate_with_history(&samples.samples, &live_sessions, &samples.folded, now);
 
         // Keep reported `latest_response_at` monotonic within the active 30s window even across
@@ -1034,10 +1079,12 @@ impl CodexFileState {
 
     fn poll_file(&mut self, path: &Path, now: DateTime<Utc>) -> u64 {
         let Some((mut file, len)) = JsonlCursor::open(path) else { return 0 };
-        if len < self.cursor.offset {
+        let stamp = file.metadata().and_then(|m| m.modified()).ok();
+        if len < self.cursor.offset || (len == self.cursor.offset && self.cursor.modified != stamp) {
             self.reset_state();
         }
-        if self.cursor.offset == 0 && len > BOOTSTRAP_TAIL_BYTES {
+        self.cursor.modified = stamp;
+        if !self.cursor.full_history && self.cursor.offset == 0 && len > BOOTSTRAP_TAIL_BYTES {
             // Read head 16 KiB for session_meta cwd/title before jumping to tail.
             let _ = file.seek(SeekFrom::Start(0));
             let mut head = vec![0u8; 16384];
@@ -1701,6 +1748,7 @@ impl CodexFileState {
             service_tier: self.service_tier.clone(),
             project_name: self.project_name.clone(),
             title: self.title.clone(),
+            instance_remaining_percent: None,
             codex_home: Some(self.codex_home.to_string_lossy().to_string()),
             started_at: started,
             observed_at: observed,
@@ -1826,12 +1874,14 @@ impl AgyFileState {
 
     fn poll_file(&mut self, path: &Path, now: DateTime<Utc>) -> u64 {
         let Some((mut file, len)) = JsonlCursor::open(path) else { return 0 };
-        if len < self.cursor.offset {
+        let stamp = file.metadata().and_then(|m| m.modified()).ok();
+        if len < self.cursor.offset || (len == self.cursor.offset && self.cursor.modified != stamp) {
             self.reset_state();
         }
+        self.cursor.modified = stamp;
         let file_mtime =
             file.metadata().and_then(|m| m.modified()).map(DateTime::<Utc>::from).unwrap_or(now).min(now);
-        if self.cursor.offset == 0 && len > BOOTSTRAP_TAIL_BYTES {
+        if !self.cursor.full_history && self.cursor.offset == 0 && len > BOOTSTRAP_TAIL_BYTES {
             let _ = file.seek(SeekFrom::Start(0));
             // Read head 16 KiB for initial USER_INPUT title (stripping any UTF-8 BOM).
             let mut head = vec![0u8; 16384];
@@ -2216,6 +2266,7 @@ impl AgyFileState {
             service_tier: None,
             project_name: None,
             title: self.title.clone(),
+            instance_remaining_percent: None,
             codex_home: None,
             started_at: start,
             observed_at: obs,
@@ -2330,9 +2381,11 @@ impl ClaudeFileState {
 
     fn poll_file(&mut self, path: &Path, now: DateTime<Utc>) -> u64 {
         let Some((file, len)) = JsonlCursor::open(path) else { return 0 };
-        if len < self.cursor.offset {
+        let stamp = file.metadata().and_then(|m| m.modified()).ok();
+        if len < self.cursor.offset || (len == self.cursor.offset && self.cursor.modified != stamp) {
             self.reset_state();
         }
+        self.cursor.modified = stamp;
         let mut cursor = std::mem::take(&mut self.cursor);
         let scanned = cursor.read(file, len, |line| self.process_line(line, now));
         self.cursor = cursor;
@@ -2414,9 +2467,7 @@ impl ClaudeFileState {
             let Some(msg) = root.get("message") else { return };
             let key = self.message_key(non_empty_str(msg, "id"), non_empty_str(&root, "requestId"));
             let usage = msg.get("usage").unwrap_or(&Value::Null);
-            let counters =
-                ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"]
-                    .map(|name| json_i64(usage, name).unwrap_or(0));
+            let counters = claude_usage(usage);
 
             if !self.messages.contains_key(&key) {
                 // Usage and duration have different retention budgets. A folded
@@ -2635,6 +2686,7 @@ impl ClaudeFileState {
             service_tier: None,
             project_name: self.project_name.clone(),
             title: self.title.clone(),
+            instance_remaining_percent: None,
             codex_home: None,
             started_at: start,
             observed_at: obs,
@@ -2988,6 +3040,7 @@ fn parse_grok_dir(
         service_tier: None,
         project_name: project,
         title,
+        instance_remaining_percent: None,
         codex_home: None,
         started_at: start,
         observed_at: obs,
@@ -3126,6 +3179,11 @@ pub(crate) fn parse_ts(val: Option<&Value>) -> Option<DateTime<Utc>> {
     None
 }
 
+pub(crate) fn claude_usage(usage: &Value) -> [i64; 4] {
+    ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"]
+        .map(|n| json_i64(usage, n).unwrap_or(0).max(0))
+}
+
 pub(crate) fn json_i64(obj: &Value, key: &str) -> Option<i64> {
     obj.get(key)
         .and_then(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u.min(i64::MAX as u64) as i64)))
@@ -3138,7 +3196,10 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn codex_session_id(path: &Path) -> String {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    if stem.len() >= 36 && uuid::Uuid::parse_str(&stem[stem.len() - 36..]).is_ok() {
+    if stem
+        .get(stem.len().saturating_sub(36)..)
+        .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+    {
         return stem[stem.len() - 36..].to_string();
     }
     sha256_hex(path.to_string_lossy().as_bytes())[..16].to_string()
@@ -3216,1905 +3277,4 @@ fn is_claude_tool_result(root: &Value) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rate::compute_live_rate;
-    use serde_json::json;
-
-    #[test]
-    fn codex_token_usage_record_excludes_tool_time_and_fixes_phase() {
-        let now = DateTime::parse_from_rfc3339("2026-12-25T05:37:30Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("s1".into(), PathBuf::from("."), "Codex".into());
-        let lines = [
-            r#"{"timestamp":"2026-12-25T05:37:10.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#,
-            r#"{"timestamp":"2026-12-25T05:37:15.000Z","type":"response_item","payload":{"type":"custom_tool_call"}}"#,
-            r#"{"timestamp":"2026-12-25T05:37:15.000Z","type":"token_usage_record","payload":{"model":"gpt-6.3-astra","usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":500,"total_tokens":1500}}}"#,
-        ];
-        for l in lines {
-            st.process_line(l.as_bytes(), now);
-        }
-        // Right after token_usage_record: LLM took 5.0s for 500 tok = 100.0 tok/s, and phase is NOW "tools"!
-        assert_eq!(st.phase, "tools");
-        assert_eq!(st.samples.len(), 1);
-        assert!((st.samples[0].avg_tok_per_sec() - 100.0).abs() < 0.1);
-
-        // 10 seconds later, tool finishes -> custom_tool_call_output + token_count arrives!
-        st.process_line(
-            br#"{"timestamp":"2026-12-25T05:37:25.000Z","type":"response_item","payload":{"type":"custom_tool_call_output"}}"#,
-            now,
-        );
-        st.process_line(
-            br#"{"timestamp":"2026-12-25T05:37:25.010Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":500,"total_tokens":1500},"last_token_usage":{"output_tokens":500}}}}"#,
-            now,
-        );
-        // Must NOT overwrite sample with 15s (33 tok/s), and phase is NOW "generating" for next LLM call!
-        assert_eq!(st.samples.len(), 1);
-        assert!((st.samples[0].avg_tok_per_sec() - 100.0).abs() < 0.1);
-        assert_eq!(st.phase, "generating");
-    }
-
-    #[test]
-    fn codex_mid_call_bootstrap_uses_reasoning_started_at_ms_and_dedups_response_id() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T03:01:35Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("s2".into(), PathBuf::from("."), "Codex".into());
-        // Cold bootstrap mid-call: no prior task_started/token_count, only Reasoning item_completed + token_usage_record.
-        // Reasoning started_at_ms = 2026-12-26T03:01:24.421Z (1798254084421), token_usage_record at 03:01:29.421Z -> 5.0s!
-        let lines = [
-            r#"{"timestamp":"2026-12-26T03:01:28.934Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":1798254084421,"completed_at_ms":1798254088934}}"#,
-            r#"{"timestamp":"2026-12-26T03:01:28.935Z","type":"response_item","payload":{"type":"reasoning"}}"#,
-            r#"{"timestamp":"2026-12-26T03:01:29.421Z","type":"token_usage_record","payload":{"response_id":"r2","model":"gpt-6.3-astra","usage":{"output_tokens":250}}}"#,
-            // Duplicate record with same response_id must deduplicate instead of double-counting!
-            r#"{"timestamp":"2026-12-26T03:01:29.422Z","type":"token_usage_record","payload":{"response_id":"r2","model":"gpt-6.3-astra","usage":{"output_tokens":250}}}"#,
-        ];
-        for l in lines {
-            st.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st.samples.len(), 1);
-        let dur = st.samples[0].duration_secs();
-        assert!((dur - 5.0).abs() < 0.05, "expected ~5.0s, got {dur}");
-        assert!((st.samples[0].avg_tok_per_sec() - 50.0).abs() < 0.5);
-    }
-
-    #[test]
-    fn claude_multi_block_assistant_message_is_not_double_counted() {
-        let now = DateTime::parse_from_rfc3339("2026-08-07T16:28:30Z").unwrap().with_timezone(&Utc);
-        let mut st = ClaudeFileState::new("c1".into());
-        let lines = [
-            r#"{"timestamp":"2026-08-07T16:28:00.260Z","type":"user","message":{"content":"hello"}}"#,
-            r#"{"timestamp":"2026-08-07T16:28:16.567Z","type":"assistant","message":{"id":"msg_011C","model":"claude-opus","stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":1024}}}"#,
-            r#"{"timestamp":"2026-08-07T16:28:23.288Z","type":"assistant","message":{"id":"msg_011C","model":"claude-opus","stop_reason":"end_turn","usage":{"input_tokens":100,"output_tokens":1024}}}"#,
-        ];
-        for l in lines {
-            st.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st.samples.len(), 1);
-        assert_eq!(st.samples[0].output_tokens, 1024);
-        assert_eq!(st.samples[0].sample_key.as_deref(), Some("msg_011C"));
-        let rate = compute_live_rate(&st.samples, &[], now);
-        // Must count 1024 tokens once in 30s window (~34.13 tok/s), NOT 2048!
-        assert!((rate.total_tok_s.unwrap() - 1024.0 / 30.0).abs() < 0.2);
-    }
-
-    #[test]
-    fn agy_live_non_tool_response_is_preserved_and_observed_at_advances() {
-        let t0 = DateTime::parse_from_rfc3339("2026-12-26T03:00:00Z").unwrap().with_timezone(&Utc);
-        let t1 = t0 + Duration::seconds(10);
-        let t2 = t0 + Duration::seconds(12);
-        let mut st = AgyFileState::new("agy-1".into());
-        st.process_line(
-            br#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T03:00:00Z","model":"gemini-4-neon","output_tokens":600,"tool_calls":[]}"#,
-            t1,
-            t2,
-            true,
-        );
-        // Immediately followed in the same live poll batch by USER_INPUT -> must NOT drop step-1!
-        st.process_line(
-            br#"{"step_index":2,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T03:00:12Z","content":"next"}"#,
-            t2,
-            t2,
-            true,
-        );
-        assert_eq!(st.samples.len(), 1);
-        assert_eq!(st.samples[0].output_tokens, 600);
-        assert_eq!(st.samples[0].sample_key.as_deref(), Some("step-1"));
-        assert_eq!(st.latest_observed_at(), Some(t2));
-    }
-
-    fn isolated_paths(root: &Path) -> AppPaths {
-        AppPaths {
-            data_dir: root.join("data"),
-            isolated_data_root: true,
-            cockpit_dir: root.join("cockpit"),
-            codex_home: root.join("codex"),
-            agy_dir: root.join("agy"),
-            claude_dir: root.join("claude"),
-            grok_dir: root.join("grok"),
-            bridge_registry: root.join("bridge.json"),
-        }
-    }
-
-    #[test]
-    fn codex_parallel_tool_calls_stay_in_tools_until_all_return_and_ignore_late_outputs() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T04:00:30Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("par1".into(), PathBuf::from("."), "Codex".into());
-        for l in [
-            r#"{"timestamp":"2026-12-26T04:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#,
-            r#"{"timestamp":"2026-12-26T04:00:05.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1"}}"#,
-            r#"{"timestamp":"2026-12-26T04:00:05.001Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c2"}}"#,
-            r#"{"timestamp":"2026-12-26T04:00:05.010Z","type":"token_usage_record","payload":{"response_id":"r1","model":"gpt-6.3-astra","usage":{"output_tokens":500}}}"#,
-        ] {
-            st.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st.phase, "tools");
-        assert_eq!(st.pending_tool_calls.len(), 2);
-
-        // First tool output returns while second is still pending -> MUST remain in "tools"!
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T04:00:08.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1"}}"#,
-            now,
-        );
-        assert_eq!(st.phase, "tools");
-        assert_eq!(st.pending_tool_calls.len(), 1);
-        assert!(st.llm_call_start.is_none());
-
-        // Second tool output returns at 04:00:15 -> now enters "generating" starting at 04:00:15!
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T04:00:15.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c2"}}"#,
-            now,
-        );
-        assert_eq!(st.phase, "generating");
-        assert!(st.pending_tool_calls.is_empty());
-        let expected_start =
-            DateTime::parse_from_rfc3339("2026-12-26T04:00:15.000Z").unwrap().with_timezone(&Utc);
-        assert_eq!(st.llm_call_start, Some(expected_start));
-
-        // Stray/late tool output for an unrelated call_id during active generation MUST NOT move llm_call_start!
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T04:00:19.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c_late_bg"}}"#,
-            now,
-        );
-        assert_eq!(st.llm_call_start, Some(expected_start));
-        assert_eq!(st.phase, "generating");
-
-        // Next LLM response finishes at 04:00:20 (5.0s pure LLM)
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T04:00:20.000Z","type":"token_usage_record","payload":{"response_id":"r2","model":"gpt-6.3-astra","usage":{"output_tokens":600}}}"#,
-            now,
-        );
-        assert_eq!(st.samples.len(), 2);
-        assert!((st.samples[1].duration_secs() - 5.0).abs() < 0.05);
-        assert!((st.samples[1].avg_tok_per_sec() - 120.0).abs() < 0.5);
-    }
-
-    #[test]
-    fn codex_response_id_replay_deduplicates_turn_totals_and_preserves_next_call_start() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T04:10:30Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("rep1".into(), PathBuf::from("."), "Codex".into());
-        for l in [
-            r#"{"timestamp":"2026-12-26T04:10:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#,
-            r#"{"timestamp":"2026-12-26T04:10:04.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1"}}"#,
-            r#"{"timestamp":"2026-12-26T04:10:04.000Z","type":"token_usage_record","payload":{"response_id":"r1","model":"gpt-6.3-astra","usage":{"input_tokens":1000,"output_tokens":400}}}"#,
-            // Tool finishes at 04:10:10 -> starts call 2
-            r#"{"timestamp":"2026-12-26T04:10:10.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1"}}"#,
-            // Duplicate replay of r1 arrives AFTER call 2 started!
-            r#"{"timestamp":"2026-12-26T04:10:11.000Z","type":"token_usage_record","payload":{"response_id":"r1","model":"gpt-6.3-astra","usage":{"input_tokens":1000,"output_tokens":400}}}"#,
-        ] {
-            st.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st.phase, "generating");
-        assert_eq!(
-            st.llm_call_start,
-            Some(DateTime::parse_from_rfc3339("2026-12-26T04:10:10.000Z").unwrap().with_timezone(&Utc))
-        );
-        assert_eq!(st.turn_output, 400);
-        assert_eq!(st.samples.len(), 1);
-
-        // Call 2 emits progressive updates on response_id r2 (100 then 250) -> delta only, total 650!
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T04:10:12.000Z","type":"token_usage_record","payload":{"response_id":"r2","model":"gpt-6.3-astra","usage":{"input_tokens":1200,"output_tokens":100}}}"#,
-            now,
-        );
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T04:10:15.000Z","type":"token_usage_record","payload":{"response_id":"r2","model":"gpt-6.3-astra","usage":{"input_tokens":1200,"output_tokens":250}}}"#,
-            now,
-        );
-        assert_eq!(st.turn_output, 650);
-        let t1 = st.to_turn(now).unwrap();
-        assert_eq!(t1.turn_llm_output_tokens, 650);
-
-        // Cross-turn boundary: t2 starts, then a stale replay of r1 arrives -> MUST be ignored!
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T04:10:20.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}"#,
-            now,
-        );
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T04:10:21.000Z","type":"token_usage_record","payload":{"response_id":"r1","model":"gpt-6.3-astra","usage":{"input_tokens":1000,"output_tokens":400}}}"#,
-            now,
-        );
-        assert_eq!(st.turn_output, 0);
-        assert_eq!(st.phase, "generating");
-        assert_eq!(st.samples.len(), 2);
-    }
-
-    #[test]
-    fn codex_cold_bootstrap_start_included_in_turn_totals_and_overrides_inferred_start() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T03:01:35Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("boot1".into(), PathBuf::from("."), "Codex".into());
-        // Order: response_item(reasoning) arrives first (sets inferred start at 03:01:28.935),
-        // then item_completed(Reasoning) carries true earlier started_at_ms (03:01:24.421),
-        // then token_usage_record finishes at 03:01:29.421 -> 5.0s! Also no task_started/turn_id.
-        for l in [
-            "\u{feff}{\"timestamp\":\"2026-12-26T03:01:28.935Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\"}}",
-            r#"{"timestamp":"2026-12-26T03:01:28.936Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":1798254084421,"completed_at_ms":1798254088934}}"#,
-            r#"{"timestamp":"2026-12-26T03:01:29.421Z","type":"token_usage_record","payload":{"response_id":"rb1","model":"gpt-6.3-astra","usage":{"output_tokens":250}}}"#,
-        ] {
-            st.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st.samples.len(), 1);
-        assert!((st.samples[0].duration_secs() - 5.0).abs() < 0.05);
-        let turn = st.to_turn(now).expect("bootstrap turn without turn_id must still render");
-        assert_eq!(turn.turn_id, "bootstrap-turn");
-        assert!(turn.started_at <= st.samples[0].start);
-        assert_eq!(turn.turn_llm_output_tokens, 250);
-        assert!((turn.turn_llm_duration_secs - 5.0).abs() < 0.05);
-        assert_eq!(turn.turn_model_buckets.len(), 1);
-    }
-
-    #[test]
-    fn codex_turn_with_over_64_calls_and_mid_turn_model_switch_stays_exact() {
-        let base = DateTime::parse_from_rfc3339("2026-12-26T05:00:00Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("long1".into(), PathBuf::from("."), "Codex".into());
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T05:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t_long"}}"#,
-            base,
-        );
-        let mut t = base;
-        for i in 0..70usize {
-            let (model, effort, out) =
-                if i < 40 { ("model-alpha", "low", 100) } else { ("model-beta", "high", 200) };
-            if i == 0 || i == 40 {
-                let ctx = format!(
-                    r#"{{"timestamp":"{}","type":"turn_context","payload":{{"model":"{}","effort":"{}"}}}}"#,
-                    t.to_rfc3339(),
-                    model,
-                    effort
-                );
-                st.process_line(ctx.as_bytes(), t);
-            }
-            let tool_ts = t + Duration::seconds(2);
-            let done_ts = t + Duration::seconds(3);
-            let c_call = format!(
-                r#"{{"timestamp":"{}","type":"response_item","payload":{{"type":"custom_tool_call","call_id":"c{}"}}}}"#,
-                tool_ts.to_rfc3339(),
-                i
-            );
-            let rec = format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r{}","model":"{}","usage":{{"output_tokens":{}}}}}}}"#,
-                tool_ts.to_rfc3339(),
-                i,
-                model,
-                out
-            );
-            let c_out = format!(
-                r#"{{"timestamp":"{}","type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"c{}"}}}}"#,
-                done_ts.to_rfc3339(),
-                i
-            );
-            st.process_line(c_call.as_bytes(), done_ts);
-            st.process_line(rec.as_bytes(), done_ts);
-            st.process_line(c_out.as_bytes(), done_ts);
-            t = done_ts;
-        }
-        let finish = t + Duration::seconds(1);
-        let tc = format!(
-            r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t_long"}}}}"#,
-            finish.to_rfc3339()
-        );
-        st.process_line(tc.as_bytes(), finish);
-
-        assert_eq!(st.samples.len(), 64);
-        let turn = st.to_turn(finish).unwrap();
-        assert_eq!(turn.turn_llm_output_tokens, 40 * 100 + 30 * 200);
-        assert!((turn.turn_llm_duration_secs - 140.0).abs() < 0.5);
-        assert_eq!(turn.turn_model_buckets.len(), 2);
-        let alpha = turn.turn_model_buckets.iter().find(|b| b.model == "model-alpha").unwrap();
-        assert_eq!(alpha.effort.as_deref(), Some("low"));
-        assert_eq!(alpha.output_tokens, 4000);
-        assert!((alpha.duration_secs - 80.0).abs() < 0.2);
-        let beta = turn.turn_model_buckets.iter().find(|b| b.model == "model-beta").unwrap();
-        assert_eq!(beta.effort.as_deref(), Some("high"));
-        assert_eq!(beta.output_tokens, 6000);
-        assert!((beta.duration_secs - 60.0).abs() < 0.2);
-    }
-
-    #[test]
-    fn codex_rotating_sweep_discovers_frozen_file_beyond_88_and_evicts_idle_extra() {
-        let tmp = std::env::temp_dir().join(format!("zgs-scanner-sweep-{}", uuid::Uuid::new_v4().simple()));
-        let paths = isolated_paths(&tmp);
-        let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
-        fs::create_dir_all(&sessions_dir).unwrap();
-
-        let now = Utc::now();
-        // Create 110 rollout files (> 24 top + 64 first-sweep budget = 88).
-        // Make file #105 the oldest mtime so it sits past index 88 in candidates, yet write a live event inside it!
-        let mut file_paths = Vec::new();
-        for i in 0..110usize {
-            let p = sessions_dir.join(format!("rollout-2026-12-26T00-00-{i:03}-sid{i:03}.jsonl"));
-            let line = if i == 105 {
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t_deep"}}}}"#,
-                    (now - Duration::seconds(5)).to_rfc3339()
-                )
-            } else {
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t_old_{i}"}}}}"#,
-                    (now - Duration::hours(5)).to_rfc3339()
-                )
-            };
-            fs::write(&p, format!("{line}\n")).unwrap();
-            // Stagger mtimes cleanly: 0..109 decreasing by 10 seconds each so index 105 is strictly > 88!
-            let age_secs = (i as u64 + 1) * 10;
-            let st_time = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
-            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-            f.set_modified(st_time).unwrap();
-            file_paths.push(p);
-        }
-
-        let mut scanner = UnifiedConversationScanner::new();
-        // Pre-fill all 16 extra tracked slots with idle (completed) sessions outside top-24 so eviction is exercised too!
-        for i in 24..40usize {
-            let mut idle = CodexFileState::new(format!("sid{i:03}"), paths.codex_home.clone(), "Codex".into());
-            idle.phase = "completed".into();
-            idle.ended_at = Some(now - Duration::seconds(60));
-            idle.last_activity = now - Duration::seconds(60);
-            scanner.codex.insert(file_paths[i].clone(), idle);
-        }
-
-        // Sweep 1 probes first 64 tail candidates (indices 24..87); sweep 2 (11s later) rotates into indices 88..109 and discovers #105!
-        let _snap1 = scanner.refresh(&paths, now);
-        let snap2 = scanner.refresh(&paths, now + Duration::seconds(11));
-        assert!(
-            snap2.turns.iter().any(|t| t.turn_id == "t_deep"),
-            "rotating sweep must reach candidate #105 beyond index 88 and evict an idle extra slot"
-        );
-        assert!(scanner.total_scanned_bytes > 0);
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn agy_completed_reply_followed_by_system_message_does_not_fabricate_generating() {
-        let t0 = DateTime::parse_from_rfc3339("2026-12-26T06:00:00Z").unwrap().with_timezone(&Utc);
-        let mut st = AgyFileState::new("agy-sys".into());
-        st.process_line(
-            br#"{"step_index":1,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T06:00:00Z","content":"hi"}"#,
-            t0 + Duration::seconds(1),
-            t0 + Duration::seconds(1),
-            true,
-        );
-        st.process_line(
-            br#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T06:00:01Z","model":"gemini-4-neon","output_tokens":400,"tool_calls":[]}"#,
-            t0 + Duration::seconds(6),
-            t0 + Duration::seconds(6),
-            true,
-        );
-        assert_eq!(st.phase, "completed");
-
-        // Passive SYSTEM_MESSAGE after completion must NOT restart generating!
-        st.process_line(
-            br#"{"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-26T06:00:08Z","content":"notice"}"#,
-            t0 + Duration::seconds(8),
-            t0 + Duration::seconds(8),
-            true,
-        );
-        assert_eq!(st.phase, "completed");
-        assert!(
-            st.to_live_session(t0 + Duration::seconds(9)).is_none(),
-            "completed AGY session after passive SYSTEM_MESSAGE must not emit an active LiveSessionState"
-        );
-        let rate = compute_live_rate(&st.samples, &[], t0 + Duration::seconds(9));
-        assert_eq!(rate.estimated_tok_s, 0.0);
-    }
-
-    #[test]
-    fn agy_cold_start_and_18s_pause_preserve_completed_reply_and_dedup_step_usage() {
-        let t0 = DateTime::parse_from_rfc3339("2026-12-26T06:10:00Z").unwrap().with_timezone(&Utc);
-        // Case 1: cold start (is_live_poll == false), completed non-tool reply within 10s
-        let mut st_cold = AgyFileState::new("agy-cold".into());
-        st_cold.process_line(
-            br#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T06:10:00Z","model":"gemini-4-neon","output_tokens":500,"tool_calls":[]}"#,
-            t0 + Duration::seconds(10),
-            t0 + Duration::seconds(12),
-            false,
-        );
-        st_cold.flush_pending_planner(t0 + Duration::seconds(10), t0 + Duration::seconds(12));
-        assert_eq!(st_cold.samples.len(), 1);
-        assert!((st_cold.samples[0].duration_secs() - 10.0).abs() < 0.1);
-
-        // Case 2: live poll after 18s pause (> old 15s cap) still preserves sample, AND repeated step_index applies delta only!
-        let mut st_pause = AgyFileState::new("agy-pause".into());
-        st_pause.process_line(
-            br#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T06:10:00Z","model":"gemini-4-neon","output_tokens":200,"tool_calls":[]}"#,
-            t0 + Duration::seconds(18),
-            t0 + Duration::seconds(18),
-            true,
-        );
-        st_pause.process_line(
-            br#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T06:10:00Z","model":"gemini-4-neon","output_tokens":350,"tool_calls":[]}"#,
-            t0 + Duration::seconds(19),
-            t0 + Duration::seconds(19),
-            true,
-        );
-        st_pause.flush_pending_planner(t0 + Duration::seconds(19), t0 + Duration::seconds(19));
-        assert_eq!(st_pause.samples.len(), 1);
-        assert_eq!(st_pause.samples[0].output_tokens, 350);
-        assert_eq!(st_pause.turn_out, 350);
-
-        // Case 3: stale >300s idle file does not fabricate a 400s sample on cold start
-        let mut st_stale = AgyFileState::new("agy-stale".into());
-        st_stale.process_line(
-            br#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T06:10:00Z","model":"gemini-4-neon","output_tokens":500,"tool_calls":[]}"#,
-            t0 + Duration::seconds(400),
-            t0 + Duration::seconds(405),
-            false,
-        );
-        st_stale.flush_pending_planner(t0 + Duration::seconds(400), t0 + Duration::seconds(405));
-        assert!(st_stale.samples.is_empty());
-    }
-
-    #[test]
-    fn agy_provisional_mtime_to_earlier_tool_step_keeps_recorded_response_monotonic() {
-        let tmp = std::env::temp_dir().join(format!("zgs-scanner-agy-mono-{}", uuid::Uuid::new_v4().simple()));
-        let paths = isolated_paths(&tmp);
-        let log_dir = paths.agy_dir.join("brain").join("conv-mono").join(".system_generated").join("logs");
-        fs::create_dir_all(&log_dir).unwrap();
-        let transcript = log_dir.join("transcript.jsonl");
-
-        let now = Utc::now();
-        let start = now - Duration::seconds(10);
-        let mtime1 = now - Duration::milliseconds(200);
-        let line1 = format!(
-            r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"gemini-4-neon","output_tokens":400,"tool_calls":[{{"name":"read"}}]}}"#,
-            start.to_rfc3339()
-        );
-        fs::write(&transcript, format!("{line1}\n")).unwrap();
-        let f = std::fs::OpenOptions::new().write(true).open(&transcript).unwrap();
-        f.set_modified(std::time::SystemTime::from(mtime1)).unwrap();
-
-        let mut scanner = UnifiedConversationScanner::new();
-        let snap1 = scanner.refresh(&paths, now);
-        let first_ts = snap1.live_rate.latest_response_at.expect("initial provisional response timestamp");
-
-        // Append tool step whose whole-second created_at is 2s earlier than provisional mtime1!
-        let earlier_tool_ts = now - Duration::seconds(2);
-        let line2 = format!(
-            r#"{{"step_index":2,"type":"TOOL_RESULT","status":"DONE","created_at":"{}"}}"#,
-            earlier_tool_ts.to_rfc3339()
-        );
-        let mut content = fs::read_to_string(&transcript).unwrap();
-        content.push_str(&line2);
-        content.push('\n');
-        fs::write(&transcript, content).unwrap();
-
-        let snap2 = scanner.refresh(&paths, now + Duration::seconds(1));
-        let second_ts = snap2.live_rate.latest_response_at.expect("second response timestamp");
-        assert!(
-            second_ts >= first_ts,
-            "latest_response_at must stay monotonic: first={first_ts}, second={second_ts}"
-        );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn claude_clears_stop_reason_across_messages_and_falls_back_from_null_id_to_request_id() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T07:00:30Z").unwrap().with_timezone(&Utc);
-        let mut st = ClaudeFileState::new("c2".into());
-        for l in [
-            "\u{feff}{\"timestamp\":\"2026-12-26T07:00:00.000Z\",\"type\":\"user\",\"message\":{\"content\":\"turn 1\"}}",
-            r#"{"timestamp":"2026-12-26T07:00:05.000Z","type":"assistant","message":{"id":"msg_1","model":"claude-opus","stop_reason":"end_turn","usage":{"output_tokens":300}}}"#,
-            // New turn starts -> must clear prior stop_reason!
-            r#"{"timestamp":"2026-12-26T07:00:10.000Z","type":"user","message":{"content":"turn 2"}}"#,
-            // Streaming chunk with message.id = null and valid requestId -> must fall back to requestId and stay "generating"!
-            r#"{"timestamp":"2026-12-26T07:00:14.000Z","type":"assistant","requestId":"req_42","message":{"id":null,"model":"claude-opus","stop_reason":null,"usage":{"output_tokens":120}}}"#,
-        ] {
-            st.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st.to_live_session(now).unwrap().phase, "generating");
-        assert_eq!(st.current_msg_id.as_deref(), Some("req_42"));
-        assert_eq!(st.samples.len(), 1, "in-progress stop_reason=null chunk stays buffered until completion");
-
-        // Final chunk for req_42 updates output_tokens to 300 and ends turn
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T07:00:18.000Z","type":"assistant","requestId":"req_42","message":{"id":null,"model":"claude-opus","stop_reason":"end_turn","usage":{"output_tokens":300}}}"#,
-            now,
-        );
-        assert!(st.to_live_session(now).is_none());
-        assert_eq!(st.to_turn(now).unwrap().phase, "completed");
-        assert_eq!(st.samples.len(), 2);
-        assert_eq!(st.samples[1].sample_key.as_deref(), Some("req_42"));
-        assert_eq!(st.samples[1].output_tokens, 300);
-        assert!((st.samples[1].duration_secs() - 8.0).abs() < 0.05);
-    }
-
-    #[test]
-    fn grok_streaming_updates_preserve_phase_start_handle_utf8_tail_and_distinct_same_ms_turns() {
-        let tmp = std::env::temp_dir().join(format!("zgs-scanner-grok-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp).unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-26T08:00:30Z").unwrap().with_timezone(&Utc);
-        fs::write(
-            tmp.join("summary.json"),
-            r#"{"generated_title":"Grok Test","current_model_id":"grok-4","reasoning_effort":"high"}"#,
-        )
-        .unwrap();
-        fs::write(
-            tmp.join("usage.json"),
-            r#"{"turns":[{"turnNumber":2,"primaryModelId":"grok-4","inputTokens":500,"outputTokens":700,"startedAt":"2026-12-26T08:00:00.000Z"}]}"#,
-        )
-        .unwrap();
-
-        // Build >260 KiB updates.jsonl and verify the 256 KiB tail cut lands squarely on a UTF-8 continuation byte!
-        let mut updates = String::new();
-        let pad_line = format!(
-            "{{\"timestamp\":\"2026-12-26T07:50:00.000Z\",\"params\":{{\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"text\":\"{}\"}}}}}}\n",
-            "中文多字节测试填充内容".repeat(30)
-        );
-        while updates.len() < 270 * 1024 {
-            updates.push_str(&pad_line);
-        }
-        // Append the tail records and adjust a tiny ASCII comment prefix until start_off hits a UTF-8 continuation byte (0x80..=0xBF).
-        let mut tail = String::new();
-        // Two turn_completed records in the EXACT same millisecond: one with apiDurationMs=0 (falls back to elapsed_ms),
-        // one with apiDurationMs=2500 -> must NOT collide on sample_key!
-        tail.push_str(
-            r#"{"timestamp":"2026-12-26T08:00:05.000Z","params":{"update":{"sessionUpdate":"turn_completed","modelId":"grok-4","elapsed_ms":3000,"usage":{"outputTokens":300,"apiDurationMs":0}}}}"#,
-        );
-        tail.push('\n');
-        tail.push_str(
-            r#"{"timestamp":"2026-12-26T08:00:05.000Z","params":{"update":{"sessionUpdate":"turn_completed","modelId":"grok-4","usage":{"outputTokens":400,"apiDurationMs":2500}}}}"#,
-        );
-        tail.push('\n');
-        // Streaming chunk starts at 08:00:10
-        tail.push_str(
-            r#"{"timestamp":"2026-12-26T08:00:10.000Z","params":{"update":{"sessionUpdate":"agent_message_chunk","text":"hello"}}}"#,
-        );
-        tail.push('\n');
-        let mut full = format!("{updates}{tail}");
-        while full.len() > 256 * 1024 {
-            let cut = full.len() - 256 * 1024;
-            if (full.as_bytes()[cut] & 0xC0) == 0x80 {
-                break;
-            }
-            full.push(' '); // shift cut by +1 byte until landing mid-UTF-8 character
-        }
-        let cut_byte = full.as_bytes()[full.len() - 256 * 1024];
-        assert_eq!(
-            cut_byte & 0xC0,
-            0x80,
-            "fixture must cut inside a multi-byte UTF-8 continuation byte (got 0x{cut_byte:02X})"
-        );
-        fs::write(tmp.join("updates.jsonl"), &full).unwrap();
-
-        let (turn1, samples1, ls1) = parse_grok_dir("g1", &tmp, now, now, None);
-        assert!(turn1.is_some());
-        assert_eq!(samples1.len(), 2, "same-ms turns must keep distinct sample keys");
-        assert!(!samples1[0].is_pure_llm_duration);
-        assert!(samples1[1].is_pure_llm_duration);
-        assert!((samples1[0].duration_secs() - 3.0).abs() < 0.05);
-        assert!((samples1[1].duration_secs() - 2.5).abs() < 0.05);
-        let live1 = ls1.expect("live grok session");
-        assert_eq!(live1.phase, "generating");
-        let start1 = live1.phase_started_at.expect("initial phase_started_at");
-        assert_eq!(
-            start1,
-            DateTime::parse_from_rfc3339("2026-12-26T08:00:10.000Z").unwrap().with_timezone(&Utc)
-        );
-
-        // Append another streaming chunk 8s later; pass prev_phase_hint -> phase_started_at MUST stay at 08:00:10!
-        let mut full2 = full.trim_end_matches(' ').to_string();
-        full2.push_str(
-            r#"{"timestamp":"2026-12-26T08:00:18.000Z","params":{"update":{"sessionUpdate":"agent_message_chunk","text":" world"}}}"#,
-        );
-        full2.push('\n');
-        fs::write(tmp.join("updates.jsonl"), &full2).unwrap();
-
-        let (_, _, ls2) =
-            parse_grok_dir("g1", &tmp, now, now, Some((live1.phase.clone(), start1, live1.last_activity)));
-        let live2 = ls2.expect("second live grok session");
-        assert_eq!(live2.phase, "generating");
-        assert_eq!(
-            live2.phase_started_at,
-            Some(start1),
-            "streaming updates must preserve original phase_started_at instead of resetting to latest chunk"
-        );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn refresh_does_not_borrow_prior_turn_last_response_speed_for_new_turn() {
-        // Test 0ms, 500ms, 1000ms, and 1001ms gaps after previous turn completion!
-        for gap_ms in [0i64, 500, 1000, 1001] {
-            let tmp = std::env::temp_dir()
-                .join(format!("zgs-scanner-noborrow-{gap_ms}-{}", uuid::Uuid::new_v4().simple()));
-            let paths = isolated_paths(&tmp);
-            let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
-            fs::create_dir_all(&sessions_dir).unwrap();
-            let rollout = sessions_dir.join("rollout-2026-12-26T09-00-00-sid_nb.jsonl");
-
-            let now = Utc::now();
-            let t1_start = now - Duration::seconds(15);
-            let t1_done = now - Duration::seconds(10);
-            let t2_start = t1_done + Duration::milliseconds(gap_ms);
-            let lines = [
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t1"}}}}"#,
-                    t1_start.to_rfc3339()
-                ),
-                format!(
-                    r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r1","model":"gpt-6.3-astra","usage":{{"output_tokens":500}}}}}}"#,
-                    t1_done.to_rfc3339()
-                ),
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t1"}}}}"#,
-                    t1_done.to_rfc3339()
-                ),
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t2"}}}}"#,
-                    t2_start.to_rfc3339()
-                ),
-            ];
-            fs::write(&rollout, format!("{}\n", lines.join("\n"))).unwrap();
-
-            let mut scanner = UnifiedConversationScanner::new();
-            let snap = scanner.refresh(&paths, now);
-            let t2 = snap.turns.iter().find(|t| t.turn_id == "t2").expect("active t2 turn");
-            assert!(
-                t2.last_response_tok_s.is_none(),
-                "gap={gap_ms}ms: new turn t2 with no LLM sample must not borrow t1's last_response_tok_s (got {:?})",
-                t2.last_response_tok_s
-            );
-            assert!(t2.window_tok_s > 0.0, "prior turn sample should still contribute to 30s window");
-            let _ = fs::remove_dir_all(&tmp);
-        }
-    }
-
-    #[test]
-    fn scanner_refresh_preserves_in_flight_sparkline_history_between_180s_and_240s() {
-        let now = Utc::now();
-        // Verify across Codex, AGY, Claude, and Grok at 185s silence (historical curve preserved, live=0)
-        // and 241s silence (expired completely).
-        for (silence_secs, expect_hist) in [(185i64, true), (241i64, false)] {
-            let tmp = std::env::temp_dir()
-                .join(format!("zgs-scanner-hist-{silence_secs}-{}", uuid::Uuid::new_v4().simple()));
-            let paths = isolated_paths(&tmp);
-
-            let ref_start = now - Duration::seconds(silence_secs + 12);
-            let ref_end = now - Duration::seconds(silence_secs + 2);
-            let gen_start = now - Duration::seconds(silence_secs);
-
-            // 1) Codex
-            let cdir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
-            fs::create_dir_all(&cdir).unwrap();
-            let cfile = cdir.join("rollout-2026-12-26T00-00-00-c_hist.jsonl");
-            fs::write(
-                &cfile,
-                format!(
-                    "{}\n{}\n{}\n{}\n",
-                    format!(
-                        r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t1"}}}}"#,
-                        ref_start.to_rfc3339()
-                    ),
-                    format!(
-                        r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r1","model":"gpt-6.3-astra","usage":{{"output_tokens":500}}}}}}"#,
-                        ref_end.to_rfc3339()
-                    ),
-                    format!(
-                        r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t1"}}}}"#,
-                        ref_end.to_rfc3339()
-                    ),
-                    format!(
-                        r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t2"}}}}"#,
-                        gen_start.to_rfc3339()
-                    ),
-                ),
-            )
-            .unwrap();
-
-            // 2) AGY
-            let adir = paths.agy_dir.join("brain").join("agy-hist").join(".system_generated").join("logs");
-            fs::create_dir_all(&adir).unwrap();
-            let afile = adir.join("transcript.jsonl");
-            fs::write(
-                &afile,
-                format!(
-                    "{}\n{}\n{}\n",
-                    format!(
-                        r#"{{"step_index":1,"type":"USER_INPUT","status":"DONE","created_at":"{}","content":"q1"}}"#,
-                        ref_start.to_rfc3339()
-                    ),
-                    format!(
-                        r#"{{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"gemini-4-neon","output_tokens":500,"tool_calls":[]}}"#,
-                        ref_start.to_rfc3339()
-                    ),
-                    format!(
-                        r#"{{"step_index":3,"type":"USER_INPUT","status":"DONE","created_at":"{}","content":"q2"}}"#,
-                        gen_start.to_rfc3339()
-                    ),
-                ),
-            )
-            .unwrap();
-            let f_a = std::fs::OpenOptions::new().write(true).open(&afile).unwrap();
-            f_a.set_modified(std::time::SystemTime::from(gen_start)).unwrap();
-
-            // 3) Claude
-            let cldir = paths.claude_dir.join("projects").join("p1");
-            fs::create_dir_all(&cldir).unwrap();
-            let clfile = cldir.join("cl_hist.jsonl");
-            fs::write(
-                &clfile,
-                format!(
-                    "{}\n{}\n{}\n",
-                    format!(
-                        r#"{{"timestamp":"{}","type":"user","message":{{"content":"q1"}}}}"#,
-                        ref_start.to_rfc3339()
-                    ),
-                    format!(
-                        r#"{{"timestamp":"{}","type":"assistant","message":{{"id":"m1","model":"claude-opus","stop_reason":"end_turn","usage":{{"output_tokens":500}}}}}}"#,
-                        ref_end.to_rfc3339()
-                    ),
-                    format!(
-                        r#"{{"timestamp":"{}","type":"user","message":{{"content":"q2"}}}}"#,
-                        gen_start.to_rfc3339()
-                    ),
-                ),
-            )
-            .unwrap();
-
-            // 4) Grok
-            let gdir = paths.grok_dir.join("sessions").join("g_hist");
-            fs::create_dir_all(&gdir).unwrap();
-            fs::write(gdir.join("summary.json"), r#"{"generated_title":"G","current_model_id":"grok-4"}"#)
-                .unwrap();
-            fs::write(
-                gdir.join("usage.json"),
-                format!(
-                    r#"{{"turns":[{{"turnNumber":2,"primaryModelId":"grok-4","outputTokens":0,"startedAt":"{}"}}]}}"#,
-                    gen_start.to_rfc3339()
-                ),
-            )
-            .unwrap();
-            fs::write(
-                gdir.join("updates.jsonl"),
-                format!(
-                    "{}\n{}\n",
-                    format!(
-                        r#"{{"timestamp":"{}","params":{{"update":{{"sessionUpdate":"turn_completed","turnNumber":1,"modelId":"grok-4","usage":{{"outputTokens":500,"apiDurationMs":10000}}}}}}}}"#,
-                        ref_end.to_rfc3339()
-                    ),
-                    format!(
-                        r#"{{"timestamp":"{}","params":{{"update":{{"sessionUpdate":"agent_message_chunk","text":"thinking"}}}}}}"#,
-                        gen_start.to_rfc3339()
-                    ),
-                ),
-            )
-            .unwrap();
-
-            let mut scanner = UnifiedConversationScanner::new();
-            let snap = scanner.refresh(&paths, now);
-            assert_eq!(
-                snap.live_rate.generating_count, 0,
-                "silence={silence_secs}s must have 0 live generating"
-            );
-            assert_eq!(
-                snap.live_rate.estimated_tok_s, 0.0,
-                "silence={silence_secs}s must have 0 live estimate"
-            );
-            for pid in [PROVIDER_CODEX, PROVIDER_AGY, PROVIDER_CLAUDE, PROVIDER_GROK] {
-                let prov = snap.live_rate.providers.iter().find(|p| p.provider_id == pid);
-                if expect_hist {
-                    let p = prov.unwrap_or_else(|| {
-                        panic!("provider {pid} missing historical sparkline at {silence_secs}s")
-                    });
-                    assert!(
-                        p.sparkline_60s[24] > 10.0,
-                        "provider {pid} should retain historical in-flight curve at index 24 (got {})",
-                        p.sparkline_60s[24]
-                    );
-                    assert_eq!(*p.sparkline_60s.last().unwrap(), 0.0);
-                } else if let Some(p) = prov {
-                    assert_eq!(
-                        p.sparkline_60s[24], 0.0,
-                        "provider {pid} at 241s should have expired completely"
-                    );
-                }
-            }
-            let _ = fs::remove_dir_all(&tmp);
-        }
-    }
-
-    #[test]
-    fn codex_updated_replay_preserves_next_call_start_and_original_effort() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T04:20:30Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("upd_rep".into(), PathBuf::from("."), "Codex".into());
-        for l in [
-            r#"{"timestamp":"2026-12-26T04:20:00.000Z","type":"turn_context","payload":{"model":"model-a","effort":"low"}}"#,
-            r#"{"timestamp":"2026-12-26T04:20:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#,
-            r#"{"timestamp":"2026-12-26T04:20:04.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1"}}"#,
-            r#"{"timestamp":"2026-12-26T04:20:04.000Z","type":"token_usage_record","payload":{"response_id":"r1","model":"model-a","usage":{"input_tokens":1000,"output_tokens":400}}}"#,
-            // Tool returns at 04:20:10 -> starts call 2, and context switches to model-b / high!
-            r#"{"timestamp":"2026-12-26T04:20:10.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1"}}"#,
-            r#"{"timestamp":"2026-12-26T04:20:10.100Z","type":"turn_context","payload":{"model":"model-b","effort":"high"}}"#,
-            // Replay of r1 with ONLY input_tokens increased (no output_tokens!) -> MUST NOT clear llm_call_start or change self.model!
-            r#"{"timestamp":"2026-12-26T04:20:11.000Z","type":"token_usage_record","payload":{"response_id":"r1","model":"model-a","usage":{"input_tokens":1200}}}"#,
-            // Replay of r1 with output_tokens increased to 480 -> MUST keep r1 end=04:20:04, model-a/low, and keep r2 start=04:20:10!
-            r#"{"timestamp":"2026-12-26T04:20:12.000Z","type":"token_usage_record","payload":{"response_id":"r1","model":"model-a","usage":{"input_tokens":1200,"output_tokens":480}}}"#,
-            // Call 2 finishes at 04:20:15 (5.0s pure LLM) with 600 output tokens on model-b/high!
-            r#"{"timestamp":"2026-12-26T04:20:15.000Z","type":"token_usage_record","payload":{"response_id":"r2","model":"model-b","usage":{"input_tokens":1500,"output_tokens":600}}}"#,
-        ] {
-            st.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st.model.as_deref(), Some("model-b"));
-        assert_eq!(st.samples.len(), 2);
-        assert!((st.samples[0].duration_secs() - 4.0).abs() < 0.05, "r1 end must stay at 04:20:04");
-        assert_eq!(st.samples[0].output_tokens, 480);
-        assert!((st.samples[1].duration_secs() - 5.0).abs() < 0.05, "r2 start must stay at 04:20:10");
-        assert_eq!(st.samples[1].output_tokens, 600);
-        let turn = st.to_turn(now).unwrap();
-        let b_a = turn.turn_model_buckets.iter().find(|b| b.model == "model-a").unwrap();
-        assert_eq!(b_a.effort.as_deref(), Some("low"));
-        assert_eq!(b_a.output_tokens, 480);
-        assert!((b_a.duration_secs - 4.0).abs() < 0.05);
-        let b_b = turn.turn_model_buckets.iter().find(|b| b.model == "model-b").unwrap();
-        assert_eq!(b_b.effort.as_deref(), Some("high"));
-        assert_eq!(b_b.output_tokens, 600);
-        assert!((b_b.duration_secs - 5.0).abs() < 0.05);
-    }
-
-    #[test]
-    fn codex_parallel_tool_calls_survive_interleaved_reasoning_and_reverse_return() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T04:30:30Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("interleave".into(), PathBuf::from("."), "Codex".into());
-        for l in [
-            r#"{"timestamp":"2026-12-26T04:30:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#,
-            r#"{"timestamp":"2026-12-26T04:30:04.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1"}}"#,
-            // Sibling reasoning & item_completed inside the SAME response before token_usage_record MUST NOT wipe c1!
-            r#"{"timestamp":"2026-12-26T04:30:04.500Z","type":"response_item","payload":{"type":"reasoning"}}"#,
-            r#"{"timestamp":"2026-12-26T04:30:04.800Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":1798259400000}}"#,
-            r#"{"timestamp":"2026-12-26T04:30:05.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c2"}}"#,
-            r#"{"timestamp":"2026-12-26T04:30:05.010Z","type":"token_usage_record","payload":{"response_id":"r1","model":"gpt-6.3-astra","usage":{"output_tokens":500}}}"#,
-            // Reverse return: c2 returns first while c1 is STILL pending!
-            r#"{"timestamp":"2026-12-26T04:30:08.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c2"}}"#,
-        ] {
-            st.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st.phase, "tools", "c1 is still pending so phase must remain tools");
-        assert!(st.pending_tool_calls.contains("c1"));
-        assert!(st.llm_call_start.is_none());
-
-        // Now c1 returns -> transitions to generating!
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T04:30:12.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1"}}"#,
-            now,
-        );
-        assert_eq!(st.phase, "generating");
-        assert!(st.pending_tool_calls.is_empty());
-    }
-
-    #[test]
-    fn codex_cold_start_24_plus_16_completed_plus_1_active_recovers_on_next_sweep() {
-        let tmp = std::env::temp_dir().join(format!("zgs-scanner-sat-{}", uuid::Uuid::new_v4().simple()));
-        let paths = isolated_paths(&tmp);
-        let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
-        fs::create_dir_all(&sessions_dir).unwrap();
-
-        let now = Utc::now();
-        // 41 files: 0..23 top-24, 24..39 recent completed (<30m ago), #40 actively generating (5s ago), ALL stable length!
-        for i in 0..41usize {
-            let p = sessions_dir.join(format!("rollout-2026-12-26T00-00-{i:03}-sat{i:03}.jsonl"));
-            let content = if i == 40 {
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t_sat_active"}}}}"#,
-                    (now - Duration::seconds(5)).to_rfc3339()
-                )
-            } else {
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t_done_{i}"}}}}"#,
-                    (now - Duration::minutes(5)).to_rfc3339()
-                )
-            };
-            fs::write(&p, format!("{content}\n")).unwrap();
-            let st_time = std::time::SystemTime::now() - std::time::Duration::from_secs((i as u64 + 1) * 10);
-            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-            f.set_modified(st_time).unwrap();
-        }
-
-        let mut scanner = UnifiedConversationScanner::new();
-        let first = scanner.refresh(&paths, now);
-        assert_eq!(first.live_rate.generating_count, 1);
-        // An admitted live file remains selected without a length change.
-        let snap2 = scanner.refresh(&paths, now + Duration::seconds(11));
-        assert!(
-            snap2.turns.iter().any(|t| t.turn_id == "t_sat_active" && t.phase == "generating"),
-            "active candidate #41 deferred on cold-start slot saturation must be admitted on next sweep"
-        );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn agy_poll_file_18s_pause_cold_reject_stays_rejected_and_done_replay_keeps_end() {
-        let tmp = std::env::temp_dir().join(format!("zgs-scanner-agy-poll-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp).unwrap();
-        let now = Utc::now();
-
-        // A) Real poll_file with an 18-second live pause preserves completed non-tool reply!
-        let p_pause = tmp.join("pause.jsonl");
-        let t0 = now - Duration::seconds(20);
-        fs::write(
-            &p_pause,
-            format!(
-                "{{\"step_index\":1,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"{}\",\"content\":\"hi\"}}\n",
-                t0.to_rfc3339()
-            ),
-        )
-        .unwrap();
-        let mut st_pause = AgyFileState::new("agy-p".into());
-        st_pause.poll_file(&p_pause, t0 + Duration::seconds(1));
-        let mut c = fs::read_to_string(&p_pause).unwrap();
-        c.push_str(&format!(
-            "{{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{}\",\"model\":\"gemini-4-neon\",\"output_tokens\":500,\"tool_calls\":[]}}\n",
-            t0.to_rfc3339()
-        ));
-        fs::write(&p_pause, &c).unwrap();
-        let f_p = std::fs::OpenOptions::new().write(true).open(&p_pause).unwrap();
-        f_p.set_modified(std::time::SystemTime::from(t0 + Duration::seconds(18))).unwrap();
-        st_pause.poll_file(&p_pause, t0 + Duration::seconds(19));
-        assert_eq!(st_pause.samples.len(), 1, "real poll_file after 18s pause must preserve reply");
-        assert!((st_pause.samples[0].duration_secs() - 18.0).abs() < 0.5);
-
-        // C) Replaying the SAME completed DONE step 40s later MUST NOT bump its original end timestamp!
-        let orig_end = st_pause.samples[0].end;
-        c.push_str(&format!(
-            "{{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{}\",\"model\":\"gemini-4-neon\",\"output_tokens\":500,\"tool_calls\":[]}}\n",
-            t0.to_rfc3339()
-        ));
-        fs::write(&p_pause, &c).unwrap();
-        let f_p2 = std::fs::OpenOptions::new().write(true).open(&p_pause).unwrap();
-        f_p2.set_modified(std::time::SystemTime::from(t0 + Duration::seconds(55))).unwrap();
-        st_pause.poll_file(&p_pause, t0 + Duration::seconds(56));
-        assert_eq!(st_pause.samples.len(), 1);
-        assert_eq!(st_pause.samples[0].end, orig_end, "DONE step replay must not move original end timestamp");
-
-        // B) Cold-start rejected >max_gap sample MUST NOT resurrect when a subsequent live poll appends USER_INPUT!
-        let p_rej = tmp.join("reject.jsonl");
-        let r0 = now - Duration::seconds(420);
-        let mut rc = format!(
-            "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{}\",\"model\":\"gemini-4-neon\",\"output_tokens\":500,\"tool_calls\":[]}}\n",
-            r0.to_rfc3339()
-        );
-        fs::write(&p_rej, &rc).unwrap();
-        let f_r = std::fs::OpenOptions::new().write(true).open(&p_rej).unwrap();
-        f_r.set_modified(std::time::SystemTime::from(r0 + Duration::seconds(400))).unwrap();
-        let mut st_rej = AgyFileState::new("agy-r".into());
-        st_rej.poll_file(&p_rej, r0 + Duration::seconds(405));
-        assert!(st_rej.samples.is_empty(), "cold-start 400s gap must be rejected");
-
-        rc.push_str(&format!(
-            "{{\"step_index\":2,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"{}\",\"content\":\"next\"}}\n",
-            (r0 + Duration::seconds(410)).to_rfc3339()
-        ));
-        fs::write(&p_rej, &rc).unwrap();
-        let f_r2 = std::fs::OpenOptions::new().write(true).open(&p_rej).unwrap();
-        f_r2.set_modified(std::time::SystemTime::from(r0 + Duration::seconds(410))).unwrap();
-        st_rej.poll_file(&p_rej, r0 + Duration::seconds(410));
-        assert!(
-            st_rej.samples.is_empty(),
-            "rejected cold-start gap must stay rejected on subsequent live poll"
-        );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn grok_phase_hint_resets_across_intervening_tools_or_completed_phase() {
-        let tmp =
-            std::env::temp_dir().join(format!("zgs-scanner-grok-phase-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp).unwrap();
-        let t0 = DateTime::parse_from_rfc3339("2026-12-26T08:30:00Z").unwrap().with_timezone(&Utc);
-        fs::write(tmp.join("summary.json"), r#"{"current_model_id":"grok-4"}"#).unwrap();
-        fs::write(
-            tmp.join("usage.json"),
-            r#"{"turns":[{"turnNumber":1,"primaryModelId":"grok-4","startedAt":"2026-12-26T08:30:00Z"}]}"#,
-        )
-        .unwrap();
-        let mut lines = String::from(
-            r#"{"timestamp":"2026-12-26T08:30:00.000Z","params":{"update":{"sessionUpdate":"agent_message_chunk","text":"a"}}}"#,
-        );
-        lines.push('\n');
-        fs::write(tmp.join("updates.jsonl"), &lines).unwrap();
-        let (_, _, ls1) = parse_grok_dir("gp1", &tmp, t0, t0 + Duration::seconds(1), None);
-        let live1 = ls1.unwrap();
-        assert_eq!(live1.phase_started_at, Some(t0));
-
-        // Append tool_call at t0+5s AND new agent_message_chunk at t0+25s in one poll batch!
-        lines.push_str(
-            r#"{"timestamp":"2026-12-26T08:30:05.000Z","params":{"update":{"sessionUpdate":"tool_call","name":"exec"}}}"#,
-        );
-        lines.push('\n');
-        lines.push_str(
-            r#"{"timestamp":"2026-12-26T08:30:25.000Z","params":{"update":{"sessionUpdate":"agent_message_chunk","text":"b"}}}"#,
-        );
-        lines.push('\n');
-        fs::write(tmp.join("updates.jsonl"), &lines).unwrap();
-
-        let (_, _, ls2) = parse_grok_dir(
-            "gp1",
-            &tmp,
-            t0 + Duration::seconds(25),
-            t0 + Duration::seconds(28),
-            Some((live1.phase.clone(), t0, live1.last_activity)),
-        );
-        let live2 = ls2.unwrap();
-        assert_eq!(live2.phase, "generating");
-        assert_eq!(
-            live2.phase_started_at,
-            Some(t0 + Duration::seconds(25)),
-            "phase_started_at must reset to t0+25s after intervening tool_call instead of reusing t0"
-        );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn grok_turn_id_null_fallback_elapsed_exclusion_exact_line_cut_and_future_sub_500ms_guard() {
-        let tmp = std::env::temp_dir().join(format!("zgs-scanner-grok-edge-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp).unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-26T08:40:30.000Z").unwrap().with_timezone(&Utc);
-        fs::write(tmp.join("summary.json"), r#"{"current_model_id":"grok-4"}"#).unwrap();
-        fs::write(
-            tmp.join("usage.json"),
-            r#"{"turns":[{"turnNumber":2,"primaryModelId":"grok-4","outputTokens":1200,"startedAt":"2026-12-26T08:40:00Z"}]}"#,
-        )
-        .unwrap();
-
-        // 1) turnId="abc" + turnNumber=2 matches usage turnNumber=2;
-        // 2) Duplicate with responseId=null + turnId="g1" deduplicates cleanly;
-        // 3) Wall-clock elapsed_ms fallback (apiDurationMs=0) excluded from pure-LLM buckets;
-        // 4) Future sub-500ms call (end=now+200ms, apiDurationMs=100ms) REJECTED!
-        let updates = [
-            r#"{"timestamp":"2026-12-26T08:40:10.000Z","params":{"update":{"sessionUpdate":"turn_completed","responseId":null,"turnId":"abc","turnNumber":2,"modelId":"grok-4","usage":{"outputTokens":600,"apiDurationMs":6000}}}}"#,
-            r#"{"timestamp":"2026-12-26T08:40:10.000Z","params":{"update":{"sessionUpdate":"turn_completed","responseId":null,"turnId":"abc","turnNumber":2,"modelId":"grok-4","usage":{"outputTokens":600,"apiDurationMs":6000}}}}"#,
-            r#"{"timestamp":"2026-12-26T08:40:20.000Z","params":{"update":{"sessionUpdate":"turn_completed","responseId":"r_wall","turnNumber":2,"modelId":"grok-4","elapsed_ms":60000,"usage":{"outputTokens":600,"apiDurationMs":0}}}}"#,
-            r#"{"timestamp":"2026-12-26T08:40:30.200Z","params":{"update":{"sessionUpdate":"turn_completed","responseId":"r_future","turnNumber":2,"modelId":"grok-4","usage":{"outputTokens":300,"apiDurationMs":100}}}}"#,
-        ]
-        .join("\n");
-        fs::write(tmp.join("updates.jsonl"), format!("{updates}\n")).unwrap();
-
-        let (turn_opt, samples, _) = parse_grok_dir("ge1", &tmp, now, now, None);
-        // Must have exactly 2 samples (deduped "abc" + "r_wall"); future sub-500ms "r_future" MUST be rejected!
-        assert_eq!(samples.len(), 2);
-        assert!(samples.iter().all(|s| s.sample_key.as_deref() != Some("grok-r_future")));
-        let turn = turn_opt.unwrap();
-        assert_eq!(turn.turn_model_buckets.len(), 1, "turnId+turnNumber match must populate pure-LLM bucket");
-        assert_eq!(
-            turn.turn_model_buckets[0].output_tokens, 600,
-            "elapsed_ms fallback must not contaminate pure-LLM bucket"
-        );
-        assert!((turn.turn_model_buckets[0].duration_secs - 6.0).abs() < 0.05);
-
-        // Exact 256 KiB line boundary cut: preceding byte is '\n', sole turn_completed sits at exact start_off!
-        let sole = r#"{"timestamp":"2026-12-26T08:40:15.000Z","params":{"update":{"sessionUpdate":"turn_completed","responseId":"r_exact","turnNumber":2,"modelId":"grok-4","usage":{"outputTokens":500,"apiDurationMs":5000}}}}"#;
-        let filler_line = format!(
-            "{{\"timestamp\":\"2026-12-26T08:40:16.000Z\",\"params\":{{\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"text\":\"{}\"}}}}}}\n",
-            "x".repeat(900)
-        );
-        let mut suffix = format!("{sole}\n");
-        while suffix.len() < 256 * 1024 {
-            suffix.push_str(&filler_line);
-        }
-        // Trim suffix to EXACTLY 256 KiB by padding a final short line!
-        let exact_tail_len = 256 * 1024;
-        let mut exact_suffix = format!("{sole}\n");
-        while exact_suffix.len() + filler_line.len() + 200 <= exact_tail_len {
-            exact_suffix.push_str(&filler_line);
-        }
-        let rem = exact_tail_len - exact_suffix.len();
-        let pad_hdr = r#"{"timestamp":"2026-12-26T08:40:17.000Z","params":{"update":{"sessionUpdate":"agent_message_chunk","text":""#;
-        let pad_ftr = "\"}}}\n";
-        let pad_len = rem - pad_hdr.len() - pad_ftr.len();
-        exact_suffix.push_str(pad_hdr);
-        exact_suffix.push_str(&"a".repeat(pad_len));
-        exact_suffix.push_str(pad_ftr);
-        assert_eq!(exact_suffix.len(), exact_tail_len);
-        let prefix = "old-prefix-line\n";
-        fs::write(tmp.join("updates.jsonl"), format!("{prefix}{exact_suffix}")).unwrap();
-
-        let (_, exact_samples, _) = parse_grok_dir("ge2", &tmp, now, now, None);
-        assert_eq!(
-            exact_samples.len(),
-            1,
-            "exact line-boundary 256 KiB cut must preserve the complete first line"
-        );
-        assert_eq!(exact_samples[0].sample_key.as_deref(), Some("grok-r_exact"));
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn turn_llm_tracker_257_plus_calls_update_folded_key_exact_and_maps_bounded() {
-        let mut tracker = TurnLlmTracker::default();
-        for i in 0..300usize {
-            tracker.record(Some(&format!("k{i}")), Some("gpt-6.3-astra"), Some("max"), 100, 1.0);
-        }
-        assert_eq!(tracker.active_calls.len(), MAX_TURN_ACTIVE_CALL_KEYS);
-        // Now update folded key k0 from 100 -> 110 tokens: MUST add ONLY +10 tokens and 0.0 extra secs!
-        tracker.record(Some("k0"), Some("gpt-6.3-astra"), Some("max"), 110, 1.0);
-        let (out, secs, buckets) = tracker.totals();
-        assert_eq!(out, 300 * 100 + 10);
-        assert!((secs - 300.0).abs() < 0.01);
-        assert_eq!(buckets.len(), 1);
-        assert!((buckets[0].max_call_tok_s - 110.0).abs() < 0.01);
-
-        // Verify Codex applied_response_usage stays bounded past MAX_USAGE_TRACK_ENTRIES!
-        let base = DateTime::parse_from_rfc3339("2026-12-26T09:00:00Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("bound".into(), PathBuf::from("."), "Codex".into());
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T09:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t_b"}}"#,
-            base,
-        );
-        for i in 0..1100usize {
-            let line = format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r{i}","model":"gpt-6.3","usage":{{"output_tokens":10}}}}}}"#,
-                (base + Duration::milliseconds((i as i64) + 1)).to_rfc3339()
-            );
-            st.process_line(line.as_bytes(), base + Duration::seconds(20));
-        }
-        assert!(st.applied_response_usage.len() <= MAX_USAGE_TRACK_ENTRIES);
-        assert!(st.seen_response_ids.len() <= MAX_SEEN_RESPONSE_IDS);
-    }
-
-    #[test]
-    fn claude_streaming_null_id_to_valid_message_id_migrates_without_splitting_and_clears_bounds() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T07:10:30Z").unwrap().with_timezone(&Utc);
-        let mut st = ClaudeFileState::new("cl-mig".into());
-        for l in [
-            r#"{"timestamp":"2026-12-26T07:10:10.000Z","type":"user","message":{"content":"hi"}}"#,
-            r#"{"timestamp":"2026-12-26T07:10:14.000Z","type":"assistant","requestId":"req_42","message":{"id":null,"model":"claude-opus","stop_reason":null,"usage":{"output_tokens":120}}}"#,
-            r#"{"timestamp":"2026-12-26T07:10:18.000Z","type":"assistant","requestId":"req_42","message":{"id":"msg_42","model":"claude-opus","stop_reason":"end_turn","usage":{"output_tokens":300}}}"#,
-        ] {
-            st.process_line(l.as_bytes(), now);
-        }
-        let turn = st.to_turn(now).unwrap();
-        assert_eq!(turn.output_tokens, 300, "null->message.id upgrade must not sum 120+300");
-        assert_eq!(st.samples.len(), 1);
-        assert_eq!(st.samples[0].sample_key.as_deref(), Some("msg_42"));
-        assert!(
-            (st.samples[0].duration_secs() - 8.0).abs() < 0.05,
-            "upgraded message must preserve original user boundary at 07:10:10 (got {}s)",
-            st.samples[0].duration_secs()
-        );
-
-        // A new user turn starts a fresh message and alias table.
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T07:10:20.000Z","type":"user","message":{"content":"turn 2"}}"#,
-            now,
-        );
-        assert!(st.messages.is_empty());
-        assert!(st.req_to_msg_key.is_empty());
-    }
-
-    #[test]
-    fn codex_bootstrap_exact_start_updates_phase_started_and_big_bom_head_parses() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T03:01:35Z").unwrap().with_timezone(&Utc);
-        let mut st = CodexFileState::new("boot_ph".into(), PathBuf::from("."), "Codex".into());
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T03:01:28.935Z","type":"response_item","payload":{"type":"reasoning"}}"#,
-            now,
-        );
-        st.process_line(
-            br#"{"timestamp":"2026-12-26T03:01:28.936Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning"},"started_at_ms":1798254084421}}"#,
-            now,
-        );
-        // Before token_usage_record arrives, live_session phase_started_at MUST already reflect exact 24.421s!
-        let ls = st.to_live_session(now).unwrap();
-        assert_eq!(
-            ls.phase_started_at,
-            Some(DateTime::parse_from_rfc3339("2026-12-26T03:01:24.421Z").unwrap().with_timezone(&Utc))
-        );
-
-        // >1 MiB BOM + CRLF cold-start files parse head metadata for both Codex and AGY!
-        let tmp = std::env::temp_dir().join(format!("zgs-scanner-bom-big-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp).unwrap();
-        let filler = format!("{{\"type\":\"noop\",\"pad\":\"{}\"}}\r\n", "z".repeat(4000));
-        let mut big_codex = String::from(
-            "\u{feff}{\"timestamp\":\"2026-12-26T03:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"cwd\":\"D:/projects/DemoRepo\"}}\r\n",
-        );
-        while big_codex.len() < (BOOTSTRAP_TAIL_BYTES as usize) + 8192 {
-            big_codex.push_str(&filler);
-        }
-        big_codex.push_str("{\"timestamp\":\"2026-12-26T03:01:20Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"tb\"}}\r\n");
-        let cpath = tmp.join("big_codex.jsonl");
-        fs::write(&cpath, &big_codex).unwrap();
-        let mut cst = CodexFileState::new("bc".into(), tmp.clone(), "Codex".into());
-        cst.poll_file(&cpath, now);
-        assert_eq!(cst.project_name.as_deref(), Some("DemoRepo"));
-
-        let mut big_agy = String::from(
-            "\u{feff}{\"step_index\":1,\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"2026-12-26T03:00:00Z\",\"content\":\"Big BOM Title\"}\r\n",
-        );
-        while big_agy.len() < (BOOTSTRAP_TAIL_BYTES as usize) + 8192 {
-            big_agy.push_str(&filler);
-        }
-        big_agy.push_str("{\"step_index\":99,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-26T03:01:20Z\",\"model\":\"gemini-4-neon\",\"output_tokens\":200,\"tool_calls\":[]}\r\n");
-        let apath = tmp.join("big_agy.jsonl");
-        fs::write(&apath, &big_agy).unwrap();
-        let mut ast = AgyFileState::new("ba".into());
-        ast.poll_file(&apath, now);
-        assert_eq!(ast.title.as_deref(), Some("Big BOM Title"));
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn refresh_keeps_recorded_response_monotonic_across_empty_window_tick() {
-        let tmp = std::env::temp_dir().join(format!("zgs-scanner-mono-gap-{}", uuid::Uuid::new_v4().simple()));
-        let paths = isolated_paths(&tmp);
-        let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
-        fs::create_dir_all(&sessions_dir).unwrap();
-        let rollout = sessions_dir.join("rollout-2026-12-26T09-00-00-sid_mg.jsonl");
-
-        let now = Utc::now();
-        let t0 = now - Duration::seconds(20);
-        // Simulate prior high-water mark at `t0` still inside [now-30s, now].
-        let mut scanner = UnifiedConversationScanner::new();
-        scanner.last_recorded_response_at = Some(t0);
-
-        // Tick 1: empty window -> output None, but internal high-water mark preserved!
-        let snap1 = scanner.refresh(&paths, now);
-        assert!(snap1.live_rate.latest_response_at.is_none());
-        assert_eq!(scanner.last_recorded_response_at, Some(t0));
-
-        // Tick 2: slightly earlier response at `t0 - 1s` arrives while `t0` is still within 30s -> must clamp to `t0`!
-        let earlier = t0 - Duration::seconds(1);
-        let lines = [
-            format!(
-                r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t1"}}}}"#,
-                (earlier - Duration::seconds(4)).to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r_e","model":"gpt-6.3","usage":{{"output_tokens":400}}}}}}"#,
-                earlier.to_rfc3339()
-            ),
-        ];
-        fs::write(&rollout, format!("{}\n", lines.join("\n"))).unwrap();
-        let snap2 = scanner.refresh(&paths, now + Duration::seconds(1));
-        assert_eq!(snap2.live_rate.latest_response_at, Some(t0));
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn all_providers_reject_future_skewed_samples_consistently_in_turn_and_rate() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T10:00:00Z").unwrap().with_timezone(&Utc);
-        let start = now - Duration::seconds(5);
-        let future_end = now + Duration::seconds(10); // > FUTURE_CLOCK_SKEW_SECS (5s)
-
-        // Codex
-        let mut cst = CodexFileState::new("cfut".into(), PathBuf::from("."), "Codex".into());
-        cst.process_line(
-            format!(
-                r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"tf1"}}}}"#,
-                start.to_rfc3339()
-            )
-            .as_bytes(),
-            now,
-        );
-        cst.process_line(
-            format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"rf1","model":"gpt-6.3","usage":{{"output_tokens":500}}}}}}"#,
-                future_end.to_rfc3339()
-            )
-            .as_bytes(),
-            now,
-        );
-        assert!(cst.samples.is_empty());
-        assert!(cst.to_turn(now).unwrap().turn_model_buckets.is_empty());
-
-        // Claude
-        let mut clst = ClaudeFileState::new("clfut".into());
-        clst.process_line(
-            format!(r#"{{"timestamp":"{}","type":"user","message":{{"content":"hi"}}}}"#, start.to_rfc3339())
-                .as_bytes(),
-            now,
-        );
-        clst.process_line(
-            format!(
-                r#"{{"timestamp":"{}","type":"assistant","message":{{"id":"mf1","model":"claude-opus","stop_reason":"end_turn","usage":{{"output_tokens":500}}}}}}"#,
-                future_end.to_rfc3339()
-            )
-            .as_bytes(),
-            now,
-        );
-        assert!(clst.samples.is_empty());
-        assert!(clst.to_turn(now).unwrap().turn_model_buckets.is_empty());
-
-        // AGY (tool step with future created_at > now + 5s)
-        let mut ast = AgyFileState::new("afut".into());
-        ast.process_line(
-            format!(
-                r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"gemini-4-neon","output_tokens":500,"tool_calls":[{{"name":"r"}}]}}"#,
-                start.to_rfc3339()
-            )
-            .as_bytes(),
-            now,
-            now,
-            true,
-        );
-        ast.process_line(
-            format!(
-                r#"{{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"{}"}}"#,
-                future_end.to_rfc3339()
-            )
-            .as_bytes(),
-            now,
-            now,
-            true,
-        );
-        assert!(ast.samples.is_empty());
-        assert!(ast.to_turn(now).unwrap().turn_model_buckets.is_empty());
-    }
-
-    #[test]
-    fn agy_same_batch_update_preserves_elapsed_time() {
-        let now = Utc::now();
-        let t0 = now - Duration::seconds(20);
-        let mut st = AgyFileState::new("agy-r301".into());
-        st.process_line(
-            format!(
-                r#"{{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"gemini-4-neon","output_tokens":200,"tool_calls":[]}}"#,
-                t0.to_rfc3339()
-            )
-            .as_bytes(),
-            t0 + Duration::seconds(19),
-            t0 + Duration::seconds(19),
-            true,
-        );
-        st.process_line(
-            format!(
-                r#"{{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"gemini-4-neon","output_tokens":350,"tool_calls":[]}}"#,
-                t0.to_rfc3339()
-            )
-            .as_bytes(),
-            t0 + Duration::seconds(19),
-            t0 + Duration::seconds(19),
-            true,
-        );
-        st.flush_pending_planner(t0 + Duration::seconds(19), t0 + Duration::seconds(19));
-        assert_eq!(st.samples.len(), 1);
-        assert_eq!(st.samples[0].output_tokens, 350);
-        assert!(
-            (st.samples[0].duration_secs() - 19.0).abs() < 0.2,
-            "same-batch step update must keep 19s duration (got {}s)",
-            st.samples[0].duration_secs()
-        );
-        let turn = st.to_turn(t0 + Duration::seconds(19)).unwrap();
-        assert!((turn.turn_llm_duration_secs - 19.0).abs() < 0.2);
-    }
-
-    #[test]
-    fn agy_cold_rejection_survives_done_replay() {
-        let now = Utc::now();
-        let tmp = std::env::temp_dir().join(format!("zgs-r302-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp).unwrap();
-        let p = tmp.join("rej_replay.jsonl");
-        let r0 = now - Duration::seconds(420);
-        let mut content = format!(
-            "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{}\",\"model\":\"gemini-4-neon\",\"output_tokens\":500,\"tool_calls\":[]}}\n",
-            r0.to_rfc3339()
-        );
-        fs::write(&p, &content).unwrap();
-        let f1 = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-        f1.set_modified(std::time::SystemTime::from(r0 + Duration::seconds(400))).unwrap();
-        let mut st_rej = AgyFileState::new("agy-r302".into());
-        st_rej.poll_file(&p, r0 + Duration::seconds(405));
-        assert!(st_rej.samples.is_empty());
-
-        // Replay exact DONE (and even positive-delta DONE!) on live poll 5s later -> MUST STILL BE EMPTY!
-        content.push_str(&format!(
-            "{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{}\",\"model\":\"gemini-4-neon\",\"output_tokens\":520,\"tool_calls\":[]}}\n",
-            r0.to_rfc3339()
-        ));
-        fs::write(&p, &content).unwrap();
-        let f2 = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-        f2.set_modified(std::time::SystemTime::from(r0 + Duration::seconds(410))).unwrap();
-        st_rej.poll_file(&p, r0 + Duration::seconds(410));
-        assert!(
-            st_rej.samples.is_empty(),
-            "cold-rejected AGY step must stay rejected across DONE replay on live poll"
-        );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn grok_prior_turn_without_turn_id_never_leaks_into_new_turn() {
-        let tmp = std::env::temp_dir().join(format!("zgs-r303-{}", uuid::Uuid::new_v4().simple()));
-        fs::create_dir_all(&tmp).unwrap();
-        let now = DateTime::parse_from_rfc3339("2026-12-26T11:00:20Z").unwrap().with_timezone(&Utc);
-        fs::write(tmp.join("summary.json"), r#"{"current_model_id":"grok-4"}"#).unwrap();
-        fs::write(
-            tmp.join("usage.json"),
-            r#"{"turns":[{"turnNumber":2,"primaryModelId":"grok-4","outputTokens":0,"startedAt":"2026-12-26T11:00:10Z"}]}"#,
-        )
-        .unwrap();
-        // Prior-turn turn_completed has responseId ONLY (no turnNumber / turnId) and ended 1s BEFORE new turn startedAt!
-        let updates = [
-            r#"{"timestamp":"2026-12-26T11:00:09.000Z","params":{"update":{"sessionUpdate":"turn_completed","responseId":"old_resp","modelId":"grok-4","usage":{"outputTokens":500,"apiDurationMs":5000}}}}"#,
-            r#"{"timestamp":"2026-12-26T11:00:12.000Z","params":{"update":{"sessionUpdate":"agent_message_chunk","text":"new"}}}"#,
-        ]
-        .join("\n");
-        fs::write(tmp.join("updates.jsonl"), format!("{updates}\n")).unwrap();
-
-        let (turn_opt, samples, _) = parse_grok_dir("g_r303", &tmp, now, now, None);
-        assert_eq!(samples.len(), 1, "prior sample still counts in 30s confirmed throughput");
-        assert!(samples[0].turn_id.is_none(), "non-matching turn-less sample must not inherit new turn_id");
-        let turn = turn_opt.unwrap();
-        assert_eq!(turn.turn_llm_output_tokens, 0);
-        assert!(turn.last_response_tok_s.is_none());
-        assert!(turn.turn_model_buckets.is_empty());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn codex_missing_turn_ids_are_unique() {
-        let now = Utc::now();
-
-        let mut st_tid = CodexFileState::new("r304".into(), PathBuf::from("."), "Codex".into());
-        for l in [
-            format!(
-                r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":null}}}}"#,
-                (now - Duration::seconds(15)).to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r1","model":"gpt-6.3","usage":{{"output_tokens":500}}}}}}"#,
-                (now - Duration::seconds(10)).to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_complete"}}}}"#,
-                (now - Duration::seconds(10)).to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started"}}}}"#,
-                (now - Duration::seconds(5)).to_rfc3339()
-            ),
-        ] {
-            st_tid.process_line(l.as_bytes(), now);
-        }
-        let t_new = st_tid.to_turn(now).unwrap();
-        assert_eq!(t_new.turn_id, "turn-2");
-        assert!(t_new.last_response_tok_s.is_none());
-    }
-
-    #[test]
-    fn codex_usage_correction_freezes_while_waiting_for_tools() {
-        let now = Utc::now();
-        let t_base = now - Duration::seconds(20);
-        let mut st_frz = CodexFileState::new("r305".into(), PathBuf::from("."), "Codex".into());
-        for l in [
-            format!(
-                r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t1"}}}}"#,
-                t_base.to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"response_item","payload":{{"type":"function_call","call_id":"c1"}}}}"#,
-                (t_base + Duration::seconds(5)).to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"response_item","payload":{{"type":"function_call","call_id":"c2"}}}}"#,
-                (t_base + Duration::seconds(5)).to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r1","model":"gpt-6.3","usage":{{"output_tokens":400}}}}}}"#,
-                (t_base + Duration::seconds(5)).to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"response_item","payload":{{"type":"function_call_output","call_id":"c2"}}}}"#,
-                (t_base + Duration::seconds(8)).to_rfc3339()
-            ),
-            // Late output correction arrives at +9s while c1 is STILL executing!
-            format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r1","model":"gpt-6.3","usage":{{"output_tokens":480}}}}}}"#,
-                (t_base + Duration::seconds(9)).to_rfc3339()
-            ),
-        ] {
-            st_frz.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st_frz.phase, "tools");
-        assert_eq!(st_frz.samples.len(), 1);
-        assert_eq!(st_frz.samples[0].output_tokens, 480);
-        assert!(
-            (st_frz.samples[0].duration_secs() - 5.0).abs() < 0.05,
-            "r1 duration must stay frozen at 5.0s during tool wait (got {}s)",
-            st_frz.samples[0].duration_secs()
-        );
-    }
-
-    #[test]
-    fn codex_input_only_then_output_materializes_sample() {
-        let now = Utc::now();
-        let mut st_zero = CodexFileState::new("r306".into(), PathBuf::from("."), "Codex".into());
-        for l in [
-            format!(
-                r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"tz"}}}}"#,
-                (now - Duration::seconds(6)).to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"rz","model":"gpt-6.3","usage":{{"input_tokens":1000}}}}}}"#,
-                (now - Duration::seconds(2)).to_rfc3339()
-            ),
-            format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"rz","model":"gpt-6.3","usage":{{"input_tokens":1000,"output_tokens":300}}}}}}"#,
-                (now - Duration::seconds(1)).to_rfc3339()
-            ),
-        ] {
-            st_zero.process_line(l.as_bytes(), now);
-        }
-        assert_eq!(st_zero.samples.len(), 1, "0->300 output update must materialize live sample");
-        let rate_z = compute_live_rate(&st_zero.samples, &[], now);
-        assert!((rate_z.measured_tok_s - 10.0).abs() < 0.1);
-    }
-
-    #[test]
-    fn codex_old_response_replay_keeps_next_call_intact() {
-        let now = Utc::now();
-        let mut st_1025 = CodexFileState::new("r309".into(), PathBuf::from("."), "Codex".into());
-        let start_1025 = now - Duration::seconds(600);
-        st_1025.process_line(
-            format!(
-                r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t_1025"}}}}"#,
-                start_1025.to_rfc3339()
-            )
-            .as_bytes(),
-            now,
-        );
-        for i in 0..1025usize {
-            let ts = start_1025 + Duration::milliseconds((i as i64 + 1) * 400);
-            let out_ts = ts + Duration::milliseconds(100);
-            st_1025.process_line(
-                format!(
-                    r#"{{"timestamp":"{}","type":"response_item","payload":{{"type":"custom_tool_call","call_id":"c{i}"}}}}"#,
-                    ts.to_rfc3339()
-                )
-                .as_bytes(),
-                now,
-            );
-            st_1025.process_line(
-                format!(
-                    r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r{i}","model":"gpt-6.3","usage":{{"output_tokens":100}}}}}}"#,
-                    ts.to_rfc3339()
-                )
-                .as_bytes(),
-                now,
-            );
-            st_1025.process_line(
-                format!(
-                    r#"{{"timestamp":"{}","type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"c{i}"}}}}"#,
-                    out_ts.to_rfc3339()
-                )
-                .as_bytes(),
-                now,
-            );
-        }
-        let next_start = st_1025.llm_call_start.expect("next call active after call #1024 output");
-        assert_eq!(st_1025.turn_output, 1025 * 100);
-        // Replay r0 -> must NOT add 100 to turn_output and must NOT clear next_start!
-        st_1025.process_line(
-            format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r0","model":"gpt-6.3","usage":{{"output_tokens":100}}}}}}"#,
-                (now - Duration::seconds(1)).to_rfc3339()
-            )
-            .as_bytes(),
-            now,
-        );
-        assert_eq!(st_1025.turn_output, 1025 * 100);
-        assert_eq!(st_1025.llm_call_start, Some(next_start));
-    }
-
-    #[test]
-    fn codex_partial_future_results_use_effective_duration() {
-        let now = Utc::now();
-        let mut st_pf = CodexFileState::new("r310".into(), PathBuf::from("."), "Codex".into());
-        st_pf.process_line(
-            format!(
-                r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"tpf"}}}}"#,
-                (now - Duration::seconds(5)).to_rfc3339()
-            )
-            .as_bytes(),
-            now,
-        );
-        st_pf.process_line(
-            format!(
-                r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"rpf","model":"gpt-6.3","usage":{{"output_tokens":300}}}}}}"#,
-                (now + Duration::seconds(2)).to_rfc3339()
-            )
-            .as_bytes(),
-            now,
-        );
-        let t_pf = st_pf.to_turn(now).unwrap();
-        let r_pf = compute_live_rate(&st_pf.samples, &[], now);
-        assert!((t_pf.last_response_tok_s.unwrap() - 60.0).abs() < 0.2);
-        assert!((r_pf.sessions[0].last_response_tok_s.unwrap() - 60.0).abs() < 0.2);
-        assert!((t_pf.turn_llm_duration_secs - 5.0).abs() < 0.05);
-    }
-
-    #[test]
-    fn claude_partial_chunk_preserves_input() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T12:00:30Z").unwrap().with_timezone(&Utc);
-        let mut st = ClaudeFileState::new("cl-r307".into());
-        for l in [
-            r#"{"timestamp":"2026-12-26T12:00:10.000Z","type":"user","message":{"content":"hi"}}"#,
-            // Chunk 1: large input_tokens=1000, output_tokens=0, id=null
-            r#"{"timestamp":"2026-12-26T12:00:14.000Z","type":"assistant","requestId":"req_7","message":{"id":null,"model":"claude-opus","stop_reason":null,"usage":{"input_tokens":1000,"output_tokens":0}}}"#,
-            // Final chunk: id=msg_7, output_tokens=300, omits input_tokens!
-            r#"{"timestamp":"2026-12-26T12:00:18.000Z","type":"assistant","requestId":"req_7","message":{"id":"msg_7","model":"claude-opus","stop_reason":"end_turn","usage":{"output_tokens":300}}}"#,
-        ] {
-            st.process_line(l.as_bytes(), now);
-        }
-        let turn = st.to_turn(now).unwrap();
-        assert_eq!(turn.input_tokens, Some(1000));
-        assert_eq!(
-            turn.output_tokens, 300,
-            "partial final chunk omitting input_tokens must still advance output_tokens to 300"
-        );
-        assert_eq!(turn.turn_llm_output_tokens, 300);
-    }
-
-    #[test]
-    fn claude_evicted_messages_stay_idempotent_while_receipts_are_retained() {
-        let now = DateTime::parse_from_rfc3339("2026-12-26T12:00:30Z").unwrap().with_timezone(&Utc);
-        let mut st_big = ClaudeFileState::new("cl-r311".into());
-        st_big.process_line(
-            br#"{"timestamp":"2026-12-26T11:50:00.000Z","type":"user","message":{"content":"long"}}"#,
-            now,
-        );
-        let count = MAX_USAGE_TRACK_ENTRIES + 5;
-        for i in 0..count {
-            let line = format!(
-                r#"{{"timestamp":"2026-12-26T11:55:00.000Z","type":"assistant","message":{{"id":"m{i}","model":"claude-opus","stop_reason":"tool_use","usage":{{"output_tokens":10}}}}}}"#
-            );
-            st_big.process_line(line.as_bytes(), now);
-        }
-        assert!(st_big.messages.len() <= MAX_USAGE_TRACK_ENTRIES);
-        for value in [10, 10, 15, 15] {
-            let correction = json!({"timestamp":now,"type":"assistant","message":{"id":"m0","usage":{"output_tokens":value}}});
-            st_big.process_line(correction.to_string().as_bytes(), now);
-            let turn = st_big.to_turn(now).unwrap();
-            assert_eq!(turn.output_tokens, (count as i64 - 1) * 10 + value);
-            assert_eq!(turn.turn_llm_output_tokens, turn.output_tokens);
-        }
-    }
-
-    #[test]
-    fn codex_tail_probe_handles_over_64kib_trailing_line() {
-        let tmp = std::env::temp_dir().join(format!("zgs-r308-{}", uuid::Uuid::new_v4().simple()));
-        let paths = isolated_paths(&tmp);
-        let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
-        fs::create_dir_all(&sessions_dir).unwrap();
-        let now = Utc::now();
-
-        // 26 files: #0..#23 top-24, #25 sits beyond top-24 and ends with a 90 KiB function_call_output line!
-        for i in 0..26usize {
-            let p = sessions_dir.join(format!("rollout-2026-12-26T00-00-{i:03}-big{i:03}.jsonl"));
-            let content = if i == 25 {
-                format!(
-                    "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_started\",\"turn_id\":\"t_big_tail\"}}}}\n{{\"timestamp\":\"{}\",\"type\":\"response_item\",\"payload\":{{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"{}\"}}}}\n",
-                    (now - Duration::seconds(10)).to_rfc3339(),
-                    (now - Duration::seconds(5)).to_rfc3339(),
-                    "X".repeat(90 * 1024)
-                )
-            } else {
-                format!(
-                    "{{\"timestamp\":\"{}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"task_complete\",\"turn_id\":\"t_d_{i}\"}}}}\n",
-                    (now - Duration::hours(5)).to_rfc3339()
-                )
-            };
-            fs::write(&p, content).unwrap();
-            let st_time = std::time::SystemTime::now() - std::time::Duration::from_secs((i as u64 + 1) * 10);
-            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-            f.set_modified(st_time).unwrap();
-        }
-        let mut scanner = UnifiedConversationScanner::new();
-        let snap = scanner.refresh(&paths, now);
-        assert!(
-            snap.turns.iter().any(|t| t.turn_id == "t_big_tail" && t.phase == "generating"),
-            "active rollout ending with a >64 KiB tool output line must still be discovered by tail probe"
-        );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    fn write_events(path: &Path, events: &[Value]) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut file = File::create(path).unwrap();
-        use std::io::Write;
-        for event in events {
-            writeln!(file, "{event}").unwrap();
-        }
-    }
-
-    #[test]
-    fn agy_old_done_does_not_close_a_new_turn_or_retime_history() {
-        let now = Utc::now();
-        let at = |s: i64| now - Duration::seconds(18 - s);
-        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let paths = isolated_paths(&tmp);
-        let file = paths.agy_dir.join("brain/test/.system_generated/logs/transcript.jsonl");
-        let mut events = vec![
-            json!({"created_at":at(0),"type":"USER_INPUT","step_index":0}),
-            json!({"created_at":at(1),"type":"PLANNER_RESPONSE","status":"DONE","step_index":1,"output_tokens":300}),
-            json!({"created_at":at(6),"type":"SYSTEM_MESSAGE","step_index":2}),
-            json!({"created_at":at(10),"type":"USER_INPUT","step_index":3}),
-        ];
-        let mut scanner = UnifiedConversationScanner::new();
-        write_events(&file, &events);
-        let before = scanner.refresh(&paths, now);
-        events.push(events[1].clone());
-        write_events(&file, &events);
-        let after = scanner.refresh(&paths, now);
-        let cold = UnifiedConversationScanner::new().refresh(&paths, now);
-        fs::remove_dir_all(&tmp).unwrap();
-        for snap in [before, after, cold] {
-            let t = &snap.turns[0];
-            assert_eq!((t.phase.as_str(), t.output_tokens, t.turn_llm_output_tokens), ("generating", 0, 0));
-            assert_eq!(snap.live_rate.sessions[0].last_response_tok_s, Some(60.0));
-            assert_eq!(snap.live_rate.total_tok_s, Some(26.0));
-        }
-    }
-
-    #[test]
-    fn grok_old_completion_cannot_change_current_turn_phase_or_boundaries() {
-        let now = Utc::now();
-        let at = |s: i64| now - Duration::seconds(18 - s);
-        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let paths = isolated_paths(&tmp);
-        let dir = paths.grok_dir.join("sessions/test");
-        let old = |time, n: Option<i64>| {
-            json!({"timestamp":at(time),"params":{"update":{
-            "sessionUpdate":"turn_completed","turnNumber":n,"responseId":"old",
-            "usage":{"outputTokens":500,"apiDurationMs":5000}}}})
-        };
-        let chunk = json!({"timestamp":at(11),"params":{"update":{"sessionUpdate":"agent_message_chunk","turnNumber":2}}});
-        write_events(
-            &dir.join("usage.json"),
-            &[json!({"turns":[{"turnNumber":2,"startedAt":at(10),"outputTokens":0}]})],
-        );
-        let mut scanner = UnifiedConversationScanner::new();
-        for (i, events) in [
-            vec![old(9, Some(1))],
-            vec![old(9, Some(1)), chunk.clone(), old(9, Some(1))],
-            vec![old(10, None), chunk.clone()],
-            vec![chunk, old(17, Some(1))],
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            write_events(&dir.join("updates.jsonl"), &events);
-            let snap = scanner.refresh(&paths, now);
-            assert_eq!(snap.live_rate.generating_count, 1, "case {i}");
-            let t = &snap.turns[0];
-            assert_eq!(t.turn_llm_output_tokens, 0);
-            assert_eq!(t.last_response_tok_s, None);
-            assert_eq!(t.observed_at, at(if i == 0 { 10 } else { 11 }));
-            if i == 1 || i == 2 {
-                assert!((snap.live_rate.total_tok_s.unwrap() - 40.0).abs() < 1e-6);
-            }
-        }
-        fs::remove_dir_all(tmp).unwrap();
-    }
-
-    #[test]
-    fn claude_usage_only_corrections_keep_the_original_completion_time() {
-        let now = Utc::now();
-        let mut state = ClaudeFileState::new("s".into());
-        let mut feed = |sec: i64, msg: Value| {
-            let mut line = msg;
-            line["timestamp"] = json!(now - Duration::seconds(18 - sec));
-            state.process_line(line.to_string().as_bytes(), now);
-        };
-        feed(0, json!({"type":"user","message":{"content":"hi"}}));
-        feed(
-            4,
-            json!({"type":"assistant","message":{"id":"m1","model":"opus","stop_reason":"end_turn","usage":{"output_tokens":120}}}),
-        );
-        for i in 5..=6 {
-            feed(i, json!({"type":"assistant","message":{"id":"m1","usage":{"output_tokens":300}}}));
-        }
-        let turn = state.to_turn(now).unwrap();
-        assert!(turn.completed);
-        assert_eq!((turn.output_tokens, turn.turn_llm_output_tokens), (300, 300));
-        assert_eq!(turn.turn_llm_duration_secs, 4.0);
-        assert_eq!(turn.turn_model_buckets[0].output_tokens, 300);
-        assert_eq!(compute_live_rate(&state.samples, &[], now).measured_tok_s, 10.0);
-    }
-
-    #[test]
-    fn codex_late_first_output_does_not_displace_newer_response_or_mark_active_turn_stale() {
-        let now = Utc::now();
-        let mut st = CodexFileState::new("s".into(), PathBuf::new(), "Codex".into());
-        for (sec, kind, data) in [
-            (0, "event_msg", json!({"type":"task_started"})),
-            (3, "response_item", json!({"type":"function_call","call_id":"c1"})),
-            (4, "token_usage_record", json!({"response_id":"r1","usage":{"output_tokens":0}})),
-            (5, "response_item", json!({"type":"function_call_output","call_id":"c1"})),
-            (9, "response_item", json!({"type":"function_call","call_id":"c2"})),
-            (10, "token_usage_record", json!({"response_id":"r2","usage":{"output_tokens":500}})),
-            (11, "token_usage_record", json!({"response_id":"r1","usage":{"output_tokens":40}})),
-            (200, "response_item", json!({"type":"function_call_output","call_id":"c2"})),
-        ] {
-            let line = json!({"timestamp":now-Duration::seconds(206-sec),"type":kind,"payload":data});
-            st.process_line(line.to_string().as_bytes(), now);
-        }
-        let t = st.to_turn(now).unwrap();
-        assert_eq!(t.last_response_tok_s, Some(100.0));
-        assert_eq!(t.phase, "generating");
-        assert!(!t.stale);
-        assert_eq!(t.observed_at, now - Duration::seconds(6));
-    }
-
-    #[test]
-    fn dense_series_preserves_current_window_and_oldest_chart_point() {
-        for (count, spacing, elapsed, rate, oldest) in
-            [(64, 400, 28, 64.0, 0.0), (65, 400, 28, 65.0, 0.0), (90, 1000, 91, 29.0, 30.0)]
-        {
-            let now = Utc::now();
-            let start = now - Duration::seconds(elapsed);
-            let mut c = CodexFileState::new("s".into(), PathBuf::new(), "Codex".into());
-            let mut a = AgyFileState::new("s".into());
-            let mut cl = ClaudeFileState::new("s".into());
-            for i in 1..=count {
-                let end = start + Duration::milliseconds(i * spacing);
-                let begin = end - Duration::milliseconds(spacing - 100);
-                c.push_sample(begin, end, 30, None, None, Some(i.to_string()), now);
-                a.upsert_sample(i, begin, end, 30, None, now);
-                cl.upsert_sample(i.to_string(), begin, end, 30, None, None, now);
-            }
-            for samples in [&c.samples, &a.samples, &cl.samples] {
-                let r = compute_live_rate(samples, &[], now);
-                assert_eq!(r.measured_tok_s, rate);
-                assert_eq!(r.sparkline_60s[0], oldest);
-                assert_eq!(r.providers[0].sparkline_60s, r.sparkline_60s);
-            }
-        }
-    }
-    #[test]
-    fn sweep_skips_terminal_reservations_before_the_active_grace_expires() {
-        let now = Utc::now();
-        let tmp = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let paths = isolated_paths(&tmp);
-        for i in 0..408 {
-            let path = paths.codex_home.join(format!("sessions/rollout-{i}.jsonl"));
-            let event = if i == 144 { "task_started" } else { "task_complete" };
-            write_events(&path, &[json!({"timestamp":now,"type":"event_msg","payload":{"type":event}})]);
-            fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified((now - Duration::seconds(i + 1)).into())
-                .unwrap();
-        }
-        let mut scanner = UnifiedConversationScanner::new();
-        let _ = scanner.refresh(&paths, now);
-        let second = scanner.refresh(&paths, now + Duration::seconds(10));
-        fs::remove_dir_all(tmp).unwrap();
-        assert_eq!(second.live_rate.generating_count, 1);
-        assert!(scanner.codex_pending_active.is_empty());
-        assert!(second.active_files <= 40);
-    }
-
-    #[test]
-    fn overflow_retains_unrounded_time_integrals_then_ages_out() {
-        let now = Utc::now();
-        let mut state = ClaudeFileState::new("busy".into());
-        let count = MAX_TURN_FOLDED_RECEIPTS + MAX_TURN_ACTIVE_CALL_KEYS + 8;
-        for i in 0..count {
-            let end = now - Duration::seconds(if i < 8 { 29 } else { 1 });
-            state.upsert_sample(i.to_string(), end - Duration::seconds(2), end, 60, None, None, now);
-        }
-        let mut inputs = RateInputs::default();
-        inputs.extend(&state.samples, &mut state.overflow, now);
-        let rate = compute_rate_with_history(&inputs.samples, &[], &inputs.folded, now);
-        assert_eq!(rate.measured_tok_s, (count * 2 - 8) as f64);
-        assert_eq!(rate.sparkline_60s[58], (count * 2) as f64);
-        assert!(state.overflow.evaluate(now + Duration::seconds(61)).is_none());
-    }
-}
+mod tests;

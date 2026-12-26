@@ -155,6 +155,11 @@ pub(crate) struct PreviewState {
     pub pinned: bool,
     pub pointer: Option<(i32, i32)>,
     pub offset: usize,
+    pub provider: Option<String>,
+    pub offsets: std::collections::BTreeMap<Option<String>, usize>,
+    pub sort: Option<usize>,
+    pub wheel_delta: i32,
+    pub drag: Option<i32>,
 }
 
 impl PreviewState {
@@ -165,7 +170,7 @@ impl PreviewState {
         let same = self.target.as_ref() == Some(&target);
         self.pinned = click && !(same && self.pinned);
         if !same {
-            self.offset = 0;
+            *self = Self { pinned: self.pinned, ..Default::default() };
         }
         self.target = Some(target);
         self.pointer = None;
@@ -180,12 +185,31 @@ impl PreviewState {
         true
     }
 
-    pub fn scroll(&mut self, steps: isize, len: usize) -> bool {
-        if !matches!(self.target, Some(PreviewTarget::Rate | PreviewTarget::Quota(_))) {
+    pub fn scope(&mut self, next: Option<String>) {
+        if self.provider != next {
+            self.offsets.insert(self.provider.take(), self.offset);
+            self.offset = self.offsets.remove(&next).unwrap_or_default();
+            self.provider = next;
+            self.wheel_delta = 0;
+        }
+    }
+
+    pub fn wheel(&mut self, delta: i16) -> isize {
+        if self.wheel_delta * i32::from(delta) < 0 {
+            self.wheel_delta = 0;
+        }
+        self.wheel_delta += i32::from(delta);
+        let steps = self.wheel_delta / 120;
+        self.wheel_delta %= 120;
+        -(steps as isize)
+    }
+
+    pub fn scroll(&mut self, steps: isize, len: usize, capacity: usize) -> bool {
+        if self.target.is_none() || capacity == 0 {
             return false;
         }
-        let old = self.offset;
-        self.offset = old.saturating_add_signed(steps).min(len.saturating_sub(4));
+        let old = self.offset.min(len.saturating_sub(capacity));
+        self.offset = old.saturating_add_signed(steps).min(len.saturating_sub(capacity));
         self.offset != old
     }
 
@@ -217,9 +241,68 @@ impl PreviewState {
 }
 
 #[derive(Hash, Clone)]
-pub(crate) struct PreviewCard(Vec<Item>, &'static str);
+pub(crate) struct PreviewCard(Vec<Item>, &'static str, Viewport);
+
+#[derive(Clone, Copy, Default, Hash, Debug)]
+pub(crate) struct Viewport {
+    pub first: usize,
+    pub total: usize,
+    pub capacity: usize,
+    pub y: i32,
+    pub h: i32,
+    pub thumb: i32,
+    pub top: i32,
+}
+impl Viewport {
+    fn new(ui: &PreviewState, total: usize, capacity: usize, y: i32, h: i32) -> Self {
+        let last = total.saturating_sub(capacity);
+        let first = ui.offset.min(last);
+        let thumb = ((h as usize * capacity / total.max(1)) as i32).clamp(18, h);
+        let top = y + ((h - thumb) as usize * first / last.max(1)) as i32;
+        Self { first, total, capacity, y, h, thumb, top }
+    }
+    pub fn max(self) -> usize {
+        self.total.saturating_sub(self.capacity)
+    }
+    pub fn end(self) -> usize {
+        (self.first + self.capacity).min(self.total)
+    }
+    pub fn range(self) -> String {
+        format!("{}–{} / {}", self.first + 1, self.end(), self.total)
+    }
+    pub fn at(self, y: i32) -> usize {
+        let len = (self.h - self.thumb).max(1) as usize;
+        ((y - self.y).clamp(0, len as i32) as usize * self.max() + len / 2) / len
+    }
+}
 
 impl PreviewCard {
+    #[cfg(test)]
+    pub fn contains_label(&self, label: &str) -> bool {
+        self.0.iter().any(|item| matches!(item,Item::Text(_,_,_,_,_,s) if s==label))
+    }
+    pub fn viewport(&self) -> Viewport {
+        self.2
+    }
+    fn list(&mut self, ui: &PreviewState, total: usize, capacity: usize, y: i32, h: i32) -> usize {
+        let v = Viewport::new(ui, total, capacity, y, h);
+        self.2 = v;
+        if v.max() > 0 {
+            let hot = ui.drag.is_some() || ui.hit(618, y, 17, h);
+            self.tile(624, y, 3, h, 1, WHITE, 28);
+            self.tile(
+                if hot { 622 } else { 624 },
+                v.top,
+                if hot { 6 } else { 3 },
+                v.thumb,
+                2,
+                if hot { MINT } else { DIM },
+                220,
+            );
+        }
+        v.first
+    }
+
     /// Both the old and new bounds matter when text moves or a highlight goes away.
     /// A changed item count or viewport conservatively repaints the full surface.
     pub(super) fn damage(&self, old: &Self) -> Option<RECT> {
@@ -275,7 +358,7 @@ impl PreviewCard {
         color: u32,
         footer: &str,
     ) -> Self {
-        let mut c = Self(Vec::with_capacity(150), "overview");
+        let mut c = Self(Vec::with_capacity(150), "overview", Viewport::default());
         c.tile(20, 20, 5, 17, 2, color, 255);
         c.text(Title, WHITE, 35, 28, 144, title);
         c.text(Small, DIM, 177, 29, 218, subtitle);
@@ -432,11 +515,16 @@ impl PreviewCard {
         let selected = visible
             .iter()
             .enumerate()
-            .find_map(|(i, p)| ui.hit(14, 257 + i as i32 * 30, 273, 30).then_some(*p));
+            .find_map(|(i, p)| ui.hit(14, 257 + i as i32 * 30, 273, 30).then_some(*p))
+            .or_else(|| visible.iter().copied().find(|p| Some(&p.provider_id) == ui.provider.as_ref()));
         let active = rate.total_tok_s.is_some_and(|v| v >= 0.05);
-        let start = ui.offset.min(turns.len().saturating_sub(4));
+        let matches = |t: &&ConversationTurn| selected.is_none_or(|p| t.provider_id == p.provider_id);
+        let count = selected.map_or(turns.len(), |_| turns.iter().filter(matches).count());
+        let start = ui.offset.min(count.saturating_sub(4));
         let subtitle = if let Some(p) = selected {
-            if zh {
+            if count > 4 {
+                format!("{}   {}–{} / {count}", p.display_name, start + 1, start + 4)
+            } else if zh {
                 format!("{}  ·  30 秒滑动均速", p.display_name)
             } else {
                 format!("{}  ·  30s average", p.display_name)
@@ -597,12 +685,8 @@ impl PreviewCard {
                 format!("Generating {generating}   Tools {tools}")
             },
         );
-        let mut rows = turns
-            .iter()
-            .filter(|t| selected.is_none_or(|p| t.provider_id == p.provider_id))
-            .skip(if selected.is_some() { 0 } else { start })
-            .take(4)
-            .peekable();
+        let start = c.list(ui, count, 4, 98, 172);
+        let mut rows = turns.iter().filter(matches).skip(start).take(c.2.capacity).peekable();
         if rows.peek().is_none() {
             c.text(
                 Small,
@@ -625,6 +709,9 @@ impl PreviewCard {
                 c.inspect("session", col, format!("{}   ·   {elapsed}    {title}", t.instance_label));
             }
             c.icon(&t.provider_id, 320, y - 5, 19);
+            if let Some(n) = t.instance_remaining_percent {
+                c.bar(319, y + 18, 21, 3, Some(n), quota_ink(Some(n), col));
+            }
             let title = t.title.as_deref().or(t.project_name.as_deref()).unwrap_or(&t.instance_label);
             c.text(Body, WHITE, 348, y, 190, title);
             let phase = match t.phase.as_str() {
@@ -674,7 +761,11 @@ impl PreviewCard {
             let model = t.model.as_deref().unwrap_or_else(|| provider_display_name(&t.provider_id));
             let effort =
                 t.effort.as_deref().filter(|s| !s.is_empty()).map(|s| format!(" · {s}")).unwrap_or_default();
-            c.text(Small, DIM, 348, y + 17, 188, format!("{model}{effort}"));
+            let instance = t
+                .instance_remaining_percent
+                .map(|n| format!("{} {n:.0}% · ", t.instance_label))
+                .unwrap_or_default();
+            c.text(Small, DIM, 348, y + 17, 188, format!("{instance}{model}{effort}"));
             c.text(Detail, DIM, 537, y + 17, 79, phase);
         }
         c.line(320, 273, 296);
@@ -850,7 +941,21 @@ impl PreviewCard {
             c.bar(22, y + 14, 255, 5, pct, color);
             c.text(Small, DIM, 22, y + 33, 255, info);
         }
-        c.text(Body, WHITE, 320, 81, 155, if zh { "资源占用前五" } else { "Top processes" });
+        let start = c.list(ui, s.top_processes.len(), 5, 99, 180);
+        c.text(
+            Body,
+            WHITE,
+            320,
+            81,
+            112,
+            if c.2.max() > 0 {
+                c.2.range()
+            } else if zh {
+                "进程".into()
+            } else {
+                "Processes".into()
+            },
+        );
         for (i, key) in ["CPU", if zh { "内存" } else { "RAM" }, "GPU"].iter().enumerate() {
             c.text(Detail, DIM, 435 + i as i32 * 62, 81, 56, *key);
         }
@@ -871,7 +976,7 @@ impl PreviewCard {
                 .enumerate()
         {
             let x = 432 + index as i32 * 62;
-            if ui.hit(x, 69, 62, 26) || ui.hit(14, 66 + row * 64, 272, 61) {
+            if ui.sort.map_or_else(|| ui.hit(x, 69, 62, 26) || ui.hit(14, 66 + row * 64, 272, 61), |s| s == index) {
                 processes.sort_by(|a, b| match index {
                     0 => b.cpu_percent.total_cmp(&a.cpu_percent),
                     1 => b.memory_bytes.cmp(&a.memory_bytes),
@@ -891,7 +996,7 @@ impl PreviewCard {
                 }
             }
         }
-        for (i, p) in processes.into_iter().take(5).enumerate() {
+        for (i, p) in processes.into_iter().skip(start).take(c.2.capacity).enumerate() {
             let y = 116 + i as i32 * 36;
             if ui.hit(310, y - 17, 313, 36) {
                 c.highlight(310, y - 16, 313, 32, BLUE);
@@ -970,6 +1075,7 @@ impl PreviewCard {
         in_use: bool,
         tokens: &UnifiedTokenSummary,
         advice: Option<&CodexAccountAdvice>,
+        usage: Option<&std::collections::BTreeMap<String, crate::state::WindowSample>>,
         ui: &PreviewState,
         zh: bool,
     ) -> Self {
@@ -977,6 +1083,15 @@ impl PreviewCard {
         let tint = accent(&card.provider);
         let expired = card.subscription_active_until.is_some_and(|end| end <= now);
         let blocked = primary.and_then(|w| w.pace.as_ref()).is_some_and(|p| p.status == "weekly_blocked");
+        let weekly_release = card
+            .windows
+            .iter()
+            .filter(|w| {
+                w.duration_seconds >= 5 * 86400 && !w.unlimited && w.used_percent.is_some_and(|v| v >= 99.5)
+            })
+            .filter_map(|w| w.resets_at)
+            .filter(|at| *at > now)
+            .max();
         let (state, ink) = if expired {
             (if zh { "已到期" } else { "Expired" }, ROSE)
         } else if card.error.is_some() {
@@ -1028,7 +1143,7 @@ impl PreviewCard {
 
         // Preserve the user's primary ring choice but expose every reported group.
         let count = card.windows.len();
-        let offset = ui.offset.min(count.saturating_sub(4));
+        let offset = c.list(ui, count, 4, 99, 268);
         let rows = count.clamp(2, 4) as i32;
         let pitch = 268 / rows;
         let selected = card
@@ -1127,9 +1242,24 @@ impl PreviewCard {
         };
         c.text(if amount.len() <= 7 { Hero } else { Number }, color, 33, 208, 154, amount);
         if let Some(window) = shown {
-            c.text(Right, WHITE, 175, 205, 90, fmt_reset_short(window.resets_at, now, zh));
-            if window.resets_at.is_some_and(|at| at - now >= chrono::Duration::minutes(1)) {
-                c.text(Detail, DIM, 167, 221, 98, if zh { "后重置" } else { "to reset" });
+            let limited = window.pace.as_ref().is_some_and(|p| p.status == "weekly_blocked");
+            let release = if limited { weekly_release } else { window.resets_at };
+            c.text(Right, if limited { GOLD } else { WHITE }, 175, 205, 90, fmt_reset_short(release, now, zh));
+            if release.is_some_and(|at| at - now >= chrono::Duration::minutes(1)) {
+                c.text(
+                    Detail,
+                    DIM,
+                    167,
+                    221,
+                    98,
+                    if limited {
+                        if zh { "后解除周限" } else { "to unblock" }
+                    } else if zh {
+                        "后重置"
+                    } else {
+                        "to reset"
+                    },
+                );
             }
             c.bar(35, 237, 229, 6, remaining, color);
             let expected =
@@ -1286,7 +1416,7 @@ impl PreviewCard {
                 card.error.as_deref().unwrap_or(if zh { "暂无配额读数" } else { "No quota reading" }),
             );
         }
-        for (i, w) in card.windows.iter().skip(offset).take(4).enumerate() {
+        for (i, w) in card.windows.iter().skip(offset).take(c.2.capacity).enumerate() {
             let y = 113 + i as i32 * pitch;
             let rem = w.remaining_percent();
             let chosen = selected.is_some_and(|s| std::ptr::eq(s, w));
@@ -1314,11 +1444,21 @@ impl PreviewCard {
                         format!("    ·    {} {}", if zh { "预计余" } else { "Forecast" }, quota_percent(v))
                     })
                     .unwrap_or_default();
+                let observed = usage.and_then(|samples| samples.get(&w.label)).map(|sample| {
+                    let amount = fmt_tokens_short(sample.observed);
+                    let capacity = sample.capacity.map(fmt_tokens_short)
+                        .unwrap_or_else(|| if zh { "样本不足".into() } else { "N/A".into() });
+                    if zh {
+                        format!("  ·  本机观测 {amount} tok  ·  容量估计 {capacity}")
+                    } else {
+                        format!("  ·  Observed {amount} tok  ·  Est. capacity {capacity}")
+                    }
+                }).unwrap_or_default();
                 c.inspect(
                     "quota",
                     col,
                     format!(
-                        "{}     {} {}{prior}{projected}",
+                        "{}     {} {}{prior}{projected}{observed}",
                         w.label,
                         if zh { "重置" } else { "Resets" },
                         reset_local(w.resets_at)
@@ -1544,28 +1684,15 @@ impl PreviewCard {
         let active = list("active");
         let queue = list("queued");
         let jobs = r.active_views.iter().filter_map(|v| direct_view_active_request(v).map(|a| (v, a)));
-        let mut y = 82;
-        let mut row = |left: String, right: String, col: u32, header: bool| {
-            if header && y > 82 {
-                y += 8;
-                c.line(320, y - 17, 295);
-            }
-            if y <= 373 {
-                if !header && ui.hit(310, y - 12, 312, 25) {
-                    c.highlight(310, y - 12, 312, 24, col);
-                    c.inspect("task", col, join_label(&left, &right));
-                }
-                c.text(Body, if header { WHITE } else { TEXT }, 320, y, 218, left);
-                c.text(Detail, col, 539, y, 77, right);
-                y += 25;
-            }
-        };
+        // All groups share the viewport. Headers consume a line, never a separate item cap.
+        let mut rows = Vec::new();
+        let mut row = |left: String, right: String, col: u32, header: bool| rows.push((left, right, col, header));
         let mut jobs = jobs.peekable();
         let has_runs = jobs.peek().is_some();
         let has_queue = !queue.is_empty() || !r.direct_queued.is_empty();
         if has_runs {
             row(if zh { "正在执行" } else { "Running" }.into(), String::new(), DIM, true);
-            for (v, a) in jobs.take(2) {
+            for (v, a) in jobs {
                 let label = join_task(v, a);
                 let duration =
                     a["elapsedSeconds"].as_f64().map(fmt_elapsed_short).unwrap_or_else(|| elapsed(a, now));
@@ -1573,14 +1700,8 @@ impl PreviewCard {
             }
         }
         if !slots.is_empty() {
-            let budget = if has_queue && has_runs { 4 } else { 6 };
-            row(
-                if zh { "验证槽位" } else { "Verify slots" }.into(),
-                format!("{} / {}", slots.len().min(budget), slots.len()),
-                DIM,
-                true,
-            );
-            for v in slots.iter().take(budget) {
+            row(if zh { "验证槽位" } else { "Verify slots" }.into(), slots.len().to_string(), DIM, true);
+            for v in &slots {
                 let state = v["state"].as_str().unwrap_or("idle");
                 let running = active.iter().find(|a| v["slotId"].is_string() && a["slotId"] == v["slotId"]);
                 let label = field(v, &["displayLabel", "slotId"]);
@@ -1608,7 +1729,7 @@ impl PreviewCard {
                 DIM,
                 true,
             );
-            for q in queue.iter().chain(&r.direct_queued).take(4) {
+            for q in queue.iter().chain(&r.direct_queued) {
                 let d = elapsed(q, now);
                 row(
                     join_task(q, q),
@@ -1623,6 +1744,22 @@ impl PreviewCard {
                     false,
                 );
             }
+        }
+        let start = c.list(ui, rows.len(), 12, 70, 306);
+        if c.2.max() > 0 {
+            c.inspect("range", DIM, format!("{}    {}", c.2.range(), if zh { "滚轮浏览" } else { "Scroll" }));
+        }
+        for (i, (left, right, col, header)) in rows.into_iter().skip(start).take(c.2.capacity).enumerate() {
+            let y = 82 + i as i32 * 26;
+            if header && i > 0 {
+                c.line(320, y - 14, 295);
+            }
+            if !header && ui.hit(310, y - 12, 308, 26) {
+                c.highlight(310, y - 12, 308, 25, col);
+                c.inspect("task", col, join_label(&left, &right));
+            }
+            c.text(Body, if header { WHITE } else { TEXT }, 320, y, 218, left);
+            c.text(Detail, col, 539, y, 77, right);
         }
         if !has_runs && !has_queue && slots.is_empty() {
             c.text(

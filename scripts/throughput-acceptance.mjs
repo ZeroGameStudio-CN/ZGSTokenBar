@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { utimesSync, appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 
@@ -122,8 +122,17 @@ try {
   assert.equal(quota.quota.hasResetCardsInfo, true);
   assert.equal(preview('hover', '125', '131').detail, 'subscription');
   assert.equal(preview('hover', '128', '320').detail, 'benefits');
-  assert.equal(preview('scroll', '7').offset, 2);
+  const tail = preview('scroll', '7');
+  assert.equal(tail.offset,2);
+  assert.equal(tail.totalRows,6);
+  assert.equal(tail.visibleEnd,6);
+  assert.equal(tail.canScrollDown,false);
+  assert.equal(tail.canScrollUp,true);
   assert.equal(preview('scroll', '-7').offset, 0);
+  assert.equal(preview('unpin').pinned, false);
+  assert.equal(preview('scroll', '1').offset, 1);
+  assert.equal(preview('scroll', '-1').offset, 0);
+  preview('pin', 'quota');
   assert.equal(preview('click', '100', '100').pinned, false);
   assert.equal(preview('click', '100', '100').pinned, true);
   assert.equal(preview('click', '-1', '213').view, null);
@@ -145,3 +154,68 @@ try {
   assert.equal(code, 0);
 }
 console.log('PASS packaged window inspect: PID, build, data root, measured + estimated, completion, idle and native pin/hover state');
+
+// Separate closed-instance and historical export contracts from the live timing fixture.
+assert.equal(call(['app', 'status']).result.running, false);
+const area = (...args) => call(['--profile', 'headless', 'mini', ...args]);
+assert.equal(area('width', 'rate', '72').result.width, 72);
+assert.equal(area('collapse', 'system').result.collapsed, true);
+assert.equal(area('expand', 'system').result.collapsed, false);
+assert.equal(area('width', 'other', '72').ok, false);
+assert.equal(area('width', 'rate', '-4').ok, false);
+const exportCsv = (name, ...opts) => {
+  const dest = join(root, name + '.csv');
+  const ret = call(['codex-usage', 'export', '--output', dest, ...opts]);
+  if (!ret.ok) return ret;
+  const rows = readFileSync(dest, 'utf8').trim().split(/\r?\n/).slice(1);
+  assert.equal(ret.result.rows, rows.length);
+  return rows.map(s => Number(s.split(',')[9]));
+};
+const date = new Date();
+date.setHours(12, 0, 0, 0);
+for (const [age, output] of [[0,400],[1,600],[10,200],[31,800]]) {
+  const at = new Date(date);
+  at.setDate(at.getDate()-age);
+  if (!age) at.setTime(Date.now()-1000);
+  const when = at.getTime()-start;
+  const file = join(sessions, 'rollout-' + age + '.jsonl');
+  writeFileSync(file, event(when-5000,'event_msg',{type:'task_started',turn_id:'row-'+age}) +
+    event(when,'token_usage_record',{response_id:'id-'+age,model:'sample',usage:{input_tokens:1000,output_tokens:output}}) +
+    event(when+1,'event_msg',{type:'task_complete'}));
+  utimesSync(file, at, at);
+}
+assert.deepEqual(exportCsv('monthly', '--range','30d','--sort','output','--ascending'), [200,400,600]);
+assert.deepEqual(exportCsv('retained','--range','retained','--sort','output','--ascending'), [200,400,600,800]);
+assert.equal(exportCsv('bad','--range','bogus').ok,false);
+assert.equal(exportCsv('bad-sort','--sort','bogus').ok,false);
+assert.equal(exportCsv('bad-empty','--model').ok,false);
+assert.equal(exportCsv('bad-repeat','--sort','output','--sort','date').ok,false);
+const disable = id => call(['--profile','headless','plugin','disable',id]);
+disable('zgstokenbar.usage.codex-local');
+disable('zgstokenbar.provider.codex');
+const inactive = call(['codex-usage', 'summary']).result;
+assert.equal(inactive.recentConversations,0);
+assert.equal(inactive.liveRate.measuredTokS,0);
+const second = spawn(app, ['--isolated-monitor'], { env, windowsHide: true, stdio: 'ignore' });
+const secondExit = once(second,'exit');
+let checked = false;
+try {
+  for(let i=0;i<45;i++) {
+    const r=call(['window','inspect']);
+    if(r.ok && r.result.processId===second.pid && r.result.buildId.toLowerCase()===buildId &&
+      resolve(r.result.dataDirectory).toLowerCase()===env.ZGSTOKENBAR_DATA_DIRECTORY.toLowerCase()){
+      checked=true;
+      assert.equal(r.result.recentConversationCount,0);
+      assert.equal(r.result.measuredOutputTokensPerSecond,0);
+      assert(Array.isArray(r.result.healthIssues));
+      break;
+    }
+    await wait(150);
+  }
+  assert(checked);
+} finally {
+  if (checked && second.exitCode == null) assert(call(['app','quit']).ok);
+  const [code]=await secondExit;
+  assert.equal(code,0);
+}
+console.log('PASS isolated provider switches, Mini area settings, scoped status and retained CSV ordering');

@@ -54,6 +54,10 @@ pub struct SystemMetricsSnapshot {
     pub net_total_rx_bytes: i64,
     pub net_total_tx_bytes: i64,
     pub net_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub net_saved_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub net_save_failed: bool,
     pub logical_cpus: usize,
     #[serde(default)]
     pub top_processes: Vec<ProcessGroupMetric>,
@@ -73,6 +77,8 @@ pub struct SystemMetricsSampler {
     net_history: NetworkHistoryState,
     net_history_path: PathBuf,
     net_history_write_protected: bool,
+    last_saved: Option<DateTime<Utc>>,
+    net_save_failed: bool,
     writer_id: String,
     last_net_save: Instant,
     pdh_disk: Option<PdhDiskSampler>,
@@ -89,9 +95,9 @@ impl SystemMetricsSampler {
                 .ok()
                 .and_then(|s| serde_json::from_str::<NetworkHistoryState>(&s).ok())
             {
-                Some(h) => (h, false),
+                Some(h) if h.schema_version == 1 && h.received_bytes >= 0 && h.sent_bytes >= 0 => (h, false),
                 // Protect unreadable/corrupt existing history file rather than overwriting with zeros!
-                None => (
+                _ => (
                     NetworkHistoryState {
                         schema_version: 1,
                         since: now,
@@ -131,6 +137,8 @@ impl SystemMetricsSampler {
             prev_cpu: read_cpu_times(),
             prev_proc_times: None,
             prev_net,
+            last_saved: (!write_protected && hist_path.is_file()).then_some(net_history.saved_at),
+            net_save_failed: write_protected,
             net_history,
             net_history_path: hist_path,
             net_history_write_protected: write_protected,
@@ -274,6 +282,8 @@ impl SystemMetricsSampler {
             net_total_rx_bytes: self.net_history.received_bytes,
             net_total_tx_bytes: self.net_history.sent_bytes,
             net_since: Some(self.net_history.since),
+            net_saved_at: self.last_saved,
+            net_save_failed: self.net_save_failed,
             logical_cpus,
             top_processes,
         }
@@ -285,19 +295,33 @@ impl SystemMetricsSampler {
             return;
         }
         self.last_net_save = Instant::now();
-        let Ok(_lock) = FileLock::acquire(&self.net_history_path, Duration::from_secs(2)) else {
-            return;
-        };
-        if let Ok(raw) = fs::read_to_string(&self.net_history_path) {
-            if let Ok(disk) = serde_json::from_str::<NetworkHistoryState>(&raw) {
+        self.net_save_failed = true;
+        let Ok(_lock) = FileLock::acquire(&self.net_history_path, Duration::from_secs(2)) else { return };
+        match fs::read_to_string(&self.net_history_path) {
+            Ok(raw) => {
+                let Ok(disk) = serde_json::from_str::<NetworkHistoryState>(&raw) else { return };
+                if disk.schema_version != 1 || disk.received_bytes < 0 || disk.sent_bytes < 0 {
+                    return;
+                }
+                // A second writer observes the same system-wide NIC counters.
+                // Refuse to replace a newer writer rather than adding the same traffic twice.
+                if disk.writer != self.writer_id && self.last_saved.is_none_or(|ts| disk.saved_at > ts) {
+                    return;
+                }
                 self.net_history.since = self.net_history.since.min(disk.since);
-                self.net_history.received_bytes =
-                    self.net_history.received_bytes.max(disk.received_bytes);
+                self.net_history.received_bytes = self.net_history.received_bytes.max(disk.received_bytes);
                 self.net_history.sent_bytes = self.net_history.sent_bytes.max(disk.sent_bytes);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.last_saved.is_none() => {}
+            Err(_) => return,
         }
+        self.net_history.writer = self.writer_id.clone();
+        self.net_history.saved_at = Utc::now();
         if let Ok(bytes) = serde_json::to_vec_pretty(&self.net_history) {
-            let _ = atomic_write_unlocked(&self.net_history_path, &bytes);
+            if atomic_write_unlocked(&self.net_history_path, &bytes).is_ok() {
+                self.last_saved = Some(self.net_history.saved_at);
+                self.net_save_failed = false;
+            }
         }
     }
 }
@@ -530,7 +554,7 @@ fn sample_top_grouped_processes(
         let sb = b.cpu_percent * 2.0 + b.gpu_percent * 1.5 + (b.memory_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 4.0;
         sb.total_cmp(&sa)
     });
-    rows.truncate(5);
+    // Preserve all sampled groups for scrolling and metric-specific ordering.
     rows
 }
 

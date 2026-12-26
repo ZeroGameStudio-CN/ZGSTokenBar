@@ -287,3 +287,127 @@ async fn named_pipe_rpc_round_trip() {
     assert!(resp.ok);
     assert_eq!(resp.result.unwrap()["echo"], "host.describe");
 }
+
+struct UsageRoot(AppPaths);
+impl UsageRoot {
+    fn new() -> Self {
+        let d = temp_dir("usage");
+        let mut paths = AppPaths::for_data_dir(d.clone());
+        paths.codex_home = d.join("codex");
+        paths.cockpit_dir = d.join("cockpit");
+        paths.agy_dir = d.join("agy");
+        paths.claude_dir = d.join("claude");
+        paths.grok_dir = d.join("grok");
+        paths.bridge_registry = d.join("missing.json");
+        Self(paths)
+    }
+    fn write(&self, rel: &str, body: &str) {
+        let p = self.0.data_dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+}
+impl Drop for UsageRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0.data_dir);
+    }
+}
+
+#[test]
+fn ledger_incremental_matches_cold_across_reset_model_and_day() {
+    use chrono::Local;
+    let now = Utc::now();
+    let old = now - ChronoDuration::days(1);
+    let count = |n: i64, ts| {
+        format!(
+            "{}\n",
+            json!({"timestamp":ts,"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":n,"input_tokens":n*4/5,"output_tokens":n/5}}}})
+        )
+    };
+    let model = |m: &str| format!("{}\n", json!({"type":"turn_context","payload":{"model":m}}));
+    let f = "codex/sessions/rollout-demo.jsonl";
+    let a = UsageRoot::new();
+    let b = UsageRoot::new();
+    let mut ledger = UnifiedTokenLedger::new(a.0.clone());
+    let mut data = model("gpt-5") + &count(100, old);
+    a.write(f, &data);
+    assert_eq!(ledger.refresh(now).all_time_total, 100);
+    data += &count(200, old);
+    data += &model("gpt-5-mini");
+    data += &count(50, now);
+    a.write(f, &data);
+    b.write(f, &data);
+    let inc = ledger.refresh(now);
+    let cold = UnifiedTokenLedger::new(b.0.clone()).refresh(now);
+    assert_eq!(inc.all_time_total, 250);
+    assert_eq!(
+        inc.today_total,
+        if old.with_timezone(&Local).date_naive() == Local::now().date_naive() { 250 } else { 50 }
+    );
+    assert_eq!(inc.today_total, cold.today_total);
+    assert_eq!(inc.today_usd_estimate, cold.today_usd_estimate);
+    assert_eq!(inc.all_time_total, cold.all_time_total);
+    a.write(f, &count(50, now));
+    assert_eq!(ledger.refresh(now).all_time_total, 250);
+}
+
+#[test]
+fn deduplicates_corrections_and_switches_sources_without_adding_ledgers() {
+    let now = Utc::now();
+    let root = UsageRoot::new();
+    let mut ledger = UnifiedTokenLedger::new(root.0.clone());
+    let agy = "agy/brain/t/.system_generated/logs/transcript.jsonl";
+    let claude = "claude/projects/p/chat.jsonl";
+    let step = |n| {
+        format!(
+            "{}\n",
+            json!({"created_at":now,"type":"PLANNER_RESPONSE","input_tokens":1000,"output_tokens":n,"step_index":1})
+        )
+    };
+    let part = |id: Option<&str>, n, m| {
+        format!(
+            "{}\n",
+            json!({"timestamp":now,"type":"assistant","requestId":"r","message":{"id":id,"usage":{"input_tokens":n,"output_tokens":m}}})
+        )
+    };
+    root.write(agy, &step(120));
+    root.write(claude, &part(None, 1000, 120));
+    assert_eq!(ledger.refresh(now).all_time_total, 2240);
+    root.write(agy, &(step(120) + &step(300) + &step(300)));
+    root.write(claude, &(part(None, 1000, 120) + &part(Some("id"), 0, 300) + &part(None, 0, 300)));
+    assert_eq!(ledger.refresh(now).all_time_total, 2600);
+    let usage = json!({"inputTokens":1000,"outputTokens":300,"totalTokens":1300});
+    root.write(
+        "grok/sessions/x/updates.jsonl",
+        &format!("{}\n", json!({"timestamp":now,"params":{"update":{"responseId":"r","usage":usage}}})),
+    );
+    root.write("grok/sessions/x/usage.json", "{");
+    assert_eq!(ledger.refresh(now).all_time_total, 3900);
+    root.write("grok/sessions/x/usage.json", &json!({"turns":[usage]}).to_string());
+    let record = format!(
+        "{}\n",
+        json!({"timestamp":now,"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":1000,"output_tokens":300}}})
+    );
+    let file = "codex/sessions/rollout-fallback.jsonl";
+    root.write(file, &record);
+    assert_eq!(ledger.refresh(now).all_time_total, 5200);
+    root.write(file,&(record+&format!("{}\n",json!({"type":"event_msg","timestamp":now,"payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1300,"input_tokens":1000}}}}))));
+    assert_eq!(ledger.refresh(now).all_time_total, 5200);
+}
+
+#[test]
+fn settings_merge_concurrent_edits_and_refuse_corrupt_input() {
+    let r = UsageRoot::new();
+    let mut a = AppSettings::load_checked(&r.0).unwrap();
+    let mut b = a.clone();
+    a.refresh_minutes = 19;
+    b.locale = "en-US".into();
+    a.save(&r.0).unwrap();
+    b.save(&r.0).unwrap();
+    let merged = AppSettings::load_checked(&r.0).unwrap();
+    assert_eq!(merged.refresh_minutes, 19);
+    assert_eq!(merged.locale, "en-US");
+    r.write("settings.json", "{");
+    assert!(merged.save(&r.0).is_err());
+    assert_eq!(fs::read_to_string(r.0.settings_path()).unwrap(), "{");
+}

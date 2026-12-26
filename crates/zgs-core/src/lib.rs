@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod dpapi;
+pub mod history;
 pub mod ipc;
 pub mod ledger;
 pub mod paths;

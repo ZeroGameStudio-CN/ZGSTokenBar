@@ -414,14 +414,14 @@ impl QuotaEngine {
                 }
             },
             async {
-                if settings.is_module_enabled(MODULE_COPILOT, true) {
+                if settings.is_module_enabled(MODULE_COPILOT, false) {
                     self.fetch_copilot_local(now).await
                 } else {
                     None
                 }
             },
             async {
-                if settings.is_module_enabled(MODULE_CURSOR, true) {
+                if settings.is_module_enabled(MODULE_CURSOR, false) {
                     self.fetch_cursor_local(now).await
                 } else {
                     None
@@ -518,7 +518,10 @@ impl QuotaEngine {
 
     fn save_and_enrich_quota_cache(&self, cards: &mut [QuotaCard], now: DateTime<Utc>) {
         let path = self.paths.quota_cache_path();
-        let _lock = FileLock::acquire(&path, Duration::from_secs(3)).ok();
+        let Ok(_lock) = FileLock::acquire(&path, Duration::from_secs(3)) else {
+            enrich_cards_with_history_and_pace(&self.paths, cards, now);
+            return;
+        };
         let mut reset_hist: Map<String, Value> = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -2976,7 +2979,15 @@ fn enrich_cards_with_map(
             }
             if card.provider == "codex" && w.previous_reset.is_none() {
                 let ticks = window_duration_ticks(&w.label, w.duration_seconds);
-                w.previous_reset = lookup_previous_reset(reset_history, sel, &w.label, ticks);
+                let key = strategy::reset_history_key(sel, &w.label, ticks);
+                if reset_history
+                    .get(&key)
+                    .and_then(|v| v["plan"].as_str())
+                    .is_none_or(|plan| plan.eq_ignore_ascii_case(card.badge.as_deref().unwrap_or("")))
+                {
+                    w.previous_reset = lookup_previous_reset(reset_history, sel, &w.label, ticks)
+                        .filter(|pr| card.captured_at.is_none_or(|ts| pr.captured_at < ts));
+                }
             }
             let samples = rate_history
                 .map(|rh| rh.samples_for(&card.key, &w.label))

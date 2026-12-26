@@ -37,7 +37,7 @@
     period: 'week',
     grain: 'daily',
     search: '',
-    sessLimit: 40,
+    modelFilter: '',
     expandedTurnKey: '',
     quotaFilter: 'all',
     strategyExpanded: false,
@@ -255,11 +255,10 @@
   function setText(el, txt) {
     if (el && el.textContent !== txt) el.textContent = txt;
   }
-  function setHtml(el, html, sig) {
+  function setHtml(el, html) {
     if (!el) return false;
-    const key = sig !== undefined ? sig : html;
-    if (el.dataset.zgsSig === key) return false;
-    el.dataset.zgsSig = key;
+    if (el._lastHtml === html) return false;
+    el._lastHtml = html;
     el.innerHTML = html;
     return true;
   }
@@ -609,8 +608,8 @@
           </div>
           <div class="card model-speed-card" id="u-model-card" style="display:none">
             <div class="card-head">
-              <span class="card-title trunc">${t('模型 × 思考档位速度对比（加权）', 'Model × Effort Speed (Weighted)')}</span>
-              <span class="card-sub shrink-0">${t('总输出 ÷ 总模型耗时', 'Total out / LLM sec')}</span>
+              <span class="card-title trunc">${t('模型与思考档位', 'Model & effort')}</span>
+              <span class="card-sub shrink-0">${t('点击筛选 · 加权均速', 'Filter · Weighted speed')}</span>
             </div>
             <div class="mini-table-wrap" id="u-model-table"></div>
           </div>
@@ -743,7 +742,7 @@
     if (tpEl) {
       const procs = sys.topProcesses || [];
       const tpHtml = procs.length > 0
-        ? `<div class="proc-list">${procs.slice(0, 5).map(p => `<div class="proc-row">
+        ? `<div class="proc-list">${procs.map(p => `<div class="proc-row">
             <span class="trunc">${esc(p.name)}${p.count > 1 ? ` <span class="muted">×${p.count}</span>` : ''}</span>
             <span class="proc-nums"><span>${p.cpuPercent.toFixed(0)}%</span><span>${fmtBytes(p.memoryBytes)}</span>${p.gpuPercent >= 0.5 ? `<span class="accent">G${p.gpuPercent.toFixed(0)}%</span>` : ''}</span>
           </div>`).join('')}</div>`
@@ -752,9 +751,12 @@
     }
 
     // Keyed session list reconciliation (preserves scroll position AND expanded turn row!)
+    const modelKey = m => JSON.stringify([m.providerId, m.model, m.effort || '']);
+    if (S.modelFilter && !modelSpeeds.some(m => modelKey(m) === S.modelFilter)) S.modelFilter = '';
     const q = S.search.trim().toLowerCase();
     const filtered = turns.filter(turn => {
       if (scope && turn.providerId !== scope) return false;
+      if (S.modelFilter && modelKey(turn) !== S.modelFilter) return false;
       if (q) {
         const hay = `${turn.title || ''} ${turn.model || ''} ${turn.projectName || ''} ${turn.instanceLabel || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -783,7 +785,7 @@
         mc.style.display = '';
         const mtHtml = `<table class="data-table">
           <thead><tr><th>${t('模型 / 档位', 'Model / Effort')}</th><th class="num">${t('样本', 'N')}</th><th class="num">${t('纯模型均速', 'LLM Avg')}</th><th class="num">${t('峰值', 'Max')}</th></tr></thead>
-          <tbody>${scopedModelSpeeds.slice(0, 6).map(m => `<tr>
+          <tbody>${scopedModelSpeeds.map(m => `<tr class="clickable ${S.modelFilter === modelKey(m) ? 'selected-model' : ''}" data-model-key="${esc(modelKey(m))}">
             <td class="trunc" title="${esc(m.model)}">${dupModelKeys && dupModelKeys.has(`${m.model}|${m.effort || ''}`) && m.providerId ? `<span class="badge">${esc(PROV_NAMES[m.providerId] || m.providerId)}</span> ` : ''}${esc(m.model)}${m.effort ? ` <span class="badge">${esc(m.effort)}</span>` : ''}</td>
             <td class="num muted">${m.samples}</td>
             <td class="num val">${m.avgLlmTokS != null ? fmt1dp(m.avgLlmTokS) : '—'}</td>
@@ -809,7 +811,6 @@
       listEl.innerHTML = '';
     }
     const prevScroll = listEl.scrollTop;
-    const shown = filtered.slice(0, S.sessLimit);
     const existing = new Map();
     for (const child of Array.from(listEl.children)) {
       if (child.dataset.tkey) existing.set(child.dataset.tkey, child);
@@ -817,7 +818,7 @@
 
     const desiredKeys = new Set();
     let cursor = listEl.firstElementChild;
-    for (const turn of shown) {
+    for (const turn of filtered) {
       const key = `${turn.providerId}:${turn.sessionId}:${turn.turnId || ''}`;
       desiredKeys.add(key);
       const isExp = S.expandedTurnKey === key;
@@ -839,23 +840,11 @@
       }
     }
 
-    // Remove stale rows & manage "Load more" footer button
+    // Remove stale rows without replacing the scroll container.
     for (const child of Array.from(listEl.children)) {
       if (child.dataset.tkey && !desiredKeys.has(child.dataset.tkey)) {
         child.remove();
       }
-    }
-    let moreBtn = listEl.querySelector('.load-more-row');
-    if (filtered.length > S.sessLimit) {
-      const rem = filtered.length - S.sessLimit;
-      if (!moreBtn) {
-        moreBtn = document.createElement('div');
-        moreBtn.className = 'load-more-row';
-        listEl.appendChild(moreBtn);
-      }
-      setHtml(moreBtn, `<button class="tiny-btn" data-act="moreSessions">${t(`加载更多（剩余 ${rem} 条）`, `Load more (${rem} more)`)}</button>`);
-    } else if (moreBtn) {
-      moreBtn.remove();
     }
     listEl.scrollTop = prevScroll;
   }
@@ -901,7 +890,7 @@
       <span>${t('整轮均速', 'Turn Avg')}: <b>${turn.turnAvgTokS != null ? fmt1dp(turn.turnAvgTokS) + ' tok/s' : '—'}</b></span>
     </div>` : '';
     return `<div class="sess-top">
-      <span class="badge"><span class="dot" style="background:${pcol}"></span> ${esc(turn.instanceLabel)}</span>
+      <span class="badge"><span class="dot" style="background:${pcol}"></span> ${esc(turn.instanceLabel)}${turn.instanceRemainingPercent != null ? ' · ' + turn.instanceRemainingPercent.toFixed(0) + '%' : ''}</span>
       <span class="badge ${phaseCls}">${phaseTxt}</span>
       <span class="sess-title" title="${esc(turn.title || turn.projectName || turn.sessionId)}">${esc(turn.title || turn.projectName || turn.sessionId.slice(0, 12))}</span>
       <div class="speed-col">
@@ -949,6 +938,15 @@
 
     const rawRows = (token.periods && token.periods[S.period]) || [];
     const customOrder = S.parts.settings?.settings?.usageProviderOrder || [];
+    const scopes = $('u-scope-pills');
+    if (scopes) {
+      for (const b of scopes.querySelectorAll('[data-scope]')) {
+        const idx = customOrder.indexOf(b.dataset.scope);
+        b.style.order = !b.dataset.scope ? -1 : idx < 0 ? customOrder.length : idx;
+        b.draggable = !!b.dataset.scope;
+      }
+    }
+    const collapsed = S.parts.settings?.settings?.usageBoardCollapsedLedgers || [];
     const periodRows = [...rawRows].sort((a, b) => {
       const ia = customOrder.indexOf(a.providerId);
       const ib = customOrder.indexOf(b.providerId);
@@ -1040,9 +1038,10 @@
                 <span class="agent-share">${(r.sharePercent || 0).toFixed(0)}%</span>
               </div>
               <div class="agent-r">
-                <span class="agent-tok">${fmtTok(r.tokens)}</span>
-                <span class="agent-hit" title="${t('缓存命中率', 'Cache hit')}">${hitStr}</span>
-                <span class="agent-usd ${r.usdEstimate == null ? 'muted' : ''}">${r.usdEstimate != null ? '≈' : ''}${costStr}</span>
+                <button class="tiny-btn" data-fold-ledger="${esc(r.providerId)}" aria-expanded="${!collapsed.includes(r.providerId)}">${collapsed.includes(r.providerId) ? '+' : '−'}</button>
+                  <span class="agent-tok">${fmtTok(r.tokens)}</span>
+                <span class="agent-hit" ${collapsed.includes(r.providerId) ? 'hidden' : ''} title="${t('缓存命中率', 'Cache hit')}">${hitStr}</span>
+                <span ${collapsed.includes(r.providerId) ? 'hidden' : ''} class="agent-usd ${r.usdEstimate == null ? 'muted' : ''}">${r.usdEstimate != null ? '≈' : ''}${costStr}</span>
               </div>
             </div>`;
           }).join('')}</div>`
@@ -1080,10 +1079,10 @@
           ? `${t('今日', 'Today')} ${fmtTok(todayV)} · ${t('近7天日均', '7d avg')} ${fmtTok(avg7)}`
           : `${t('近7天日均', '7d avg')} ${fmtTok(avg7)} · ${t('峰值', 'Peak')} ${fmtTok(Math.max(0, ...vals))}`;
       } else if (S.grain === 'weekly') {
-        const src = S.period === '30d' ? hDays.slice(-28) : hDays;
+        const src = S.period === '30d' ? hDays.slice(-30) : hDays;
         const weeks = [];
-        for (let i = 0; i < src.length; i += 7) {
-          const chunk = src.slice(i, i + 7);
+        for (let i = -(7 - src.length % 7) % 7; i < src.length; i += 7) {
+          const chunk = src.slice(Math.max(i, 0), i + 7);
           if (!chunk.length) continue;
           const wSum = chunk.reduce((acc, d) => acc + dayVal(d), 0);
           const startD = (chunk[0].date || '').slice(5);
@@ -1278,6 +1277,8 @@
               : t('已隐藏 · 恢复', 'Hidden');
             const shownWins = filterCardWindows(c);
             const shownLabels = new Set(shownWins.map(w => w.label));
+            const allWindows = [...shownWins, ...(c.windows || []).filter(w => !shownLabels.has(w.label))];
+            const weeklyReset = allWindows.filter(w => !w.unlimited && w.durationSeconds >= 432000 && w.usedPercent >= 99.5 && Date.parse(w.resetsAt) > Date.now()).map(w => w.resetsAt).sort().at(-1);
             const otherLow = c.provider === 'antigravity'
               ? (c.windows || []).find(w => !shownLabels.has(w.label) && !w.unlimited && w.usedPercent != null && (100 - w.usedPercent) <= 20)
               : null;
@@ -1300,19 +1301,21 @@
               ${otherLow ? `<div class="amber text-xs">⚠ ${t('其他分组低余量', 'Other group low')}: ${esc(otherLow.label)} ${(100 - otherLow.usedPercent).toFixed(0)}%</div>` : ''}
               ${c.balanceText ? `<div class="hero-num hero-md">${esc(c.balanceText)}</div>` : ''}
               ${c.error ? `<div class="danger text-body">⚠ ${esc(c.error)}</div>` : ''}
-              ${shownWins.map(w => {
+              ${allWindows.map(w => {
                 const rem = w.unlimited ? 100 : (w.usedPercent != null ? Math.max(0, Math.min(100, 100 - w.usedPercent)) : null);
                 const healthyCol = PROV_COLORS[c.provider] || c.accent || DEFAULT_ACCENT;
                 const col = w.pace?.status === 'weekly_blocked' ? '#ec6b7e' : (rem == null ? '#64748b' : rem <= 15 ? '#ec6b7e' : rem <= 30 ? '#e6b566' : healthyCol);
+                const sample = cm.windowSamples?.[w.label];
                 const paceObj = w.pace;
                 const paceTxt = paceObj ? (zh() ? paceObj.labelZh : paceObj.labelEn) : (w.paceHint || '');
                 const paceCls = paceObj ? ((paceObj.status === 'exhausted' || paceObj.status === 'weekly_blocked') ? 'danger' : paceObj.status === 'warning' ? 'amber' : 'muted') : 'muted';
                 return `<div class="q-win">
                   <div class="card-head text-body tnum">
                     <span class="trunc">${esc(w.label)}</span>
-                    <span class="shrink-0"><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${fmtReset(w.resetsAt)}</span></span>
+                    <span class="shrink-0"><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${w.pace?.status === 'weekly_blocked' ? t('解除周限 ', 'Unblocks ') + fmtReset(weeklyReset) : fmtReset(w.resetsAt)}</span></span>
                   </div>
                   <div class="prog-track"><div class="prog-fill" style="width:${rem ?? 0}%;background:${col}"></div></div>
+                  ${sample ? `<div class="win-meta"><span>${t('本机观测', 'Observed')} ${fmtTok(sample.observed)} tok</span><span>${t('容量估计', 'Est. capacity')} ${sample.capacity ? fmtTok(sample.capacity) : t('样本不足', 'Not enough data')}</span></div>` : ''}
                   ${(paceTxt || w.previousReset) ? `<div class="win-meta">
                     <span class="${paceCls} trunc">${esc(paceTxt)}</span>
                     ${w.previousReset ? `<span class="muted shrink-0">${t('上轮余', 'Prev')} ${w.previousReset.remainingPercent.toFixed(0)}% (${fmtLocalShort(w.previousReset.capturedAt)})</span>` : ''}
@@ -1376,11 +1379,11 @@
       dot.style.background = col;
       dot.style.boxShadow = `0 0 8px ${col}`;
     }
-    const stateZh = !r.available ? (r.stale ? t('连接中断 · 只读缓存', 'Stale · Read-only') : t('未连接', 'Offline'))
+    const stateZh = r.stale ? t('数据过期 · 只读', 'Stale · Read-only') : !r.available ? (r.stale ? t('连接中断 · 只读缓存', 'Stale · Read-only') : t('未连接', 'Offline'))
       : r.state === 'running' ? t('运行中', 'Running')
       : r.state === 'cleanup' ? t('清理中', 'Reclaiming')
       : r.state === 'queued' ? t('排队中', 'Queued')
-      : r.state === 'idle' ? t('空闲', 'Idle') : r.state;
+      : r.state === 'idle' ? t('空闲', 'Idle') : (r.state || t('未知','Unknown'));
     setText($('r-title'), `Router · ${stateZh}`);
     setText($('r-running'), `${t('运行', 'Run')} ${r.runningCount ?? 0}`);
     setText($('r-queued'), `${t('排队', 'Queue')} ${r.queuedCount ?? 0}`);
@@ -1395,7 +1398,11 @@
     const bannerEl = $('r-banner');
     if (bannerEl) {
       const parts = [];
-      if (!r.available && r.stale) {
+      if (histMeta.incomplete) parts.push(uiBanner('danger', t('历史记录未完整加载，请刷新', 'History incomplete. Refresh to retry.')));
+      if (rd.detailsMode) {
+        parts.push(uiBanner('info', esc(t('任务详情', 'Task details') + ' · ' + (r.instanceId || '—') + ' · ' + fmtClockTs(r.observedAt))));
+      }
+      if (r.stale) {
         parts.push(uiBanner('danger', `⚠ ${t('Router 服务暂时断连，以下为最后有效只读状态（控制已禁用）', 'Router offline — showing last-good read-only state')}`));
       }
       if (adm || (vCounts.blockedSlots > 0) || (vCounts.gateWaiting > 0) || (branchLocks.length > 0)) {
@@ -1448,7 +1455,7 @@
         { k: t('未拆分', 'Unmeasured'), v: sum.unmeasured, col: '#64748b', show: sum.unmeasured > 0.05 },
       ].filter(x => x.show);
 
-      const recentChips = (daysSrc || []).slice(0, 7).map(d => {
+      const recentChips = (daysSrc || []).map(d => {
         const isTod = d.date === todayDate;
         const lbl = d.date.slice(5);
         const dur = d.occupiedSeconds > 0 ? fmtSlotDur(d.occupiedSeconds) : `${d.total}${t('条', '')}`;
@@ -1488,8 +1495,7 @@
         <div class="card-sub">${allHint}</div>
         ${recentChips ? `<div class="occ-days-strip">${recentChips}</div>` : ''}`;
       }
-      const occSig = `${S.routerScope}|${scopeTag}|${rd.historyLoading ? 1 : 0}|${sum.total}|${Math.round(sum.occupied)}|${Math.round(sum.editor)}|${daysSrc.length}`;
-      setHtml(occCard, occHtml, occSig);
+      setHtml(occCard, occHtml);
     }
 
     const q = S.routerSearch.trim().toLowerCase();
@@ -1498,13 +1504,10 @@
         const pObj = projs.find(p => p.key === S.routerProject);
         const pName = (pObj?.name || '').toLowerCase();
         const pk = S.routerProject.toLowerCase();
-        const fields = `${item.project || ''} ${item.projectKey || ''} ${item.repoBranchKey || ''} ${item.target || ''}`.toLowerCase();
-        if (!fields.includes(pk) && (!pName || !fields.includes(pName))) return false;
+        const values = [item.projectKey, item.project, item.projectName, item.repoBranchKey, item.target];
+        if (!values.some(v => v && [pk, pName].includes(String(v).toLowerCase()))) return false;
       }
-      if (S.routerSlot) {
-        const sMatch = `${item.slotId || ''} ${item.slotLabel || ''} ${item.repoBranchKey || ''}`.toLowerCase();
-        if (!sMatch.includes(S.routerSlot.toLowerCase())) return false;
-      }
+      if (S.routerSlot && (item.slotId || item.slotLabel) !== S.routerSlot) return false;
       if (q) {
         const hay = `${item.displayName || ''} ${item.task || ''} ${item.sourceTaskId || ''} ${item.slotLabel || ''} ${item.slotId || ''} ${item.repoBranchKey || ''} ${item.phase || ''} ${item.verifyKind || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1538,7 +1541,6 @@
         const cs = s.loadedChangeset ?? '—';
         return { sid, lbl: s.displayLabel || s.slotId, selected, st, busy, reclaiming, alert, act, startedTs, hbTs: s.heartbeatAt, taskLbl, ramStr, mode, cs };
       });
-      const slotsSig = slotItems.map(x => `${x.sid}|${x.selected ? 1 : 0}|${x.st}|${x.taskLbl}|${x.act?.phase || ''}|${x.startedTs || ''}|${Math.floor((x.hbTs || 0) / 10)}|${x.cs}|${x.ramStr}`).join(';');
       const slotsHtml = slotItems.length === 0
         ? `<div class="muted">${t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`
         : slotItems.map(x => {
@@ -1559,7 +1561,7 @@
               <div class="card-sub trunc">${esc(x.mode)} · cs:${x.cs}${x.ramStr}${hbSpan}</div>
             </div>`;
           }).join('');
-      setHtml(slotsGrid, slotsHtml, slotsSig);
+      setHtml(slotsGrid, slotsHtml);
     }
 
     const allActive = [];
@@ -1583,6 +1585,7 @@
         allActive.push({
           raw: cur,
           direct: true,
+          recovery: av.resourceRecovery?.primary,
           projectKey: av.projectKey || av.project || '',
           requestId: cur.requestId || '',
           slot: av.projectName || av.project || 'Editor',
@@ -1598,15 +1601,32 @@
       ...dQueue.map(it => ({ ...it, _direct: true })),
     ];
     const filteredQueue = mergedQueue.filter(matchFilter);
-    const histItems = (rd.historyItems || []).filter(matchFilter);
+    const histItems = rd.historyItems || []; // Server already applied the page filters.
     S._lastRouterRecords = S.routerHistoryMode
       ? histItems
       : [...allActive.map(x => x.raw), ...filteredQueue];
 
     const canControl = r.available && !r.stale && S.pinned;
+    const actionButton = (action, label, pk, id, name, attrs = '', disabled = false) =>
+      `<button class="tiny-btn ${action.includes('cancel') || action === 'stop' ? 'danger' : ''}" ${canControl && !disabled ? '' : 'disabled'} data-rctrl="${action}" data-rctrl-proj="${esc(pk)}" data-rctrl-req="${esc(id)}" data-rctrl-lbl="${esc(name)}" ${attrs}>${esc(label)}</button>`;
+    const activeButtons = item => {
+      if (!item.direct || !item.requestId) return '';
+      const button = (action, label) => actionButton(action, label, item.projectKey, item.requestId, item.task);
+      return [item.recovery?.action && item.recovery?.nativeStop ? button('stop', t('停止并收尾', 'Stop')) : '',
+        button('cancel', t('取消', 'Cancel')), button('release', t('复检清理', 'Recheck'))].join(' ');
+    };
+    const queueButtons = item => {
+      const id = item.requestId || item.id;
+      if (!item._direct || !id) return '';
+      const ver = item.version || item.queueVersion;
+      const rank = Number(item.rank);
+      const button = (action, label, pos, disabled) => actionButton(action, label, item.projectKey, id, item.displayName || item.task || id,
+        `data-rctrl-qv="${esc(ver || '')}" data-pos="${pos || ''}"`, disabled || !ver || S.routerProject !== item.projectKey);
+      return [button('move', t('置顶', 'Top'), 1, rank === 1), button('move', '↑', rank - 1, !(rank > 1)),
+        button('move', '↓', rank + 1, !(rank > 0)), button('cancel_queued', t('取消', 'Cancel'))].join(' ');
+    };
     const actEl = $('r-active-section');
     if (actEl) {
-      const actSig = S.routerHistoryMode ? 'hidden' : `${canControl ? 1 : 0}|` + allActive.map(x => `${x.slot}|${x.task}|${x.phase}|${x.startedAt || ''}`).join(';');
       const actHtml = (!S.routerHistoryMode && allActive.length > 0) ? `<div class="card">
         <div class="card-head">
           <span class="card-title">${t('正在执行', 'Currently Running')} (${allActive.length})</span>
@@ -1619,19 +1639,16 @@
             <td class="muted">${esc(item.phase)}</td>
             <td class="muted tnum">${fmtClockTs(item.startedAt)}</td>
             <td class="num accent val"${item.startedAt != null ? ` data-rts="${item.startedAt}" data-rkind="run"` : ''}>—</td>
-            <td class="actions">${item.direct && item.requestId ? `<button class="tiny-btn danger" ${canControl ? '' : 'disabled'} data-rctrl="cancel" data-rctrl-proj="${esc(item.projectKey)}" data-rctrl-req="${esc(item.requestId)}" data-rctrl-lbl="${esc(item.task)}" title="${canControl ? t('请求取消当前任务', 'Cancel task') : t('请先固定面板', 'Pin panel first')}">${t('取消', 'Cancel')}</button>` : ''}</td>
+            <td class="actions">${activeButtons(item)}</td>
           </tr>`).join('')}</tbody></table>
       </div>` : '';
-      setHtml(actEl, actHtml, actSig);
+      setHtml(actEl, actHtml);
     }
 
     const qCard = $('r-queue-card');
     if (qCard) {
       const baseIdx = allActive.length;
-      const shownQ = filteredQueue.slice(0, 40);
-      const qSig = S.routerHistoryMode
-        ? 'hidden'
-        : `${canControl ? 1 : 0}|${baseIdx}|${filteredQueue.length}|` + shownQ.map(it => `${it.id || it.requestId || it.displayName || ''}|${it.priority || ''}|${it.waitingReason || ''}|${it.createdAt || it.updatedAt || ''}`).join(';');
+      const shownQ = filteredQueue;
       const qHtml = S.routerHistoryMode ? '' : (filteredQueue.length ? `<div class="card">
         <div class="card-head">
           <span class="card-title">${t('等待队列', 'Waiting Queue')} (${filteredQueue.length})</span>
@@ -1640,9 +1657,9 @@
         <table class="data-table"><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务 / 等待原因', 'Task / Wait Reason')}</th><th>${t('入队', 'Queued')}</th><th class="num">${t('已等待', 'Wait')}</th><th></th></tr></thead>
         <tbody>${shownQ.map((item, idx) => {
           const ts = item.createdAt || item.updatedAt;
-          const reqId = item.requestId || item.id || '';
-          const pk = item.projectKey || item.project || '';
-          const qv = item.queueVersion || '';
+
+
+
           const reason = item.waitingReason ? ` <span class="amber text-xs">· ${esc(item.waitingReason)}</span>` : '';
           return `<tr class="clickable" data-rjson="${baseIdx + idx}">
             <td><span class="badge">${esc(item.priority ?? (item._direct ? 'Dir' : ''))}</span></td>
@@ -1650,23 +1667,20 @@
             <td class="trunc">${esc(item.displayName || item.task || item.sourceTaskId || '')}${reason}</td>
             <td class="muted tnum">${fmtClockTs(ts)}</td>
             <td class="num val"${ts != null ? ` data-rts="${ts}" data-rkind="wait"` : ''}>—</td>
-            <td class="actions">${item._direct && reqId ? `<button class="tiny-btn" ${canControl ? '' : 'disabled'} data-rctrl="move_top" data-rctrl-proj="${esc(pk)}" data-rctrl-req="${esc(reqId)}" data-rctrl-qv="${esc(qv)}" data-rctrl-lbl="${esc(item.displayName || item.task || reqId)}">${t('置顶', 'Top')}</button> <button class="tiny-btn danger" ${canControl ? '' : 'disabled'} data-rctrl="cancel_queued" data-rctrl-proj="${esc(pk)}" data-rctrl-req="${esc(reqId)}" data-rctrl-qv="${esc(qv)}" data-rctrl-lbl="${esc(item.displayName || item.task || reqId)}">${t('取消', 'Cancel')}</button>` : ''}</td>
+            <td class="actions">${queueButtons(item)}</td>
           </tr>`;
         }).join('')}</tbody></table>
       </div>` : `<div class="card">${uiEmpty(t('当前无等待排队任务', 'No tasks in waiting queue'))}</div>`);
-      setHtml(qCard, qHtml, qSig);
+      setHtml(qCard, qHtml);
     }
 
     const hCard = $('r-history-card');
     if (hCard) {
-      const shownH = histItems.slice(0, 50);
+      const shownH = histItems;
       const totalH = rd.historyTotal ?? histItems.length;
       const off = rd.historyOffset ?? S.routerOffset ?? 0;
       const hasPrev = off > 0;
       const hasNext = off + shownH.length < totalH;
-      const hSig = !S.routerHistoryMode
-        ? 'hidden'
-        : `${rd.historyLoading ? 1 : 0}|${totalH}|${off}|${S.routerCategory}|${S.routerOutcome}|${shownH.length}|` + shownH.slice(0, 5).map(x => x.id || '').join(',');
       const hHtml = !S.routerHistoryMode ? '' : `<div class="card">
         <div class="card-head">
           <span class="card-title">${t('历史记录', 'History')} (${totalH})</span>
@@ -1710,10 +1724,15 @@
               </tr>`;
             }).join('')}</tbody></table>`}
       </div>`;
-      setHtml(hCard, hHtml, hSig);
+      setHtml(hCard, hHtml);
     }
     tickRouterClocks();
     if (scrollEl) scrollEl.scrollTop = prevScroll;
+    if (S.routerHistoryMode && !rd.historyLoading && S.pendingPage) {
+      if (S.pendingPage > 0) hCard?.scrollIntoView({block:'start'});
+      else if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+      S.pendingPage = 0;
+    }
   }
 
   function patchSettings() {
@@ -1955,7 +1974,6 @@
 
   function applyMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
-    const firstSnapshot = !S.initialized;
     S.initialized = true;
     if (msg.version) S.version = msg.version;
     if (msg.dataDirectory) S.dataDirectory = msg.dataDirectory;
@@ -1975,6 +1993,9 @@
       const rd = S.parts.router;
       if (rd.projectKey) S.routerProject = rd.projectKey;
       if (typeof rd.slotId === 'string') S.routerSlot = rd.slotId;
+      S.routerOffset = rd.historyOffset ?? 0;
+      S.routerCategory = rd.historyCategory || 'all';
+      S.routerOutcome = rd.historyOutcome || 'all';
       if (typeof rd.historyMode === 'boolean') S.routerHistoryMode = rd.historyMode;
     }
 
@@ -1987,9 +2008,12 @@
       if (s.usageBreakdownPeriod) S.period = s.usageBreakdownPeriod;
       if (s.usageActivityGrain) S.grain = s.usageActivityGrain;
       if (s.routerHistoryScope) S.routerScope = s.routerHistoryScope;
-      if (firstSnapshot) {
+      if ('usageSelectedProvider' in s) {
+        if (S.selectedProvider !== (s.usageSelectedProvider || '')) S.modelFilter = '';
         S.selectedProvider = s.usageSelectedProvider || '';
       }
+      S.dirty.add('live');
+      S.dirty.add('ledger');
       if (prevLocale !== S.locale && S.mountedView) {
         // Locale toggled: remount shell cleanly once
         S.mountedView = '';
@@ -2002,7 +2026,49 @@
   // EVENT DELEGATION (Works seamlessly across surgical DOM updates!)
   // ═══════════════════════════════════════════════════════════════════════
 
+  document.addEventListener('wheel', e => {
+    const root = e.target.closest('#r-scroll');
+    const rd = S.parts.router;
+    if (!root || !S.routerHistoryMode || !rd || rd.historyLoading || S.pendingPage || !e.deltaY) return;
+    const down = e.deltaY > 0;
+    const off = rd.historyOffset || 0;
+    if (down ? root.scrollTop + root.clientHeight < root.scrollHeight - 1 || off + 50 >= rd.historyTotal
+             : root.scrollTop > 0 || !off) return;
+    e.preventDefault();
+    S.pendingPage = down ? 1 : -1;
+    S.routerOffset = Math.max(0, off + 50 * S.pendingPage);
+    post('setRouterFilters', { offset: S.routerOffset });
+  }, { passive: false });
+
+  document.addEventListener('dragstart', e => {
+    const el = e.target.closest('#u-scope-pills [data-scope]');
+    if (el?.dataset.scope) e.dataTransfer.setData('application/x-zgs-scope', el.dataset.scope);
+  });
+  document.addEventListener('dragover', e => {
+    if (e.target.closest('#u-scope-pills [draggable=true]')) e.preventDefault();
+  });
+  document.addEventListener('drop', e => {
+    const el = e.target.closest('#u-scope-pills [draggable=true]');
+    if (!el) return;
+    e.preventDefault();
+    const from = e.dataTransfer.getData('application/x-zgs-scope');
+    const order = [...el.parentNode.querySelectorAll('[draggable=true]')]
+      .sort((a,b) => a.offsetLeft - b.offsetLeft).map(b => b.dataset.scope);
+    if (!order.includes(from) || from === el.dataset.scope) return;
+    const target = order.indexOf(el.dataset.scope);
+    order.splice(order.indexOf(from), 1);
+    order.splice(target, 0, from);
+    post('setPref', { key: 'usageProviderOrder', value: order });
+  });
   document.addEventListener('click', e => {
+    const fold = e.target.closest('[data-fold-ledger]');
+    if (fold) {
+      const chosen = new Set(S.parts.settings?.settings?.usageBoardCollapsedLedgers || []);
+      const id = fold.dataset.foldLedger;
+      if (!chosen.delete(id)) chosen.add(id);
+      post('setPref', { key: 'usageBoardCollapsedLedgers', value: [...chosen] });
+      return;
+    }
     // Backdrop click to close modal (without inline stopPropagation breaking child clicks!)
     if (e.target && e.target.dataset && e.target.dataset.modalBg) {
       if (e.target.dataset.modalBg === 'import') post('cancelCodexImport');
@@ -2011,7 +2077,7 @@
       return;
     }
 
-    const el = e.target.closest('[data-rctrl],[data-rcat],[data-rpage],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-move-blk],[data-tkey]');
+    const el = e.target.closest('[data-model-key],[data-rctrl],[data-rcat],[data-rpage],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-move-blk],[data-tkey]');
     if (!el) return;
 
     if (el.dataset.rctrl) {
@@ -2025,14 +2091,17 @@
       const reqId = el.dataset.rctrlReq || '';
       const qv = el.dataset.rctrlQv || null;
       const lbl = el.dataset.rctrlLbl || reqId;
-      const actName = act === 'move_top' ? t('置顶排队任务', 'Move to top') : t('取消任务', 'Cancel task');
+      const actName = act === 'move' ? t('调整队列至第 ', 'Move to ') + el.dataset.pos
+        : act === 'release' ? t('复检清理', 'Recheck cleanup')
+        : act === 'stop' ? t('停止并收尾', 'Stop and clean up') : t('取消任务', 'Cancel task');
       S.routerConfirm = {
         controlAction: act === 'cancel_queued' ? 'cancel' : act,
         projectKey: pk,
         requestId: reqId,
         queueVersion: qv,
-        queuedOnly: act === 'cancel_queued' || act === 'move_top',
-        position: act === 'move_top' ? 0 : null,
+        instanceId: S.parts.router?.router?.instanceId,
+        queuedOnly: act === 'cancel_queued',
+        position: act === 'move' ? Number(el.dataset.pos) : null,
         summary: `${actName}：${lbl}`,
       };
       renderModal();
@@ -2047,13 +2116,18 @@
       return;
     } else if (el.dataset.rpage) {
       const nextOff = el.dataset.rpage === 'prev' ? Math.max(0, S.routerOffset - 50) : S.routerOffset + 50;
+      S.pendingPage = nextOff > S.routerOffset ? 1 : -1;
       S.routerOffset = nextOff;
       post('setRouterFilters', { offset: nextOff });
       S.dirty.add('router'); scheduleFlush();
       return;
     }
 
-    if (el.dataset.scope !== undefined) {
+    if (el.dataset.modelKey) {
+      S.modelFilter = S.modelFilter === el.dataset.modelKey ? '' : el.dataset.modelKey;
+      S.dirty.add('live'); scheduleFlush();
+    } else if (el.dataset.scope !== undefined) {
+      S.modelFilter = '';
       S.selectedProvider = el.dataset.scope;
       post('setPref', { key: 'usageSelectedProvider', value: S.selectedProvider });
       S.dirty.add('live'); S.dirty.add('ledger'); scheduleFlush();
@@ -2121,7 +2195,6 @@
       if (a === 'toggleTheme') { S.light = !S.light; post('setPref', { key: 'usageBoardLightTheme', value: S.light }); syncTopbarControls(); }
       else if (a === 'togglePin') { S.pinned = !S.pinned; post('setPinned', { pinned: S.pinned }); syncTopbarControls(); S.dirty.add('router'); scheduleFlush(); }
       else if (a === 'toggleStrategy') { S.strategyExpanded = !S.strategyExpanded; S.dirty.add('quota'); scheduleFlush(); }
-      else if (a === 'moreSessions') { S.sessLimit += 40; S.dirty.add('live'); scheduleFlush(); }
       else if (a === 'cancelRemove') { S.confirmRemoveId = ''; patchAccounts(); }
       else if (a === 'dismissToast') { S.toast = null; renderToast(); }
       else if (a === 'cancelRouterConfirm') { S.routerConfirm = null; renderModal(); }
@@ -2190,8 +2263,12 @@
   });
 
   document.addEventListener('input', e => {
-    if (e.target.id === 'sessSearch') { S.search = e.target.value; S.sessLimit = 40; S.dirty.add('live'); scheduleFlush(); }
-    if (e.target.id === 'routerSearch') { S.routerSearch = e.target.value; S.dirty.add('router'); scheduleFlush(); }
+    if (e.target.id === 'sessSearch') { S.search = e.target.value; S.modelFilter = ''; S.dirty.add('live'); scheduleFlush(); }
+    if (e.target.id === 'routerSearch') { S.routerSearch = e.target.value;
+      S.routerOffset = 0;
+      clearTimeout(S.searchTimer);
+      S.searchTimer = setTimeout(() => post('setRouterFilters', { query: S.routerSearch, offset: 0 }), 160);
+      S.dirty.add('router'); scheduleFlush(); }
   });
 
   document.addEventListener('change', e => {
@@ -2208,12 +2285,10 @@
     } else if (tgt.dataset.set) {
       const v = tgt.type === 'number' ? Number(tgt.value) : tgt.value;
       post('setSetting', { key: tgt.dataset.set, value: v });
-      showToast('success', t('设置已保存', 'Saved'));
     } else if (tgt.dataset.setBool) {
       if (tgt.dataset.setBool === 'usageBoardLightTheme') { S.light = tgt.checked; syncTopbarControls(); }
       if (tgt.dataset.setBool === 'enableAnimations') { S.noAnim = !tgt.checked; syncTopbarControls(); }
       post('setSetting', { key: tgt.dataset.setBool, value: tgt.checked });
-      showToast('success', t('设置已保存', 'Saved'));
     } else if (tgt.dataset.rfilter) {
       if (tgt.dataset.rfilter === 'category') S.routerCategory = tgt.value;
       if (tgt.dataset.rfilter === 'outcome') S.routerOutcome = tgt.value;
@@ -2222,7 +2297,6 @@
       S.dirty.add('router'); scheduleFlush();
     } else if (tgt.dataset.mod) {
       post('setModule', { id: tgt.dataset.mod, enabled: tgt.checked });
-      showToast('success', t('模块状态已更新', 'Module updated'));
     }
   });
 

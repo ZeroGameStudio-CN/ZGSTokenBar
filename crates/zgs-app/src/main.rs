@@ -530,7 +530,7 @@ fn adapt_taskbar_ring_cap(
     is_dragging: bool,
 ) -> bool {
     let mut s = ctx.state.write().unwrap();
-    if !docked || expanded {
+    if !docked {
         if s.adaptive_ring_cap.is_some() {
             s.adaptive_ring_cap = None;
             return true;
@@ -543,7 +543,7 @@ fn adapt_taskbar_ring_cap(
     let Some(budget) = clear_lw.filter(|&w| w >= 96) else {
         return false;
     };
-    let configured_max = s.settings.glass_dock_max_rings.clamp(1, 12) as usize;
+    let configured_max = if expanded { 12 } else { s.settings.glass_dock_max_rings.clamp(1, 12) as usize };
     let cur_cap = s.adaptive_ring_cap;
     let cur_eff = cur_cap.unwrap_or(configured_max).min(configured_max);
     let cur_w = DockRenderer::logical_width(&s.dock_model_for_cap(Some(cur_eff)));
@@ -606,7 +606,16 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
                         let prev = s.last_topology_key.clone();
                         s.save_topology_placement(&prev);
                     }
-                    s.restore_topology_placement(&topo);
+                    if !s.restore_topology_placement(&topo) {
+                        let dpi = s.window.dpi.max(96) as i32;
+                        let w = DockRenderer::logical_width(&s.dock_model()) * dpi / 96;
+                        taskbar::legacy::restore(
+                            &mut s.settings,
+                            is_remote_session(),
+                            w,
+                            DOCK_LOGICAL_HEIGHT * dpi / 96,
+                        );
+                    }
                     s.last_topology_key = topo;
                 }
             }
@@ -778,6 +787,10 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
         s.window.visible = actually_visible;
         s.window.bounds = bounds;
         s.window.dpi = tb_snap.0;
+        if s.window.embedded && !tb_snap.1 {
+            s.window.last_detach_at = Some(chrono::Utc::now());
+            s.window.last_detach_reason = Some(tb_snap.2.clone());
+        }
         s.window.embedded = tb_snap.1;
         s.window.embed_status = tb_snap.2;
         s.window.last_embed_failure = tb_snap.3;
@@ -1832,6 +1845,31 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            if let Some(ctx) = current_ctx() {
+                let hovered = ctx.interaction.try_borrow().ok().and_then(|i| i.hovered_zone);
+                if matches!(hovered, Some(DockHitZone::Ring(_) | DockHitZone::Overflow)) {
+                    let delta = (wparam.0 >> 16) as i16 as i32;
+                    let moved = {
+                        let mut s = ctx.state.write().unwrap();
+                        if delta * s.ring_wheel < 0 {
+                            s.ring_wheel = 0;
+                        }
+                        s.ring_wheel += delta;
+                        let rows = -(s.ring_wheel / 120) as isize;
+                        s.ring_wheel %= 120;
+                        s.scroll_accounts(rows)
+                    };
+                    if moved {
+                        push_dock_frame(&ctx);
+                        if let Some(zone) = hovered {
+                            select_preview(&ctx, zone, false);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -2190,6 +2228,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         {
                             let mut s = ctx.state.write().unwrap();
                             s.settings.glass_dock_expanded = !s.settings.glass_dock_expanded;
+                            s.ring_offset = 0;
                             s.revs.settings += 1;
                         }
                         save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
@@ -2302,16 +2341,34 @@ unsafe extern "system" fn dock_wnd_proc(
     }
 }
 
-unsafe extern "system" fn preview_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+fn preview_wheel(ctx: &UiThreadContext, screen: POINT, delta: i16) {
+    let Some((x, y, w, h)) =
+        ctx.interaction.try_borrow().ok().filter(|i| i.preview_visible).and_then(|i| i.preview_rect)
+    else {
+        return;
+    };
+    let Some(point) = PreviewState::logical_point(screen.x - x, screen.y - y, w, h) else { return };
+    let redraw = {
+        let mut s = ctx.state.write().unwrap();
+        let changed = s.point_preview(Some(point));
+        let rows = s.preview.wheel(delta);
+        s.scroll_preview(rows) || changed
+    };
+    if redraw {
+        paint_pointer_frame(ctx, false);
+    }
+}
+
+unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_INPUT => {
-            if let Some(point)=dismiss::press_position(lparam) {
-                if let Some(ctx)=current_ctx() { dismiss_on_press(&ctx,point); }
+            if let Some(input) = dismiss::preview_input(lparam) {
+                if let Some(ctx) = current_ctx() {
+                    match input {
+                        dismiss::PreviewInput::Press(point) => dismiss_on_press(&ctx, point),
+                        dismiss::PreviewInput::Wheel(point, delta) => preview_wheel(&ctx, point, delta),
+                    }
+                }
             }
             unsafe { DefWindowProcW(hwnd,msg,wparam,lparam) }
         }
@@ -2344,35 +2401,53 @@ unsafe extern "system" fn preview_wnd_proc(
                 }
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let point = rect.filter(|_| !leaving).and_then(|(_,_,w,h)| PreviewState::logical_point(x,y,w,h));
-                let redraw = {
+                let point =
+                    rect.filter(|_| !leaving).and_then(|(_, _, w, h)| PreviewState::logical_point(x, y, w, h));
+                let (redraw, drag) = {
                     let mut s = ctx.state.write().unwrap();
-                    let changed = s.preview.point(point);
+                    let changed = s.point_preview(point);
+                    let dragging = s.drag_preview(point, msg == WM_LBUTTONDOWN, click);
                     // Require both halves of the click in the same region. The
                     // trailing button-up of a double-click must not unpin again.
                     let activate = ctx.interaction.try_borrow_mut().is_ok_and(|mut i| {
-                        if leaving {
+                        if leaving || dragging {
                             i.preview_press = None;
                         } else if msg == WM_LBUTTONDOWN {
                             i.preview_press = point.map(|_|s.preview.over_close());
                         }
                         click && i.preview_press.take() == Some(s.preview.over_close()) && point.is_some()
                     });
-                    if activate { s.preview.click_card(); }
-                    changed || activate
+                    if activate {
+                        s.preview.click_card();
+                    }
+                    (changed || activate || dragging, dragging)
                 };
-                if redraw { paint_pointer_frame(&ctx,msg!=WM_MOUSEMOVE); }
+                if drag && msg == WM_LBUTTONDOWN {
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                }
+                if drag && click {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                if redraw {
+                    paint_pointer_frame(&ctx, msg != WM_MOUSEMOVE);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if let Some(ctx) = current_ctx() {
+                ctx.state.write().unwrap().preview.drag = None;
             }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             if let Some(ctx) = current_ctx() {
-                let delta = (wparam.0 >> 16) as i16;
-                let redraw = {
-                    let mut s = ctx.state.write().unwrap();
-                    s.scroll_preview(-isize::from(delta.signum()))
-                };
-                if redraw { paint_pointer_frame(&ctx,msg!=WM_MOUSEMOVE); }
+                let screen = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                preview_wheel(&ctx, screen, (wparam.0 >> 16) as i16);
             }
             LRESULT(0)
         }
@@ -2499,6 +2574,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
             {
                 let mut s = ctx.state.write().unwrap();
                 s.settings.glass_dock_expanded = !s.settings.glass_dock_expanded;
+                s.ring_offset = 0;
                 s.revs.settings += 1;
             }
             save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);

@@ -56,3 +56,54 @@ test('subscription badges retain reported zeroes, expiry and billing semantics',
   assert.equal(page.window.badges({ provider: 'codex' }).length, 0);
   assert.match(page.window.badges({ benefits: { creditsUnlimited: true } }).join(' '), /不限/);
 });
+
+function panelHarness(...ids) {
+  const elements = new Map(ids.map(id => [id, {dataset: {}, style: {}, classList: { toggle() {} }}]));
+  const page = {
+    document: {addEventListener() {}, querySelectorAll: () => [], getElementById: id => elements.get(id)},
+    window: {}, setInterval() {}, requestAnimationFrame(fn) {fn(); return 0;},
+  };
+  const source = readFileSync('crates/zgs-app/src/ui/app.js','utf8');
+  vm.runInNewContext(source.replace("post('ready');", "window.panel = {S, patchRouter, patchUsageLedger};"), page);
+  return { ...page.window.panel, elements };
+}
+
+test('router renders every queue row, matches slot IDs exactly and refreshes changed history rows', () => {
+  const {S, patchRouter, elements} = panelHarness('r-history-card','r-queue-card','r-banner');
+  S.mountedView = 'router';
+  const queued = Array.from({length: 55}, (_, i) => ({slotId: i%2 ? 'v1':'v10', displayName: 'task-'+i}));
+  S.parts.router = {router: {available:true, verifyOverview:{queued}}, historyItems:queued.map((q,i)=>({...q,id:i}))};
+  patchRouter();
+  const card = elements.get('r-queue-card');
+  assert.match(card.innerHTML, /task-54/);
+  S.routerSlot = 'v1';
+  patchRouter();
+  assert.equal((card.innerHTML.match(/data-rjson/g)||[]).length,27);
+  S.routerSlot = '';
+  S.routerHistoryMode = true;
+  patchRouter();
+  S.parts.router.historyItems[5].displayName = 'corrected-6';
+  S.parts.router.historyItems[5].outcome = 'failed';
+  patchRouter();
+  const html = elements.get('r-history-card').innerHTML;
+  assert.match(html, /corrected-6/);
+  assert.match(html, /failed/);
+  assert.equal(S._lastRouterRecords[5].displayName,'corrected-6');
+  S.parts.router.router.stale = true;
+  patchRouter();
+  assert.match(elements.get('r-banner').innerHTML,/只读/);
+});
+
+test('thirty day weekly and daily activity cover the same dates', () => {
+  const {S, patchUsageLedger, elements} = panelHarness('u-activity-viz');
+  S.mountedView='usage';
+  S.period='30d';
+  S.parts.ledger={heatmap84d:Array.from({length:84},(_,i)=>({date:String(i), total:100}))};
+  for (const grain of ['weekly','daily']) {
+    S.grain=grain;
+    patchUsageLedger();
+    const html=elements.get('u-activity-viz').innerHTML;
+    const values=Array.from(html.matchAll(/data-hval="(\d+)"/g), m=>Number(m[1]));
+    assert.equal(values.reduce((a,b)=>a+b,0),3000);
+  }
+});

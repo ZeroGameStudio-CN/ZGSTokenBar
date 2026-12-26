@@ -236,6 +236,8 @@ pub fn resolve_verify_history_scope(
 #[serde(rename_all = "camelCase")]
 pub struct RouterHistoryMeta {
     #[serde(default)]
+    pub incomplete: bool,
+    #[serde(default)]
     pub overlap_saved_seconds: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_ready_to_dispatch_seconds: Option<f64>,
@@ -458,7 +460,6 @@ impl RouterClient {
             .iter()
             .filter(|p| p.get("recorded").and_then(|v| v.as_i64()).unwrap_or(0) > 0)
             .filter_map(|p| p.get("key").and_then(|v| v.as_str()).map(String::from))
-            .take(16)
             .collect();
         for key in recorded_keys {
             let route = format!(
@@ -495,42 +496,38 @@ impl RouterClient {
         let is_all_proj = project_key.is_empty() || project_key.eq_ignore_ascii_case("all");
         let verify_scope = resolve_verify_history_scope(projects, project_key, slot_id);
 
-        let verify_fut = async {
-            if supports_verify {
-                self.read_verify_history_filtered(
-                    &verify_scope,
-                    norm_day,
-                    category,
-                    outcome,
-                    query,
-                    offset,
-                    limit,
-                )
-                .await
-                .ok()
+        // Cursor per server. Only consume a row when it wins the merge.
+        // Applying the global offset to each server independently drops rows.
+        #[derive(Default)]
+        struct Cursor<'a> {
+            project: Option<(&'a str, &'a str)>,
+            read: usize,
+            total: Option<usize>,
+            rows: std::collections::VecDeque<Value>,
+        }
+        let mut cursors = Vec::new();
+        if supports_verify {
+            cursors.push(Cursor::default());
+        }
+        if !has_slot {
+            if is_all_proj {
+                let mut seen = std::collections::HashSet::new();
+                for p in projects {
+                    if p["recorded"].as_u64() == Some(0) {
+                        continue;
+                    }
+                    let Some(key) = p["key"].as_str().filter(|k| !k.is_empty()) else { continue };
+                    if seen.insert(key) {
+                        cursors.push(Cursor {
+                            project: Some((key, p["name"].as_str().unwrap_or(key))),
+                            ..Default::default()
+                        });
+                    }
+                }
             } else {
-                None
+                cursors.push(Cursor { project: Some((project_key, project_key)), ..Default::default() });
             }
-        };
-        let direct_fut = async {
-            if !has_slot && !is_all_proj {
-                self.read_project_history_filtered(
-                    project_key,
-                    norm_day,
-                    category,
-                    outcome,
-                    query,
-                    offset,
-                    limit,
-                )
-                .await
-                .ok()
-            } else {
-                None
-            }
-        };
-        let (verify_val, direct_val) = tokio::join!(verify_fut, direct_fut);
-
+        }
         let mut sources: Vec<Vec<RouterDayBucket>> = Vec::new();
         let mut items: Vec<Value> = Vec::new();
         let mut total = 0usize;
@@ -561,106 +558,105 @@ impl RouterClient {
             }
         };
 
-        if let Some(ref v) = verify_val {
-            collect_meta(v);
-            let d = parse_history_days(v);
-            if !d.is_empty() {
-                sources.push(d);
-            }
-            if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
-                items.extend(arr.iter().cloned());
-            }
-            total += v
-                .get("total")
-                .and_then(|x| x.as_u64())
-                .map(|n| n as usize)
-                .unwrap_or(0);
-        }
-        if let Some(ref d_val) = direct_val {
-            collect_meta(d_val);
-            let d = parse_history_days(d_val);
-            if !d.is_empty() {
-                sources.push(d);
-            }
-            if let Some(arr) = d_val
-                .get("items")
-                .or_else(|| d_val.get("records"))
-                .and_then(|x| x.as_array())
-            {
-                items.extend(arr.iter().cloned());
-            }
-            total += d_val
-                .get("total")
-                .and_then(|x| x.as_u64())
-                .map(|n| n as usize)
-                .unwrap_or(0);
-        }
-
-        // If viewing global "all" without slot filter, also include Direct Core project history items & days!
-        if !has_slot && is_all_proj {
-            let recorded_projs: Vec<(String, String)> = projects
-                .iter()
-                .filter(|p| p.get("recorded").and_then(|v| v.as_i64()).unwrap_or(0) > 0)
-                .filter_map(|p| {
-                    let k = p.get("key").and_then(|v| v.as_str())?;
-                    let name = p
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(k)
-                        .to_string();
-                    Some((k.to_string(), name))
+        let timestamp = |v: &Value| {
+            ["finishedAt", "createdAt", "updatedAt"]
+                .into_iter()
+                .find_map(|key| {
+                    let raw = &v[key];
+                    raw.as_f64().map(|x| if x > 1e12 { x / 1000. } else { x }).or_else(|| {
+                        raw.as_str()
+                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                            .map(|d| d.timestamp_millis() as f64 / 1000.)
+                    })
                 })
-                .take(8)
-                .collect();
-            let direct_limit = if offset == 0 { limit.min(25) } else { 1 };
-            for (pk, pname) in recorded_projs {
-                if let Ok(dv) = self
-                    .read_project_history_filtered(&pk, norm_day, category, outcome, query, 0, direct_limit)
-                    .await
-                {
-                    let d = parse_history_days(&dv);
-                    if !d.is_empty() {
-                        sources.push(d);
+                .unwrap_or_default()
+        };
+        let mut emitted = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        let mut incomplete = false;
+        let size = limit.clamp(1, 100);
+        while items.len() < size {
+            for source in &mut cursors {
+                if !source.rows.is_empty() || source.total.is_some_and(|n| source.read >= n) {
+                    continue;
+                }
+                let response = match source.project {
+                    Some((key, _)) => {
+                        self.read_project_history_filtered(
+                            key,
+                            norm_day,
+                            category,
+                            outcome,
+                            query,
+                            source.read,
+                            size,
+                        )
+                        .await
                     }
-                    if offset == 0 {
-                        if let Some(arr) = dv
-                            .get("items")
-                            .or_else(|| dv.get("records"))
-                            .and_then(|x| x.as_array())
-                        {
-                            for it in arr {
-                                let mut obj = it.clone();
-                                if let Some(m) = obj.as_object_mut() {
-                                    m.entry("projectKey")
-                                        .or_insert_with(|| Value::String(pk.clone()));
-                                    m.entry("projectName")
-                                        .or_insert_with(|| Value::String(pname.clone()));
-                                }
-                                items.push(obj);
-                            }
-                        }
+                    None => {
+                        self.read_verify_history_filtered(
+                            &verify_scope,
+                            norm_day,
+                            category,
+                            outcome,
+                            query,
+                            source.read,
+                            size,
+                        )
+                        .await
                     }
-                    total += dv
-                        .get("total")
-                        .and_then(|x| x.as_u64())
-                        .map(|n| n as usize)
-                        .unwrap_or(0);
+                };
+                let Ok(page) = response else {
+                    source.total = Some(source.read);
+                    incomplete = true;
+                    continue;
+                };
+                let rows = page
+                    .get("items")
+                    .or_else(|| page.get("records"))
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let count = page["total"].as_u64().map(|x| x as usize).unwrap_or(source.read + rows.len());
+                if source.read == 0 {
+                    collect_meta(&page);
+                    sources.push(parse_history_days(&page));
+                    total = total.saturating_add(count.max(rows.len()));
+                }
+                if rows.is_empty() && source.read < count {
+                    incomplete = true;
+                }
+                source.total = Some(if rows.is_empty() { source.read } else { count });
+                source.read += rows.len();
+                for mut row in rows.iter().cloned() {
+                    if let (Some((key, name)), Some(obj)) = (source.project, row.as_object_mut()) {
+                        obj.entry("projectKey").or_insert_with(|| Value::from(key));
+                        obj.entry("projectName").or_insert_with(|| Value::from(name));
+                    }
+                    source.rows.push_back(row);
                 }
             }
-        }
-
-        // Sort merged items newest first by createdAt/finishedAt/updatedAt
-        items.sort_by(|a, b| {
-            let ts = |v: &Value| {
-                v.get("finishedAt")
-                    .or_else(|| v.get("createdAt"))
-                    .or_else(|| v.get("updatedAt"))
-                    .and_then(|x| x.as_f64())
-                    .unwrap_or(0.0)
+            let Some((idx, _)) = cursors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.rows.front().map(|v| (i, timestamp(v))))
+                .max_by(|(i, a), (j, b)| a.total_cmp(b).then_with(|| j.cmp(i)))
+            else {
+                break;
             };
-            ts(b).total_cmp(&ts(a))
-        });
-        items.truncate(limit);
+            let row = cursors[idx].rows.pop_front().unwrap();
+            if let Some(id) = row["id"].as_str().or_else(|| row["requestId"].as_str()).filter(|x| !x.is_empty()) {
+                if !seen.insert((idx, id.to_owned())) {
+                    total = total.saturating_sub(1);
+                    continue;
+                }
+            }
+            if emitted >= offset {
+                items.push(row);
+            }
+            emitted += 1;
+        }
+        meta.incomplete = incomplete;
         let merged_days = merge_history_days(&sources);
         let final_total = total.max(items.len());
         (items, final_total, merged_days, meta)
@@ -716,6 +712,30 @@ impl RouterClient {
         position: Option<i64>,
         queued_only: bool,
     ) -> Result<Value, String> {
+        self.send_qualified_control(
+            instance_id,
+            project_key,
+            request_id,
+            action,
+            queue_version,
+            position,
+            queued_only,
+            None,
+        )
+        .await
+    }
+
+    pub async fn send_qualified_control(
+        &self,
+        instance_id: &str,
+        project_key: &str,
+        request_id: &str,
+        action: &str,
+        queue_version: Option<&str>,
+        position: Option<i64>,
+        queued_only: bool,
+        native_stop: Option<&str>,
+    ) -> Result<Value, String> {
         let body = serde_json::json!({
             "instanceId": instance_id,
             "project": project_key,
@@ -724,6 +744,7 @@ impl RouterClient {
             "queueVersion": queue_version,
             "position": position,
             "queuedOnly": queued_only,
+            "nativeStop":native_stop,
             "intentId": uuid::Uuid::new_v4().simple().to_string(),
             "issuedAt": Utc::now().timestamp_millis() as f64 / 1000.0,
         });
@@ -803,12 +824,13 @@ impl RouterClient {
             .filter_map(|p| p.get("key").and_then(|v| v.as_str()).map(|s| s.to_string()))
             .collect();
 
+        let mut partial = supports_verify && verify_res.is_none();
         let mut active_views = Vec::new();
         let mut direct_queued = Vec::new();
         let mut editor_queued = 0i64;
         let mut running_count = 0i64;
         for key in active_keys {
-            if let Ok(mut view) = self.get_json(&format!("api/view?project={key}")).await {
+            if let Ok(mut view) = self.get_json(&format!("api/view?project={}", url_encode(&key))).await {
                 if let Some(obj) = view.as_object_mut() {
                     obj.entry("projectKey")
                         .or_insert_with(|| Value::String(key.clone()));
@@ -828,21 +850,24 @@ impl RouterClient {
                     running_count += 1;
                 }
                 if qcnt > 0 {
-                    if let Ok(qres) = self.read_project_queue(&key, 0, 40).await {
-                        let qver = qres
-                            .get("queueVersion")
-                            .and_then(|v| v.as_str())
-                            .map(String::from);
-                        let pname = view
-                            .get("projectName")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&key)
-                            .to_string();
-                        if let Some(arr) = qres
-                            .get("items")
-                            .or_else(|| qres.get("queue"))
-                            .and_then(|v| v.as_array())
+                    let mut offset = 0;
+                    let mut version = None;
+                    while offset < qcnt as usize {
+                        let Ok(qres) = self.read_project_queue(&key, offset, 100).await else {
+                            partial = true;
+                            break;
+                        };
+                        let qver = qres.get("queueVersion").and_then(|v| v.as_str()).map(String::from);
+                        let pname = view.get("projectName").and_then(|v| v.as_str()).unwrap_or(&key).to_string();
+                        if let Some(arr) =
+                            qres.get("items").or_else(|| qres.get("queue")).and_then(|v| v.as_array())
                         {
+                            if arr.is_empty() || (offset > 0 && version != qver) {
+                                partial = true;
+                                break;
+                            }
+                            offset += arr.len();
+                            version = qver.clone();
                             for it in arr {
                                 let mut row = it.clone();
                                 if let Some(m) = row.as_object_mut() {
@@ -858,10 +883,15 @@ impl RouterClient {
                                 }
                                 direct_queued.push(row);
                             }
+                        } else {
+                            partial = true;
+                            break;
                         }
                     }
                 }
                 active_views.push(view);
+            } else {
+                partial = true;
             }
         }
 
@@ -925,11 +955,11 @@ impl RouterClient {
 
         RouterOverview {
             available: true,
-            stale: false,
+            stale: partial,
             instance_id,
             observed_at: Some(Utc::now()),
-            state: state.into(),
-            attention,
+            state: if partial { "unknown".into() } else { state.into() },
+            attention: attention || partial,
             queued_count: total_queued,
             verify_queued_count: verify_queued,
             running_count: total_running,
@@ -938,7 +968,7 @@ impl RouterClient {
             direct_queued,
             verify_overview: verify_res,
             history_days: Vec::new(),
-            error: None,
+            error: partial.then(|| "Incomplete Router snapshot".to_string()),
         }
     }
 }

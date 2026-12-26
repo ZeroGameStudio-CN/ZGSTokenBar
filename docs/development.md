@@ -70,10 +70,21 @@ A CLI click outside the logical card dismisses the preview without injecting a d
 
 Native pointer redraws reuse bounded text layouts and up to two previously rendered frames (6 MiB total for the two extra surfaces). Dismissing the card releases those surfaces. Incremental redraw tests compare the pixels against a full repaint. Set `ZGSTOKENBAR_HOVER_BENCH=1` when running the `native_hover_frames` test with `--nocapture` for local warm-cache frame measurements. Timings exclude window activation, dwell timers and PNG encoding.
 
+## Lists and automation
+
+The right-hand list scrolls while the card is transient or pinned. Scroll over a provider to browse its sessions, then move across to inspect them. The full list retains its own position. Scrollbars only appear on overflow. Raw mouse wheel fallback is limited to the visible card when Windows routes the wheel to the focused window.
+
+- `mini preview status --json` and `window inspect --json` return the normalized row offset, visible end, total rows, provider scope and scroll availability. Router section headings occupy rows.
+- `mini overflow expand` and `mini overflow scroll <rows>` browse account rings. `mini width <area> <logical-px>` and `mini collapse|expand|toggle <area>` apply to accounts, router, system and rate. The respective width ranges are 56–480, 24–480, 44–480 and 44–480. Account width limits visible rings. The headless profile can edit an isolated layout without opening a desktop.
+- `codex-usage export --output <new.csv> --range 30d --sort output --ascending --json` queries Codex sessions and archives independently of the live file budget. The retained IPC method serves the latest monitored rows, in 4 KiB chunks with a snapshot ID. The CLI reads local files for longer date ranges.
+- The ledger processes every new cumulative counter and falls back to usage records for logs without counters. A short restored copy cannot reduce an established Codex entry. Existing historical baselines are preserved. Disabling local usage stops new sampling and leaves historical totals intact.
+- Account estimates use observed changes during this process only and reset on plan or window changes. They are estimates of local activity, never an authoritative token limit.
+- Router controls require a pinned management panel, a fresh observation and a matching instance and request. Queue actions also require the selected Direct project and its current queue version. Test controls on fixtures only.
+
 ## Data Compatibility & Token Ledger
 
 Production state lives in `%APPDATA%\ZGSTokenBar` (overridable via `ZGSTOKENBAR_DATA_DIRECTORY` for isolated testing):
-- `settings.json` (schema v2): Preserves unknown/legacy fields via serde flatten; refuses to overwrite future schema versions (`schemaVersion > 2`).
+- `settings.json` (schema v2): Preserves unknown/legacy fields via serde flatten; backs up transitional schema 3 before saving, and rejects unreadable or newer files.
 - `codex-token-usage-index.json` (schema 9): Preserves `historicalBaselineTokens`, `historicalBaselineAt`, per-file `baselineTokens`, and daily model usage under cross-process `.wmt.lock` + atomic `MoveFileExW` writes. Newly discovered post-cutoff sessions compute pre-cutoff `baselineTokens` accurately without double-counting historical totals.
 - `provider-token-ledger-v1.json` (schema 2): Tracks AGY, Claude, and Grok daily totals and cache counters.
 - `codex-imports.v1.dpapi`: Current-user Win32 DPAPI encrypted vault (`CryptProtectData` / `CryptUnprotectData`), byte-compatible with existing vaults.

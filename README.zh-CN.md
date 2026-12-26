@@ -5,12 +5,12 @@ ZGSTokenBar 是一个开源、本地优先的 Windows 任务栏 AI 用量监控�
 
 ## 核心亮点
 
-- **极致轻量的原生 Rust 体积与内存**：主程序 `ZGSTokenBar.exe` 仅约 **2 MB**，命令行工具 `ZGSTokenBar.Cli.exe` 仅约 **1.5 MB**；任务栏常驻层采用硬件加速 Direct2D 绘制，详情面板使用懒加载 WebView2 并在隐藏 60 秒后自动回收渲染进程，后台常驻内存仅约 **10 MB**。
-- **精准滑动窗口 `tok/s` 引擎**：
-  - 采用 **30 秒真实时间重叠滑动窗口**（`Σ(tokens × 重叠时长 / 响应时长) / 30s`），各平台与各会话的速率贡献之和严格等于总速率，彻底消除旧版 60 秒非重叠累加导致的 2–4 倍虚高。
+- **原生任务栏与悬浮卡**采用 Direct2D，管理页按需加载 WebView2。单击固定，外点关闭。悬停和固定时都可滚动浏览会话、进程、配额窗口和 Router 任务。
+- **实时吞吐**按 30 秒滑动窗口统计。
+  - 每次响应按与窗口重叠的时间比例计入。总速由已确认输出和在途估算组成。
   - 将**最近一次 LLM 纯解码速率**（Codex 优先解析 `token_usage_record` 扣除工具耗时，Grok 优先使用 `apiDurationMs`）、**30s 窗口贡献**与**整轮平均速率**清晰拆分展示。
-  - 新增 **60 秒 1 秒粒度实时速率曲线**、思考模型 120s 阶段宽限（不再误判静默思考为停止）、AGY 增量偏移解析（修复 256 KiB 截断与单步耗时为 0）及 Claude 乱序事件过滤。
-- **100% 兼容现有用户数据与契约**：无缝沿用 `%APPDATA%\ZGSTokenBar` 下的 `settings.json`（v2）、`codex-token-usage-index.json`（schema 9，完整保留 `historicalBaselineTokens` 历史总账）、`provider-token-ledger-v1.json`（schema 2）、`quota-cache.json`、`codex-imports.v1.dpapi`、`cockpit-accounts.json` 与 `network-traffic-history.json`。
+  - 在途估算在静默 120 秒内保持满置信，随后线性衰减，180 秒归零。保留 240 秒历史用于绘制 60 秒曲线。
+- **本机数据**沿用 `%APPDATA%\ZGSTokenBar` 下的 `settings.json`（v2）、`codex-token-usage-index.json`（schema 9，完整保留 `historicalBaselineTokens` 历史总账）、`provider-token-ledger-v1.json`（schema 2）、`quota-cache.json`、`codex-imports.v1.dpapi`、`cockpit-accounts.json` 与 `network-traffic-history.json`。
 - **多平台配额与账号同步**：支持 Codex（本机 OAuth、Bridge 多实例、DPAPI 导入库、Cockpit 同步，保留 `previousReset`）、Claude、Antigravity（本机 + Cockpit）、Grok 与 DeepSeek 余额监控，支持按套餐档位过滤显示。
 - **Router v5 实时看板**：直连本机 `http://127.0.0.1:18761` Direct Core + Verify Router v5，实时展示在线验证槽位、等待队列、可搜索历史记录及原始 JSON 详情弹窗。
 - **会话隔离命名管道与原生 CLI**：`\\.\pipe\ZGSTokenBar.v1.s<sid>`（内核级拒绝远程客户端）及完整 `ZGSTokenBar.Cli.exe --json` 命令行控制。

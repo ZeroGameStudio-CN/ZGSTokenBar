@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::paths::{AppPaths, atomic_write_locked};
+use crate::paths::{AppPaths, FileLock, atomic_write_unlocked};
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
@@ -193,6 +193,8 @@ pub struct AppSettings {
     pub window_y: Option<i32>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+    #[serde(skip)]
+    base: Option<Value>,
 }
 
 impl Default for AppSettings {
@@ -232,6 +234,7 @@ impl Default for AppSettings {
             window_x: None,
             window_y: None,
             extra: BTreeMap::new(),
+            base: None,
         }
     }
 }
@@ -239,8 +242,10 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn load_checked(paths: &AppPaths) -> Result<Self, SettingsError> {
         let p = paths.settings_path();
-        if !p.exists() {
-            return Ok(Self::default());
+        if !p.try_exists().map_err(|e| SettingsError::Io(e.to_string()))? {
+            let mut s = Self::default();
+            s.base = Some(serde_json::to_value(&s).map_err(|e| SettingsError::Invalid(e.to_string()))?);
+            return Ok(s);
         }
         let raw = fs::read_to_string(&p).map_err(|e| SettingsError::Io(e.to_string()))?;
         let raw_val: Value =
@@ -254,6 +259,7 @@ impl AppSettings {
         let mut s: Self =
             serde_json::from_value(raw_val).map_err(|e| SettingsError::Invalid(e.to_string()))?;
         s.normalize();
+        s.base = Some(serde_json::to_value(&s).map_err(|e| SettingsError::Invalid(e.to_string()))?);
         Ok(s)
     }
 
@@ -278,31 +284,110 @@ impl AppSettings {
         }
     }
 
+    pub fn committed(&self) -> Self {
+        let Some(base) = self.base.as_ref() else { return Self::default() };
+        let mut s: Self = serde_json::from_value(base.clone()).unwrap_or_default();
+        s.base = Some(base.clone());
+        s
+    }
+
     pub fn save(&self, paths: &AppPaths) -> Result<(), SettingsError> {
-        // Never overwrite a future-schema file (>3); preserve .v3.bak on schema 3 downgrade.
-        if paths.settings_path().exists() {
-            if let Ok(raw) = fs::read_to_string(paths.settings_path()) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    let ver = v.get("schemaVersion").and_then(|x| x.as_i64()).unwrap_or(0);
-                    if ver > 3 {
-                        return Err(SettingsError::FutureSchema(ver as i32));
-                    }
-                    if ver == 3 {
-                        let bak = paths.settings_path().with_extension("json.v3.bak");
-                        if !bak.exists() {
-                            let _ = fs::write(&bak, raw.as_bytes());
-                        }
-                    }
-                }
+        self.save_merged(paths).map(drop)
+    }
+
+    pub fn save_merged(&self, paths: &AppPaths) -> Result<Self, SettingsError> {
+        let p = paths.settings_path();
+        let io = |e: std::io::Error| SettingsError::Io(e.to_string());
+        let invalid = |e: serde_json::Error| SettingsError::Invalid(e.to_string());
+        let _lock = FileLock::acquire(&p, std::time::Duration::from_secs(3)).map_err(io)?;
+        let current = Self::load_checked(paths)?;
+        if current.schema_version == 3 {
+            let bak = p.with_extension("json.v3.bak");
+            if !bak.try_exists().map_err(io)? {
+                atomic_write_unlocked(&bak, &fs::read(&p).map_err(io)?).map_err(io)?;
             }
         }
-        let mut cloned = self.clone();
-        cloned.schema_version = CURRENT_SCHEMA_VERSION;
-        cloned.normalize();
-        let bytes = serde_json::to_vec_pretty(&cloned)
-            .map_err(|e| SettingsError::Invalid(e.to_string()))?;
-        atomic_write_locked(&paths.settings_path(), &bytes)
-            .map_err(|e| SettingsError::Io(e.to_string()))
+        // Merge only fields modified since this client read the settings. A stale
+        // snapshot must not replace unrelated CLI updates, including legacy keys.
+        fn apply(base: &Value, next: &Value, disk: &mut Value) {
+            if base == next {
+                return;
+            }
+            if let (Some(a), Some(b), Some(d)) = (base.as_object(), next.as_object(), disk.as_object_mut()) {
+                for key in a.keys().filter(|k| !b.contains_key(*k)) {
+                    d.remove(key);
+                }
+                for (k, v) in b {
+                    if let Some(old) = a.get(k) {
+                        if old != v {
+                            apply(old, v, d.entry(k).or_insert(Value::Null));
+                        }
+                    } else {
+                        d.insert(k.clone(), v.clone());
+                    }
+                }
+            } else {
+                *disk = next.clone();
+            }
+        }
+        let next = serde_json::to_value(self).map_err(invalid)?;
+        let mut merged = serde_json::to_value(&current).map_err(invalid)?;
+        if let Some(base) = &self.base {
+            apply(base, &next, &mut merged);
+        } else {
+            merged = next;
+        }
+        let mut saved: Self = serde_json::from_value(merged).map_err(invalid)?;
+        saved.schema_version = CURRENT_SCHEMA_VERSION;
+        saved.normalize();
+        let bytes = serde_json::to_vec_pretty(&saved).map_err(invalid)?;
+        atomic_write_unlocked(&p, &bytes).map_err(io)?;
+        saved.base = Some(serde_json::to_value(&saved).map_err(invalid)?);
+        Ok(saved)
+    }
+
+    pub fn mini_area(&self, id: &str) -> (bool, Option<i32>) {
+        let Some(v) = self.extra.get("miniAreaLayouts").and_then(|obj| obj.get(id)) else { return (false, None) };
+        (v["collapsed"].as_bool().unwrap_or(false), v["width"].as_i64().map(|n| n.clamp(24, 480) as i32))
+    }
+
+    pub fn set_mini_area(&mut self, params: &Value) -> Result<Value, &'static str> {
+        let id = params["areaId"].as_str().and_then(normalize_dock_block_id).ok_or("Unknown Mini area")?;
+        let (old, mut width) = self.mini_area(id);
+        let mut folded = old;
+        if let Some(n) = params["width"].as_i64() {
+            let min = match id {
+                "accounts" => 56,
+                "router" => 24,
+                _ => 44,
+            };
+            if !(min..=480).contains(&n) {
+                return Err("Width outside supported range");
+            }
+            width = Some(n as i32);
+        } else if params["toggle"] == true {
+            folded = !old;
+        } else {
+            folded = params["collapsed"].as_bool().ok_or("Expected collapsed or width")?;
+        }
+        let layouts = self.extra.entry("miniAreaLayouts".into()).or_insert_with(|| serde_json::json!({}));
+        let areas = layouts.as_object_mut().ok_or("Invalid saved Mini layouts")?;
+        let item = areas.entry(id).or_insert_with(|| serde_json::json!({}));
+        if !item.is_object() {
+            return Err("Invalid saved area");
+        }
+        item["collapsed"] = Value::from(folded);
+        item["width"] = Value::from(width);
+        Ok(serde_json::json!({"areaId":id,"collapsed":folded,"width":width}))
+    }
+
+    pub fn usage_sources(&self) -> [bool; 4] {
+        [
+            self.is_module_enabled(MODULE_CODEX_LOCAL, true) && self.is_module_enabled(MODULE_CODEX, true),
+            self.is_module_enabled(MODULE_ANTIGRAVITY, true),
+            self.is_module_enabled(MODULE_CLAUDE, true),
+            self.is_module_enabled(MODULE_GROK, true),
+        ]
     }
 
     pub fn normalize(&mut self) {

@@ -47,6 +47,8 @@ pub struct UsageActivitySnapshot {
     pub active_antigravity_identities: Option<HashSet<String>>,
     /// Active Codex account selectors (`codex.<sha10>`).
     pub active_codex_selectors: Option<HashSet<String>>,
+    /// Only homes with a confirmed local binding can contribute per-account samples.
+    pub home_selectors: HashMap<String, String>,
     /// Active Codex account identity hashes (`sha256(email.lowercase)[..16]`).
     pub active_codex_identities: HashSet<String>,
     /// Active Grok local identity hash when `grok` client is running.
@@ -226,9 +228,9 @@ where
         || antigravity_signed_in_account(paths),
     ));
 
-    let (active_codex_selectors, active_codex_identities) =
+    let (active_codex_selectors, active_codex_identities, home_selectors) =
         if provider_active.get("codex").copied().flatten() == Some(true) {
-            let (sels, ids) = compute_active_codex_accounts(
+            let (sels, ids, homes) = compute_active_codex_accounts(
                 paths,
                 processes,
                 &by_id,
@@ -237,9 +239,9 @@ where
                 read_cmdline,
                 now,
             );
-            (Some(sels), ids)
+            (Some(sels), ids, homes)
         } else {
-            (Some(HashSet::new()), HashSet::new())
+            (Some(HashSet::new()), HashSet::new(), HashMap::new())
         };
 
     let mut active_grok_identities = HashSet::new();
@@ -254,6 +256,7 @@ where
         active_antigravity_identities,
         active_codex_selectors,
         active_codex_identities,
+        home_selectors,
         active_grok_identities,
     }
 }
@@ -367,7 +370,7 @@ fn compute_active_codex_accounts<F>(
     visible_trees: Option<&HashSet<u32>>,
     read_cmdline: &F,
     now: SystemTime,
-) -> (HashSet<String>, HashSet<String>)
+) -> (HashSet<String>, HashSet<String>, HashMap<String, String>)
 where
     F: Fn(u32) -> Option<String>,
 {
@@ -484,6 +487,7 @@ where
         }
     }
 
+    let mut homes = HashMap::new();
     // 3) Inspect all discovered Codex homes (default + bridge + Cockpit instances) for live cmdline
     //    or recent rollout writes within 5 minutes (matching InteractiveCodexHomes.ActiveHomes).
     for home in paths.discover_codex_homes() {
@@ -494,11 +498,12 @@ where
         let matched = cmdlines.iter().any(|c| contains_path_boundary(c, &norm))
             || has_recent_session_activity(&home, now, RECENT_SESSION_WINDOW);
         if matched {
-            record_auth_identity(
-                &home.join("auth.json"),
-                &mut active_selectors,
-                &mut active_identities,
-            );
+            let mut local = HashSet::new();
+            record_auth_identity(&home.join("auth.json"), &mut local, &mut active_identities);
+            if let Some(sel) = local.into_iter().next() {
+                homes.insert(home.to_string_lossy().into_owned(), sel.clone());
+                active_selectors.insert(sel);
+            }
         }
     }
 
@@ -512,7 +517,7 @@ where
         );
     }
 
-    (active_selectors, active_identities)
+    (active_selectors, active_identities, homes)
 }
 
 fn read_cockpit_codex_email_map(cockpit_dir: &Path) -> HashMap<String, String> {
