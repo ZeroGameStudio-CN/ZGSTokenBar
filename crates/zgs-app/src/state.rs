@@ -1212,14 +1212,30 @@ impl SharedAppState {
         {
             health.push("taskbar_detached");
         }
-        if self.quota.cards.iter().any(|c| c.error.is_some()) {
-            health.push("quota_unavailable");
+        // Report only provider and failure class. No account identifiers or error text cross IPC.
+        let mut quota_failures = BTreeMap::new();
+        for card in &self.quota.cards {
+            if !self.settings.is_provider_card_enabled(&card.provider) { continue; }
+            if let Some(reason) = card.error.as_deref().filter(|s| !s.trim().is_empty()) {
+                let lower = reason.to_ascii_lowercase();
+                let kind = if ["401","403","auth","sign in","login","登录","授权","凭证"].iter().any(|p|lower.contains(p)) {
+                    "auth"
+                } else if lower.contains("429") || lower.contains("rate limit") {
+                    "rate_limited"
+                } else if lower.contains("timeout") || lower.contains("timed out") || lower.contains("超时") {
+                    "timeout"
+                } else if lower.contains("unavailable") || lower.contains("未提供") || lower.contains("不支持") {
+                    "unsupported"
+                } else { "unavailable" };
+                *quota_failures.entry(&card.provider).or_insert_with(BTreeMap::new).entry(kind).or_insert(0usize) += 1;
+            }
         }
+        if !quota_failures.is_empty() { health.push("quota_unavailable"); }
         if (now - self.live_rate.captured_at).num_seconds() > 30 {
             health.push("usage_stale");
         }
         let diagnostics = json!({
-            "lastHealthCheckAt":now,"healthIssues":health,
+            "lastHealthCheckAt":now,"healthIssues":health,"quotaFailures":quota_failures,
             "taskbarFitRingCap":self.adaptive_ring_cap,
             "taskbarLastDetachAt":self.window.last_detach_at,"taskbarLastDetachReason":self.window.last_detach_reason,
             "networkUtilizationPercent":self.system.net_util_percent,"networkCapturedAt":self.system.captured_at,
@@ -1231,7 +1247,7 @@ impl SharedAppState {
             "routerDetailsVisible":self.window.panel_visible && self.window.panel_view=="router" && self.router_details_mode,
             "routerPage":if self.router_history_mode {"history"} else {"live"},
             "routerHistoryOffset":self.router_history_offset,"routerHistoryIncomplete":self.router_history_meta.incomplete,
-            "routerStale":self.router.stale,"codexImportVisible":self.import_preview.open,
+            "routerAvailable":self.router.available,"routerStale":self.router.stale,"codexImportVisible":self.import_preview.open,
             "pendingConversationCount":self.turns.iter().filter(|t| !t.completed && !t.interrupted && !t.stale).count()
         });
         WindowInspection {
@@ -1604,6 +1620,29 @@ pub fn trigger_quota_refresh(
     });
 }
 
+fn apply_router_poll(current: &mut RouterOverview, mut next: RouterOverview) {
+    let same_instance = next.instance_id.is_empty() || current.instance_id == next.instance_id;
+    if !next.available && same_instance && current.observed_at.is_some() {
+        current.available = false;
+        current.stale = true;
+        current.error = next.error;
+        return;
+    }
+    if next.stale && same_instance {
+        next.observed_at = current.observed_at;
+        if next.verify_overview.is_none() {
+            next.verify_overview = current.verify_overview.take();
+            next.verify_queued_count = current.verify_queued_count;
+            next.queued_count += next.verify_queued_count;
+            next.running_count += next.verify_overview.as_ref()
+                .and_then(|v| v["active"].as_array()).map_or(0, |a| a.len() as i64);
+        }
+        next.history_days = std::mem::take(&mut current.history_days);
+    }
+    // Always publish a successful poll, including after a cached or partial response.
+    *current = next;
+}
+
 /// On-demand async Router history & scoped occupation fetch with sequence cancellation
 /// (never stalls 2s overview loop!).
 pub fn trigger_router_history_fetch(
@@ -1853,30 +1892,7 @@ pub fn spawn_background_runtime(
                     last_days_at = None;
                 }
                 let need_scoped_refresh = if let Ok(mut s) = router_state.write() {
-                    if ov.available && ov.stale {
-                        if s.router.instance_id == ov.instance_id {
-                            ov.observed_at = s.router.observed_at;
-                            if ov.verify_overview.is_none() {
-                                ov.verify_overview = s.router.verify_overview.take();
-                                ov.verify_queued_count = s.router.verify_queued_count;
-                                ov.queued_count += ov.verify_queued_count;
-                                ov.running_count += ov
-                                    .verify_overview
-                                    .as_ref()
-                                    .and_then(|v| v["active"].as_array())
-                                    .map_or(0, |a| a.len() as i64);
-                            }
-                            ov.history_days = s.router.history_days.clone();
-                        }
-                        s.router = ov;
-                    } else if s.router.available || s.router.verify_overview.is_some() || !s.router.projects.is_empty() {
-                        // Retain last-good read-only slots/queue with stale/offline banner instead of blanking on transient failure!
-                        s.router.available = false;
-                        s.router.stale = true;
-                        s.router.error = ov.error;
-                    } else {
-                        s.router = ov;
-                    }
+                    apply_router_poll(&mut s.router, ov);
                     s.revs.router += 1;
                     hist_changed
                         && s.window.panel_visible
@@ -3279,6 +3295,46 @@ mod tests {
             attempted_at: None,
             error: None,
         }
+    }
+
+    #[test]
+    fn fresh_router_polls_replace_running_state_and_recover_after_loss() {
+        let now = Utc::now();
+        let sample = |n: i64| RouterOverview {
+            available: true,
+            instance_id: "A".into(),
+            observed_at: Some(now + chrono::Duration::seconds(n)),
+            queued_count: n + 1,
+            verify_queued_count: n,
+            state: "running".into(),
+            running_count: 1,
+            verify_overview: Some(json!({"active":[{"slotId":"v1"}]})),
+            ..Default::default()
+        };
+        let mut state = RouterOverview::default();
+        for n in [1, 2, 3] {
+            apply_router_poll(&mut state, sample(n));
+            assert!(state.available && !state.stale);
+            assert_eq!(state.queued_count, n + 1);
+            assert_eq!(state.observed_at, sample(n).observed_at);
+        }
+        let partial = || RouterOverview {
+            available: true, stale: true, instance_id: "A".into(), queued_count: 2, ..Default::default()
+        };
+        for _ in 0..2 {
+            apply_router_poll(&mut state, partial());
+            assert!(state.stale);
+            assert_eq!((state.queued_count, state.running_count), (5, 1));
+            assert_eq!(state.observed_at, sample(3).observed_at);
+        }
+        apply_router_poll(&mut state, RouterOverview::default());
+        assert!(!state.available && state.stale);
+        apply_router_poll(&mut state, sample(6));
+        assert!(state.available && !state.stale);
+        assert_eq!(state.queued_count, 7);
+        apply_router_poll(&mut state, RouterOverview { instance_id: "B".into(), ..partial() });
+        assert!(state.verify_overview.is_none());
+        assert_eq!(state.queued_count, 2);
     }
 
     #[test]
