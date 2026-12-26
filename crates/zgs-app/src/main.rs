@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
     WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
@@ -43,7 +43,7 @@ use zgs_core::ipc::UiBounds;
 use zgs_core::paths::AppPaths;
 use zgs_core::providers::accounts::manage_codex_accounts;
 
-use crate::dock::{BlockDropTarget, DockHitZone, DockRenderer, PreviewRenderer};
+use crate::dock::{BlockDropTarget, DockHitZone, DockRenderer, PreviewCard, PreviewRenderer};
 use crate::state::{
     DomainRevs, ImportPreviewState, SharedAppState, UiCommand, WM_STATE_UPDATED, WM_UI_COMMAND,
     handle_webview_message, notify_state_dirty, save_settings_bg, spawn_background_runtime,
@@ -150,6 +150,7 @@ struct InteractionState {
     preview_system: bool,
     preview_router: bool,
     preview_rate: bool,
+    preview_offset: usize,
     preview_anchor: UiBounds,
     anim_width: Option<f32>,
     anim_target: i32,
@@ -297,6 +298,24 @@ fn parse_startup_args() -> bool {
 fn main() {
     let open_settings_on_start = parse_startup_args();
     let paths = AppPaths::resolve();
+
+    // Short-lived packaged acceptance host: same scanner, IPC handler and
+    // inspection payload, no tray, taskbar, network or ledger workers.
+    if std::env::args().any(|a| a == "--isolated-monitor") {
+        if !paths.isolated_data_root {
+            return;
+        }
+        let state = Arc::new(RwLock::new(SharedAppState::new(paths)));
+        let _runtime = spawn_background_runtime(state.clone(), 0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if state.read().unwrap().pending_commands.iter().any(|c| matches!(c, UiCommand::Quit)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return;
+    }
 
     // 1) Escape host terminating Job Objects so app lives independently!
     if isolation::try_relaunch_outside_job(paths.isolated_data_root) {
@@ -798,267 +817,89 @@ fn push_dock_frame(ctx: &UiThreadContext) {
 }
 
 /// Show instant native D2D single-account hover preview (< 4ms, zero WebView2 launch!).
-fn show_ring_preview(ctx: &UiThreadContext, ring_idx: usize) {
-    let (ring_opt, palette, zh) = {
-        let s = ctx.state.read().unwrap();
-        let m = s.dock_model();
-        (
-            m.visible_rings.get(ring_idx).cloned(),
-            s.settings.background_palette.clone(),
-            s.settings.locale.starts_with("zh"),
-        )
-    };
-    let Some(ring) = ring_opt else {
-        hide_preview(ctx);
-        return;
-    };
-
-    // Hide any unpinned WebView2 panel when showing native ring preview
-    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
-        hide_panel(ctx);
-    }
-
-    let dock_bounds = get_window_screen_bounds(ctx.dock());
-    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
-    let scale = (dpi.max(96) as f32) / 96.0;
-
-    let (lw, lh) = PreviewRenderer::unified_logical_size();
-    let pw = (lw as f32 * scale).round() as i32;
-    let ph = (lh as f32 * scale).round() as i32;
-    let (x, y, w, h) = place_popup_near_anchor(dock_bounds, pw, ph, (8.0 * scale).round() as i32);
-
-    let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
-        let was_vis = inter.preview_visible;
-        let same_rect = inter.preview_rect == Some((x, y, w, h));
-        inter.preview_visible = true;
-        inter.preview_hidden_since = None;
-        inter.preview_rect = Some((x, y, w, h));
-        inter.preview_card_key = Some(ring.card_key.clone());
-        inter.preview_system = false;
-        inter.preview_router = false;
-        inter.preview_rate = false;
-        inter.preview_anchor = dock_bounds;
-        inter.leave_started = None;
-        (!was_vis || !same_rect, !was_vis)
-    } else {
-        (true, true)
-    };
-
-    unsafe {
-        if need_move {
-            let _ = SetWindowPos(
-                ctx.preview_hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE,
-            );
-        }
-        if need_show {
-            let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
-    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
-        pr.paint(ctx.preview_hwnd, dpi, &ring, &palette, zh);
-    }
+fn show_ring_preview(ctx: &UiThreadContext, index: usize) {
+    show_preview(ctx, DockHitZone::Ring(index));
 }
 
-/// Show instant (<4ms) Native D2D System Metrics hover card anchored above C/M/D/G/N bars,
-/// distinct from the `tok/s` Usage board!
 fn show_system_preview(ctx: &UiThreadContext) {
-    let (sys, palette, zh) = {
-        let s = ctx.state.read().unwrap();
-        s.coords.system_preview_active.store(true, Ordering::Relaxed);
-        (
-            s.system.clone(),
-            s.settings.background_palette.clone(),
-            s.settings.locale.to_ascii_lowercase().starts_with("zh"),
-        )
-    };
-
-    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
-        hide_panel(ctx);
-    }
-
-    let dock_bounds = get_window_screen_bounds(ctx.dock());
-    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
-    let scale = (dpi.max(96) as f32) / 96.0;
-
-    let (lw, lh) = PreviewRenderer::unified_logical_size();
-    let pw = (lw as f32 * scale).round() as i32;
-    let ph = (lh as f32 * scale).round() as i32;
-    let (x, y, w, h) = place_popup_near_anchor(dock_bounds, pw, ph, (8.0 * scale).round() as i32);
-
-    let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
-        let was_vis = inter.preview_visible;
-        let same_rect = inter.preview_rect == Some((x, y, w, h));
-        inter.preview_visible = true;
-        inter.preview_hidden_since = None;
-        inter.preview_rect = Some((x, y, w, h));
-        inter.preview_card_key = None;
-        inter.preview_system = true;
-        inter.preview_router = false;
-        inter.preview_rate = false;
-        inter.preview_anchor = dock_bounds;
-        inter.leave_started = None;
-        (!was_vis || !same_rect, !was_vis)
-    } else {
-        (true, true)
-    };
-
-    unsafe {
-        if need_move {
-            let _ = SetWindowPos(
-                ctx.preview_hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE,
-            );
-        }
-        if need_show {
-            let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
-    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
-        pr.paint_system(ctx.preview_hwnd, dpi, &sys, &palette, zh);
-    }
+    show_preview(ctx, DockHitZone::System);
 }
 
-/// Show instant (<4ms) Native D2D Router hover preview anchored above the dock,
-/// completely eliminating Chromium/WebView2 cold-start stutter on first Router hover!
 fn show_router_preview(ctx: &UiThreadContext) {
-    let (router, router_scope, palette, zh) = {
-        let s = ctx.state.read().unwrap();
-        (
-            s.router.clone(),
-            s.settings.router_history_scope.clone(),
-            s.settings.background_palette.clone(),
-            s.settings.locale.to_ascii_lowercase().starts_with("zh"),
-        )
-    };
-
-    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
-        hide_panel(ctx);
-    }
-
-    let dock_bounds = get_window_screen_bounds(ctx.dock());
-    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
-    let scale = (dpi.max(96) as f32) / 96.0;
-
-    let (lw, lh) = PreviewRenderer::unified_logical_size();
-    let pw = (lw as f32 * scale).round() as i32;
-    let ph = (lh as f32 * scale).round() as i32;
-    let (x, y, w, h) = place_popup_near_anchor(dock_bounds, pw, ph, (8.0 * scale).round() as i32);
-
-    let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
-        let was_vis = inter.preview_visible;
-        let same_rect = inter.preview_rect == Some((x, y, w, h));
-        inter.preview_visible = true;
-        inter.preview_hidden_since = None;
-        inter.preview_rect = Some((x, y, w, h));
-        inter.preview_card_key = None;
-        inter.preview_system = false;
-        inter.preview_router = true;
-        inter.preview_rate = false;
-        inter.preview_anchor = dock_bounds;
-        inter.leave_started = None;
-        (!was_vis || !same_rect, !was_vis)
-    } else {
-        (true, true)
-    };
-
-    unsafe {
-        if need_move {
-            let _ = SetWindowPos(
-                ctx.preview_hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE,
-            );
-        }
-        if need_show {
-            let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
-        }
-    }
-    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
-        pr.paint_router(ctx.preview_hwnd, dpi, &router, &router_scope, &palette, zh);
-    }
+    show_preview(ctx, DockHitZone::Router);
 }
 
-/// Show instant (<4ms) Native D2D Live Throughput (`tok/s`) hover card anchored above the Rate block,
-/// completely eliminating Chromium/WebView2 cold-start stutter on first `tok/s` hover!
 fn show_rate_preview(ctx: &UiThreadContext) {
-    let (rate, tokens, palette, zh, light, isolated) = {
-        let s = ctx.state.read().unwrap();
-        (
-            s.live_rate.clone(),
-            s.tokens.clone(),
-            s.settings.background_palette.clone(),
-            s.settings.locale.to_ascii_lowercase().starts_with("zh"),
-            s.settings.usage_board_light_theme,
-            s.paths.isolated_data_root,
-        )
-    };
+    show_preview(ctx, DockHitZone::Rate);
+}
 
+// Only copy the visible strings and graph points under the state lock.
+// Window placement and painting can re-enter this thread.
+fn show_preview(ctx: &UiThreadContext, zone: DockHitZone) {
+    let (frame, key, palette) = {
+        let s = ctx.state.read().unwrap();
+        let zh = s.settings.locale.to_ascii_lowercase().starts_with("zh");
+        let mut key = None;
+        let frame = match zone {
+            DockHitZone::Ring(i) => {
+                let model = s.dock_model();
+                let Some(ring) = model.visible_rings.get(i) else {
+                    drop(s);
+                    hide_preview(ctx);
+                    return;
+                };
+                key = Some(ring.card_key.clone());
+                PreviewCard::quota(ring, zh)
+            }
+            DockHitZone::Rate => {
+                let offset = ctx.interaction.try_borrow().map(|i| i.preview_offset).unwrap_or(0);
+                PreviewCard::rate(&s.live_rate, &s.tokens, &s.turns, offset, &s.system, zh)
+            }
+            DockHitZone::System => PreviewCard::system(&s.system, zh),
+            DockHitZone::Router => PreviewCard::router(&s.router, &s.settings.router_history_scope, zh),
+            _ => return,
+        };
+        s.coords.system_preview_active.store(matches!(zone, DockHitZone::System | DockHitZone::Rate), Ordering::Relaxed);
+        (frame, key, s.settings.background_palette.clone())
+    };
     if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
         hide_panel(ctx);
     }
-    if !isolated && !ctx.panel.is_ready() {
-        ctx.panel.prewarm(light);
-    }
-
-    let dock_bounds = get_window_screen_bounds(ctx.dock());
+    let anchor = get_window_screen_bounds(ctx.dock());
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
-    let scale = (dpi.max(96) as f32) / 96.0;
-
+    let scale = dpi.max(96) as f32 / 96.0;
     let (lw, lh) = PreviewRenderer::unified_logical_size();
-    let pw = (lw as f32 * scale).round() as i32;
-    let ph = (lh as f32 * scale).round() as i32;
-    let (x, y, w, h) = place_popup_near_anchor(dock_bounds, pw, ph, (8.0 * scale).round() as i32);
-
-    let (need_move, need_show) = if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+    let (pw, ph) = ((lw as f32 * scale).round() as i32, (lh as f32 * scale).round() as i32);
+    let gap = (8.0 * scale).round() as i32;
+    let (mut x, mut y, mut w, mut h) = place_popup_near_anchor(anchor, pw, ph, gap);
+    if w < pw || h < ph {
+        let fit = (w as f32 / lw as f32).min(h as f32 / lh as f32);
+        (x,y,w,h) = place_popup_near_anchor(anchor, (lw as f32 * fit) as i32, (lh as f32 * fit) as i32, gap);
+    }
+    let (need_move, need_show) = {
+        let Ok(mut inter) = ctx.interaction.try_borrow_mut() else { return };
         let was_vis = inter.preview_visible;
         let same_rect = inter.preview_rect == Some((x, y, w, h));
         inter.preview_visible = true;
         inter.preview_hidden_since = None;
         inter.preview_rect = Some((x, y, w, h));
-        inter.preview_card_key = None;
-        inter.preview_system = false;
-        inter.preview_router = false;
-        inter.preview_rate = true;
-        inter.preview_anchor = dock_bounds;
+        inter.preview_card_key = key;
+        inter.preview_system = zone == DockHitZone::System;
+        inter.preview_router = zone == DockHitZone::Router;
+        inter.preview_rate = zone == DockHitZone::Rate;
+        if !inter.preview_rate { inter.preview_offset = 0; }
+        inter.preview_anchor = anchor;
         inter.leave_started = None;
         (!was_vis || !same_rect, !was_vis)
-    } else {
-        (true, true)
     };
-
-    unsafe {
-        if need_move {
-            let _ = SetWindowPos(
-                ctx.preview_hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE,
-            );
-        }
-        if need_show {
-            let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE);
-        }
+    if need_move {
+        unsafe { let _ = SetWindowPos(ctx.preview_hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE); }
     }
     if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
-        pr.paint_rate(ctx.preview_hwnd, dpi, &rate, &tokens, &palette, zh);
+        pr.present(ctx.preview_hwnd, dpi, &palette, &frame);
+    }
+    if need_show {
+        unsafe { let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE); }
     }
 }
 
@@ -1080,6 +921,7 @@ fn hide_preview(ctx: &UiThreadContext) {
             i.preview_system = false;
             i.preview_router = false;
             i.preview_rate = false;
+            i.preview_offset = 0;
             if v {
                 i.preview_hidden_since = Some(Instant::now());
             }
@@ -1776,6 +1618,9 @@ unsafe extern "system" fn broadcast_wnd_proc(
                 let _ = KillTimer(Some(hwnd), TIMER_PREWARM_WEBVIEW);
             }
             if let Some(ctx) = current_ctx() {
+                if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+                    pr.warm(ctx.preview_hwnd);
+                }
                 let light = ctx.state.read().unwrap().settings.usage_board_light_theme;
                 ctx.panel.prewarm(light);
             }
@@ -2592,6 +2437,20 @@ unsafe extern "system" fn preview_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEWHEEL => {
+            if let Some(ctx) = current_ctx() {
+                let max = ctx.state.read().unwrap().turns.len().saturating_sub(4);
+                let delta = (wparam.0 >> 16) as i16;
+                let redraw = ctx.interaction.try_borrow_mut().is_ok_and(|mut i| {
+                    if !i.preview_rate || !i.preview_visible { return false; }
+                    let old = i.preview_offset;
+                    i.preview_offset = old.saturating_add_signed(-isize::from(delta.signum())).min(max);
+                    old != i.preview_offset
+                });
+                if redraw { show_rate_preview(&ctx); }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             if let Some(ctx) = current_ctx() {
                 let (card_key, is_sys, is_router, is_rate) = ctx

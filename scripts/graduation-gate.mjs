@@ -463,6 +463,9 @@ async function runGate() {
     if (failureCode === 0 && runPackage) {
       const phase4Tasks = [
         () => runCommand('node', [
+          'scripts/throughput-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'throughput-cli'),
+        ], { buffered: true }),
+        () => runCommand('node', [
           'scripts/retired-commands-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), retiredCommandsOutput,
         ], { buffered: true }),
         () => runCommand('node', [

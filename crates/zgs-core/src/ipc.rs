@@ -104,6 +104,8 @@ pub struct WindowInspection {
     pub output_rate_captured_at: Option<DateTime<Utc>>,
     pub recorded_response_at: Option<DateTime<Utc>>,
     pub measured_output_tokens_per_second: f64,
+    #[serde(default)]
+    pub estimated_output_tokens_per_second: f64,
     pub output_rate_window_seconds: i64,
     pub generating_session_count: usize,
     pub tools_session_count: usize,
@@ -134,8 +136,18 @@ pub struct WindowInspection {
 }
 
 pub fn current_session_pipe_name() -> String {
+    use crate::paths::{AppPaths, normalize_cmp, sha256_hex};
     let sid = current_windows_session_id();
-    format!(r"\\.\pipe\ZGSTokenBar.v1.s{sid}")
+    let base = format!(r"\\.\pipe\ZGSTokenBar.v1.s{sid}");
+    let paths = AppPaths::resolve();
+    if paths.isolated_data_root {
+        // Never fall back to the desktop pipe for a different data root.
+        let root = std::path::absolute(&paths.data_dir).unwrap_or(paths.data_dir);
+        let id = sha256_hex(normalize_cmp(&root).as_bytes());
+        format!("{base}.data.{}", &id[..24])
+    } else {
+        base
+    }
 }
 
 fn current_windows_session_id() -> u32 {

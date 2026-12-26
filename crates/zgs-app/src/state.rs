@@ -889,6 +889,7 @@ impl SharedAppState {
             output_rate_captured_at: Some(self.live_rate.captured_at),
             recorded_response_at: self.live_rate.latest_response_at,
             measured_output_tokens_per_second: self.live_rate.measured_tok_s,
+            estimated_output_tokens_per_second: self.live_rate.estimated_tok_s,
             output_rate_window_seconds: self.live_rate.window_seconds,
             generating_session_count: self.live_rate.generating_count,
             tools_session_count: self.live_rate.tools_count,
@@ -927,43 +928,74 @@ impl SharedAppState {
     }
 }
 
-/// Precompute weighted Model × Effort speed comparisons in the background (total output / total LLM time).
+/// Precompute weighted Model × Effort pure-LLM speed comparisons in the background.
+/// Aggregates strictly from per-turn deduplicated `turn_model_buckets` (total output / total LLM sec)
+/// so mid-turn model switches, >64-call turns, and missing-duration turns never contaminate speeds.
 fn compute_model_speeds(turns: &[ConversationTurn]) -> Vec<Value> {
-    let mut groups: BTreeMap<(String, String), (usize, f64, f64, f64, f64, f64)> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String, String), (usize, f64, f64, f64, f64, f64)> =
+        BTreeMap::new();
     for t in turns {
         if !t.completed || t.output_tokens <= 0 {
             continue;
         }
-        let Some(m) = t.model.as_deref().filter(|s| !s.trim().is_empty()) else {
-            continue;
-        };
-        let eff = t.effort.clone().unwrap_or_default();
-        let entry = groups
-            .entry((m.to_string(), eff))
-            .or_insert((0, 0.0, 0.0, 0.0, 0.0, 0.0));
-        entry.0 += 1;
-        if let Some(llm) = t.last_response_tok_s.filter(|v| v.is_finite() && *v > 0.0) {
-            let out = t.output_tokens as f64;
-            entry.1 += out;
-            entry.2 += out / llm;
-            if llm > entry.3 {
-                entry.3 = llm;
+        if !t.turn_model_buckets.is_empty() {
+            for b in &t.turn_model_buckets {
+                let m = b.model.trim();
+                if m.is_empty() || b.output_tokens <= 0 || b.duration_secs < 0.5 {
+                    continue;
+                }
+                let eff = b.effort.clone().unwrap_or_default();
+                let entry = groups
+                    .entry((t.provider_id.clone(), m.to_string(), eff))
+                    .or_insert((0, 0.0, 0.0, 0.0, 0.0, 0.0));
+                entry.0 += 1;
+                let out = b.output_tokens as f64;
+                let secs = b.duration_secs;
+                let bucket_spd = out / secs;
+                let bucket_peak = b.max_call_tok_s.max(bucket_spd);
+                entry.1 += out;
+                entry.2 += secs;
+                if bucket_peak > entry.3 {
+                    entry.3 = bucket_peak;
+                }
+                if t.turn_model_buckets.len() == 1 && t.elapsed_seconds > 0.05 {
+                    entry.4 += t.output_tokens as f64;
+                    entry.5 += t.elapsed_seconds;
+                }
             }
-        }
-        if t.elapsed_seconds > 0.05 {
-            entry.4 += t.output_tokens as f64;
-            entry.5 += t.elapsed_seconds;
+        } else if t.turn_llm_output_tokens > 0 && t.turn_llm_duration_secs >= 0.5 {
+            let Some(m) = t.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let eff = t.effort.clone().unwrap_or_default();
+            let entry = groups
+                .entry((t.provider_id.clone(), m.to_string(), eff))
+                .or_insert((0, 0.0, 0.0, 0.0, 0.0, 0.0));
+            entry.0 += 1;
+            let out = t.turn_llm_output_tokens as f64;
+            let secs = t.turn_llm_duration_secs;
+            let turn_llm_spd = out / secs;
+            entry.1 += out;
+            entry.2 += secs;
+            if turn_llm_spd > entry.3 {
+                entry.3 = turn_llm_spd;
+            }
+            if t.elapsed_seconds > 0.05 {
+                entry.4 += t.output_tokens as f64;
+                entry.5 += t.elapsed_seconds;
+            }
         }
     }
     let mut rows: Vec<Value> = groups
         .into_iter()
-        .filter(|(_, (cnt, _, llm_s, _, _, turn_s))| *cnt > 0 && (*llm_s > 0.0 || *turn_s > 0.0))
-        .map(|((model, effort), (cnt, out_llm, sec_llm, max_llm, out_turn, sec_turn))| {
+        .filter(|(_, (cnt, _, llm_s, _, _, _))| *cnt > 0 && *llm_s > 0.0)
+        .map(|((provider_id, model, effort), (cnt, out_llm, sec_llm, max_llm, out_turn, sec_turn))| {
             json!({
+                "providerId": provider_id,
                 "model": model,
                 "effort": effort,
                 "samples": cnt,
-                "avgLlmTokS": (sec_llm > 0.0).then_some(out_llm / sec_llm),
+                "avgLlmTokS": out_llm / sec_llm,
                 "maxLlmTokS": (max_llm > 0.0).then_some(max_llm),
                 "avgTurnTokS": (sec_turn > 0.0).then_some(out_turn / sec_turn),
             })
@@ -974,9 +1006,26 @@ fn compute_model_speeds(turns: &[ConversationTurn]) -> Vec<Value> {
             .as_u64()
             .unwrap_or(0)
             .cmp(&a["samples"].as_u64().unwrap_or(0))
+            .then_with(|| {
+                b["avgLlmTokS"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .total_cmp(&a["avgLlmTokS"].as_f64().unwrap_or(0.0))
+            })
     });
-    rows.truncate(12);
-    rows
+    // Keep top 12 globally PLUS at least top 6 per provider so single-provider UI filtering
+    // never loses a provider whose models rank beyond global #12.
+    let mut kept = Vec::new();
+    let mut per_provider: BTreeMap<String, usize> = BTreeMap::new();
+    for (idx, row) in rows.into_iter().enumerate() {
+        let pid = row["providerId"].as_str().unwrap_or("").to_string();
+        let cnt = per_provider.entry(pid).or_insert(0);
+        if idx < 12 || *cnt < 6 {
+            *cnt += 1;
+            kept.push(row);
+        }
+    }
+    kept
 }
 
 fn normalize_tier_name(badge: &str) -> &'static str {
@@ -1265,11 +1314,11 @@ pub fn spawn_background_runtime(
         .build()
         .expect("tokio runtime");
 
-    // 0) Initial background load of masked Codex accounts cache (off UI thread!)
-    let acc_state = state.clone();
-    rt.spawn_blocking(move || {
-        refresh_codex_accounts_cache(&acc_state, main_hwnd_raw);
-    });
+    let inspect_only = main_hwnd_raw == 0 && state.read().unwrap().paths.isolated_data_root;
+    if !inspect_only {
+        let acc_state = state.clone();
+        rt.spawn_blocking(move || refresh_codex_accounts_cache(&acc_state, main_hwnd_raw));
+    }
 
     // 1) NamedPipe IPC server
     let ipc_state = state.clone();
@@ -1302,7 +1351,7 @@ pub fn spawn_background_runtime(
             };
             let p = paths.clone();
             let reset_sys = coords.reset_sys_baselines.swap(false, Ordering::AcqRel);
-            let sys_enabled = fast_state
+            let sys_enabled = !inspect_only && fast_state
                 .read()
                 .unwrap()
                 .settings
@@ -1360,6 +1409,10 @@ pub fn spawn_background_runtime(
             tokio::time::sleep(Duration::from_millis(if fast_tick { 1000 } else { 2000 })).await;
         }
     });
+
+    if inspect_only {
+        return rt;
+    }
 
     // 3) Router monitor loop (every 2s when enabled; caches daily occupied-time buckets by revision)
     let router_state = state.clone();
@@ -1648,6 +1701,9 @@ async fn handle_ipc_request(
     req: ApiRequestEnvelope,
 ) -> ApiResponseEnvelope {
     let rid = req.request_id.clone();
+    if main_hwnd == 0 && !matches!(req.method.as_str(), "window.inspect" | "app.requestExit") {
+        return ApiResponseEnvelope::err(rid, "command_requires_desktop", "Inspection only.", false);
+    }
     let params = req.params.unwrap_or_else(|| json!({}));
 
     match req.method.as_str() {
@@ -2751,5 +2807,142 @@ mod tests {
         assert!((exp - 50.0).abs() < 1.0, "expected ~50%, got {exp}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compute_model_speeds_splits_mid_turn_model_switch_and_never_borrows_last_response() {
+        let now = Utc::now();
+        let base_turn = |provider_id: &str, turn_id: &str, model: &str| ConversationTurn {
+            provider_id: provider_id.into(),
+            instance_label: "Codex".into(),
+            session_id: "s1".into(),
+            turn_id: turn_id.into(),
+            model: Some(model.into()),
+            effort: Some("high".into()),
+            service_tier: None,
+            project_name: None,
+            title: None,
+            codex_home: None,
+            started_at: now - chrono::Duration::seconds(30),
+            observed_at: now,
+            input_tokens: Some(1000),
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            output_tokens: 1000,
+            elapsed_seconds: 30.0,
+            completed: true,
+            interrupted: false,
+            stale: false,
+            first_token_seconds: None,
+            turn_avg_tok_s: Some(33.3),
+            last_response_tok_s: Some(999.0),
+            window_tok_s: 0.0,
+            confirmed_tok_s: 0.0,
+            estimated_tok_s: 0.0,
+            turn_llm_output_tokens: 0,
+            turn_llm_duration_secs: 0.0,
+            turn_model_buckets: Vec::new(),
+            phase: "completed".into(),
+            cache_hit_percent: None,
+        };
+
+        // Turn 1: switched mid-turn from model-a (400 tok / 10s = 40 tok/s, max call 60) to model-b (600 tok / 5s = 120 tok/s, max call 150)
+        let mut t_switch = base_turn("codex", "t1", "model-b");
+        t_switch.turn_llm_output_tokens = 1000;
+        t_switch.turn_llm_duration_secs = 15.0;
+        t_switch.turn_model_buckets = vec![
+            zgs_core::scanner::TurnModelLlmBucket {
+                model: "model-a".into(),
+                effort: Some("low".into()),
+                output_tokens: 400,
+                duration_secs: 10.0,
+                sample_count: 2,
+                max_call_tok_s: 60.0,
+            },
+            zgs_core::scanner::TurnModelLlmBucket {
+                model: "model-b".into(),
+                effort: Some("high".into()),
+                output_tokens: 600,
+                duration_secs: 5.0,
+                sample_count: 2,
+                max_call_tok_s: 150.0,
+            },
+        ];
+
+        // Turn 2: completed turn with NO pure-LLM duration (only last_response_tok_s = 999.0) -> MUST be excluded!
+        let t_no_llm = base_turn("codex", "t2", "model-c");
+
+        // Turn 3: different provider with same model name -> stays separated by providerId!
+        let mut t_other_prov = base_turn("agy", "t3", "model-b");
+        t_other_prov.turn_llm_output_tokens = 500;
+        t_other_prov.turn_llm_duration_secs = 10.0;
+        t_other_prov.turn_model_buckets = vec![zgs_core::scanner::TurnModelLlmBucket {
+            model: "model-b".into(),
+            effort: Some("high".into()),
+            output_tokens: 500,
+            duration_secs: 10.0,
+            sample_count: 1,
+            max_call_tok_s: 50.0,
+        }];
+
+        let rows = compute_model_speeds(&[t_switch, t_no_llm, t_other_prov]);
+        assert_eq!(rows.len(), 3, "model-c without pure-LLM duration must be omitted");
+        assert!(rows.iter().all(|r| r["model"].as_str() != Some("model-c")));
+
+        let codex_a = rows
+            .iter()
+            .find(|r| r["providerId"] == "codex" && r["model"] == "model-a")
+            .unwrap();
+        assert!((codex_a["avgLlmTokS"].as_f64().unwrap() - 40.0).abs() < 0.01);
+        assert!((codex_a["maxLlmTokS"].as_f64().unwrap() - 60.0).abs() < 0.01);
+        assert!(codex_a["avgTurnTokS"].is_null(), "multi-model turn must not assign whole-turn wall speed to one bucket");
+
+        let codex_b = rows
+            .iter()
+            .find(|r| r["providerId"] == "codex" && r["model"] == "model-b")
+            .unwrap();
+        assert!((codex_b["avgLlmTokS"].as_f64().unwrap() - 120.0).abs() < 0.01);
+        assert!((codex_b["maxLlmTokS"].as_f64().unwrap() - 150.0).abs() < 0.01);
+
+        let agy_b = rows
+            .iter()
+            .find(|r| r["providerId"] == "agy" && r["model"] == "model-b")
+            .unwrap();
+        assert!((agy_b["avgLlmTokS"].as_f64().unwrap() - 50.0).abs() < 0.01);
+
+        // Over 12 global model combinations: a provider ranked #13+ MUST still be retained so single-provider filter works!
+        let mut many_turns = Vec::new();
+        for i in 0..13usize {
+            let mut t = base_turn("codex", &format!("tc{i}"), &format!("codex-m{i}"));
+            t.turn_llm_output_tokens = 2000;
+            t.turn_llm_duration_secs = 10.0;
+            t.turn_model_buckets = vec![zgs_core::scanner::TurnModelLlmBucket {
+                model: format!("codex-m{i}"),
+                effort: None,
+                output_tokens: 2000,
+                duration_secs: 10.0,
+                sample_count: 1,
+                max_call_tok_s: 200.0,
+            }];
+            many_turns.push(t.clone());
+            many_turns.push(t); // 2 samples each so all 13 codex rows rank above grok (1 sample)
+        }
+        let mut t_grok = base_turn("grok", "tg1", "grok-4");
+        t_grok.turn_llm_output_tokens = 500;
+        t_grok.turn_llm_duration_secs = 10.0;
+        t_grok.turn_model_buckets = vec![zgs_core::scanner::TurnModelLlmBucket {
+            model: "grok-4".into(),
+            effort: None,
+            output_tokens: 500,
+            duration_secs: 10.0,
+            sample_count: 1,
+            max_call_tok_s: 50.0,
+        }];
+        many_turns.push(t_grok);
+        let many_rows = compute_model_speeds(&many_turns);
+        assert!(
+            many_rows.iter().any(|r| r["providerId"] == "grok" && r["model"] == "grok-4"),
+            "provider ranked past global #12 must still be retained for single-provider view"
+        );
     }
 }

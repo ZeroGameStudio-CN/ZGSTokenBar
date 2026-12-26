@@ -213,6 +213,8 @@ fn multi_provider_window_shares_sum_to_total_and_100_percent() {
             start: now - ChronoDuration::seconds(20),
             end: now - ChronoDuration::seconds(10),
             output_tokens: 900,
+            sample_key: None,
+            is_pure_llm_duration: true,
         },
         ResponseSample {
             provider_id: PROVIDER_AGY.into(),
@@ -222,6 +224,8 @@ fn multi_provider_window_shares_sum_to_total_and_100_percent() {
             start: now - ChronoDuration::seconds(15),
             end: now - ChronoDuration::seconds(5),
             output_tokens: 300,
+            sample_key: None,
+            is_pure_llm_duration: true,
         },
     ];
     let rate = compute_live_rate(&samples, &[], now);

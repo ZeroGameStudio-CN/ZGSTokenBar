@@ -461,7 +461,7 @@ impl UnifiedTokenLedger {
         let mut max_ticks = 0i64;
         for home in homes {
             for folder in ["sessions", "archived_sessions"] {
-                collect_recent_jsonl(&home.join(folder), cutoff, 4, &mut |p, mt, len| {
+                collect_recent_jsonl(&home.join(folder), cutoff, None, 4, &mut |p, mt, len| {
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
                         let key = sha256_hex(name.as_bytes());
                         match discovered.get(&key) {
@@ -605,7 +605,7 @@ impl UnifiedTokenLedger {
                 }
             }
         }
-        collect_recent_jsonl(&self.paths.claude_dir.join("projects"), cutoff, 2, &mut |p, mt, len| {
+        collect_recent_jsonl(&self.paths.claude_dir.join("projects"), cutoff, None, 2, &mut |p, mt, len| {
             let ticks = system_time_to_dotnet_ticks(mt);
             total_len = total_len.saturating_add(len);
             max_ticks = max_ticks.max(ticks);

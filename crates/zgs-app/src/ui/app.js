@@ -83,6 +83,13 @@
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
+  const fmt1dp = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return '0.0';
+    // Matches Rust's `(v * 10.0).round() / 10.0` half-away-from-zero quantization identically
+    // on binary half-value boundaries such as 2.55 and 2.35.
+    return (Math.round(n * 10) / 10).toFixed(1);
+  };
   function fmtTok(n) {
     if (n == null || !isFinite(n)) return '—';
     const a = Math.abs(n);
@@ -490,8 +497,8 @@
         <div class="col col-scroll">
           <div class="card">
             <div class="card-head">
-              <span class="card-title trunc" id="u-rate-title">${t('30秒真实总吞吐', '30s True Throughput')}</span>
-              <span class="card-sub shrink-0">${t('剔除工具耗时 · 滑动窗口', 'LLM only · Sliding window')}</span>
+              <span class="card-title trunc" id="u-rate-title">${t('30秒实时总吞吐', '30s Live Throughput')}</span>
+              <span class="card-sub shrink-0" id="u-rate-sub">${t('纯模型输出 · 30s 滑动窗口', 'Pure LLM · 30s window')}</span>
             </div>
             <div class="hero-row">
               <div><span class="hero-num" id="u-hero-num">—</span><span class="hero-unit">tok/s</span></div>
@@ -614,23 +621,36 @@
     const provs = rate.providers || [];
     const scopedProv = scope ? provs.find(p => p.providerId === scope) : null;
     const heroRate = scope ? (scopedProv ? scopedProv.windowTokS : 0) : (rate.totalTokS ?? 0);
+    const heroConfirmed = scope ? (scopedProv?.confirmedTokS ?? 0) : (rate.measuredTokS ?? 0);
+    const heroEstimated = scope ? (scopedProv?.estimatedTokS ?? 0) : (rate.estimatedTokS ?? 0);
     const hasRate = scope ? (scopedProv && scopedProv.windowTokS > 0) : (rate.totalTokS != null);
     const genCount = scope ? (scopedProv?.generating ?? 0) : (rate.generatingCount ?? 0);
     const toolCount = scope ? (scopedProv?.tools ?? 0) : (rate.toolsCount ?? 0);
     const accent = scope ? (PROV_COLORS[scope] || DEFAULT_ACCENT) : DEFAULT_ACCENT;
+    const providerName = PROV_NAMES[scope] || scope;
+    const contributing = (scope ? [scopedProv] : provs).filter(p => p?.windowTokS > 0);
 
     const dot = $('top-dot');
     if (dot) { dot.style.background = accent; dot.style.boxShadow = `0 0 8px ${accent}`; }
     document.querySelectorAll('#u-scope-pills .pill').forEach(p => {
       p.classList.toggle('active', (p.dataset.scope || '') === scope);
     });
-    setText($('u-rate-title'), `${scope ? PROV_NAMES[scope] + ' ' : ''}${t('30秒真实总吞吐', '30s True Throughput')}`);
-    setText($('u-hero-num'), hasRate ? heroRate.toFixed(1) : '—');
+    setText($('u-rate-title'), `${scope ? providerName + ' ' : ''}${t('30秒实时总吞吐', '30s Live Throughput')}`);
+    setText(
+      $('u-rate-sub'),
+      heroEstimated >= 0.05
+        ? t(`已确认 ${fmt1dp(heroConfirmed)} + 在途≈${fmt1dp(heroEstimated)}`, `Conf ${fmt1dp(heroConfirmed)} + Live ≈${fmt1dp(heroEstimated)}`)
+        : t('纯模型输出 · 30s 滑动窗口', 'Pure LLM · 30s window')
+    );
+
+    // Update SVG sparkline paths in-place (scoped strictly to selected provider when filtered!)
+    const history = scope ? scopedProv?.sparkline60s : rate.sparkline60s;
+    const hasHistory = Array.isArray(history) && history.length > 1;
+    const pts = hasHistory ? history : [0, 0];
+    const heroDisplayVal = hasHistory ? pts.at(-1) : heroRate;
+    setText($('u-hero-num'), hasRate ? fmt1dp(heroDisplayVal) : '—');
     setText($('u-gen-cnt'), String(genCount));
     setText($('u-tool-cnt'), String(toolCount));
-
-    // Update SVG sparkline paths in-place (zero SVG recreate!)
-    const pts = (rate.sparkline60s && rate.sparkline60s.length > 1) ? rate.sparkline60s : [0, 0];
     const max = Math.max(10, ...pts) * 1.1;
     const w = 270, h = 40;
     const coords = pts.map((v, i) => [(i / (pts.length - 1)) * w, h - 2 - ((Math.max(0, v) / max) * (h - 6))]);
@@ -645,17 +665,22 @@
 
     const rail = $('u-rate-rail');
     if (rail) {
-      const railHtml = provs.filter(p => p.windowTokS > 0).map(p =>
-        `<div class="bar-seg" style="width:${p.sharePercent.toFixed(1)}%;background:${PROV_COLORS[p.providerId] || DEFAULT_ACCENT}"></div>`
+      const railHtml = contributing.map(p =>
+        `<div class="bar-seg" style="width:${scope ? '100.0' : p.sharePercent.toFixed(1)}%;background:${PROV_COLORS[p.providerId] || DEFAULT_ACCENT}"></div>`
       ).join('');
       setHtml(rail, railHtml);
     }
     const leg = $('u-rate-legend');
     if (leg) {
-      const items = provs.filter(p => p.windowTokS > 0);
-      const legHtml = items.length
-        ? items.map(p => `<span class="legend-item"><span class="dot" style="background:${PROV_COLORS[p.providerId] || DEFAULT_ACCENT}"></span>${esc(p.displayName)} ${p.windowTokS.toFixed(1)} (${p.sharePercent.toFixed(0)}%)</span>`).join('')
-        : `<span class="card-sub">${t('当前 30s 内无已完成模型输出', 'No model output in last 30s')}</span>`;
+      const legHtml = contributing.length
+        ? contributing.map(p => {
+            const estPfx = (p.estimatedTokS >= 0.05 && (p.confirmedTokS || 0) < 0.05) ? '≈' : '';
+            const pctLbl = scope
+              ? t(`占全局 ${p.sharePercent.toFixed(0)}%`, `${p.sharePercent.toFixed(0)}% of all`)
+              : `${p.sharePercent.toFixed(0)}%`;
+            return `<span class="legend-item"><span class="dot" style="background:${PROV_COLORS[p.providerId] || DEFAULT_ACCENT}"></span>${esc(p.displayName)} ${estPfx}${fmt1dp(p.windowTokS)} (${pctLbl})</span>`;
+          }).join('')
+        : `<span class="card-sub">${scope ? t(`${esc(providerName)} 当前 30s 内无活跃输出`, `No active ${esc(providerName)} output in last 30s`) : t('当前 30s 内无活跃模型输出', 'No active model output in last 30s')}</span>`;
       setHtml(leg, legHtml);
     }
 
@@ -705,20 +730,30 @@
     setText($('u-sess-title'), `${t('活跃与近期会话', 'Active & Recent Chats')} (${filtered.length})`);
     reconcileSessionsList($('u-sess-list'), filtered);
 
-    // Weighted Model × Effort speeds (signature-guarded so 1s ticks never flash hovered rows!)
+    // Weighted Model × Effort speeds (scoped strictly to selected provider; strictly pure-LLM avg!)
+    const scopedModelSpeeds = scope
+      ? modelSpeeds.filter(m => m.providerId === scope)
+      : modelSpeeds;
+    const dupModelKeys = !scope
+      ? new Set(
+          scopedModelSpeeds
+            .map(m => `${m.model}|${m.effort || ''}`)
+            .filter((k, i, a) => a.indexOf(k) !== i)
+        )
+      : null;
     const mc = $('u-model-card'), mt = $('u-model-table');
     if (mc && mt) {
-      if (modelSpeeds.length === 0) {
+      if (scopedModelSpeeds.length === 0) {
         mc.style.display = 'none';
       } else {
         mc.style.display = '';
         const mtHtml = `<table class="data-table">
           <thead><tr><th>${t('模型 / 档位', 'Model / Effort')}</th><th class="num">${t('样本', 'N')}</th><th class="num">${t('纯模型均速', 'LLM Avg')}</th><th class="num">${t('峰值', 'Max')}</th></tr></thead>
-          <tbody>${modelSpeeds.slice(0, 6).map(m => `<tr>
-            <td class="trunc" title="${esc(m.model)}">${esc(m.model)}${m.effort ? ` <span class="badge">${esc(m.effort)}</span>` : ''}</td>
+          <tbody>${scopedModelSpeeds.slice(0, 6).map(m => `<tr>
+            <td class="trunc" title="${esc(m.model)}">${dupModelKeys && dupModelKeys.has(`${m.model}|${m.effort || ''}`) && m.providerId ? `<span class="badge">${esc(PROV_NAMES[m.providerId] || m.providerId)}</span> ` : ''}${esc(m.model)}${m.effort ? ` <span class="badge">${esc(m.effort)}</span>` : ''}</td>
             <td class="num muted">${m.samples}</td>
-            <td class="num val">${m.avgLlmTokS != null ? m.avgLlmTokS.toFixed(1) : (m.avgTurnTokS != null ? m.avgTurnTokS.toFixed(1) : '—')}</td>
-            <td class="num accent">${m.maxLlmTokS != null ? m.maxLlmTokS.toFixed(1) : '—'}</td>
+            <td class="num val">${m.avgLlmTokS != null ? fmt1dp(m.avgLlmTokS) : '—'}</td>
+            <td class="num accent">${m.maxLlmTokS != null ? fmt1dp(m.maxLlmTokS) : '—'}</td>
           </tr>`).join('')}</tbody></table>`;
         const prevMtScroll = mt.scrollTop;
         if (setHtml(mt, mtHtml)) mt.scrollTop = prevMtScroll;
@@ -752,16 +787,16 @@
       const key = `${turn.providerId}:${turn.sessionId}:${turn.turnId || ''}`;
       desiredKeys.add(key);
       const isExp = S.expandedTurnKey === key;
-      const sig = `${turn.phase}|${turn.outputTokens}|${turn.lastResponseTokS?.toFixed(1)}|${turn.windowTokS?.toFixed(1)}|${isExp ? 1 : 0}`;
+      const html = renderSessionInner(turn, isExp);
       let row = existing.get(key);
       if (!row) {
         row = document.createElement('div');
         row.className = 'sess-row';
         row.dataset.tkey = key;
       }
-      if (row.dataset.sig !== sig) {
-        row.dataset.sig = sig;
-        row.innerHTML = renderSessionInner(turn, isExp);
+      if (row._lastHtml !== html) {
+        row._lastHtml = html;
+        row.innerHTML = html;
       }
       if (row !== cursor) {
         listEl.insertBefore(row, cursor);
@@ -800,12 +835,16 @@
       : turn.phase === 'interrupted' ? t('中断', 'Abort')
       : t('空闲', 'Idle');
     const primarySpd = turn.lastResponseTokS != null
-      ? `${turn.lastResponseTokS.toFixed(1)} tok/s`
-      : (turn.turnAvgTokS != null ? `${turn.turnAvgTokS.toFixed(1)} tok/s` : '—');
-    const subSpd = turn.windowTokS > 0.05
-      ? `${t('30s贡献', '30s')} ${turn.windowTokS.toFixed(1)}`
+      ? `${fmt1dp(turn.lastResponseTokS)} tok/s`
+      : (turn.turnAvgTokS != null ? `${fmt1dp(turn.turnAvgTokS)} tok/s` : '—');
+    const subSpd = turn.windowTokS >= 0.05
+      ? (turn.estimatedTokS >= 0.05 && (turn.confirmedTokS || 0) < 0.05
+          ? `${t('在途≈', 'Live ≈')}${fmt1dp(turn.windowTokS)}`
+          : (turn.estimatedTokS >= 0.05
+              ? `${t('30s', '30s')} ${fmt1dp(turn.windowTokS)} (≈${turn.estimatedTokS.toFixed(0)})`
+              : `${t('30s贡献', '30s')} ${fmt1dp(turn.windowTokS)}`))
       : (turn.turnAvgTokS != null && turn.lastResponseTokS != null
-          ? `${t('整轮', 'Turn')} ${turn.turnAvgTokS.toFixed(1)}`
+          ? `${t('整轮', 'Turn')} ${fmt1dp(turn.turnAvgTokS)}`
           : '');
     const inOut = (turn.inputTokens || turn.outputTokens)
       ? `${fmtTok(turn.inputTokens || 0)}→${fmtTok(turn.outputTokens || 0)}`
@@ -824,8 +863,8 @@
       <span>${t('耗时', 'Elapsed')}: <b>${turn.elapsedSeconds != null ? turn.elapsedSeconds.toFixed(1) + 's' : '—'}</b></span>
       <span>${t('输入/输出', 'In/Out')}: <b>${fmtTok(turn.inputTokens)} / ${fmtTok(turn.outputTokens)}</b></span>
       <span>${t('缓存读取', 'Cache Read')}: <b>${fmtTok(turn.cachedInputTokens)}</b></span>
-      <span>${t('纯模型速', 'LLM')}: <b>${turn.lastResponseTokS != null ? turn.lastResponseTokS.toFixed(1) + ' tok/s' : '—'}</b></span>
-      <span>${t('整轮均速', 'Turn Avg')}: <b>${turn.turnAvgTokS != null ? turn.turnAvgTokS.toFixed(1) + ' tok/s' : '—'}</b></span>
+      <span>${t('纯模型速', 'LLM')}: <b>${turn.lastResponseTokS != null ? fmt1dp(turn.lastResponseTokS) + ' tok/s' : '—'}</b></span>
+      <span>${t('整轮均速', 'Turn Avg')}: <b>${turn.turnAvgTokS != null ? fmt1dp(turn.turnAvgTokS) + ' tok/s' : '—'}</b></span>
     </div>` : '';
     return `<div class="sess-top">
       <span class="badge"><span class="dot" style="background:${pcol}"></span> ${esc(turn.instanceLabel)}</span>

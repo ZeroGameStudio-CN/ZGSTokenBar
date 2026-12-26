@@ -37,28 +37,28 @@ npm run verify:fast
 ```
 
 `npm run verify` runs the complete non-interactive graduation gate:
-1. Phase 0: `scripts/graduation-static-checks.mjs` and fast Node contract tests (`cli-contract`, `plugin-host-contract`, `public-ci-contract`, `graduation-gate`).
+1. Phase 0: `scripts/graduation-static-checks.mjs` and fast Node contract and UI tests.
 2. Phase 1–2: `cargo test --workspace --locked` in an isolated temporary target directory (or locked reuse cache with `--reuse-cache`).
 3. Phase 3: `scripts/build-native-portable.ps1` producing the exact 4-file portable directory (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `ZGSTokenBar.Cli.exe`, `ZGSTokenBar.exe`), ZIP archive, and SHA-256 manifest, plus `scripts/task-cleanup.test.mjs`.
 4. Phase 4: End-to-end isolated CLI acceptance against the packaged `ZGSTokenBar.Cli.exe`:
    - `scripts/retired-commands-acceptance.mjs`
    - `scripts/codex-accounts-acceptance.mjs`
    - `scripts/config-prefs-acceptance.mjs`
+   - `scripts/throughput-acceptance.mjs` verifies `window inspect --json` with a short-lived isolated monitor, including PID, executable, SHA-256, data directory, the recorded and estimated split, completion, and idle output.
 5. Phase 5: `git diff --check` and `git diff --cached --check`.
 
-## Throughput (`tok/s`) & Conversation Scanning
+## Live throughput and hover previews
 
-- **Sliding Window Conservation**: Global throughput is computed over a strict 30-second sliding window:
-  $$\text{rate}_{\text{total}} = \frac{1}{30} \sum_{i} \text{output\_tokens}_i \cdot \frac{\text{overlap}([s_i, e_i], [t-30, t])}{\max(e_i - s_i, 0.05)}$$
-  Per-provider and per-session `windowTokS` values use the exact same overlap integral so their sums strictly equal `totalTokS`, and `sharePercent` sums to 100%.
-- **Separate LLM Decode Rate**: Each session reports `lastResponseTokS` (decode speed of the latest completed LLM call, excluding tool runtime) separately from `windowTokS` and whole-turn `turnAvgTokS`.
-- **Provider-specific timestamp accuracy**:
-  - **Codex**: Uses `token_usage_record` as the authoritative LLM end timestamp (excluding post-LLM tool execution) and only treats real tool invocations (`function_call`/`custom_tool_call`) as `tools` phase; falls back cleanly to legacy `event_msg/token_count`. Opens active files directly to inspect live NTFS length even when directory mtimes lag.
-  - **Antigravity (AGY)**: Scans incrementally from saved byte offsets (eliminating 256 KiB tail truncation) and derives turn completion timestamps from step transitions or file modification time so single-step turns produce accurate non-zero durations.
-  - **Claude**: Ignores out-of-order `queue-operation` and `attachment` entries when computing turn timing.
-  - **Grok**: Prefers `apiDurationMs` over whole-turn `elapsed_ms`.
-- **Reasoning-model phase grace**: Active `generating` / `tools` sessions retain their phase across 120 seconds of silent thinking rather than dropping to idle after 5–15 seconds.
-- **60-second sparkline**: `sparkline60s` samples the sliding throughput curve at 1-second resolution over the past 60 seconds.
+The dock combines recorded output over 30 seconds with a bounded estimate for generating sessions. Calculate the recorded part by multiplying each sample's output by the fraction of its effective interval inside the window and dividing by 30. Reject nonpositive output, inverted intervals, starts at or after the observation time, ends over 5 seconds ahead and effective durations over 900 seconds. Clamp the end to the observation time and extend shorter samples backwards to 500 ms before computing both overlap and duration.
+
+The estimate starts at the later of the generation phase start and the latest recorded end in the session. Use total output divided by total pure model time, preferring recent calls in the same session and model. Without a reference, leave the estimate at zero. Cap the reference at 500 tok/s. Confidence stays at 100% for 120 seconds of silence and falls linearly to zero at 180 seconds.
+
+- Each platform and session contributes its recorded and estimated parts to the total. The 60-point chart evaluates the same window at one-second intervals using historical silence. The global curve sums unrounded platform values. The rightmost point uses the displayed total rounded to one decimal.
+- Retain up to 240 seconds of phase history. Keep 64 reference samples even for sparse sessions and preserve all contributions needed by the oldest chart point. Above 4,352 recent calls per incremental log, fold the oldest intervals into a bounded 90-second timeline of millisecond rate changes. Late corrections are limited to retained identities.
+- The most recent completed model call, whole-turn elapsed speed and window contribution are separate measurements. Model comparisons group pure model output and duration by provider, model and effort. A platform without a recent model call can still have recorded output.
+- Codex waits for all outstanding blocking tool IDs. Late usage corrections preserve call order by completion time. The rotating tail probe checks up to 64 files every ten seconds. Terminal files can occupy unused slots without competing with generating sessions.
+- Antigravity classifies old steps before updating a new turn. Repeated planner steps preserve their resolved duration or rejection. Claude merges request and message aliases and applies cumulative usage corrections to the original completed interval. Grok retains previous-turn samples in the global window and restricts phase changes to the current turn. A completion without a matching ID exactly at the start boundary belongs to the previous turn. Wall-clock fallback durations are excluded from model speed and estimate references.
+- All four hover views use one 640 × 428 Direct2D surface scaled to fit the monitor. Hovering over throughput shows the window, provider and session contributions, 84-day activity, costs, cache and network data. Scroll through longer session lists. Clicking opens the full panel. The native render test can save synthetic Chinese and English PNGs to a fresh directory specified by `ZGSTOKENBAR_PREVIEW_DIR`.
 
 ## Data Compatibility & Token Ledger
 
@@ -74,7 +74,7 @@ Tests MUST always run against an isolated temporary `ZGSTOKENBAR_DATA_DIRECTORY`
 
 ## Local API & Runtime Isolation
 
-- Local IPC uses a session-scoped Windows Named Pipe (`\\.\pipe\ZGSTokenBar.v1.s<sid>`) with `reject_remote_clients(true)` and 4-byte little-endian length-prefixed JSON frames (max 1 MiB).
+- Local IPC uses a session-scoped Windows Named Pipe (`\\.\pipe\ZGSTokenBar.v1.s<sid>`) with `reject_remote_clients(true)` and 4-byte little-endian length-prefixed JSON frames (max 1 MiB). For a non-default data root, both ends append the same normalized data path digest. Isolated clients never fall back to the default pipe. The test monitor accepts only inspection and shutdown, runs without a UI, and expires after 30 seconds.
 - On startup (non-isolated mode), `ZGSTokenBar.exe` checks whether it is inside a terminating host Job Object and relaunches itself detached via an Explorer-parented / breakaway process handshake so agent or shell shutdowns never terminate the running taskbar app.
 - Verify live replacements with `ZGSTokenBar.Cli.exe window inspect --json` (PID, executable path, `buildId` SHA-256, `runtime: "rust-win32-d2d-webview2"`, `embeddedInTaskbar`, `displayedTokenTotal`, live `tok/s`) and an external job-object check.
 
