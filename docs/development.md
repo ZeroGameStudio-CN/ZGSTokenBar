@@ -93,6 +93,14 @@ Production state lives in `%APPDATA%\ZGSTokenBar` (overridable via `ZGSTOKENBAR_
 
 Tests MUST always run against an isolated temporary `ZGSTOKENBAR_DATA_DIRECTORY` and NEVER mutate production data, settings, credentials, or caches.
 
+### Memory checks
+
+A completed JSONL record can release its large scratch buffer at the end of the poll. A partial record must survive until its newline. The rate calculation consumes the scanner's scratch samples and borrows their keys without changing the retention window or replay limits.
+
+The Codex summary reader folds files into daily aggregates while decoding. An update stores file positions in the lookup table, preserves opaque conversation history as raw JSON, streams the resulting ledger into a locked temporary file and reuses the successfully published rows for the summary. A failed write leaves the previous file in place. Compare the hot summary to a cold reload after modifying both ledgers.
+
+For a memory comparison, run the same isolated CLI input against both release builds. After startup, append long records to the same number of sessions and verify the scan byte count before sampling. Measure both working set and private committed bytes. Record uptime, active sessions, panel visibility and CPU alongside real desktop samples. The isolated monitor omits graphics and background services, so its numbers apply only to the scanner. Repeat the native hover benchmark with the same DPI and data. Do not use forced working-set eviction to measure a saving.
+
 ## Local API & Runtime Isolation
 
 - Local IPC uses a session-scoped Windows Named Pipe (`\\.\pipe\ZGSTokenBar.v1.s<sid>`) with `reject_remote_clients(true)` and 4-byte little-endian length-prefixed JSON frames (max 1 MiB). For a non-default data root, both ends append the same normalized data path digest. Isolated clients never fall back to the default pipe. The test monitor accepts only inspection, transient preview commands and shutdown. It runs without a visible UI and expires after 30 seconds.

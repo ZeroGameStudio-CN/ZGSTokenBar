@@ -962,8 +962,8 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     if sub == "summary" {
         let paths = AppPaths::resolve();
-        let mut ledger = zgs_core::ledger::UnifiedTokenLedger::new(paths.clone());
-        let summary = ledger.load_snapshot();
+        let ledger = zgs_core::ledger::UnifiedTokenLedger::new(paths.clone());
+        let summary = ledger.summary();
         let mut scanner = zgs_core::scanner::UnifiedConversationScanner::new();
         let scan = scanner.refresh_enabled(
             &paths,

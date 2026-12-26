@@ -411,3 +411,54 @@ fn settings_merge_concurrent_edits_and_refuse_corrupt_input() {
     assert!(merged.save(&r.0).is_err());
     assert_eq!(fs::read_to_string(r.0.settings_path()).unwrap(), "{");
 }
+
+#[test]
+fn streamed_summary_matches_saved_index_and_preserves_legacy_history() {
+    let root = UsageRoot::new();
+    let now = Utc::now();
+    let day = chrono::Local::now().date_naive().to_string();
+    let mut index = json!({
+        "schemaVersion": 9,
+        "historicalBaselineTokens": 1000000,
+        "historicalBaselineAt": now-ChronoDuration::days(2),
+        "conversationHistory": [
+            {"future": {"samples":[{"id":"a","text":"中文 \"abc\"\n"}, null, {"model":"test"}]}},
+            null, 123, "opaque"
+        ],
+        "files":[
+            {"key":"legacy","hasTokenData":true,"accountingVersion":1,"legacyLifetimeOnly":true,
+                "totalTokens":2000,"baselineTokens":2000},
+            {"key":"first","hasTokenData":true,"accountingVersion":2,"totalTokens":1500,"baselineTokens":1000,
+                "latestLocalDate":day,"latestDayTokens":500},
+            {"key":"priced","hasTokenData":true,"accountingVersion":2,"totalTokens":1000,"baselineTokens":0,
+                "inputTokens":800,"cachedInputTokens":250,"dailyModelUsage":[
+                    {"localDate":day,"model":"gpt-5","inputTokens":800,"cachedInputTokens":250,"outputTokens":200}
+                ]}
+        ]
+    });
+    let baseline = root.0.codex_ledger_path();
+    fs::write(&baseline, index.to_string()).unwrap();
+    let mut ledger = UnifiedTokenLedger::new(root.0.clone());
+    assert_eq!(ledger.summary().all_time_total, 1001500);
+    let record = json!({"type":"token_usage_record","timestamp":now,
+        "payload":{"model":"gpt-5","usage":{"input_tokens":900,"output_tokens":100}}});
+    root.write("codex/sessions/rollout-append.jsonl", &format!("{record}\n"));
+    let step = json!({"type":"PLANNER_RESPONSE","created_at":now,
+        "model":"gemini","step_index":1,"input_tokens":700,"output_tokens":300});
+    root.write("agy/brain/t/.system_generated/logs/transcript.jsonl", &format!("{step}\n"));
+    let hot = ledger.refresh(now);
+    assert_eq!(hot.all_time_total, 1003500);
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
+    assert_eq!(saved["conversationHistory"], index["conversationHistory"]);
+    assert_eq!(saved["historicalBaselineTokens"], index["historicalBaselineTokens"]);
+    let mut after = serde_json::to_value(ledger.load_snapshot()).unwrap();
+    let mut before = serde_json::to_value(hot).unwrap();
+    for s in [&mut before, &mut after] { s.as_object_mut().unwrap().remove("updatedAt"); }
+    assert_eq!(before, after);
+    index["conversationHistory"] = serde_json::Value::Null;
+    index["files"] = serde_json::Value::Null;
+    fs::write(&baseline, index.to_string()).unwrap();
+    let mut empty = UnifiedTokenLedger::new(root.0.clone());
+    assert_eq!(empty.summary().codex_total, 1000000);
+    assert_eq!(empty.refresh(now).codex_total, 1001000);
+}

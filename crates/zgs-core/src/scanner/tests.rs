@@ -1893,8 +1893,50 @@ fn overflow_retains_unrounded_time_integrals_then_ages_out() {
     }
     let mut inputs = RateInputs::default();
     inputs.extend(&state.samples, &mut state.overflow, now);
-    let rate = compute_rate_with_history(&inputs.samples, &[], &inputs.folded, now);
+    let rate = compute_rate_with_history(inputs.samples, &[], &inputs.folded, now);
     assert_eq!(rate.measured_tok_s, (count * 2 - 8) as f64);
     assert_eq!(rate.sparkline_60s[58], (count * 2) as f64);
     assert!(state.overflow.evaluate(now + Duration::seconds(61)).is_none());
+}
+
+#[test]
+fn long_jsonl_lines_release_idle_storage_without_discarding_partial_events() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("zgs-cursor-{}.jsonl", uuid::Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    let bytes = vec![b'x'; 192 * 1024];
+    file.write_all(&bytes).unwrap();
+    let mut cursor = JsonlCursor::default();
+    let (fd, len) = JsonlCursor::open(&path).unwrap();
+    cursor.read(fd, len, |_| panic!("published an incomplete event"));
+    assert_eq!(cursor.partial.len(), bytes.len());
+    file.write_all(b"tail\nnext\nabc").unwrap();
+    let (fd, len) = JsonlCursor::open(&path).unwrap();
+    let mut count = 0;
+    cursor.read(fd, len, |line| {
+        match count {
+            0 => {
+                assert_eq!(&line[..bytes.len()], bytes);
+                assert_eq!(&line[bytes.len()..], b"tail");
+            }
+            1 => assert_eq!(line, b"next"),
+            _ => panic!("unexpected line"),
+        }
+        count += 1;
+    });
+    assert_eq!(count, 2);
+    assert_eq!(cursor.partial, b"abc");
+    assert!(cursor.partial.capacity() <= IDLE_LINE_CAPACITY);
+
+    file.write_all(&vec![b'y'; MAX_LINE_BYTES + 1]).unwrap();
+    let (fd, len) = JsonlCursor::open(&path).unwrap();
+    cursor.read(fd, len, |_| panic!("overlong event"));
+    assert!(cursor.discarding && cursor.partial.is_empty());
+    assert!(cursor.partial.capacity() <= IDLE_LINE_CAPACITY);
+    file.write_all(b"skip\nok\n").unwrap();
+    let (fd, len) = JsonlCursor::open(&path).unwrap();
+    cursor.read(fd, len, |line| { assert_eq!(line, b"ok"); count += 1; });
+    assert_eq!(count, 3);
+    drop(file);
+    std::fs::remove_file(path).unwrap();
 }

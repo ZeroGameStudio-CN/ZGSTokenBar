@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::paths::{
-    AppPaths, FileLock, atomic_write_unlocked, sha256_hex, system_time_to_dotnet_ticks,
+    AppPaths, FileLock, atomic_write_with, sha256_hex, system_time_to_dotnet_ticks,
 };
 use crate::rate::{provider_display_name, provider_order};
 use crate::scanner::{collect_recent_jsonl, json_i64, parse_ts};
@@ -17,6 +17,24 @@ use crate::settings::{PROVIDER_AGY, PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GR
 pub const CODEX_INDEX_SCHEMA: i32 = 9;
 pub const CODEX_ACCOUNTING_VERSION: i32 = 2;
 pub const EXTERNAL_LEDGER_SCHEMA: i32 = 2;
+
+// Most files have one model row. Boxed slices discard the spare capacity
+// from incremental JSON decoding before thousands of these lists accumulate.
+fn compact_rows<'de, D, T>(d: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Box<[T]>>::deserialize(d)?.map(Vec::from))
+}
+
+fn write_ledger(path: &Path, data: &impl Serialize) -> std::io::Result<()> {
+    atomic_write_with(path, |file| {
+        let mut writer = BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut writer, data).map_err(std::io::Error::other)?;
+        writer.flush()
+    })
+}
 
 // ═══════════════════════════════════════════════════════════════════════
 // CODEX LEDGER SCHEMA (100% compatible with codex-token-usage-index.json)
@@ -86,7 +104,7 @@ pub struct CodexFileIndex {
     pub accounting_version: i32,
     #[serde(default)]
     pub legacy_lifetime_only: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "compact_rows")]
     pub daily_model_usage: Option<Vec<CodexDailyModelUsage>>,
     #[serde(default)]
     pub baseline_tokens: Option<i64>,
@@ -111,20 +129,25 @@ pub struct CodexFileIndex {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CodexTokenUsageIndex {
+#[serde(rename_all = "camelCase", bound(deserialize = "T: Deserialize<'de>"))]
+pub struct CodexIndex<T> {
     pub schema_version: i32,
     #[serde(default, deserialize_with = "de_null_default")]
     pub files: Vec<CodexFileIndex>,
     #[serde(default, deserialize_with = "de_null_default")]
-    pub conversation_history: Vec<Value>,
+    pub conversation_history: Vec<T>,
     #[serde(default)]
     pub historical_baseline_tokens: Option<i64>,
     #[serde(default)]
     pub historical_baseline_at: Option<DateTime<Utc>>,
 }
 
-impl Default for CodexTokenUsageIndex {
+// Preserve the public, editable representation. A ledger refresh never edits
+// legacy conversation history, so its private copy needs no JSON object tree.
+pub type CodexTokenUsageIndex = CodexIndex<Value>;
+type DiskIndex = CodexIndex<Box<serde_json::value::RawValue>>;
+
+impl<T> Default for CodexIndex<T> {
     fn default() -> Self {
         Self {
             schema_version: CODEX_INDEX_SCHEMA,
@@ -136,9 +159,7 @@ impl Default for CodexTokenUsageIndex {
     }
 }
 
-/// Lean, zero-`flatten` read-only projection of `codex-token-usage-index.json` used when
-/// computing summaries without writing back: skips `conversationHistory` and all spend/cursor
-/// fields, cutting 13 MB JSON peak heap usage by >10x!
+/// A cold start needs only the fields that affect summaries.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CodexSummaryFile {
@@ -169,7 +190,7 @@ struct CodexSummaryFile {
 struct CodexSummaryIndex {
     schema_version: i32,
     #[serde(default, deserialize_with = "de_null_default")]
-    files: Vec<CodexSummaryFile>,
+    files: CodexRollup,
     #[serde(default)]
     historical_baseline_tokens: Option<i64>,
 }
@@ -218,7 +239,7 @@ pub struct ExternalFileEntry {
     pub by_day: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_day_cache: Option<BTreeMap<String, ExternalDayCache>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "compact_rows", skip_serializing_if = "Option::is_none")]
     pub by_day_model: Option<Vec<ExternalDailyModelUsage>>,
 }
 
@@ -348,7 +369,7 @@ impl UnifiedTokenLedger {
             last_ext_sig: None,
             journals: HashMap::new(),
         };
-        ledger.load_snapshot();
+        ledger.reload_summary();
         ledger
     }
 
@@ -356,14 +377,18 @@ impl UnifiedTokenLedger {
         &self.cached_summary
     }
 
-    /// Read existing on-disk ledgers without modifying anything via streaming lean structs,
-    /// then drop immediately so large ledger JSON files NEVER bloat resident RAM.
+    /// Read existing ledgers without modifying them. Fold Codex file entries
+    /// into daily sums while decoding, skipping legacy conversation history.
     pub fn load_snapshot(&mut self) -> UnifiedTokenSummary {
+        self.reload_summary();
+        self.cached_summary.clone()
+    }
+
+    fn reload_summary(&mut self) {
         let codex = self.read_codex_summary();
         let ext = self.read_ext_state();
-        self.cached_summary = build_summary_from(codex.as_ref(), ext.as_ref());
+        self.cached_summary = build_summary_from(codex, ext.as_ref());
         self.last_summary_day = Some(Local::now().date_naive());
-        self.cached_summary.clone()
     }
 
     /// Incrementally refresh both Codex and External (AGY/Claude/Grok) ledgers under cross-process locks,
@@ -372,14 +397,14 @@ impl UnifiedTokenLedger {
         self.refresh_enabled(now, [true; 4])
     }
     pub fn refresh_enabled(&mut self, now: DateTime<Utc>, enabled: [bool; 4]) -> UnifiedTokenSummary {
-        let codex_updated = enabled[0] && self.refresh_codex(now);
-        let ext_updated = enabled[1..].contains(&true) && self.refresh_external(now, enabled);
+        let codex_updated = if enabled[0] { self.refresh_codex(now) } else { None };
+        let ext_updated = if enabled[1..].contains(&true) { self.refresh_external(now, enabled) } else { None };
         let today = Local::now().date_naive();
         let day_changed = self.last_summary_day != Some(today);
-        if codex_updated || ext_updated || day_changed || self.cached_summary.all_time_total == 0 {
-            let codex = self.read_codex_summary();
-            let ext = self.read_ext_state();
-            self.cached_summary = build_summary_from(codex.as_ref(), ext.as_ref());
+        if codex_updated.is_some() || ext_updated.is_some() || day_changed || self.cached_summary.all_time_total == 0 {
+            let codex = codex_updated.or_else(|| self.read_codex_summary());
+            let ext = ext_updated.or_else(|| self.read_ext_state());
+            self.cached_summary = build_summary_from(codex, ext.as_ref());
             self.last_summary_day = Some(today);
         }
         self.cached_summary.clone()
@@ -410,17 +435,17 @@ impl UnifiedTokenLedger {
         }
     }
 
-    fn read_codex_index(&mut self) -> Option<CodexTokenUsageIndex> {
+    fn read_codex_index(&mut self) -> Option<DiskIndex> {
         if self.codex_write_protected {
             return None;
         }
         let p = self.paths.codex_ledger_path();
         if !p.exists() {
-            return Some(CodexTokenUsageIndex::default());
+            return Some(DiskIndex::default());
         }
         match File::open(&p)
             .ok()
-            .and_then(|f| serde_json::from_reader::<_, CodexTokenUsageIndex>(BufReader::with_capacity(64 * 1024, f)).ok())
+            .and_then(|f| serde_json::from_reader::<_, DiskIndex>(BufReader::with_capacity(64 * 1024, f)).ok())
         {
             Some(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
                 Some(idx)
@@ -452,9 +477,9 @@ impl UnifiedTokenLedger {
         }
     }
 
-    fn refresh_codex(&mut self, now: DateTime<Utc>) -> bool {
+    fn refresh_codex(&mut self, now: DateTime<Utc>) -> Option<CodexSummaryIndex> {
         if self.codex_write_protected {
-            return false;
+            return None;
         }
         // Scan Codex sessions & archived_sessions (90d active window; unchanged files skip in O(1))
         // using exact original-case filename SHA-256 (100% compatible with legacy .NET `SessionFileKey`).
@@ -485,101 +510,114 @@ impl UnifiedTokenLedger {
         }
         let sig = (total_len, stamp);
         if self.last_codex_sig == Some(sig) {
-            return false;
+            return None;
         }
 
         let ledger_path = self.paths.codex_ledger_path();
         let Ok(_lock) = FileLock::acquire(&ledger_path, std::time::Duration::from_secs(3)) else {
-            return false;
+            return None;
         };
-        let mut index = match self.read_codex_index() {
-            Some(i) => i,
-            None => return false,
-        };
+        let mut index = self.read_codex_index()?;
 
-        let mut by_key: HashMap<String, CodexFileIndex> = index
-            .files
-            .drain(..)
-            .map(|f| (f.key.clone(), f))
-            .collect();
+        // Keep each file record in its original vector. Index only the slot
+        // number instead of copying large records through another hash table.
+        let files = &mut index.files;
+        let mut by_key = HashMap::with_capacity(files.len());
+        for pos in (0..files.len()).rev() {
+            let key = files[pos].key.clone();
+            if by_key.contains_key(&key) {
+                // Legacy duplicate keys use their last entry, as before.
+                files.swap_remove(pos);
+                if let Some(moved) = files.get(pos) {
+                    by_key.insert(moved.key.clone(), pos);
+                }
+            } else {
+                by_key.insert(key, pos);
+            }
+        }
 
         // Map session UUID -> largest file path for fork-deduplication parent lookups.
-        let mut session_paths: HashMap<String, (PathBuf, u64)> = HashMap::new();
+        let mut session_paths: HashMap<String, (&Path, u64)> = HashMap::new();
         for (name, path, _, len) in discovered.values() {
             if let Some(sid) = session_id_from_filename(name) {
                 let sid_l = sid.to_ascii_lowercase();
                 if session_paths.get(&sid_l).is_none_or(|(_, pl)| *len > *pl) {
-                    session_paths.insert(sid_l, (path.clone(), *len));
+                    session_paths.insert(sid_l, (path, *len));
                 }
             }
         }
 
         let mut changed = false;
         let baseline_cutoff = index.historical_baseline_at;
-        for (key, (name, path, mtime, len)) in discovered {
+        for (key, (name, path, mtime, len)) in &discovered {
             // Reconcile any accidental lowercase-hashed duplicate from earlier build.
-            let lower_key = sha256_hex(name.to_ascii_lowercase().as_bytes());
-            if lower_key != key {
-                if let Some(dup) = by_key.get(&lower_key) {
-                    let is_rust_dup = dup.spend_accounting_version.is_none();
-                    if is_rust_dup {
-                        let removed = by_key.remove(&lower_key).unwrap();
-                        if !by_key.contains_key(&key) {
-                            let mut rekeyed = removed;
-                            rekeyed.key = key.clone();
-                            by_key.insert(key.clone(), rekeyed);
+            if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                let lower_key = sha256_hex(name.to_ascii_lowercase().as_bytes());
+                if let Some(&pos) = by_key.get(&lower_key) {
+                    if files[pos].spend_accounting_version.is_none() {
+                        by_key.remove(&lower_key);
+                        if by_key.contains_key(key) {
+                            files.swap_remove(pos);
+                            if let Some(moved) = files.get(pos) {
+                                by_key.insert(moved.key.clone(), pos);
+                            }
+                        } else {
+                            files[pos].key.clone_from(key);
+                            by_key.insert(key.clone(), pos);
                         }
                         changed = true;
                     }
                 }
             }
 
-            let ticks = system_time_to_dotnet_ticks(mtime);
-            if let Some(prev) = by_key.get(&key) {
+            let ticks = system_time_to_dotnet_ticks(*mtime);
+            let slot = by_key.get(key).copied();
+            let previous = slot.map(|i| &files[i]);
+            if let Some(prev) = previous {
                 if prev.accounting_version == CODEX_ACCOUNTING_VERSION
                     && prev.has_token_data
-                    && (prev.length > len as i64
-                        || (prev.length == len as i64 && prev.last_write_time_utc_ticks == ticks))
+                    && (prev.length > *len as i64
+                        || (prev.length == *len as i64 && prev.last_write_time_utc_ticks == ticks))
                     && (baseline_cutoff.is_none() || prev.baseline_tokens.is_some())
                 {
                     continue;
                 }
             }
             if let Some(updated) = scan_codex_file_totals(
-                &key,
-                &path,
-                len as i64,
+                key,
+                path,
+                *len as i64,
                 ticks,
-                by_key.get(&key),
+                previous,
                 baseline_cutoff,
                 &session_paths,
             ) {
-                by_key.insert(key, updated);
+                if let Some(i) = slot {
+                    files[i] = updated;
+                } else {
+                    by_key.insert(key.clone(), files.len());
+                    files.push(updated);
+                }
                 changed = true;
             }
         }
-
-        let mut files: Vec<CodexFileIndex> = by_key.into_values().collect();
-        files.sort_by(|a, b| a.key.cmp(&b.key));
-        index.files = files;
-
-        let mut save_ok = true;
+        drop(by_key);
+        drop(session_paths);
+        drop(discovered);
         if changed {
-            if let Ok(bytes) = serde_json::to_vec(&index) {
-                save_ok = atomic_write_unlocked(&ledger_path, &bytes).is_ok();
-            } else {
-                save_ok = false;
-            }
+            files.sort_unstable_by(|a, b| a.key.cmp(&b.key));
         }
+        let save_ok = !changed || write_ledger(&ledger_path, &index).is_ok();
         if save_ok {
             self.last_codex_sig = Some(sig);
         }
-        changed && save_ok
+        drop(_lock);
+        (changed && save_ok).then(|| CodexSummaryIndex::from(index))
     }
 
-    fn refresh_external(&mut self, now: DateTime<Utc>, enabled: [bool; 4]) -> bool {
+    fn refresh_external(&mut self, now: DateTime<Utc>, enabled: [bool; 4]) -> Option<ExternalProviderLedgerState> {
         if self.ext_write_protected {
-            return false;
+            return None;
         }
         let cutoff = now - Duration::days(90);
         let mut agy_files = Vec::new();
@@ -633,17 +671,14 @@ impl UnifiedTokenLedger {
         }
         let sig = (total_len, stamp);
         if self.last_ext_sig == Some(sig) {
-            return false;
+            return None;
         }
 
         let ledger_path = self.paths.external_ledger_path();
         let Ok(_lock) = FileLock::acquire(&ledger_path, std::time::Duration::from_secs(3)) else {
-            return false;
+            return None;
         };
-        let mut state = match self.read_ext_state() {
-            Some(s) => s,
-            None => return false,
-        };
+        let mut state = self.read_ext_state()?;
         let mut changed = false;
 
         for (provider, (p, len, ticks)) in agy_files
@@ -729,16 +764,12 @@ impl UnifiedTokenLedger {
         let mut save_ok = true;
         if changed {
             state.updated_at = now;
-            if let Ok(bytes) = serde_json::to_vec(&state) {
-                save_ok = atomic_write_unlocked(&ledger_path, &bytes).is_ok();
-            } else {
-                save_ok = false;
-            }
+            save_ok = write_ledger(&ledger_path, &state).is_ok();
         }
         if save_ok {
             self.last_ext_sig = Some(sig);
         }
-        changed && save_ok
+        (changed && save_ok).then_some(state)
     }
 }
 
@@ -809,13 +840,124 @@ impl CostAccum {
     }
 }
 
+/// Summarize rows as they are decoded. A second full session vector would live
+/// alongside the external ledger even when the UI needs only daily totals.
+#[derive(Debug, Default)]
+struct CodexRollup {
+    all: i64,
+    since_baseline: i64,
+    dated: i64,
+    cache: ExternalDayCache,
+    cost: CostAccum,
+    days: BTreeMap<NaiveDate, i64>,
+    day_cache: BTreeMap<NaiveDate, ExternalDayCache>,
+    day_cost: BTreeMap<NaiveDate, CostAccum>,
+}
+
+impl CodexRollup {
+    fn record(&mut self, f: CodexSummaryFile, today: NaiveDate) {
+        if !f.has_token_data {
+            return;
+        }
+        if let Some(base) = f.baseline_tokens {
+            self.since_baseline = self.since_baseline.saturating_add(f.total_tokens.saturating_sub(base).max(0));
+        }
+        if f.accounting_version != CODEX_ACCOUNTING_VERSION {
+            if f.legacy_lifetime_only == Some(true) {
+                self.all = self.all.saturating_add(f.total_tokens);
+            }
+            return;
+        }
+        self.all = self.all.saturating_add(f.total_tokens);
+        if let (Some(input), Some(read)) = (f.input_tokens, f.cached_input_tokens) {
+            self.cache.input = self.cache.input.saturating_add(input);
+            self.cache.cached_read = self.cache.cached_read.saturating_add(read);
+        }
+        if let Some(daily) = f.daily_model_usage {
+            for row in daily {
+                self.cache.cache_write = self.cache.cache_write.saturating_add(row.cache_write_input_tokens);
+                let Ok(day) = NaiveDate::parse_from_str(&row.local_date, "%Y-%m-%d") else { continue };
+                if row.input_tokens > 0 {
+                    let cache = self.day_cache.entry(day).or_default();
+                    cache.input = cache.input.saturating_add(row.input_tokens);
+                    cache.cached_read = cache.cached_read.saturating_add(row.cached_input_tokens);
+                    cache.cache_write = cache.cache_write.saturating_add(row.cache_write_input_tokens);
+                }
+                let tokens = row.input_tokens.saturating_add(row.output_tokens).saturating_add(row.unattributed_tokens);
+                if tokens > 0 {
+                    self.record_day(day, tokens, estimate_codex_model_usd(&row));
+                }
+            }
+        } else if f.latest_day_tokens > 0
+            && f.latest_local_date.as_deref().and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) == Some(today)
+        {
+            self.record_day(today, f.latest_day_tokens, None);
+        }
+    }
+
+    fn record_day(&mut self, day: NaiveDate, tokens: i64, price: Option<f64>) {
+        self.dated = self.dated.saturating_add(tokens);
+        let total = self.days.entry(day).or_default();
+        *total = total.saturating_add(tokens);
+        for cost in [&mut self.cost, self.day_cost.entry(day).or_default()] {
+            match price {
+                Some(usd) => cost.add_priced(usd, tokens),
+                None => cost.add_unpriced(tokens),
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CodexRollup {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Rows;
+        impl<'de> serde::de::Visitor<'de> for Rows {
+            type Value = CodexRollup;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("Codex file entries")
+            }
+            fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                let today = Local::now().date_naive();
+                let mut totals = CodexRollup::default();
+                while let Some(row) = seq.next_element::<CodexSummaryFile>()? {
+                    totals.record(row, today);
+                }
+                Ok(totals)
+            }
+        }
+        deserializer.deserialize_seq(Rows)
+    }
+}
+
+impl From<DiskIndex> for CodexSummaryIndex {
+    fn from(index: DiskIndex) -> Self {
+        let today = Local::now().date_naive();
+        let mut files = CodexRollup::default();
+        drop(index.conversation_history);
+        for row in index.files {
+            files.record(CodexSummaryFile {
+                has_token_data: row.has_token_data,
+                total_tokens: row.total_tokens,
+                latest_local_date: row.latest_local_date,
+                latest_day_tokens: row.latest_day_tokens,
+                input_tokens: row.input_tokens,
+                cached_input_tokens: row.cached_input_tokens,
+                accounting_version: row.accounting_version,
+                legacy_lifetime_only: row.legacy_lifetime_only,
+                daily_model_usage: row.daily_model_usage,
+                baseline_tokens: row.baseline_tokens,
+            }, today);
+        }
+        Self { schema_version: index.schema_version, historical_baseline_tokens: index.historical_baseline_tokens, files }
+    }
+}
+
 fn build_summary_from(
-    codex_index: Option<&CodexSummaryIndex>,
+    codex_index: Option<CodexSummaryIndex>,
     ext_state: Option<&ExternalProviderLedgerState>,
 ) -> UnifiedTokenSummary {
     let today = Local::now().date_naive();
     let yesterday = today - Duration::days(1);
-    let today_str = today.format("%Y-%m-%d").to_string();
     let week_start = today - Duration::days(6);
     let month_start = today - Duration::days(29);
     let heat_start = today - Duration::days(83);
@@ -829,123 +971,28 @@ fn build_summary_from(
     let mut by_prov_all_cache: HashMap<String, ExternalDayCache> = HashMap::new();
     let mut by_prov_all_cost: HashMap<String, CostAccum> = HashMap::new();
 
-    // 1) Codex total (100% matching CodexTokenUsageReader.BuildSummary!)
-    let mut codex_total = 0i64;
+    let mut codex_total = 0;
     if let Some(idx) = codex_index {
-        let mut sum_files = 0i64;
-        let mut sum_baseline_delta = 0i64;
-        let mut codex_in = 0i64;
-        let mut codex_cached = 0i64;
-        let mut codex_cache_write = 0i64;
-        let mut codex_dated_tokens = 0i64;
-        for f in &idx.files {
-            if !f.has_token_data {
-                continue;
-            }
-            if let Some(base) = f.baseline_tokens {
-                sum_baseline_delta =
-                    sum_baseline_delta.saturating_add((f.total_tokens - base).max(0));
-            }
-            if f.accounting_version != CODEX_ACCOUNTING_VERSION {
-                if f.legacy_lifetime_only == Some(true) {
-                    sum_files = sum_files.saturating_add(f.total_tokens);
-                }
-                continue;
-            }
-            sum_files = sum_files.saturating_add(f.total_tokens);
-            if let (Some(inp), Some(cac)) = (f.input_tokens, f.cached_input_tokens) {
-                codex_in = codex_in.saturating_add(inp);
-                codex_cached = codex_cached.saturating_add(cac);
-            }
-            if let Some(daily) = &f.daily_model_usage {
-                for d in daily {
-                    codex_cache_write = codex_cache_write.saturating_add(d.cache_write_input_tokens);
-                    if let Ok(nd) = NaiveDate::parse_from_str(&d.local_date, "%Y-%m-%d") {
-                        let tok = d
-                            .input_tokens
-                            .saturating_add(d.output_tokens)
-                            .saturating_add(d.unattributed_tokens);
-                        if tok > 0 {
-                            codex_dated_tokens = codex_dated_tokens.saturating_add(tok);
-                            *by_prov_day
-                                .entry(PROVIDER_CODEX.into())
-                                .or_default()
-                                .entry(nd)
-                                .or_default() += tok;
-                        }
-                        if d.input_tokens > 0 {
-                            let c = by_prov_day_cache
-                                .entry(PROVIDER_CODEX.into())
-                                .or_default()
-                                .entry(nd)
-                                .or_default();
-                            c.input = c.input.saturating_add(d.input_tokens);
-                            c.cached_read = c.cached_read.saturating_add(d.cached_input_tokens);
-                            c.cache_write =
-                                c.cache_write.saturating_add(d.cache_write_input_tokens);
-                        }
-                        if tok > 0 {
-                            let dc = by_prov_day_cost
-                                .entry(PROVIDER_CODEX.into())
-                                .or_default()
-                                .entry(nd)
-                                .or_default();
-                            let ac = by_prov_all_cost.entry(PROVIDER_CODEX.into()).or_default();
-                            match estimate_codex_model_usd(d) {
-                                Some(cost) => {
-                                    dc.add_priced(cost, tok);
-                                    ac.add_priced(cost, tok);
-                                }
-                                None => {
-                                    dc.add_unpriced(tok);
-                                    ac.add_unpriced(tok);
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if f.latest_local_date.as_deref() == Some(today_str.as_str())
-                && f.latest_day_tokens > 0
-            {
-                codex_dated_tokens = codex_dated_tokens.saturating_add(f.latest_day_tokens);
-                *by_prov_day
-                    .entry(PROVIDER_CODEX.into())
-                    .or_default()
-                    .entry(today)
-                    .or_default() += f.latest_day_tokens;
-                by_prov_day_cost
-                    .entry(PROVIDER_CODEX.into())
-                    .or_default()
-                    .entry(today)
-                    .or_default()
-                    .add_unpriced(f.latest_day_tokens);
-                by_prov_all_cost
-                    .entry(PROVIDER_CODEX.into())
-                    .or_default()
-                    .add_unpriced(f.latest_day_tokens);
-            }
-        }
+        let totals = idx.files;
         codex_total = match idx.historical_baseline_tokens {
-            Some(base) => base.saturating_add(sum_baseline_delta),
-            None => sum_files,
+            Some(base) => base.saturating_add(totals.since_baseline),
+            None => totals.all,
         };
+        if !totals.days.is_empty() {
+            by_prov_day.insert(PROVIDER_CODEX.into(), totals.days);
+        }
+        if !totals.day_cache.is_empty() {
+            by_prov_day_cache.insert(PROVIDER_CODEX.into(), totals.day_cache);
+        }
+        if !totals.day_cost.is_empty() {
+            by_prov_day_cost.insert(PROVIDER_CODEX.into(), totals.day_cost);
+        }
         if codex_total > 0 {
             by_prov_all.insert(PROVIDER_CODEX.into(), codex_total);
-            by_prov_all_cache.insert(
-                PROVIDER_CODEX.into(),
-                ExternalDayCache {
-                    input: codex_in,
-                    cached_read: codex_cached,
-                    cache_write: codex_cache_write,
-                },
-            );
-            let undated_extra = codex_total.saturating_sub(codex_dated_tokens);
-            if undated_extra > 0 {
-                by_prov_all_cost
-                    .entry(PROVIDER_CODEX.into())
-                    .or_default()
-                    .add_unpriced(undated_extra);
-            }
+            by_prov_all_cache.insert(PROVIDER_CODEX.into(), totals.cache);
+            let mut cost = totals.cost;
+            cost.add_unpriced(codex_total.saturating_sub(totals.dated));
+            by_prov_all_cost.insert(PROVIDER_CODEX.into(), cost);
         }
     }
 
@@ -1552,7 +1599,7 @@ fn scan_codex_file_totals(
     ticks: i64,
     previous: Option<&CodexFileIndex>,
     historical_baseline_at: Option<DateTime<Utc>>,
-    session_paths: &HashMap<String, (PathBuf, u64)>,
+    session_paths: &HashMap<String, (&Path, u64)>,
 ) -> Option<CodexFileIndex> {
     // One accounting path for cold reads and every appended event. Resume only at
     // a complete line with an authoritative cumulative counter, never in a replay.
@@ -2222,28 +2269,32 @@ mod tests {
         let codex = CodexSummaryIndex {
             schema_version: CODEX_INDEX_SCHEMA,
             historical_baseline_tokens: None,
-            files: vec![CodexSummaryFile {
-                has_token_data: true,
-                total_tokens: 1_100_000,
-                latest_local_date: Some(today_str.clone()),
-                latest_day_tokens: 1_100_000,
-                input_tokens: Some(1_000_000),
-                cached_input_tokens: Some(500_000),
-                accounting_version: CODEX_ACCOUNTING_VERSION,
-                legacy_lifetime_only: None,
-                baseline_tokens: None,
-                daily_model_usage: Some(vec![CodexDailyModelUsage {
-                    local_date: today_str.clone(),
-                    model: Some("gpt-6.3-astra".into()),
-                    pricing_tier: "standard".into(),
-                    is_long_context: false,
-                    input_tokens: 1_000_000,
-                    cached_input_tokens: 500_000,
-                    output_tokens: 100_000,
-                    unattributed_tokens: 0,
-                    cache_write_input_tokens: 0,
-                }]),
-            }],
+            files: {
+                let mut files = CodexRollup::default();
+                files.record(CodexSummaryFile {
+                    has_token_data: true,
+                    total_tokens: 1_100_000,
+                    latest_local_date: Some(today_str.clone()),
+                    latest_day_tokens: 1_100_000,
+                    input_tokens: Some(1_000_000),
+                    cached_input_tokens: Some(500_000),
+                    accounting_version: CODEX_ACCOUNTING_VERSION,
+                    legacy_lifetime_only: None,
+                    baseline_tokens: None,
+                    daily_model_usage: Some(vec![CodexDailyModelUsage {
+                        local_date: today_str.clone(),
+                        model: Some("gpt-6.3-astra".into()),
+                        pricing_tier: "standard".into(),
+                        is_long_context: false,
+                        input_tokens: 1_000_000,
+                        cached_input_tokens: 500_000,
+                        output_tokens: 100_000,
+                        unattributed_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    }]),
+                }, Local::now().date_naive());
+                files
+            },
         };
         let mut ext = ExternalProviderLedgerState::default();
         ext.files.insert(
@@ -2298,7 +2349,7 @@ mod tests {
             },
         );
 
-        let sum = build_summary_from(Some(&codex), Some(&ext));
+        let sum = build_summary_from(Some(codex), Some(&ext));
         let grand = sum.period_totals.get("today").unwrap();
         let rows = sum.periods.get("today").unwrap();
         assert_eq!(grand.tokens, 2_700_000);

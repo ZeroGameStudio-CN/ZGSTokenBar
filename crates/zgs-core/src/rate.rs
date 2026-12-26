@@ -210,9 +210,9 @@ pub fn provider_order(id: &str) -> u8 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum SampleDedupKey {
-    Keyed(String, String, String),
-    ByEnd(String, String, i64),
+enum SampleDedupKey<'a> {
+    Keyed(&'a str, &'a str, &'a str),
+    ByEnd(&'a str, &'a str, i64),
 }
 
 struct InFlightInterval {
@@ -300,11 +300,13 @@ pub fn compute_live_rate(
     raw_sessions: &[LiveSessionState],
     now: DateTime<Utc>,
 ) -> LiveOutputRate {
-    compute_rate_with_history(raw_samples, raw_sessions, &[], now)
+    let oldest = now - Duration::minutes(SAMPLE_RETAIN_MINUTES);
+    let samples = raw_samples.iter().filter(|s| s.end >= oldest).cloned().collect();
+    compute_rate_with_history(samples, raw_sessions, &[], now)
 }
 
 pub(crate) fn compute_rate_with_history(
-    raw_samples: &[ResponseSample],
+    mut samples: Vec<ResponseSample>,
     raw_sessions: &[LiveSessionState],
     folded: &[FoldedContribution],
     now: DateTime<Utc>,
@@ -314,56 +316,53 @@ pub(crate) fn compute_rate_with_history(
     let spark_cutoff = now - Duration::seconds(SAMPLE_HORIZON_SECS);
     let retain_cutoff = now - Duration::minutes(SAMPLE_RETAIN_MINUTES);
 
-    // Deduplicate valid samples by stable `sample_key` when provided, otherwise by (provider, session, end_ms).
-    // Preserve input sequence index so same-ms tie-breaking is deterministic (later sample wins).
-    let mut dedup: BTreeMap<SampleDedupKey, (usize, ResponseSample)> = BTreeMap::new();
-    for (seq, s) in raw_samples.iter().enumerate() {
+    // The scanner hands over its scratch vector. Normalize in place and keep
+    // only indices in the dedup table, preserving the input order on ties.
+    samples.retain_mut(|s| {
         if s.end < retain_cutoff {
-            continue;
+            return false;
         }
-        let Some((eff_start, end)) = normalize_sample_window(s.start, s.end, s.output_tokens, now) else {
-            continue;
+        let Some((start, end)) = normalize_sample_window(s.start, s.end, s.output_tokens, now) else {
+            return false;
         };
-        let mut norm = s.clone();
-        norm.start = eff_start;
-        norm.end = end;
-        let dkey = match norm.sample_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
-            Some(k) => SampleDedupKey::Keyed(norm.provider_id.clone(), norm.session_id.clone(), k.to_string()),
-            None => {
-                SampleDedupKey::ByEnd(norm.provider_id.clone(), norm.session_id.clone(), end.timestamp_millis())
-            }
+        s.start = start;
+        s.end = end;
+        true
+    });
+    let mut keep = vec![true; samples.len()];
+    let mut winners = BTreeMap::<SampleDedupKey<'_>, usize>::new();
+    for (i, s) in samples.iter().enumerate() {
+        let key = match s.sample_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            Some(k) => SampleDedupKey::Keyed(&s.provider_id, &s.session_id, k),
+            None => SampleDedupKey::ByEnd(&s.provider_id, &s.session_id, s.end.timestamp_millis()),
         };
-        match dedup.get_mut(&dkey) {
-            Some((prev_seq, prev)) => {
-                // Keep the freshest/richest update for a keyed sample (e.g., Claude multi-block or AGY resolution).
-                let better =
-                    norm.end > prev.end || (norm.end == prev.end && norm.output_tokens >= prev.output_tokens);
-                if better {
-                    *prev_seq = seq;
-                    *prev = norm;
-                }
-            }
-            None => {
-                dedup.insert(dkey, (seq, norm));
+        let index = winners.entry(key).or_insert(i);
+        if *index != i {
+            let prior = &samples[*index];
+            if (s.end, s.output_tokens) >= (prior.end, prior.output_tokens) {
+                keep[*index] = false;
+                *index = i;
+            } else {
+                keep[i] = false;
             }
         }
     }
-    let mut seq_samples: Vec<(usize, ResponseSample)> = dedup.into_values().collect();
-    seq_samples.sort_by_key(|(seq, _)| *seq);
-    let samples: Vec<ResponseSample> = seq_samples.into_iter().map(|(_, s)| s).collect();
+    drop(winners);
+    let mut flags = keep.into_iter();
+    samples.retain(|_| flags.next().unwrap());
     // Only confirmed pure-LLM duration samples feed reference speed estimation.
     let mut samples_desc: Vec<&ResponseSample> =
         samples.iter().filter(|s| s.output_tokens > 0 && s.is_pure_llm_duration).collect();
     samples_desc.sort_by(|a, b| b.end.cmp(&a.end));
 
     // Deduplicate sessions by (provider, session_id), keeping freshest activity.
-    let mut sess_map: HashMap<(String, String), LiveSessionState> = HashMap::new();
+    let mut sess_map: HashMap<(&str, &str), &LiveSessionState> = HashMap::new();
     for s in raw_sessions {
-        let key = (s.provider_id.clone(), s.session_id.clone());
+        let key = (s.provider_id.as_str(), s.session_id.as_str());
         match sess_map.get(&key) {
             Some(prev) if prev.last_activity >= s.last_activity => {}
             _ => {
-                sess_map.insert(key, s.clone());
+                sess_map.insert(key, s);
             }
         }
     }
@@ -392,12 +391,12 @@ pub(crate) fn compute_rate_with_history(
     }
 
     // Per-session confirmed sliding-window contribution & latest pure-LLM response speed.
-    struct SessionAcc {
+    struct SessionAcc<'a> {
         confirmed_tok_s: f64,
-        latest_sample: Option<ResponseSample>,
+        latest_sample: Option<&'a ResponseSample>,
         latest_end: Option<DateTime<Utc>>,
     }
-    let mut per_session: HashMap<(String, String), SessionAcc> = HashMap::new();
+    let mut per_session: HashMap<(&str, &str), SessionAcc<'_>> = HashMap::new();
     let mut latest_response_at: Option<DateTime<Utc>> = None;
 
     for sample in &samples {
@@ -410,7 +409,7 @@ pub(crate) fn compute_rate_with_history(
             0.0
         };
 
-        let key = (sample.provider_id.clone(), sample.session_id.clone());
+        let key = (sample.provider_id.as_str(), sample.session_id.as_str());
         let acc = per_session.entry(key).or_insert_with(|| SessionAcc {
             confirmed_tok_s: 0.0,
             latest_sample: None,
@@ -427,18 +426,18 @@ pub(crate) fn compute_rate_with_history(
             && sample.is_pure_llm_duration
             && acc.latest_sample.as_ref().is_none_or(|prev| sample.end >= prev.end)
         {
-            acc.latest_sample = Some(sample.clone());
+            acc.latest_sample = Some(sample);
         }
     }
 
     for old in folded {
-        if let Some(acc) = per_session.get_mut(&(old.provider.clone(), old.session.clone())) {
+        if let Some(acc) = per_session.get_mut(&(old.provider.as_str(), old.session.as_str())) {
             acc.confirmed_tok_s += old.points[SPARKLINE_SECONDS - 1];
         }
     }
 
     // Build session views for every session with window activity, recent response, or active phase.
-    let mut all_keys: Vec<(String, String)> = per_session.keys().chain(sess_map.keys()).cloned().collect();
+    let mut all_keys: Vec<_> = per_session.keys().chain(sess_map.keys()).copied().collect();
     all_keys.sort();
     all_keys.dedup();
 
@@ -453,7 +452,7 @@ pub(crate) fn compute_rate_with_history(
         let acc = per_session.get(&key);
         let live = sess_map.get(&key);
         let confirmed_tok_s = acc.map(|a| a.confirmed_tok_s).unwrap_or(0.0);
-        let latest = acc.and_then(|a| a.latest_sample.as_ref());
+        let latest = acc.and_then(|a| a.latest_sample);
         let active_live =
             live.filter(|s| s.last_activity >= phase_cutoff && s.last_activity <= now + Duration::seconds(5));
         let phase = active_live.map(|s| s.phase.clone()).unwrap_or_else(|| "idle".to_string());
@@ -474,7 +473,7 @@ pub(crate) fn compute_rate_with_history(
             };
             if est_start < now {
                 let model = s.model.as_deref().or_else(|| latest.and_then(|ls| ls.model.as_deref()));
-                if let Some(ref_spd) = estimate_reference_speed(&key.0, &key.1, model, &samples_desc, now) {
+                if let Some(ref_spd) = estimate_reference_speed(key.0, key.1, model, &samples_desc, now) {
                     let silence = (now - s.last_activity).num_milliseconds() as f64 / 1000.0;
                     let confidence = in_flight_confidence(silence);
                     if confidence > 0.0 {
@@ -484,7 +483,7 @@ pub(crate) fn compute_rate_with_history(
                         }
                     }
                     in_flight_intervals.push(InFlightInterval {
-                        provider_id: key.0.clone(),
+                        provider_id: key.0.to_owned(),
                         start: est_start,
                         last_activity: s.last_activity,
                         ref_speed: ref_spd,
@@ -496,15 +495,15 @@ pub(crate) fn compute_rate_with_history(
         let window_tok_s = confirmed_tok_s + estimated_tok_s;
 
         if confirmed_tok_s > 0.0 {
-            *provider_confirmed.entry(key.0.clone()).or_default() += confirmed_tok_s;
+            *provider_confirmed.entry(key.0.to_owned()).or_default() += confirmed_tok_s;
         }
         if estimated_tok_s > 0.0 {
-            *provider_estimated.entry(key.0.clone()).or_default() += estimated_tok_s;
+            *provider_estimated.entry(key.0.to_owned()).or_default() += estimated_tok_s;
         }
         if let Some(ls) = latest {
             if ls.end >= window_start {
                 provider_latest_at
-                    .entry(key.0.clone())
+                    .entry(key.0.to_owned())
                     .and_modify(|t| {
                         if ls.end > *t {
                             *t = ls.end;
@@ -514,7 +513,7 @@ pub(crate) fn compute_rate_with_history(
             }
             let spd = ls.avg_tok_per_sec();
             provider_latest_speed
-                .entry(key.0.clone())
+                .entry(key.0.to_owned())
                 .and_modify(|cur| {
                     if ls.end > cur.0 {
                         *cur = (ls.end, spd);
@@ -525,8 +524,8 @@ pub(crate) fn compute_rate_with_history(
 
         if window_tok_s > 0.0 || phase != "idle" || latest.is_some() {
             sessions_out.push(SessionRateView {
-                provider_id: key.0,
-                session_id: key.1,
+                provider_id: key.0.to_owned(),
+                session_id: key.1.to_owned(),
                 turn_id: live
                     .and_then(|s| s.turn_id.clone())
                     .or_else(|| latest.and_then(|s| s.turn_id.clone())),

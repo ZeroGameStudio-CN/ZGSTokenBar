@@ -268,6 +268,12 @@ pub fn atomic_write_locked(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Atomically write bytes to `path` assuming caller already holds lock (or single writer).
 pub fn atomic_write_unlocked(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write_with(path, |file| file.write_all(bytes))
+}
+
+/// The caller owns the lock. Stream large ledgers straight to the temporary
+/// file, and publish only after the writer and disk sync have both succeeded.
+pub(crate) fn atomic_write_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -277,19 +283,14 @@ pub fn atomic_write_unlocked(path: &Path, bytes: &[u8]) -> io::Result<()> {
         uuid::Uuid::new_v4().simple()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    if let Err(err) = replace_file(&tmp_path, path) {
+    let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp_path)?;
+    let written = write(&mut f).and_then(|()| f.sync_all());
+    drop(f);
+    let result = written.and_then(|()| replace_file(&tmp_path, path));
+    if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
     }
-    Ok(())
+    result
 }
 
 fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
@@ -352,4 +353,26 @@ pub fn codex_account_selector(account_id: &str) -> String {
 pub fn stable_card_key(seed: &str) -> String {
     let h = sha256_hex(seed.as_bytes());
     format!("codex.{}", &h[..10])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_stream_never_publishes_a_partial_file() {
+        let root = std::env::temp_dir().join(format!("zgs-atomic-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("ledger.json");
+        fs::write(&path, b"original").unwrap();
+        let result = atomic_write_with(&path, |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("fixture"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 }

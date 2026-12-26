@@ -17,6 +17,9 @@ use crate::settings::{PROVIDER_AGY, PROVIDER_CLAUDE, PROVIDER_CODEX, PROVIDER_GR
 
 const MAX_SESSIONS_PER_PROVIDER: usize = 24;
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+// Reuse scratch across lines in a poll, but don't let a single tool result set
+// the lifetime allocation of every session. Incomplete lines keep their bytes.
+const IDLE_LINE_CAPACITY: usize = 8 * 1024;
 const BOOTSTRAP_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB bootstrap tail for cold files
 const REFERENCE_SAMPLES: usize = 64;
 const MAX_TURN_ACTIVE_CALL_KEYS: usize = 256;
@@ -87,6 +90,13 @@ impl JsonlCursor {
                 }
             }
         }
+        if self.discarding {
+            self.partial = Vec::new();
+        } else if self.partial.capacity() > IDLE_LINE_CAPACITY && self.partial.len() <= IDLE_LINE_CAPACITY {
+            // The final chunk can contain a whole large event followed by
+            // the prefix of the next one. Keep that prefix, not the old slab.
+            self.partial.shrink_to_fit();
+        }
         self.offset - initial
     }
 }
@@ -133,11 +143,13 @@ struct TurnLlmTracker {
 
 impl TurnLlmTracker {
     fn reset(&mut self) {
+        // Folded receipts can be much larger than the next turn. Reuse the
+        // small active containers for ordinary turns, release the overflow.
         self.active_calls.clear();
         self.active_order.clear();
         self.folded.clear();
-        self.folded_receipts.clear();
-        self.folded_receipt_order.clear();
+        self.folded_receipts = HashMap::new();
+        self.folded_receipt_order = VecDeque::new();
         self.unkeyed_seq = 0;
     }
 
@@ -500,7 +512,7 @@ impl UnifiedConversationScanner {
         if enabled[3] {
             self.scan_grok(paths, now, &mut turns, &mut samples, &mut live_sessions);
         }
-        let mut live_rate = compute_rate_with_history(&samples.samples, &live_sessions, &samples.folded, now);
+        let mut live_rate = compute_rate_with_history(samples.samples, &live_sessions, &samples.folded, now);
 
         // Keep reported `latest_response_at` monotonic within the active 30s window even across
         // intermediate empty-window ticks (retain high-water mark until it actually ages out).
