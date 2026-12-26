@@ -33,7 +33,7 @@ use zgs_core::settings::{
 use zgs_core::sysmetrics::{SystemMetricsSampler, SystemMetricsSnapshot};
 use zgs_core::updates::{ReleaseUpdateInfo, check_latest_release};
 
-use crate::dock::{DockHitZone, DockLayout};
+use crate::dock::{DockHitZone, DockLayout, PreviewCard, PreviewRenderer, PreviewState, PreviewTarget};
 
 pub const WM_STATE_UPDATED: u32 = WM_APP + 1;
 pub const WM_UI_COMMAND: u32 = WM_APP + 2;
@@ -115,6 +115,7 @@ pub struct WindowRuntimeSnapshot {
     pub last_embed_failure: Option<String>,
     pub remote_session: bool,
     pub panel_visible: bool,
+    pub preview_visible: bool,
     pub panel_view: String,
     pub block_bounds: Vec<(String, UiBounds)>,
 }
@@ -220,6 +221,7 @@ pub struct SharedAppState {
     pub available_update: Option<ReleaseUpdateInfo>,
     pub adaptive_ring_cap: Option<usize>,
     pub window: WindowRuntimeSnapshot,
+    pub preview: PreviewState,
     pub revs: DomainRevs,
     pub ui_revision: i64,
     pub config_revision: i64,
@@ -299,6 +301,7 @@ impl SharedAppState {
             operation: initial_op,
             available_update: None,
             adaptive_ring_cap: None,
+            preview: PreviewState::default(),
             window: WindowRuntimeSnapshot {
                 dpi: 96,
                 ..Default::default()
@@ -856,6 +859,79 @@ impl SharedAppState {
         serde_json::to_string(&msg).ok()
     }
 
+    pub fn preview_target(&self, zone: DockHitZone) -> Option<PreviewTarget> {
+        match zone {
+            DockHitZone::Rate => Some(PreviewTarget::Rate),
+            DockHitZone::System => Some(PreviewTarget::System),
+            DockHitZone::Router => Some(PreviewTarget::Router),
+            DockHitZone::Ring(i) => self.dock_model().visible_rings.get(i)
+                .map(|r| PreviewTarget::Quota(r.card_key.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn preview_frame(&self) -> Option<PreviewCard> {
+        let ui = &self.preview;
+        let zh = self.settings.locale.to_ascii_lowercase().starts_with("zh");
+        Some(match ui.target.as_ref()? {
+            PreviewTarget::Rate => PreviewCard::rate(&self.live_rate, &self.tokens, &self.turns, ui, &self.system, zh),
+            PreviewTarget::Router => PreviewCard::router(&self.router, &self.settings.router_history_scope, ui, zh),
+            PreviewTarget::System => PreviewCard::system(&self.system, ui, zh),
+            PreviewTarget::Quota(key) => {
+                let (used, other) = self.partition_eligible_dock_rings();
+                let (ring, _) = used.iter().chain(&other).find(|(ring, _)| &ring.card_key == key)?;
+                PreviewCard::quota(ring, ui, zh)
+            }
+        })
+    }
+
+    fn preview_status(&self) -> Value {
+        let (width, height) = PreviewRenderer::unified_logical_size();
+        json!({
+            "view": self.preview.target.as_ref().map(PreviewTarget::name),
+            "pinned": self.preview.pinned,
+            "visible": self.window.preview_visible,
+            "detail": self.preview_frame().map(|card| card.detail()),
+            "offset": self.preview.offset,
+            "width": width, "height": height,
+        })
+    }
+
+    fn preview_command(&mut self, params: &Value) -> Result<Value, &'static str> {
+        match params["action"].as_str() {
+            Some("status") => {}
+            Some("hide") => self.preview = PreviewState::default(),
+            Some("pin") => {
+                let target = match params["view"].as_str() {
+                    Some("rate") => PreviewTarget::Rate,
+                    Some("system") => PreviewTarget::System,
+                    Some("router") => PreviewTarget::Router,
+                    Some("quota") => {
+                        let n = params["account"].as_u64().unwrap_or(1);
+                        let i = n.checked_sub(1).ok_or("Account indices start at 1.")?;
+                        self.preview_target(DockHitZone::Ring(i as usize)).ok_or("Account is not visible.")?
+                    }
+                    _ => return Err("Expected rate, system, router or quota."),
+                };
+                if self.preview.target.as_ref() != Some(&target) {
+                    self.preview.select(target, true);
+                }
+                self.preview.pinned = true;
+            }
+            Some("unpin") => self.preview.pinned = false,
+            Some("clear") => self.preview.pointer = None,
+            Some("hover") => {
+                if self.preview.target.is_none() { return Err("Pin a preview first."); }
+                let (width, height) = PreviewRenderer::unified_logical_size();
+                let coord = |k:&str| params[k].as_i64().and_then(|n|i32::try_from(n).ok()).ok_or("Invalid coordinates.");
+                let point = PreviewState::logical_point(coord("x")?,coord("y")?,width,height).ok_or("Point outside preview.")?;
+                self.preview.point(Some(point));
+            }
+            _ => return Err("Invalid preview action."),
+        }
+        Ok(self.preview_status())
+    }
+
     pub fn window_inspection(&self) -> WindowInspection {
         let exe = std::env::current_exe()
             .ok()
@@ -904,6 +980,7 @@ impl SharedAppState {
                     .saturating_add(self.system.net_total_tx_bytes),
             ),
             displayed_token_total: self.tokens.all_time_total,
+            preview: self.preview_status(),
             settings_visible: self.window.panel_visible && self.window.panel_view == "settings",
             router_visible: self.window.panel_visible && self.window.panel_view == "router",
             router_project_key: self.router_project_key.clone(),
@@ -1701,7 +1778,7 @@ async fn handle_ipc_request(
     req: ApiRequestEnvelope,
 ) -> ApiResponseEnvelope {
     let rid = req.request_id.clone();
-    if main_hwnd == 0 && !matches!(req.method.as_str(), "window.inspect" | "app.requestExit") {
+    if main_hwnd == 0 && !matches!(req.method.as_str(), "window.inspect" | "app.requestExit" | "ui.mini.preview") {
         return ApiResponseEnvelope::err(rid, "command_requires_desktop", "Inspection only.", false);
     }
     let params = req.params.unwrap_or_else(|| json!({}));
@@ -1760,6 +1837,18 @@ async fn handle_ipc_request(
             push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
             notify_state_dirty(&state, main_hwnd);
             ApiResponseEnvelope::ok(rid, json!(res))
+        }
+        "ui.mini.preview" => {
+            let outcome = state.write().unwrap().preview_command(&params);
+            match outcome {
+                Ok(data) => {
+                    if params["action"] != "status" && main_hwnd != 0 {
+                        notify_state_dirty(&state, main_hwnd);
+                    }
+                    ApiResponseEnvelope::ok(rid, data)
+                }
+                Err(message) => ApiResponseEnvelope::err(rid, "invalid_arguments", message, false),
+            }
         }
         "ui.mini.get" => {
             let s = state.read().unwrap();

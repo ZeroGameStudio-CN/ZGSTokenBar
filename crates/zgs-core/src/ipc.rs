@@ -116,6 +116,8 @@ pub struct WindowInspection {
     pub network_sent_total_bytes: Option<i64>,
     pub network_total_bytes: Option<i64>,
     pub displayed_token_total: i64,
+    #[serde(default)]
+    pub preview: serde_json::Value,
     pub settings_visible: bool,
     pub router_visible: bool,
     pub router_project_key: String,

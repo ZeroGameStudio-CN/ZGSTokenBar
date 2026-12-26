@@ -27,7 +27,14 @@ function call(args, overrides = {}) {
   assert.equal(proc.status === 0, reply.ok);
   return reply;
 }
-assert(call(['help']).result.commands.includes('window inspect'));
+const commands = call(['help']).result.commands;
+assert(commands.includes('window inspect'));
+assert(commands.some(command => command.startsWith('mini preview ')));
+writeFileSync(join(env.ZGSTOKENBAR_DATA_DIRECTORY, 'quota-cache.json'), JSON.stringify({
+  cards: [{ key: 'codex.fixture', provider: 1, label: 'Codex', badge: 'pro', active: true,
+    capturedAt: new Date().toISOString(), windows: [{ label: '5h', usedPercent: 22,
+      duration: '05:00:00', resetsAt: new Date(Date.now() + 3600000).toISOString() }] }],
+}));
 const sessions = join(env.CODEX_HOME, 'sessions');
 mkdirSync(sessions);
 const rollout = join(sessions, 'rollout-fixture.jsonl');
@@ -78,6 +85,34 @@ try {
   const settled = await until(r => r.estimatedOutputTokensPerSecond === 0);
   assert.equal(settled.observedOutputTokensPerSecond, 10);
   assert.equal(settled.generatingSessionCount, 0);
+  const preview = (...args) => {
+    const command = call(['mini', 'preview', ...args]);
+    assert(command.ok, JSON.stringify(command.error));
+    return command.result;
+  };
+  assert.equal(preview('status').view, null);
+  for (const [view, x, y, detail] of [
+    ['rate', '120', '190', 'history'],
+    ['rate', '353', '108', 'session'],
+    ['rate', '100', '270', 'provider'],
+    ['system', '100', '78', 'metric'],
+    ['quota', '420', '121', 'quota'],
+    ['router', '135', '80', 'overview'], // offline fixture
+  ]) {
+    assert.equal(preview('pin', view).pinned, true);
+    const hovered = preview('hover', x, y);
+    assert.equal(hovered.view, view);
+    assert.equal(hovered.detail, detail);
+    assert.equal(hovered.pinned, true);
+    assert.equal(hovered.width, 640);
+    assert.equal(hovered.height, 428);
+    assert.deepEqual(inspect().preview, hovered);
+    assert.equal(preview('clear').detail, 'overview');
+  }
+  assert.equal(call(['mini', 'preview', 'hover', '640', '428']).ok, false);
+  assert.equal(preview('unpin').pinned, false);
+  assert.equal(preview('hide').view, null);
+  assert.equal(inspect().preview.pinned, false);
   writeFileSync(rollout, '\n');
   const idle = await until(r => r.observedOutputTokensPerSecond == null);
   assert.equal(idle.measuredOutputTokensPerSecond, 0);
@@ -88,4 +123,4 @@ try {
   const [code] = await exited;
   assert.equal(code, 0);
 }
-console.log('PASS packaged window inspect: PID, build, data root, measured + estimated, completion and idle');
+console.log('PASS packaged window inspect: PID, build, data root, measured + estimated, completion, idle and native pin/hover state');

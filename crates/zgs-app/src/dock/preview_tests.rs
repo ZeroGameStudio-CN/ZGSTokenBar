@@ -117,7 +117,7 @@ fn native_hover_frames() {
             generating,
             tools: usize::from(id == "claude"),
             latest_at: Some(now),
-            sparkline_60s: vec![],
+            sparkline_60s: rate.sparkline_60s.iter().map(|n| n * speed / 186.4).collect(),
         });
     }
     let sys = SystemMetricsSnapshot {
@@ -216,30 +216,76 @@ fn native_hover_frames() {
         .into_iter()
         .map(|(id, title, model, effort, output, phase)| {
             serde_json::from_value(json!({
-                "providerId":id,"sessionId":id,"instanceLabel":id,"turnId":"t","title":title,"model":model,
+                "providerId":id,"sessionId":id,"instanceLabel":zgs_core::rate::provider_display_name(id),"turnId":"t","title":title,"model":model,
                 "effort":effort,"startedAt":now,"observedAt":now,"outputTokens":500,"elapsedSeconds":20,
                 "completed":phase=="completed","interrupted":false,"stale":false,"windowTokS":output,
+                "firstTokenSeconds":1.4,"lastResponseTokS":68.9,"turnAvgTokS":25.0,"inputTokens":17680,"cacheHitPercent":83.4,
                 "estimatedTokS":if phase=="generating"{10.0}else{0.0},"phase":phase
             }))
             .unwrap()
         })
         .collect::<Vec<_>>();
+        let ui = PreviewState::default();
         let signature = |offset| {
-            PreviewCard::rate(&rate, &tokens, &turns, offset, &sys, zh).signature(640, 428, dpi, palette)
+            PreviewCard::rate(&rate, &tokens, &turns, &PreviewState { offset, ..Default::default() }, &sys, zh)
+                .signature(640, 428, dpi, palette)
         };
         assert_ne!(signature(0), signature(1));
         assert_eq!(signature(1), signature(usize::MAX));
         for (name, frame) in [
-            ("rate", PreviewCard::rate(&rate, &tokens, &turns, 0, &sys, zh)),
-            ("system", PreviewCard::system(&sys, zh)),
-            ("quota", PreviewCard::quota(&ring, zh)),
-            ("router", PreviewCard::router(&router, "today", zh)),
+            ("rate", PreviewCard::rate(&rate, &tokens, &turns, &ui, &sys, zh)),
+            ("system", PreviewCard::system(&sys, &ui, zh)),
+            ("quota", PreviewCard::quota(&ring, &ui, zh)),
+            ("router", PreviewCard::router(&router, "today", &ui, zh)),
         ] {
             let start = std::time::Instant::now();
             renderer.present(hwnd, dpi, palette, &frame);
             eprintln!("{name} at {dpi} dpi {:?}", start.elapsed());
             check_frame(&renderer, &format!("{name}-{dpi}"));
         }
+        let hovering = |x, y| PreviewState { pointer: Some((x, y)), pinned: true, ..Default::default() };
+        for (kind, frame) in [
+            ("history", PreviewCard::rate(&rate, &tokens, &turns, &hovering(156, 191), &sys, zh)),
+            ("session", PreviewCard::rate(&rate, &tokens, &turns, &hovering(415, 164), &sys, zh)),
+            ("provider", PreviewCard::rate(&rate, &tokens, &turns, &hovering(124, 302), &sys, zh)),
+            ("day", PreviewCard::rate(&rate, &tokens, &turns, &hovering(389, 343), &sys, zh)),
+            ("metric", PreviewCard::system(&sys, &hovering(140, 139), zh)),
+            ("process", PreviewCard::system(&sys, &hovering(422, 156), zh)),
+            ("quota", PreviewCard::quota(&ring, &hovering(389, 222), zh)),
+            ("task", PreviewCard::router(&router, "today", &hovering(377, 108), zh)),
+            ("duration", PreviewCard::router(&router, "today", &hovering(55, 213), zh)),
+        ] {
+            assert_eq!(frame.detail(), kind);
+            renderer.present(hwnd, dpi, palette, &frame);
+            check_frame(&renderer, &format!("focus-{kind}-{dpi}"));
+        }
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
+}
+
+#[test]
+fn pin_stays_on_the_same_card_until_an_explicit_switch_or_close() {
+    let mut ui = PreviewState::default();
+    assert!(ui.select(PreviewTarget::Rate, false));
+    assert!(!ui.pinned);
+    ui.point(Some((420, 115)));
+    ui.click_card();
+    assert!(ui.pinned);
+    assert!(ui.scroll(2, 8));
+    assert!(!ui.select(PreviewTarget::System, false));
+    assert_eq!(ui.offset, 2);
+    assert!(ui.select(PreviewTarget::Rate, true));
+    assert!(!ui.pinned);
+    assert!(ui.select(PreviewTarget::Quota("A".into()), true));
+    assert_eq!(ui.offset, 0);
+    assert!(!ui.select(PreviewTarget::Quota("B".into()), false));
+    assert_eq!(ui.target, Some(PreviewTarget::Quota("A".into())));
+    assert!(ui.select(PreviewTarget::Router, true));
+    assert!(ui.pinned);
+    ui.point(PreviewState::logical_point(908, 39, 960, 642));
+    assert!(ui.over_close());
+    ui.click_card();
+    assert_eq!(ui, PreviewState::default());
+    assert_eq!(PreviewState::logical_point(320, 214, 320, 214), None);
+    assert_eq!(PreviewState::logical_point(160, 107, 320, 214), Some((320, 214)));
 }

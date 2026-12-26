@@ -38,7 +38,7 @@ use windows::core::w;
 use windows_numerics::Vector2;
 use zgs_core::ledger::UnifiedTokenSummary;
 mod preview;
-pub(crate) use preview::PreviewCard;
+pub(crate) use preview::{PreviewCard, PreviewState, PreviewTarget};
 use zgs_core::rate::LiveOutputRate;
 use zgs_core::router::{RouterDurationSummary, RouterOverview, direct_view_active_request};
 use zgs_core::sysmetrics::SystemMetricsSnapshot;
@@ -1797,7 +1797,7 @@ impl PreviewRenderer {
     pub fn warm(&mut self, hwnd: HWND) {
         if self.rt.is_none() {
             let frame = PreviewCard::rate(&LiveOutputRate::default(), &UnifiedTokenSummary::default(),
-                &[], 0, &SystemMetricsSnapshot::default(), true);
+                &[], &PreviewState::default(), &SystemMetricsSnapshot::default(), true);
             self.present(hwnd, 96, "midnight", &frame);
             self.release_surface();
         }
@@ -2182,7 +2182,7 @@ fn format_rate_hero_text(total_tok_s: Option<f64>) -> String {
 fn compute_rate_preview_sig(
     rate:&LiveOutputRate,tokens:&UnifiedTokenSummary,w:u32,h:u32,dpi:u32,palette:&str,zh:bool
 ) -> u64 {
-    PreviewCard::rate(rate,tokens,&[],0,&SystemMetricsSnapshot::default(),zh).signature(w,h,dpi,palette)
+    PreviewCard::rate(rate,tokens,&[],&PreviewState::default(),&SystemMetricsSnapshot::default(),zh).signature(w,h,dpi,palette)
 }
 
 fn fmt_tokens_short(n: i64) -> String {

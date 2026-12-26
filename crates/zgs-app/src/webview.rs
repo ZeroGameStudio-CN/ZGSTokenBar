@@ -167,18 +167,6 @@ impl WebPanelHost {
         self.inner.try_borrow().map(|i| i.pinned).unwrap_or(false)
     }
 
-    /// Silently pre-warm WebView2 in the background while keeping the popup window hidden,
-    /// so the very first click/hover on Router or tok/s opens in <15ms with zero Chromium cold-start stall!
-    pub fn prewarm(&self, light_theme: bool) {
-        if let Ok(mut i) = self.inner.try_borrow_mut() {
-            if i.lifecycle != Lifecycle::Cold {
-                return;
-            }
-            i.light_theme = light_theme;
-        }
-        self.ensure_initialized();
-    }
-
     pub fn is_ready(&self) -> bool {
         self.inner
             .try_borrow()
@@ -724,8 +712,8 @@ fn apply_default_bg(ctrl: &ICoreWebView2Controller, light: bool) {
     }
 }
 
-pub const PANEL_LOGICAL_WIDTH: i32 = 800;
-pub const PANEL_LOGICAL_HEIGHT: i32 = 580;
+pub const PANEL_LOGICAL_WIDTH: i32 = crate::dock::PreviewRenderer::UNIFIED_LOGICAL_WIDTH;
+pub const PANEL_LOGICAL_HEIGHT: i32 = crate::dock::PreviewRenderer::UNIFIED_LOGICAL_HEIGHT;
 
 pub fn compute_panel_rect(_view: &str, anchor: UiBounds, dpi: u32) -> (i32, i32, i32, i32) {
     let scale = (dpi as f32 / 96.0).max(1.0);

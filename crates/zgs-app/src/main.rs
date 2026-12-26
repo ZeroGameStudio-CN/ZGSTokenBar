@@ -43,7 +43,7 @@ use zgs_core::ipc::UiBounds;
 use zgs_core::paths::AppPaths;
 use zgs_core::providers::accounts::manage_codex_accounts;
 
-use crate::dock::{BlockDropTarget, DockHitZone, DockRenderer, PreviewCard, PreviewRenderer};
+use crate::dock::{BlockDropTarget, DockHitZone, DockRenderer, PreviewRenderer, PreviewState, PreviewTarget};
 use crate::state::{
     DomainRevs, ImportPreviewState, SharedAppState, UiCommand, WM_STATE_UPDATED, WM_UI_COMMAND,
     handle_webview_message, notify_state_dirty, save_settings_bg, spawn_background_runtime,
@@ -78,7 +78,7 @@ const TIMER_WATCHDOG: usize = 1;
 const TIMER_HOVER_DWELL: usize = 2;
 const TIMER_LEAVE_CHECK: usize = 3;
 const TIMER_RESUME_REFRESH: usize = 4;
-const TIMER_PREWARM_WEBVIEW: usize = 5;
+const TIMER_PREWARM_PREVIEW: usize = 5;
 const TIMER_ANIMATION: usize = 6;
 const TIMER_SESSION_SETTLE: usize = 7;
 const TIMER_FOREGROUND_SYNC: usize = 8;
@@ -139,18 +139,14 @@ struct InteractionState {
     hovered_zone: Option<DockHitZone>,
     pressed_zone: Option<DockHitZone>,
     dismissed_zone: Option<DockHitZone>,
-    hover_card_key: Option<String>,
     leave_started: Option<Instant>,
     tracking_mouse: bool,
     active_drag: Option<ActiveDrag>,
     preview_visible: bool,
     preview_hidden_since: Option<Instant>,
     preview_rect: Option<(i32, i32, i32, i32)>,
-    preview_card_key: Option<String>,
-    preview_system: bool,
-    preview_router: bool,
-    preview_rate: bool,
-    preview_offset: usize,
+    preview_tracking: bool,
+    preview_press: Option<bool>,
     preview_anchor: UiBounds,
     anim_width: Option<f32>,
     anim_target: i32,
@@ -252,18 +248,6 @@ thread_local! {
 
 fn current_ctx() -> Option<Rc<UiThreadContext>> {
     UI_CTX.with(|cell| cell.borrow().clone())
-}
-
-fn zone_to_panel_view(zone: DockHitZone) -> Option<&'static str> {
-    match zone {
-        DockHitZone::Ring(_) => Some("quota"),
-        DockHitZone::Router => Some("router"),
-        DockHitZone::System | DockHitZone::Rate => Some("usage"),
-        DockHitZone::MoveHandle
-        | DockHitZone::CollapseToggle
-        | DockHitZone::Overflow
-        | DockHitZone::Background => None,
-    }
 }
 
 fn parse_startup_args() -> bool {
@@ -419,8 +403,8 @@ fn main() {
             WS_POPUP,
             100,
             100,
-            800,
-            580,
+            PreviewRenderer::UNIFIED_LOGICAL_WIDTH,
+            PreviewRenderer::UNIFIED_LOGICAL_HEIGHT,
             None,
             None,
             Some(hinst.into()),
@@ -474,8 +458,8 @@ fn main() {
         let _ = SetTimer(Some(broadcast_hwnd), TIMER_WATCHDOG, 2000, None);
         let _ = SetTimer(Some(broadcast_hwnd), TIMER_LEAVE_CHECK, 90, None);
         if !isolated_root {
-            // Pre-warm hidden WebView2 1.5s after launch so first click on Router/Usage is <15ms!
-            let _ = SetTimer(Some(broadcast_hwnd), TIMER_PREWARM_WEBVIEW, 1500, None);
+            // Warm only the native preview. Management views initialize on explicit demand.
+            let _ = SetTimer(Some(broadcast_hwnd), TIMER_PREWARM_PREVIEW, 1500, None);
         }
         if open_settings_on_start {
             open_panel(&ctx, "settings", true, true, None);
@@ -816,55 +800,34 @@ fn push_dock_frame(ctx: &UiThreadContext) {
     }
 }
 
-/// Show instant native D2D single-account hover preview (< 4ms, zero WebView2 launch!).
-fn show_ring_preview(ctx: &UiThreadContext, index: usize) {
-    show_preview(ctx, DockHitZone::Ring(index));
+fn is_preview_zone(zone: DockHitZone) -> bool {
+    matches!(zone, DockHitZone::Rate | DockHitZone::Router | DockHitZone::System | DockHitZone::Ring(_))
 }
 
-fn show_system_preview(ctx: &UiThreadContext) {
-    show_preview(ctx, DockHitZone::System);
-}
-
-fn show_router_preview(ctx: &UiThreadContext) {
-    show_preview(ctx, DockHitZone::Router);
-}
-
-fn show_rate_preview(ctx: &UiThreadContext) {
-    show_preview(ctx, DockHitZone::Rate);
-}
-
-// Only copy the visible strings and graph points under the state lock.
-// Window placement and painting can re-enter this thread.
-fn show_preview(ctx: &UiThreadContext, zone: DockHitZone) {
-    let (frame, key, palette) = {
-        let s = ctx.state.read().unwrap();
-        let zh = s.settings.locale.to_ascii_lowercase().starts_with("zh");
-        let mut key = None;
-        let frame = match zone {
-            DockHitZone::Ring(i) => {
-                let model = s.dock_model();
-                let Some(ring) = model.visible_rings.get(i) else {
-                    drop(s);
-                    hide_preview(ctx);
-                    return;
-                };
-                key = Some(ring.card_key.clone());
-                PreviewCard::quota(ring, zh)
-            }
-            DockHitZone::Rate => {
-                let offset = ctx.interaction.try_borrow().map(|i| i.preview_offset).unwrap_or(0);
-                PreviewCard::rate(&s.live_rate, &s.tokens, &s.turns, offset, &s.system, zh)
-            }
-            DockHitZone::System => PreviewCard::system(&s.system, zh),
-            DockHitZone::Router => PreviewCard::router(&s.router, &s.settings.router_history_scope, zh),
-            _ => return,
-        };
-        s.coords.system_preview_active.store(matches!(zone, DockHitZone::System | DockHitZone::Rate), Ordering::Relaxed);
-        (frame, key, s.settings.background_palette.clone())
-    };
-    if ctx.panel.is_visible() && !ctx.panel.is_pinned() {
-        hide_panel(ctx);
+fn select_preview(ctx: &UiThreadContext, zone: DockHitZone, click: bool) {
+    if !is_preview_zone(zone) || (!click && ctx.panel.is_pinned()) { return; }
+    {
+        let mut state = ctx.state.write().unwrap();
+        let Some(target) = state.preview_target(zone) else { return };
+        if !state.preview.select(target, click) { return; }
     }
+    refresh_preview(ctx);
+}
+
+// No state lock is held while changing HWND visibility or drawing.
+fn refresh_preview(ctx: &UiThreadContext) {
+    let (frame, palette) = {
+        let state = ctx.state.read().unwrap();
+        let Some(frame) = state.preview_frame() else {
+            drop(state);
+            hide_preview(ctx);
+            return;
+        };
+        let fast = matches!(state.preview.target, Some(PreviewTarget::Rate | PreviewTarget::System));
+        state.coords.system_preview_active.store(fast, Ordering::Relaxed);
+        (frame, state.settings.background_palette.clone())
+    };
+    if ctx.panel.is_visible() { hide_panel(ctx); }
     let anchor = get_window_screen_bounds(ctx.dock());
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     let scale = dpi.max(96) as f32 / 96.0;
@@ -883,13 +846,8 @@ fn show_preview(ctx: &UiThreadContext, zone: DockHitZone) {
         inter.preview_visible = true;
         inter.preview_hidden_since = None;
         inter.preview_rect = Some((x, y, w, h));
-        inter.preview_card_key = key;
-        inter.preview_system = zone == DockHitZone::System;
-        inter.preview_router = zone == DockHitZone::Router;
-        inter.preview_rate = zone == DockHitZone::Rate;
-        if !inter.preview_rate { inter.preview_offset = 0; }
         inter.preview_anchor = anchor;
-        inter.leave_started = None;
+        if !was_vis { inter.leave_started = None; }
         (!was_vis || !same_rect, !was_vis)
     };
     if need_move {
@@ -900,16 +858,18 @@ fn show_preview(ctx: &UiThreadContext, zone: DockHitZone) {
     }
     if need_show {
         unsafe { let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE); }
+        let visible = is_window_actually_visible(ctx.preview_hwnd);
+        ctx.state.write().unwrap().window.preview_visible = visible;
     }
 }
 
 fn hide_preview(ctx: &UiThreadContext) {
-    ctx.state
-        .read()
-        .unwrap()
-        .coords
-        .system_preview_active
-        .store(false, Ordering::Relaxed);
+    {
+        let mut s = ctx.state.write().unwrap();
+        s.preview = PreviewState::default();
+        s.window.preview_visible = false;
+        s.coords.system_preview_active.store(false, Ordering::Relaxed);
+    }
     let was = ctx
         .interaction
         .try_borrow_mut()
@@ -917,11 +877,8 @@ fn hide_preview(ctx: &UiThreadContext) {
             let v = i.preview_visible;
             i.preview_visible = false;
             i.preview_rect = None;
-            i.preview_card_key = None;
-            i.preview_system = false;
-            i.preview_router = false;
-            i.preview_rate = false;
-            i.preview_offset = 0;
+            i.preview_tracking = false;
+            i.preview_press = None;
             if v {
                 i.preview_hidden_since = Some(Instant::now());
             }
@@ -1099,29 +1056,7 @@ fn on_hover_dwell_fired(ctx: &UiThreadContext) {
     };
     let Some(zone) = target else { return };
 
-    match zone {
-        DockHitZone::Ring(idx) => {
-            if !ctx.panel.is_pinned() {
-                show_ring_preview(ctx, idx);
-            }
-        }
-        DockHitZone::System => {
-            if !ctx.panel.is_pinned() {
-                show_system_preview(ctx);
-            }
-        }
-        DockHitZone::Router => {
-            if !ctx.panel.is_pinned() {
-                show_router_preview(ctx);
-            }
-        }
-        DockHitZone::Rate => {
-            if !ctx.panel.is_pinned() {
-                show_rate_preview(ctx);
-            }
-        }
-        _ => {}
-    }
+    select_preview(ctx, zone, false);
 }
 
 fn on_leave_check_tick(ctx: &UiThreadContext) {
@@ -1134,6 +1069,7 @@ fn on_leave_check_tick(ctx: &UiThreadContext) {
         return;
     }
     let unpinned_panel = ctx.panel.is_visible() && !ctx.panel.is_pinned();
+    if preview_vis && ctx.state.read().unwrap().preview.pinned { return; }
     if !preview_vis && !unpinned_panel {
         return;
     }
@@ -1258,34 +1194,10 @@ fn handle_state_updated(ctx: &UiThreadContext) {
         .coords
         .state_dirty
         .store(false, Ordering::Release);
-    let (
-        (hovered, pressed, drag_blk, guide_x, drag_win),
-        preview_vis,
-        preview_key,
-        preview_sys,
-        preview_router,
-        preview_rate,
-    ) = ctx
-        .interaction
-        .try_borrow()
-        .map(|i| {
-            (
-                i.drag_render_params(),
-                i.preview_visible,
-                i.preview_card_key.clone(),
-                i.preview_system,
-                i.preview_router,
-                i.preview_rate,
-            )
-        })
-        .unwrap_or((
-            (None, None, None, None, false),
-            false,
-            None,
-            false,
-            false,
-            false,
-        ));
+    let ((hovered, pressed, drag_blk, guide_x, drag_win), preview_vis) = ctx
+        .interaction.try_borrow()
+        .map(|i| (i.drag_render_params(), i.preview_visible))
+        .unwrap_or(((None, None, None, None, false), false));
     let model = ctx.state.read().unwrap().dock_model_with_drag(
         hovered, pressed, drag_blk, guide_x, drag_win,
     );
@@ -1307,18 +1219,8 @@ fn handle_state_updated(ctx: &UiThreadContext) {
     } else {
         push_dock_frame(ctx);
     }
-    if preview_vis {
-        if preview_sys {
-            show_system_preview(ctx);
-        } else if preview_router {
-            show_router_preview(ctx);
-        } else if preview_rate {
-            show_rate_preview(ctx);
-        } else if let Some(key) = preview_key {
-            if let Some(idx) = model.visible_rings.iter().position(|r| r.card_key == key) {
-                show_ring_preview(ctx, idx);
-            }
-        }
+    if preview_vis || ctx.state.read().unwrap().preview.target.is_some() {
+        refresh_preview(ctx);
     }
     push_panel_incremental_patch(ctx);
 }
@@ -1576,7 +1478,7 @@ unsafe extern "system" fn broadcast_wnd_proc(
                     if ctx.panel.is_visible() {
                         hide_panel(&ctx);
                     } else {
-                        open_panel(&ctx, "usage", true, true, None);
+                        select_preview(&ctx, DockHitZone::Rate, true);
                     }
                 }
             } else if ev == WM_RBUTTONUP {
@@ -1613,16 +1515,14 @@ unsafe extern "system" fn broadcast_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == TIMER_PREWARM_WEBVIEW => {
+        WM_TIMER if wparam.0 == TIMER_PREWARM_PREVIEW => {
             unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_PREWARM_WEBVIEW);
+                let _ = KillTimer(Some(hwnd), TIMER_PREWARM_PREVIEW);
             }
             if let Some(ctx) = current_ctx() {
                 if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
                     pr.warm(ctx.preview_hwnd);
                 }
-                let light = ctx.state.read().unwrap().settings.usage_board_light_theme;
-                ctx.panel.prewarm(light);
             }
             LRESULT(0)
         }
@@ -2011,7 +1911,6 @@ unsafe extern "system" fn dock_wnd_proc(
                         if inter.dismissed_zone != opt_zone {
                             inter.dismissed_zone = None;
                         }
-                        inter.hover_card_key = None;
                     }
                     inter.leave_started = None;
                     let nt = !inter.tracking_mouse;
@@ -2036,78 +1935,12 @@ unsafe extern "system" fn dock_wnd_proc(
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
                     }
-                    if let Some(z) = opt_zone {
-                        if Some(z) != dismissed {
-                            match z {
-                                DockHitZone::Ring(idx) => {
-                                    if (preview_vis || ctx.panel.is_visible())
-                                        && !ctx.panel.is_pinned()
-                                    {
-                                        // Instant in-place swap across rings / from unpinned panels (< 4ms)!
-                                        show_ring_preview(&ctx, idx);
-                                    } else if !ctx.panel.is_pinned() {
-                                        unsafe {
-                                            let _ = SetTimer(
-                                                Some(hwnd),
-                                                TIMER_HOVER_DWELL,
-                                                HOVER_DWELL_MS,
-                                                None,
-                                            );
-                                        }
-                                    }
-                                }
-                                DockHitZone::System => {
-                                    // Dedicated instant Native D2D System Metrics card — NEVER shares tok/s hover!
-                                    if (preview_vis || ctx.panel.is_visible())
-                                        && !ctx.panel.is_pinned()
-                                    {
-                                        show_system_preview(&ctx);
-                                    } else if !ctx.panel.is_pinned() {
-                                        unsafe {
-                                            let _ = SetTimer(
-                                                Some(hwnd),
-                                                TIMER_HOVER_DWELL,
-                                                HOVER_DWELL_MS,
-                                                None,
-                                            );
-                                        }
-                                    }
-                                }
-                                DockHitZone::Router => {
-                                    // Dedicated instant (<4ms) Native D2D Router hover card!
-                                    if (preview_vis || ctx.panel.is_visible())
-                                        && !ctx.panel.is_pinned()
-                                    {
-                                        show_router_preview(&ctx);
-                                    } else if !ctx.panel.is_pinned() {
-                                        unsafe {
-                                            let _ = SetTimer(
-                                                Some(hwnd),
-                                                TIMER_HOVER_DWELL,
-                                                HOVER_DWELL_MS,
-                                                None,
-                                            );
-                                        }
-                                    }
-                                }
-                                DockHitZone::Rate => {
-                                    // Dedicated instant (<4ms) Native D2D tok/s hover card — zero WebView2 startup lag!
-                                    if (preview_vis || ctx.panel.is_visible())
-                                        && !ctx.panel.is_pinned()
-                                    {
-                                        show_rate_preview(&ctx);
-                                    } else if !ctx.panel.is_pinned() {
-                                        unsafe {
-                                            let _ = SetTimer(
-                                                Some(hwnd),
-                                                TIMER_HOVER_DWELL,
-                                                HOVER_DWELL_MS,
-                                                None,
-                                            );
-                                        }
-                                    }
-                                }
-                                _ => {}
+                    if let Some(z) = opt_zone.filter(|&z| is_preview_zone(z) && Some(z) != dismissed) {
+                        if !ctx.panel.is_pinned() && !ctx.state.read().unwrap().preview.pinned {
+                            if preview_vis || ctx.panel.is_visible() {
+                                select_preview(&ctx, z, false);
+                            } else {
+                                unsafe { let _ = SetTimer(Some(hwnd), TIMER_HOVER_DWELL, HOVER_DWELL_MS, None); }
                             }
                         }
                     }
@@ -2290,43 +2123,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
                         sync_placement(&ctx, true);
                     }
-                    DockHitZone::Ring(idx) => {
-                        let card_key = ctx
-                            .state
-                            .read()
-                            .unwrap()
-                            .dock_model()
-                            .visible_rings
-                            .get(idx)
-                            .map(|r| r.card_key.clone());
-                        if ctx.panel.is_visible()
-                            && ctx.panel.is_pinned()
-                            && ctx.panel.active_view() == "quota"
-                            && ctx.state.read().unwrap().focus_card_key == card_key
-                        {
-                            if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
-                                inter.dismissed_zone = Some(target);
-                            }
-                            hide_panel(&ctx);
-                        } else {
-                            open_panel(&ctx, "quota", true, true, card_key);
-                        }
-                    }
-                    other => {
-                        if let Some(view) = zone_to_panel_view(other) {
-                            if ctx.panel.is_visible()
-                                && ctx.panel.is_pinned()
-                                && ctx.panel.active_view() == view
-                            {
-                                if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
-                                    inter.dismissed_zone = Some(target);
-                                }
-                                hide_panel(&ctx);
-                            } else {
-                                open_panel(&ctx, view, true, true, None);
-                            }
-                        }
-                    }
+                    other => select_preview(&ctx, other, true),
                 }
             }
             LRESULT(0)
@@ -2341,6 +2138,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         reset_drag_state(&ctx);
                         return LRESULT(0);
                     }
+                    hide_preview(&ctx);
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2373,8 +2171,10 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_LBUTTONDBLCLK => {
             if let Some(ctx) = current_ctx() {
-                hide_preview(&ctx);
-                open_panel(&ctx, "settings", true, true, None);
+                let zone = ctx.interaction.try_borrow().ok().and_then(|i| i.hovered_zone);
+                if !zone.is_some_and(is_preview_zone) {
+                    open_panel(&ctx, "settings", true, true, None);
+                }
             }
             LRESULT(0)
         }
@@ -2437,51 +2237,60 @@ unsafe extern "system" fn preview_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSELEAVE => {
+            if let Some(ctx) = current_ctx() {
+                let leaving = msg == WM_MOUSELEAVE;
+                let click = msg == WM_LBUTTONUP;
+                let (rect, track) = {
+                    let Ok(mut i) = ctx.interaction.try_borrow_mut() else { return LRESULT(0) };
+                    if !i.preview_visible { return LRESULT(0); }
+                    let track = !leaving && !i.preview_tracking;
+                    i.preview_tracking = !leaving;
+                    (i.preview_rect, track)
+                };
+                if track {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0,
+                    };
+                    unsafe { let _ = TrackMouseEvent(&mut tme); }
+                }
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let point = rect.filter(|_| !leaving).and_then(|(_,_,w,h)| PreviewState::logical_point(x,y,w,h));
+                let redraw = {
+                    let mut s = ctx.state.write().unwrap();
+                    let changed = s.preview.point(point);
+                    // Require both halves of the click in the same region. The
+                    // trailing button-up of a double-click must not unpin again.
+                    let activate = ctx.interaction.try_borrow_mut().is_ok_and(|mut i| {
+                        if leaving {
+                            i.preview_press = None;
+                        } else if msg == WM_LBUTTONDOWN {
+                            i.preview_press = point.map(|_|s.preview.over_close());
+                        }
+                        click && i.preview_press.take() == Some(s.preview.over_close()) && point.is_some()
+                    });
+                    if activate { s.preview.click_card(); }
+                    changed || activate
+                };
+                if redraw { refresh_preview(&ctx); }
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             if let Some(ctx) = current_ctx() {
-                let max = ctx.state.read().unwrap().turns.len().saturating_sub(4);
                 let delta = (wparam.0 >> 16) as i16;
-                let redraw = ctx.interaction.try_borrow_mut().is_ok_and(|mut i| {
-                    if !i.preview_rate || !i.preview_visible { return false; }
-                    let old = i.preview_offset;
-                    i.preview_offset = old.saturating_add_signed(-isize::from(delta.signum())).min(max);
-                    old != i.preview_offset
-                });
-                if redraw { show_rate_preview(&ctx); }
+                let redraw = {
+                    let mut s = ctx.state.write().unwrap();
+                    let count = s.turns.len();
+                    s.preview.scroll(-isize::from(delta.signum()), count)
+                };
+                if redraw { refresh_preview(&ctx); }
             }
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            if let Some(ctx) = current_ctx() {
-                let (card_key, is_sys, is_router, is_rate) = ctx
-                    .interaction
-                    .try_borrow()
-                    .map(|i| {
-                        (
-                            i.preview_card_key.clone(),
-                            i.preview_system,
-                            i.preview_router,
-                            i.preview_rate,
-                        )
-                    })
-                    .unwrap_or((None, false, false, false));
-                if is_router {
-                    open_panel(&ctx, "router", true, true, None);
-                } else if is_sys || is_rate {
-                    open_panel(&ctx, "usage", true, true, None);
-                } else {
-                    open_panel(&ctx, "quota", true, true, card_key);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDBLCLK => {
-            if let Some(ctx) = current_ctx() {
-                hide_preview(&ctx);
-                open_panel(&ctx, "settings", true, true, None);
-            }
-            LRESULT(0)
-        }
+        WM_LBUTTONDBLCLK => LRESULT(0),
         WM_RBUTTONUP => {
             if let Some(ctx) = current_ctx() {
                 hide_preview(&ctx);
