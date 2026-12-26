@@ -125,13 +125,18 @@
     if (hrs < 48) return `${hrs}h ${mins % 60}m`;
     return `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
   }
-  function quotaBenefitBadges(card) {
+  function quotaBenefitBadges(card, todayUtcDate = null) {
     const badges = [];
     const add = (text, css = '') => badges.push(`<span class="badge ${css}">${esc(text)}</span>`);
     const date = iso => {
       const d = new Date(iso);
       return Number.isFinite(d.getTime()) ? `${d.getFullYear()}/${fmtLocalShort(iso).replace('-', '/')}` : '—';
     };
+    const utcDay = todayUtcDate || new Date().toISOString().slice(0, 10);
+    if (card.accountTodayTokens != null && Number.isFinite(card.accountTodayTokens) && card.accountTodayTokens >= 0
+      && (!card.accountTodayDate || card.accountTodayDate === utcDay)) {
+      add(`${t('本账号今日', 'Account today')} ${fmtTok(card.accountTodayTokens)} tok`, 'ok');
+    }
     const until = card.subscriptionActiveUntil;
     const benefits = card.benefits || {};
     if (until && Number.isFinite(Date.parse(until))) {
@@ -1258,6 +1263,36 @@
       return custom.length ? custom : wins;
     };
 
+    const usdRates = qData.providerUsdPerToken || {};
+    const todayUtcDate = qData.todayUtcDate || new Date().toISOString().slice(0, 10);
+    const renderQuotaEstimateLine = (provider, w, localSample) => {
+      const rate = Number.isFinite(usdRates[provider]) && usdRates[provider] > 0 ? usdRates[provider] : null;
+      const te = w.tokenEstimate;
+      if (te) {
+        const hasCur = te.currentCapacityTokens != null && te.currentCapacityTokens > 0;
+        const hasAvg = te.averageCapacityTokens != null && te.averageCapacityTokens > 0;
+        const cap = hasCur ? te.currentCapacityTokens : (hasAvg ? te.averageCapacityTokens : (localSample?.capacity > 0 ? localSample.capacity : null));
+        const obs = te.observedTokens > 0 ? te.observedTokens : (localSample?.observed || 0);
+        const usdPart = (cap != null && rate != null) ? ` · ≈${fmtUsd(cap * rate)}` : '';
+        if (hasCur) {
+          const span = Number.isFinite(te.observedSpanPercent) ? te.observedSpanPercent.toFixed(0) : '0';
+          return `<div class="win-meta"><span>${t('已用', 'Used')} ${fmtTok(obs)} tok · ${t('样本', 'Sample')} ${span}%</span><span class="ok">${t('满额估算', '100% est.')} ≈${fmtTok(cap)}${usdPart}</span></div>`;
+        }
+        if (hasAvg) {
+          return `<div class="win-meta"><span>${t('本期', 'Cycle')} ${fmtTok(obs)} tok · ${t('样本不足1%', '<1% sample')}</span><span class="ok">${t('均满额', 'Avg 100%')} ≈${fmtTok(cap)}${usdPart} (${te.completedCycles}${t('轮', 'c')})</span></div>`;
+        }
+        if (cap != null) {
+          return `<div class="win-meta"><span>${t('本机观测', 'Observed')} ${fmtTok(obs)} tok</span><span class="ok">${t('满额估算', '100% est.')} ≈${fmtTok(cap)}${usdPart}</span></div>`;
+        }
+        return `<div class="win-meta"><span>${t('本期观测', 'Observed')} ${fmtTok(obs)} tok</span><span class="muted">${t('样本不足 1%，待估算', '<1% sample, pending')}</span></div>`;
+      }
+      if (localSample) {
+        const cap = localSample.capacity > 0 ? localSample.capacity : null;
+        const usdPart = (cap != null && rate != null) ? ` · ≈${fmtUsd(cap * rate)}` : '';
+        return `<div class="win-meta"><span>${t('本机观测', 'Observed')} ${fmtTok(localSample.observed)} tok</span><span>${t('满额估算', '100% est.')} ${cap ? `≈${fmtTok(cap)}${usdPart}` : t('样本不足', 'Not enough data')}</span></div>`;
+      }
+      return '';
+    };
     const scrollEl = $('q-scroll');
     const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
     const grid = $('q-grid');
@@ -1282,7 +1317,7 @@
             const otherLow = c.provider === 'antigravity'
               ? (c.windows || []).find(w => !shownLabels.has(w.label) && !w.unlimited && w.usedPercent != null && (100 - w.usedPercent) <= 20)
               : null;
-            const metaBadges = quotaBenefitBadges(c);
+            const metaBadges = quotaBenefitBadges(c, todayUtcDate);
             return `<div class="card ${isHidden ? 'card-dim' : ''} ${isFocused ? 'card-focus' : ''}">
               <div class="card-head">
                 <div class="row-sm min-0">
@@ -1315,7 +1350,7 @@
                     <span class="shrink-0"><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${w.pace?.status === 'weekly_blocked' ? t('解除周限 ', 'Unblocks ') + fmtReset(weeklyReset) : fmtReset(w.resetsAt)}</span></span>
                   </div>
                   <div class="prog-track"><div class="prog-fill" style="width:${rem ?? 0}%;background:${col}"></div></div>
-                  ${sample ? `<div class="win-meta"><span>${t('本机观测', 'Observed')} ${fmtTok(sample.observed)} tok</span><span>${t('容量估计', 'Est. capacity')} ${sample.capacity ? fmtTok(sample.capacity) : t('样本不足', 'Not enough data')}</span></div>` : ''}
+                  ${renderQuotaEstimateLine(c.provider, w, sample)}
                   ${(paceTxt || w.previousReset) ? `<div class="win-meta">
                     <span class="${paceCls} trunc">${esc(paceTxt)}</span>
                     ${w.previousReset ? `<span class="muted shrink-0">${t('上轮余', 'Prev')} ${w.previousReset.remainingPercent.toFixed(0)}% (${fmtLocalShort(w.previousReset.capturedAt)})</span>` : ''}

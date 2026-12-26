@@ -1,5 +1,8 @@
 pub mod accounts;
+pub mod quota_tokens;
 pub mod strategy;
+
+pub use quota_tokens::QuotaTokenEstimate;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -18,6 +21,7 @@ use crate::paths::{
     codex_account_selector, hash_usage_identity, mask_email, sha256_hex, stable_card_key,
     user_home,
 };
+use crate::providers::quota_tokens::CodexQuotaTokenTracker;
 use crate::providers::strategy::{
     CodexResetCards, PaceInfo, QuotaRateHistory, compute_pace_info_with_context,
     lookup_previous_reset, update_codex_reset_history, window_duration_ticks,
@@ -33,6 +37,204 @@ fn oauth_refresh_disabled() -> bool {
     std::env::var("ZTB_DISABLE_REFRESH")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Some(trimmed.to_string());
+        }
+        return None;
+    }
+    if trimmed.contains(char::is_whitespace) || trimmed.contains(';') {
+        return None;
+    }
+    Some(format!("http://{trimmed}"))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedProxyConfig {
+    all: Option<String>,
+    http: Option<String>,
+    https: Option<String>,
+}
+
+fn parse_windows_proxy_server(raw: &str) -> ParsedProxyConfig {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ParsedProxyConfig::default();
+    }
+    if !trimmed.contains('=') {
+        return ParsedProxyConfig {
+            all: normalize_proxy_url(trimmed),
+            ..Default::default()
+        };
+    }
+    let mut cfg = ParsedProxyConfig::default();
+    for part in trimmed.split(';') {
+        let Some((scheme, addr)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let Some(url) = normalize_proxy_url(addr) else {
+            continue;
+        };
+        match scheme.trim().to_ascii_lowercase().as_str() {
+            "http" => cfg.http = Some(url),
+            "https" => cfg.https = Some(url),
+            _ => {}
+        }
+    }
+    cfg
+}
+
+fn merge_no_proxy_csv(extra: &[Option<String>]) -> String {
+    let mut entries: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
+    for raw in extra.iter().flatten() {
+        for part in raw.split(|c| c == ',' || c == ';') {
+            let t = part.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("<local>") {
+                continue;
+            }
+            if !entries.iter().any(|e| e.eq_ignore_ascii_case(t)) {
+                entries.push(t.to_string());
+            }
+        }
+    }
+    entries.join(",")
+}
+
+fn read_windows_system_proxy() -> (ParsedProxyConfig, Option<String>) {
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows::core::PCWSTR;
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0"
+        .encode_utf16()
+        .collect();
+    let enable_name: Vec<u16> = "ProxyEnable\0".encode_utf16().collect();
+    let mut enabled: u32 = 0;
+    let mut len: u32 = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(enable_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut enabled as *mut u32).cast()),
+            Some(&mut len),
+        )
+        .is_ok()
+    };
+    if !ok || enabled == 0 {
+        return (ParsedProxyConfig::default(), None);
+    }
+
+    let read_sz = |name: &str| -> Option<String> {
+        let wide_name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let mut bytes: u32 = 0;
+        let query_ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(wide_name.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                Some(&mut bytes),
+            )
+            .is_ok()
+        };
+        if !query_ok || bytes < 2 || bytes > 16_384 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let read_ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(wide_name.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+            .is_ok()
+        };
+        if !read_ok {
+            return None;
+        }
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..nul]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+
+    let server = read_sz("ProxyServer")
+        .map(|s| parse_windows_proxy_server(&s))
+        .unwrap_or_default();
+    let override_list = read_sz("ProxyOverride");
+    (server, override_list)
+}
+
+fn resolve_env_proxy() -> (ParsedProxyConfig, Option<String>) {
+    let get = |k1: &str, k2: &str| {
+        std::env::var(k1)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var(k2).ok().filter(|s| !s.trim().is_empty()))
+    };
+    let all = get("ALL_PROXY", "all_proxy").and_then(|v| normalize_proxy_url(&v));
+    let http = get("HTTP_PROXY", "http_proxy").and_then(|v| normalize_proxy_url(&v));
+    let https = get("HTTPS_PROXY", "https_proxy").and_then(|v| normalize_proxy_url(&v));
+    let no_proxy = get("NO_PROXY", "no_proxy");
+    (ParsedProxyConfig { all, http, https }, no_proxy)
+}
+
+fn build_http_client() -> Client {
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(5))
+        .user_agent("ZGSTokenBar/3.0")
+        .no_proxy();
+
+    let disabled = std::env::var("ZTB_DISABLE_PROXY")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !disabled {
+        let (env_cfg, env_no) = resolve_env_proxy();
+        let (cfg, win_no) = if env_cfg.all.is_some() || env_cfg.http.is_some() || env_cfg.https.is_some() {
+            (env_cfg, None)
+        } else {
+            read_windows_system_proxy()
+        };
+        let no_proxy_csv = merge_no_proxy_csv(&[env_no, win_no]);
+        let attach_no_proxy = |p: reqwest::Proxy| {
+            p.no_proxy(reqwest::NoProxy::from_string(&no_proxy_csv))
+        };
+        if let Some(url) = cfg.all {
+            if let Ok(p) = reqwest::Proxy::all(&url) {
+                builder = builder.proxy(attach_no_proxy(p));
+            }
+        }
+        if let Some(url) = cfg.http {
+            if let Ok(p) = reqwest::Proxy::http(&url) {
+                builder = builder.proxy(attach_no_proxy(p));
+            }
+        }
+        if let Some(url) = cfg.https {
+            if let Ok(p) = reqwest::Proxy::https(&url) {
+                builder = builder.proxy(attach_no_proxy(p));
+            }
+        }
+    }
+
+    builder.build().unwrap_or_else(|_| Client::new())
 }
 
 fn claude_backoff_map() -> &'static Mutex<HashMap<String, DateTime<Utc>>> {
@@ -73,6 +275,8 @@ pub struct QuotaWindow {
     pub pace_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace: Option<PaceInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_estimate: Option<QuotaTokenEstimate>,
 }
 
 impl QuotaWindow {
@@ -163,6 +367,12 @@ pub struct QuotaCard {
     pub benefits: QuotaBenefits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_cards: Option<CodexResetCards>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_today_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_today_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_lifetime_tokens: Option<i64>,
     pub captured_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempted_at: Option<DateTime<Utc>>,
@@ -170,6 +380,15 @@ pub struct QuotaCard {
 }
 
 impl QuotaCard {
+    /// Returns authoritative per-account today tokens when captured for the current UTC date.
+    pub fn account_today_tokens_for(&self, now: DateTime<Utc>) -> Option<i64> {
+        let tokens = self.account_today_tokens.filter(|&v| v >= 0)?;
+        let today_utc = now.format("%Y-%m-%d").to_string();
+        match self.account_today_date.as_deref() {
+            Some(d) if d == today_utc => Some(tokens),
+            _ => None,
+        }
+    }
     /// Canonical Dock item ID matching legacy .NET `hiddenDockItems` (`{module}:account:{sha16}`).
     pub fn dock_item_id(&self) -> String {
         let mod_id = provider_module_id(&self.provider);
@@ -309,12 +528,7 @@ pub struct QuotaEngine {
 
 impl QuotaEngine {
     pub fn new(paths: AppPaths) -> Self {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(12))
-            .connect_timeout(Duration::from_secs(5))
-            .user_agent("ZGSTokenBar/3.0")
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let client = build_http_client();
         Self { client, paths }
     }
 
@@ -479,9 +693,24 @@ impl QuotaEngine {
             cards.push(dc);
         }
 
-        // Preserve last valid windows/captured_at ONLY when a transient (non-auth) fetch fails!
-        // Never mask 401/403/revoked auth failures with stale cached quota windows.
+        // Preserve last valid windows/captured_at ONLY when a transient (non-auth) fetch fails,
+        // and carry forward same-day per-account profile totals if `/profiles/me` briefly failed.
+        let today_utc = now.format("%Y-%m-%d").to_string();
         for card in &mut cards {
+            if let Some(prev) = prev_cards.get(&card.key) {
+                let same_acct = card.selector == prev.selector && card.identity_hash == prev.identity_hash;
+                if same_acct && card.error.is_none() {
+                    if card.account_today_tokens.is_none()
+                        && prev.account_today_date.as_deref() == Some(today_utc.as_str())
+                    {
+                        card.account_today_tokens = prev.account_today_tokens;
+                        card.account_today_date = prev.account_today_date.clone();
+                    }
+                    if card.account_lifetime_tokens.is_none() {
+                        card.account_lifetime_tokens = prev.account_lifetime_tokens;
+                    }
+                }
+            }
             if let Some(err) = card.error.as_deref() {
                 if card.windows.is_empty() && !is_auth_error_text(err) {
                     if let Some(prev) = prev_cards.get(&card.key) {
@@ -492,6 +721,15 @@ impl QuotaEngine {
                                 card.subscription_active_until = card.subscription_active_until.or(prev.subscription_active_until);
                                 card.credits_balance = card.credits_balance.or(prev.credits_balance);
                                 if card.benefits.is_empty() {card.benefits.clone_from(&prev.benefits);}
+                                if card.account_today_tokens.is_none()
+                                    && prev.account_today_date.as_deref() == Some(today_utc.as_str())
+                                {
+                                    card.account_today_tokens = prev.account_today_tokens;
+                                    card.account_today_date = prev.account_today_date.clone();
+                                }
+                                if card.account_lifetime_tokens.is_none() {
+                                    card.account_lifetime_tokens = prev.account_lifetime_tokens;
+                                }
                             }
                             if card.reset_cards.is_none() {
                                 card.reset_cards = prev.reset_cards.clone();
@@ -532,8 +770,13 @@ impl QuotaEngine {
         rate_hist.record(cards, now);
         rate_hist.save(&self.paths);
 
+        let mut token_tracker = CodexQuotaTokenTracker::load(&self.paths);
+        if token_tracker.observe_cards(cards, now) {
+            token_tracker.save(&self.paths);
+        }
+
         update_codex_reset_history(&mut reset_hist, cards, now);
-        enrich_cards_with_map(cards, &reset_hist, Some(&rate_hist), now);
+        enrich_cards_with_map(cards, &reset_hist, Some(&rate_hist), Some(&token_tracker), now);
 
         let root = serde_json::json!({
             "cards": cards,
@@ -700,6 +943,9 @@ impl QuotaEngine {
                         subscription_active_until: None,
                         benefits: Default::default(),
                         reset_cards: None,
+                        account_today_tokens: None,
+                        account_today_date: None,
+                        account_lifetime_tokens: None,
                         captured_at: None,
                         attempted_at: Some(now),
                         error: Some(format!(
@@ -788,6 +1034,9 @@ impl QuotaEngine {
                 subscription_active_until: None,
                 benefits: Default::default(),
                 reset_cards: None,
+                account_today_tokens: None,
+                account_today_date: None,
+                account_lifetime_tokens: None,
                 captured_at: None,
                 attempted_at: Some(now),
                 error: Some(format!("HTTP {}", resp.status().as_u16())),
@@ -811,6 +1060,7 @@ impl QuotaEngine {
                         previous_reset: None,
                         pace_hint: None,
                         pace: None,
+                        token_estimate: None,
                     });
                 }
             }
@@ -843,6 +1093,9 @@ impl QuotaEngine {
             subscription_active_until: subscription_until(&body),
             benefits: QuotaBenefits::from_usage(&body),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
             error: None,
@@ -904,6 +1157,9 @@ impl QuotaEngine {
                 .or_else(|| v.pointer("/command/data").and_then(subscription_until))),
             benefits: val_opt.as_ref().map(|v|QuotaBenefits::from_usage(v.pointer("/command/data").unwrap_or(v))).unwrap_or_default(),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
             error: None,
@@ -1043,6 +1299,7 @@ impl QuotaEngine {
                         previous_reset: None,
                         pace_hint: None,
                         pace: None,
+                        token_estimate: None,
                     });
                 }
             }
@@ -1068,6 +1325,9 @@ impl QuotaEngine {
             subscription_active_until: None,
             benefits: Default::default(),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
             error: None,
@@ -1129,12 +1389,16 @@ impl QuotaEngine {
                 previous_reset: None,
                 pace_hint: None,
                 pace: None,
+                token_estimate: None,
             }],
             balance_text: None,
             credits_balance: None,
             subscription_active_until: subscription_until(&body),
             benefits: QuotaBenefits::from_usage(&body),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
             error: None,
@@ -1179,6 +1443,7 @@ impl QuotaEngine {
                         previous_reset: None,
                         pace_hint: None,
                         pace: None,
+                        token_estimate: None,
                     });
                 }
             }
@@ -1207,6 +1472,9 @@ impl QuotaEngine {
             subscription_active_until: None,
             benefits: Default::default(),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
             error: None,
@@ -1257,6 +1525,9 @@ impl QuotaEngine {
             subscription_active_until: None,
             benefits: Default::default(),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
             error: None,
@@ -1300,6 +1571,9 @@ impl QuotaEngine {
             subscription_active_until: None,
             benefits: Default::default(),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
             error: None,
@@ -1405,6 +1679,9 @@ impl QuotaEngine {
             subscription_active_until: None,
             benefits: Default::default(),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: Some(cap_at),
             attempted_at: Some(now),
             error: err,
@@ -1646,6 +1923,9 @@ async fn fetch_single_codex(
                 subscription_active_until: None,
                 benefits: Default::default(),
                 reset_cards: None,
+                account_today_tokens: None,
+                account_today_date: None,
+                account_lifetime_tokens: None,
                 captured_at: None,
                 attempted_at: Some(now),
                 error: Some(err_msg),
@@ -1660,6 +1940,7 @@ async fn fetch_single_codex(
             reset_cards = Some(detail);
         }
     }
+    let profile_stats = fetch_codex_profile_stats(client, &cred, now).await;
 
     Some(QuotaCard {
         key: cred.key,
@@ -1678,9 +1959,85 @@ async fn fetch_single_codex(
         subscription_active_until: sub_until,
         benefits: QuotaBenefits::from_usage(&body),
         reset_cards,
+        account_today_tokens: profile_stats.as_ref().and_then(|s| s.today_tokens),
+        account_today_date: profile_stats.as_ref().and_then(|s| s.today_date.clone()),
+        account_lifetime_tokens: profile_stats.as_ref().map(|s| s.lifetime_tokens),
         captured_at: Some(now),
         attempted_at: Some(now),
         error: None,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexProfileStats {
+    lifetime_tokens: i64,
+    today_tokens: Option<i64>,
+    today_date: Option<String>,
+}
+
+async fn fetch_codex_profile_stats(
+    client: &Client,
+    cred: &CodexCred,
+    now: DateTime<Utc>,
+) -> Option<CodexProfileStats> {
+    let mut req = client
+        .get("https://chatgpt.com/backend-api/wham/profiles/me")
+        .timeout(Duration::from_secs(6))
+        .header("Authorization", format!("Bearer {}", cred.access_token))
+        .header("Accept", "application/json")
+        .header("Cache-Control", "no-cache")
+        .header("User-Agent", "codex-cli");
+    if let Some(aid) = &cred.account_id {
+        req = req.header("ChatGPT-Account-Id", aid);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: Value = resp.json().await.ok()?;
+    parse_codex_profile_stats(&body, now)
+}
+
+fn parse_codex_profile_stats(body: &Value, now: DateTime<Utc>) -> Option<CodexProfileStats> {
+    let stats = body.get("stats")?.as_object()?;
+    let lifetime_tokens = stats
+        .get("lifetime_tokens")
+        .and_then(|v| v.as_i64())
+        .filter(|&v| v >= 0)?;
+    let today_utc = now.format("%Y-%m-%d").to_string();
+    let (today_tokens, today_date) = match stats.get("daily_usage_buckets").and_then(|v| v.as_array()) {
+        Some(buckets) => {
+            let mut valid = true;
+            let mut today_sum: i64 = 0;
+            for b in buckets {
+                let Some(obj) = b.as_object() else {
+                    valid = false;
+                    break;
+                };
+                let Some(date) = obj.get("start_date").and_then(|v| v.as_str()).map(str::trim) else {
+                    valid = false;
+                    break;
+                };
+                let Some(toks) = obj.get("tokens").and_then(|v| v.as_i64()).filter(|&n| n >= 0) else {
+                    valid = false;
+                    break;
+                };
+                if date == today_utc {
+                    today_sum = today_sum.saturating_add(toks);
+                }
+            }
+            if valid {
+                (Some(today_sum), Some(today_utc))
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    };
+    Some(CodexProfileStats {
+        lifetime_tokens,
+        today_tokens,
+        today_date,
     })
 }
 
@@ -1777,6 +2134,9 @@ fn build_codex_card_from_cockpit_snapshot(
         subscription_active_until: sub_until,
         benefits: QuotaBenefits::from_usage(raw),
         reset_cards,
+        account_today_tokens: None,
+        account_today_date: None,
+        account_lifetime_tokens: None,
         captured_at: Some(captured_at),
         attempted_at: Some(now),
         error: None,
@@ -2191,6 +2551,7 @@ fn parse_codex_window(w: &Value) -> Option<QuotaWindow> {
         previous_reset: None,
         pace_hint: None,
         pace: None,
+        token_estimate: None,
     })
 }
 
@@ -2248,6 +2609,7 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
                         previous_reset: w.get("previousReset").and_then(|v|serde_json::from_value(v.clone()).ok()),
                         pace_hint: None,
                         pace: None,
+                        token_estimate: w.get("tokenEstimate").and_then(|v| serde_json::from_value(v.clone()).ok()),
                     })
                 })
                 .collect()
@@ -2286,6 +2648,9 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
         benefits: item.get("benefits").and_then(|v|serde_json::from_value(v.clone()).ok())
             .unwrap_or_else(||QuotaBenefits::from_usage(item)),
         reset_cards,
+        account_today_tokens: item.get("accountTodayTokens").and_then(|v| v.as_i64()).filter(|&n| n >= 0),
+        account_today_date: item.get("accountTodayDate").and_then(|v| v.as_str()).map(String::from),
+        account_lifetime_tokens: item.get("accountLifetimeTokens").and_then(|v| v.as_i64()).filter(|&n| n >= 0),
         captured_at: parse_ts(item.get("capturedAt")),
         attempted_at: parse_ts(item.get("attemptedAt")),
         error: None,
@@ -2337,6 +2702,7 @@ fn merge_cockpit_cards(
                             previous_reset: None,
                             pace_hint: None,
                             pace: None,
+                            token_estimate: None,
                         }
                     })
                     .collect()
@@ -2360,6 +2726,9 @@ fn merge_cockpit_cards(
                 subscription_active_until: acc.subscription_active_until,
                 benefits: Default::default(),
                 reset_cards: None,
+                account_today_tokens: None,
+                account_today_date: None,
+                account_lifetime_tokens: None,
                 captured_at: acc.sampled_at,
                 attempted_at: acc.sampled_at,
                 error: if fresh { None } else { Some(acc.quota_status.clone()) },
@@ -2441,6 +2810,7 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
                             previous_reset: None,
                             pace_hint: None,
                             pace: None,
+                            token_estimate: None,
                         });
                     }
                 }
@@ -2494,6 +2864,7 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
                     previous_reset: None,
                     pace_hint: None,
                     pace: None,
+                    token_estimate: None,
                 });
             }
         }
@@ -2539,6 +2910,7 @@ fn parse_agy_usage_text_fallback(text: &str) -> Vec<QuotaWindow> {
                         previous_reset: None,
                         pace_hint: None,
                         pace: None,
+                        token_estimate: None,
                     });
                 }
             }
@@ -2773,6 +3145,7 @@ fn parse_grok_billing_card(
             previous_reset: None,
             pace_hint: None,
             pace: None,
+            token_estimate: None,
         });
     }
     Some(QuotaCard {
@@ -2792,6 +3165,9 @@ fn parse_grok_billing_card(
         subscription_active_until: subscription_until(root),
         benefits: QuotaBenefits::from_usage(root),
         reset_cards: None,
+        account_today_tokens: None,
+        account_today_date: None,
+        account_lifetime_tokens: None,
         captured_at: Some(now),
         attempted_at: Some(now),
         error: None,
@@ -2961,13 +3337,15 @@ fn enrich_cards_with_history_and_pace(paths: &AppPaths, cards: &mut [QuotaCard],
         .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
         .unwrap_or_default();
     let rate_hist = QuotaRateHistory::load(paths);
-    enrich_cards_with_map(cards, &reset_history, Some(&rate_hist), now);
+    let token_tracker = CodexQuotaTokenTracker::load(paths);
+    enrich_cards_with_map(cards, &reset_history, Some(&rate_hist), Some(&token_tracker), now);
 }
 
 fn enrich_cards_with_map(
     cards: &mut [QuotaCard],
     reset_history: &Map<String, Value>,
     rate_history: Option<&QuotaRateHistory>,
+    token_tracker: Option<&CodexQuotaTokenTracker>,
     now: DateTime<Utc>,
 ) {
     for card in cards.iter_mut() {
@@ -2987,6 +3365,17 @@ fn enrich_cards_with_map(
                 {
                     w.previous_reset = lookup_previous_reset(reset_history, sel, &w.label, ticks)
                         .filter(|pr| card.captured_at.is_none_or(|ts| pr.captured_at < ts));
+                }
+            }
+            if card.provider == "codex" {
+                if let Some(tracker) = token_tracker {
+                    w.token_estimate = tracker.estimate_for(
+                        &card.key,
+                        card.selector.as_deref(),
+                        &w.label,
+                        w.duration_seconds,
+                        w.resets_at,
+                    );
                 }
             }
             let samples = rate_history
@@ -3123,6 +3512,9 @@ mod tests {
             subscription_active_until: None,
             benefits: Default::default(),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: None,
             attempted_at: None,
             error: None,
@@ -3190,6 +3582,7 @@ mod tests {
                     previous_reset: None,
                     pace_hint: None,
                     pace: None,
+                    token_estimate: None,
                 },
                 QuotaWindow {
                     label: "Claude / GPT".into(),
@@ -3200,6 +3593,7 @@ mod tests {
                     previous_reset: None,
                     pace_hint: None,
                     pace: None,
+                    token_estimate: None,
                 },
             ],
             balance_text: None,
@@ -3207,6 +3601,9 @@ mod tests {
             subscription_active_until: None,
             benefits: Default::default(),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
             error: None,
@@ -3367,5 +3764,68 @@ mod tests {
         assert_eq!(updated["tokens"]["access_token"], "next-acc");
         assert_eq!(updated["tokens"]["refresh_token"], "next-ref");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn proxy_normalization_and_codex_profile_stats_parsing() {
+        assert_eq!(normalize_proxy_url("127.0.0.1:7897").as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(
+            normalize_proxy_url("http://127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(normalize_proxy_url("socks5://127.0.0.1:7897"), None);
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7897"),
+            ParsedProxyConfig {
+                all: Some("http://127.0.0.1:7897".into()),
+                http: None,
+                https: None,
+            }
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7897;https=127.0.0.1:7898;socks=127.0.0.1:7899"),
+            ParsedProxyConfig {
+                all: None,
+                http: Some("http://127.0.0.1:7897".into()),
+                https: Some("http://127.0.0.1:7898".into()),
+            }
+        );
+        let merged = merge_no_proxy_csv(&[Some("<local>;10.*".into()), Some("localhost,192.168.*".into())]);
+        assert!(merged.contains("127.0.0.1"));
+        assert!(merged.contains("10.*"));
+        assert!(merged.contains("192.168.*"));
+        assert!(!merged.contains("<local>"));
+
+        let now = DateTime::parse_from_rfc3339("2026-12-26T15:00:00Z").unwrap().with_timezone(&Utc);
+        let payload = serde_json::json!({
+            "stats": {
+                "lifetime_tokens": 240_877_318_724_i64,
+                "daily_usage_buckets": [
+                    { "start_date": "2026-12-25", "tokens": 108_395_186_i64 },
+                    { "start_date": "2026-12-26", "tokens": 831_150_053_i64 }
+                ]
+            }
+        });
+        let parsed = parse_codex_profile_stats(&payload, now).unwrap();
+        assert_eq!(parsed.lifetime_tokens, 240_877_318_724);
+        assert_eq!(parsed.today_tokens, Some(831_150_053));
+        assert_eq!(parsed.today_date.as_deref(), Some("2026-12-26"));
+
+        // Valid buckets without today's entry still report explicit 0 for today.
+        let zero_today = serde_json::json!({
+            "stats": {
+                "lifetime_tokens": 50_000,
+                "daily_usage_buckets": [
+                    { "start_date": "2026-12-25", "tokens": 12_345 }
+                ]
+            }
+        });
+        let parsed_zero = parse_codex_profile_stats(&zero_today, now).unwrap();
+        assert_eq!(parsed_zero.today_tokens, Some(0));
+        assert_eq!(parsed_zero.today_date.as_deref(), Some("2026-12-26"));
+
+        // Negative lifetime_tokens rejected.
+        let invalid = serde_json::json!({"stats": {"lifetime_tokens": -1}});
+        assert!(parse_codex_profile_stats(&invalid, now).is_none());
     }
 }

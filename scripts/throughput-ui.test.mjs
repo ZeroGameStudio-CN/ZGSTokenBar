@@ -55,6 +55,15 @@ test('subscription badges retain reported zeroes, expiry and billing semantics',
   assert.match(badges, /重置卡 0 张/);
   assert.equal(page.window.badges({ provider: 'codex' }).length, 0);
   assert.match(page.window.badges({ benefits: { creditsUnlimited: true } }).join(' '), /不限/);
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  assert.match(
+    page.window.badges({ provider: 'codex', accountTodayTokens: 831_150_000, accountTodayDate: todayUtc }, todayUtc).join(' '),
+    /本账号今日 831\.15M tok/,
+  );
+  assert.equal(
+    page.window.badges({ provider: 'codex', accountTodayTokens: 831_150_000, accountTodayDate: '2020-01-01' }, todayUtc).length,
+    0,
+  );
 });
 
 function panelHarness(...ids) {
@@ -64,7 +73,7 @@ function panelHarness(...ids) {
     window: {}, setInterval() {}, requestAnimationFrame(fn) {fn(); return 0;},
   };
   const source = readFileSync('crates/zgs-app/src/ui/app.js','utf8');
-  vm.runInNewContext(source.replace("post('ready');", "window.panel = {S, patchRouter, patchUsageLedger};"), page);
+  vm.runInNewContext(source.replace("post('ready');", "window.panel = {S, patchRouter, patchUsageLedger, patchQuota};"), page);
   return { ...page.window.panel, elements };
 }
 
@@ -106,4 +115,49 @@ test('thirty day weekly and daily activity cover the same dates', () => {
     const values=Array.from(html.matchAll(/data-hval="(\d+)"/g), m=>Number(m[1]));
     assert.equal(values.reduce((a,b)=>a+b,0),3000);
   }
+});
+
+test('quota panel renders per-account today tokens and 100% token and USD estimates', () => {
+  const { S, patchQuota, elements } = panelHarness('q-grid', 'q-scroll', 'q-advice', 'q-count');
+  S.mountedView = 'quota';
+  const todayUtc = '2026-12-26';
+  S.parts.quota = {
+    todayUtcDate: todayUtc,
+    providerUsdPerToken: { codex: 0.0000006 },
+    cardMeta: { 'codex.a': { dockStatus: 'visible' }, 'codex.b': { dockStatus: 'visible' } },
+    quota: {
+      cards: [
+        {
+          key: 'codex.a', provider: 'codex', label: 'Codex · 1', badge: 'pro', accent: '#45bfa3',
+          accountTodayTokens: 831_150_000, accountTodayDate: todayUtc,
+          windows: [{
+            label: '7d', usedPercent: 50, durationSeconds: 604800,
+            tokenEstimate: {
+              observedTokens: 5_000_000_000, observedSpanPercent: 50, coversCycleStart: true,
+              currentCapacityTokens: 10_000_000_000, averageCapacityTokens: 9_000_000_000,
+              completedCycles: 7, source: 'profile-lifetime',
+            },
+          }],
+        },
+        {
+          key: 'codex.b', provider: 'codex', label: 'Codex · 2', badge: 'pro', accent: '#45bfa3',
+          accountTodayTokens: 1_708_840_000, accountTodayDate: todayUtc,
+          windows: [{
+            label: '7d', usedPercent: 100, durationSeconds: 604800,
+            tokenEstimate: {
+              observedTokens: 0, observedSpanPercent: 0, coversCycleStart: false,
+              currentCapacityTokens: null, averageCapacityTokens: 6_000_000_000,
+              completedCycles: 10, source: 'profile-lifetime',
+            },
+          }],
+        },
+      ],
+    },
+  };
+  patchQuota();
+  const html = elements.get('q-grid').innerHTML;
+  assert.match(html, /本账号今日 831\.15M tok/);
+  assert.match(html, /本账号今日 1\.71B tok/);
+  assert.match(html, /满额估算 ≈10\.00B · ≈\$6,000/);
+  assert.match(html, /均满额 ≈6\.00B · ≈\$3,600 \(10轮\)/);
 });

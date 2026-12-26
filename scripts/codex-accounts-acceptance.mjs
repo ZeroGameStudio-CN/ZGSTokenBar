@@ -85,10 +85,61 @@ assert.equal(idle.windows[0].previousReset.remainingPercent, 0);
 assert.equal(Date.parse(idle.windows[0].previousReset.capturedAt), Date.parse(previousAt));
 assert.equal(quotas.find(row => row.id === selector(a)).status, 'not_observed');
 const refills = [[selector(a), 98], [selector(b), 99]];
+const todayUtc = now.slice(0, 10);
+const localNow = new Date();
+const todayLocal = `${localNow.getFullYear()}-${String(localNow.getMonth() + 1).padStart(2, '0')}-${String(localNow.getDate()).padStart(2, '0')}`;
+const resetIso = new Date(Date.now() + 86400000).toISOString();
+fs.writeFileSync(path.join(data, 'codex-token-usage-index.json'), JSON.stringify({
+  schemaVersion: 9,
+  files: [{
+    key: 'fixture-codex-pricing',
+    hasTokenData: true,
+    totalTokens: 10_000_000,
+    latestLocalDate: todayLocal,
+    latestDayTokens: 10_000_000,
+    accountingVersion: 2,
+    dailyModelUsage: [{
+      localDate: todayLocal,
+      model: 'gpt-5.4',
+      pricingTier: 'standard',
+      isLongContext: false,
+      inputTokens: 9_000_000,
+      cachedInputTokens: 8_000_000,
+      outputTokens: 1_000_000,
+      unattributedTokens: 0,
+      cacheWriteInputTokens: 0,
+    }],
+  }],
+  conversationHistory: [],
+}));
+fs.writeFileSync(path.join(data, 'codex-quota-token-history.json'), JSON.stringify({
+  schemaVersion: 1,
+  series: [
+    {
+      cardKey: selector(a), windowLabel: '7d', durationTicks: 6048000000000,
+      currentResetsAt: resetIso, currentMinUsedPercent: 0, currentMaxUsedPercent: 50,
+      currentObservedTokens: 5_000_000_000, currentLastObservedAt: now,
+      currentSources: [{ sourceKey: 'profile-lifetime', lastCapturedAt: now, lastTotalTokens: 100_000_000_000 }],
+      currentActiveSource: 'profile-lifetime', currentActiveObservedTokens: 5_000_000_000,
+      completedCycleCount: 2, capacityTokenSum: 18_000_000_000, maxCapacityTokens: 10_000_000_000,
+    },
+    {
+      cardKey: selector(b), windowLabel: '7d', durationTicks: 6048000000000,
+      currentResetsAt: resetIso, currentMinUsedPercent: 0, currentMaxUsedPercent: 0,
+      currentObservedTokens: 0, currentLastObservedAt: now,
+      currentSources: [{ sourceKey: 'profile-lifetime', lastCapturedAt: now, lastTotalTokens: 50_000_000_000 }],
+      currentActiveSource: 'profile-lifetime', currentActiveObservedTokens: 0,
+      completedCycleCount: 3, capacityTokenSum: 18_000_000_000, maxCapacityTokens: 7_000_000_000,
+    },
+  ],
+}));
 fs.writeFileSync(path.join(data, 'quota-cache.json'), JSON.stringify({
-  cards: refills.map(([id]) => ({ key: id, provider: 1, label: 'Codex', badge: 'pro', accent: '#10a37f', active: false,
+  cards: refills.map(([id], idx) => ({ key: id, provider: 1, label: 'Codex', badge: 'pro', accent: '#10a37f', active: false,
     hasAccountIdentity: true, codexImport: 0, codexAccountSelector: id, capturedAt: now,
-    windows: [{ label: '7d', usedPercent: 0, resetsAt: new Date(Date.now() + 86400000).toISOString(), duration: '7.00:00:00' }] })),
+    accountTodayTokens: idx === 0 ? 831_150_000 : 1_708_840_000,
+    accountTodayDate: todayUtc,
+    accountLifetimeTokens: idx === 0 ? 100_000_000_000 : 50_000_000_000,
+    windows: [{ label: '7d', usedPercent: 0, resetsAt: resetIso, duration: '7.00:00:00' }] })),
   health: [], capturedAt: now,
   codexResetHistory: Object.fromEntries(refills.map(([id, remainingPercent]) => [
     [id, '7d', '6048000000000'].join('\0'),
@@ -96,11 +147,23 @@ fs.writeFileSync(path.join(data, 'quota-cache.json'), JSON.stringify({
   ])),
 }));
 const full = call(['quota']).result.accounts;
-for (const [id, remaining] of refills) {
-  const [window] = full.find(row => row.id === id).windows;
+for (const [idx, [id, remaining]] of refills.entries()) {
+  const row = full.find(item => item.id === id);
+  const [window] = row.windows;
   assert.equal(window.remainingPercent, 100);
   assert.equal(window.previousReset.remainingPercent, remaining);
   assert.equal(Date.parse(window.previousReset.capturedAt), Date.parse(previousAt));
+  assert.equal(row.accountTodayTokens, idx === 0 ? 831_150_000 : 1_708_840_000);
+  assert.equal(row.accountTodayDate, todayUtc);
+  if (idx === 0) {
+    assert.equal(window.tokenEstimate.currentCapacityTokens, 10_000_000_000);
+    assert.equal(window.tokenEstimate.averageCapacityTokens, 9_000_000_000);
+    assert.ok(window.estimated100PercentUsd > 0, 'current 100% USD estimate present');
+  } else {
+    assert.equal(window.tokenEstimate.currentCapacityTokens, undefined);
+    assert.equal(window.tokenEstimate.averageCapacityTokens, 6_000_000_000);
+    assert.ok(window.estimated100PercentUsd > 0, 'historical 100% USD estimate present');
+  }
 }
 assert.equal(call(['remove', '--id', selector(a)]).result.changed, 1);
 assert.equal(call(['remove', '--id', selector(a)]).result.changed, 0);

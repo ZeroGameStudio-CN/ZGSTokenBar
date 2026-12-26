@@ -73,6 +73,7 @@ fn native_hover_frames() {
         previous_reset: None,
         pace_hint: None,
         pace: None,
+        token_estimate: None,
     })
     .collect();
     let mut codex = ring.clone();
@@ -528,4 +529,125 @@ fn wheel_precision_and_provider_positions_are_independent() {
     assert_eq!(s.offset, 1);
     s.scroll(1, 4, 4);
     assert_eq!(s.offset, 0);
+}
+
+#[test]
+fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_estimates() {
+    let now = Utc::now();
+    let today_utc = now.format("%Y-%m-%d").to_string();
+    let mut card: QuotaCard = serde_json::from_value(json!({
+        "provider": "codex",
+        "key": "codex.acct1",
+        "selector": "codex.acct1",
+        "active": true,
+        "source": "local",
+        "label": "Codex · 1",
+        "badge": "pro",
+        "accent": "#45bfa3",
+        "accountHint": "a***@example.com",
+        "accountTodayTokens": 831_150_000_i64,
+        "accountTodayDate": today_utc,
+        "accountLifetimeTokens": 240_800_000_000_i64,
+        "capturedAt": now,
+        "windows": [{
+            "label": "7d",
+            "usedPercent": 87.0,
+            "resetsAt": now + chrono::Duration::days(6),
+            "durationSeconds": 604800,
+            "unlimited": false,
+            "tokenEstimate": {
+                "observedTokens": 5_000_000_000_i64,
+                "observedSpanPercent": 50.0,
+                "coversCycleStart": false,
+                "currentCapacityTokens": 10_000_000_000_i64,
+                "averageCapacityTokens": 9_000_000_000_i64,
+                "maxCapacityTokens": 12_000_000_000_i64,
+                "completedCycles": 7,
+                "source": "profile-lifetime"
+            }
+        }]
+    }))
+    .unwrap();
+    let mut tokens = UnifiedTokenSummary::default();
+    tokens.periods.insert(
+        "today".into(),
+        vec![serde_json::from_value(json!({
+            "providerId": "codex",
+            "displayName": "Codex",
+            "tokens": 2_540_000_000_i64,
+            "sharePercent": 100.0,
+            "inputTokens": 2_500_000_000_i64,
+            "cacheReadTokens": 2_400_000_000_i64,
+            "cacheWriteTokens": 0,
+            "cacheHitPercent": 96.0,
+            "usdEstimate": 1524.0,
+            "unpricedTokens": 0
+        }))
+        .unwrap()],
+    );
+    tokens.periods.insert(
+        "week".into(),
+        vec![serde_json::from_value(json!({
+            "providerId": "codex",
+            "displayName": "Codex",
+            "tokens": 10_000_000_000_i64,
+            "sharePercent": 100.0,
+            "inputTokens": 9_900_000_000_i64,
+            "cacheReadTokens": 9_700_000_000_i64,
+            "cacheWriteTokens": 0,
+            "cacheHitPercent": 98.0,
+            "usdEstimate": 6000.0,
+            "unpricedTokens": 0
+        }))
+        .unwrap()],
+    );
+
+    let ui = PreviewState::default();
+    let frame_zh = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
+    assert!(frame_zh.contains_label("本账号今日"));
+    assert!(frame_zh.contains_label(&format!("{} tok", fmt_tokens_short(831_150_000))));
+    assert!(frame_zh.contains_label("满额 ≈10.00B"));
+    assert!(frame_zh.contains_label("≈$6000 · 样本50%"));
+
+    // Historical fallback when current cycle has < 1% sample.
+    card.windows[0].token_estimate.as_mut().unwrap().current_capacity_tokens = None;
+    card.windows[0].token_estimate.as_mut().unwrap().observed_span_percent = 0.0;
+    card.windows[0].token_estimate.as_mut().unwrap().observed_tokens = 0;
+    let frame_hist = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
+    assert!(frame_hist.contains_label("均满额 ≈9.00B"));
+    assert!(frame_hist.contains_label("≈$5400 · 7轮"));
+
+    if std::env::var_os("ZGSTOKENBAR_PREVIEW_DIR").is_some() {
+        let (w, h) = PreviewRenderer::unified_logical_size();
+        let mut renderer = PreviewRenderer::new().unwrap();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                w * 144 / 96,
+                h * 144 / 96,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        renderer.warm(hwnd);
+        renderer.present(hwnd, 144, "midnight", &frame_zh);
+        check_frame(&renderer, "quota-account-estimate-zh-144");
+        renderer.present(hwnd, 144, "midnight", &frame_hist);
+        check_frame(&renderer, "quota-account-history-zh-144");
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    // Without accountTodayTokens, falls back cleanly to platform today.
+    card.account_today_tokens = None;
+    let frame_plat = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
+    assert!(frame_plat.contains_label("本平台今日"));
+    assert!(frame_plat.contains_label("2.54B tok"));
 }

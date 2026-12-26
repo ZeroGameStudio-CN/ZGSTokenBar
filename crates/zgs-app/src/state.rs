@@ -16,7 +16,8 @@ use zgs_core::ipc::{
 use zgs_core::ledger::{UnifiedTokenLedger, UnifiedTokenSummary};
 use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::{
-    CodexAccountRow, list_cockpit_accounts, manage_codex_accounts, sync_cockpit_accounts,
+    CodexAccountRow, list_cockpit_accounts, manage_codex_accounts,
+    manage_codex_accounts_with_rate, sync_cockpit_accounts,
 };
 use zgs_core::providers::strategy::{
     CodexAccountAdvice, QuotaAlertEvent, QuotaMilestoneTracker,
@@ -807,6 +808,13 @@ impl SharedAppState {
                 })
                 .collect();
             sent.quota = self.revs.quota;
+            let mut provider_usd_per_token = BTreeMap::new();
+            for prov in ["codex", "antigravity", "claude", "grok"] {
+                if let Some(rate) = self.tokens.provider_usd_per_token(prov) {
+                    provider_usd_per_token.insert(prov.to_string(), rate);
+                }
+            }
+            let today_utc = Utc::now().format("%Y-%m-%d").to_string();
             parts.insert(
                 "quota".into(),
                 json!({
@@ -816,6 +824,8 @@ impl SharedAppState {
                         "cardMeta": card_meta,
                         "codexAdvice": self.codex_advice,
                         "focusCardKey": self.focus_card_key,
+                        "providerUsdPerToken": provider_usd_per_token,
+                        "todayUtcDate": today_utc,
                     }
                 }),
             );
@@ -1115,14 +1125,43 @@ impl SharedAppState {
         let frame = self.preview_frame();
         let v = frame.as_ref().map(|f| f.viewport()).unwrap_or_default();
         let quota = if let Some(PreviewTarget::Quota(key)) = &self.preview.target {
-            self.quota.cards.iter().find(|c| &c.key == key).map(|c| json!({
-                "windows": c.windows.len(),
-                "windowSamples":self.samples.get(key),
-                "hasExpiry": c.subscription_active_until.is_some(),
-                "hasBillingPeriod": c.benefits.billing_end.is_some(),
-                "hasCreditsInfo": c.credits_balance.is_some() || c.benefits.credits_unlimited || c.benefits.has_credits.is_some(),
-                "hasResetCardsInfo": c.reset_cards.is_some(),
-            }))
+            let now = Utc::now();
+            self.quota.cards.iter().find(|c| &c.key == key).map(|c| {
+                let mode = self.settings.ring_window_mode_for(&c.provider);
+                let primary = c
+                    .select_primary_and_secondary(mode, &self.settings.antigravity_primary_group)
+                    .0
+                    .or_else(|| c.windows.first());
+                let acct_today = c.account_today_tokens_for(now);
+                let usd_rate = self.tokens.provider_usd_per_token(&c.provider);
+                let primary_est = primary.and_then(|w| w.token_estimate.as_ref());
+                let est_tokens = primary_est
+                    .and_then(|e| e.effective_capacity().map(|(cap, _)| cap))
+                    .or_else(|| {
+                        primary.and_then(|w| {
+                            self.samples
+                                .get(key)
+                                .and_then(|m| m.get(&w.label))
+                                .and_then(|s| s.capacity)
+                        })
+                    });
+                let est_usd = est_tokens
+                    .zip(usd_rate)
+                    .map(|(cap, rate)| ((cap as f64 * rate) * 100.0).round() / 100.0);
+                json!({
+                    "windows": c.windows.len(),
+                    "windowSamples": self.samples.get(key),
+                    "hasAccountTodayTokens": acct_today.is_some(),
+                    "accountTodayTokens": acct_today,
+                    "hasTokenEstimate": primary_est.is_some() || est_tokens.is_some(),
+                    "estimated100PercentTokens": est_tokens,
+                    "estimated100PercentUsd": est_usd,
+                    "hasExpiry": c.subscription_active_until.is_some(),
+                    "hasBillingPeriod": c.benefits.billing_end.is_some(),
+                    "hasCreditsInfo": c.credits_balance.is_some() || c.benefits.credits_unlimited || c.benefits.has_credits.is_some(),
+                    "hasResetCardsInfo": c.reset_cards.is_some(),
+                })
+            })
         } else { None };
         json!({
             "quota": quota,
@@ -1947,6 +1986,7 @@ pub fn spawn_background_runtime(
         if let Ok(mut s) = ledger_state.write() {
             s.tokens = init_summary;
             s.revs.ledger += 1;
+            s.revs.quota += 1;
         }
         notify_state_dirty(&ledger_state, main_hwnd_raw);
         crate::webview::trim_process_memory();
@@ -2509,13 +2549,16 @@ async fn handle_ipc_request(
             ApiResponseEnvelope::ok(rid, json!({}))
         }
         "codex.accounts.manage" => {
-            let paths = state.read().unwrap().paths.clone();
+            let (paths, codex_usd_rate) = {
+                let s = state.read().unwrap();
+                (s.paths.clone(), s.tokens.provider_usd_per_token("codex"))
+            };
             let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             let files: Vec<String> = params.get("files").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let ids: Vec<String> = params.get("ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
             let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            match manage_codex_accounts(&paths, action, &files, &ids, all, offset, true) {
+            match manage_codex_accounts_with_rate(&paths, action, &files, &ids, all, offset, true, codex_usd_rate) {
                 Ok(res) => {
                     if res.refresh_requested {
                         let st_c = state.clone();
@@ -3285,12 +3328,16 @@ mod tests {
                 previous_reset: None,
                 pace_hint: None,
                 pace: None,
+                token_estimate: None,
             }],
             balance_text: None,
             credits_balance: None,
             subscription_active_until: None,
             benefits: Default::default(),
             reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_lifetime_tokens: None,
             captured_at: None,
             attempted_at: None,
             error: None,

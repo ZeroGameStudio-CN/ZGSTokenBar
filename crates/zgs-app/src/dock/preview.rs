@@ -1328,14 +1328,22 @@ impl PreviewCard {
             fields.push((if zh { "使用优先级" } else { "Priority" }, format!("#{priority}"), tint));
         }
         let id = if card.provider == "antigravity" { "agy" } else { &card.provider };
-        if let Some(usage) = tokens
+        let platform_today = tokens
             .periods
             .get("today")
             .and_then(|rows| rows.iter().find(|row| row.provider_id == id || row.provider_id == card.provider))
-        {
+            .map(|row| row.tokens);
+        let acct_today = card.account_today_tokens_for(now);
+        if let Some(acct_tokens) = acct_today {
+            fields.push((
+                if zh { "本账号今日" } else { "Account today" },
+                format!("{} tok", fmt_tokens_short(acct_tokens)),
+                MINT,
+            ));
+        } else if let Some(plat_tokens) = platform_today {
             fields.push((
                 if zh { "本平台今日" } else { "Provider today" },
-                format!("{} tok", fmt_tokens_short(usage.tokens)),
+                format!("{} tok", fmt_tokens_short(plat_tokens)),
                 TEXT,
             ));
         }
@@ -1379,6 +1387,23 @@ impl PreviewCard {
                     } else {
                         format!("Applicable {n}   ·   First expiry {date}")
                     }
+                } else if matches!(*label, "本账号今日" | "Account today") {
+                    let mut parts = vec![format!("{label}  {value}")];
+                    if let Some(plat) = platform_today {
+                        parts.push(format!(
+                            "{} {} tok",
+                            if zh { "本平台今日" } else { "Provider today" },
+                            fmt_tokens_short(plat)
+                        ));
+                    }
+                    if let Some(life) = card.account_lifetime_tokens.filter(|&v| v > 0) {
+                        parts.push(format!(
+                            "{} {} tok",
+                            if zh { "账号累计" } else { "Lifetime" },
+                            fmt_tokens_short(life)
+                        ));
+                    }
+                    parts.join("   ·   ")
                 } else {
                     format!("{label}   {value}")
                 };
@@ -1416,12 +1441,14 @@ impl PreviewCard {
                 card.error.as_deref().unwrap_or(if zh { "暂无配额读数" } else { "No quota reading" }),
             );
         }
+        let usd_per_token = tokens.provider_usd_per_token(&card.provider);
         for (i, w) in card.windows.iter().skip(offset).take(c.2.capacity).enumerate() {
             let y = 113 + i as i32 * pitch;
             let rem = w.remaining_percent();
             let chosen = selected.is_some_and(|s| std::ptr::eq(s, w));
             let main = primary.is_some_and(|s| std::ptr::eq(s, w));
             let col = quota_ink(rem, tint);
+            let resolved = resolve_window_estimate(w, usage.and_then(|m| m.get(&w.label)), usd_per_token);
             if chosen {
                 c.highlight(310, y - 12, 312, pitch - 3, col);
                 let prior = w
@@ -1429,10 +1456,9 @@ impl PreviewCard {
                     .as_ref()
                     .map(|pr| {
                         format!(
-                            "    ·    {} {}   ({})",
+                            "  ·  {} {}",
                             if zh { "上轮余" } else { "Prev" },
-                            quota_percent(pr.remaining_percent),
-                            reset_local(Some(pr.captured_at))
+                            quota_percent(pr.remaining_percent)
                         )
                     })
                     .unwrap_or_default();
@@ -1441,29 +1467,27 @@ impl PreviewCard {
                     .as_ref()
                     .and_then(|p| p.projected_remaining_percent)
                     .map(|v| {
-                        format!("    ·    {} {}", if zh { "预计余" } else { "Forecast" }, quota_percent(v))
+                        format!("  ·  {} {}", if zh { "预计余" } else { "Forecast" }, quota_percent(v))
                     })
                     .unwrap_or_default();
-                let observed = usage.and_then(|samples| samples.get(&w.label)).map(|sample| {
-                    let amount = fmt_tokens_short(sample.observed);
-                    let capacity = sample.capacity.map(fmt_tokens_short)
-                        .unwrap_or_else(|| if zh { "样本不足".into() } else { "N/A".into() });
-                    if zh {
-                        format!("  ·  本机观测 {amount} tok  ·  容量估计 {capacity}")
-                    } else {
-                        format!("  ·  Observed {amount} tok  ·  Est. capacity {capacity}")
-                    }
-                }).unwrap_or_default();
-                c.inspect(
-                    "quota",
-                    col,
+                let est_detail = resolved
+                    .as_ref()
+                    .map(|est| format_estimate_inspect(est, zh))
+                    .unwrap_or_default();
+                let line = if !est_detail.is_empty() {
                     format!(
-                        "{}     {} {}{prior}{projected}{observed}",
+                        "{}  ·  {est_detail}{prior}",
+                        w.label
+                    )
+                } else {
+                    format!(
+                        "{}     {} {}{prior}{projected}",
                         w.label,
                         if zh { "重置" } else { "Resets" },
                         reset_local(w.resets_at)
-                    ),
-                );
+                    )
+                };
+                c.inspect("quota", col, line);
             }
             let label = if main {
                 format!("{}  ·  {}", w.label, if zh { "主窗口" } else { "Primary" })
@@ -1480,8 +1504,8 @@ impl PreviewCard {
                 if w.unlimited { "∞".into() } else { rem.map(quota_percent).unwrap_or_else(|| "—".into()) },
             );
             c.bar(320, y + 14, 295, 6, rem, col);
-            c.text(Small, DIM, 320, y + 35, 158, reset_local(w.resets_at));
-            c.text(Detail, TEXT, 478, y + 35, 137, fmt_reset_short(w.resets_at, now, zh));
+            c.text(Small, DIM, 320, y + 33, 158, reset_local(w.resets_at));
+            c.text(Detail, TEXT, 478, y + 33, 137, fmt_reset_short(w.resets_at, now, zh));
             if rows <= 3 {
                 let pace = w.pace.as_ref();
                 let msg = pace
@@ -1492,7 +1516,7 @@ impl PreviewCard {
                         format!("{} {}", if zh { "已用" } else { "Used" }, percent(w.used_percent))
                     });
                 let warning = pace.is_some_and(|p| p.status != "safe");
-                c.text(Small, if warning { GOLD } else { DIM }, 320, y + 56, 295, msg);
+                c.text(Small, if warning { GOLD } else { DIM }, 320, y + 51, 295, msg);
                 if rows == 2 {
                     let prev = w
                         .previous_reset
@@ -1503,12 +1527,12 @@ impl PreviewCard {
                         .and_then(|p| p.projected_remaining_percent)
                         .map(quota_percent)
                         .unwrap_or_else(|| "—".into());
-                    c.tile(320, y + 73, 295, 28, 6, WHITE, 10);
+                    c.tile(320, y + 66, 295, 24, 6, WHITE, 10);
                     c.text(
                         Small,
                         TEXT,
                         329,
-                        y + 87,
+                        y + 78,
                         135,
                         format!("{}  {prev}", if zh { "上轮余" } else { "Prev" }),
                     );
@@ -1516,10 +1540,25 @@ impl PreviewCard {
                         Detail,
                         if warning { GOLD } else { TEXT },
                         462,
-                        y + 87,
+                        y + 78,
                         144,
                         format!("{}  {forecast}", if zh { "预计重置时余" } else { "Forecast" }),
                     );
+                    if let Some(est) = &resolved {
+                        let has_cap = est.capacity_tokens.is_some();
+                        c.tile(
+                            320,
+                            y + 94,
+                            295,
+                            24,
+                            6,
+                            if has_cap { MINT } else { WHITE },
+                            if has_cap { 16 } else { 10 },
+                        );
+                        let (left_txt, right_txt) = format_estimate_pill(est, zh);
+                        c.text(Small, if has_cap { WHITE } else { TEXT }, 329, y + 106, 138, left_txt);
+                        c.text(Detail, if has_cap { MINT } else { DIM }, 466, y + 106, 140, right_txt);
+                    }
                 }
             }
         }
@@ -1827,6 +1866,197 @@ fn reset_local(at: Option<DateTime<Utc>>) -> String {
 
 fn percent(v: Option<f64>) -> String {
     v.map(|n| format!("{n:.0}%")).unwrap_or_else(|| "—".into())
+}
+
+struct ResolvedWindowEstimate {
+    observed_tokens: i64,
+    span_percent: f64,
+    capacity_tokens: Option<i64>,
+    capacity_is_history: bool,
+    completed_cycles: i32,
+    max_capacity_tokens: Option<i64>,
+    capacity_usd: Option<f64>,
+    is_local: bool,
+}
+
+fn resolve_window_estimate(
+    w: &QuotaWindow,
+    local: Option<&crate::state::WindowSample>,
+    usd_per_token: Option<f64>,
+) -> Option<ResolvedWindowEstimate> {
+    let rate = usd_per_token.filter(|v| v.is_finite() && *v > 0.0);
+    if let Some(est) = &w.token_estimate {
+        let (capacity_tokens, capacity_is_history, is_local) =
+            if let Some(cur) = est.current_capacity_tokens.filter(|&v| v > 0) {
+                (Some(cur), false, est.source != "profile-lifetime")
+            } else if let Some(avg) = est.average_capacity_tokens.filter(|&v| v > 0) {
+                (Some(avg), true, false)
+            } else if let Some(loc_cap) = local.and_then(|s| s.capacity).filter(|&v| v > 0) {
+                (Some(loc_cap), false, true)
+            } else {
+                (None, false, est.source != "profile-lifetime")
+            };
+        let observed_tokens = if est.observed_tokens > 0 {
+            est.observed_tokens
+        } else {
+            local.map_or(0, |s| s.observed)
+        };
+        let capacity_usd = capacity_tokens.and_then(|cap| rate.map(|r| cap as f64 * r));
+        return Some(ResolvedWindowEstimate {
+            observed_tokens,
+            span_percent: est.observed_span_percent,
+            capacity_tokens,
+            capacity_is_history,
+            completed_cycles: est.completed_cycles,
+            max_capacity_tokens: est.max_capacity_tokens,
+            capacity_usd,
+            is_local,
+        });
+    }
+    let sample = local?;
+    let capacity_tokens = sample.capacity.filter(|&v| v > 0);
+    let capacity_usd = capacity_tokens.and_then(|cap| rate.map(|r| cap as f64 * r));
+    Some(ResolvedWindowEstimate {
+        observed_tokens: sample.observed,
+        span_percent: 0.0,
+        capacity_tokens,
+        capacity_is_history: false,
+        completed_cycles: 0,
+        max_capacity_tokens: None,
+        capacity_usd,
+        is_local: true,
+    })
+}
+
+fn fmt_usd_compact(v: f64) -> String {
+    if !v.is_finite() || v <= 0.004 {
+        return "—".into();
+    }
+    if v >= 10_000.0 {
+        format!("${:.1}K", v / 1000.0)
+    } else if v >= 1_000.0 {
+        format!("${:.0}", v)
+    } else if v >= 100.0 {
+        format!("${:.0}", v)
+    } else {
+        format!("${:.2}", v)
+    }
+}
+
+fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, String) {
+    let left = if let Some(cap) = est.capacity_tokens {
+        let lbl = match (est.capacity_is_history, zh) {
+            (true, true) => "均满额",
+            (false, true) => "满额",
+            (true, false) => "Avg 100%",
+            (false, false) => "100% est.",
+        };
+        format!("{lbl} ≈{}", fmt_tokens_short(cap))
+    } else {
+        format!(
+            "{} {}",
+            if zh { "本期" } else { "Used" },
+            fmt_tokens_short(est.observed_tokens)
+        )
+    };
+    let right = if let Some(usd) = est.capacity_usd {
+        let u = fmt_usd_compact(usd);
+        if est.capacity_is_history {
+            if zh {
+                format!("≈{u} · {}轮", est.completed_cycles)
+            } else {
+                format!("≈{u} · {}c", est.completed_cycles)
+            }
+        } else if est.span_percent >= 1.0 {
+            if zh {
+                format!("≈{u} · 样本{:.0}%", est.span_percent)
+            } else {
+                format!("≈{u} · {:.0}%", est.span_percent)
+            }
+        } else {
+            format!("≈{u}")
+        }
+    } else if est.capacity_tokens.is_some() {
+        if est.capacity_is_history {
+            if zh {
+                format!("{} 轮均值", est.completed_cycles)
+            } else {
+                format!("{}c avg", est.completed_cycles)
+            }
+        } else if est.span_percent >= 1.0 {
+            if zh {
+                format!("样本 {:.0}%", est.span_percent)
+            } else {
+                format!("{:.0}% sample", est.span_percent)
+            }
+        } else if zh {
+            "本机估算".into()
+        } else {
+            "Local est.".into()
+        }
+    } else if zh {
+        "样本不足 1%".into()
+    } else {
+        "<1% sample".into()
+    };
+    (left, right)
+}
+
+fn format_estimate_inspect(est: &ResolvedWindowEstimate, zh: bool) -> String {
+    let usd_part = est
+        .capacity_usd
+        .map(|u| format!(" (≈{})", fmt_usd_compact(u)))
+        .unwrap_or_default();
+    if let Some(cap) = est.capacity_tokens {
+        let cap_s = fmt_tokens_short(cap);
+        if est.capacity_is_history {
+            let peak = est
+                .max_capacity_tokens
+                .map(|m| format!("  ·  {} {}", if zh { "峰值" } else { "Peak" }, fmt_tokens_short(m)))
+                .unwrap_or_default();
+            if zh {
+                format!(
+                    "历史均满额 ≈{cap_s}{usd_part} ({}轮){peak}  ·  本期 {} tok",
+                    est.completed_cycles,
+                    fmt_tokens_short(est.observed_tokens)
+                )
+            } else {
+                format!(
+                    "Avg 100% ≈{cap_s}{usd_part} ({}c){peak}  ·  Observed {} tok",
+                    est.completed_cycles,
+                    fmt_tokens_short(est.observed_tokens)
+                )
+            }
+        } else {
+            let obs = fmt_tokens_short(est.observed_tokens);
+            let span = if est.span_percent >= 1.0 {
+                if zh {
+                    format!(" / 样本 {:.0}%", est.span_percent)
+                } else {
+                    format!(" / {:.0}% sample", est.span_percent)
+                }
+            } else if est.is_local {
+                if zh { " (本机)".into() } else { " (local)".into() }
+            } else {
+                String::new()
+            };
+            if zh {
+                format!("满额估算 ≈{cap_s}{usd_part}  ·  已用 {obs} tok{span}")
+            } else {
+                format!("100% est. ≈{cap_s}{usd_part}  ·  Used {obs} tok{span}")
+            }
+        }
+    } else if zh {
+        format!(
+            "本期已观测 {} tok  ·  样本不足 1%，待估算满额",
+            fmt_tokens_short(est.observed_tokens)
+        )
+    } else {
+        format!(
+            "Observed {} tok  ·  <1% sample (pending 100% est.)",
+            fmt_tokens_short(est.observed_tokens)
+        )
+    }
 }
 fn network_summary(s: &SystemMetricsSnapshot, zh: bool) -> String {
     format!(

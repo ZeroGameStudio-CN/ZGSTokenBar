@@ -346,6 +346,31 @@ pub struct UnifiedTokenSummary {
     pub heatmap_84d: Vec<HeatmapDay>,
 }
 
+impl UnifiedTokenSummary {
+    /// Average API-equivalent USD per priced token for a given provider (preferring 7d -> 30d -> today -> all).
+    pub fn provider_usd_per_token(&self, provider_id: &str) -> Option<f64> {
+        let id = if provider_id == "antigravity" { "agy" } else { provider_id };
+        for period in ["week", "30d", "today", "all"] {
+            let Some(rows) = self.periods.get(period) else {
+                continue;
+            };
+            let Some(row) = rows
+                .iter()
+                .find(|r| r.provider_id == id || r.provider_id == provider_id)
+            else {
+                continue;
+            };
+            let priced = row.tokens.saturating_sub(row.unpriced_tokens);
+            if priced > 0 {
+                if let Some(usd) = row.usd_estimate.filter(|v| v.is_finite() && *v > 0.0) {
+                    return Some(usd / priced as f64);
+                }
+            }
+        }
+        None
+    }
+}
+
 pub struct UnifiedTokenLedger {
     paths: AppPaths,
     codex_write_protected: bool,

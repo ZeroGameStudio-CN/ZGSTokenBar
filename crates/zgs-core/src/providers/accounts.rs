@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::dpapi::{decrypt_cockpit_envelope, dpapi_protect, dpapi_unprotect, read_cockpit_storage_key};
+use crate::ledger::UnifiedTokenLedger;
 use crate::paths::{
     AppPaths, FileLock, atomic_write_locked, atomic_write_unlocked, codex_account_selector,
     hash_usage_identity, mask_email, sha256_hex,
 };
+use crate::providers::quota_tokens::{CodexQuotaTokenTracker, QuotaTokenEstimate};
 use crate::scanner::parse_ts;
 
 pub const IMPORT_CAPACITY: usize = 64;
@@ -54,6 +56,10 @@ pub struct CodexAccountWindow {
     pub remaining_percent: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_reset: Option<CodexResetReading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_estimate: Option<QuotaTokenEstimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_100_percent_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +80,12 @@ pub struct CodexAccountRow {
     pub windows: Option<Vec<CodexAccountWindow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_today_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_today_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_lifetime_tokens: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -493,6 +505,19 @@ pub fn manage_codex_accounts(
     offset: usize,
     is_desktop: bool,
 ) -> Result<CodexAccountsResult, AccountsError> {
+    manage_codex_accounts_with_rate(paths, action, files, ids, all, offset, is_desktop, None)
+}
+
+pub fn manage_codex_accounts_with_rate(
+    paths: &AppPaths,
+    action: &str,
+    files: &[String],
+    ids: &[String],
+    all: bool,
+    offset: usize,
+    is_desktop: bool,
+    codex_usd_per_token: Option<f64>,
+) -> Result<CodexAccountsResult, AccountsError> {
     match action {
         "list" => {
             let saved = read_imported_codex(paths)?;
@@ -508,6 +533,9 @@ pub fn manage_codex_accounts(
                     captured_at: None,
                     windows: None,
                     source: Some(if l.cockpit_linked { "cockpit" } else { "file" }.into()),
+                    account_today_tokens: None,
+                    account_today_date: None,
+                    account_lifetime_tokens: None,
                 })
                 .collect();
             rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -541,6 +569,9 @@ pub fn manage_codex_accounts(
                     captured_at: None,
                     windows: None,
                     source: Some(src_tag.into()),
+                    account_today_tokens: None,
+                    account_today_date: None,
+                    account_lifetime_tokens: None,
                 })
                 .collect();
             rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -611,6 +642,9 @@ pub fn manage_codex_accounts(
                     captured_at: None,
                     windows: None,
                     source: Some(if l.cockpit_linked { "cockpit" } else { "file" }.into()),
+                    account_today_tokens: None,
+                    account_today_date: None,
+                    account_lifetime_tokens: None,
                 })
                 .collect();
             rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -653,6 +687,9 @@ pub fn manage_codex_accounts(
                     captured_at: None,
                     windows: None,
                     source: Some(if l.cockpit_linked { "cockpit" } else { "file" }.into()),
+                    account_today_tokens: None,
+                    account_today_date: None,
+                    account_lifetime_tokens: None,
                 })
                 .collect();
             rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -679,6 +716,19 @@ pub fn manage_codex_accounts(
                 .as_ref()
                 .and_then(|v| v.get("cards"))
                 .and_then(|v| v.as_array());
+            let token_tracker = CodexQuotaTokenTracker::load(paths);
+            let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+            let mut cached_rate: Option<Option<f64>> = codex_usd_per_token.map(Some);
+            let mut resolve_usd_rate = || -> Option<f64> {
+                if let Some(rate) = cached_rate {
+                    return rate;
+                }
+                let rate = UnifiedTokenLedger::new(paths.clone())
+                    .summary()
+                    .provider_usd_per_token("codex");
+                cached_rate = Some(rate);
+                rate
+            };
 
             let mut rows = Vec::new();
             for login in saved.values() {
@@ -695,6 +745,10 @@ pub fn manage_codex_accounts(
                 if let Some(card) = matched {
                     let active = card.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
                     let cap = parse_ts(card.get("capturedAt"));
+                    let card_key = card
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(sel.as_str());
                     let windows: Vec<CodexAccountWindow> = card
                         .get("windows")
                         .and_then(|w| w.as_array())
@@ -716,17 +770,43 @@ pub fn manage_codex_accounts(
                                             remaining_percent: pr.remaining_percent,
                                             captured_at: pr.captured_at,
                                         });
+                                    let token_estimate = token_tracker
+                                        .estimate_for(card_key, Some(&sel), &label, ticks / 10_000_000, resets_at)
+                                        .or_else(|| {
+                                            w.get("tokenEstimate")
+                                                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        });
+                                    let estimated_100_percent_usd = token_estimate
+                                        .as_ref()
+                                        .filter(|est| est.effective_capacity().is_some())
+                                        .and_then(|est| est.estimated_usd(resolve_usd_rate()))
+                                        .map(|v| (v * 100.0).round() / 100.0);
                                     Some(CodexAccountWindow {
                                         label,
                                         used_percent: used,
                                         resets_at,
                                         remaining_percent: rem,
                                         previous_reset: prev_reset,
+                                        token_estimate,
+                                        estimated_100_percent_usd,
                                     })
                                 })
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let raw_today_date = card
+                        .get("accountTodayDate")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    let account_today_tokens = card
+                        .get("accountTodayTokens")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&n| n >= 0 && raw_today_date.as_deref() == Some(today_utc.as_str()));
+                    let account_today_date = account_today_tokens.and(raw_today_date);
+                    let account_lifetime_tokens = card
+                        .get("accountLifetimeTokens")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&n| n >= 0);
                     rows.push(CodexAccountRow {
                         id: sel,
                         label: masked_label(login),
@@ -741,6 +821,9 @@ pub fn manage_codex_accounts(
                         captured_at: cap,
                         windows: Some(windows),
                         source: Some(if login.cockpit_linked { "cockpit" } else { "file" }.into()),
+                        account_today_tokens,
+                        account_today_date,
+                        account_lifetime_tokens,
                     });
                 } else {
                     rows.push(CodexAccountRow {
@@ -753,6 +836,9 @@ pub fn manage_codex_accounts(
                         captured_at: None,
                         windows: Some(Vec::new()),
                         source: Some(if login.cockpit_linked { "cockpit" } else { "file" }.into()),
+                        account_today_tokens: None,
+                        account_today_date: None,
+                        account_lifetime_tokens: None,
                     });
                 }
             }
