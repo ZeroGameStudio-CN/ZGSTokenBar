@@ -1018,12 +1018,13 @@ async fn cmd_router(args: &[String], opts: &CliOpts) -> i32 {
     let action = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "show".into());
     if matches!(action.as_str(), "help" | "--help" | "-h" | "h" | "?") {
         let usage = "router show|hide|verify|history|details|projects|project <key|all>";
+        let clocks = "router verify  slots[].currentLease reports occupiedSeconds and prior queueSeconds. queued[].queueSeconds is current wait.";
         let clear = "router project all  Clear the project filter and keep the date range and detail mode.";
         return emit_ok(
             opts.json,
             "router help",
-            json!({ "title": "ZGSTokenBar Router", "commands": [usage, clear] }),
-            Some(&format!("{usage}\n{clear}")),
+            json!({ "title": "ZGSTokenBar Router", "commands": [usage, clocks, clear] }),
+            Some(&format!("{usage}\n{clocks}\n{clear}")),
         );
     }
     if action.starts_with('-') {

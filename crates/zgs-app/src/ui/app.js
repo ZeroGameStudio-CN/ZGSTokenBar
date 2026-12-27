@@ -249,10 +249,10 @@
     if (isNaN(d.getTime())) return '—';
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
   }
-  function elapsedFromTs(ts) {
+  function elapsedFromTs(ts, now = Date.now()) {
     const ms = toEpochMs(ts);
     if (ms == null) return null;
-    return Math.max(0, (Date.now() - ms) / 1000);
+    return Math.max(0, (now - ms) / 1000);
   }
   function fmtAgo(iso) {
     if (!iso) return '';
@@ -1468,12 +1468,14 @@
   function tickRouterClocks() {
     if (S.mountedView !== 'router') return;
     setText($('r-clock'), fmtClockTs(Date.now()));
+    const router = S.parts.router?.router;
+    const now = router?.stale ? toEpochMs(router.observedAt) : Date.now();
     document.querySelectorAll('[data-rts]').forEach(el => {
-      const secs = elapsedFromTs(el.dataset.rts);
+      const secs = now == null ? null : elapsedFromTs(el.dataset.rts, now);
       const kind = el.dataset.rkind;
       if (secs == null) return;
       if (kind === 'slotrun') {
-        setText(el, `${t('已跑', 'Run')} ${fmtDur(secs)}`);
+        setText(el, `${t('占槽', 'Occupied')} ${fmtDur(secs)}`);
       } else if (kind === 'hb') {
         setText(el, ` · ${t('心跳', 'hb')} ${fmtDur(secs)}${t('前', ' ago')}`);
       } else if (kind === 'wait') {
@@ -1649,10 +1651,12 @@
       return true;
     };
 
-    const activeBySlot = new Map();
-    for (const a of vActive) {
-      if (a && a.slotId) activeBySlot.set(a.slotId, a);
-    }
+    // The native client binds these indices to this exact overview snapshot.
+    // An unresolved older attempt can share a slot name with today's lease.
+    const leaseJob = s => {
+      const i = s.currentLease?.activeIndex;
+      return Number.isInteger(i) ? vActive[i] : null;
+    };
 
     setText($('r-slots-title'), `${t('验证槽位池', 'Verify Slots')} (${slots.length})`);
     setText($('r-slots-sub'), S.routerSlot
@@ -1664,16 +1668,16 @@
         const sid = s.slotId || s.displayLabel || '';
         const selected = S.routerSlot && S.routerSlot === sid;
         const st = s.state || 'idle';
-        const busy = ['running', 'busy', 'verifying', 'leased'].includes(st);
-        const reclaiming = ['cleanup', 'reclaiming'].includes(st);
+        const busy = !!s.currentLease;
+        const reclaiming = ['cleanup', 'reclaiming', 'recovering'].includes(st);
         const alert = ['dirty_blocked', 'offline'].includes(st);
-        const act = activeBySlot.get(sid);
-        const startedTs = act?.startedAt || s.leasedAt || null;
-        const taskLbl = act?.displayName || (busy ? s.pkgAffinity?.taskId : '') || (alert ? (s.dirtySummary || s.lastError || '') : '') || '';
+        const act = leaseJob(s);
+        const startedTs = s.currentLease?.occupiedSince;
+        const taskLbl = act?.displayName || act?.sourceTaskId || (alert ? s.dirtySummary?.error || s.lastError : '') || '';
         const ramStr = s.editorRamMb ? ` · ${(s.editorRamMb / 1024).toFixed(1)}G` : '';
         const mode = s.editorModeActive || s.editorMode || '';
         const cs = s.loadedChangeset ?? '—';
-        return { sid, lbl: s.displayLabel || s.slotId, selected, st, busy, reclaiming, alert, act, startedTs, hbTs: s.heartbeatAt, taskLbl, ramStr, mode, cs };
+        return { sid, lbl: s.displayLabel || s.slotId, selected, st, busy, reclaiming, alert, act, startedTs, hbTs: busy ? s.heartbeatAt : null, taskLbl, ramStr, mode, cs };
       });
       const slotsHtml = slotItems.length === 0
         ? `<div class="muted">${t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`
@@ -1685,9 +1689,10 @@
             const badgeCls = x.alert ? 'danger' : x.reclaiming ? 'amber' : x.busy ? 'gen' : '';
             const stText = x.st === 'dirty_blocked' ? t('阻塞', 'blocked')
               : x.st === 'offline' ? t('离线', 'offline')
-              : x.reclaiming ? t('清理中', 'reclaiming')
-              : x.busy ? x.st
-              : (x.st === 'clean' ? t('就绪', 'clean') : t('空闲', 'idle'));
+              : x.st === 'recovering' ? t('恢复中', 'Recovery')
+              : x.reclaiming ? t('清理中', 'Cleanup')
+              : x.busy ? t('占用中', 'Busy')
+              : ['clean', 'idle'].includes(x.st) ? t('空闲', 'Idle') : t('未知', 'Unknown');
             return `<div class="card slot-card ${x.selected ? 'slot-active' : ''} ${x.alert ? 'slot-alert' : ''}" data-rslot="${esc(x.sid)}">
               <div class="card-head">
                 <b class="trunc">${esc(x.lbl)}</b>
@@ -1701,16 +1706,21 @@
     }
 
     const allActive = [];
-    for (const a of vActive.filter(matchFilter)) {
+    for (const s of slots) {
+      const lease = s.currentLease;
+      if (!lease) continue;
+      const a = leaseJob(s) || s;
+      if (!matchFilter(a)) continue;
       allActive.push({
-        raw: a,
+        raw: { ...a, queueSeconds: lease.queueSeconds, occupiedSeconds: lease.occupiedSeconds },
         direct: false,
         projectKey: a.projectKey || '',
-        requestId: a.requestId || a.id || '',
-        slot: a.slotId || a.repoBranchKey || '',
-        task: a.displayName || a.sourceTaskId || '',
-        phase: a.phase || a.verifyKind || 'running',
-        startedAt: a.startedAt || a.createdAt,
+        requestId: lease.submissionId,
+        slot: s.slotId,
+        task: a.displayName || a.sourceTaskId || lease.submissionId,
+        phase: a.phase || a.verifyKind || s.state,
+        startedAt: lease.occupiedSince,
+        queueSeconds: lease.queueSeconds,
       });
     }
     for (const av of activeViews) {
@@ -1727,7 +1737,8 @@
           slot: av.projectName || av.project || 'Editor',
           task: cur.displayName || cur.headline || cur.task || cur.requestId || '',
           phase: cur.phase || cur.state || 'running',
-          startedAt: cur.startedAt || cur.submittedAt,
+          startedAt: cur.startedAt || cur.leasedAt,
+          queueSeconds: cur.queueSeconds,
         });
       }
     }
@@ -1768,7 +1779,7 @@
           <span class="card-title">${t('正在执行', 'Currently Running')} (${allActive.length})</span>
           <span class="card-sub">${canControl ? t('已固定 · 可执行停止/取消', 'Pinned · Controls unlocked') : t('点击行查看详情 · 固定后可控制', 'Click for detail · Pin to control')}</span>
         </div>
-        <table class="data-table"><thead><tr><th>${t('槽位/项目', 'Slot')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th><th>${t('开始', 'Start')}</th><th class="num">${t('已运行', 'Elapsed')}</th><th></th></tr></thead>
+        <table class="data-table"><thead><tr><th>${t('槽位/项目', 'Slot')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th><th>${t('开始', 'Start')}</th><th class="num">${t('排队', 'Waited')}</th><th class="num">${t('占用', 'Elapsed')}</th><th></th></tr></thead>
         <tbody>${allActive.map((item, idx) => {
           const startedMs = toEpochMs(item.startedAt);
           return `<tr class="clickable" data-rjson="${idx}">
@@ -1776,6 +1787,7 @@
             <td class="trunc">${esc(item.task)}</td>
             <td class="muted">${esc(item.phase)}</td>
             <td class="muted tnum">${fmtClockTs(item.startedAt)}</td>
+            <td class="num val">${fmtDur(item.queueSeconds)}</td>
             <td class="num accent val"${startedMs != null ? ` data-rts="${startedMs}" data-rkind="run"` : ''}>—</td>
             <td class="actions">${activeButtons(item)}</td>
           </tr>`;
@@ -1795,7 +1807,7 @@
         </div>
         <table class="data-table"><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务 / 等待原因', 'Task / Wait Reason')}</th><th>${t('入队', 'Queued')}</th><th class="num">${t('已等待', 'Wait')}</th><th></th></tr></thead>
         <tbody>${shownQ.map((item, idx) => {
-          const ts = item.createdAt || item.updatedAt;
+          const ts = 'queueSince' in item ? item.queueSince : (item.queuedAt || item.createdAt || item.submittedAt);
           const tsMs = toEpochMs(ts);
           const reason = item.waitingReason ? ` <span class="amber text-xs">· ${esc(item.waitingReason)}</span>` : '';
           return `<tr class="clickable" data-rjson="${baseIdx + idx}">

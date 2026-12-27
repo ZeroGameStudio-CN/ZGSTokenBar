@@ -120,7 +120,7 @@ function panelHarness(...ids) {
   };
   const source = readFileSync('crates/zgs-app/src/ui/app.js','utf8');
   vm.runInNewContext(source.replace("post('ready');", "window.panel = {S, patchRouter, patchUsageLedger, patchQuota};"), page);
-  return { ...page.window.panel, elements };
+  return { ...page.window.panel, elements, document: page.document };
 }
 
 test('router renders every queue row, matches slot IDs exactly and refreshes changed history rows', () => {
@@ -147,6 +147,55 @@ test('router renders every queue row, matches slot IDs exactly and refreshes cha
   S.parts.router.router.stale = true;
   patchRouter();
   assert.match(elements.get('r-banner').innerHTML,/只读/);
+});
+
+test('router slots, live table and details follow the same lease and never time a blocked or idle slot', () => {
+  const {S,patchRouter,elements,document} = panelHarness('r-slots-grid','r-active-section','r-queue-card');
+  S.mountedView = 'router';
+  const active = [
+    {id:'old',slotId:'v1',phase:'blocked_needs_operator',startedAt:1,displayName:'Old run'},
+    {id:'new',slotId:'v1',phase:'verifying',startedAt:10,displayName:'New run'},
+    {id:'other',slotId:'v1',phase:'blocked_needs_operator',startedAt:2,displayName:'Later stale'},
+    {id:'gone',slotId:'v2',phase:'blocked_needs_operator',startedAt:3,displayName:'Old idle task'},
+  ];
+  const lease = {submissionId:'new',activeIndex:1,occupiedSince:1700000000,queueSeconds:122,occupiedSeconds:12};
+  const slots = [
+    {slotId:'v1',state:'leased',currentLease:lease},
+    {slotId:'v2',state:'clean',currentLease:null,heartbeatAt:25,pkgAffinity:{taskId:'Stale affinity'}},
+    {slotId:'v3',state:'offline',currentLease:null},
+    {slotId:'v4',state:'recovering',currentLease:null},
+  ];
+  const queued = [{id:'next',displayName:'Next',queueSince:1699999900,startedAt:15,createdAt:16}];
+  S.parts.router = {router:{available:true,verifyOverview:{slots,active,queued}}};
+  patchRouter();
+  const cards=elements.get('r-slots-grid').innerHTML;
+  const running=elements.get('r-active-section').innerHTML;
+  assert.match(cards,/空闲/);
+  assert.match(cards,/离线/);
+  assert.match(cards,/恢复中/);
+  assert.equal((cards.match(/data-rts=/g)||[]).length,1);
+  assert.match(cards,/data-rts="1700000000000" data-rkind="slotrun"/);
+  assert.match(running,/data-rts="1700000000000" data-rkind="run"/);
+  assert.match(running,/2m 02s/);
+  for (const html of [cards,running]) {
+    assert.match(html,/New run/);
+    assert.doesNotMatch(html,/Old run|Later stale|Old idle task|Stale affinity/);
+  }
+  assert.equal(S._lastRouterRecords[0].occupiedSeconds,12);
+  assert.equal(S._lastRouterRecords[0].queueSeconds,122);
+  assert.equal(S._lastRouterRecords[1].id,'next');
+  assert.match(elements.get('r-queue-card').innerHTML,/data-rts="1699999900000" data-rkind="wait"/);
+  // An unavailable source must not make cached jobs look like they kept running.
+  const clock = {dataset:{rts:'1700000000000',rkind:'slotrun'}};
+  document.querySelectorAll = query => query === '[data-rts]' ? [clock] : [];
+  Object.assign(S.parts.router.router,{stale:true,observedAt:'2023-11-14T22:13:32Z'});
+  patchRouter();
+  assert.equal(clock.textContent,'占槽 12s');
+  slots[0]={slotId:'v1',state:'clean',currentLease:null};
+  patchRouter();
+  assert.equal(elements.get('r-active-section').innerHTML,'');
+  assert.doesNotMatch(elements.get('r-slots-grid').innerHTML,/data-rts=|New run/);
+  assert.equal(S._lastRouterRecords[0].id,'next');
 });
 
 test('thirty day weekly and daily activity cover the same dates', () => {

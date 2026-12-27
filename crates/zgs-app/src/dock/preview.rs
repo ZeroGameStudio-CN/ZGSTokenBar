@@ -1656,7 +1656,8 @@ impl PreviewCard {
 
     pub(crate) fn router(r: &RouterOverview, scope: &str, ui: &PreviewState, zh: bool) -> Self {
         let date = Local::now().format("%Y-%m-%d").to_string();
-        let now = Utc::now().timestamp() as f64;
+        let now = if r.stale { r.observed_at } else { None }
+            .unwrap_or_else(Utc::now).timestamp_millis() as f64 / 1000.;
         let status = match (r.available, r.stale, r.state.as_str(), zh) {
             (false, _, _, true) => "未连接",
             (false, _, _, _) => "Offline",
@@ -1808,46 +1809,53 @@ impl PreviewCard {
                 .unwrap_or_default()
         };
         let mut slots: Vec<_> = list("slots").iter().collect();
-        slots.sort_by_key(|v| matches!(v["state"].as_str(), Some("idle" | "offline")));
+        slots.sort_by_key(|v| match v["state"].as_str() {
+            Some("offline") => 3,
+            Some("idle" | "clean") => 2,
+            _ if v["currentLease"].is_object() => 0,
+            _ => 1,
+        });
         let active = list("active");
         let queue = list("queued");
         let jobs = r.active_views.iter().filter_map(|v| direct_view_active_request(v).map(|a| (v, a)));
         // All groups share the viewport. Headers consume a line, never a separate item cap.
         let mut rows = Vec::new();
-        let mut row = |left: String, right: String, col: u32, header: bool| rows.push((left, right, col, header));
+        let mut row = |left: String, right: String, col: u32, header: bool, wait: Option<f64>| {
+            rows.push((left, right, col, header, wait))
+        };
         let mut jobs = jobs.peekable();
         let has_runs = jobs.peek().is_some();
         let has_queue = !queue.is_empty() || !r.direct_queued.is_empty();
         if has_runs {
-            row(if zh { "正在执行" } else { "Running" }.into(), String::new(), DIM, true);
+            row(if zh { "正在执行" } else { "Running" }.into(), String::new(), DIM, true, None);
             for (v, a) in jobs {
                 let label = join_task(v, a);
-                let duration =
-                    a["elapsedSeconds"].as_f64().map(fmt_elapsed_short).unwrap_or_else(|| elapsed(a, now));
-                row(label, duration, MINT, false);
+                let duration = a["elapsedSeconds"].as_f64()
+                    .or_else(|| zgs_core::router::direct_started_at(a).map(|t| now - t))
+                    .map(fmt_elapsed_short).unwrap_or_else(|| "—".into());
+                row(label, duration, MINT, false, None);
             }
         }
         if !slots.is_empty() {
-            row(if zh { "验证槽位" } else { "Verify slots" }.into(), slots.len().to_string(), DIM, true);
+            let title = if zh { "验证槽位" } else { "Verify slots" };
+            row(format!("{title} ({})", slots.len()), if zh { "占槽" } else { "Occupied" }.into(), DIM, true, None);
             for v in &slots {
-                let state = v["state"].as_str().unwrap_or("idle");
-                let running = active.iter().find(|a| v["slotId"].is_string() && a["slotId"] == v["slotId"]);
+                let lease = &v["currentLease"];
+                let job = lease["activeIndex"].as_u64().and_then(|i| active.get(i as usize));
                 let label = field(v, &["displayLabel", "slotId"]);
-                let hint = running
-                    .map(|a| field(a, &["displayName", "sourceTaskId", "phase"]))
-                    .or_else(|| v.pointer("/pkgAffinity/taskId").and_then(Value::as_str))
-                    .unwrap_or("");
-                let (text, col) = match state {
-                    "dirty_blocked" => (if zh { "阻塞" } else { "Blocked" }.into(), ROSE),
-                    "offline" => (if zh { "离线" } else { "Offline" }.into(), DIM),
-                    "cleanup" | "reclaiming" => (if zh { "清理中" } else { "Cleanup" }.into(), GOLD),
-                    "idle" if running.is_none() => (if zh { "空闲" } else { "Idle" }.into(), DIM),
-                    _ => {
-                        let d = elapsed(running.unwrap_or(v), now);
-                        (if d.is_empty() { state.to_string() } else { d }, MINT)
-                    }
+                let hint = job.map(|a| field(a, &["displayName", "sourceTaskId", "phase"])).unwrap_or("");
+                let (text, col) = match v["state"].as_str() {
+                    Some("clean" | "idle") => (if zh { "空闲" } else { "Idle" }.into(), DIM),
+                    Some("dirty_blocked") => (if zh { "阻塞" } else { "Blocked" }.into(), ROSE),
+                    Some("offline") => (if zh { "离线" } else { "Offline" }.into(), DIM),
+                    Some("cleanup" | "reclaiming") => (if zh { "清理中" } else { "Cleanup" }.into(), GOLD),
+                    Some("recovering") => (if zh { "恢复中" } else { "Recovery" }.into(), GOLD),
+                    _ if lease.is_object() => (
+                        lease["occupiedSince"].as_f64().map(|t| fmt_elapsed_short(now - t))
+                            .unwrap_or_else(|| if zh { "占用中" } else { "Busy" }.into()), MINT),
+                    _ => (if zh { "未知" } else { "Unknown" }.into(), DIM),
                 };
-                row(join_label(label, hint), text, col, false);
+                row(join_label(label, hint), text, col, false, lease["queueSeconds"].as_f64());
             }
         }
         if has_queue {
@@ -1856,9 +1864,10 @@ impl PreviewCard {
                 format!("{}", queue.len() + r.direct_queued.len()),
                 DIM,
                 true,
+                None,
             );
             for q in queue.iter().chain(&r.direct_queued) {
-                let d = elapsed(q, now);
+                let d = zgs_core::router::queue_since(q).map(|from| fmt_elapsed_short(now - from)).unwrap_or_default();
                 row(
                     join_task(q, q),
                     if d.is_empty() {
@@ -1870,6 +1879,7 @@ impl PreviewCard {
                     },
                     GOLD,
                     false,
+                    None,
                 );
             }
         }
@@ -1877,14 +1887,21 @@ impl PreviewCard {
         if c.2.max() > 0 {
             c.inspect("range", DIM, format!("{}    {}", c.2.range(), if zh { "滚轮浏览" } else { "Scroll" }));
         }
-        for (i, (left, right, col, header)) in rows.into_iter().skip(start).take(c.2.capacity).enumerate() {
+        for (i, (left, right, col, header, wait)) in rows.into_iter().skip(start).take(c.2.capacity).enumerate() {
             let y = 82 + i as i32 * 26;
             if header && i > 0 {
                 c.line(320, y - 14, 295);
             }
             if !header && ui.hit(310, y - 12, 308, 26) {
                 c.highlight(310, y - 12, 308, 25, col);
-                c.inspect("task", col, join_label(&left, &right));
+                let detail = if let Some(wait) = wait {
+                    let queued = fmt_elapsed_short(wait);
+                    if zh { format!("占槽 {right}  ·  排队 {queued}  ·  {left}") }
+                    else { format!("Occupied {right}  ·  Waited {queued}  ·  {left}") }
+                } else {
+                    join_label(&left, &right)
+                };
+                c.inspect("task", col, detail);
             }
             c.text(Body, if header { WHITE } else { TEXT }, 320, y, 218, left);
             c.text(Detail, col, 539, y, 77, right);
@@ -1920,18 +1937,6 @@ fn join_task(v: &Value, a: &Value) -> String {
         field(v, &["projectName", "repoBranchKey", "target", "project", "projectKey"]),
         field(a, &["displayName", "headline", "task", "sourceTaskId", "requestId"]),
     )
-}
-fn elapsed(value: &Value, now: f64) -> String {
-    ["startedAt", "leasedAt", "createdAt", "updatedAt"]
-        .iter()
-        .find_map(|key| {
-            let val = value.get(*key)?;
-            val.as_f64()
-                .map(|n| if n > 1e12 { n / 1000. } else { n })
-                .or_else(|| DateTime::parse_from_rfc3339(val.as_str()?).ok().map(|t| t.timestamp() as f64))
-        })
-        .map(|t| fmt_elapsed_short(now - t))
-        .unwrap_or_default()
 }
 fn speed(v: Option<f64>) -> String {
     v.map(|n| format!("{}/s", fmt_bytes_short(n))).unwrap_or_else(|| "—".into())

@@ -50,6 +50,29 @@ fn check_frame(renderer: &PreviewRenderer, name: &str) {
 }
 
 #[test]
+fn router_card_separates_live_lease_wait_and_idle_after_reuse() {
+    let mut view = json!({
+        "slots":[{"slotId":"Slot B","state":"clean","updatedAt":1,"pkgAffinity":{"taskId":"old"}},
+                 {"slotId":"Slot A","state":"leased","leaseSubmissionId":"new","leasedAt":9885}],
+        "active":[{"id":"stale","slotId":"Slot A","displayName":"old","startedAt":3,"phase":"blocked_needs_operator"},
+                  {"id":"last","slotId":"Slot B","displayName":"old","startedAt":4,"phase":"blocked_needs_operator"},
+                  {"id":"new","slotId":"Slot A","displayName":"Current","startedAt":30,"createdAt":9285,"phase":"verifying"}],
+        "queued":[{"displayName":"Next","createdAt":9969,"startedAt":8,"updatedAt":9988}]
+    });
+    zgs_core::router::stamp_verify_clocks(&mut view, 10000.);
+    let r = RouterOverview { available:true, stale:true, running_count:1, queued_count:1,
+        verify_overview:Some(view), observed_at:chrono::DateTime::from_timestamp(10000,0), ..Default::default() };
+    let ui=PreviewState { pointer:Some((377,108)), pinned:true, ..Default::default() };
+    let card=PreviewCard::router(&r,"today",&ui,true);
+    for text in ["Slot A  ·  Current","1m 55s","Slot B","空闲","等 31s","占槽 1m 55s  ·  排队 10m 00s  ·  Slot A  ·  Current"] {
+        assert!(card.contains_label(text), "missing {text}");
+    }
+    let en = PreviewCard::router(&r,"today",&ui,false);
+    assert!(en.contains_label("Idle") && en.contains_label("Wait 31s"));
+    assert!(!en.contains_label("Slot B  ·  old"));
+}
+
+#[test]
 fn native_hover_frames() {
     let now = Utc::now();
     let mut ring: QuotaCard = serde_json::from_value(json!({
@@ -235,7 +258,7 @@ fn native_hover_frames() {
             })
             .collect(),
     };
-    let router = RouterOverview {
+    let mut router = RouterOverview {
         available: true,
         state: "running".into(),
         running_count: 2,
@@ -245,8 +268,10 @@ fn native_hover_frames() {
             json!({"projectName":"POB","state":"running","headline":"战斗场景与资源引用检查","startedAt":now.timestamp()-197}),
         ],
         verify_overview: Some(
-            json!({"slots":[{"slotId":"v1","state":"busy","displayLabel":"Verify 01"},{"slotId":"v2","state":"idle","displayLabel":"Verify 02"}],
-            "active":[{"slotId":"v1","displayName":"编辑器回归测试","startedAt":now.timestamp()-53,"phase":"running"}],
+            json!({"slots":[{"slotId":"v1","state":"leased","displayLabel":"Verify 01","leaseSubmissionId":"live","leasedAt":now.timestamp()-53},
+                            {"slotId":"v2","state":"clean","displayLabel":"Verify 02","pkgAffinity":{"taskId":"old"}}],
+            "active":[{"slotId":"v1","id":"old","displayName":"旧任务","startedAt":now.timestamp()-72000,"phase":"blocked_needs_operator"},
+                      {"slotId":"v1","id":"live","displayName":"编辑器回归测试","createdAt":now.timestamp()-373,"startedAt":now.timestamp()-93,"phase":"verifying"}],
             "queued":[{"project":"POB","displayName":"道具交互测试","createdAt":now.timestamp()-132},{"project":"P5","displayName":"场景冒烟测试","createdAt":now.timestamp()-47}]}),
         ),
         history_days: vec![RouterDayBucket {
@@ -266,6 +291,7 @@ fn native_hover_frames() {
         }],
         ..Default::default()
     };
+    zgs_core::router::stamp_verify_clocks(router.verify_overview.as_mut().unwrap(), now.timestamp() as f64);
     let (w, h) = PreviewRenderer::unified_logical_size();
     let mut renderer = PreviewRenderer::new().unwrap();
     for (dpi, zh) in [(96, true), (120, true), (144, false)] {
@@ -410,6 +436,8 @@ fn native_hover_frames() {
                 quota(&codex, &PreviewState { pointer: Some((380, 272)), pinned: true, ..Default::default() }),
             ),
             ("router", PreviewCard::router(&router, "today", &ui, zh)),
+            ("router-lease", PreviewCard::router(&router, "today",
+                &PreviewState { pointer: Some((377, 160)), pinned: true, ..Default::default() }, zh)),
         ] {
             let start = std::time::Instant::now();
             renderer.present(hwnd, dpi, palette, &frame);

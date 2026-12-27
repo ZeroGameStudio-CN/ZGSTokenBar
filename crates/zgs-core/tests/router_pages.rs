@@ -32,7 +32,14 @@ async fn fixture() -> (RouterClient, Arc<AtomicBool>) {
                     status = "503 Unavailable";
                     json!({})
                 }
-                "/api/verify/overview" => json!({"active":[{"slotId":"v1"}],"counts":{"queued":6}}),
+                "/api/verify/overview" => json!({
+                    "slots":[{"slotId":"v1","state":"leased","leaseSubmissionId":"new","leasedAt":180},
+                             {"slotId":"v2","state":"clean","updatedAt":10}],
+                    "active":[{"id":"old","slotId":"v1","phase":"blocked_needs_operator","startedAt":1},
+                              {"id":"new","slotId":"v1","phase":"verifying","startedAt":190,"createdAt":100},
+                              {"id":"old2","slotId":"v2","phase":"blocked_needs_operator","startedAt":2}],
+                    "counts":{"queued":6}
+                }),
                 "/api/queue" | "/api/history" | "/api/verify/history" => {
                     let project = arg("project");
                     let prefix = if project.is_empty() { "verify" } else { project };
@@ -68,6 +75,11 @@ async fn all_sources_merge_before_paging_and_never_report_failed_verify_as_idle(
     let (c, fail) = fixture().await;
     let ov = c.poll_overview().await;
     assert_eq!(ov.direct_queued.len(), 65);
+    assert_eq!((ov.running_count, ov.verify_queued_count), (1, 6));
+    let view = ov.verify_overview.as_ref().unwrap();
+    assert_eq!(view["slots"][0]["currentLease"]["occupiedSince"], 180.);
+    assert_eq!(view["slots"][0]["currentLease"]["queueSeconds"], 80.);
+    assert!(view["slots"][1]["currentLease"].is_null());
     assert!(ov.available && !ov.stale);
     for (scope, verify, total) in [("all", false, 60), ("all", true, 120), ("p", true, 120)] {
         let mut ids = std::collections::HashSet::new();

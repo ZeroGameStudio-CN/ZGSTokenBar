@@ -1285,6 +1285,7 @@ impl SharedAppState {
             "estimatedOutputRateWindowSeconds":self.live_rate.window_seconds,
             "routerObservedAt":self.router.observed_at,"routerSelectedSlot":self.router_slot_id,
             "routerVerifyQueuedCount":self.router.verify_queued_count,"routerRecentCount":self.router_history_total,
+            "routerRunningCount":self.router.running_count,
             "routerDetailsVisible":self.window.panel_visible && self.window.panel_view=="router" && self.router_details_mode,
             "routerPage":if self.router_history_mode {"history"} else {"live"},
             "routerHistoryOffset":self.router_history_offset,"routerHistoryIncomplete":self.router_history_meta.incomplete,
@@ -1748,8 +1749,7 @@ fn apply_router_poll(current: &mut RouterOverview, mut next: RouterOverview) {
             next.verify_overview = current.verify_overview.take();
             next.verify_queued_count = current.verify_queued_count;
             next.queued_count += next.verify_queued_count;
-            next.running_count += next.verify_overview.as_ref()
-                .and_then(|v| v["active"].as_array()).map_or(0, |a| a.len() as i64);
+            next.running_count += next.verify_overview.as_ref().map_or(0, zgs_core::router::verify_running_count);
         }
         next.history_days = std::mem::take(&mut current.history_days);
     }

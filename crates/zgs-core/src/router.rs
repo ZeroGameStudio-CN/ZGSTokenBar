@@ -291,6 +291,76 @@ pub fn direct_view_active_request(view: &Value) -> Option<&Value> {
     }
 }
 
+/// Verify snapshots contain both live submissions and older cases awaiting review.
+/// Project clocks once for the native preview, management panel and read-only CLI.
+/// Keep the raw records (including unresolved cases) available for diagnostics.
+pub fn stamp_verify_clocks(overview: &mut Value, now: f64) {
+    let Some(obj) = overview.as_object_mut() else { return };
+    if let Some(mut slots) = obj.remove("slots") {
+        let active = obj.get("active").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        for slot in slots.as_array_mut().into_iter().flatten().filter(|s| s.is_object()) {
+            slot["currentLease"] = current_lease(slot, active, now).unwrap_or(Value::Null);
+        }
+        obj.insert("slots".into(), slots);
+    }
+    if let Some(queue) = obj.get_mut("queued").and_then(Value::as_array_mut) {
+        for row in queue.iter_mut().filter(|row| row.is_object()) {
+            let from = queue_since(row);
+            row["queueSince"] = serde_json::json!(from);
+            row["queueSeconds"] = serde_json::json!(from.map(|t| (now - t).max(0.)));
+        }
+    }
+}
+
+fn timestamp(v: &Value) -> Option<f64> {
+    let seconds = match v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()) {
+        Some(n) if n > 1e12 => n / 1000.,
+        Some(n) => n,
+        None => DateTime::parse_from_rfc3339(v.as_str()?.trim()).ok()?.timestamp_millis() as f64 / 1000.,
+    };
+    (seconds.is_finite() && seconds > 0.).then_some(seconds)
+}
+
+pub fn direct_started_at(row: &Value) -> Option<f64> {
+    timestamp(&row["startedAt"]).or_else(|| timestamp(&row["leasedAt"]))
+}
+
+pub fn queue_since(row: &Value) -> Option<f64> {
+    ["queuedAt", "createdAt", "submittedAt"].iter().find_map(|key| timestamp(&row[*key]))
+}
+
+fn live_submission(row: &Value) -> bool {
+    row.is_object() && row["finishedAt"].is_null() && row["outcome"].is_null()
+        && !matches!(row["phase"].as_str(), Some("queued" | "blocked_needs_operator" | "completed"
+            | "failed_reclaimed" | "failed" | "cancelled" | "superseded"))
+}
+
+fn current_lease(slot: &Value, active: &[Value], now: f64) -> Option<Value> {
+    if !matches!(slot["state"].as_str(), Some("leased" | "running" | "verifying" | "busy")) {
+        return None;
+    }
+    let sid = slot["slotId"].as_str().filter(|s| !s.trim().is_empty())?;
+    let id = slot["leaseSubmissionId"].as_str().filter(|s| !s.trim().is_empty())?;
+    // An active row is optional during claim/release. Never guess by slot name
+    // or use an old attempt's start, the last heartbeat, or package affinity.
+    let index = active.iter().position(|a| a["id"] == id && a["slotId"] == sid && live_submission(a));
+    let job = index.map(|i| &active[i]);
+    let since = timestamp(&slot["leasedAt"]).or_else(|| job.and_then(|a| timestamp(&a["startedAt"])));
+    let waited = since.zip(job.and_then(queue_since)).and_then(|(start, queued)| (start >= queued).then_some(start - queued));
+    Some(serde_json::json!({
+        "submissionId": id, "activeIndex": index,
+        "occupiedSince": since, "occupiedSeconds": since.map(|t| (now - t).max(0.)),
+        "queueSeconds": waited,
+    }))
+}
+
+pub fn verify_running_count(v: &Value) -> i64 {
+    match v["slots"].as_array() {
+        Some(slots) => slots.iter().filter(|s| s["currentLease"].is_object()).count() as i64,
+        None => v["active"].as_array().into_iter().flatten().filter(|a| live_submission(a)).count() as i64,
+    }
+}
+
 impl Default for RouterClient {
     fn default() -> Self {
         Self::new(ROUTER_BASE_URL)
@@ -346,7 +416,9 @@ impl RouterClient {
     }
 
     pub async fn read_verify_overview(&self) -> Result<Value, String> {
-        self.get_json("api/verify/overview").await
+        let mut overview = self.get_json("api/verify/overview").await?;
+        stamp_verify_clocks(&mut overview, Utc::now().timestamp_millis() as f64 / 1000.);
+        Ok(overview)
     }
 
     pub async fn read_verify_history(
@@ -916,31 +988,18 @@ impl RouterClient {
             .and_then(|c| c.get("queued"))
             .and_then(|q| q.as_i64())
             .unwrap_or(0);
-        let verify_active = verify_res
-            .as_ref()
-            .and_then(|v| v.get("active"))
-            .and_then(|a| a.as_array())
-            .map(|arr| arr.len() as i64)
-            .unwrap_or(0);
-        let mut verify_cleanup_slots = 0i64;
-        let mut verify_attention_slots = 0i64;
-        let verify_running_slots = verify_res
-            .as_ref()
-            .and_then(|v| v.get("slots"))
-            .and_then(|s| s.as_array())
-            .map(|arr| {
-                let mut busy = 0i64;
-                for s in arr {
-                    match s.get("state").and_then(|x| x.as_str()) {
-                        Some("running" | "busy" | "verifying" | "leased") => busy += 1,
-                        Some("cleanup" | "reclaiming") => verify_cleanup_slots += 1,
-                        Some("dirty_blocked" | "offline") => verify_attention_slots += 1,
-                        _ => {}
-                    }
+        let verify_running = verify_res.as_ref().map_or(0, verify_running_count);
+        let mut verify_cleanup_slots = 0;
+        let mut verify_attention_slots = 0;
+        if let Some(slots) = verify_res.as_ref().and_then(|v| v["slots"].as_array()) {
+            for slot in slots {
+                match slot["state"].as_str() {
+                    Some("cleanup" | "reclaiming" | "recovering") => verify_cleanup_slots += 1,
+                    Some("dirty_blocked" | "offline") => verify_attention_slots += 1,
+                    _ => {}
                 }
-                busy
-            })
-            .unwrap_or(0);
+            }
+        }
         let blocked_cnt = verify_res
             .as_ref()
             .and_then(|v| v.get("counts"))
@@ -954,7 +1013,6 @@ impl RouterClient {
             .and_then(|q| q.as_i64())
             .unwrap_or(0);
         let attention = verify_attention_slots > 0 || blocked_cnt > 0 || primary_alerts > 0;
-        let verify_running = verify_active.max(verify_running_slots);
 
         let total_queued = editor_queued + verify_queued;
         let total_running = running_count + verify_running;
@@ -1008,6 +1066,62 @@ fn url_encode(input: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn verify_clocks_bind_only_the_current_attempt_and_separate_queue_wait() {
+        let mut v = json!({
+            "slots":[
+                {"slotId":"v1","state":"leased","leaseSubmissionId":"b","leasedAt":1700000000000i64},
+                {"slotId":"v2","state":"clean","leasedAt":1,"updatedAt":50,"pkgAffinity":{"taskId":"old"}},
+                {"slotId":"v3","state":"reclaiming","leaseSubmissionId":"maint:1","leasedAt":1},
+                {"slotId":"v4","state":"leased","leaseSubmissionId":"new","leasedAt":1699999999},
+                {"slotId":"v5","state":"dirty_blocked","leaseSubmissionId":"held","leasedAt":100},
+                {"slotId":"v6","state":"offline","updatedAt":200}],
+            "active":[
+                {"slotId":"v1","id":"old","phase":"blocked_needs_operator","startedAt":100},
+                {"slotId":"v2","id":"b","phase":"verifying","startedAt":10},
+                {"slotId":"v1","id":"b","phase":"verifying","createdAt":1699999400,"startedAt":1699998800},
+                {"slotId":"v1","id":"prev","phase":"blocked_needs_operator","startedAt":200},
+                {"slotId":"v4","id":"new","phase":"blocked_needs_operator","startedAt":123}],
+            "queued":[{"createdAt":1699999990,"startedAt":1,"updatedAt":2},
+                      {"queuedAt":"2023-11-14T22:13:20Z","createdAt":1},{"updatedAt":123}]
+        });
+        stamp_verify_clocks(&mut v, 1700000012.);
+        assert_eq!(verify_running_count(&v), 2);
+        let a=&v["slots"][0]["currentLease"];
+        assert_eq!(a["activeIndex"],2);
+        assert_eq!(a["occupiedSeconds"],12.);
+        assert_eq!(a["queueSeconds"],600.);
+        assert_eq!(v["active"].as_array().unwrap().len(),5);
+        for i in [1,2,4,5] { assert!(v["slots"][i]["currentLease"].is_null()); }
+        let orphan=&v["slots"][3]["currentLease"];
+        assert!(orphan["activeIndex"].is_null() && orphan["queueSeconds"].is_null());
+        assert_eq!(orphan["occupiedSeconds"],13.);
+        assert_eq!(v["queued"][0]["queueSeconds"],22.);
+        assert_eq!(v["queued"][1]["queueSeconds"],12.);
+        assert!(v["queued"][2]["queueSeconds"].is_null());
+        v["slots"][0]["state"]=json!("clean");
+        stamp_verify_clocks(&mut v,1700000022.);
+        assert_eq!(verify_running_count(&v),1);
+        assert!(v["slots"][0]["currentLease"].is_null());
+        assert_eq!(v["queued"][0]["queueSeconds"],32.);
+    }
+
+    #[test]
+    fn missing_lease_clock_never_falls_back_to_heartbeat_or_submission_creation() {
+        let mut v=json!({"slots":[{"slotId":"v","state":"leased","leaseSubmissionId":"b","leasedAt":0,"updatedAt":1}],
+                         "active":[{"id":"b","slotId":"v","createdAt":10,"startedAt":90,"phase":"verifying"}]});
+        stamp_verify_clocks(&mut v,100.);
+        assert_eq!(v["slots"][0]["currentLease"]["occupiedSeconds"],10.);
+        assert_eq!(v["slots"][0]["currentLease"]["queueSeconds"],80.);
+        v["active"][0]["finishedAt"]=json!(98);
+        stamp_verify_clocks(&mut v,101.);
+        assert!(v["slots"][0]["currentLease"]["occupiedSeconds"].is_null());
+        v["slots"][0]["leaseSubmissionId"]=Value::Null;
+        stamp_verify_clocks(&mut v,102.);
+        assert_eq!(verify_running_count(&v),0);
+        assert_eq!(verify_running_count(&json!({"active":[{"phase":"blocked_needs_operator"}]})),0);
+    }
 
     #[test]
     fn merge_history_days_combines_verify_and_direct_durations() {
