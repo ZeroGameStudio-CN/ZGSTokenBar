@@ -30,14 +30,17 @@ use crate::providers::quota_tokens::{
 use crate::providers::strategy::window_duration_ticks;
 use crate::scanner::{collect_recent_jsonl, json_i64, parse_ts};
 
-pub const CALIBRATION_CACHE_SCHEMA: i32 = 1;
+pub const CALIBRATION_CACHE_SCHEMA: i32 = 2;
 pub const ACCOUNT_TODAY_SOURCE_LOCAL_JSONL: &str = "local-jsonl";
-const CALIBRATION_WINDOW_DAYS: i64 = 15;
+const CALIBRATION_WINDOW_DAYS: i64 = 21;
+const COMPLETE_CYCLE_MARGIN_SECS: i64 = 86_400;
 const RESET_TOLERANCE_SECS: i64 = 120;
 const PRELIMINARY_MIN_BUCKETS: usize = 5;
 const PRELIMINARY_MIN_EFFECTIVE_SPAN: usize = 4;
 const FORMAL_MIN_BUCKETS: usize = 15;
 const FORMAL_MIN_EFFECTIVE_SPAN: usize = 10;
+const MULTI_DEVICE_CHECK_MIN_BUCKETS: usize = 10;
+const MULTI_DEVICE_COVERAGE_THRESHOLD: f64 = 0.80;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -423,6 +426,8 @@ pub fn refresh_and_apply(
         return false;
     }
 
+    let mut tracker_changed = tracker.record_known_resets_from_cards(cards);
+
     let homes = paths.discover_codex_homes();
     let mut home_owner: HashMap<String, String> = HashMap::new();
     for h in &homes {
@@ -455,11 +460,24 @@ pub fn refresh_and_apply(
     let mut cache_doc = load_calibration_cache(&cache_path);
     let mut cache_dirty = false;
 
-    // Prune entries no longer in the 15-day active discovery window.
+    // Prune entries no longer in the 21-day active discovery window and trim expired events.
     let before_len = cache_doc.files.len();
     cache_doc.files.retain(|k, _| discovered.contains_key(k));
     if cache_doc.files.len() != before_len {
         cache_dirty = true;
+    }
+    let cutoff_local_date = cutoff.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    let cutoff_epoch = cutoff.timestamp();
+    for entry in cache_doc.files.values_mut() {
+        let d0 = entry.daily_rows.len();
+        entry.daily_rows.retain(|r| r.local_date >= cutoff_local_date);
+        let c0 = entry.window_cycles.len();
+        entry
+            .window_cycles
+            .retain(|c| c.resets_at_epoch >= cutoff_epoch);
+        if entry.daily_rows.len() != d0 || entry.window_cycles.len() != c0 {
+            cache_dirty = true;
+        }
     }
 
     // Build session UUID -> path map for fork parent baseline lookups.
@@ -481,9 +499,15 @@ pub fn refresh_and_apply(
                 continue;
             }
         }
-        if let Some(updated) =
-            scan_codex_calibration_file(path, *len as i64, ticks, hh.clone(), prev, &session_paths)
-        {
+        if let Some(updated) = scan_codex_calibration_file(
+            path,
+            *len as i64,
+            ticks,
+            hh.clone(),
+            prev,
+            &session_paths,
+            cutoff,
+        ) {
             cache_doc.files.insert(key.clone(), updated);
             cache_dirty = true;
         }
@@ -627,36 +651,59 @@ pub fn refresh_and_apply(
             continue;
         }
 
-        // Priority 3: All observing homes are non-mixed and share one unique owner matching a card.
-        if !cl.home_hashes.is_empty()
-            && cl.home_hashes.iter().all(|h| !mixed_homes.contains(h))
-        {
-            let owners: HashSet<&str> = cl
-                .home_hashes
-                .iter()
-                .filter_map(|h| home_owner.get(h).map(String::as_str))
-                .collect();
-            if owners.len() == 1 && cl.home_hashes.iter().all(|h| home_owner.contains_key(h)) {
-                let owner_sel = *owners.iter().next().unwrap();
-                let mut owner_cards: Vec<usize> = card_metas
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, cm)| {
-                        cm.canonical_id == owner_sel
-                            && plans_compatible(cm.plan.as_deref(), cl.plan.as_deref())
-                    })
-                    .map(|(mi, _)| mi)
-                    .collect();
-                if owner_cards.len() == 1 {
-                    cluster_attr[ci] = (Attribution::Card(owner_cards.pop().unwrap()), false);
+        // Priority 3: Consistent non-mixed home ownership.
+        // If at least one observing home is non-mixed, all non-mixed observing homes agree on one
+        // unique owner selector S, and every mixed observing home has also observed S (or is owned by S),
+        // then cluster C consistently belongs to S across both non-mixed and mixed homes.
+        if !cl.home_hashes.is_empty() {
+            let mut non_mixed_owners: HashSet<&str> = HashSet::new();
+            let mut any_non_mixed = false;
+            let mut non_mixed_missing_owner = false;
+            let mut mixed_list: Vec<&str> = Vec::new();
+            for h in &cl.home_hashes {
+                if mixed_homes.contains(h) {
+                    mixed_list.push(h.as_str());
+                } else {
+                    any_non_mixed = true;
+                    match home_owner.get(h) {
+                        Some(sel) => {
+                            non_mixed_owners.insert(sel.as_str());
+                        }
+                        None => {
+                            non_mixed_missing_owner = true;
+                        }
+                    }
+                }
+            }
+            if any_non_mixed && !non_mixed_missing_owner && non_mixed_owners.len() == 1 {
+                let owner_sel = *non_mixed_owners.iter().next().unwrap();
+                let mixed_consistent = mixed_list.iter().all(|mh| {
+                    home_owner.get(*mh).is_some_and(|s| s == owner_sel)
+                        || home_seen_selectors
+                            .get(*mh)
+                            .is_some_and(|seen| seen.contains(owner_sel))
+                });
+                if mixed_consistent {
+                    let mut owner_cards: Vec<usize> = card_metas
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, cm)| {
+                            cm.canonical_id == owner_sel
+                                && plans_compatible(cm.plan.as_deref(), cl.plan.as_deref())
+                        })
+                        .map(|(mi, _)| mi)
+                        .collect();
+                    if owner_cards.len() == 1 {
+                        cluster_attr[ci] = (Attribution::Card(owner_cards.pop().unwrap()), false);
+                    }
                 }
             }
         }
     }
 
-    // Apply closed-bucket evaluations to `tracker` (both historical bootstrapping & current windows).
-    let mut tracker_changed = false;
+    // Apply closed-bucket evaluations to `tracker` (both complete-cycle historical bootstrapping & current windows).
     let mut cards_with_local_logs: HashSet<String> = HashSet::new();
+    let complete_cycle_min_start = cutoff_epoch + COMPLETE_CYCLE_MARGIN_SECS;
 
     for (ci, cl) in clusters.iter().enumerate() {
         let (Attribution::Card(mi), is_current) = cluster_attr[ci] else {
@@ -675,7 +722,32 @@ pub fn refresh_and_apply(
         let label = window_label_from_secs(cl.window_secs);
         let plan_ref = cm.plan.as_deref().or(cl.plan.as_deref());
 
-        if eval.archivable {
+        // Cross-check local closed-bucket burn rate against cross-device `/wham/profiles/me` lifetime_tokens
+        // when cleanly observed (<95% used, >=15% span) to detect multi-device partial local logs.
+        let mut multi_device_partial = false;
+        let mut local_coverage_percent = None;
+        if is_current
+            && eval.closed_span_percent as usize >= MULTI_DEVICE_CHECK_MIN_BUCKETS
+            && eval.observed_tokens > 0
+        {
+            if let Some(profile_rate) =
+                tracker.profile_rate_for(&cm.canonical_id, &label, ticks, resets_dt)
+            {
+                let local_rate = eval.observed_tokens as f64 / (eval.closed_span_percent as f64);
+                let ratio = (local_rate / profile_rate).clamp(0.0, 1.0);
+                if ratio < MULTI_DEVICE_COVERAGE_THRESHOLD {
+                    multi_device_partial = true;
+                    local_coverage_percent = Some((ratio * 100.0).round().clamp(1.0, 99.0) as i32);
+                }
+            }
+        }
+
+        // Complete-cycle boundary guard: only archive historical cycles that started well inside the
+        // 21-day discovery window (eliminating edge-truncated cycles whose early sessions fell outside cutoff).
+        let cycle_start = cl.resets_at_epoch.saturating_sub(cl.window_secs);
+        let cycle_fully_in_window = is_current || cycle_start >= complete_cycle_min_start;
+
+        if eval.archivable && cycle_fully_in_window && !multi_device_partial {
             if tracker.record_calibrated_cycle(
                 &cm.canonical_id,
                 &label,
@@ -704,9 +776,12 @@ pub fn refresh_and_apply(
                 capacity_usd_min: eval.capacity_usd_min,
                 capacity_usd_max: eval.capacity_usd_max,
                 preliminary: eval.preliminary,
+                multi_device_partial,
+                local_coverage_percent,
                 updated_at: now,
             };
-            if tracker.update_current_closed_snapshot(&cm.canonical_id, &label, ticks, plan_ref, snap) {
+            if tracker.update_current_closed_snapshot(&cm.canonical_id, &label, ticks, plan_ref, snap)
+            {
                 tracker_changed = true;
             }
         }
@@ -1021,6 +1096,7 @@ fn scan_codex_calibration_file(
     home_hash: String,
     previous: Option<&CalibrationFileEntry>,
     session_paths: &HashMap<String, (&Path, u64)>,
+    event_cutoff: DateTime<Utc>,
 ) -> Option<CalibrationFileEntry> {
     let mut file = File::open(path).ok()?;
     let prior = previous.filter(|p| {
@@ -1208,7 +1284,10 @@ fn scan_codex_calibration_file(
         last_cached = t_cached;
         last_cw = t_cw;
 
-        let event_usd = if delta_all > 0 {
+        let event_ts = parse_ts(v.get("timestamp"));
+        let in_window = event_ts.is_some_and(|ts| ts >= event_cutoff);
+
+        let event_usd = if in_window && delta_all > 0 {
             estimate_usage_usd(
                 current_model.as_deref(),
                 &current_tier,
@@ -1240,33 +1319,38 @@ fn scan_codex_calibration_file(
                         }
                     }
                 }
-                for &(wsec, resets_at_epoch, pct) in &parsed_wins {
-                    let cyc = match window_cycles.iter_mut().rev().find(|c| {
-                        c.window_secs == wsec
-                            && (c.resets_at_epoch - resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
-                            && plans_compatible(c.plan.as_deref(), plan.as_deref())
-                    }) {
-                        Some(existing) => {
-                            if existing.plan.is_none() && plan.is_some() {
-                                existing.plan = plan.clone();
+                if in_window {
+                    for &(wsec, resets_at_epoch, pct) in &parsed_wins {
+                        if resets_at_epoch < event_cutoff.timestamp() {
+                            continue;
+                        }
+                        let cyc = match window_cycles.iter_mut().rev().find(|c| {
+                            c.window_secs == wsec
+                                && (c.resets_at_epoch - resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
+                                && plans_compatible(c.plan.as_deref(), plan.as_deref())
+                        }) {
+                            Some(existing) => {
+                                if existing.plan.is_none() && plan.is_some() {
+                                    existing.plan = plan.clone();
+                                }
+                                existing
                             }
-                            existing
+                            None => {
+                                window_cycles.push(FileWindowCycle {
+                                    window_secs: wsec,
+                                    resets_at_epoch,
+                                    plan: plan.clone(),
+                                    seen_mask_lo: 0,
+                                    seen_mask_hi: 0,
+                                    buckets: Vec::new(),
+                                });
+                                window_cycles.last_mut().unwrap()
+                            }
+                        };
+                        cyc.mark_seen(pct);
+                        if delta_all > 0 {
+                            cyc.add_delta(pct, delta_all, event_usd);
                         }
-                        None => {
-                            window_cycles.push(FileWindowCycle {
-                                window_secs: wsec,
-                                resets_at_epoch,
-                                plan: plan.clone(),
-                                seen_mask_lo: 0,
-                                seen_mask_hi: 0,
-                                buckets: Vec::new(),
-                            });
-                            window_cycles.last_mut().unwrap()
-                        }
-                    };
-                    cyc.mark_seen(pct);
-                    if delta_all > 0 {
-                        cyc.add_delta(pct, delta_all, event_usd);
                     }
                 }
                 // Pick widest window (7d preferred over 5h) as the single daily attribution anchor.
@@ -1284,8 +1368,8 @@ fn scan_codex_calibration_file(
             }
         }
 
-        if delta_all > 0 {
-            if let Some(ts) = parse_ts(v.get("timestamp")) {
+        if in_window && delta_all > 0 {
+            if let Some(ts) = event_ts {
                 let day = ts.with_timezone(&Local).format("%Y-%m-%d").to_string();
                 let anc = event_anchor.or_else(|| last_main_anchor.clone());
                 add_daily_row(&mut daily_rows, day, anc, delta_all);
@@ -1299,6 +1383,9 @@ fn scan_codex_calibration_file(
 
     if !saw_token_event && !is_fork {
         for (ts, tok) in fallback_records.into_values() {
+            if ts < event_cutoff {
+                continue;
+            }
             let day = ts.with_timezone(&Local).format("%Y-%m-%d").to_string();
             add_daily_row(&mut daily_rows, day, None, tok);
         }
@@ -1682,6 +1769,249 @@ mod tests {
         assert!(!est.preliminary);
         assert!(est.current_capacity_usd.is_some_and(|u| u > 0.0));
         assert_eq!(est.median_capacity_usd, est.current_capacity_usd);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn boundary_truncated_cycle_is_not_archived_and_multi_home_reset_reconciles_100_percent() {
+        let root = std::env::temp_dir().join(format!("zgs-qcal-reconcile-{}", uuid::Uuid::new_v4().simple()));
+        let home_a = root.join("home-a");
+        let home_b = root.join("home-b");
+        fs::create_dir_all(home_a.join("sessions")).unwrap();
+        fs::create_dir_all(home_b.join("sessions")).unwrap();
+        let bridge_dir = root.join("bridge");
+        fs::create_dir_all(&bridge_dir).unwrap();
+        let bridge_file = bridge_dir.join("instances.json");
+        fs::write(
+            &bridge_file,
+            serde_json::json!({
+                "instances": [{ "codexHome": home_b.to_string_lossy() }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let paths = AppPaths {
+            data_dir: root.join("data"),
+            isolated_data_root: true,
+            cockpit_dir: root.join("cockpit"),
+            codex_home: home_a.clone(),
+            agy_dir: root.join("agy"),
+            claude_dir: root.join("claude"),
+            grok_dir: root.join("grok"),
+            bridge_registry: bridge_file,
+        };
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        fs::write(
+            home_a.join("auth.json"),
+            r#"{"tokens":{"access_token":"t1","account_id":"acct-a"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home_b.join("auth.json"),
+            r#"{"tokens":{"access_token":"t2","account_id":"acct-b"}}"#,
+        )
+        .unwrap();
+        let sel_a = codex_account_selector("acct-a");
+        let sel_b = codex_account_selector("acct-b");
+
+        let now = Utc::now();
+        let today_noon = now
+            .with_timezone(&Local)
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_a_cur = now + Duration::days(6);
+        let reset_a_prev = now + Duration::days(5) - Duration::hours(18); // rolled via reset card earlier today
+        let reset_b_cur = now + Duration::days(6) + Duration::hours(4);
+        // Boundary-truncated cycle started 22 days ago (outside 21d cutoff!) -> MUST NOT archive!
+        let reset_a_edge = now - Duration::days(15); // cycle_start = now - 22d < now - 20d
+        // Complete recent historical cycle started 12 days ago -> MUST archive!
+        let reset_a_complete = now - Duration::days(5); // cycle_start = now - 12d >= now - 20d
+
+        let mk_tc = |ts: DateTime<Utc>, cum_all: i64, cum_in: i64, cum_c: i64, pct: f64, reset: DateTime<Utc>| {
+            serde_json::json!({
+                "timestamp": ts.to_rfc3339(),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "total_tokens": cum_all,
+                            "input_tokens": cum_in,
+                            "cached_input_tokens": cum_c
+                        },
+                        "last_token_usage": { "input_tokens": 100_000 }
+                    },
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "pro",
+                        "primary": { "used_percent": pct, "window_minutes": 10080, "resets_at": reset.timestamp() }
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        // Home A rollout: contains (1) an ancient 40-day-old event (must advance cumulative counter ONLY, never enter window_cycles!),
+        // (2) boundary-truncated 15d-ago cycle (16 ticks * 5M -> tiny 500M cap, must NOT archive!),
+        // (3) complete 5d-ago cycle (16 ticks * 40M -> 4.00B cap, MUST archive!),
+        // (4) today's pre-reset-card usage (150M) + post-reset-card usage (250M).
+        let mut a_lines = vec![serde_json::json!({
+            "timestamp": (now - Duration::days(40)).to_rfc3339(),
+            "type": "turn_context",
+            "payload": { "model": "gpt-5.4", "service_tier": "standard" }
+        })
+        .to_string()];
+        let mut cum = 1_000_000_000_i64;
+        let mut cum_in = 900_000_000_i64;
+        let mut cum_c = 800_000_000_i64;
+        a_lines.push(mk_tc(now - Duration::days(40), cum, cum_in, cum_c, 50.0, now - Duration::days(35)));
+        for pct in 0..=16 {
+            cum += 5_000_000;
+            cum_in += 4_500_000;
+            cum_c += 4_000_000;
+            a_lines.push(mk_tc(now - Duration::days(16) + Duration::minutes(pct as i64), cum, cum_in, cum_c, pct as f64, reset_a_edge));
+        }
+        for pct in 0..=16 {
+            cum += 40_000_000;
+            cum_in += 36_000_000;
+            cum_c += 32_000_000;
+            a_lines.push(mk_tc(now - Duration::days(6) + Duration::minutes(pct as i64), cum, cum_in, cum_c, pct as f64, reset_a_complete));
+        }
+        cum += 150_000_000;
+        cum_in += 135_000_000;
+        cum_c += 120_000_000;
+        a_lines.push(mk_tc(today_noon - Duration::hours(2), cum, cum_in, cum_c, 98.0, reset_a_prev));
+        cum += 250_000_000;
+        cum_in += 225_000_000;
+        cum_c += 200_000_000;
+        a_lines.push(mk_tc(today_noon, cum, cum_in, cum_c, 2.0, reset_a_cur));
+        fs::write(home_a.join("sessions").join("rollout-a.jsonl"), a_lines.join("\n") + "\n").unwrap();
+
+        // Home B rollout (MIXED HOME: ran acct-a's prev reset 200M + acct-a's cur reset 30M + acct-b's cur reset 300M today!)
+        let b_lines = vec![
+            serde_json::json!({
+                "timestamp": today_noon.to_rfc3339(),
+                "type": "turn_context",
+                "payload": { "model": "gpt-5.4", "service_tier": "standard" }
+            })
+            .to_string(),
+            mk_tc(today_noon - Duration::hours(3), 200_000_000, 180_000_000, 160_000_000, 99.0, reset_a_prev),
+            mk_tc(today_noon - Duration::hours(1), 230_000_000, 207_000_000, 184_000_000, 3.0, reset_a_cur),
+            mk_tc(today_noon, 530_000_000, 477_000_000, 424_000_000, 4.0, reset_b_cur),
+        ];
+        fs::write(home_b.join("sessions").join("rollout-b.jsonl"), b_lines.join("\n") + "\n").unwrap();
+
+        let mut cards = vec![
+            mk_card(&sel_a, reset_a_cur, "pro"),
+            mk_card(&sel_b, reset_b_cur, "pro"),
+        ];
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        assert!(refresh_and_apply(&paths, &mut cards, &mut tracker, &Map::new(), now));
+
+        // 100% reconciliation of today's tokens across BOTH homes:
+        // acct-a = 150M (home_a prev) + 250M (home_a cur) + 200M (home_b prev) + 30M (home_b cur) = 630M!
+        // acct-b = 300M (home_b cur)!
+        // Total = 630M + 300M = 930M (ZERO dropped!).
+        assert_eq!(cards[0].account_today_tokens, Some(630_000_000));
+        assert_eq!(cards[1].account_today_tokens, Some(300_000_000));
+
+        // Only the complete 5d-ago cycle (4.00B) archived; boundary-truncated 15d-ago (500M) & 40d-old cycles excluded!
+        let est_a = tracker
+            .estimate_for(&sel_a, Some(&sel_a), "7d", 604_800, Some(reset_a_cur))
+            .expect("calibrated history for acct-a");
+        assert_eq!(est_a.calibrated_cycles, 1);
+        assert_eq!(est_a.median_capacity_tokens, Some(4_000_000_000));
+
+        // Known resets persisted for future rollover attribution!
+        let known_a = tracker.known_resets_for(&sel_a, &sel_a);
+        assert!(known_a.iter().any(|&(_, ts)| (ts - reset_a_cur.timestamp()).abs() <= 120));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_device_coverage_check_flags_partial_local_and_blocks_archiving() {
+        let root = std::env::temp_dir().join(format!("zgs-qcal-multi-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("codex-home");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let paths = test_paths(&root, home.clone());
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        fs::write(
+            home.join("auth.json"),
+            r#"{"tokens":{"access_token":"tok","account_id":"acct-multi"}}"#,
+        )
+        .unwrap();
+        let sel = codex_account_selector("acct-multi");
+        let now = Utc::now();
+        let reset = now + Duration::days(5);
+
+        // Local JSONL sees 16 closed ticks at 20M/1% (local cap = 2.0B), while official `/profiles/me`
+        // saw 50M/1% (20% span = 1.0B -> 50M/1%, so local only covers 40%!).
+        let mut lines = vec![serde_json::json!({
+            "timestamp": (now - Duration::hours(2)).to_rfc3339(),
+            "type": "turn_context",
+            "payload": { "model": "gpt-5.4", "service_tier": "standard" }
+        })
+        .to_string()];
+        let mut cum = 0i64;
+        for pct in 0..=16 {
+            cum += 20_000_000;
+            lines.push(serde_json::json!({
+                "timestamp": (now - Duration::minutes(30) + Duration::seconds(pct as i64)).to_rfc3339(),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "total_tokens": cum,
+                            "input_tokens": cum * 9 / 10,
+                            "cached_input_tokens": cum * 8 / 10
+                        },
+                        "last_token_usage": { "input_tokens": 100_000 }
+                    },
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "pro",
+                        "primary": { "used_percent": pct as f64, "window_minutes": 10080, "resets_at": reset.timestamp() }
+                    }
+                }
+            })
+            .to_string());
+        }
+        fs::write(sessions.join("rollout-multi.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        // Feed official cross-device profile observations: 10% -> 30% (+1.0B = 50M/1%).
+        let mut p0 = mk_card(&sel, reset, "pro");
+        p0.windows[0].used_percent = Some(10.0);
+        p0.account_lifetime_tokens = Some(100_000_000_000);
+        p0.captured_at = Some(now - Duration::minutes(40));
+        let mut p1 = mk_card(&sel, reset, "pro");
+        p1.windows[0].used_percent = Some(30.0);
+        p1.account_lifetime_tokens = Some(101_000_000_000);
+        p1.captured_at = Some(now);
+        assert!(tracker.observe_cards(&[p0], now));
+        assert!(tracker.observe_cards(&[p1.clone()], now));
+
+        let mut cards = vec![p1];
+        assert!(refresh_and_apply(&paths, &mut cards, &mut tracker, &Map::new(), now));
+
+        let est = tracker
+            .estimate_for(&sel, Some(&sel), "7d", 604_800, Some(reset))
+            .expect("multi-device flagged estimate");
+        assert!(est.multi_device_partial);
+        assert_eq!(est.local_coverage_percent, Some(40));
+        // MUST NOT archive partial multi-device cycle into calibrated history!
+        assert_eq!(est.calibrated_cycles, 0);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -100,7 +100,7 @@ fs.writeFileSync(path.join(data, 'codex-quota-token-history.json'), JSON.stringi
       currentActiveSource: 'profile-lifetime', currentActiveObservedTokens: 3_042_900_000,
       completedCycleCount: 1, capacityTokenSum: 43_470_000_000, maxCapacityTokens: 43_470_000_000,
       calibration: {
-        version: 1,
+        version: 2,
         plan: 'pro',
         current: {
           resetsAt: resetIso,
@@ -131,7 +131,7 @@ fs.writeFileSync(path.join(data, 'codex-quota-token-history.json'), JSON.stringi
       currentActiveSource: 'profile-lifetime', currentActiveObservedTokens: 368_500_000,
       completedCycleCount: 1, capacityTokenSum: 43_470_000_000, maxCapacityTokens: 43_470_000_000,
       calibration: {
-        version: 1,
+        version: 2,
         plan: 'pro',
         current: {
           resetsAt: resetIso,

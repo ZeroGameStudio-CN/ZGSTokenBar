@@ -779,6 +779,7 @@ impl QuotaEngine {
 
         let mut token_tracker = CodexQuotaTokenTracker::load(&self.paths);
         let mut tracker_dirty = token_tracker.observe_cards(cards, now);
+        tracker_dirty |= token_tracker.record_known_resets_from_cards(cards);
         if codex_local_usage {
             tracker_dirty |=
                 quota_calibration::refresh_and_apply(&self.paths, cards, &mut token_tracker, &reset_hist, now);

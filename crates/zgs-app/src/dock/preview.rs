@@ -1887,6 +1887,8 @@ struct ResolvedWindowEstimate {
     capacity_usd_max: Option<f64>,
     capacity_is_history: bool,
     preliminary: bool,
+    multi_device_partial: bool,
+    local_coverage_percent: Option<i32>,
     calibrated_cycles: i32,
     is_local: bool,
 }
@@ -1914,6 +1916,8 @@ fn resolve_window_estimate(
                 capacity_usd_max: est.capacity_usd_max.filter(|v| v.is_finite() && *v > 0.0),
                 capacity_is_history: false,
                 preliminary: est.preliminary,
+                multi_device_partial: est.multi_device_partial,
+                local_coverage_percent: est.local_coverage_percent,
                 calibrated_cycles: est.calibrated_cycles,
                 is_local: est.source == "jsonl-closed-bucket",
             });
@@ -1934,6 +1938,8 @@ fn resolve_window_estimate(
                 capacity_usd_max: None,
                 capacity_is_history: true,
                 preliminary: false,
+                multi_device_partial: false,
+                local_coverage_percent: None,
                 calibrated_cycles: est.calibrated_cycles,
                 is_local: est.source == "jsonl-closed-bucket",
             });
@@ -1949,6 +1955,8 @@ fn resolve_window_estimate(
             capacity_usd_max: None,
             capacity_is_history: false,
             preliminary: false,
+            multi_device_partial: est.multi_device_partial,
+            local_coverage_percent: est.local_coverage_percent,
             calibrated_cycles: est.calibrated_cycles,
             is_local: est.source == "jsonl-closed-bucket",
         });
@@ -1971,6 +1979,8 @@ fn resolve_window_estimate(
         capacity_usd_max: None,
         capacity_is_history: false,
         preliminary: false,
+        multi_device_partial: false,
+        local_coverage_percent: None,
         calibrated_cycles: 0,
         is_local: true,
     })
@@ -1991,13 +2001,15 @@ fn fmt_usd_compact(v: f64) -> String {
 
 fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, String) {
     let left = if let Some(cap) = est.capacity_tokens {
-        let lbl = match (est.capacity_is_history, est.preliminary, zh) {
-            (true, _, true) => "历史满额",
-            (true, _, false) => "Hist 100%",
-            (false, true, true) => "初估",
-            (false, true, false) => "Prelim",
-            (false, false, true) => "满额",
-            (false, false, false) => "100% est.",
+        let lbl = match (est.capacity_is_history, est.multi_device_partial, est.preliminary, zh) {
+            (true, _, _, true) => "历史满额",
+            (true, _, _, false) => "Hist 100%",
+            (false, true, _, true) => "本机估",
+            (false, true, _, false) => "Local est.",
+            (false, false, true, true) => "初估",
+            (false, false, true, false) => "Prelim",
+            (false, false, false, true) => "满额",
+            (false, false, false, false) => "100% est.",
         };
         format!("{lbl} ≈{}", fmt_tokens_short(cap))
     } else if let Some(usd) = est.capacity_usd {
@@ -2024,6 +2036,13 @@ fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, Stri
                 format!("≈{u} · 中位{}轮", est.calibrated_cycles)
             } else {
                 format!("≈{u} · med {}c", est.calibrated_cycles)
+            }
+        } else if est.multi_device_partial {
+            let cov = est.local_coverage_percent.unwrap_or(0);
+            if zh {
+                format!("≈{u} · 多端{cov}%")
+            } else {
+                format!("≈{u} · {cov}% loc")
             }
         } else if est.span_percent >= 1.0 {
             if zh {
@@ -2088,6 +2107,16 @@ fn format_estimate_inspect(est: &ResolvedWindowEstimate, zh: bool) -> String {
         }
         _ => String::new(),
     };
+    let multi_note = if est.multi_device_partial {
+        let cov = est.local_coverage_percent.unwrap_or(0);
+        if zh {
+            format!("  ·  含多端并行(本机约占{cov}%，不入历史)")
+        } else {
+            format!("  ·  Multi-device (local ~{cov}%, not archived)")
+        }
+    } else {
+        String::new()
+    };
     if let Some(cap) = est.capacity_tokens {
         let cap_s = fmt_tokens_short(cap);
         if est.capacity_is_history {
@@ -2109,12 +2138,12 @@ fn format_estimate_inspect(est: &ResolvedWindowEstimate, zh: bool) -> String {
         } else if est.preliminary {
             if zh {
                 format!(
-                    "初估满额 ≈{cap_s}{usd_part}{range_part}  ·  闭区间 {:.0}% (满15%入校准)",
+                    "初估满额 ≈{cap_s}{usd_part}{range_part}  ·  闭区间 {:.0}% (满15%入校准){multi_note}",
                     est.span_percent
                 )
             } else {
                 format!(
-                    "Prelim 100% ≈{cap_s}{usd_part}{range_part}  ·  {:.0}% closed (archives at 15%)",
+                    "Prelim 100% ≈{cap_s}{usd_part}{range_part}  ·  {:.0}% closed (archives at 15%){multi_note}",
                     est.span_percent
                 )
             }
@@ -2131,9 +2160,9 @@ fn format_estimate_inspect(est: &ResolvedWindowEstimate, zh: bool) -> String {
                 String::new()
             };
             if zh {
-                format!("满额估算 ≈{cap_s}{usd_part}{range_part}  ·  {span}")
+                format!("满额估算 ≈{cap_s}{usd_part}{range_part}  ·  {span}{multi_note}")
             } else {
-                format!("100% est. ≈{cap_s}{usd_part}{range_part}  ·  {span}")
+                format!("100% est. ≈{cap_s}{usd_part}{range_part}  ·  {span}{multi_note}")
             }
         }
     } else if zh {

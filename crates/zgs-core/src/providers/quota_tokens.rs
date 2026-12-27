@@ -9,14 +9,15 @@ use crate::providers::QuotaCard;
 use crate::providers::strategy::window_duration_ticks;
 
 pub const CODEX_QUOTA_TOKEN_HISTORY_SCHEMA: i32 = 1;
-pub const CALIBRATION_VERSION: i32 = 1;
+pub const CALIBRATION_VERSION: i32 = 2;
 pub const JSONL_CLOSED_BUCKET_SOURCE_KEY: &str = "jsonl-closed-bucket";
 pub const PROFILE_LIFETIME_SOURCE_KEY: &str = "profile-lifetime";
 pub const ROLLOUT_FALLBACK_MODE_KEY: &str = "rollout-fallback";
 pub const ROLLOUT_FALLBACK_PREFIX: &str = "rollout-fallback:";
 pub const MINIMUM_CURRENT_SPAN_PERCENT: f64 = 5.0;
 pub const MINIMUM_COMPLETED_SPAN_PERCENT: f64 = 15.0;
-const MAX_CALIBRATION_SAMPLES: usize = 5;
+const MAX_CALIBRATION_SAMPLES: usize = 3;
+const MAX_KNOWN_RESETS: usize = 16;
 const RESET_TOLERANCE_SECS: i64 = 120;
 
 /// Read-only per-window token & 100% capacity estimate attached to `QuotaWindow` and CLI output.
@@ -51,6 +52,10 @@ pub struct QuotaTokenEstimate {
     pub capacity_usd_max: Option<f64>,
     #[serde(default)]
     pub preliminary: bool,
+    #[serde(default)]
+    pub multi_device_partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_coverage_percent: Option<i32>,
     pub source: String,
 }
 
@@ -118,6 +123,10 @@ pub struct CurrentClosedBucketSnapshot {
     pub capacity_usd_max: Option<f64>,
     #[serde(default)]
     pub preliminary: bool,
+    #[serde(default)]
+    pub multi_device_partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_coverage_percent: Option<i32>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -135,6 +144,8 @@ impl CurrentClosedBucketSnapshot {
             && self.capacity_usd_min == other.capacity_usd_min
             && self.capacity_usd_max == other.capacity_usd_max
             && self.preliminary == other.preliminary
+            && self.multi_device_partial == other.multi_device_partial
+            && self.local_coverage_percent == other.local_coverage_percent
     }
 }
 
@@ -149,6 +160,8 @@ pub struct CodexCalibrationHistory {
     pub current: Option<CurrentClosedBucketSnapshot>,
     #[serde(default)]
     pub samples: Vec<CodexCalibrationSample>,
+    #[serde(default)]
+    pub known_resets: Vec<DateTime<Utc>>,
 }
 
 impl CodexCalibrationHistory {
@@ -158,7 +171,21 @@ impl CodexCalibrationHistory {
             plan: plan.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
             current: None,
             samples: Vec::new(),
+            known_resets: Vec::new(),
         }
+    }
+
+    fn record_known_reset(&mut self, resets_at: DateTime<Utc>) -> bool {
+        if self.known_resets.iter().any(|&r| same_cycle(r, resets_at)) {
+            return false;
+        }
+        self.known_resets.push(resets_at);
+        self.known_resets.sort();
+        if self.known_resets.len() > MAX_KNOWN_RESETS {
+            let excess = self.known_resets.len() - MAX_KNOWN_RESETS;
+            self.known_resets.drain(0..excess);
+        }
+        true
     }
 
     fn sync_plan(&mut self, plan: Option<&str>) -> bool {
@@ -387,9 +414,30 @@ impl SeriesState {
         } else {
             src.current_active_observed_tokens
         };
-        let calibration = src
-            .calibration
-            .filter(|c| c.version == CALIBRATION_VERSION);
+        let calibration = src.calibration.and_then(|mut c| {
+            if c.version == CALIBRATION_VERSION {
+                Some(c)
+            } else if c.version == 1 {
+                // Upgrade v1 -> v2: keep known resets, discard boundary-truncated v1 samples so v2
+                // cleanly re-bootstraps complete cycles inside the 21-day window.
+                let mut known = std::mem::take(&mut c.known_resets);
+                if let Some(cur) = &c.current {
+                    if !known.iter().any(|&r| same_cycle(r, cur.resets_at)) {
+                        known.push(cur.resets_at);
+                    }
+                }
+                known.sort();
+                Some(CodexCalibrationHistory {
+                    version: CALIBRATION_VERSION,
+                    plan: c.plan,
+                    current: None,
+                    samples: Vec::new(),
+                    known_resets: known,
+                })
+            } else {
+                None
+            }
+        });
         let key = SeriesKey {
             card_key,
             window_label,
@@ -693,6 +741,8 @@ impl SeriesState {
                     capacity_usd_min: cur.capacity_usd_min,
                     capacity_usd_max: cur.capacity_usd_max,
                     preliminary: cur.preliminary,
+                    multi_device_partial: cur.multi_device_partial,
+                    local_coverage_percent: cur.local_coverage_percent,
                     source: JSONL_CLOSED_BUCKET_SOURCE_KEY.into(),
                 });
             }
@@ -713,6 +763,8 @@ impl SeriesState {
                 capacity_usd_min: None,
                 capacity_usd_max: None,
                 preliminary: false,
+                multi_device_partial: false,
+                local_coverage_percent: None,
                 source: JSONL_CLOSED_BUCKET_SOURCE_KEY.into(),
             });
         }
@@ -767,6 +819,8 @@ impl SeriesState {
             capacity_usd_min: None,
             capacity_usd_max: None,
             preliminary: current_capacity_tokens.is_some() && observed_span_percent < MINIMUM_COMPLETED_SPAN_PERCENT,
+            multi_device_partial: false,
+            local_coverage_percent: None,
             source: source.into(),
         })
     }
@@ -855,9 +909,92 @@ impl CodexQuotaTokenTracker {
                 for s in &cal.samples {
                     out.push((secs, s.resets_at.timestamp()));
                 }
+                for &ra in &cal.known_resets {
+                    out.push((secs, ra.timestamp()));
+                }
             }
         }
         out
+    }
+
+    /// Persist authoritative `(card_key, window) -> resets_at` observations returned directly by
+    /// `/wham/usage` so reset-card rollovers and multi-instance account switches never lose daily attribution.
+    pub fn record_known_resets_from_cards(&mut self, cards: &[QuotaCard]) -> bool {
+        if self.write_protected {
+            return false;
+        }
+        let mut changed = false;
+        for card in cards {
+            if card.provider != "codex" || card.error.is_some() {
+                continue;
+            }
+            let ck = card.selector.as_deref().unwrap_or(&card.key).trim();
+            if ck.is_empty() {
+                continue;
+            }
+            let plan = card.badge.as_deref();
+            for w in &card.windows {
+                if w.unlimited {
+                    continue;
+                }
+                let Some(ra) = w.resets_at else {
+                    continue;
+                };
+                let ticks = window_duration_ticks(&w.label, w.duration_seconds);
+                if ticks <= 0 {
+                    continue;
+                }
+                let key = SeriesKey {
+                    card_key: ck.to_string(),
+                    window_label: normalize_window_label(&w.label, ticks),
+                    duration_ticks: ticks,
+                };
+                let state = self
+                    .states
+                    .entry(key.clone())
+                    .or_insert_with(|| SeriesState::new(key));
+                let cal = state
+                    .calibration
+                    .get_or_insert_with(|| CodexCalibrationHistory::new(plan));
+                if cal.record_known_reset(ra) {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Returns official cross-device `tokens_per_1_percent` from `/wham/profiles/me` for the given cycle
+    /// ONLY when cleanly observed without regression, safely below 100% credits overflow (`< 95%`),
+    /// and spanning at least 15%. Used strictly for multi-device local coverage cross-checks.
+    pub fn profile_rate_for(
+        &self,
+        card_key: &str,
+        window_label: &str,
+        duration_ticks: i64,
+        resets_at: DateTime<Utc>,
+    ) -> Option<f64> {
+        let key = SeriesKey {
+            card_key: card_key.trim().to_string(),
+            window_label: normalize_window_label(window_label, duration_ticks),
+            duration_ticks,
+        };
+        let st = self.states.get(&key)?;
+        if st.current_profile_regressed || st.current_observed_tokens <= 0 {
+            return None;
+        }
+        if !st.current_resets_at.is_some_and(|r| same_cycle(r, resets_at)) {
+            return None;
+        }
+        if !st.current_max_used_percent.is_some_and(|m| m < 95.0) {
+            return None;
+        }
+        let span = st.current_span();
+        if span < MINIMUM_COMPLETED_SPAN_PERCENT {
+            return None;
+        }
+        let rate = st.current_observed_tokens as f64 / span;
+        (rate.is_finite() && rate > 0.0).then_some(rate)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1343,6 +1480,93 @@ mod tests {
             fs::read_to_string(paths.codex_quota_token_history_path()).unwrap(),
             future
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recent_three_cycle_ring_buffer_v1_upgrade_and_profile_rate_cross_check() {
+        let root = std::env::temp_dir().join(format!("zgs-qtok-v2-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).unwrap();
+        let paths = AppPaths::for_data_dir(root.clone());
+
+        // Legacy calibration v1 with truncated 434M sample upgrades cleanly to v2 (drops v1 samples, keeps current reset in knownResets).
+        let v1_json = r#"{
+          "schemaVersion": 1,
+          "series": [{
+            "cardKey": "codex.upgrade",
+            "windowLabel": "7d",
+            "durationTicks": 6048000000000,
+            "calibration": {
+              "version": 1,
+              "plan": "pro",
+              "current": {
+                "resetsAt": "2027-01-02T22:34:32Z",
+                "closedSpanPercent": 5,
+                "closedRuns": 1,
+                "observedTokens": 212000000,
+                "coversCycleStart": true,
+                "preliminary": true,
+                "updatedAt": "2026-12-27T03:00:00Z"
+              },
+              "samples": [
+                { "resetsAt": "2026-12-19T12:03:11Z", "spanPercent": 97, "capacityTokens": 434000000, "capacityUsd": 815.0, "updatedAt": "2026-12-27T03:00:00Z" }
+              ]
+            }
+          }]
+        }"#;
+        fs::write(paths.codex_quota_token_history_path(), v1_json).unwrap();
+
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        let known = tracker.known_resets_for("codex.upgrade", "codex.upgrade");
+        assert_eq!(known.len(), 1);
+        // Truncated v1 sample was dropped on upgrade!
+        assert!(
+            tracker
+                .estimate_for("codex.upgrade", None, "7d", 604_800, None)
+                .is_none()
+        );
+
+        // Ring buffer retains strictly the 3 most recent cycles (4th drops the oldest 1.0B sample).
+        let now = Utc::now();
+        let ticks = 604_800 * 10_000_000;
+        for (i, tok) in [1_000_000_000_i64, 4_200_000_000, 4_600_000_000, 4_800_000_000]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(tracker.record_calibrated_cycle(
+                "codex.upgrade",
+                "7d",
+                ticks,
+                Some("pro"),
+                now - Duration::days((4 - i as i64) * 7),
+                50,
+                Some(tok),
+                Some(tok as f64 * 0.000002),
+                now,
+            ));
+        }
+        let est = tracker
+            .estimate_for("codex.upgrade", None, "7d", 604_800, Some(now + Duration::days(7)))
+            .unwrap();
+        assert_eq!(est.calibrated_cycles, 3);
+        assert_eq!(est.median_capacity_tokens, Some(4_600_000_000)); // median of [4.2B, 4.6B, 4.8B]
+
+        // profile_rate_for returns rate only when >=15% span and <95% max used.
+        let reset = now + Duration::days(6);
+        let c0 = sample_card("codex.cov", 10.0, reset, now - Duration::minutes(30), 10_000_000_000);
+        let c1 = sample_card("codex.cov", 30.0, reset, now, 11_000_000_000); // +1.0B over 20% = 50M/1%
+        assert!(tracker.observe_cards(&[c0], now));
+        assert!(tracker.observe_cards(&[c1], now));
+        let rate = tracker
+            .profile_rate_for("codex.cov", "7d", ticks, reset)
+            .expect("valid profile rate");
+        assert!((rate - 50_000_000.0).abs() < 1.0);
+
+        // At 96% (>= 95%), profile_rate_for refuses to emit a rate.
+        let c96 = sample_card("codex.cov", 96.0, reset, now + Duration::minutes(10), 14_300_000_000);
+        assert!(tracker.observe_cards(&[c96], now + Duration::minutes(10)));
+        assert!(tracker.profile_rate_for("codex.cov", "7d", ticks, reset).is_none());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

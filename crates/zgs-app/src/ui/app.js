@@ -1279,12 +1279,16 @@
         const obs = te.observedTokens > 0 ? te.observedTokens : 0;
         const span = Number.isFinite(te.observedSpanPercent) ? te.observedSpanPercent.toFixed(0) : '0';
         if (hasCurTok || hasCurUsd) {
-          const lbl = te.preliminary ? t('初估满额', 'Prelim 100%') : t('满额估算', '100% est.');
+          const isMulti = !!te.multiDevicePartial;
+          const lbl = isMulti ? t('本机估', 'Local est.')
+            : (te.preliminary ? t('初估满额', 'Prelim 100%') : t('满额估算', '100% est.'));
           const tokPart = hasCurTok ? `≈${fmtTok(te.currentCapacityTokens)}` : '';
           const usdPart = hasCurUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.currentCapacityUsd)}` : '';
           const rangePart = (te.capacityTokensMin > 0 && te.capacityTokensMax > 0)
             ? ` (${fmtTok(te.capacityTokensMin)}–${fmtTok(te.capacityTokensMax)})` : '';
-          return `<div class="win-meta"><span>${t('闭区间', 'Closed')} ${span}% · ${fmtTok(obs)} tok</span><span class="ok">${lbl} ${tokPart}${usdPart}${rangePart}</span></div>`;
+          const multiTag = isMulti && te.localCoveragePercent != null
+            ? ` · ${t(`含多端·本机约${te.localCoveragePercent}%`, `multi-device ~${te.localCoveragePercent}% local`)}` : '';
+          return `<div class="win-meta"><span>${t('闭区间', 'Closed')} ${span}% · ${fmtTok(obs)} tok${multiTag}</span><span class="${isMulti ? 'amber' : 'ok'}">${lbl} ${tokPart}${usdPart}${rangePart}</span></div>`;
         }
         if (hasMedTok || hasMedUsd) {
           const tokPart = hasMedTok ? `≈${fmtTok(te.medianCapacityTokens)}` : '';

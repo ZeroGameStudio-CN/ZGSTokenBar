@@ -178,4 +178,12 @@ test('quota panel renders per-account local-day today tokens and calibrated 100%
   assert.match(html, /满额估算 ≈5\.70B · ≈\$11\.0K \(5\.34B–6\.11B\)/);
   assert.match(html, /历史中位 ≈3\.64B · ≈\$6,879 \(2轮\)/);
   assert.doesNotMatch(html, /43\.47B/);
+
+  // Multi-device partial local coverage renders clear amber warning badge.
+  S.parts.quota.quota.cards[0].windows[0].tokenEstimate.multiDevicePartial = true;
+  S.parts.quota.quota.cards[0].windows[0].tokenEstimate.localCoveragePercent = 45;
+  patchQuota();
+  const multiHtml = elements.get('q-grid').innerHTML;
+  assert.match(multiHtml, /含多端·本机约45%/);
+  assert.match(multiHtml, /本机估 ≈5\.70B/);
 });
