@@ -16,6 +16,7 @@ pub const ROLLOUT_FALLBACK_MODE_KEY: &str = "rollout-fallback";
 pub const ROLLOUT_FALLBACK_PREFIX: &str = "rollout-fallback:";
 pub const MINIMUM_CURRENT_SPAN_PERCENT: f64 = 5.0;
 pub const MINIMUM_COMPLETED_SPAN_PERCENT: f64 = 15.0;
+const PROFILE_ANCHOR_MIN_USED_PERCENT: f64 = 2.0;
 const MAX_CALIBRATION_SAMPLES: usize = 3;
 const MAX_KNOWN_RESETS: usize = 16;
 const RESET_TOLERANCE_SECS: i64 = 120;
@@ -60,11 +61,14 @@ pub struct QuotaTokenEstimate {
 }
 
 impl QuotaTokenEstimate {
-    /// Returns `(capacity_tokens, is_current_cycle)` preferring verified current-cycle observation
-    /// over calibrated historical median. Legacy `average_capacity_tokens` is never promoted as primary.
+    /// Returns `(capacity_tokens, is_current_cycle)` preferring verified non-partial current-cycle
+    /// observation over calibrated historical median. Legacy `average_capacity_tokens` is never
+    /// promoted as primary, and `multi_device_partial` current readings never override a clean median.
     pub fn effective_capacity(&self) -> Option<(i64, bool)> {
-        if let Some(cur) = self.current_capacity_tokens.filter(|&v| v > 0) {
-            return Some((cur, true));
+        if !self.multi_device_partial {
+            if let Some(cur) = self.current_capacity_tokens.filter(|&v| v > 0) {
+                return Some((cur, true));
+            }
         }
         self.median_capacity_tokens
             .filter(|&v| v > 0)
@@ -72,13 +76,16 @@ impl QuotaTokenEstimate {
     }
 
     /// Returns `(capacity_usd, is_current_cycle)` derived strictly from exact per-event model pricing
-    /// inside closed buckets (never multiplied by platform-wide USD/token averages).
+    /// inside closed buckets (never multiplied by platform-wide USD/token averages, and never promoting
+    /// `multi_device_partial` current readings over a clean median).
     pub fn effective_usd(&self) -> Option<(f64, bool)> {
-        if let Some(cur) = self
-            .current_capacity_usd
-            .filter(|v| v.is_finite() && *v > 0.0)
-        {
-            return Some((cur, true));
+        if !self.multi_device_partial {
+            if let Some(cur) = self
+                .current_capacity_usd
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                return Some((cur, true));
+            }
         }
         self.median_capacity_usd
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -162,6 +169,8 @@ pub struct CodexCalibrationHistory {
     pub samples: Vec<CodexCalibrationSample>,
     #[serde(default)]
     pub known_resets: Vec<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_multi_device_resets: Vec<DateTime<Utc>>,
 }
 
 impl CodexCalibrationHistory {
@@ -172,11 +181,17 @@ impl CodexCalibrationHistory {
             current: None,
             samples: Vec::new(),
             known_resets: Vec::new(),
+            rejected_multi_device_resets: Vec::new(),
         }
     }
 
     fn record_known_reset(&mut self, resets_at: DateTime<Utc>) -> bool {
         if self.known_resets.iter().any(|&r| same_cycle(r, resets_at)) {
+            return false;
+        }
+        if self.known_resets.len() >= MAX_KNOWN_RESETS
+            && self.known_resets.first().is_some_and(|&oldest| resets_at <= oldest)
+        {
             return false;
         }
         self.known_resets.push(resets_at);
@@ -186,6 +201,43 @@ impl CodexCalibrationHistory {
             self.known_resets.drain(0..excess);
         }
         true
+    }
+
+    fn record_rejected_multi_device(&mut self, resets_at: DateTime<Utc>) -> bool {
+        if self
+            .rejected_multi_device_resets
+            .iter()
+            .any(|&r| same_cycle(r, resets_at))
+        {
+            return false;
+        }
+        if self.rejected_multi_device_resets.len() >= MAX_KNOWN_RESETS
+            && self
+                .rejected_multi_device_resets
+                .first()
+                .is_some_and(|&oldest| resets_at <= oldest)
+        {
+            return false;
+        }
+        self.rejected_multi_device_resets.push(resets_at);
+        self.rejected_multi_device_resets.sort();
+        if self.rejected_multi_device_resets.len() > MAX_KNOWN_RESETS {
+            let excess = self.rejected_multi_device_resets.len() - MAX_KNOWN_RESETS;
+            self.rejected_multi_device_resets.drain(0..excess);
+        }
+        true
+    }
+
+    fn is_rejected_multi_device(&self, resets_at: DateTime<Utc>) -> bool {
+        self.rejected_multi_device_resets
+            .iter()
+            .any(|&r| same_cycle(r, resets_at))
+    }
+
+    fn remove_sample(&mut self, resets_at: DateTime<Utc>) -> bool {
+        let before = self.samples.len();
+        self.samples.retain(|s| !same_cycle(s.resets_at, resets_at));
+        self.samples.len() != before
     }
 
     fn sync_plan(&mut self, plan: Option<&str>) -> bool {
@@ -198,6 +250,8 @@ impl CodexCalibrationHistory {
                 self.plan = Some(next);
                 self.samples.clear();
                 self.current = None;
+                self.known_resets.clear();
+                self.rejected_multi_device_resets.clear();
                 return true;
             }
             return false;
@@ -300,6 +354,10 @@ pub struct CodexQuotaTokenSeriesHistory {
     pub current_source_max_used_percent: Option<f64>,
     #[serde(default)]
     pub current_profile_regressed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_profile_anchor_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_profile_anchor_tokens: Option<i64>,
     #[serde(default)]
     pub completed_cycle_count: i32,
     #[serde(default)]
@@ -333,6 +391,8 @@ struct SeriesState {
     current_source_min_used_percent: Option<f64>,
     current_source_max_used_percent: Option<f64>,
     current_profile_regressed: bool,
+    current_profile_anchor_used_percent: Option<f64>,
+    current_profile_anchor_tokens: Option<i64>,
     completed_cycle_count: i32,
     capacity_token_sum: i64,
     max_capacity_tokens: Option<i64>,
@@ -356,6 +416,8 @@ impl SeriesState {
             current_source_min_used_percent: None,
             current_source_max_used_percent: None,
             current_profile_regressed: false,
+            current_profile_anchor_used_percent: None,
+            current_profile_anchor_tokens: None,
             completed_cycle_count: 0,
             capacity_token_sum: 0,
             max_capacity_tokens: None,
@@ -433,11 +495,20 @@ impl SeriesState {
                     current: None,
                     samples: Vec::new(),
                     known_resets: known,
+                    rejected_multi_device_resets: Vec::new(),
                 })
             } else {
                 None
             }
         });
+        let anchor_pct = src
+            .current_profile_anchor_used_percent
+            .filter(|v| v.is_finite() && (PROFILE_ANCHOR_MIN_USED_PERCENT..95.0).contains(v));
+        let anchor_tok = src.current_profile_anchor_tokens.filter(|&v| v >= 0);
+        let (anchor_pct, anchor_tok) = match (anchor_pct, anchor_tok) {
+            (Some(p), Some(t)) => (Some(p), Some(t)),
+            _ => (None, None),
+        };
         let key = SeriesKey {
             card_key,
             window_label,
@@ -458,6 +529,8 @@ impl SeriesState {
             current_source_min_used_percent: src.current_source_min_used_percent.or(max_pct),
             current_source_max_used_percent: src.current_source_max_used_percent.or(max_pct),
             current_profile_regressed: src.current_profile_regressed,
+            current_profile_anchor_used_percent: anchor_pct,
+            current_profile_anchor_tokens: anchor_tok,
             completed_cycle_count: src.completed_cycle_count,
             capacity_token_sum: src.capacity_token_sum,
             max_capacity_tokens: src.max_capacity_tokens,
@@ -490,6 +563,8 @@ impl SeriesState {
             current_source_min_used_percent: self.current_source_min_used_percent,
             current_source_max_used_percent: self.current_source_max_used_percent,
             current_profile_regressed: self.current_profile_regressed,
+            current_profile_anchor_used_percent: self.current_profile_anchor_used_percent,
+            current_profile_anchor_tokens: self.current_profile_anchor_tokens,
             completed_cycle_count: self.completed_cycle_count,
             capacity_token_sum: self.capacity_token_sum,
             max_capacity_tokens: self.max_capacity_tokens,
@@ -536,6 +611,19 @@ impl SeriesState {
         self.current_source_min_used_percent = None;
         self.current_source_max_used_percent = None;
         self.current_profile_regressed = false;
+        self.current_profile_anchor_used_percent = None;
+        self.current_profile_anchor_tokens = None;
+    }
+
+    fn maybe_set_profile_anchor(&mut self, used_percent: f64, lifetime_tokens: i64) {
+        if self.current_profile_anchor_used_percent.is_none()
+            && used_percent >= PROFILE_ANCHOR_MIN_USED_PERCENT
+            && used_percent < 95.0
+            && lifetime_tokens >= 0
+        {
+            self.current_profile_anchor_used_percent = Some(used_percent);
+            self.current_profile_anchor_tokens = Some(lifetime_tokens);
+        }
     }
 
     fn update_current_range(&mut self, used: f64) {
@@ -567,6 +655,7 @@ impl SeriesState {
         resets_at: DateTime<Utc>,
         lifetime_tokens: i64,
     ) -> bool {
+        let mut rolled = false;
         if let Some(cur_reset) = self.current_resets_at {
             if !same_cycle(cur_reset, resets_at) {
                 if resets_at < cur_reset - Duration::seconds(RESET_TOLERANCE_SECS)
@@ -585,15 +674,18 @@ impl SeriesState {
                 self.current_last_observed_at = None;
                 self.current_sources.clear();
                 self.reset_active_source();
+                rolled = true;
             }
         } else {
             self.current_resets_at = Some(resets_at);
             self.current_cycle_started_at = Some(captured_at);
+            rolled = true;
         }
 
-        // Never accumulate async `lifetime_tokens` deltas while pinned at 100% (credits overflow).
+        // Never accumulate async `lifetime_tokens` deltas while pinned at 100% (credits overflow),
+        // but preserve `rolled` so a cycle rollover onto a 100%-used window is still persisted.
         if used_percent >= 99.5 {
-            return false;
+            return rolled;
         }
 
         // Transitioning from rollout fallback to profile-lifetime inside the same cycle.
@@ -608,23 +700,28 @@ impl SeriesState {
                 self.current_source_min_used_percent = Some(used_percent);
                 self.current_source_max_used_percent = Some(used_percent);
                 self.current_profile_regressed = false;
+                self.current_profile_anchor_used_percent = None;
+                self.current_profile_anchor_tokens = None;
+                self.maybe_set_profile_anchor(used_percent, lifetime_tokens);
                 self.update_current_range(used_percent);
                 self.current_last_observed_at = max_ts(self.current_last_observed_at, captured_at);
                 return true;
             };
             if captured_at < prev_at || (captured_at == prev_at && lifetime_tokens <= prev_tok) {
-                return false;
+                return rolled;
             }
             if lifetime_tokens <= prev_tok {
                 self.current_sources
                     .insert(PROFILE_LIFETIME_SOURCE_KEY.into(), (captured_at, prev_tok));
                 if lifetime_tokens < prev_tok {
                     self.current_profile_regressed = true;
+                    self.current_profile_anchor_used_percent = None;
+                    self.current_profile_anchor_tokens = None;
                 }
                 return true;
             }
             if self.current_profile_regressed {
-                return false;
+                return rolled;
             }
             let official_delta = lifetime_tokens - prev_tok;
             let completed_segments =
@@ -639,6 +736,7 @@ impl SeriesState {
             self.current_source_min_used_percent = Some(used_percent);
             self.current_source_max_used_percent = Some(used_percent);
             self.current_profile_regressed = false;
+            self.maybe_set_profile_anchor(used_percent, lifetime_tokens);
             self.update_current_range(used_percent);
             self.current_last_observed_at = max_ts(self.current_last_observed_at, captured_at);
             return true;
@@ -656,6 +754,7 @@ impl SeriesState {
             self.current_last_observed_at = None;
             self.current_sources.clear();
             self.reset_active_source();
+            rolled = true;
         }
 
         let Some(&(prev_at, prev_tok)) = self.current_sources.get(PROFILE_LIFETIME_SOURCE_KEY) else {
@@ -667,19 +766,22 @@ impl SeriesState {
             self.current_source_min_used_percent = Some(used_percent);
             self.current_source_max_used_percent = Some(used_percent);
             self.current_profile_regressed = false;
+            self.maybe_set_profile_anchor(used_percent, lifetime_tokens);
             self.update_current_range(used_percent);
             self.current_last_observed_at = max_ts(self.current_last_observed_at, captured_at);
             return true;
         };
 
         if captured_at < prev_at || (captured_at == prev_at && lifetime_tokens <= prev_tok) {
-            return false;
+            return rolled;
         }
 
         if lifetime_tokens < prev_tok {
             self.current_sources
                 .insert(PROFILE_LIFETIME_SOURCE_KEY.into(), (captured_at, prev_tok));
             self.current_profile_regressed = true;
+            self.current_profile_anchor_used_percent = None;
+            self.current_profile_anchor_tokens = None;
             self.update_source_range(used_percent);
             self.update_current_range(used_percent);
             self.current_last_observed_at = max_ts(self.current_last_observed_at, captured_at);
@@ -700,6 +802,7 @@ impl SeriesState {
         } else {
             self.update_source_range(used_percent);
         }
+        self.maybe_set_profile_anchor(used_percent, lifetime_tokens);
         self.update_current_range(used_percent);
         self.current_last_observed_at = max_ts(self.current_last_observed_at, captured_at);
         true
@@ -718,11 +821,8 @@ impl SeriesState {
             let cal_cycles = cal.samples.len() as i32;
             let cur_match = cal.current.as_ref().filter(|cur| match window_resets_at {
                 Some(ra) => same_cycle(cur.resets_at, ra),
-                None => true,
+                None => false,
             });
-            if cur_match.is_none() && cal_cycles == 0 {
-                return None;
-            }
             if let Some(cur) = cur_match {
                 return Some(QuotaTokenEstimate {
                     observed_tokens: cur.observed_tokens,
@@ -746,34 +846,37 @@ impl SeriesState {
                     source: JSONL_CLOSED_BUCKET_SOURCE_KEY.into(),
                 });
             }
-            return Some(QuotaTokenEstimate {
-                observed_tokens: 0,
-                observed_span_percent: 0.0,
-                covers_cycle_start: false,
-                current_capacity_tokens: None,
-                current_capacity_usd: None,
-                average_capacity_tokens: legacy_avg,
-                median_capacity_tokens: median_tok,
-                median_capacity_usd: median_usd,
-                max_capacity_tokens: self.max_capacity_tokens.filter(|&v| v > 0),
-                completed_cycles: self.completed_cycle_count,
-                calibrated_cycles: cal_cycles,
-                capacity_tokens_min: None,
-                capacity_tokens_max: None,
-                capacity_usd_min: None,
-                capacity_usd_max: None,
-                preliminary: false,
-                multi_device_partial: false,
-                local_coverage_percent: None,
-                source: JSONL_CLOSED_BUCKET_SOURCE_KEY.into(),
-            });
+            if cal_cycles > 0 {
+                return Some(QuotaTokenEstimate {
+                    observed_tokens: 0,
+                    observed_span_percent: 0.0,
+                    covers_cycle_start: false,
+                    current_capacity_tokens: None,
+                    current_capacity_usd: None,
+                    average_capacity_tokens: legacy_avg,
+                    median_capacity_tokens: median_tok,
+                    median_capacity_usd: median_usd,
+                    max_capacity_tokens: self.max_capacity_tokens.filter(|&v| v > 0),
+                    completed_cycles: self.completed_cycle_count,
+                    calibrated_cycles: cal_cycles,
+                    capacity_tokens_min: None,
+                    capacity_tokens_max: None,
+                    capacity_usd_min: None,
+                    capacity_usd_max: None,
+                    preliminary: false,
+                    multi_device_partial: false,
+                    local_coverage_percent: None,
+                    source: JSONL_CLOSED_BUCKET_SOURCE_KEY.into(),
+                });
+            }
+            // Empty calibration shell (e.g. only `known_resets` for a remote account with no local logs):
+            // fall through to `profile-lifetime` observation below instead of returning `None`.
         }
 
-        // Uncalibrated legacy series: only surface current estimate if span >= 5% and not pinned at 100%;
+        // Uncalibrated legacy / remote series: only surface current estimate if span >= 5% and not pinned at 100%;
         // never promote uncalibrated legacy `average_capacity_tokens` into `median_capacity_tokens`.
         let same = match (self.current_resets_at, window_resets_at) {
             (Some(a), Some(b)) => same_cycle(a, b),
-            (Some(_), None) => true,
             _ => false,
         };
         let safe_legacy_range = self.current_max_used_percent.is_some_and(|m| m < 99.5);
@@ -856,6 +959,11 @@ impl CodexQuotaTokenTracker {
                 write_protected: true,
             };
         }
+        let has_future_calibration = hist.series.iter().any(|s| {
+            s.calibration
+                .as_ref()
+                .is_some_and(|c| c.version > CALIBRATION_VERSION)
+        });
         let mut states = HashMap::new();
         for item in hist.series {
             if let Some(st) = SeriesState::from_history(item) {
@@ -864,7 +972,7 @@ impl CodexQuotaTokenTracker {
         }
         Self {
             states,
-            write_protected: false,
+            write_protected: has_future_calibration,
         }
     }
 
@@ -956,6 +1064,9 @@ impl CodexQuotaTokenTracker {
                 let cal = state
                     .calibration
                     .get_or_insert_with(|| CodexCalibrationHistory::new(plan));
+                if cal.sync_plan(plan) {
+                    changed = true;
+                }
                 if cal.record_known_reset(ra) {
                     changed = true;
                 }
@@ -965,8 +1076,9 @@ impl CodexQuotaTokenTracker {
     }
 
     /// Returns official cross-device `tokens_per_1_percent` from `/wham/profiles/me` for the given cycle
-    /// ONLY when cleanly observed without regression, safely below 100% credits overflow (`< 95%`),
-    /// and spanning at least 15%. Used strictly for multi-device local coverage cross-checks.
+    /// ONLY when cleanly observed from `profile-lifetime` (never `rollout-fallback`), without regression,
+    /// safely below 100% credits overflow (`< 95%`), anchored at `used >= 2%` (excluding prior-cycle
+    /// reset-boundary lag spikes), and spanning at least 15%.
     pub fn profile_rate_for(
         &self,
         card_key: &str,
@@ -980,21 +1092,96 @@ impl CodexQuotaTokenTracker {
             duration_ticks,
         };
         let st = self.states.get(&key)?;
-        if st.current_profile_regressed || st.current_observed_tokens <= 0 {
+        if st.current_profile_regressed
+            || st.is_fallback_mode()
+            || st.current_active_source.as_deref() != Some(PROFILE_LIFETIME_SOURCE_KEY)
+        {
             return None;
         }
         if !st.current_resets_at.is_some_and(|r| same_cycle(r, resets_at)) {
             return None;
         }
-        if !st.current_max_used_percent.is_some_and(|m| m < 95.0) {
-            return None;
+        let max_pct = st.current_max_used_percent.filter(|&m| m < 95.0)?;
+        if let (Some(anchor_pct), Some(anchor_tok), Some(&(_, latest_tok))) = (
+            st.current_profile_anchor_used_percent,
+            st.current_profile_anchor_tokens,
+            st.current_sources.get(PROFILE_LIFETIME_SOURCE_KEY),
+        ) {
+            let span = (max_pct - anchor_pct).clamp(0.0, 100.0);
+            let delta = latest_tok.saturating_sub(anchor_tok);
+            if span < MINIMUM_COMPLETED_SPAN_PERCENT || delta <= 0 {
+                return None;
+            }
+            let rate = delta as f64 / span;
+            return (rate.is_finite() && rate > 0.0).then_some(rate);
         }
-        let span = st.current_span();
-        if span < MINIMUM_COMPLETED_SPAN_PERCENT {
-            return None;
+        // Pre-anchor compatibility fallback only if minimum observed percent was already >= 2%
+        // (guarantees no 0% -> 1% prior-cycle lag contamination).
+        if st
+            .current_min_used_percent
+            .is_some_and(|m| m >= PROFILE_ANCHOR_MIN_USED_PERCENT)
+            && st.current_observed_tokens > 0
+        {
+            let span = st.current_span();
+            if span >= MINIMUM_COMPLETED_SPAN_PERCENT {
+                let rate = st.current_observed_tokens as f64 / span;
+                return (rate.is_finite() && rate > 0.0).then_some(rate);
+            }
         }
-        let rate = st.current_observed_tokens as f64 / span;
-        (rate.is_finite() && rate > 0.0).then_some(rate)
+        None
+    }
+
+    pub fn is_multi_device_cycle(
+        &self,
+        card_key: &str,
+        window_label: &str,
+        duration_ticks: i64,
+        resets_at: DateTime<Utc>,
+    ) -> bool {
+        let key = SeriesKey {
+            card_key: card_key.trim().to_string(),
+            window_label: normalize_window_label(window_label, duration_ticks),
+            duration_ticks,
+        };
+        self.states
+            .get(&key)
+            .and_then(|st| st.calibration.as_ref())
+            .is_some_and(|cal| cal.is_rejected_multi_device(resets_at))
+    }
+
+    /// Persist a cycle as multi-device partial so it can never be archived after cycle rollover,
+    /// and immediately evict any previously archived sample for that same cycle.
+    pub fn mark_multi_device_cycle(
+        &mut self,
+        card_key: &str,
+        window_label: &str,
+        duration_ticks: i64,
+        plan: Option<&str>,
+        resets_at: DateTime<Utc>,
+    ) -> bool {
+        if self.write_protected || duration_ticks <= 0 {
+            return false;
+        }
+        let ck = card_key.trim();
+        if ck.is_empty() {
+            return false;
+        }
+        let key = SeriesKey {
+            card_key: ck.to_string(),
+            window_label: normalize_window_label(window_label, duration_ticks),
+            duration_ticks,
+        };
+        let state = self
+            .states
+            .entry(key.clone())
+            .or_insert_with(|| SeriesState::new(key));
+        let cal = state
+            .calibration
+            .get_or_insert_with(|| CodexCalibrationHistory::new(plan));
+        let mut changed = cal.sync_plan(plan);
+        changed |= cal.record_rejected_multi_device(resets_at);
+        changed |= cal.remove_sample(resets_at);
+        changed
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1033,6 +1220,9 @@ impl CodexQuotaTokenTracker {
             .calibration
             .get_or_insert_with(|| CodexCalibrationHistory::new(plan));
         let mut changed = cal.sync_plan(plan);
+        if cal.is_rejected_multi_device(resets_at) {
+            return changed;
+        }
 
         if let Some(existing) = cal
             .samples
@@ -1051,6 +1241,15 @@ impl CodexQuotaTokenTracker {
                 changed = true;
             }
         } else {
+            // Avoid infinite push+drain write storms when re-evaluating older cycles beyond the 3-cycle ring buffer.
+            if cal.samples.len() >= MAX_CALIBRATION_SAMPLES
+                && cal
+                    .samples
+                    .first()
+                    .is_some_and(|oldest| resets_at <= oldest.resets_at)
+            {
+                return changed;
+            }
             cal.samples.push(CodexCalibrationSample {
                 resets_at,
                 span_percent,
@@ -1066,6 +1265,34 @@ impl CodexQuotaTokenTracker {
             changed = true;
         }
         changed
+    }
+
+    pub fn current_local_coverage_percent(
+        &self,
+        card_key: &str,
+        window_label: &str,
+        duration_ticks: i64,
+        resets_at: DateTime<Utc>,
+    ) -> Option<i32> {
+        if duration_ticks <= 0 {
+            return None;
+        }
+        let ck = card_key.trim();
+        if ck.is_empty() {
+            return None;
+        }
+        let key = SeriesKey {
+            card_key: ck.to_string(),
+            window_label: normalize_window_label(window_label, duration_ticks),
+            duration_ticks,
+        };
+        let cal = self.states.get(&key)?.calibration.as_ref()?;
+        let cur = cal.current.as_ref()?;
+        if same_cycle(cur.resets_at, resets_at) {
+            cur.local_coverage_percent
+        } else {
+            None
+        }
     }
 
     pub fn update_current_closed_snapshot(
@@ -1096,6 +1323,20 @@ impl CodexQuotaTokenTracker {
             .calibration
             .get_or_insert_with(|| CodexCalibrationHistory::new(plan));
         let mut changed = cal.sync_plan(plan);
+        if let Some(prev) = cal.current.as_ref() {
+            if same_cycle(prev.resets_at, snapshot.resets_at) {
+                // Never clear multi-device flagging on the same cycle, and never let an older
+                // lock-free scan regress a newer snapshot unless promoting false -> true multi-device.
+                if prev.multi_device_partial && !snapshot.multi_device_partial {
+                    return changed;
+                }
+                if snapshot.updated_at < prev.updated_at
+                    && !(!prev.multi_device_partial && snapshot.multi_device_partial)
+                {
+                    return changed;
+                }
+            }
+        }
         if cal
             .current
             .as_ref()
@@ -1566,6 +1807,190 @@ mod tests {
         let c96 = sample_card("codex.cov", 96.0, reset, now + Duration::minutes(10), 14_300_000_000);
         assert!(tracker.observe_cards(&[c96], now + Duration::minutes(10)));
         assert!(tracker.profile_rate_for("codex.cov", "7d", ticks, reset).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_fallback_plan_sync_idempotent_ring_buffer_lag_guard_and_future_cal_protection() {
+        let root = std::env::temp_dir().join(format!("zgs-qtok-hard-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).unwrap();
+        let paths = AppPaths::for_data_dir(root.clone());
+        let now = Utc::now();
+        let ticks = 604_800 * 10_000_000;
+        let reset = now + Duration::days(6);
+
+        // 1) Remote account with `observe_cards` + `record_known_resets_from_cards` (no local JSONL!)
+        // MUST still fall through to `profile-lifetime` estimate (I2).
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        let r0 = sample_card("codex.remote", 10.0, reset, now - Duration::minutes(30), 50_000_000_000);
+        let r1 = sample_card("codex.remote", 25.0, reset, now, 50_750_000_000); // +750M / 15% = 5.0B
+        assert!(tracker.observe_cards(&[r0], now));
+        assert!(tracker.observe_cards(&[r1.clone()], now));
+        assert!(tracker.record_known_resets_from_cards(&[r1]));
+        let remote_est = tracker
+            .estimate_for("codex.remote", Some("codex.remote"), "7d", 604_800, Some(reset))
+            .expect("remote profile-lifetime fallback");
+        assert_eq!(remote_est.source, PROFILE_LIFETIME_SOURCE_KEY);
+        assert_eq!(remote_est.current_capacity_tokens, Some(5_000_000_000));
+        // Passing `None` resets_at must NOT return a stale current snapshot (M3).
+        assert!(
+            tracker
+                .estimate_for("codex.remote", Some("codex.remote"), "7d", 604_800, None)
+                .is_none()
+        );
+
+        // 2) Plan change via `record_known_resets_from_cards` clears old-plan samples immediately (I2).
+        assert!(tracker.record_calibrated_cycle(
+            "codex.switch",
+            "7d",
+            ticks,
+            Some("pro"),
+            reset - Duration::days(7),
+            50,
+            Some(5_000_000_000),
+            Some(9_500.0),
+            now,
+        ));
+        let mut downgraded = sample_card("codex.switch", 2.0, reset, now, 1_000_000);
+        downgraded.badge = Some("free".into());
+        assert!(tracker.record_known_resets_from_cards(&[downgraded]));
+        assert!(
+            tracker
+                .estimate_for("codex.switch", None, "7d", 604_800, Some(reset))
+                .is_none()
+        );
+
+        // 3) Re-inserting an older cycle beyond the 3-cycle ring buffer returns `false` (no 30s write storm, I4).
+        for i in 1..=3 {
+            assert!(tracker.record_calibrated_cycle(
+                "codex.ring",
+                "5h",
+                18_000 * 10_000_000,
+                Some("pro"),
+                now - Duration::hours((4 - i) * 5),
+                30,
+                Some(400_000_000),
+                Some(800.0),
+                now,
+            ));
+        }
+        assert!(!tracker.record_calibrated_cycle(
+            "codex.ring",
+            "5h",
+            18_000 * 10_000_000,
+            Some("pro"),
+            now - Duration::hours(25),
+            40,
+            Some(410_000_000),
+            Some(820.0),
+            now,
+        ));
+
+        // 4) Reset-boundary 0% -> 1% prior-cycle lag spike (+368.5M) must NOT inflate `profile_rate_for` (I9).
+        let lag0 = sample_card("codex.lag", 0.0, reset, now - Duration::minutes(40), 100_000_000_000);
+        let lag1 = sample_card("codex.lag", 1.0, reset, now - Duration::minutes(35), 100_368_500_000);
+        let lag3 = sample_card("codex.lag", 3.0, reset, now - Duration::minutes(30), 100_458_500_000); // anchor set here!
+        let lag18 = sample_card("codex.lag", 18.0, reset, now, 101_133_500_000); // +675M over 15% = 45M/1%
+        assert!(tracker.observe_cards(&[lag0], now));
+        assert!(tracker.observe_cards(&[lag1], now));
+        assert!(tracker.observe_cards(&[lag3], now));
+        assert!(tracker.observe_cards(&[lag18], now));
+        let clean_rate = tracker
+            .profile_rate_for("codex.lag", "7d", ticks, reset)
+            .expect("post-2% anchored rate");
+        assert!((clean_rate - 45_000_000.0).abs() < 1.0);
+
+        // 5) Rollover directly onto 100% used must return `true` so rollover persists (M2).
+        let roll_full = sample_card(
+            "codex.lag",
+            100.0,
+            reset + Duration::days(7),
+            now + Duration::minutes(1),
+            105_000_000_000,
+        );
+        assert!(tracker.observe_cards(&[roll_full], now + Duration::minutes(1)));
+
+        // 6) `effective_capacity` / `effective_usd` must NOT promote `multi_device_partial` over clean median (I1).
+        let multi_est = QuotaTokenEstimate {
+            observed_tokens: 300_000_000,
+            observed_span_percent: 15.0,
+            covers_cycle_start: true,
+            current_capacity_tokens: Some(2_000_000_000),
+            current_capacity_usd: Some(3_800.0),
+            average_capacity_tokens: None,
+            median_capacity_tokens: Some(4_800_000_000),
+            median_capacity_usd: Some(9_100.0),
+            max_capacity_tokens: None,
+            completed_cycles: 1,
+            calibrated_cycles: 1,
+            capacity_tokens_min: None,
+            capacity_tokens_max: None,
+            capacity_usd_min: None,
+            capacity_usd_max: None,
+            preliminary: false,
+            multi_device_partial: true,
+            local_coverage_percent: Some(40),
+            source: JSONL_CLOSED_BUCKET_SOURCE_KEY.into(),
+        };
+        assert_eq!(multi_est.effective_capacity(), Some((4_800_000_000, false)));
+        assert_eq!(multi_est.effective_usd(), Some((9_100.0, false)));
+
+        // 7) Future `calibration.version = 3` inside `schemaVersion = 1` triggers write-protection (M4).
+        let future_cal = r#"{"schemaVersion":1,"series":[{"cardKey":"codex.v3","windowLabel":"7d","durationTicks":6048000000000,"calibration":{"version":3,"plan":"pro","samples":[]}}]}"#;
+        fs::write(paths.codex_quota_token_history_path(), future_cal).unwrap();
+        let mut wp = CodexQuotaTokenTracker::load(&paths);
+        assert!(!wp.record_known_resets_from_cards(&[sample_card("codex.v3", 10.0, reset, now, 1000)]));
+        wp.save(&paths);
+        assert_eq!(
+            fs::read_to_string(paths.codex_quota_token_history_path()).unwrap(),
+            future_cal
+        );
+
+        // 8) Same-cycle `update_current_closed_snapshot` rejects older-timestamp regression &
+        //    multi-device clearing, while `sync_plan` clears old `known_resets` on plan change.
+        let mut mono = CodexQuotaTokenTracker::default();
+        let snap_new = CurrentClosedBucketSnapshot {
+            resets_at: reset,
+            closed_span_percent: 18,
+            closed_runs: 1,
+            observed_tokens: 900_000_000,
+            covers_cycle_start: true,
+            current_capacity_tokens: Some(2_000_000_000),
+            current_capacity_usd: Some(3_800.0),
+            capacity_tokens_min: None,
+            capacity_tokens_max: None,
+            capacity_usd_min: None,
+            capacity_usd_max: None,
+            preliminary: false,
+            multi_device_partial: true,
+            local_coverage_percent: Some(40),
+            updated_at: now,
+        };
+        assert!(mono.update_current_closed_snapshot("codex.m", "7d", ticks, Some("pro"), snap_new.clone()));
+        assert_eq!(mono.current_local_coverage_percent("codex.m", "7d", ticks, reset), Some(40));
+        let mut snap_older = snap_new.clone();
+        snap_older.closed_span_percent = 12;
+        snap_older.updated_at = now - Duration::seconds(30);
+        assert!(!mono.update_current_closed_snapshot("codex.m", "7d", ticks, Some("pro"), snap_older));
+        let mut snap_clear_md = snap_new.clone();
+        snap_clear_md.multi_device_partial = false;
+        snap_clear_md.updated_at = now + Duration::seconds(30);
+        assert!(!mono.update_current_closed_snapshot("codex.m", "7d", ticks, Some("pro"), snap_clear_md));
+        let est_mono = mono.estimate_for("codex.m", None, "7d", 604_800, Some(reset)).unwrap();
+        assert!(est_mono.multi_device_partial);
+        assert_eq!(est_mono.observed_span_percent, 18.0);
+
+        let mut plus_old = sample_card("codex.plan_kr", 15.0, reset, now, 100_000);
+        plus_old.badge = Some("plus".into());
+        assert!(mono.record_known_resets_from_cards(&[plus_old]));
+        assert_eq!(mono.known_resets_for("codex.plan_kr", "codex.plan_kr").len(), 1);
+        let mut pro_new = sample_card("codex.plan_kr", 15.0, reset + Duration::days(7), now, 100_000);
+        pro_new.badge = Some("pro".into());
+        assert!(mono.record_known_resets_from_cards(&[pro_new]));
+        let kr_after = mono.known_resets_for("codex.plan_kr", "codex.plan_kr");
+        assert_eq!(kr_after.len(), 1);
+        assert_eq!(kr_after[0].1, (reset + Duration::days(7)).timestamp());
 
         let _ = fs::remove_dir_all(&root);
     }

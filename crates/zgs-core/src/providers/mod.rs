@@ -218,11 +218,6 @@ fn build_http_client() -> Client {
         let attach_no_proxy = |p: reqwest::Proxy| {
             p.no_proxy(reqwest::NoProxy::from_string(&no_proxy_csv))
         };
-        if let Some(url) = cfg.all {
-            if let Ok(p) = reqwest::Proxy::all(&url) {
-                builder = builder.proxy(attach_no_proxy(p));
-            }
-        }
         if let Some(url) = cfg.http {
             if let Ok(p) = reqwest::Proxy::http(&url) {
                 builder = builder.proxy(attach_no_proxy(p));
@@ -230,6 +225,11 @@ fn build_http_client() -> Client {
         }
         if let Some(url) = cfg.https {
             if let Ok(p) = reqwest::Proxy::https(&url) {
+                builder = builder.proxy(attach_no_proxy(p));
+            }
+        }
+        if let Some(url) = cfg.all {
+            if let Ok(p) = reqwest::Proxy::all(&url) {
                 builder = builder.proxy(attach_no_proxy(p));
             }
         }
@@ -747,136 +747,24 @@ impl QuotaEngine {
             }
         }
 
-        // Merge Cockpit saved roster accounts (AGY, Copilot, Grok, Cursor) without duplicating local readings.
-        let cockpit = accounts::load_cockpit_saved(&self.paths);
-        merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
-
-        // Update reset history, 26h rate history, and local JSONL closed-bucket calibration atomically.
-        self.save_and_enrich_quota_cache(&mut cards, settings.usage_sources()[0], now);
+        // Offload Cockpit cache merge, 21-day local JSONL scan, FileLock, and atomic quota-cache writes
+        // to the blocking pool so Tokio's 2 async worker threads are never starved by disk I/O.
+        let paths_bg = self.paths.clone();
+        let codex_local_usage = settings.usage_sources()[0];
+        let cards = tokio::task::spawn_blocking(move || {
+            let cockpit = accounts::load_cockpit_saved(&paths_bg);
+            merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
+            save_and_enrich_quota_cache(&paths_bg, &mut cards, codex_local_usage, now);
+            cards
+        })
+        .await
+        .unwrap_or_default();
 
         QuotaSnapshot {
             cards,
             captured_at: now,
             deepseek_balance: deepseek_bal,
         }
-    }
-
-    fn save_and_enrich_quota_cache(&self, cards: &mut [QuotaCard], codex_local_usage: bool, now: DateTime<Utc>) {
-        let path = self.paths.quota_cache_path();
-        let Ok(_lock) = FileLock::acquire(&path, Duration::from_secs(3)) else {
-            enrich_cards_with_history_and_pace(&self.paths, cards, now);
-            return;
-        };
-        let mut reset_hist: Map<String, Value> = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
-            .unwrap_or_default();
-
-        let mut rate_hist = QuotaRateHistory::load(&self.paths);
-        rate_hist.record(cards, now);
-        rate_hist.save(&self.paths);
-
-        let mut token_tracker = CodexQuotaTokenTracker::load(&self.paths);
-        let mut tracker_dirty = token_tracker.observe_cards(cards, now);
-        tracker_dirty |= token_tracker.record_known_resets_from_cards(cards);
-        if codex_local_usage {
-            tracker_dirty |=
-                quota_calibration::refresh_and_apply(&self.paths, cards, &mut token_tracker, &reset_hist, now);
-        }
-        if tracker_dirty {
-            token_tracker.save(&self.paths);
-        }
-
-        update_codex_reset_history(&mut reset_hist, cards, now);
-        enrich_cards_with_map(cards, &reset_hist, Some(&rate_hist), Some(&token_tracker), now);
-
-        let root = serde_json::json!({
-            "cards": cards,
-            "capturedAt": now,
-            "codexResetHistory": reset_hist,
-        });
-        if let Ok(bytes) = serde_json::to_vec(&root) {
-            let _ = atomic_write_unlocked(&path, &bytes);
-        }
-    }
-
-    /// Incrementally refresh local JSONL Codex per-account today totals & closed-bucket 100% estimates
-    /// between HTTP quota refreshes, persisting updates when any card value changes.
-    pub fn refresh_codex_local_telemetry(&self, cards: &mut [QuotaCard], now: DateTime<Utc>) -> bool {
-        if !cards.iter().any(|c| c.provider == "codex") {
-            return false;
-        }
-        let path = self.paths.quota_cache_path();
-        let Ok(_lock) = FileLock::acquire(&path, Duration::from_secs(2)) else {
-            return false;
-        };
-        let cached_root = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-        let reset_hist: Map<String, Value> = cached_root
-            .as_ref()
-            .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
-            .unwrap_or_default();
-
-        let before: Vec<(Option<i64>, Option<String>, Option<String>, Vec<Option<QuotaTokenEstimate>>)> = cards
-            .iter()
-            .map(|c| {
-                (
-                    c.account_today_tokens,
-                    c.account_today_date.clone(),
-                    c.account_today_source.clone(),
-                    c.windows.iter().map(|w| w.token_estimate.clone()).collect(),
-                )
-            })
-            .collect();
-
-        let mut token_tracker = CodexQuotaTokenTracker::load(&self.paths);
-        let tracker_dirty =
-            quota_calibration::refresh_and_apply(&self.paths, cards, &mut token_tracker, &reset_hist, now);
-        if tracker_dirty {
-            token_tracker.save(&self.paths);
-        }
-        for card in cards.iter_mut() {
-            if card.provider != "codex" {
-                continue;
-            }
-            for w in &mut card.windows {
-                if w.duration_seconds <= 0 {
-                    w.duration_seconds = infer_window_duration_secs(&w.label);
-                }
-                w.token_estimate = token_tracker.estimate_for(
-                    &card.key,
-                    card.selector.as_deref(),
-                    &w.label,
-                    w.duration_seconds,
-                    w.resets_at,
-                );
-            }
-        }
-
-        let changed = before.iter().zip(cards.iter()).any(|((t0, d0, s0, e0), c)| {
-            *t0 != c.account_today_tokens
-                || *d0 != c.account_today_date
-                || *s0 != c.account_today_source
-                || e0.len() != c.windows.len()
-                || e0.iter().zip(c.windows.iter()).any(|(a, w)| *a != w.token_estimate)
-        });
-        if changed && path.exists() {
-            let captured = cached_root
-                .as_ref()
-                .and_then(|v| parse_ts(v.get("capturedAt")))
-                .unwrap_or(now);
-            let root = serde_json::json!({
-                "cards": cards,
-                "capturedAt": captured,
-                "codexResetHistory": reset_hist,
-            });
-            if let Ok(bytes) = serde_json::to_vec(&root) {
-                let _ = atomic_write_unlocked(&path, &bytes);
-            }
-        }
-        changed
     }
 
     // ─────────────────────────── CODEX (bounded 3x parallel) ───────────────────────────
@@ -1788,6 +1676,309 @@ impl QuotaEngine {
             error: err,
         })
     }
+}
+
+fn save_and_enrich_quota_cache(
+    paths: &AppPaths,
+    cards: &mut [QuotaCard],
+    codex_local_usage: bool,
+    now: DateTime<Utc>,
+) {
+    // Perform 21-day local JSONL discovery & incremental scanning OUTSIDE the `quota-cache.json` lock
+    // so lock hold time stays sub-10ms and concurrent telemetry ticks never time out.
+    let cal_snap = if codex_local_usage && cards.iter().any(|c| c.provider == "codex") {
+        Some(quota_calibration::collect_calibration_snapshot(paths, now))
+    } else {
+        None
+    };
+
+    let path = paths.quota_cache_path();
+    let Ok(_lock) = FileLock::acquire(&path, Duration::from_secs(3)) else {
+        enrich_cards_with_history_and_pace(paths, cards, now);
+        return;
+    };
+    let mut reset_hist: Map<String, Value> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
+        .unwrap_or_default();
+
+    let mut rate_hist = QuotaRateHistory::load(paths);
+    rate_hist.record(cards, now);
+    rate_hist.save(paths);
+
+    let mut token_tracker = CodexQuotaTokenTracker::load(paths);
+    let mut tracker_dirty = token_tracker.observe_cards(cards, now);
+    tracker_dirty |= token_tracker.record_known_resets_from_cards(cards);
+    if let Some(snap) = &cal_snap {
+        tracker_dirty |= quota_calibration::apply_calibration_snapshot(
+            snap,
+            cards,
+            &mut token_tracker,
+            &reset_hist,
+            now,
+        );
+    }
+    if tracker_dirty {
+        token_tracker.save(paths);
+    }
+
+    update_codex_reset_history(&mut reset_hist, cards, now);
+    enrich_cards_with_map(cards, &reset_hist, Some(&rate_hist), Some(&token_tracker), now);
+
+    let root = serde_json::json!({
+        "cards": cards,
+        "capturedAt": now,
+        "codexResetHistory": reset_hist,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&root) {
+        let _ = atomic_write_unlocked(&path, &bytes);
+    }
+}
+
+fn same_window_cycle(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => (x - y).num_seconds().abs() <= 120,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn patch_json_opt_field(obj: &mut Map<String, Value>, key: &str, next: Option<Value>) -> bool {
+    match next {
+        Some(v) => {
+            if obj.get(key) == Some(&v) {
+                false
+            } else {
+                obj.insert(key.into(), v);
+                true
+            }
+        }
+        None => obj.remove(key).is_some(),
+    }
+}
+
+/// Incrementally refresh local JSONL Codex per-account today totals & closed-bucket 100% estimates
+/// between HTTP quota refreshes without constructing an HTTP client or clobbering fresher on-disk
+/// `quota-cache.json` readings written by a concurrent `refresh_all`.
+pub fn refresh_codex_local_telemetry(
+    paths: &AppPaths,
+    cards: &mut [QuotaCard],
+    now: DateTime<Utc>,
+) -> bool {
+    if !cards.iter().any(|c| c.provider == "codex") {
+        return false;
+    }
+
+    // Scan local JSONL files outside the `quota-cache.json` lock.
+    let cal_snap = quota_calibration::collect_calibration_snapshot(paths, now);
+
+    let path = paths.quota_cache_path();
+    let Ok(_lock) = FileLock::acquire(&path, Duration::from_secs(2)) else {
+        return false;
+    };
+    let mut cached_root = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let reset_hist: Map<String, Value> = cached_root
+        .as_ref()
+        .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
+        .unwrap_or_default();
+
+    let mut token_tracker = CodexQuotaTokenTracker::load(paths);
+
+    // When `quota-cache.json` exists on disk, always calibrate against its authoritative on-disk
+    // `"cards"` array and patch ONLY Codex `accountToday*` and matching `windows[].tokenEstimate`
+    // in-place — never overwriting fresher HTTP readings across any provider.
+    if let Some(root_val) = cached_root.as_mut() {
+        if let Some(arr) = root_val.get("cards").and_then(|c| c.as_array()) {
+            let mut disk_cards: Vec<QuotaCard> = arr
+                .iter()
+                .filter_map(|item| {
+                    let mut c = parse_cached_card(item)?;
+                    c.error = item
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    Some(c)
+                })
+                .collect();
+            if disk_cards.iter().any(|c| c.provider == "codex") {
+                let tracker_dirty = quota_calibration::apply_calibration_snapshot(
+                    &cal_snap,
+                    &mut disk_cards,
+                    &mut token_tracker,
+                    &reset_hist,
+                    now,
+                );
+                if tracker_dirty {
+                    token_tracker.save(paths);
+                }
+                for dc in &mut disk_cards {
+                    if dc.provider != "codex" {
+                        continue;
+                    }
+                    for w in &mut dc.windows {
+                        if w.duration_seconds <= 0 {
+                            w.duration_seconds = infer_window_duration_secs(&w.label);
+                        }
+                        w.token_estimate = token_tracker.estimate_for(
+                            &dc.key,
+                            dc.selector.as_deref(),
+                            &w.label,
+                            w.duration_seconds,
+                            w.resets_at,
+                        );
+                    }
+                }
+
+                let mut disk_patched = false;
+                if let Some(raw_arr) = root_val.get_mut("cards").and_then(|c| c.as_array_mut()) {
+                    for item in raw_arr.iter_mut() {
+                        let Some(obj) = item.as_object_mut() else {
+                            continue;
+                        };
+                        let Some(key) = obj.get("key").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let Some(dc) = disk_cards
+                            .iter()
+                            .find(|c| c.provider == "codex" && c.key == key)
+                        else {
+                            continue;
+                        };
+                        disk_patched |= patch_json_opt_field(
+                            obj,
+                            "accountTodayTokens",
+                            dc.account_today_tokens.map(Value::from),
+                        );
+                        disk_patched |= patch_json_opt_field(
+                            obj,
+                            "accountTodayDate",
+                            dc.account_today_date.clone().map(Value::from),
+                        );
+                        disk_patched |= patch_json_opt_field(
+                            obj,
+                            "accountTodaySource",
+                            dc.account_today_source.clone().map(Value::from),
+                        );
+                        if let Some(raw_wins) = obj.get_mut("windows").and_then(|w| w.as_array_mut())
+                        {
+                            for w_val in raw_wins.iter_mut() {
+                                let Some(w_obj) = w_val.as_object_mut() else {
+                                    continue;
+                                };
+                                let Some(lbl) = w_obj.get("label").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                let w_resets = parse_ts(w_obj.get("resetsAt"));
+                                if let Some(dw) = dc.windows.iter().find(|w| {
+                                    w.label == lbl && same_window_cycle(w.resets_at, w_resets)
+                                }) {
+                                    let est_val = dw
+                                        .token_estimate
+                                        .as_ref()
+                                        .and_then(|e| serde_json::to_value(e).ok());
+                                    disk_patched |=
+                                        patch_json_opt_field(w_obj, "tokenEstimate", est_val);
+                                }
+                            }
+                        }
+                    }
+                }
+                if disk_patched {
+                    if let Ok(bytes) = serde_json::to_vec(root_val) {
+                        let _ = atomic_write_unlocked(&path, &bytes);
+                    }
+                }
+
+                // Propagate updated Codex telemetry onto the caller's in-memory cards slice.
+                let mut caller_changed = false;
+                for card in cards.iter_mut() {
+                    if card.provider != "codex" {
+                        continue;
+                    }
+                    let Some(dc) = disk_cards
+                        .iter()
+                        .find(|c| c.provider == "codex" && c.key == card.key)
+                    else {
+                        continue;
+                    };
+                    if card.selector != dc.selector {
+                        continue;
+                    }
+                    if card.account_today_tokens != dc.account_today_tokens
+                        || card.account_today_date != dc.account_today_date
+                        || card.account_today_source != dc.account_today_source
+                    {
+                        card.account_today_tokens = dc.account_today_tokens;
+                        card.account_today_date = dc.account_today_date.clone();
+                        card.account_today_source = dc.account_today_source.clone();
+                        caller_changed = true;
+                    }
+                    for w in &mut card.windows {
+                        if let Some(dw) = dc.windows.iter().find(|dw| {
+                            dw.label == w.label && same_window_cycle(dw.resets_at, w.resets_at)
+                        }) {
+                            if w.token_estimate != dw.token_estimate {
+                                w.token_estimate = dw.token_estimate.clone();
+                                caller_changed = true;
+                            }
+                        }
+                    }
+                }
+                return caller_changed;
+            }
+        }
+    }
+
+    // Fallback when `quota-cache.json` does not yet exist on disk: update caller cards & tracker only.
+    let before: Vec<(Option<i64>, Option<String>, Option<String>, Vec<Option<QuotaTokenEstimate>>)> =
+        cards
+            .iter()
+            .map(|c| {
+                (
+                    c.account_today_tokens,
+                    c.account_today_date.clone(),
+                    c.account_today_source.clone(),
+                    c.windows.iter().map(|w| w.token_estimate.clone()).collect(),
+                )
+            })
+            .collect();
+    let tracker_dirty = quota_calibration::apply_calibration_snapshot(
+        &cal_snap,
+        cards,
+        &mut token_tracker,
+        &reset_hist,
+        now,
+    );
+    if tracker_dirty {
+        token_tracker.save(paths);
+    }
+    for card in cards.iter_mut() {
+        if card.provider != "codex" {
+            continue;
+        }
+        for w in &mut card.windows {
+            if w.duration_seconds <= 0 {
+                w.duration_seconds = infer_window_duration_secs(&w.label);
+            }
+            w.token_estimate = token_tracker.estimate_for(
+                &card.key,
+                card.selector.as_deref(),
+                &w.label,
+                w.duration_seconds,
+                w.resets_at,
+            );
+        }
+    }
+    before.iter().zip(cards.iter()).any(|((t0, d0, s0, e0), c)| {
+        *t0 != c.account_today_tokens
+            || *d0 != c.account_today_date
+            || *s0 != c.account_today_source
+            || e0.len() != c.windows.len()
+            || e0.iter().zip(c.windows.iter()).any(|(a, w)| *a != w.token_estimate)
+    })
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -3899,5 +4090,186 @@ mod tests {
         assert_eq!(legacy_card.account_today_tokens_for(now), None);
         legacy_card.account_today_source = Some(quota_calibration::ACCOUNT_TODAY_SOURCE_LOCAL_JSONL.into());
         assert_eq!(legacy_card.account_today_tokens_for(now), Some(831_150_053));
+    }
+
+    #[test]
+    fn refresh_codex_local_telemetry_preserves_fresher_disk_quota_cache() {
+        let root = std::env::temp_dir().join(format!("zgs-local-race-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("codex-home");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let paths = AppPaths {
+            data_dir: data_dir.clone(),
+            isolated_data_root: true,
+            cockpit_dir: root.join("cockpit"),
+            codex_home: home.clone(),
+            agy_dir: root.join("agy"),
+            claude_dir: root.join("claude"),
+            grok_dir: root.join("grok"),
+            bridge_registry: root.join("bridge").join("instances.json"),
+        };
+
+        fs::write(
+            home.join("auth.json"),
+            r#"{"tokens":{"access_token":"tok","account_id":"acct-race"}}"#,
+        )
+        .unwrap();
+        let sel = codex_account_selector("acct-race");
+        let now = Utc::now();
+        let today_noon = now
+            .with_timezone(&Local)
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_old = now + ChronoDuration::days(4);
+        let reset_fresh = now + ChronoDuration::days(6);
+
+        // Local JSONL has today's tokens under the FRESH reset (R2).
+        let line = serde_json::json!({
+            "timestamp": today_noon.to_rfc3339(),
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": { "total_tokens": 120_000_000, "input_tokens": 100_000_000, "cached_input_tokens": 80_000_000 },
+                    "last_token_usage": { "input_tokens": 100_000 }
+                },
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "plan_type": "pro",
+                    "primary": { "used_percent": 18.0, "window_minutes": 10080, "resets_at": reset_fresh.timestamp() }
+                }
+            }
+        })
+        .to_string();
+        fs::write(sessions.join("rollout-race.jsonl"), line + "\n").unwrap();
+
+        // Disk `quota-cache.json` was JUST updated by a concurrent `refresh_all` with fresher Codex (18%, R2)
+        // AND fresher Claude (12% used).
+        let fresh_disk = serde_json::json!({
+            "cards": [
+                {
+                    "key": sel,
+                    "provider": "codex",
+                    "label": "Codex",
+                    "badge": "pro",
+                    "accent": "#45bfa3",
+                    "active": true,
+                    "selector": sel,
+                    "source": "local",
+                    "windows": [{ "label": "7d", "usedPercent": 18.0, "resetsAt": reset_fresh, "durationSeconds": 604800 }],
+                    "capturedAt": now
+                },
+                {
+                    "key": "claude.account",
+                    "provider": "claude",
+                    "label": "Claude",
+                    "badge": "Max",
+                    "accent": "#e29578",
+                    "active": true,
+                    "source": "oauth",
+                    "windows": [{ "label": "5h", "usedPercent": 12.0, "resetsAt": reset_fresh, "durationSeconds": 18000 }],
+                    "capturedAt": now
+                }
+            ],
+            "capturedAt": now,
+            "codexResetHistory": {}
+        });
+        fs::write(paths.quota_cache_path(), serde_json::to_vec(&fresh_disk).unwrap()).unwrap();
+
+        // Caller passes a STALE pre-`refresh_all` snapshot (Codex 10% R1, Claude 5%).
+        let mut stale_cards = vec![
+            QuotaCard {
+                key: sel.clone(),
+                provider: "codex".into(),
+                label: "Codex".into(),
+                badge: Some("pro".into()),
+                accent: "#45bfa3".into(),
+                active: true,
+                account_hint: None,
+                selector: Some(sel.clone()),
+                identity_hash: None,
+                source: "local".into(),
+                windows: vec![QuotaWindow {
+                    label: "7d".into(),
+                    used_percent: Some(10.0),
+                    resets_at: Some(reset_old),
+                    duration_seconds: 604_800,
+                    unlimited: false,
+                    previous_reset: None,
+                    pace_hint: None,
+                    pace: None,
+                    token_estimate: None,
+                }],
+                balance_text: None,
+                credits_balance: None,
+                subscription_active_until: None,
+                benefits: Default::default(),
+                reset_cards: None,
+                account_today_tokens: None,
+                account_today_date: None,
+                account_today_source: None,
+                account_lifetime_tokens: None,
+                captured_at: Some(now - ChronoDuration::seconds(60)),
+                attempted_at: None,
+                error: None,
+            },
+            QuotaCard {
+                key: "claude.account".into(),
+                provider: "claude".into(),
+                label: "Claude".into(),
+                badge: Some("Max".into()),
+                accent: "#e29578".into(),
+                active: true,
+                account_hint: None,
+                selector: None,
+                identity_hash: None,
+                source: "oauth".into(),
+                windows: vec![QuotaWindow {
+                    label: "5h".into(),
+                    used_percent: Some(5.0),
+                    resets_at: Some(reset_old),
+                    duration_seconds: 18_000,
+                    unlimited: false,
+                    previous_reset: None,
+                    pace_hint: None,
+                    pace: None,
+                    token_estimate: None,
+                }],
+                balance_text: None,
+                credits_balance: None,
+                subscription_active_until: None,
+                benefits: Default::default(),
+                reset_cards: None,
+                account_today_tokens: None,
+                account_today_date: None,
+                account_today_source: None,
+                account_lifetime_tokens: None,
+                captured_at: Some(now - ChronoDuration::seconds(60)),
+                attempted_at: None,
+                error: None,
+            },
+        ];
+
+        assert!(refresh_codex_local_telemetry(&paths, &mut stale_cards, now));
+
+        // On-disk `quota-cache.json` MUST preserve fresher HTTP readings across ALL providers
+        // while cleanly patching Codex `accountTodayTokens`!
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(paths.quota_cache_path()).unwrap()).unwrap();
+        let saved_cards = saved["cards"].as_array().unwrap();
+        assert_eq!(saved_cards.len(), 2);
+        assert_eq!(saved_cards[0]["windows"][0]["usedPercent"].as_f64(), Some(18.0));
+        assert_eq!(saved_cards[0]["accountTodayTokens"].as_i64(), Some(120_000_000));
+        assert_eq!(saved_cards[0]["accountTodaySource"].as_str(), Some("local-jsonl"));
+        assert_eq!(saved_cards[1]["windows"][0]["usedPercent"].as_f64(), Some(12.0));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -56,6 +56,17 @@ test('subscription badges retain reported zeroes, expiry and billing semantics',
   assert.equal(page.window.badges({ provider: 'codex' }).length, 0);
   assert.match(page.window.badges({ benefits: { creditsUnlimited: true } }).join(' '), /不限/);
   const todayLocal = '2026-12-27';
+  const nowLocal = (() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  })();
+  // Zero-arg `localDateStr()` fallback when `todayLocalDate` is omitted MUST still match today!
+  assert.match(
+    page.window.badges({
+      provider: 'codex', accountTodayTokens: 831_150_000, accountTodayDate: nowLocal, accountTodaySource: 'local-jsonl',
+    }).join(' '),
+    /本账号今日 831\.15M tok/,
+  );
   assert.match(
     page.window.badges({
       provider: 'codex', accountTodayTokens: 831_150_000, accountTodayDate: todayLocal, accountTodaySource: 'local-jsonl',
@@ -179,11 +190,28 @@ test('quota panel renders per-account local-day today tokens and calibrated 100%
   assert.match(html, /历史中位 ≈3\.64B · ≈\$6,879 \(2轮\)/);
   assert.doesNotMatch(html, /43\.47B/);
 
-  // Multi-device partial local coverage renders clear amber warning badge.
+  // Multi-device partial reading WITH clean historical median keeps the clean median + multi-device tag.
   S.parts.quota.quota.cards[0].windows[0].tokenEstimate.multiDevicePartial = true;
   S.parts.quota.quota.cards[0].windows[0].tokenEstimate.localCoveragePercent = 45;
   patchQuota();
-  const multiHtml = elements.get('q-grid').innerHTML;
-  assert.match(multiHtml, /含多端·本机约45%/);
-  assert.match(multiHtml, /本机估 ≈5\.70B/);
+  const multiMedHtml = elements.get('q-grid').innerHTML;
+  assert.match(multiMedHtml, /含多端·本机约45%/);
+  assert.match(multiMedHtml, /历史中位 ≈3\.84B · ≈\$7,596 \(3轮\)/);
+  assert.doesNotMatch(multiMedHtml, /本机估 ≈5\.70B/);
+  assert.doesNotMatch(multiMedHtml, /波动待稳/);
+
+  // Without clean historical median, multi-device renders amber partial local estimate,
+  // and `localCoveragePercent == null` keeps `含多端·不入历史` without dropping the notice.
+  S.parts.quota.quota.cards[0].windows[0].tokenEstimate.medianCapacityTokens = null;
+  S.parts.quota.quota.cards[0].windows[0].tokenEstimate.medianCapacityUsd = null;
+  patchQuota();
+  const multiNoMedHtml = elements.get('q-grid').innerHTML;
+  assert.match(multiNoMedHtml, /含多端·本机约45%/);
+  assert.match(multiNoMedHtml, /本机估 ≈5\.70B/);
+
+  S.parts.quota.quota.cards[0].windows[0].tokenEstimate.localCoveragePercent = null;
+  patchQuota();
+  const multiNullCovHtml = elements.get('q-grid').innerHTML;
+  assert.match(multiNullCovHtml, /含多端·不入历史/);
+  assert.doesNotMatch(multiNullCovHtml, /0%/);
 });

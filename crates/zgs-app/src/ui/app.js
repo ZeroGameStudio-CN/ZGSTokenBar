@@ -125,9 +125,6 @@
     if (hrs < 48) return `${hrs}h ${mins % 60}m`;
     return `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
   }
-  function localDateStr(now = new Date()) {
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  }
   function quotaBenefitBadges(card, todayLocalDate = null) {
     const badges = [];
     const add = (text, css = '') => badges.push(`<span class="badge ${css}">${esc(text)}</span>`);
@@ -252,7 +249,7 @@
     if (mins < 60) return `${mins}m${t('前', ' ago')}`;
     return `${Math.floor(mins / 60)}h${t('前', ' ago')}`;
   }
-  function localDateStr(dateObj) {
+  function localDateStr(dateObj = new Date()) {
     const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
     if (isNaN(d.getTime())) return '';
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -1277,26 +1274,37 @@
         const hasMedTok = te.medianCapacityTokens != null && te.medianCapacityTokens > 0;
         const hasMedUsd = Number.isFinite(te.medianCapacityUsd) && te.medianCapacityUsd > 0;
         const obs = te.observedTokens > 0 ? te.observedTokens : 0;
-        const span = Number.isFinite(te.observedSpanPercent) ? te.observedSpanPercent.toFixed(0) : '0';
-        if (hasCurTok || hasCurUsd) {
-          const isMulti = !!te.multiDevicePartial;
+        const spanNum = Number.isFinite(te.observedSpanPercent) ? te.observedSpanPercent : 0;
+        const span = spanNum.toFixed(0);
+        const spanLbl = te.source === 'jsonl-closed-bucket' ? t('闭区间', 'Closed') : t('已观测', 'Observed');
+        const isMulti = !!te.multiDevicePartial;
+        const multiText = !isMulti ? ''
+          : (te.localCoveragePercent != null
+            ? t(`含多端·本机约${te.localCoveragePercent}%`, `multi-device ~${te.localCoveragePercent}% local`)
+            : t('含多端·不入历史', 'multi-device, not archived'));
+        const multiTag = multiText ? ` · ${multiText}` : '';
+        if ((hasCurTok || hasCurUsd) && (!isMulti || (!hasMedTok && !hasMedUsd))) {
           const lbl = isMulti ? t('本机估', 'Local est.')
             : (te.preliminary ? t('初估满额', 'Prelim 100%') : t('满额估算', '100% est.'));
           const tokPart = hasCurTok ? `≈${fmtTok(te.currentCapacityTokens)}` : '';
           const usdPart = hasCurUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.currentCapacityUsd)}` : '';
           const rangePart = (te.capacityTokensMin > 0 && te.capacityTokensMax > 0)
             ? ` (${fmtTok(te.capacityTokensMin)}–${fmtTok(te.capacityTokensMax)})` : '';
-          const multiTag = isMulti && te.localCoveragePercent != null
-            ? ` · ${t(`含多端·本机约${te.localCoveragePercent}%`, `multi-device ~${te.localCoveragePercent}% local`)}` : '';
-          return `<div class="win-meta"><span>${t('闭区间', 'Closed')} ${span}% · ${fmtTok(obs)} tok${multiTag}</span><span class="${isMulti ? 'amber' : 'ok'}">${lbl} ${tokPart}${usdPart}${rangePart}</span></div>`;
+          return `<div class="win-meta"><span>${spanLbl} ${span}% · ${fmtTok(obs)} tok${multiTag}</span><span class="${isMulti ? 'amber' : 'ok'}">${lbl} ${tokPart}${usdPart}${rangePart}</span></div>`;
         }
+        const pendingSpan = spanNum >= 5
+          ? `${spanLbl} ${span}% (${t('波动待稳', 'volatile')})`
+          : `${spanLbl} ${span}%/5%`;
         if (hasMedTok || hasMedUsd) {
           const tokPart = hasMedTok ? `≈${fmtTok(te.medianCapacityTokens)}` : '';
           const usdPart = hasMedUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.medianCapacityUsd)}` : '';
           const cycles = te.calibratedCycles || 0;
-          return `<div class="win-meta"><span>${t('本期', 'Cycle')} ${fmtTok(obs)} tok · ${t('闭区间', 'Closed')} ${span}%/5%</span><span class="ok">${t('历史中位', 'Hist median')} ${tokPart}${usdPart} (${cycles}${t('轮', 'c')})</span></div>`;
+          const leftMeta = isMulti
+            ? `${t('本期', 'Cycle')} ${fmtTok(obs)} tok${multiTag}`
+            : `${t('本期', 'Cycle')} ${fmtTok(obs)} tok · ${pendingSpan}`;
+          return `<div class="win-meta"><span>${leftMeta}</span><span class="ok">${t('历史中位', 'Hist median')} ${tokPart}${usdPart} (${cycles}${t('轮', 'c')})</span></div>`;
         }
-        return `<div class="win-meta"><span>${t('本期观测', 'Observed')} ${fmtTok(obs)} tok</span><span class="muted">${t('闭区间', 'Closed')} ${span}%/5%${t('，待校准', ', pending')}</span></div>`;
+        return `<div class="win-meta"><span>${t('本期观测', 'Observed')} ${fmtTok(obs)} tok${multiTag}</span><span class="muted">${pendingSpan}${spanNum >= 5 ? '' : t('，待校准', ', pending')}</span></div>`;
       }
       if (provider !== 'codex' && localSample) {
         const rate = Number.isFinite(usdRates[provider]) && usdRates[provider] > 0 ? usdRates[provider] : null;

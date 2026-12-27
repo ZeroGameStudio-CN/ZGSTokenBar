@@ -660,4 +660,59 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
     let frame_plat = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
     assert!(frame_plat.contains_label("本平台今日"));
     assert!(frame_plat.contains_label("2.54B tok"));
+
+    // Multi-device partial reading WITH clean historical median MUST keep the clean median (matching preview_status).
+    let mut multi_with_med = card.clone();
+    {
+        let est = multi_with_med.windows[0].token_estimate.as_mut().unwrap();
+        est.current_capacity_tokens = Some(2_000_000_000);
+        est.current_capacity_usd = Some(3_800.0);
+        est.median_capacity_tokens = Some(3_840_000_000);
+        est.median_capacity_usd = Some(7_596.0);
+        est.multi_device_partial = true;
+        est.local_coverage_percent = Some(45);
+    }
+    let frame_multi_med =
+        PreviewCard::quota(&multi_with_med, multi_with_med.windows.first(), true, &tokens, None, None, &ui, true);
+    assert!(frame_multi_med.contains_label("历史满额 ≈3.84B"));
+    assert!(frame_multi_med.contains_label("≈$7596 · 中位3轮·多端"));
+    assert!(!frame_multi_med.contains_label("2.00B"));
+
+    // Unpriced multi-device estimate WITHOUT clean median shows amber `本机估` + `多端45%`,
+    // and `local_coverage_percent = None` shows `多端` without fabricating `0%`!
+    let mut multi_unpriced = card.clone();
+    {
+        let est = multi_unpriced.windows[0].token_estimate.as_mut().unwrap();
+        est.current_capacity_tokens = Some(2_000_000_000);
+        est.current_capacity_usd = None;
+        est.median_capacity_tokens = None;
+        est.median_capacity_usd = None;
+        est.multi_device_partial = true;
+        est.local_coverage_percent = Some(45);
+    }
+    let frame_multi =
+        PreviewCard::quota(&multi_unpriced, multi_unpriced.windows.first(), true, &tokens, None, None, &ui, true);
+    assert!(frame_multi.contains_label("本机估 ≈2.00B"));
+    assert!(frame_multi.contains_label("多端45%"));
+
+    multi_unpriced.windows[0].token_estimate.as_mut().unwrap().local_coverage_percent = None;
+    let frame_multi_none =
+        PreviewCard::quota(&multi_unpriced, multi_unpriced.windows.first(), true, &tokens, None, None, &ui, true);
+    assert!(frame_multi_none.contains_label("本机估 ≈2.00B"));
+    assert!(frame_multi_none.contains_label("多端"));
+    assert!(!frame_multi_none.contains_label("0%"));
+
+    let mut volatile = card.clone();
+    {
+        let est = volatile.windows[0].token_estimate.as_mut().unwrap();
+        est.current_capacity_tokens = None;
+        est.current_capacity_usd = None;
+        est.median_capacity_tokens = None;
+        est.median_capacity_usd = None;
+        est.observed_span_percent = 18.0;
+        est.multi_device_partial = false;
+    }
+    let frame_vol =
+        PreviewCard::quota(&volatile, volatile.windows.first(), true, &tokens, None, None, &ui, true);
+    assert!(frame_vol.contains_label("波动待稳 (18%)"));
 }

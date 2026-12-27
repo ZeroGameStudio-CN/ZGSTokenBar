@@ -1553,19 +1553,40 @@ impl PreviewCard {
                         format!("{}  {forecast}", if zh { "预计重置时余" } else { "Forecast" }),
                     );
                     if let Some(est) = &resolved {
-                        let has_cap = est.capacity_tokens.is_some();
+                        let has_cap = est.capacity_tokens.is_some() || est.capacity_usd.is_some();
+                        let warn_multi = est.multi_device_partial && !est.capacity_is_history;
+                        let pill_accent = if warn_multi {
+                            GOLD
+                        } else if has_cap {
+                            MINT
+                        } else {
+                            WHITE
+                        };
                         c.tile(
                             320,
                             y + 94,
                             295,
                             24,
                             6,
-                            if has_cap { MINT } else { WHITE },
+                            pill_accent,
                             if has_cap { 16 } else { 10 },
                         );
                         let (left_txt, right_txt) = format_estimate_pill(est, zh);
                         c.text(Small, if has_cap { WHITE } else { TEXT }, 329, y + 106, 138, left_txt);
-                        c.text(Detail, if has_cap { MINT } else { DIM }, 466, y + 106, 140, right_txt);
+                        c.text(
+                            Detail,
+                            if warn_multi {
+                                GOLD
+                            } else if has_cap {
+                                MINT
+                            } else {
+                                DIM
+                            },
+                            466,
+                            y + 106,
+                            140,
+                            right_txt,
+                        );
                     }
                 }
             }
@@ -1904,7 +1925,15 @@ fn resolve_window_estimate(
         let cur_usd = est
             .current_capacity_usd
             .filter(|v| v.is_finite() && *v > 0.0);
-        if cur_tok.is_some() || cur_usd.is_some() {
+        let med_tok = est.median_capacity_tokens.filter(|&v| v > 0);
+        let med_usd = est
+            .median_capacity_usd
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let has_cur = cur_tok.is_some() || cur_usd.is_some();
+        let has_med = med_tok.is_some() || med_usd.is_some();
+        // Match `QuotaTokenEstimate::effective_capacity()` / `preview_status()`:
+        // a `multi_device_partial` current reading never overrides a clean calibrated historical median.
+        if has_cur && (!est.multi_device_partial || !has_med) {
             return Some(ResolvedWindowEstimate {
                 observed_tokens: est.observed_tokens,
                 span_percent: est.observed_span_percent,
@@ -1922,11 +1951,7 @@ fn resolve_window_estimate(
                 is_local: est.source == "jsonl-closed-bucket",
             });
         }
-        let med_tok = est.median_capacity_tokens.filter(|&v| v > 0);
-        let med_usd = est
-            .median_capacity_usd
-            .filter(|v| v.is_finite() && *v > 0.0);
-        if med_tok.is_some() || med_usd.is_some() {
+        if has_med {
             return Some(ResolvedWindowEstimate {
                 observed_tokens: est.observed_tokens,
                 span_percent: est.observed_span_percent,
@@ -1938,8 +1963,8 @@ fn resolve_window_estimate(
                 capacity_usd_max: None,
                 capacity_is_history: true,
                 preliminary: false,
-                multi_device_partial: false,
-                local_coverage_percent: None,
+                multi_device_partial: est.multi_device_partial,
+                local_coverage_percent: est.local_coverage_percent,
                 calibrated_cycles: est.calibrated_cycles,
                 is_local: est.source == "jsonl-closed-bucket",
             });
@@ -2013,13 +2038,15 @@ fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, Stri
         };
         format!("{lbl} ≈{}", fmt_tokens_short(cap))
     } else if let Some(usd) = est.capacity_usd {
-        let lbl = match (est.capacity_is_history, est.preliminary, zh) {
-            (true, _, true) => "历史价值",
-            (true, _, false) => "Hist val",
-            (false, true, true) => "初估价值",
-            (false, true, false) => "Prelim",
-            (false, false, true) => "满额价值",
-            (false, false, false) => "100% val",
+        let lbl = match (est.capacity_is_history, est.multi_device_partial, est.preliminary, zh) {
+            (true, _, _, true) => "历史价值",
+            (true, _, _, false) => "Hist val",
+            (false, true, _, true) => "本机估",
+            (false, true, _, false) => "Local est.",
+            (false, false, true, true) => "初估价值",
+            (false, false, true, false) => "Prelim",
+            (false, false, false, true) => "满额价值",
+            (false, false, false, false) => "100% val",
         };
         format!("{lbl} ≈{}", fmt_usd_compact(usd))
     } else {
@@ -2029,21 +2056,34 @@ fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, Stri
             fmt_tokens_short(est.observed_tokens)
         )
     };
+    let multi_short = match (est.local_coverage_percent, zh) {
+        (Some(cov), true) => format!("多端{cov}%"),
+        (Some(cov), false) => format!("{cov}% loc"),
+        (None, true) => "多端".into(),
+        (None, false) => "Multi-dev".into(),
+    };
+    let multi_solo = match (est.local_coverage_percent, zh) {
+        (Some(cov), true) => format!("多端{cov}%"),
+        (Some(cov), false) => format!("{cov}% local"),
+        (None, true) => "多端".into(),
+        (None, false) => "Multi-dev".into(),
+    };
     let right = if let Some(usd) = est.capacity_usd.filter(|_| est.capacity_tokens.is_some()) {
         let u = fmt_usd_compact(usd);
         if est.capacity_is_history {
-            if zh {
+            if est.multi_device_partial {
+                if zh {
+                    format!("≈{u} · 中位{}轮·多端", est.calibrated_cycles)
+                } else {
+                    format!("≈{u} · {}c·multi", est.calibrated_cycles)
+                }
+            } else if zh {
                 format!("≈{u} · 中位{}轮", est.calibrated_cycles)
             } else {
                 format!("≈{u} · med {}c", est.calibrated_cycles)
             }
         } else if est.multi_device_partial {
-            let cov = est.local_coverage_percent.unwrap_or(0);
-            if zh {
-                format!("≈{u} · 多端{cov}%")
-            } else {
-                format!("≈{u} · {cov}% loc")
-            }
+            format!("≈{u} · {multi_short}")
         } else if est.span_percent >= 1.0 {
             if zh {
                 format!("≈{u} · 样本{:.0}%", est.span_percent)
@@ -2055,11 +2095,19 @@ fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, Stri
         }
     } else if est.capacity_tokens.is_some() || est.capacity_usd.is_some() {
         if est.capacity_is_history {
-            if zh {
+            if est.multi_device_partial {
+                if zh {
+                    format!("中位{}轮 · {multi_short}", est.calibrated_cycles)
+                } else {
+                    format!("{}c · {multi_short}", est.calibrated_cycles)
+                }
+            } else if zh {
                 format!("中位 {} 轮", est.calibrated_cycles)
             } else {
                 format!("{}c median", est.calibrated_cycles)
             }
+        } else if est.multi_device_partial {
+            multi_solo
         } else if est.span_percent >= 1.0 {
             if zh {
                 format!("样本 {:.0}%", est.span_percent)
@@ -2070,6 +2118,14 @@ fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, Stri
             "本机估算".into()
         } else {
             "Local est.".into()
+        }
+    } else if est.multi_device_partial {
+        multi_solo
+    } else if est.span_percent >= 5.0 {
+        if zh {
+            format!("波动待稳 ({:.0}%)", est.span_percent)
+        } else {
+            format!("Volatile ({:.0}%)", est.span_percent)
         }
     } else if est.span_percent >= 1.0 {
         if zh {
@@ -2105,54 +2161,90 @@ fn format_estimate_inspect(est: &ResolvedWindowEstimate, zh: bool) -> String {
                 fmt_tokens_short(hi)
             )
         }
-        _ => String::new(),
+        _ => match (est.capacity_usd_min, est.capacity_usd_max) {
+            (Some(ulo), Some(uhi)) => format!(
+                "  ·  {} {}–{}",
+                if zh { "范围" } else { "Range" },
+                fmt_usd_compact(ulo),
+                fmt_usd_compact(uhi)
+            ),
+            _ => String::new(),
+        },
     };
     let multi_note = if est.multi_device_partial {
-        let cov = est.local_coverage_percent.unwrap_or(0);
-        if zh {
-            format!("  ·  含多端并行(本机约占{cov}%，不入历史)")
-        } else {
-            format!("  ·  Multi-device (local ~{cov}%, not archived)")
+        match (est.local_coverage_percent, zh) {
+            (Some(cov), true) => format!("  ·  含多端并行(本机约占{cov}%，不入历史)"),
+            (Some(cov), false) => format!("  ·  Multi-device (local ~{cov}%, not archived)"),
+            (None, true) => "  ·  含多端并行(不入历史)".into(),
+            (None, false) => "  ·  Multi-device (not archived)".into(),
         }
     } else {
         String::new()
     };
+    let span_status = if est.span_percent >= 5.0 {
+        if zh {
+            format!("闭区间 {:.0}% 波动较大", est.span_percent)
+        } else {
+            format!("{:.0}% closed volatile", est.span_percent)
+        }
+    } else {
+        format!("{:.0}%/5%", est.span_percent)
+    };
+    let span_kind = if est.is_local {
+        if zh { "闭区间" } else { "closed" }
+    } else if zh {
+        "已观测"
+    } else {
+        "observed"
+    };
     if let Some(cap) = est.capacity_tokens {
         let cap_s = fmt_tokens_short(cap);
         if est.capacity_is_history {
-            if zh {
+            if est.multi_device_partial {
+                if zh {
+                    format!(
+                        "历史中位满额 ≈{cap_s}{usd_part} ({}轮校准)  ·  本期 {} tok{multi_note}",
+                        est.calibrated_cycles,
+                        fmt_tokens_short(est.observed_tokens),
+                    )
+                } else {
+                    format!(
+                        "Hist median 100% ≈{cap_s}{usd_part} ({}c)  ·  Cycle {} tok{multi_note}",
+                        est.calibrated_cycles,
+                        fmt_tokens_short(est.observed_tokens),
+                    )
+                }
+            } else if zh {
                 format!(
-                    "历史中位满额 ≈{cap_s}{usd_part} ({}轮校准)  ·  本期 {} tok ({:.0}%/5%)",
+                    "历史中位满额 ≈{cap_s}{usd_part} ({}轮校准)  ·  本期 {} tok ({span_status})",
                     est.calibrated_cycles,
                     fmt_tokens_short(est.observed_tokens),
-                    est.span_percent
                 )
             } else {
                 format!(
-                    "Hist median 100% ≈{cap_s}{usd_part} ({}c)  ·  Cycle {} tok ({:.0}%/5%)",
+                    "Hist median 100% ≈{cap_s}{usd_part} ({}c)  ·  Cycle {} tok ({span_status})",
                     est.calibrated_cycles,
                     fmt_tokens_short(est.observed_tokens),
-                    est.span_percent
                 )
             }
         } else if est.preliminary {
             if zh {
                 format!(
-                    "初估满额 ≈{cap_s}{usd_part}{range_part}  ·  闭区间 {:.0}% (满15%入校准){multi_note}",
+                    "初估满额 ≈{cap_s}{usd_part}{range_part}  ·  {span_kind} {:.0}% (满15%入校准){multi_note}",
                     est.span_percent
                 )
             } else {
                 format!(
-                    "Prelim 100% ≈{cap_s}{usd_part}{range_part}  ·  {:.0}% closed (archives at 15%){multi_note}",
+                    "Prelim 100% ≈{cap_s}{usd_part}{range_part}  ·  {:.0}% {span_kind} (archives at 15%){multi_note}",
                     est.span_percent
                 )
             }
         } else {
             let span = if est.span_percent >= 1.0 {
                 if zh {
-                    format!("闭区间 {:.0}%", est.span_percent)
+                    format!("{span_kind} {:.0}%", est.span_percent)
                 } else {
-                    format!("{:.0}% closed", est.span_percent)
+                    format!("{:.0}% {span_kind}", est.span_percent)
                 }
             } else if est.is_local {
                 if zh { "本机".into() } else { "local".into() }
@@ -2165,15 +2257,82 @@ fn format_estimate_inspect(est: &ResolvedWindowEstimate, zh: bool) -> String {
                 format!("100% est. ≈{cap_s}{usd_part}{range_part}  ·  {span}{multi_note}")
             }
         }
+    } else if let Some(usd) = est.capacity_usd {
+        let u_s = fmt_usd_compact(usd);
+        if est.capacity_is_history {
+            if est.multi_device_partial {
+                if zh {
+                    format!(
+                        "历史中位价值 ≈{u_s} ({}轮校准)  ·  本期 {} tok{multi_note}",
+                        est.calibrated_cycles,
+                        fmt_tokens_short(est.observed_tokens),
+                    )
+                } else {
+                    format!(
+                        "Hist median 100% ≈{u_s} ({}c)  ·  Cycle {} tok{multi_note}",
+                        est.calibrated_cycles,
+                        fmt_tokens_short(est.observed_tokens),
+                    )
+                }
+            } else if zh {
+                format!(
+                    "历史中位价值 ≈{u_s} ({}轮校准)  ·  本期 {} tok ({span_status})",
+                    est.calibrated_cycles,
+                    fmt_tokens_short(est.observed_tokens),
+                )
+            } else {
+                format!(
+                    "Hist median 100% ≈{u_s} ({}c)  ·  Cycle {} tok ({span_status})",
+                    est.calibrated_cycles,
+                    fmt_tokens_short(est.observed_tokens),
+                )
+            }
+        } else if est.preliminary {
+            if zh {
+                format!(
+                    "初估满额价值 ≈{u_s}{range_part}  ·  {span_kind} {:.0}% (满15%入校准){multi_note}",
+                    est.span_percent
+                )
+            } else {
+                format!(
+                    "Prelim 100% ≈{u_s}{range_part}  ·  {:.0}% {span_kind} (archives at 15%){multi_note}",
+                    est.span_percent
+                )
+            }
+        } else if zh {
+            format!(
+                "满额价值 ≈{u_s}{range_part}  ·  {span_kind} {:.0}%{multi_note}",
+                est.span_percent
+            )
+        } else {
+            format!(
+                "100% val ≈{u_s}{range_part}  ·  {:.0}% {span_kind}{multi_note}",
+                est.span_percent
+            )
+        }
+    } else if est.span_percent >= 5.0 {
+        if zh {
+            format!(
+                "本期已观测 {} tok  ·  {span_kind} {:.0}% 波动较大，待稳定后校准{multi_note}",
+                fmt_tokens_short(est.observed_tokens),
+                est.span_percent
+            )
+        } else {
+            format!(
+                "Observed {} tok  ·  {:.0}% {span_kind} volatile (awaiting steady span){multi_note}",
+                fmt_tokens_short(est.observed_tokens),
+                est.span_percent
+            )
+        }
     } else if zh {
         format!(
-            "本期已观测 {} tok  ·  闭区间 {:.0}%/5%，待校准满额",
+            "本期已观测 {} tok  ·  {span_kind} {:.0}%/5%，待校准满额{multi_note}",
             fmt_tokens_short(est.observed_tokens),
             est.span_percent
         )
     } else {
         format!(
-            "Observed {} tok  ·  {:.0}%/5% closed span (pending calibration)",
+            "Observed {} tok  ·  {:.0}%/5% {span_kind} span (pending calibration){multi_note}",
             fmt_tokens_short(est.observed_tokens),
             est.span_percent
         )

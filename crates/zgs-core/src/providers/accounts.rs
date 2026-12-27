@@ -507,19 +507,6 @@ pub fn manage_codex_accounts(
     offset: usize,
     is_desktop: bool,
 ) -> Result<CodexAccountsResult, AccountsError> {
-    manage_codex_accounts_with_rate(paths, action, files, ids, all, offset, is_desktop, None)
-}
-
-pub fn manage_codex_accounts_with_rate(
-    paths: &AppPaths,
-    action: &str,
-    files: &[String],
-    ids: &[String],
-    all: bool,
-    offset: usize,
-    is_desktop: bool,
-    _codex_usd_per_token: Option<f64>,
-) -> Result<CodexAccountsResult, AccountsError> {
     match action {
         "list" => {
             let saved = read_imported_codex(paths)?;

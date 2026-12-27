@@ -16,8 +16,7 @@ use zgs_core::ipc::{
 use zgs_core::ledger::{UnifiedTokenLedger, UnifiedTokenSummary};
 use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::{
-    CodexAccountRow, list_cockpit_accounts, manage_codex_accounts,
-    manage_codex_accounts_with_rate, sync_cockpit_accounts,
+    CodexAccountRow, list_cockpit_accounts, manage_codex_accounts, sync_cockpit_accounts,
 };
 use zgs_core::providers::strategy::{
     CodexAccountAdvice, QuotaAlertEvent, QuotaMilestoneTracker,
@@ -1163,6 +1162,10 @@ impl SharedAppState {
                     "hasTokenEstimate": primary_est.is_some() || est_tokens.is_some(),
                     "estimated100PercentTokens": est_tokens,
                     "estimated100PercentUsd": est_usd,
+                    "preliminary": primary_est.is_some_and(|e| e.preliminary),
+                    "multiDevicePartial": primary_est.is_some_and(|e| e.multi_device_partial),
+                    "localCoveragePercent": primary_est.and_then(|e| e.local_coverage_percent),
+                    "tokenEstimateSource": primary_est.map(|e| e.source.as_str()),
                     "hasExpiry": c.subscription_active_until.is_some(),
                     "hasBillingPeriod": c.benefits.billing_end.is_some(),
                     "hasCreditsInfo": c.credits_balance.is_some() || c.benefits.credits_unlimited || c.benefits.has_credits.is_some(),
@@ -1666,6 +1669,59 @@ pub fn trigger_quota_refresh(
     });
 }
 
+fn merge_codex_local_telemetry_into_quota(
+    quota: &mut QuotaSnapshot,
+    quota_rev: &mut u64,
+    quota_rev_before: u64,
+    updated_cards: Vec<zgs_core::providers::QuotaCard>,
+) -> bool {
+    // If a concurrent `refresh_all` already committed a fresher QuotaSnapshot (which runs
+    // `save_and_enrich_quota_cache`), skip merging our older Loop 4 snapshot so we never regress
+    // `windows[].token_estimate` or resurrect an intentionally cleared `account_today_tokens: None`.
+    if *quota_rev != quota_rev_before {
+        return false;
+    }
+    let mut quota_touched = false;
+    for upd in updated_cards {
+        if upd.provider != "codex" {
+            continue;
+        }
+        let Some(cur) = quota
+            .cards
+            .iter_mut()
+            .find(|c| c.provider == "codex" && c.key == upd.key && c.selector == upd.selector)
+        else {
+            continue;
+        };
+        if cur.account_today_tokens != upd.account_today_tokens
+            || cur.account_today_date != upd.account_today_date
+            || cur.account_today_source != upd.account_today_source
+        {
+            cur.account_today_tokens = upd.account_today_tokens;
+            cur.account_today_date = upd.account_today_date;
+            cur.account_today_source = upd.account_today_source;
+            quota_touched = true;
+        }
+        for uw in &upd.windows {
+            if let Some(cw) = cur.windows.iter_mut().find(|w| w.label == uw.label) {
+                let same_cycle = match (cw.resets_at, uw.resets_at) {
+                    (Some(a), Some(b)) => (a - b).num_seconds().abs() <= 120,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if same_cycle && cw.token_estimate != uw.token_estimate {
+                    cw.token_estimate = uw.token_estimate.clone();
+                    quota_touched = true;
+                }
+            }
+        }
+    }
+    if quota_touched {
+        *quota_rev += 1;
+    }
+    quota_touched
+}
+
 fn apply_router_poll(current: &mut RouterOverview, mut next: RouterOverview) {
     let same_instance = next.instance_id.is_empty() || current.instance_id == next.instance_id;
     if !next.available && same_instance && current.observed_at.is_some() {
@@ -2004,7 +2060,7 @@ pub fn spawn_background_runtime(
             let Some(mut ledger) = ledger_opt.take() else {
                 break;
             };
-            let (sources, paths_clone, codex_cards_snap) = {
+            let (sources, paths_clone, codex_cards_snap, quota_rev_before) = {
                 let s = ledger_state.read().unwrap();
                 let src = s.settings.usage_sources();
                 let cards_snap = if src[0] {
@@ -2012,7 +2068,7 @@ pub fn spawn_background_runtime(
                 } else {
                     Vec::new()
                 };
-                (src, s.paths.clone(), cards_snap)
+                (src, s.paths.clone(), cards_snap, s.revs.quota)
             };
             let res = rt_ledger
                 .spawn_blocking(move || {
@@ -2020,7 +2076,7 @@ pub fn spawn_background_runtime(
                     let summary = ledger.refresh_enabled(now, sources);
                     let mut updated_cards = codex_cards_snap;
                     let local_cal_changed = if sources[0] && !updated_cards.is_empty() {
-                        QuotaEngine::new(paths_clone).refresh_codex_local_telemetry(&mut updated_cards, now)
+                        zgs_core::providers::refresh_codex_local_telemetry(&paths_clone, &mut updated_cards, now)
                     } else {
                         false
                     };
@@ -2035,39 +2091,13 @@ pub fn spawn_background_runtime(
                 s.tokens = summary;
                 s.revs.ledger += 1;
                 if let Some(updated_cards) = updated_cards_opt {
-                    let mut quota_touched = false;
-                    for upd in updated_cards {
-                        if upd.provider != "codex" {
-                            continue;
-                        }
-                        if let Some(cur) = s.quota.cards.iter_mut().find(|c| c.key == upd.key) {
-                            if cur.account_today_tokens != upd.account_today_tokens
-                                || cur.account_today_date != upd.account_today_date
-                                || cur.account_today_source != upd.account_today_source
-                            {
-                                cur.account_today_tokens = upd.account_today_tokens;
-                                cur.account_today_date = upd.account_today_date;
-                                cur.account_today_source = upd.account_today_source;
-                                quota_touched = true;
-                            }
-                            for uw in &upd.windows {
-                                if let Some(cw) = cur.windows.iter_mut().find(|w| w.label == uw.label) {
-                                    let same_cycle = match (cw.resets_at, uw.resets_at) {
-                                        (Some(a), Some(b)) => (a - b).num_seconds().abs() <= 120,
-                                        (None, None) => true,
-                                        _ => false,
-                                    };
-                                    if same_cycle && cw.token_estimate != uw.token_estimate {
-                                        cw.token_estimate = uw.token_estimate.clone();
-                                        quota_touched = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if quota_touched {
-                        s.revs.quota += 1;
-                    }
+                    let s = &mut *s;
+                    merge_codex_local_telemetry_into_quota(
+                        &mut s.quota,
+                        &mut s.revs.quota,
+                        quota_rev_before,
+                        updated_cards,
+                    );
                 }
             }
             notify_state_dirty(&ledger_state, main_hwnd_raw);
@@ -2607,16 +2637,13 @@ async fn handle_ipc_request(
             ApiResponseEnvelope::ok(rid, json!({}))
         }
         "codex.accounts.manage" => {
-            let (paths, codex_usd_rate) = {
-                let s = state.read().unwrap();
-                (s.paths.clone(), s.tokens.provider_usd_per_token("codex"))
-            };
+            let paths = state.read().unwrap().paths.clone();
             let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             let files: Vec<String> = params.get("files").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let ids: Vec<String> = params.get("ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
             let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            match manage_codex_accounts_with_rate(&paths, action, &files, &ids, all, offset, true, codex_usd_rate) {
+            match manage_codex_accounts(&paths, action, &files, &ids, all, offset, true) {
                 Ok(res) => {
                     if res.refresh_requested {
                         let st_c = state.clone();
@@ -3692,5 +3719,95 @@ mod tests {
             many_rows.iter().any(|r| r["providerId"] == "grok" && r["model"] == "grok-4"),
             "provider ranked past global #12 must still be retained for single-provider view"
         );
+    }
+
+    #[test]
+    fn merge_codex_local_telemetry_blocks_stale_resurrection_and_estimate_regression() {
+        use zgs_core::providers::{QuotaCard, QuotaTokenEstimate};
+        let reset = Utc::now() + chrono::Duration::days(5);
+        let mk_est = |cap: i64, multi: bool| QuotaTokenEstimate {
+            observed_tokens: 300_000_000,
+            observed_span_percent: 15.0,
+            covers_cycle_start: true,
+            current_capacity_tokens: Some(cap),
+            current_capacity_usd: None,
+            average_capacity_tokens: None,
+            median_capacity_tokens: Some(4_800_000_000),
+            median_capacity_usd: None,
+            max_capacity_tokens: None,
+            completed_cycles: 1,
+            calibrated_cycles: 1,
+            capacity_tokens_min: None,
+            capacity_tokens_max: None,
+            capacity_usd_min: None,
+            capacity_usd_max: None,
+            preliminary: false,
+            multi_device_partial: multi,
+            local_coverage_percent: multi.then_some(45),
+            source: "jsonl-closed-bucket".into(),
+        };
+        let fresh_card: QuotaCard = serde_json::from_value(serde_json::json!({
+            "key": "codex.a",
+            "provider": "codex",
+            "label": "Codex",
+            "badge": "pro",
+            "accent": "#45bfa3",
+            "active": true,
+            "source": "local",
+            "selector": "sel-a",
+            "capturedAt": Utc::now(),
+            "windows": [{
+                "label": "7d",
+                "usedPercent": 20.0,
+                "resetsAt": reset,
+                "durationSeconds": 604800,
+                "unlimited": false,
+                "tokenEstimate": mk_est(2_000_000_000, true),
+            }]
+        }))
+        .unwrap();
+        let mut stale_card = fresh_card.clone();
+        stale_card.account_today_tokens = Some(200_000_000);
+        stale_card.account_today_date = Some("2026-12-27".into());
+        stale_card.account_today_source = Some("local-jsonl".into());
+        stale_card.windows[0].token_estimate = Some(mk_est(4_000_000_000, false));
+
+        // 1) Concurrent `refresh_all` incremented `revs.quota` from 10 -> 11: Loop 4 MUST skip merge!
+        let mut quota = QuotaSnapshot {
+            cards: vec![fresh_card.clone()],
+            ..Default::default()
+        };
+        let mut rev = 11u64;
+        assert!(!merge_codex_local_telemetry_into_quota(
+            &mut quota,
+            &mut rev,
+            10,
+            vec![stale_card.clone()],
+        ));
+        assert_eq!(rev, 11);
+        assert_eq!(quota.cards[0].account_today_tokens, None);
+        assert!(quota.cards[0].windows[0].token_estimate.as_ref().unwrap().multi_device_partial);
+
+        // 2) Account selector switched even with matching rev: MUST NOT copy onto wrong account!
+        let mut wrong_sel = stale_card.clone();
+        wrong_sel.selector = Some("sel-other".into());
+        assert!(!merge_codex_local_telemetry_into_quota(
+            &mut quota,
+            &mut rev,
+            11,
+            vec![wrong_sel],
+        ));
+        assert_eq!(rev, 11);
+        assert_eq!(quota.cards[0].account_today_tokens, None);
+
+        // 3) Matching rev & selector applies cleanly and increments rev.
+        assert!(merge_codex_local_telemetry_into_quota(
+            &mut quota,
+            &mut rev,
+            11,
+            vec![stale_card],
+        ));
+        assert_eq!(rev, 12);
+        assert_eq!(quota.cards[0].account_today_tokens, Some(200_000_000));
     }
 }

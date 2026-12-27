@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use chrono::{DateTime, Duration, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -30,9 +32,10 @@ use crate::providers::quota_tokens::{
 use crate::providers::strategy::window_duration_ticks;
 use crate::scanner::{collect_recent_jsonl, json_i64, parse_ts};
 
-pub const CALIBRATION_CACHE_SCHEMA: i32 = 2;
+pub const CALIBRATION_CACHE_SCHEMA: i32 = 3;
 pub const ACCOUNT_TODAY_SOURCE_LOCAL_JSONL: &str = "local-jsonl";
 const CALIBRATION_WINDOW_DAYS: i64 = 21;
+const FORK_PARENT_FALLBACK_WINDOW_DAYS: i64 = 90;
 const COMPLETE_CYCLE_MARGIN_SECS: i64 = 86_400;
 const RESET_TOLERANCE_SECS: i64 = 120;
 const PRELIMINARY_MIN_BUCKETS: usize = 5;
@@ -41,6 +44,7 @@ const FORMAL_MIN_BUCKETS: usize = 15;
 const FORMAL_MIN_EFFECTIVE_SPAN: usize = 10;
 const MULTI_DEVICE_CHECK_MIN_BUCKETS: usize = 10;
 const MULTI_DEVICE_COVERAGE_THRESHOLD: f64 = 0.80;
+const CACHE_FLUSH_THROTTLE_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -51,11 +55,12 @@ struct CalibrationCacheDoc {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
 struct DailyAnchor {
+    #[serde(rename = "w")]
     window_secs: i64,
+    #[serde(rename = "r")]
     resets_at_epoch: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "p", default, skip_serializing_if = "Option::is_none")]
     plan: Option<String>,
 }
 
@@ -68,33 +73,48 @@ impl DailyAnchor {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct DailyAttributedRow {
+    #[serde(rename = "d")]
     local_date: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
     anchor: Option<DailyAnchor>,
+    #[serde(rename = "t")]
     tokens: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct PctBucket {
+    #[serde(rename = "p")]
     pub pct: u8,
+    #[serde(rename = "t")]
     pub tokens: i64,
+    #[serde(rename = "u", default, skip_serializing_if = "is_zero_f64")]
     pub priced_usd: f64,
+    #[serde(rename = "n", default, skip_serializing_if = "is_zero_i64")]
     pub unpriced_tokens: i64,
 }
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct FileWindowCycle {
+    #[serde(rename = "w")]
     window_secs: i64,
+    #[serde(rename = "r")]
     resets_at_epoch: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "p", default, skip_serializing_if = "Option::is_none")]
     plan: Option<String>,
+    #[serde(rename = "ml", default)]
     seen_mask_lo: u64,
+    #[serde(rename = "mh", default)]
     seen_mask_hi: u64,
-    #[serde(default)]
+    #[serde(rename = "b", default, skip_serializing_if = "Vec::is_empty")]
     buckets: Vec<PctBucket>,
 }
 
@@ -135,30 +155,47 @@ impl FileWindowCycle {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct CalibrationFileEntry {
+    #[serde(rename = "len")]
     length: i64,
+    #[serde(rename = "wt")]
     last_write_utc_ticks: i64,
+    #[serde(rename = "hh")]
     home_hash: String,
+    #[serde(rename = "sl")]
     scanned_length: i64,
+    #[serde(rename = "fk", default)]
     is_fork: bool,
+    #[serde(rename = "fc", default)]
     fork_replay_cleared: bool,
+    #[serde(rename = "ic", default, skip_serializing_if = "is_false")]
+    inter_agent_cleared: bool,
+    #[serde(rename = "hd", default)]
     has_data: bool,
+    #[serde(rename = "st", default)]
     saw_token_event: bool,
+    #[serde(rename = "lt", default)]
     last_total: i64,
+    #[serde(rename = "li", default)]
     last_input: i64,
+    #[serde(rename = "lc", default)]
     last_cached: i64,
+    #[serde(rename = "lw", default)]
     last_cw: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "cm", default, skip_serializing_if = "Option::is_none")]
     current_model: Option<String>,
-    #[serde(default)]
+    #[serde(rename = "ct", default, skip_serializing_if = "String::is_empty")]
     current_tier: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "la", default, skip_serializing_if = "Option::is_none")]
     last_main_anchor: Option<DailyAnchor>,
-    #[serde(default)]
+    #[serde(rename = "dr", default, skip_serializing_if = "Vec::is_empty")]
     daily_rows: Vec<DailyAttributedRow>,
-    #[serde(default)]
+    #[serde(rename = "wc", default, skip_serializing_if = "Vec::is_empty")]
     window_cycles: Vec<FileWindowCycle>,
 }
 
@@ -167,6 +204,7 @@ struct CalibrationFileEntry {
 pub struct ClosedBucketEval {
     pub closed_span_percent: i32,
     pub closed_runs: i32,
+    pub closed_tokens: i64,
     pub observed_tokens: i64,
     pub covers_cycle_start: bool,
     pub current_capacity_tokens: Option<i64>,
@@ -296,6 +334,7 @@ pub fn evaluate_closed_buckets(seen_mask: u128, buckets: &[PctBucket]) -> Closed
     ClosedBucketEval {
         closed_span_percent: d as i32,
         closed_runs: runs as i32,
+        closed_tokens: sum_tokens,
         observed_tokens,
         covers_cycle_start,
         current_capacity_tokens,
@@ -402,32 +441,40 @@ struct CardMeta {
     known_historical_resets: Vec<(i64, i64)>,      // (window_secs, resets_at_epoch)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Attribution {
     Card(usize),
-    Ambiguous,
+    Ambiguous(Vec<usize>),
     Unresolved,
+    HomeConflict(Vec<usize>),
 }
 
-/// Incrementally refresh local 15-day Codex JSONL telemetry, compute closed-bucket 100% capacity
-/// estimates (bootstrapping historical cycles into `tracker`), and populate local-midnight
-/// `account_today_tokens` / `account_today_date` / `account_today_source` on Codex `cards`.
-///
-/// Returns `true` if `tracker` was modified and should be persisted.
-pub fn refresh_and_apply(
-    paths: &AppPaths,
-    cards: &mut [QuotaCard],
-    tracker: &mut CodexQuotaTokenTracker,
-    reset_hist: &Map<String, Value>,
-    now: DateTime<Utc>,
-) -> bool {
-    let has_codex = cards.iter().any(|c| c.provider == "codex");
-    if !has_codex {
-        return false;
-    }
+struct InMemoryCalibrationState {
+    cache_path_key: String,
+    doc: CalibrationCacheDoc,
+    disk_dirty: bool,
+    force_flush: bool,
+    last_saved_at: Option<Instant>,
+}
 
-    let mut tracker_changed = tracker.record_known_resets_from_cards(cards);
+fn prod_calibration_cache() -> &'static Mutex<Option<InMemoryCalibrationState>> {
+    static CACHE: OnceLock<Mutex<Option<InMemoryCalibrationState>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
 
+/// Pre-scanned local Codex JSONL telemetry snapshot prepared outside the `quota-cache.json` lock.
+pub struct CalibrationSnapshot {
+    home_owner: HashMap<String, String>,
+    clusters: Vec<MergedCluster>,
+    today_local: String,
+    today_rows: Vec<(String, Option<DailyAnchor>, i64)>,
+    cutoff_epoch: i64,
+}
+
+/// Incrementally scan local 21-day Codex JSONL logs and pre-cluster cycles / today's rows.
+/// Safe to execute outside `quota-cache.json`'s `FileLock`; keeps production state in memory and
+/// throttles derived-cache flushes to avoid SSD write amplification.
+pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> CalibrationSnapshot {
     let homes = paths.discover_codex_homes();
     let mut home_owner: HashMap<String, String> = HashMap::new();
     for h in &homes {
@@ -457,69 +504,206 @@ pub fn refresh_and_apply(
     }
 
     let cache_path = paths.codex_quota_calibration_cache_path();
-    let mut cache_doc = load_calibration_cache(&cache_path);
-    let mut cache_dirty = false;
-
-    // Prune entries no longer in the 21-day active discovery window and trim expired events.
-    let before_len = cache_doc.files.len();
-    cache_doc.files.retain(|k, _| discovered.contains_key(k));
-    if cache_doc.files.len() != before_len {
-        cache_dirty = true;
-    }
     let cutoff_local_date = cutoff.with_timezone(&Local).format("%Y-%m-%d").to_string();
     let cutoff_epoch = cutoff.timestamp();
-    for entry in cache_doc.files.values_mut() {
-        let d0 = entry.daily_rows.len();
-        entry.daily_rows.retain(|r| r.local_date >= cutoff_local_date);
-        let c0 = entry.window_cycles.len();
-        entry
-            .window_cycles
-            .retain(|c| c.resets_at_epoch >= cutoff_epoch);
-        if entry.daily_rows.len() != d0 || entry.window_cycles.len() != c0 {
+    let today_local = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
+
+    let update_doc = |cache_doc: &mut CalibrationCacheDoc| -> bool {
+        let mut cache_dirty = false;
+        let before_len = cache_doc.files.len();
+        cache_doc.files.retain(|k, _| discovered.contains_key(k));
+        if cache_doc.files.len() != before_len {
             cache_dirty = true;
         }
-    }
+        for entry in cache_doc.files.values_mut() {
+            let d0 = entry.daily_rows.len();
+            entry.daily_rows.retain(|r| r.local_date >= cutoff_local_date);
+            let c0 = entry.window_cycles.len();
+            entry
+                .window_cycles
+                .retain(|c| c.resets_at_epoch >= cutoff_epoch);
+            if entry.daily_rows.len() != d0 || entry.window_cycles.len() != c0 {
+                cache_dirty = true;
+            }
+        }
 
-    // Build session UUID -> path map for fork parent baseline lookups.
-    let mut session_paths: HashMap<String, (&Path, u64)> = HashMap::new();
-    for (name, path, _, len, _) in discovered.values() {
-        if let Some(sid) = session_id_from_filename(name) {
-            let sid_l = sid.to_ascii_lowercase();
-            if session_paths.get(&sid_l).is_none_or(|(_, pl)| *len > *pl) {
-                session_paths.insert(sid_l, (path, *len));
+        // Fast check: only build session_paths & scan if at least one file changed or is new.
+        let mut changed_keys: Vec<&String> = Vec::new();
+        for (key, (_name, _path, mtime, len, hh)) in &discovered {
+            let ticks = system_time_to_dotnet_ticks(*mtime);
+            let unchanged = cache_doc.files.get(key).is_some_and(|p| {
+                p.length == *len as i64 && p.last_write_utc_ticks == ticks && p.home_hash == *hh
+            });
+            if !unchanged {
+                changed_keys.push(key);
+            }
+        }
+        if !changed_keys.is_empty() {
+            let mut session_paths: HashMap<String, (&Path, u64)> = HashMap::new();
+            for (name, path, _, len, _) in discovered.values() {
+                if let Some(sid) = session_id_from_filename(name) {
+                    let sid_l = sid.to_ascii_lowercase();
+                    if session_paths.get(&sid_l).is_none_or(|(_, pl)| *len > *pl) {
+                        session_paths.insert(sid_l, (path, *len));
+                    }
+                }
+            }
+            let mut extended_sessions: Option<HashMap<String, (PathBuf, u64)>> = None;
+            for key in changed_keys {
+                let Some((_name, path, mtime, len, hh)) = discovered.get(key) else {
+                    continue;
+                };
+                let ticks = system_time_to_dotnet_ticks(*mtime);
+                let prev = cache_doc.files.get(key);
+                if let Some(updated) = scan_codex_calibration_file(
+                    path,
+                    *len as i64,
+                    ticks,
+                    hh.clone(),
+                    prev,
+                    &session_paths,
+                    &mut extended_sessions,
+                    &homes,
+                    now,
+                    cutoff,
+                ) {
+                    cache_doc.files.insert(key.clone(), updated);
+                    cache_dirty = true;
+                }
+            }
+        }
+        cache_dirty
+    };
+
+    let (clusters, today_rows) = if paths.isolated_data_root {
+        let (mut cache_doc, force_flush) = load_calibration_cache(&cache_path);
+        let cache_dirty = update_doc(&mut cache_doc);
+        if cache_dirty || force_flush {
+            save_calibration_cache(&cache_path, &cache_doc);
+        }
+        let cl = cluster_window_cycles(&cache_doc);
+        let rows = collect_today_rows(&cache_doc, &today_local);
+        (cl, rows)
+    } else {
+        let path_key = normalize_cmp(&cache_path);
+        let mut guard = prod_calibration_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let needs_reload = guard.as_ref().is_none_or(|st| {
+            st.cache_path_key != path_key || (!cache_path.exists() && !st.doc.files.is_empty())
+        });
+        if needs_reload {
+            let (doc, force_flush) = load_calibration_cache(&cache_path);
+            let throttle = std::time::Duration::from_secs(CACHE_FLUSH_THROTTLE_SECS);
+            let last_saved_at = if force_flush {
+                None
+            } else {
+                fs::metadata(&cache_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
+                    .and_then(|age| {
+                        if age >= throttle {
+                            None
+                        } else {
+                            Instant::now().checked_sub(age)
+                        }
+                    })
+            };
+            *guard = Some(InMemoryCalibrationState {
+                cache_path_key: path_key,
+                doc,
+                disk_dirty: false,
+                force_flush,
+                last_saved_at,
+            });
+        }
+        let st = guard.as_mut().unwrap();
+        let dirty_now = update_doc(&mut st.doc);
+        if dirty_now {
+            st.disk_dirty = true;
+        }
+        let throttle = std::time::Duration::from_secs(CACHE_FLUSH_THROTTLE_SECS);
+        let should_flush = st.force_flush
+            || (st.disk_dirty
+                && (!cache_path.exists()
+                    || st.last_saved_at.is_none_or(|t| t.elapsed() >= throttle)));
+        let flush_doc = if should_flush {
+            st.disk_dirty = false;
+            st.force_flush = false;
+            st.last_saved_at = Some(Instant::now());
+            Some(st.doc.clone())
+        } else {
+            None
+        };
+        let cl = cluster_window_cycles(&st.doc);
+        let rows = collect_today_rows(&st.doc, &today_local);
+        drop(guard);
+        if let Some(doc_to_write) = flush_doc {
+            save_calibration_cache(&cache_path, &doc_to_write);
+        }
+        (cl, rows)
+    };
+
+    CalibrationSnapshot {
+        home_owner,
+        clusters,
+        today_local,
+        today_rows,
+        cutoff_epoch,
+    }
+}
+
+fn collect_today_rows(
+    cache_doc: &CalibrationCacheDoc,
+    today_local: &str,
+) -> Vec<(String, Option<DailyAnchor>, i64)> {
+    let mut rows = Vec::new();
+    for entry in cache_doc.files.values() {
+        for row in &entry.daily_rows {
+            if row.local_date == today_local && row.tokens > 0 {
+                rows.push((entry.home_hash.clone(), row.anchor.clone(), row.tokens));
             }
         }
     }
+    rows
+}
 
-    for (key, (_name, path, mtime, len, hh)) in &discovered {
-        let ticks = system_time_to_dotnet_ticks(*mtime);
-        let prev = cache_doc.files.get(key);
-        if let Some(p) = prev {
-            if p.length == *len as i64 && p.last_write_utc_ticks == ticks && p.home_hash == *hh {
-                continue;
-            }
-        }
-        if let Some(updated) = scan_codex_calibration_file(
-            path,
-            *len as i64,
-            ticks,
-            hh.clone(),
-            prev,
-            &session_paths,
-            cutoff,
-        ) {
-            cache_doc.files.insert(key.clone(), updated);
-            cache_dirty = true;
-        }
+/// Incrementally refresh local 21-day Codex JSONL telemetry, compute closed-bucket 100% capacity
+/// estimates (bootstrapping historical cycles into `tracker`), and populate local-midnight
+/// `account_today_tokens` / `account_today_date` / `account_today_source` on Codex `cards`.
+///
+/// Returns `true` if `tracker` was modified and should be persisted.
+pub fn refresh_and_apply(
+    paths: &AppPaths,
+    cards: &mut [QuotaCard],
+    tracker: &mut CodexQuotaTokenTracker,
+    reset_hist: &Map<String, Value>,
+    now: DateTime<Utc>,
+) -> bool {
+    if !cards.iter().any(|c| c.provider == "codex") {
+        return false;
     }
-    drop(session_paths);
-    drop(discovered);
+    let snap = collect_calibration_snapshot(paths, now);
+    apply_calibration_snapshot(&snap, cards, tracker, reset_hist, now)
+}
 
-    if cache_dirty {
-        save_calibration_cache(&cache_path, &cache_doc);
+/// Apply a pre-scanned `CalibrationSnapshot` to `cards` and `tracker` purely in memory.
+pub fn apply_calibration_snapshot(
+    snap: &CalibrationSnapshot,
+    cards: &mut [QuotaCard],
+    tracker: &mut CodexQuotaTokenTracker,
+    reset_hist: &Map<String, Value>,
+    now: DateTime<Utc>,
+) -> bool {
+    let has_codex = cards.iter().any(|c| c.provider == "codex");
+    if !has_codex {
+        return false;
     }
 
-    // Build Codex card metadata & known historical resets.
+    let mut tracker_changed = tracker.record_known_resets_from_cards(cards);
+
+    // Build Codex card metadata & authoritative known historical resets (no synthetic R - duration).
     let mut card_metas: Vec<CardMeta> = Vec::new();
     for (idx, card) in cards.iter().enumerate() {
         if card.provider != "codex" {
@@ -556,8 +740,6 @@ pub fn refresh_and_apply(
             if let Some(ra) = w.resets_at {
                 let ra_s = ra.timestamp();
                 current_windows.push((w.duration_seconds, ra_s, norm_label, ticks));
-                // Previous period boundary (`R - duration_seconds`) is a known historical reset.
-                known_hist.push((w.duration_seconds, ra_s - w.duration_seconds));
             }
         }
         card_metas.push(CardMeta {
@@ -569,18 +751,25 @@ pub fn refresh_and_apply(
         });
     }
     if card_metas.is_empty() {
-        return false;
+        return tracker_changed;
     }
 
-    // Cluster file window cycles by `(window_secs, resets_at ± 120s, compatible plan)`.
-    let clusters = cluster_window_cycles(&cache_doc);
+    let clusters = &snap.clusters;
+    let home_owner = &snap.home_owner;
 
-    // Pass 1: Priority-1 attribution (unique current-window match) + mixed-home detection.
-    let mut cluster_attr: Vec<(Attribution, bool)> = vec![(Attribution::Unresolved, false); clusters.len()];
+    // Pass 1: Priority-1 attribution (unique current-window match).
+    let mut cluster_attr: Vec<(Attribution, bool)> =
+        vec![(Attribution::Unresolved, false); clusters.len()];
     let mut home_seen_selectors: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut home_seen_plans: HashMap<String, HashSet<String>> = HashMap::new();
     let mut ambiguous_cards_any: HashSet<String> = HashSet::new();
 
     for (ci, cl) in clusters.iter().enumerate() {
+        if let Some(p) = &cl.plan {
+            for hh in &cl.home_hashes {
+                home_seen_plans.entry(hh.clone()).or_default().insert(p.clone());
+            }
+        }
         let mut matched_cards: Vec<usize> = Vec::new();
         for (mi, cm) in card_metas.iter().enumerate() {
             if !plans_compatible(cm.plan.as_deref(), cl.plan.as_deref()) {
@@ -606,27 +795,17 @@ pub fn refresh_and_apply(
                 }
             }
             n if n >= 2 => {
-                cluster_attr[ci] = (Attribution::Ambiguous, true);
-                for mi in matched_cards {
+                for &mi in &matched_cards {
                     ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
                 }
+                cluster_attr[ci] = (Attribution::Ambiguous(matched_cards), true);
             }
             _ => {}
         }
     }
 
-    let mut mixed_homes: HashSet<String> = HashSet::new();
-    for (hh, seen) in &home_seen_selectors {
-        if seen.len() >= 2 {
-            mixed_homes.insert(hh.clone());
-        } else if let (Some(owner), Some(only)) = (home_owner.get(hh), seen.iter().next()) {
-            if owner != only {
-                mixed_homes.insert(hh.clone());
-            }
-        }
-    }
-
-    // Pass 2: Priority-2 (historical resets) & Priority-3 (non-mixed single-owner home fallback).
+    // Pass 2a: Priority-2 (authoritative known historical resets) BEFORE building `mixed_homes`,
+    // so switched-account homes are properly flagged as mixed even after rollover.
     for (ci, cl) in clusters.iter().enumerate() {
         if cluster_attr[ci].0 != Attribution::Unresolved {
             continue;
@@ -644,17 +823,47 @@ pub fn refresh_and_apply(
             }
         }
         if hist_matches.len() == 1 {
-            cluster_attr[ci] = (Attribution::Card(hist_matches[0]), false);
-            continue;
+            let mi = hist_matches[0];
+            cluster_attr[ci] = (Attribution::Card(mi), false);
+            let sel = &card_metas[mi].canonical_id;
+            for hh in &cl.home_hashes {
+                home_seen_selectors
+                    .entry(hh.clone())
+                    .or_default()
+                    .insert(sel.clone());
+            }
         } else if hist_matches.len() >= 2 {
-            cluster_attr[ci] = (Attribution::Ambiguous, false);
+            for &mi in &hist_matches {
+                ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
+            }
+            cluster_attr[ci] = (Attribution::Ambiguous(hist_matches), false);
+        }
+    }
+
+    let mut mixed_homes: HashSet<String> = HashSet::new();
+    for (hh, seen) in &home_seen_selectors {
+        if seen.len() >= 2 {
+            mixed_homes.insert(hh.clone());
+        } else if let (Some(owner), Some(only)) = (home_owner.get(hh), seen.iter().next()) {
+            if owner != only {
+                mixed_homes.insert(hh.clone());
+            }
+        }
+    }
+    for (hh, plans) in &home_seen_plans {
+        if plans.len() >= 2 {
+            mixed_homes.insert(hh.clone());
+        }
+    }
+
+    // Pass 2b: Priority-3 (consistent non-mixed home ownership).
+    // If at least one observing home is non-mixed, all non-mixed observing homes agree on one
+    // unique owner selector S, and every mixed observing home has also observed S (or is owned by S),
+    // then cluster C consistently belongs to S across both non-mixed and mixed homes.
+    for (ci, cl) in clusters.iter().enumerate() {
+        if cluster_attr[ci].0 != Attribution::Unresolved {
             continue;
         }
-
-        // Priority 3: Consistent non-mixed home ownership.
-        // If at least one observing home is non-mixed, all non-mixed observing homes agree on one
-        // unique owner selector S, and every mixed observing home has also observed S (or is owned by S),
-        // then cluster C consistently belongs to S across both non-mixed and mixed homes.
         if !cl.home_hashes.is_empty() {
             let mut non_mixed_owners: HashSet<&str> = HashSet::new();
             let mut any_non_mixed = false;
@@ -675,7 +884,24 @@ pub fn refresh_and_apply(
                     }
                 }
             }
-            if any_non_mixed && !non_mixed_missing_owner && non_mixed_owners.len() == 1 {
+            let matching_owner_cards = |owners: &HashSet<&str>| -> Vec<usize> {
+                card_metas
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cm)| {
+                        owners.contains(cm.canonical_id.as_str())
+                            && plans_compatible(cm.plan.as_deref(), cl.plan.as_deref())
+                    })
+                    .map(|(mi, _)| mi)
+                    .collect()
+            };
+            if non_mixed_owners.len() >= 2 {
+                let conflict_cards = matching_owner_cards(&non_mixed_owners);
+                for &mi in &conflict_cards {
+                    ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
+                }
+                cluster_attr[ci] = (Attribution::HomeConflict(conflict_cards), false);
+            } else if any_non_mixed && !non_mixed_missing_owner && non_mixed_owners.len() == 1 {
                 let owner_sel = *non_mixed_owners.iter().next().unwrap();
                 let mixed_consistent = mixed_list.iter().all(|mh| {
                     home_owner.get(*mh).is_some_and(|s| s == owner_sel)
@@ -683,32 +909,35 @@ pub fn refresh_and_apply(
                             .get(*mh)
                             .is_some_and(|seen| seen.contains(owner_sel))
                 });
-                if mixed_consistent {
-                    let mut owner_cards: Vec<usize> = card_metas
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, cm)| {
-                            cm.canonical_id == owner_sel
-                                && plans_compatible(cm.plan.as_deref(), cl.plan.as_deref())
-                        })
-                        .map(|(mi, _)| mi)
-                        .collect();
-                    if owner_cards.len() == 1 {
-                        cluster_attr[ci] = (Attribution::Card(owner_cards.pop().unwrap()), false);
+                let mut owner_cards = matching_owner_cards(&non_mixed_owners);
+                if mixed_consistent && owner_cards.len() == 1 {
+                    cluster_attr[ci] = (Attribution::Card(owner_cards.pop().unwrap()), false);
+                } else if !mixed_consistent || owner_cards.len() >= 2 {
+                    for &mi in &owner_cards {
+                        ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
                     }
+                    cluster_attr[ci] = (Attribution::HomeConflict(owner_cards), false);
                 }
+            } else if any_non_mixed && non_mixed_missing_owner {
+                let conflict_cards = matching_owner_cards(&non_mixed_owners);
+                for &mi in &conflict_cards {
+                    ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
+                }
+                cluster_attr[ci] = (Attribution::HomeConflict(conflict_cards), false);
             }
         }
     }
 
     // Apply closed-bucket evaluations to `tracker` (both complete-cycle historical bootstrapping & current windows).
     let mut cards_with_local_logs: HashSet<String> = HashSet::new();
-    let complete_cycle_min_start = cutoff_epoch + COMPLETE_CYCLE_MARGIN_SECS;
+    let complete_cycle_min_start = snap.cutoff_epoch + COMPLETE_CYCLE_MARGIN_SECS;
 
     for (ci, cl) in clusters.iter().enumerate() {
-        let (Attribution::Card(mi), is_current) = cluster_attr[ci] else {
+        let (Attribution::Card(mi), is_current) = &cluster_attr[ci] else {
             continue;
         };
+        let mi = *mi;
+        let is_current = *is_current;
         let cm = &card_metas[mi];
         cards_with_local_logs.insert(cm.canonical_id.clone());
         let eval = evaluate_closed_buckets(cl.seen_mask, &cl.buckets);
@@ -722,24 +951,43 @@ pub fn refresh_and_apply(
         let label = window_label_from_secs(cl.window_secs);
         let plan_ref = cm.plan.as_deref().or(cl.plan.as_deref());
 
-        // Cross-check local closed-bucket burn rate against cross-device `/wham/profiles/me` lifetime_tokens
-        // when cleanly observed (<95% used, >=15% span) to detect multi-device partial local logs.
-        let mut multi_device_partial = false;
+        // Cross-check local closed-bucket burn rate (strictly closed_tokens / closed_span_percent)
+        // against cross-device `/wham/profiles/me` lifetime_tokens (<95% used, >=15% post-2% span).
+        // Persist rejected multi-device resets so rollover never archives a previously rejected cycle,
+        // and purge any premature sample archived before `/profiles/me` caught up.
+        let mut multi_device_partial =
+            tracker.is_multi_device_cycle(&cm.canonical_id, &label, ticks, resets_dt);
         let mut local_coverage_percent = None;
         if is_current
             && eval.closed_span_percent as usize >= MULTI_DEVICE_CHECK_MIN_BUCKETS
-            && eval.observed_tokens > 0
+            && eval.closed_tokens > 0
         {
             if let Some(profile_rate) =
                 tracker.profile_rate_for(&cm.canonical_id, &label, ticks, resets_dt)
             {
-                let local_rate = eval.observed_tokens as f64 / (eval.closed_span_percent as f64);
+                let local_rate = eval.closed_tokens as f64 / (eval.closed_span_percent as f64);
                 let ratio = (local_rate / profile_rate).clamp(0.0, 1.0);
                 if ratio < MULTI_DEVICE_COVERAGE_THRESHOLD {
                     multi_device_partial = true;
                     local_coverage_percent = Some((ratio * 100.0).round().clamp(1.0, 99.0) as i32);
+                    if tracker.mark_multi_device_cycle(
+                        &cm.canonical_id,
+                        &label,
+                        ticks,
+                        plan_ref,
+                        resets_dt,
+                    ) {
+                        tracker_changed = true;
+                    }
+                } else if multi_device_partial {
+                    local_coverage_percent = Some((ratio * 100.0).round().clamp(1.0, 99.0) as i32);
                 }
             }
+        }
+        if multi_device_partial && local_coverage_percent.is_none() {
+            // Preserve the last measured local share when >=95% used or profile_rate_for is unavailable.
+            local_coverage_percent =
+                tracker.current_local_coverage_percent(&cm.canonical_id, &label, ticks, resets_dt);
         }
 
         // Complete-cycle boundary guard: only archive historical cycles that started well inside the
@@ -763,7 +1011,7 @@ pub fn refresh_and_apply(
             }
         }
         if is_current {
-            let snap = CurrentClosedBucketSnapshot {
+            let snap_cur = CurrentClosedBucketSnapshot {
                 resets_at: resets_dt,
                 closed_span_percent: eval.closed_span_percent,
                 closed_runs: eval.closed_runs,
@@ -780,46 +1028,46 @@ pub fn refresh_and_apply(
                 local_coverage_percent,
                 updated_at: now,
             };
-            if tracker.update_current_closed_snapshot(&cm.canonical_id, &label, ticks, plan_ref, snap)
-            {
+            if tracker.update_current_closed_snapshot(
+                &cm.canonical_id,
+                &label,
+                ticks,
+                plan_ref,
+                snap_cur,
+            ) {
                 tracker_changed = true;
             }
         }
     }
 
     // Attribute per-account local-midnight today tokens (`本账号今日`).
-    let today_local = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    let today_local = &snap.today_local;
     let mut today_tokens: HashMap<String, i64> = HashMap::new();
     let mut ambiguous_today: HashSet<String> = HashSet::new();
 
-    for entry in cache_doc.files.values() {
-        for row in &entry.daily_rows {
-            if row.local_date != today_local || row.tokens <= 0 {
-                continue;
+    for (entry_hh, anc_opt, tokens) in &snap.today_rows {
+        let resolved = resolve_daily_anchor(
+            anc_opt.as_ref(),
+            entry_hh,
+            &card_metas,
+            clusters,
+            &cluster_attr,
+            home_owner,
+            &mixed_homes,
+        );
+        match resolved {
+            DailyResolve::Card(mi) => {
+                let cid = &card_metas[mi].canonical_id;
+                *today_tokens.entry(cid.clone()).or_default() =
+                    today_tokens.get(cid).copied().unwrap_or(0).saturating_add(*tokens);
+                cards_with_local_logs.insert(cid.clone());
             }
-            let resolved = resolve_daily_anchor(
-                row.anchor.as_ref(),
-                &entry.home_hash,
-                &card_metas,
-                &clusters,
-                &cluster_attr,
-                &home_owner,
-                &mixed_homes,
-            );
-            match resolved {
-                DailyResolve::Card(mi) => {
-                    let cid = &card_metas[mi].canonical_id;
-                    *today_tokens.entry(cid.clone()).or_default() =
-                        today_tokens.get(cid).copied().unwrap_or(0).saturating_add(row.tokens);
-                    cards_with_local_logs.insert(cid.clone());
+            DailyResolve::Ambiguous(mis) => {
+                for mi in mis {
+                    ambiguous_today.insert(card_metas[mi].canonical_id.clone());
                 }
-                DailyResolve::Ambiguous(mis) => {
-                    for mi in mis {
-                        ambiguous_today.insert(card_metas[mi].canonical_id.clone());
-                    }
-                }
-                DailyResolve::Unresolved => {}
             }
+            DailyResolve::Unresolved => {}
         }
     }
 
@@ -892,27 +1140,52 @@ fn resolve_daily_anchor(
             return DailyResolve::Ambiguous(p1);
         }
 
-        // Next check already-resolved clusters matching this anchor.
+        // Next check already-resolved clusters matching this anchor (preserving colliding indices & home conflicts).
         let mut cluster_hits: Vec<usize> = Vec::new();
+        let mut ambig_cards: Vec<usize> = Vec::new();
         let mut hit_ambig = false;
+        let mut hit_home_conflict = false;
         for (ci, cl) in clusters.iter().enumerate() {
             if cl.window_secs == anc.window_secs
                 && (cl.resets_at_epoch - anc.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
                 && plans_compatible(cl.plan.as_deref(), anc.plan.as_deref())
             {
-                match cluster_attr[ci].0 {
+                match &cluster_attr[ci].0 {
                     Attribution::Card(mi) => {
-                        if !cluster_hits.contains(&mi) {
-                            cluster_hits.push(mi);
+                        if !cluster_hits.contains(mi) {
+                            cluster_hits.push(*mi);
                         }
                     }
-                    Attribution::Ambiguous => hit_ambig = true,
+                    Attribution::Ambiguous(mis) => {
+                        hit_ambig = true;
+                        for &mi in mis {
+                            if !ambig_cards.contains(&mi) {
+                                ambig_cards.push(mi);
+                            }
+                        }
+                    }
+                    Attribution::HomeConflict(mis) => {
+                        hit_home_conflict = true;
+                        for &mi in mis {
+                            if !ambig_cards.contains(&mi) {
+                                ambig_cards.push(mi);
+                            }
+                        }
+                    }
                     Attribution::Unresolved => {}
                 }
             }
         }
-        if hit_ambig || cluster_hits.len() >= 2 {
-            return DailyResolve::Ambiguous(cluster_hits);
+        if hit_ambig || hit_home_conflict || cluster_hits.len() >= 2 {
+            for mi in cluster_hits {
+                if !ambig_cards.contains(&mi) {
+                    ambig_cards.push(mi);
+                }
+            }
+            if !ambig_cards.is_empty() {
+                return DailyResolve::Ambiguous(ambig_cards);
+            }
+            return DailyResolve::Unresolved;
         }
         if cluster_hits.len() == 1 {
             return DailyResolve::Card(cluster_hits[0]);
@@ -1028,20 +1301,26 @@ fn window_label_from_secs(secs: i64) -> String {
     }
 }
 
-fn load_calibration_cache(path: &Path) -> CalibrationCacheDoc {
+fn load_calibration_cache(path: &Path) -> (CalibrationCacheDoc, bool) {
     let Ok(file) = File::open(path) else {
-        return CalibrationCacheDoc {
-            schema_version: CALIBRATION_CACHE_SCHEMA,
-            files: BTreeMap::new(),
-        };
+        return (
+            CalibrationCacheDoc {
+                schema_version: CALIBRATION_CACHE_SCHEMA,
+                files: BTreeMap::new(),
+            },
+            true,
+        );
     };
     let reader = BufReader::with_capacity(64 * 1024, file);
     match serde_json::from_reader::<_, CalibrationCacheDoc>(reader) {
-        Ok(doc) if doc.schema_version == CALIBRATION_CACHE_SCHEMA => doc,
-        _ => CalibrationCacheDoc {
-            schema_version: CALIBRATION_CACHE_SCHEMA,
-            files: BTreeMap::new(),
-        },
+        Ok(doc) if doc.schema_version == CALIBRATION_CACHE_SCHEMA => (doc, false),
+        _ => (
+            CalibrationCacheDoc {
+                schema_version: CALIBRATION_CACHE_SCHEMA,
+                files: BTreeMap::new(),
+            },
+            true,
+        ),
     }
 }
 
@@ -1069,14 +1348,8 @@ fn parse_rl_window(node: Option<&Value>) -> Option<(i64, i64, u8)> {
     if secs <= 0 {
         return None;
     }
-    let resets_at = obj
-        .get("resets_at")
-        .or_else(|| obj.get("reset_at"))
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_f64().map(|f| f.round() as i64))
-                .or_else(|| parse_ts(Some(v)).map(|dt| dt.timestamp()))
-        })?;
+    let resets_at = parse_ts(obj.get("resets_at").or_else(|| obj.get("reset_at")))
+        .map(|dt| dt.timestamp())?;
     if resets_at <= 0 {
         return None;
     }
@@ -1089,6 +1362,7 @@ fn parse_rl_window(node: Option<&Value>) -> Option<(i64, i64, u8)> {
     Some((secs, resets_at, pct))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_codex_calibration_file(
     path: &Path,
     length: i64,
@@ -1096,6 +1370,9 @@ fn scan_codex_calibration_file(
     home_hash: String,
     previous: Option<&CalibrationFileEntry>,
     session_paths: &HashMap<String, (&Path, u64)>,
+    extended_sessions: &mut Option<HashMap<String, (PathBuf, u64)>>,
+    homes: &[PathBuf],
+    now: DateTime<Utc>,
     event_cutoff: DateTime<Utc>,
 ) -> Option<CalibrationFileEntry> {
     let mut file = File::open(path).ok()?;
@@ -1121,7 +1398,7 @@ fn scan_codex_calibration_file(
     }
     let prior = prior.filter(|_| start != 0);
     file.seek(SeekFrom::Start(start as u64)).ok()?;
-    let reader = BufReader::with_capacity(64 * 1024, file.take((length - start) as u64));
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take((length - start) as u64));
 
     let fork_meta = if prior.is_none() {
         read_codex_fork_meta(path)
@@ -1129,12 +1406,38 @@ fn scan_codex_calibration_file(
         None
     };
     let parent_inherited = fork_meta.as_ref().and_then(|(parent_id, forked_at)| {
-        let (parent_path, _) = session_paths.get(&parent_id.to_ascii_lowercase())?;
-        forked_at.and_then(|ts| read_parent_baseline_at(parent_path, ts))
+        let pid_l = parent_id.to_ascii_lowercase();
+        let ts = (*forked_at)?;
+        if let Some(&(parent_path, _)) = session_paths.get(&pid_l) {
+            return read_parent_baseline_at(parent_path, ts);
+        }
+        // Lazy 90-day fallback parent lookup matching `ledger.rs` so forks of >21d parents never drop.
+        let ext = extended_sessions.get_or_insert_with(|| {
+            let mut map: HashMap<String, (PathBuf, u64)> = HashMap::new();
+            let ext_cut = now - Duration::days(FORK_PARENT_FALLBACK_WINDOW_DAYS);
+            for home in homes {
+                for folder in ["sessions", "archived_sessions"] {
+                    collect_recent_jsonl(&home.join(folder), ext_cut, None, 4, &mut |p, _, len| {
+                        if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
+                            if let Some(sid) = session_id_from_filename(&name) {
+                                let sid_l = sid.to_ascii_lowercase();
+                                if map.get(&sid_l).is_none_or(|(_, pl)| len > *pl) {
+                                    map.insert(sid_l, (p, len));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            map
+        });
+        let (parent_path, _) = ext.get(&pid_l)?;
+        read_parent_baseline_at(parent_path, ts)
     });
 
     let is_fork = prior.map_or(fork_meta.is_some(), |p| p.is_fork);
     let mut fork_replay_cleared = prior.map_or(!is_fork, |p| p.fork_replay_cleared);
+    let mut inter_agent_cleared = prior.map_or(!is_fork, |p| p.inter_agent_cleared);
     let mut has_data = prior.map_or(parent_inherited.is_some(), |p| p.has_data);
     let mut saw_token_event = prior.map_or(false, |p| p.saw_token_event);
     let mut last_total = prior.map_or(parent_inherited.map(|x| x.0).unwrap_or(0), |p| p.last_total);
@@ -1152,8 +1455,19 @@ fn scan_codex_calibration_file(
     let mut replay: Option<(i64, i64, i64, i64)> = None;
     let mut fallback_records: HashMap<String, (DateTime<Utc>, i64)> = HashMap::new();
 
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line.ok()?;
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut idx = 0usize;
+    loop {
+        raw_buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut raw_buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw_buf);
+        let line_idx = idx;
+        idx += 1;
         if !line.contains("\"token_count\"")
             && !line.contains("\"turn_context\"")
             && !line.contains("\"token_usage_record\"")
@@ -1167,7 +1481,7 @@ fn scan_codex_calibration_file(
         let rtype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if rtype == "inter_agent_communication_metadata" {
             fallback_records.clear();
-            if is_fork && !fork_replay_cleared {
+            if is_fork && !inter_agent_cleared {
                 if let Some((all, input, cached, cw)) = replay {
                     last_total = all;
                     last_input = input;
@@ -1177,6 +1491,7 @@ fn scan_codex_calibration_file(
                 }
                 daily_rows.clear();
                 window_cycles.clear();
+                inter_agent_cleared = true;
                 fork_replay_cleared = true;
             }
             continue;
@@ -1189,7 +1504,7 @@ fn scan_codex_calibration_file(
                     .and_then(|x| x.as_str())
                     .filter(|s| !s.is_empty())
                     .map(|s| format!("r:{s}"))
-                    .unwrap_or_else(|| format!("line:{idx}"));
+                    .unwrap_or_else(|| format!("line:{line_idx}"));
                 let inp = json_i64(usage, "input_tokens").unwrap_or(0).max(0);
                 let out = json_i64(usage, "output_tokens").unwrap_or(0).max(0);
                 let tot = inp.saturating_add(out);
@@ -1235,7 +1550,7 @@ fn scan_codex_calibration_file(
         let last = info.get("last_token_usage");
         let last_turn_in = last.and_then(|l| json_i64(l, "input_tokens")).unwrap_or(0);
 
-        if !fork_replay_cleared {
+        if !inter_agent_cleared {
             replay = Some((t_all, t_in, t_cached, t_cw));
         }
         if let Some((p_all, _, _, _)) = parent_inherited.filter(|_| !fork_replay_cleared) {
@@ -1247,6 +1562,9 @@ fn scan_codex_calibration_file(
                 last_cw = last_cw.max(t_cw);
                 continue;
             }
+            // Past parent baseline: ordinary user fork can safely resume incrementally on future appends,
+            // while subagent forks still retain `inter_agent_cleared == false` until their handoff marker.
+            fork_replay_cleared = true;
         }
 
         let delta_all = if has_data && t_all >= last_total {
@@ -1378,7 +1696,28 @@ fn scan_codex_calibration_file(
     }
 
     if is_fork && !fork_replay_cleared && parent_inherited.is_none() {
-        return None;
+        // Cache sentinel `(length, ticks)` with zero rows so unresolvable orphan forks are not
+        // re-scanned from byte 0 on every 30s tick while unchanged (`has_data = false` rescans on append).
+        return Some(CalibrationFileEntry {
+            length,
+            last_write_utc_ticks: ticks,
+            home_hash,
+            scanned_length: length,
+            is_fork: true,
+            fork_replay_cleared: false,
+            inter_agent_cleared: false,
+            has_data: false,
+            saw_token_event: false,
+            last_total: 0,
+            last_input: 0,
+            last_cached: 0,
+            last_cw: 0,
+            current_model: None,
+            current_tier: String::new(),
+            last_main_anchor: None,
+            daily_rows: Vec::new(),
+            window_cycles: Vec::new(),
+        });
     }
 
     if !saw_token_event && !is_fork {
@@ -1398,6 +1737,7 @@ fn scan_codex_calibration_file(
         scanned_length: length,
         is_fork,
         fork_replay_cleared,
+        inter_agent_cleared,
         has_data,
         saw_token_event,
         last_total,
@@ -2012,6 +2352,506 @@ mod tests {
         assert_eq!(est.local_coverage_percent, Some(40));
         // MUST NOT archive partial multi-device cycle into calibrated history!
         assert_eq!(est.calibrated_cycles, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn late_multi_device_purges_archived_sample_and_blocks_post_rollover_archiving() {
+        let root = std::env::temp_dir().join(format!("zgs-qcal-md-roll-{}", uuid::Uuid::new_v4().simple()));
+        let home = root.join("codex-home");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let paths = test_paths(&root, home.clone());
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        fs::write(
+            home.join("auth.json"),
+            r#"{"tokens":{"access_token":"tok","account_id":"acct-md-roll"}}"#,
+        )
+        .unwrap();
+        let sel = codex_account_selector("acct-md-roll");
+        let now = Utc::now();
+        let reset = now + Duration::days(5);
+
+        // Local JSONL has 16 closed ticks at 20M/1% (undercounted multi-device local log).
+        let mut lines = vec![serde_json::json!({
+            "timestamp": (now - Duration::hours(2)).to_rfc3339(),
+            "type": "turn_context",
+            "payload": { "model": "gpt-5.4", "service_tier": "standard" }
+        })
+        .to_string()];
+        let mut cum = 0i64;
+        for pct in 0..=16 {
+            cum += 20_000_000;
+            lines.push(serde_json::json!({
+                "timestamp": (now - Duration::minutes(30) + Duration::seconds(pct as i64)).to_rfc3339(),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "total_tokens": cum,
+                            "input_tokens": cum * 9 / 10,
+                            "cached_input_tokens": cum * 8 / 10
+                        },
+                        "last_token_usage": { "input_tokens": 100_000 }
+                    },
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "pro",
+                        "primary": { "used_percent": pct as f64, "window_minutes": 10080, "resets_at": reset.timestamp() }
+                    }
+                }
+            })
+            .to_string());
+        }
+        fs::write(sessions.join("rollout-md-roll.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        // Phase 1: `/profiles/me` hasn't accumulated 15% span yet -> cycle gets prematurely archived.
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        let mut cards = vec![mk_card(&sel, reset, "pro")];
+        assert!(refresh_and_apply(&paths, &mut cards, &mut tracker, &Map::new(), now));
+        let est1 = tracker
+            .estimate_for(&sel, Some(&sel), "7d", 604_800, Some(reset))
+            .unwrap();
+        assert_eq!(est1.calibrated_cycles, 1);
+
+        // Phase 2: `/profiles/me` catches up (10% -> 30%, +1.0B = 50M/1% vs local 20M/1% = 40% local).
+        // MUST flag `multi_device_partial` AND purge the prematurely archived sample!
+        let mut p0 = mk_card(&sel, reset, "pro");
+        p0.windows[0].used_percent = Some(10.0);
+        p0.account_lifetime_tokens = Some(100_000_000_000);
+        p0.captured_at = Some(now - Duration::minutes(20));
+        let mut p1 = mk_card(&sel, reset, "pro");
+        p1.windows[0].used_percent = Some(30.0);
+        p1.account_lifetime_tokens = Some(101_000_000_000);
+        p1.captured_at = Some(now);
+        assert!(tracker.observe_cards(&[p0], now));
+        assert!(tracker.observe_cards(&[p1.clone()], now));
+        let mut cards2 = vec![p1];
+        assert!(refresh_and_apply(&paths, &mut cards2, &mut tracker, &Map::new(), now));
+        let est2 = tracker
+            .estimate_for(&sel, Some(&sel), "7d", 604_800, Some(reset))
+            .unwrap();
+        assert!(est2.multi_device_partial);
+        assert_eq!(est2.local_coverage_percent, Some(40));
+        assert_eq!(est2.calibrated_cycles, 0);
+
+        // Phase 2b: Same blacklisted cycle reaches 96% used (`profile_rate_for` returns `None`).
+        // `local_coverage_percent` MUST stay `Some(40)` rather than dropping to `None`!
+        let mut p2 = mk_card(&sel, reset, "pro");
+        p2.windows[0].used_percent = Some(96.0);
+        p2.account_lifetime_tokens = Some(104_300_000_000);
+        p2.captured_at = Some(now + Duration::minutes(2));
+        assert!(tracker.observe_cards(&[p2.clone()], now + Duration::minutes(2)));
+        let mut cards2b = vec![p2];
+        let _ = refresh_and_apply(&paths, &mut cards2b, &mut tracker, &Map::new(), now + Duration::minutes(2));
+        let est2b = tracker
+            .estimate_for(&sel, Some(&sel), "7d", 604_800, Some(reset))
+            .unwrap();
+        assert!(est2b.multi_device_partial);
+        assert_eq!(est2b.local_coverage_percent, Some(40));
+        assert_eq!(est2b.calibrated_cycles, 0);
+
+        // Phase 3: Cycle resets (`is_current == false` for old cycle!). Old rejected cycle MUST NOT
+        // sneak back into `samples` from the 21-day cache after rollover!
+        let next_reset = reset + Duration::days(7);
+        let mut cards3 = vec![mk_card(&sel, next_reset, "pro")];
+        let _ = refresh_and_apply(&paths, &mut cards3, &mut tracker, &Map::new(), now + Duration::minutes(5));
+        assert!(
+            tracker
+                .estimate_for(&sel, Some(&sel), "7d", 604_800, Some(next_reset))
+                .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pass2_ambiguity_switched_home_and_ordinary_fork_past_21d_parent() {
+        let root = std::env::temp_dir().join(format!("zgs-qcal-edge-{}", uuid::Uuid::new_v4().simple()));
+        let home_a = root.join("home-a");
+        let home_b = root.join("home-b");
+        fs::create_dir_all(home_a.join("sessions")).unwrap();
+        fs::create_dir_all(home_b.join("sessions")).unwrap();
+        let bridge_dir = root.join("bridge");
+        fs::create_dir_all(&bridge_dir).unwrap();
+        let bridge_file = bridge_dir.join("instances.json");
+        fs::write(
+            &bridge_file,
+            serde_json::json!({ "instances": [{ "codexHome": home_b.to_string_lossy() }] }).to_string(),
+        )
+        .unwrap();
+        let paths = AppPaths {
+            data_dir: root.join("data"),
+            isolated_data_root: true,
+            cockpit_dir: root.join("cockpit"),
+            codex_home: home_a.clone(),
+            agy_dir: root.join("agy"),
+            claude_dir: root.join("claude"),
+            grok_dir: root.join("grok"),
+            bridge_registry: bridge_file,
+        };
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        fs::write(home_a.join("auth.json"), r#"{"tokens":{"access_token":"t1","account_id":"acct-p2a"}}"#).unwrap();
+        fs::write(home_b.join("auth.json"), r#"{"tokens":{"access_token":"t2","account_id":"acct-p2b"}}"#).unwrap();
+        let sel_a = codex_account_selector("acct-p2a");
+        let sel_b = codex_account_selector("acct-p2b");
+
+        let now = Utc::now();
+        let today_noon = now
+            .with_timezone(&Local)
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let shared_hist_reset = now + Duration::days(3);
+        let reset_a_cur = now + Duration::days(6);
+        let reset_b_cur = now + Duration::days(6) + Duration::hours(5);
+
+        // Both accounts share `shared_hist_reset` in their known historical resets (Pass-2 collision!).
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        let _ = tracker.record_known_resets_from_cards(&[
+            mk_card(&sel_a, shared_hist_reset, "pro"),
+            mk_card(&sel_b, shared_hist_reset + Duration::seconds(20), "pro"),
+        ]);
+
+        // Rollout in home_a emits today's tokens under the ambiguous Pass-2 reset (using ms epoch!).
+        let ambig_line = serde_json::json!({
+            "timestamp": today_noon.to_rfc3339(),
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": { "total_tokens": 300_000_000, "input_tokens": 270_000_000, "cached_input_tokens": 200_000_000 },
+                    "last_token_usage": { "input_tokens": 100_000 }
+                },
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "plan_type": "pro",
+                    "primary": { "used_percent": 10.0, "window_minutes": 10080, "resets_at": shared_hist_reset.timestamp_millis() }
+                }
+            }
+        })
+        .to_string();
+        fs::write(home_a.join("sessions").join("rollout-ambig-p2.jsonl"), ambig_line + "\n").unwrap();
+
+        let mut cards = vec![
+            mk_card(&sel_a, reset_a_cur, "pro"),
+            mk_card(&sel_b, reset_b_cur, "pro"),
+        ];
+        assert!(refresh_and_apply(&paths, &mut cards, &mut tracker, &Map::new(), now));
+        // BOTH colliding accounts MUST get `None` (NOT false `Some(0)` or misattributed tokens!).
+        assert_eq!(cards[0].account_today_tokens, None);
+        assert_eq!(cards[1].account_today_tokens, None);
+
+        // Ordinary user fork whose parent is 25 days old (>21d calibration window, <90d fallback)
+        // AND contains an invalid UTF-8 line in the child rollout.
+        let parent_uuid = "11111111-2222-4333-8444-555555555555";
+        let parent_path = home_b
+            .join("archived_sessions")
+            .join(format!("rollout-2026-12-01T00-00-00-{parent_uuid}.jsonl"));
+        fs::create_dir_all(parent_path.parent().unwrap()).unwrap();
+        let parent_ts = now - Duration::days(25);
+        let parent_line = serde_json::json!({
+            "timestamp": parent_ts.to_rfc3339(),
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": { "total_tokens": 1_000_000_000, "input_tokens": 900_000_000, "cached_input_tokens": 800_000_000 },
+                    "last_token_usage": { "input_tokens": 100_000 }
+                }
+            }
+        })
+        .to_string();
+        fs::write(&parent_path, parent_line + "\n").unwrap();
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 86_400);
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .open(&parent_path)
+            .unwrap()
+            .set_modified(old_mtime);
+
+        // Clean home_a so we isolate fork test on home_b cleanly.
+        let _ = fs::remove_file(home_a.join("sessions").join("rollout-ambig-p2.jsonl"));
+        let child_path = home_b.join("sessions").join("rollout-fork-child.jsonl");
+        let meta_line = serde_json::json!({
+            "timestamp": (today_noon - Duration::minutes(10)).to_rfc3339(),
+            "type": "session_meta",
+            "payload": { "forked_from_id": parent_uuid }
+        })
+        .to_string();
+        let post_fork_line = serde_json::json!({
+            "timestamp": today_noon.to_rfc3339(),
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": { "total_tokens": 1_250_000_000, "input_tokens": 1_100_000_000, "cached_input_tokens": 950_000_000 },
+                    "last_token_usage": { "input_tokens": 100_000 }
+                },
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "plan_type": "pro",
+                    "primary": { "used_percent": 8.0, "window_minutes": 10080, "resets_at": reset_b_cur.timestamp() }
+                }
+            }
+        })
+        .to_string();
+        let mut child_bytes = Vec::new();
+        child_bytes.extend_from_slice(meta_line.as_bytes());
+        child_bytes.push(b'\n');
+        child_bytes.extend_from_slice(b"{\"garbage\": \"\xff\xfe\"}\n"); // invalid UTF-8 line!
+        child_bytes.extend_from_slice(post_fork_line.as_bytes());
+        child_bytes.push(b'\n');
+        fs::write(&child_path, &child_bytes).unwrap();
+
+        let mut cards_fork = vec![
+            mk_card(&sel_a, reset_a_cur, "pro"),
+            mk_card(&sel_b, reset_b_cur, "pro"),
+        ];
+        let _ = refresh_and_apply(&paths, &mut cards_fork, &mut tracker, &Map::new(), now);
+        // Delta above 1.0B parent baseline = 250M today on account B (survived 25d parent + invalid UTF-8!).
+        assert_eq!(cards_fork[1].account_today_tokens, Some(250_000_000));
+
+        // Subsequent append resumes incrementally even without `inter_agent_communication_metadata`!
+        let append_line = serde_json::json!({
+            "timestamp": (today_noon + Duration::minutes(1)).to_rfc3339(),
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": { "total_tokens": 1_300_000_000, "input_tokens": 1_140_000_000, "cached_input_tokens": 980_000_000 },
+                    "last_token_usage": { "input_tokens": 100_000 }
+                },
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "plan_type": "pro",
+                    "primary": { "used_percent": 9.0, "window_minutes": 10080, "resets_at": reset_b_cur.timestamp() }
+                }
+            }
+        })
+        .to_string();
+        child_bytes.extend_from_slice(append_line.as_bytes());
+        child_bytes.push(b'\n');
+        fs::write(&child_path, &child_bytes).unwrap();
+        let _ = refresh_and_apply(&paths, &mut cards_fork, &mut tracker, &Map::new(), now);
+        assert_eq!(cards_fork[1].account_today_tokens, Some(300_000_000));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prod_v2_to_v3_flushes_immediately_home_conflict_and_subagent_inter_agent_clear() {
+        let root = std::env::temp_dir().join(format!("zgs-qcal-r1-{}", uuid::Uuid::new_v4().simple()));
+        let home_a = root.join("home-a");
+        let home_b = root.join("home-b");
+        let home_m = root.join("home-m");
+        fs::create_dir_all(home_a.join("sessions")).unwrap();
+        fs::create_dir_all(home_b.join("sessions")).unwrap();
+        fs::create_dir_all(home_m.join("sessions")).unwrap();
+        let bridge_dir = root.join("bridge");
+        fs::create_dir_all(&bridge_dir).unwrap();
+        let bridge_file = bridge_dir.join("instances.json");
+        fs::write(
+            &bridge_file,
+            serde_json::json!({
+                "instances": [
+                    { "codexHome": home_b.to_string_lossy() },
+                    { "codexHome": home_m.to_string_lossy() }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut paths = test_paths(&root, home_a.clone());
+        paths.bridge_registry = bridge_file;
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        fs::write(home_a.join("auth.json"), r#"{"tokens":{"access_token":"t","account_id":"acct-hc-a"}}"#).unwrap();
+        fs::write(home_b.join("auth.json"), r#"{"tokens":{"access_token":"t","account_id":"acct-hc-b"}}"#).unwrap();
+        fs::write(home_m.join("auth.json"), r#"{"tokens":{"access_token":"t","account_id":"acct-hc-c"}}"#).unwrap();
+        let sel_a = codex_account_selector("acct-hc-a");
+        let sel_b = codex_account_selector("acct-hc-b");
+        let sel_c = codex_account_selector("acct-hc-c");
+
+        let now = Utc::now();
+        let today_noon = Local::now()
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .unwrap()
+            .with_timezone(&Utc);
+        let reset_shared = now - Duration::days(2);
+        let reset_a_cur = now + Duration::days(4);
+        let reset_b_cur = now + Duration::days(5);
+        let reset_c_cur = now + Duration::days(6);
+
+        let write_rollout = |dir: &Path, name: &str, reset_ts: i64, tok: i64| {
+            let line = serde_json::json!({
+                "timestamp": today_noon.to_rfc3339(),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": { "total_tokens": tok, "input_tokens": tok * 9 / 10, "cached_input_tokens": tok * 8 / 10 },
+                        "last_token_usage": { "input_tokens": 100_000 }
+                    },
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "pro",
+                        "primary": { "used_percent": 5.0, "window_minutes": 10080, "resets_at": reset_ts }
+                    }
+                }
+            })
+            .to_string();
+            fs::write(dir.join("sessions").join(name), line + "\n").unwrap();
+        };
+
+        // Case A (R1-I5): Two non-mixed homes (H_A, H_B) share an unrecorded colliding reset `reset_shared`.
+        // MUST emit `account_today_tokens == None` for BOTH accounts (NEVER false `Some(0)`!).
+        write_rollout(&home_a, "rollout-shared-a.jsonl", reset_shared.timestamp(), 200_000_000);
+        write_rollout(&home_b, "rollout-shared-b.jsonl", reset_shared.timestamp(), 150_000_000);
+
+        // R1-I4: Production mode (`isolated_data_root = false`) with existing schema v2 cache on disk
+        // MUST immediately flush schema v3 on the very first `collect_calibration_snapshot`!
+        let cache_path = paths.codex_quota_calibration_cache_path();
+        fs::write(&cache_path, r#"{"schemaVersion":2,"files":{}}"#).unwrap();
+        paths.isolated_data_root = false;
+        let snap = collect_calibration_snapshot(&paths, now);
+        let written: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert_eq!(written["schemaVersion"], CALIBRATION_CACHE_SCHEMA);
+        assert_eq!(written["files"].as_object().unwrap().len(), 2);
+
+        // Second tick within 300s after adding a file stays throttled in memory (no immediate disk rewrite).
+        let written_before = fs::read_to_string(&cache_path).unwrap();
+        write_rollout(&home_m, "rollout-mixed-c.jsonl", reset_c_cur.timestamp(), 50_000_000);
+        let _ = collect_calibration_snapshot(&paths, now + Duration::seconds(30));
+        assert_eq!(fs::read_to_string(&cache_path).unwrap(), written_before);
+        paths.isolated_data_root = true;
+
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        let mut cards = vec![
+            mk_card(&sel_a, reset_a_cur, "pro"),
+            mk_card(&sel_b, reset_b_cur, "pro"),
+            mk_card(&sel_c, reset_c_cur, "pro"),
+        ];
+        let _ = apply_calibration_snapshot(&snap, &mut cards, &mut tracker, &Map::new(), now);
+        assert_eq!(cards[0].account_today_tokens, None, "HomeConflict A must not stamp Some(0)");
+        assert_eq!(cards[1].account_today_tokens, None, "HomeConflict B must not stamp Some(0)");
+
+        // Case B (R1-I5): Cluster `reset_mixed_conflict` appears in non-mixed `home_a` AND mixed `home_m`
+        // (which saw B and C, never A). Pass 2b rejects it and `resolve_daily_anchor` MUST NOT fall through to P3!
+        let _ = fs::remove_file(home_a.join("sessions").join("rollout-shared-a.jsonl"));
+        let _ = fs::remove_file(home_b.join("sessions").join("rollout-shared-b.jsonl"));
+        let reset_mixed_conflict = now - Duration::days(3);
+        write_rollout(&home_m, "rollout-m-b.jsonl", reset_b_cur.timestamp(), 10_000_000);
+        write_rollout(&home_m, "rollout-m-c.jsonl", reset_c_cur.timestamp(), 10_000_000);
+        write_rollout(&home_m, "rollout-m-conf.jsonl", reset_mixed_conflict.timestamp(), 30_000_000);
+        write_rollout(&home_a, "rollout-a-conf.jsonl", reset_mixed_conflict.timestamp(), 90_000_000);
+        let mut cards_b = vec![
+            mk_card(&sel_a, reset_a_cur, "pro"),
+            mk_card(&sel_b, reset_b_cur, "pro"),
+            mk_card(&sel_c, reset_c_cur, "pro"),
+        ];
+        let _ = refresh_and_apply(&paths, &mut cards_b, &mut tracker, &Map::new(), now);
+        assert_eq!(cards_b[0].account_today_tokens, None, "mixed-home conflict must not bypass via P3");
+
+        // Case C (R1-M1): Subagent fork where a pre-marker replayed parent event has `t_all > p_all`
+        // MUST still clear pre-marker rows on `inter_agent_communication_metadata`!
+        let _ = fs::remove_file(home_a.join("sessions").join("rollout-a-conf.jsonl"));
+        let parent_uuid = "22222222-3333-4444-8888-555555555555";
+        let parent_ts = today_noon - Duration::hours(1);
+        let parent_path = home_a
+            .join("sessions")
+            .join(format!("rollout-2026-12-27T11-00-00-{parent_uuid}.jsonl"));
+        let parent_line = serde_json::json!({
+            "timestamp": parent_ts.to_rfc3339(),
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": { "total_tokens": 80_000_000, "input_tokens": 70_000_000, "cached_input_tokens": 60_000_000 },
+                    "last_token_usage": { "input_tokens": 100_000 }
+                },
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "plan_type": "pro",
+                    "primary": { "used_percent": 4.0, "window_minutes": 10080, "resets_at": reset_a_cur.timestamp() }
+                }
+            }
+        })
+        .to_string();
+        fs::write(&parent_path, parent_line + "\n").unwrap();
+
+        let child_lines = [
+            serde_json::json!({
+                "timestamp": (parent_ts + Duration::seconds(5)).to_rfc3339(),
+                "type": "session_meta",
+                "payload": { "forked_from_id": parent_uuid }
+            })
+            .to_string(),
+            // Replayed parent event above `p_all` (80M -> 100M) BEFORE inter-agent handoff marker!
+            serde_json::json!({
+                "timestamp": (today_noon - Duration::minutes(2)).to_rfc3339(),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": { "total_tokens": 100_000_000, "input_tokens": 88_000_000, "cached_input_tokens": 76_000_000 },
+                        "last_token_usage": { "input_tokens": 100_000 }
+                    },
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "pro",
+                        "primary": { "used_percent": 5.0, "window_minutes": 10080, "resets_at": reset_a_cur.timestamp() }
+                    }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": (today_noon - Duration::minutes(1)).to_rfc3339(),
+                "type": "inter_agent_communication_metadata",
+                "payload": {}
+            })
+            .to_string(),
+            // Actual child turn (+10M only!)
+            serde_json::json!({
+                "timestamp": today_noon.to_rfc3339(),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": { "total_tokens": 110_000_000, "input_tokens": 96_000_000, "cached_input_tokens": 84_000_000 },
+                        "last_token_usage": { "input_tokens": 100_000 }
+                    },
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "pro",
+                        "primary": { "used_percent": 6.0, "window_minutes": 10080, "resets_at": reset_a_cur.timestamp() }
+                    }
+                }
+            })
+            .to_string(),
+        ];
+        fs::write(
+            home_a.join("sessions").join("rollout-subagent-child.jsonl"),
+            child_lines.join("\n") + "\n",
+        )
+        .unwrap();
+
+        let mut cards_c = vec![mk_card(&sel_a, reset_a_cur, "pro")];
+        let _ = refresh_and_apply(&paths, &mut cards_c, &mut tracker, &Map::new(), now);
+        // Parent (80M) + child post-marker turn (10M) = 90M (pre-marker 20M replay was cleared!).
+        assert_eq!(cards_c[0].account_today_tokens, Some(90_000_000));
 
         let _ = fs::remove_dir_all(&root);
     }
