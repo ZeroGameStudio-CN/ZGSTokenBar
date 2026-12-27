@@ -24,7 +24,11 @@ struct CliOpts {
 }
 
 fn parse_global(raw: Vec<String>) -> Result<CliOpts, (String, bool)> {
-    let mut json = false;
+    // Detect `--json` before `--` up front so errors on earlier flags still emit JSON envelopes.
+    let json = raw
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--json");
     let mut profile = "desktop".to_string();
     let mut timeout_secs = 10u64;
     let mut rest = Vec::new();
@@ -35,7 +39,7 @@ fn parse_global(raw: Vec<String>) -> Result<CliOpts, (String, bool)> {
                 rest.extend(raw[i + 1..].iter().cloned());
                 break;
             }
-            "--json" => json = true,
+            "--json" => {}
             "--profile" => {
                 i += 1;
                 let Some(val) = raw.get(i) else {
@@ -1459,6 +1463,12 @@ mod tests {
         );
 
         assert!(parse_global(vec!["--timeout".into(), "0".into()]).is_err());
+        assert_eq!(
+            parse_global(vec!["--timeout".into(), "0".into(), "help".into(), "--json".into()])
+                .err()
+                .map(|(_, as_json)| as_json),
+            Some(true)
+        );
         assert!(parse_global(vec!["--timeout".into(), "121".into()]).is_err());
     }
 
