@@ -534,7 +534,7 @@ fn wheel_precision_and_provider_positions_are_independent() {
 #[test]
 fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_estimates() {
     let now = Utc::now();
-    let today_utc = now.format("%Y-%m-%d").to_string();
+    let today_local = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
     let mut card: QuotaCard = serde_json::from_value(json!({
         "provider": "codex",
         "key": "codex.acct1",
@@ -546,7 +546,8 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
         "accent": "#45bfa3",
         "accountHint": "a***@example.com",
         "accountTodayTokens": 831_150_000_i64,
-        "accountTodayDate": today_utc,
+        "accountTodayDate": today_local,
+        "accountTodaySource": "local-jsonl",
         "accountLifetimeTokens": 240_800_000_000_i64,
         "capturedAt": now,
         "windows": [{
@@ -556,14 +557,23 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
             "durationSeconds": 604800,
             "unlimited": false,
             "tokenEstimate": {
-                "observedTokens": 5_000_000_000_i64,
-                "observedSpanPercent": 50.0,
-                "coversCycleStart": false,
-                "currentCapacityTokens": 10_000_000_000_i64,
-                "averageCapacityTokens": 9_000_000_000_i64,
-                "maxCapacityTokens": 12_000_000_000_i64,
+                "observedTokens": 855_000_000_i64,
+                "observedSpanPercent": 15.0,
+                "coversCycleStart": true,
+                "currentCapacityTokens": 5_700_000_000_i64,
+                "currentCapacityUsd": 11_000.0,
+                "averageCapacityTokens": 43_470_000_000_i64,
+                "medianCapacityTokens": 3_840_000_000_i64,
+                "medianCapacityUsd": 7_596.0,
+                "maxCapacityTokens": 43_470_000_000_i64,
                 "completedCycles": 7,
-                "source": "profile-lifetime"
+                "calibratedCycles": 3,
+                "capacityTokensMin": 5_343_750_000_i64,
+                "capacityTokensMax": 6_107_142_857_i64,
+                "capacityUsdMin": 10_312.5,
+                "capacityUsdMax": 11_785.71,
+                "preliminary": false,
+                "source": "jsonl-closed-bucket"
             }
         }]
     }))
@@ -585,37 +595,35 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
         }))
         .unwrap()],
     );
-    tokens.periods.insert(
-        "week".into(),
-        vec![serde_json::from_value(json!({
-            "providerId": "codex",
-            "displayName": "Codex",
-            "tokens": 10_000_000_000_i64,
-            "sharePercent": 100.0,
-            "inputTokens": 9_900_000_000_i64,
-            "cacheReadTokens": 9_700_000_000_i64,
-            "cacheWriteTokens": 0,
-            "cacheHitPercent": 98.0,
-            "usdEstimate": 6000.0,
-            "unpricedTokens": 0
-        }))
-        .unwrap()],
-    );
 
     let ui = PreviewState::default();
     let frame_zh = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
     assert!(frame_zh.contains_label("本账号今日"));
     assert!(frame_zh.contains_label(&format!("{} tok", fmt_tokens_short(831_150_000))));
-    assert!(frame_zh.contains_label("满额 ≈10.00B"));
-    assert!(frame_zh.contains_label("≈$6000 · 样本50%"));
+    assert!(frame_zh.contains_label("满额 ≈5.70B"));
+    assert!(frame_zh.contains_label("≈$11.0K · 样本15%"));
 
-    // Historical fallback when current cycle has < 1% sample.
+    // Preliminary 5% closed-bucket estimate renders clearly as 初估.
+    let mut prelim_card = card.clone();
+    {
+        let est = prelim_card.windows[0].token_estimate.as_mut().unwrap();
+        est.observed_span_percent = 5.0;
+        est.current_capacity_tokens = Some(4_120_000_000);
+        est.current_capacity_usd = Some(8_533.0);
+        est.preliminary = true;
+    }
+    let frame_prelim = PreviewCard::quota(&prelim_card, prelim_card.windows.first(), true, &tokens, None, None, &ui, true);
+    assert!(frame_prelim.contains_label("初估 ≈4.12B"));
+    assert!(frame_prelim.contains_label("≈$8533 · 样本5%"));
+
+    // Historical calibrated median fallback (ignores contaminated 43.47B legacy average!).
     card.windows[0].token_estimate.as_mut().unwrap().current_capacity_tokens = None;
-    card.windows[0].token_estimate.as_mut().unwrap().observed_span_percent = 0.0;
-    card.windows[0].token_estimate.as_mut().unwrap().observed_tokens = 0;
+    card.windows[0].token_estimate.as_mut().unwrap().current_capacity_usd = None;
+    card.windows[0].token_estimate.as_mut().unwrap().observed_span_percent = 2.0;
+    card.windows[0].token_estimate.as_mut().unwrap().observed_tokens = 120_000_000;
     let frame_hist = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
-    assert!(frame_hist.contains_label("均满额 ≈9.00B"));
-    assert!(frame_hist.contains_label("≈$5400 · 7轮"));
+    assert!(frame_hist.contains_label("历史满额 ≈3.84B"));
+    assert!(frame_hist.contains_label("≈$7596 · 中位3轮"));
 
     if std::env::var_os("ZGSTOKENBAR_PREVIEW_DIR").is_some() {
         let (w, h) = PreviewRenderer::unified_logical_size();
@@ -640,13 +648,15 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
         renderer.warm(hwnd);
         renderer.present(hwnd, 144, "midnight", &frame_zh);
         check_frame(&renderer, "quota-account-estimate-zh-144");
+        renderer.present(hwnd, 144, "midnight", &frame_prelim);
+        check_frame(&renderer, "quota-account-prelim-zh-144");
         renderer.present(hwnd, 144, "midnight", &frame_hist);
         check_frame(&renderer, "quota-account-history-zh-144");
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
-    // Without accountTodayTokens, falls back cleanly to platform today.
-    card.account_today_tokens = None;
+    // Legacy PT/UTC cached accountTodayTokens without `local-jsonl` source falls back cleanly to platform today.
+    card.account_today_source = None;
     let frame_plat = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
     assert!(frame_plat.contains_label("本平台今日"));
     assert!(frame_plat.contains_label("2.54B tok"));

@@ -133,6 +133,10 @@ impl AppPaths {
         self.data_dir.join("codex-quota-token-history.json")
     }
 
+    pub fn codex_quota_calibration_cache_path(&self) -> PathBuf {
+        self.data_dir.join("codex-quota-calibration-v1.json")
+    }
+
     pub fn network_history_path(&self) -> PathBuf {
         self.data_dir.join("network-traffic-history.json")
     }

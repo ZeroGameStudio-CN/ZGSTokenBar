@@ -55,13 +55,23 @@ test('subscription badges retain reported zeroes, expiry and billing semantics',
   assert.match(badges, /重置卡 0 张/);
   assert.equal(page.window.badges({ provider: 'codex' }).length, 0);
   assert.match(page.window.badges({ benefits: { creditsUnlimited: true } }).join(' '), /不限/);
-  const todayUtc = new Date().toISOString().slice(0, 10);
+  const todayLocal = '2026-12-27';
   assert.match(
-    page.window.badges({ provider: 'codex', accountTodayTokens: 831_150_000, accountTodayDate: todayUtc }, todayUtc).join(' '),
+    page.window.badges({
+      provider: 'codex', accountTodayTokens: 831_150_000, accountTodayDate: todayLocal, accountTodaySource: 'local-jsonl',
+    }, todayLocal).join(' '),
     /本账号今日 831\.15M tok/,
   );
   assert.equal(
-    page.window.badges({ provider: 'codex', accountTodayTokens: 831_150_000, accountTodayDate: '2020-01-01' }, todayUtc).length,
+    page.window.badges({
+      provider: 'codex', accountTodayTokens: 831_150_000, accountTodayDate: todayLocal,
+    }, todayLocal).length,
+    0,
+  );
+  assert.equal(
+    page.window.badges({
+      provider: 'codex', accountTodayTokens: 831_150_000, accountTodayDate: '2020-01-01', accountTodaySource: 'local-jsonl',
+    }, todayLocal).length,
     0,
   );
 });
@@ -117,37 +127,44 @@ test('thirty day weekly and daily activity cover the same dates', () => {
   }
 });
 
-test('quota panel renders per-account today tokens and 100% token and USD estimates', () => {
+test('quota panel renders per-account local-day today tokens and calibrated 100% token and USD estimates', () => {
   const { S, patchQuota, elements } = panelHarness('q-grid', 'q-scroll', 'q-advice', 'q-count');
   S.mountedView = 'quota';
-  const todayUtc = '2026-12-26';
+  const todayLocal = '2026-12-27';
   S.parts.quota = {
-    todayUtcDate: todayUtc,
-    providerUsdPerToken: { codex: 0.0000006 },
+    todayLocalDate: todayLocal,
+    providerUsdPerToken: { codex: 0.0000099 }, // must NOT be multiplied into Codex calibrated estimates!
     cardMeta: { 'codex.a': { dockStatus: 'visible' }, 'codex.b': { dockStatus: 'visible' } },
     quota: {
       cards: [
         {
           key: 'codex.a', provider: 'codex', label: 'Codex · 1', badge: 'pro', accent: '#45bfa3',
-          accountTodayTokens: 831_150_000, accountTodayDate: todayUtc,
+          accountTodayTokens: 831_150_000, accountTodayDate: todayLocal, accountTodaySource: 'local-jsonl',
           windows: [{
-            label: '7d', usedPercent: 50, durationSeconds: 604800,
+            label: '7d', usedPercent: 18, durationSeconds: 604800,
             tokenEstimate: {
-              observedTokens: 5_000_000_000, observedSpanPercent: 50, coversCycleStart: true,
-              currentCapacityTokens: 10_000_000_000, averageCapacityTokens: 9_000_000_000,
-              completedCycles: 7, source: 'profile-lifetime',
+              observedTokens: 855_000_000, observedSpanPercent: 15, coversCycleStart: true,
+              currentCapacityTokens: 5_700_000_000, currentCapacityUsd: 11_000,
+              averageCapacityTokens: 43_470_000_000,
+              medianCapacityTokens: 3_840_000_000, medianCapacityUsd: 7_596,
+              completedCycles: 7, calibratedCycles: 3,
+              capacityTokensMin: 5_340_000_000, capacityTokensMax: 6_110_000_000,
+              preliminary: false, source: 'jsonl-closed-bucket',
             },
           }],
         },
         {
           key: 'codex.b', provider: 'codex', label: 'Codex · 2', badge: 'pro', accent: '#45bfa3',
-          accountTodayTokens: 1_708_840_000, accountTodayDate: todayUtc,
+          accountTodayTokens: 1_708_840_000, accountTodayDate: todayLocal, accountTodaySource: 'local-jsonl',
           windows: [{
-            label: '7d', usedPercent: 100, durationSeconds: 604800,
+            label: '7d', usedPercent: 3, durationSeconds: 604800,
             tokenEstimate: {
-              observedTokens: 0, observedSpanPercent: 0, coversCycleStart: false,
-              currentCapacityTokens: null, averageCapacityTokens: 6_000_000_000,
-              completedCycles: 10, source: 'profile-lifetime',
+              observedTokens: 120_000_000, observedSpanPercent: 2, coversCycleStart: true,
+              currentCapacityTokens: null, currentCapacityUsd: null,
+              averageCapacityTokens: 43_470_000_000,
+              medianCapacityTokens: 3_640_000_000, medianCapacityUsd: 6_879,
+              completedCycles: 10, calibratedCycles: 2,
+              preliminary: false, source: 'jsonl-closed-bucket',
             },
           }],
         },
@@ -158,6 +175,7 @@ test('quota panel renders per-account today tokens and 100% token and USD estima
   const html = elements.get('q-grid').innerHTML;
   assert.match(html, /本账号今日 831\.15M tok/);
   assert.match(html, /本账号今日 1\.71B tok/);
-  assert.match(html, /满额估算 ≈10\.00B · ≈\$6,000/);
-  assert.match(html, /均满额 ≈6\.00B · ≈\$3,600 \(10轮\)/);
+  assert.match(html, /满额估算 ≈5\.70B · ≈\$11\.0K \(5\.34B–6\.11B\)/);
+  assert.match(html, /历史中位 ≈3\.64B · ≈\$6,879 \(2轮\)/);
+  assert.doesNotMatch(html, /43\.47B/);
 });

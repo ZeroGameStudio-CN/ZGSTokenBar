@@ -125,16 +125,20 @@
     if (hrs < 48) return `${hrs}h ${mins % 60}m`;
     return `${Math.floor(hrs / 24)}d ${hrs % 24}h`;
   }
-  function quotaBenefitBadges(card, todayUtcDate = null) {
+  function localDateStr(now = new Date()) {
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  }
+  function quotaBenefitBadges(card, todayLocalDate = null) {
     const badges = [];
     const add = (text, css = '') => badges.push(`<span class="badge ${css}">${esc(text)}</span>`);
     const date = iso => {
       const d = new Date(iso);
       return Number.isFinite(d.getTime()) ? `${d.getFullYear()}/${fmtLocalShort(iso).replace('-', '/')}` : '—';
     };
-    const utcDay = todayUtcDate || new Date().toISOString().slice(0, 10);
+    const localDay = todayLocalDate || localDateStr();
     if (card.accountTodayTokens != null && Number.isFinite(card.accountTodayTokens) && card.accountTodayTokens >= 0
-      && (!card.accountTodayDate || card.accountTodayDate === utcDay)) {
+      && card.accountTodaySource === 'local-jsonl'
+      && card.accountTodayDate === localDay) {
       add(`${t('本账号今日', 'Account today')} ${fmtTok(card.accountTodayTokens)} tok`, 'ok');
     }
     const until = card.subscriptionActiveUntil;
@@ -1264,29 +1268,34 @@
     };
 
     const usdRates = qData.providerUsdPerToken || {};
-    const todayUtcDate = qData.todayUtcDate || new Date().toISOString().slice(0, 10);
+    const todayLocalDate = qData.todayLocalDate || localDateStr();
     const renderQuotaEstimateLine = (provider, w, localSample) => {
-      const rate = Number.isFinite(usdRates[provider]) && usdRates[provider] > 0 ? usdRates[provider] : null;
       const te = w.tokenEstimate;
       if (te) {
-        const hasCur = te.currentCapacityTokens != null && te.currentCapacityTokens > 0;
-        const hasAvg = te.averageCapacityTokens != null && te.averageCapacityTokens > 0;
-        const cap = hasCur ? te.currentCapacityTokens : (hasAvg ? te.averageCapacityTokens : (localSample?.capacity > 0 ? localSample.capacity : null));
-        const obs = te.observedTokens > 0 ? te.observedTokens : (localSample?.observed || 0);
-        const usdPart = (cap != null && rate != null) ? ` · ≈${fmtUsd(cap * rate)}` : '';
-        if (hasCur) {
-          const span = Number.isFinite(te.observedSpanPercent) ? te.observedSpanPercent.toFixed(0) : '0';
-          return `<div class="win-meta"><span>${t('已用', 'Used')} ${fmtTok(obs)} tok · ${t('样本', 'Sample')} ${span}%</span><span class="ok">${t('满额估算', '100% est.')} ≈${fmtTok(cap)}${usdPart}</span></div>`;
+        const hasCurTok = te.currentCapacityTokens != null && te.currentCapacityTokens > 0;
+        const hasCurUsd = Number.isFinite(te.currentCapacityUsd) && te.currentCapacityUsd > 0;
+        const hasMedTok = te.medianCapacityTokens != null && te.medianCapacityTokens > 0;
+        const hasMedUsd = Number.isFinite(te.medianCapacityUsd) && te.medianCapacityUsd > 0;
+        const obs = te.observedTokens > 0 ? te.observedTokens : 0;
+        const span = Number.isFinite(te.observedSpanPercent) ? te.observedSpanPercent.toFixed(0) : '0';
+        if (hasCurTok || hasCurUsd) {
+          const lbl = te.preliminary ? t('初估满额', 'Prelim 100%') : t('满额估算', '100% est.');
+          const tokPart = hasCurTok ? `≈${fmtTok(te.currentCapacityTokens)}` : '';
+          const usdPart = hasCurUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.currentCapacityUsd)}` : '';
+          const rangePart = (te.capacityTokensMin > 0 && te.capacityTokensMax > 0)
+            ? ` (${fmtTok(te.capacityTokensMin)}–${fmtTok(te.capacityTokensMax)})` : '';
+          return `<div class="win-meta"><span>${t('闭区间', 'Closed')} ${span}% · ${fmtTok(obs)} tok</span><span class="ok">${lbl} ${tokPart}${usdPart}${rangePart}</span></div>`;
         }
-        if (hasAvg) {
-          return `<div class="win-meta"><span>${t('本期', 'Cycle')} ${fmtTok(obs)} tok · ${t('样本不足1%', '<1% sample')}</span><span class="ok">${t('均满额', 'Avg 100%')} ≈${fmtTok(cap)}${usdPart} (${te.completedCycles}${t('轮', 'c')})</span></div>`;
+        if (hasMedTok || hasMedUsd) {
+          const tokPart = hasMedTok ? `≈${fmtTok(te.medianCapacityTokens)}` : '';
+          const usdPart = hasMedUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.medianCapacityUsd)}` : '';
+          const cycles = te.calibratedCycles || 0;
+          return `<div class="win-meta"><span>${t('本期', 'Cycle')} ${fmtTok(obs)} tok · ${t('闭区间', 'Closed')} ${span}%/5%</span><span class="ok">${t('历史中位', 'Hist median')} ${tokPart}${usdPart} (${cycles}${t('轮', 'c')})</span></div>`;
         }
-        if (cap != null) {
-          return `<div class="win-meta"><span>${t('本机观测', 'Observed')} ${fmtTok(obs)} tok</span><span class="ok">${t('满额估算', '100% est.')} ≈${fmtTok(cap)}${usdPart}</span></div>`;
-        }
-        return `<div class="win-meta"><span>${t('本期观测', 'Observed')} ${fmtTok(obs)} tok</span><span class="muted">${t('样本不足 1%，待估算', '<1% sample, pending')}</span></div>`;
+        return `<div class="win-meta"><span>${t('本期观测', 'Observed')} ${fmtTok(obs)} tok</span><span class="muted">${t('闭区间', 'Closed')} ${span}%/5%${t('，待校准', ', pending')}</span></div>`;
       }
-      if (localSample) {
+      if (provider !== 'codex' && localSample) {
+        const rate = Number.isFinite(usdRates[provider]) && usdRates[provider] > 0 ? usdRates[provider] : null;
         const cap = localSample.capacity > 0 ? localSample.capacity : null;
         const usdPart = (cap != null && rate != null) ? ` · ≈${fmtUsd(cap * rate)}` : '';
         return `<div class="win-meta"><span>${t('本机观测', 'Observed')} ${fmtTok(localSample.observed)} tok</span><span>${t('满额估算', '100% est.')} ${cap ? `≈${fmtTok(cap)}${usdPart}` : t('样本不足', 'Not enough data')}</span></div>`;
@@ -1317,7 +1326,7 @@
             const otherLow = c.provider === 'antigravity'
               ? (c.windows || []).find(w => !shownLabels.has(w.label) && !w.unlimited && w.usedPercent != null && (100 - w.usedPercent) <= 20)
               : null;
-            const metaBadges = quotaBenefitBadges(c, todayUtcDate);
+            const metaBadges = quotaBenefitBadges(c, todayLocalDate);
             return `<div class="card ${isHidden ? 'card-dim' : ''} ${isFocused ? 'card-focus' : ''}">
               <div class="card-head">
                 <div class="row-sm min-0">

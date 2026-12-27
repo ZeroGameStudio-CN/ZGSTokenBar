@@ -1388,7 +1388,10 @@ impl PreviewCard {
                         format!("Applicable {n}   ·   First expiry {date}")
                     }
                 } else if matches!(*label, "本账号今日" | "Account today") {
-                    let mut parts = vec![format!("{label}  {value}")];
+                    let mut parts = vec![format!(
+                        "{label}  {value} ({})",
+                        if zh { "本机自然日" } else { "local day" }
+                    )];
                     if let Some(plat) = platform_today {
                         parts.push(format!(
                             "{} {} tok",
@@ -1448,7 +1451,12 @@ impl PreviewCard {
             let chosen = selected.is_some_and(|s| std::ptr::eq(s, w));
             let main = primary.is_some_and(|s| std::ptr::eq(s, w));
             let col = quota_ink(rem, tint);
-            let resolved = resolve_window_estimate(w, usage.and_then(|m| m.get(&w.label)), usd_per_token);
+            let resolved = resolve_window_estimate(
+                &card.provider,
+                w,
+                usage.and_then(|m| m.get(&w.label)),
+                usd_per_token,
+            );
             if chosen {
                 c.highlight(310, y - 12, 312, pitch - 3, col);
                 let prior = w
@@ -1872,58 +1880,98 @@ struct ResolvedWindowEstimate {
     observed_tokens: i64,
     span_percent: f64,
     capacity_tokens: Option<i64>,
-    capacity_is_history: bool,
-    completed_cycles: i32,
-    max_capacity_tokens: Option<i64>,
     capacity_usd: Option<f64>,
+    capacity_tokens_min: Option<i64>,
+    capacity_tokens_max: Option<i64>,
+    capacity_usd_min: Option<f64>,
+    capacity_usd_max: Option<f64>,
+    capacity_is_history: bool,
+    preliminary: bool,
+    calibrated_cycles: i32,
     is_local: bool,
 }
 
 fn resolve_window_estimate(
+    provider: &str,
     w: &QuotaWindow,
     local: Option<&crate::state::WindowSample>,
     usd_per_token: Option<f64>,
 ) -> Option<ResolvedWindowEstimate> {
-    let rate = usd_per_token.filter(|v| v.is_finite() && *v > 0.0);
     if let Some(est) = &w.token_estimate {
-        let (capacity_tokens, capacity_is_history, is_local) =
-            if let Some(cur) = est.current_capacity_tokens.filter(|&v| v > 0) {
-                (Some(cur), false, est.source != "profile-lifetime")
-            } else if let Some(avg) = est.average_capacity_tokens.filter(|&v| v > 0) {
-                (Some(avg), true, false)
-            } else if let Some(loc_cap) = local.and_then(|s| s.capacity).filter(|&v| v > 0) {
-                (Some(loc_cap), false, true)
-            } else {
-                (None, false, est.source != "profile-lifetime")
-            };
-        let observed_tokens = if est.observed_tokens > 0 {
-            est.observed_tokens
-        } else {
-            local.map_or(0, |s| s.observed)
-        };
-        let capacity_usd = capacity_tokens.and_then(|cap| rate.map(|r| cap as f64 * r));
+        let cur_tok = est.current_capacity_tokens.filter(|&v| v > 0);
+        let cur_usd = est
+            .current_capacity_usd
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if cur_tok.is_some() || cur_usd.is_some() {
+            return Some(ResolvedWindowEstimate {
+                observed_tokens: est.observed_tokens,
+                span_percent: est.observed_span_percent,
+                capacity_tokens: cur_tok,
+                capacity_usd: cur_usd,
+                capacity_tokens_min: est.capacity_tokens_min.filter(|&v| v > 0),
+                capacity_tokens_max: est.capacity_tokens_max.filter(|&v| v > 0),
+                capacity_usd_min: est.capacity_usd_min.filter(|v| v.is_finite() && *v > 0.0),
+                capacity_usd_max: est.capacity_usd_max.filter(|v| v.is_finite() && *v > 0.0),
+                capacity_is_history: false,
+                preliminary: est.preliminary,
+                calibrated_cycles: est.calibrated_cycles,
+                is_local: est.source == "jsonl-closed-bucket",
+            });
+        }
+        let med_tok = est.median_capacity_tokens.filter(|&v| v > 0);
+        let med_usd = est
+            .median_capacity_usd
+            .filter(|v| v.is_finite() && *v > 0.0);
+        if med_tok.is_some() || med_usd.is_some() {
+            return Some(ResolvedWindowEstimate {
+                observed_tokens: est.observed_tokens,
+                span_percent: est.observed_span_percent,
+                capacity_tokens: med_tok,
+                capacity_usd: med_usd,
+                capacity_tokens_min: None,
+                capacity_tokens_max: None,
+                capacity_usd_min: None,
+                capacity_usd_max: None,
+                capacity_is_history: true,
+                preliminary: false,
+                calibrated_cycles: est.calibrated_cycles,
+                is_local: est.source == "jsonl-closed-bucket",
+            });
+        }
         return Some(ResolvedWindowEstimate {
-            observed_tokens,
+            observed_tokens: est.observed_tokens,
             span_percent: est.observed_span_percent,
-            capacity_tokens,
-            capacity_is_history,
-            completed_cycles: est.completed_cycles,
-            max_capacity_tokens: est.max_capacity_tokens,
-            capacity_usd,
-            is_local,
+            capacity_tokens: None,
+            capacity_usd: None,
+            capacity_tokens_min: None,
+            capacity_tokens_max: None,
+            capacity_usd_min: None,
+            capacity_usd_max: None,
+            capacity_is_history: false,
+            preliminary: false,
+            calibrated_cycles: est.calibrated_cycles,
+            is_local: est.source == "jsonl-closed-bucket",
         });
     }
+    if provider == "codex" {
+        return None;
+    }
     let sample = local?;
+    let rate = usd_per_token.filter(|v| v.is_finite() && *v > 0.0);
     let capacity_tokens = sample.capacity.filter(|&v| v > 0);
     let capacity_usd = capacity_tokens.and_then(|cap| rate.map(|r| cap as f64 * r));
     Some(ResolvedWindowEstimate {
         observed_tokens: sample.observed,
         span_percent: 0.0,
         capacity_tokens,
-        capacity_is_history: false,
-        completed_cycles: 0,
-        max_capacity_tokens: None,
         capacity_usd,
+        capacity_tokens_min: None,
+        capacity_tokens_max: None,
+        capacity_usd_min: None,
+        capacity_usd_max: None,
+        capacity_is_history: false,
+        preliminary: false,
+        calibrated_cycles: 0,
         is_local: true,
     })
 }
@@ -1934,8 +1982,6 @@ fn fmt_usd_compact(v: f64) -> String {
     }
     if v >= 10_000.0 {
         format!("${:.1}K", v / 1000.0)
-    } else if v >= 1_000.0 {
-        format!("${:.0}", v)
     } else if v >= 100.0 {
         format!("${:.0}", v)
     } else {
@@ -1945,27 +1991,39 @@ fn fmt_usd_compact(v: f64) -> String {
 
 fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, String) {
     let left = if let Some(cap) = est.capacity_tokens {
-        let lbl = match (est.capacity_is_history, zh) {
-            (true, true) => "均满额",
-            (false, true) => "满额",
-            (true, false) => "Avg 100%",
-            (false, false) => "100% est.",
+        let lbl = match (est.capacity_is_history, est.preliminary, zh) {
+            (true, _, true) => "历史满额",
+            (true, _, false) => "Hist 100%",
+            (false, true, true) => "初估",
+            (false, true, false) => "Prelim",
+            (false, false, true) => "满额",
+            (false, false, false) => "100% est.",
         };
         format!("{lbl} ≈{}", fmt_tokens_short(cap))
+    } else if let Some(usd) = est.capacity_usd {
+        let lbl = match (est.capacity_is_history, est.preliminary, zh) {
+            (true, _, true) => "历史价值",
+            (true, _, false) => "Hist val",
+            (false, true, true) => "初估价值",
+            (false, true, false) => "Prelim",
+            (false, false, true) => "满额价值",
+            (false, false, false) => "100% val",
+        };
+        format!("{lbl} ≈{}", fmt_usd_compact(usd))
     } else {
         format!(
             "{} {}",
-            if zh { "本期" } else { "Used" },
+            if zh { "本期" } else { "Cycle" },
             fmt_tokens_short(est.observed_tokens)
         )
     };
-    let right = if let Some(usd) = est.capacity_usd {
+    let right = if let Some(usd) = est.capacity_usd.filter(|_| est.capacity_tokens.is_some()) {
         let u = fmt_usd_compact(usd);
         if est.capacity_is_history {
             if zh {
-                format!("≈{u} · {}轮", est.completed_cycles)
+                format!("≈{u} · 中位{}轮", est.calibrated_cycles)
             } else {
-                format!("≈{u} · {}c", est.completed_cycles)
+                format!("≈{u} · med {}c", est.calibrated_cycles)
             }
         } else if est.span_percent >= 1.0 {
             if zh {
@@ -1976,12 +2034,12 @@ fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, Stri
         } else {
             format!("≈{u}")
         }
-    } else if est.capacity_tokens.is_some() {
+    } else if est.capacity_tokens.is_some() || est.capacity_usd.is_some() {
         if est.capacity_is_history {
             if zh {
-                format!("{} 轮均值", est.completed_cycles)
+                format!("中位 {} 轮", est.calibrated_cycles)
             } else {
-                format!("{}c avg", est.completed_cycles)
+                format!("{}c median", est.calibrated_cycles)
             }
         } else if est.span_percent >= 1.0 {
             if zh {
@@ -1994,10 +2052,16 @@ fn format_estimate_pill(est: &ResolvedWindowEstimate, zh: bool) -> (String, Stri
         } else {
             "Local est.".into()
         }
+    } else if est.span_percent >= 1.0 {
+        if zh {
+            format!("闭区间 {:.0}%/5%", est.span_percent)
+        } else {
+            format!("{:.0}%/5% span", est.span_percent)
+        }
     } else if zh {
-        "样本不足 1%".into()
+        "样本不足 5%".into()
     } else {
-        "<1% sample".into()
+        "<5% sample".into()
     };
     (left, right)
 }
@@ -2007,54 +2071,82 @@ fn format_estimate_inspect(est: &ResolvedWindowEstimate, zh: bool) -> String {
         .capacity_usd
         .map(|u| format!(" (≈{})", fmt_usd_compact(u)))
         .unwrap_or_default();
+    let range_part = match (est.capacity_tokens_min, est.capacity_tokens_max) {
+        (Some(lo), Some(hi)) => {
+            let usd_range = match (est.capacity_usd_min, est.capacity_usd_max) {
+                (Some(ulo), Some(uhi)) => {
+                    format!(" / {}–{}", fmt_usd_compact(ulo), fmt_usd_compact(uhi))
+                }
+                _ => String::new(),
+            };
+            format!(
+                "  ·  {} {}–{}{usd_range}",
+                if zh { "范围" } else { "Range" },
+                fmt_tokens_short(lo),
+                fmt_tokens_short(hi)
+            )
+        }
+        _ => String::new(),
+    };
     if let Some(cap) = est.capacity_tokens {
         let cap_s = fmt_tokens_short(cap);
         if est.capacity_is_history {
-            let peak = est
-                .max_capacity_tokens
-                .map(|m| format!("  ·  {} {}", if zh { "峰值" } else { "Peak" }, fmt_tokens_short(m)))
-                .unwrap_or_default();
             if zh {
                 format!(
-                    "历史均满额 ≈{cap_s}{usd_part} ({}轮){peak}  ·  本期 {} tok",
-                    est.completed_cycles,
-                    fmt_tokens_short(est.observed_tokens)
+                    "历史中位满额 ≈{cap_s}{usd_part} ({}轮校准)  ·  本期 {} tok ({:.0}%/5%)",
+                    est.calibrated_cycles,
+                    fmt_tokens_short(est.observed_tokens),
+                    est.span_percent
                 )
             } else {
                 format!(
-                    "Avg 100% ≈{cap_s}{usd_part} ({}c){peak}  ·  Observed {} tok",
-                    est.completed_cycles,
-                    fmt_tokens_short(est.observed_tokens)
+                    "Hist median 100% ≈{cap_s}{usd_part} ({}c)  ·  Cycle {} tok ({:.0}%/5%)",
+                    est.calibrated_cycles,
+                    fmt_tokens_short(est.observed_tokens),
+                    est.span_percent
+                )
+            }
+        } else if est.preliminary {
+            if zh {
+                format!(
+                    "初估满额 ≈{cap_s}{usd_part}{range_part}  ·  闭区间 {:.0}% (满15%入校准)",
+                    est.span_percent
+                )
+            } else {
+                format!(
+                    "Prelim 100% ≈{cap_s}{usd_part}{range_part}  ·  {:.0}% closed (archives at 15%)",
+                    est.span_percent
                 )
             }
         } else {
-            let obs = fmt_tokens_short(est.observed_tokens);
             let span = if est.span_percent >= 1.0 {
                 if zh {
-                    format!(" / 样本 {:.0}%", est.span_percent)
+                    format!("闭区间 {:.0}%", est.span_percent)
                 } else {
-                    format!(" / {:.0}% sample", est.span_percent)
+                    format!("{:.0}% closed", est.span_percent)
                 }
             } else if est.is_local {
-                if zh { " (本机)".into() } else { " (local)".into() }
+                if zh { "本机".into() } else { "local".into() }
             } else {
                 String::new()
             };
             if zh {
-                format!("满额估算 ≈{cap_s}{usd_part}  ·  已用 {obs} tok{span}")
+                format!("满额估算 ≈{cap_s}{usd_part}{range_part}  ·  {span}")
             } else {
-                format!("100% est. ≈{cap_s}{usd_part}  ·  Used {obs} tok{span}")
+                format!("100% est. ≈{cap_s}{usd_part}{range_part}  ·  {span}")
             }
         }
     } else if zh {
         format!(
-            "本期已观测 {} tok  ·  样本不足 1%，待估算满额",
-            fmt_tokens_short(est.observed_tokens)
+            "本期已观测 {} tok  ·  闭区间 {:.0}%/5%，待校准满额",
+            fmt_tokens_short(est.observed_tokens),
+            est.span_percent
         )
     } else {
         format!(
-            "Observed {} tok  ·  <1% sample (pending 100% est.)",
-            fmt_tokens_short(est.observed_tokens)
+            "Observed {} tok  ·  {:.0}%/5% closed span (pending calibration)",
+            fmt_tokens_short(est.observed_tokens),
+            est.span_percent
         )
     }
 }

@@ -814,7 +814,7 @@ impl SharedAppState {
                     provider_usd_per_token.insert(prov.to_string(), rate);
                 }
             }
-            let today_utc = Utc::now().format("%Y-%m-%d").to_string();
+            let today_local = Local::now().format("%Y-%m-%d").to_string();
             parts.insert(
                 "quota".into(),
                 json!({
@@ -825,7 +825,7 @@ impl SharedAppState {
                         "codexAdvice": self.codex_advice,
                         "focusCardKey": self.focus_card_key,
                         "providerUsdPerToken": provider_usd_per_token,
-                        "todayUtcDate": today_utc,
+                        "todayLocalDate": today_local,
                     }
                 }),
             );
@@ -1133,21 +1133,28 @@ impl SharedAppState {
                     .0
                     .or_else(|| c.windows.first());
                 let acct_today = c.account_today_tokens_for(now);
-                let usd_rate = self.tokens.provider_usd_per_token(&c.provider);
                 let primary_est = primary.and_then(|w| w.token_estimate.as_ref());
-                let est_tokens = primary_est
-                    .and_then(|e| e.effective_capacity().map(|(cap, _)| cap))
-                    .or_else(|| {
-                        primary.and_then(|w| {
-                            self.samples
-                                .get(key)
-                                .and_then(|m| m.get(&w.label))
-                                .and_then(|s| s.capacity)
-                        })
+                let (est_tokens, est_usd) = if c.provider == "codex" {
+                    (
+                        primary_est.and_then(|e| e.effective_capacity().map(|(cap, _)| cap)),
+                        primary_est.and_then(|e| {
+                            e.effective_usd()
+                                .map(|(usd, _)| (usd * 100.0).round() / 100.0)
+                        }),
+                    )
+                } else {
+                    let usd_rate = self.tokens.provider_usd_per_token(&c.provider);
+                    let toks = primary.and_then(|w| {
+                        self.samples
+                            .get(key)
+                            .and_then(|m| m.get(&w.label))
+                            .and_then(|s| s.capacity)
                     });
-                let est_usd = est_tokens
-                    .zip(usd_rate)
-                    .map(|(cap, rate)| ((cap as f64 * rate) * 100.0).round() / 100.0);
+                    let usd = toks
+                        .zip(usd_rate)
+                        .map(|(cap, rate)| ((cap as f64 * rate) * 100.0).round() / 100.0);
+                    (toks, usd)
+                };
                 json!({
                     "windows": c.windows.len(),
                     "windowSamples": self.samples.get(key),
@@ -1997,20 +2004,71 @@ pub fn spawn_background_runtime(
             let Some(mut ledger) = ledger_opt.take() else {
                 break;
             };
-            let sources = ledger_state.read().unwrap().settings.usage_sources();
+            let (sources, paths_clone, codex_cards_snap) = {
+                let s = ledger_state.read().unwrap();
+                let src = s.settings.usage_sources();
+                let cards_snap = if src[0] {
+                    s.quota.cards.clone()
+                } else {
+                    Vec::new()
+                };
+                (src, s.paths.clone(), cards_snap)
+            };
             let res = rt_ledger
                 .spawn_blocking(move || {
-                    let summary = ledger.refresh_enabled(Utc::now(), sources);
-                    (ledger, summary)
+                    let now = Utc::now();
+                    let summary = ledger.refresh_enabled(now, sources);
+                    let mut updated_cards = codex_cards_snap;
+                    let local_cal_changed = if sources[0] && !updated_cards.is_empty() {
+                        QuotaEngine::new(paths_clone).refresh_codex_local_telemetry(&mut updated_cards, now)
+                    } else {
+                        false
+                    };
+                    (ledger, summary, local_cal_changed.then_some(updated_cards))
                 })
                 .await;
-            let Ok((ledger, summary)) = res else {
+            let Ok((ledger, summary, updated_cards_opt)) = res else {
                 break;
             };
             ledger_opt = Some(ledger);
             if let Ok(mut s) = ledger_state.write() {
                 s.tokens = summary;
                 s.revs.ledger += 1;
+                if let Some(updated_cards) = updated_cards_opt {
+                    let mut quota_touched = false;
+                    for upd in updated_cards {
+                        if upd.provider != "codex" {
+                            continue;
+                        }
+                        if let Some(cur) = s.quota.cards.iter_mut().find(|c| c.key == upd.key) {
+                            if cur.account_today_tokens != upd.account_today_tokens
+                                || cur.account_today_date != upd.account_today_date
+                                || cur.account_today_source != upd.account_today_source
+                            {
+                                cur.account_today_tokens = upd.account_today_tokens;
+                                cur.account_today_date = upd.account_today_date;
+                                cur.account_today_source = upd.account_today_source;
+                                quota_touched = true;
+                            }
+                            for uw in &upd.windows {
+                                if let Some(cw) = cur.windows.iter_mut().find(|w| w.label == uw.label) {
+                                    let same_cycle = match (cw.resets_at, uw.resets_at) {
+                                        (Some(a), Some(b)) => (a - b).num_seconds().abs() <= 120,
+                                        (None, None) => true,
+                                        _ => false,
+                                    };
+                                    if same_cycle && cw.token_estimate != uw.token_estimate {
+                                        cw.token_estimate = uw.token_estimate.clone();
+                                        quota_touched = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if quota_touched {
+                        s.revs.quota += 1;
+                    }
+                }
             }
             notify_state_dirty(&ledger_state, main_hwnd_raw);
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -3337,6 +3395,7 @@ mod tests {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: None,
             attempted_at: None,

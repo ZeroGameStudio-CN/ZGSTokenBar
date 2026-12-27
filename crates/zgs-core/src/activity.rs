@@ -1110,6 +1110,7 @@ mod tests {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: None,
             attempted_at: None,

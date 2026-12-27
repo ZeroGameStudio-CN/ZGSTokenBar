@@ -1533,7 +1533,7 @@ fn estimate_external_model_usd(_provider: &str, d: &ExternalDailyModelUsage) -> 
     )
 }
 
-fn session_id_from_filename(file_name: &str) -> Option<&str> {
+pub(crate) fn session_id_from_filename(file_name: &str) -> Option<&str> {
     let stem = Path::new(file_name).file_stem()?.to_str()?;
     if stem.len() < 36 {
         return None;
@@ -1542,7 +1542,7 @@ fn session_id_from_filename(file_name: &str) -> Option<&str> {
     uuid::Uuid::parse_str(cand).ok().map(|_| cand)
 }
 
-fn read_codex_fork_meta(path: &Path) -> Option<(String, Option<DateTime<Utc>>)> {
+pub(crate) fn read_codex_fork_meta(path: &Path) -> Option<(String, Option<DateTime<Utc>>)> {
     let file = File::open(path).ok()?;
     let mut reader = BufReader::with_capacity(16 * 1024, file);
     let mut line = String::new();
@@ -1572,7 +1572,7 @@ fn read_codex_fork_meta(path: &Path) -> Option<(String, Option<DateTime<Utc>>)> 
     Some((parent_id, forked_at))
 }
 
-fn read_parent_baseline_at(path: &Path, forked_at: DateTime<Utc>) -> Option<(i64, i64, i64, i64)> {
+pub(crate) fn read_parent_baseline_at(path: &Path, forked_at: DateTime<Utc>) -> Option<(i64, i64, i64, i64)> {
     let file = File::open(path).ok()?;
     let reader = BufReader::with_capacity(64 * 1024, file);
     let mut best: Option<(i64, i64, i64, i64)> = None;
@@ -1610,7 +1610,7 @@ fn read_parent_baseline_at(path: &Path, forked_at: DateTime<Utc>) -> Option<(i64
     best
 }
 
-fn normalize_service_tier(raw: Option<&str>) -> String {
+pub(crate) fn normalize_service_tier(raw: Option<&str>) -> String {
     match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
         "" | "default" | "auto" | "standard" => "standard".into(),
         other => other.to_string(),

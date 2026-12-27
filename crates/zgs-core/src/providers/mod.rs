@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod quota_calibration;
 pub mod quota_tokens;
 pub mod strategy;
 
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -372,6 +373,8 @@ pub struct QuotaCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_today_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_today_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_lifetime_tokens: Option<i64>,
     pub captured_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,12 +383,18 @@ pub struct QuotaCard {
 }
 
 impl QuotaCard {
-    /// Returns authoritative per-account today tokens when captured for the current UTC date.
+    /// Returns per-account today tokens for the current LOCAL calendar date
+    /// when sourced from local JSONL attribution (`local-jsonl`).
     pub fn account_today_tokens_for(&self, now: DateTime<Utc>) -> Option<i64> {
         let tokens = self.account_today_tokens.filter(|&v| v >= 0)?;
-        let today_utc = now.format("%Y-%m-%d").to_string();
+        if self.account_today_source.as_deref()
+            != Some(quota_calibration::ACCOUNT_TODAY_SOURCE_LOCAL_JSONL)
+        {
+            return None;
+        }
+        let today_local = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
         match self.account_today_date.as_deref() {
-            Some(d) if d == today_utc => Some(tokens),
+            Some(d) if d == today_local => Some(tokens),
             _ => None,
         }
     }
@@ -693,22 +702,21 @@ impl QuotaEngine {
             cards.push(dc);
         }
 
-        // Preserve last valid windows/captured_at ONLY when a transient (non-auth) fetch fails,
-        // and carry forward same-day per-account profile totals if `/profiles/me` briefly failed.
-        let today_utc = now.format("%Y-%m-%d").to_string();
+        // Preserve last valid windows/captured_at ONLY when a transient (non-auth) fetch fails.
+        // Never carry forward stale `account_lifetime_tokens` onto a fresh `QuotaCard` when `/profiles/me` failed!
+        let today_local = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
+        let is_fresh_local_today = |prev: &QuotaCard| {
+            prev.account_today_source.as_deref()
+                == Some(quota_calibration::ACCOUNT_TODAY_SOURCE_LOCAL_JSONL)
+                && prev.account_today_date.as_deref() == Some(today_local.as_str())
+        };
         for card in &mut cards {
             if let Some(prev) = prev_cards.get(&card.key) {
                 let same_acct = card.selector == prev.selector && card.identity_hash == prev.identity_hash;
-                if same_acct && card.error.is_none() {
-                    if card.account_today_tokens.is_none()
-                        && prev.account_today_date.as_deref() == Some(today_utc.as_str())
-                    {
-                        card.account_today_tokens = prev.account_today_tokens;
-                        card.account_today_date = prev.account_today_date.clone();
-                    }
-                    if card.account_lifetime_tokens.is_none() {
-                        card.account_lifetime_tokens = prev.account_lifetime_tokens;
-                    }
+                if same_acct && card.error.is_none() && card.account_today_tokens.is_none() && is_fresh_local_today(prev) {
+                    card.account_today_tokens = prev.account_today_tokens;
+                    card.account_today_date = prev.account_today_date.clone();
+                    card.account_today_source = prev.account_today_source.clone();
                 }
             }
             if let Some(err) = card.error.as_deref() {
@@ -721,11 +729,10 @@ impl QuotaEngine {
                                 card.subscription_active_until = card.subscription_active_until.or(prev.subscription_active_until);
                                 card.credits_balance = card.credits_balance.or(prev.credits_balance);
                                 if card.benefits.is_empty() {card.benefits.clone_from(&prev.benefits);}
-                                if card.account_today_tokens.is_none()
-                                    && prev.account_today_date.as_deref() == Some(today_utc.as_str())
-                                {
+                                if card.account_today_tokens.is_none() && is_fresh_local_today(prev) {
                                     card.account_today_tokens = prev.account_today_tokens;
                                     card.account_today_date = prev.account_today_date.clone();
+                                    card.account_today_source = prev.account_today_source.clone();
                                 }
                                 if card.account_lifetime_tokens.is_none() {
                                     card.account_lifetime_tokens = prev.account_lifetime_tokens;
@@ -744,8 +751,8 @@ impl QuotaEngine {
         let cockpit = accounts::load_cockpit_saved(&self.paths);
         merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
 
-        // Update reset history & 26h rate history atomically, then enrich cards with previousReset + pace!
-        self.save_and_enrich_quota_cache(&mut cards, now);
+        // Update reset history, 26h rate history, and local JSONL closed-bucket calibration atomically.
+        self.save_and_enrich_quota_cache(&mut cards, settings.usage_sources()[0], now);
 
         QuotaSnapshot {
             cards,
@@ -754,7 +761,7 @@ impl QuotaEngine {
         }
     }
 
-    fn save_and_enrich_quota_cache(&self, cards: &mut [QuotaCard], now: DateTime<Utc>) {
+    fn save_and_enrich_quota_cache(&self, cards: &mut [QuotaCard], codex_local_usage: bool, now: DateTime<Utc>) {
         let path = self.paths.quota_cache_path();
         let Ok(_lock) = FileLock::acquire(&path, Duration::from_secs(3)) else {
             enrich_cards_with_history_and_pace(&self.paths, cards, now);
@@ -771,7 +778,12 @@ impl QuotaEngine {
         rate_hist.save(&self.paths);
 
         let mut token_tracker = CodexQuotaTokenTracker::load(&self.paths);
-        if token_tracker.observe_cards(cards, now) {
+        let mut tracker_dirty = token_tracker.observe_cards(cards, now);
+        if codex_local_usage {
+            tracker_dirty |=
+                quota_calibration::refresh_and_apply(&self.paths, cards, &mut token_tracker, &reset_hist, now);
+        }
+        if tracker_dirty {
             token_tracker.save(&self.paths);
         }
 
@@ -786,6 +798,84 @@ impl QuotaEngine {
         if let Ok(bytes) = serde_json::to_vec(&root) {
             let _ = atomic_write_unlocked(&path, &bytes);
         }
+    }
+
+    /// Incrementally refresh local JSONL Codex per-account today totals & closed-bucket 100% estimates
+    /// between HTTP quota refreshes, persisting updates when any card value changes.
+    pub fn refresh_codex_local_telemetry(&self, cards: &mut [QuotaCard], now: DateTime<Utc>) -> bool {
+        if !cards.iter().any(|c| c.provider == "codex") {
+            return false;
+        }
+        let path = self.paths.quota_cache_path();
+        let Ok(_lock) = FileLock::acquire(&path, Duration::from_secs(2)) else {
+            return false;
+        };
+        let cached_root = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let reset_hist: Map<String, Value> = cached_root
+            .as_ref()
+            .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
+            .unwrap_or_default();
+
+        let before: Vec<(Option<i64>, Option<String>, Option<String>, Vec<Option<QuotaTokenEstimate>>)> = cards
+            .iter()
+            .map(|c| {
+                (
+                    c.account_today_tokens,
+                    c.account_today_date.clone(),
+                    c.account_today_source.clone(),
+                    c.windows.iter().map(|w| w.token_estimate.clone()).collect(),
+                )
+            })
+            .collect();
+
+        let mut token_tracker = CodexQuotaTokenTracker::load(&self.paths);
+        let tracker_dirty =
+            quota_calibration::refresh_and_apply(&self.paths, cards, &mut token_tracker, &reset_hist, now);
+        if tracker_dirty {
+            token_tracker.save(&self.paths);
+        }
+        for card in cards.iter_mut() {
+            if card.provider != "codex" {
+                continue;
+            }
+            for w in &mut card.windows {
+                if w.duration_seconds <= 0 {
+                    w.duration_seconds = infer_window_duration_secs(&w.label);
+                }
+                w.token_estimate = token_tracker.estimate_for(
+                    &card.key,
+                    card.selector.as_deref(),
+                    &w.label,
+                    w.duration_seconds,
+                    w.resets_at,
+                );
+            }
+        }
+
+        let changed = before.iter().zip(cards.iter()).any(|((t0, d0, s0, e0), c)| {
+            *t0 != c.account_today_tokens
+                || *d0 != c.account_today_date
+                || *s0 != c.account_today_source
+                || e0.len() != c.windows.len()
+                || e0.iter().zip(c.windows.iter()).any(|(a, w)| *a != w.token_estimate)
+        });
+        if changed && path.exists() {
+            let captured = cached_root
+                .as_ref()
+                .and_then(|v| parse_ts(v.get("capturedAt")))
+                .unwrap_or(now);
+            let root = serde_json::json!({
+                "cards": cards,
+                "capturedAt": captured,
+                "codexResetHistory": reset_hist,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&root) {
+                let _ = atomic_write_unlocked(&path, &bytes);
+            }
+        }
+        changed
     }
 
     // ─────────────────────────── CODEX (bounded 3x parallel) ───────────────────────────
@@ -945,6 +1035,7 @@ impl QuotaEngine {
                         reset_cards: None,
                         account_today_tokens: None,
                         account_today_date: None,
+                        account_today_source: None,
                         account_lifetime_tokens: None,
                         captured_at: None,
                         attempted_at: Some(now),
@@ -1036,6 +1127,7 @@ impl QuotaEngine {
                 reset_cards: None,
                 account_today_tokens: None,
                 account_today_date: None,
+                account_today_source: None,
                 account_lifetime_tokens: None,
                 captured_at: None,
                 attempted_at: Some(now),
@@ -1095,6 +1187,7 @@ impl QuotaEngine {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1159,6 +1252,7 @@ impl QuotaEngine {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1327,6 +1421,7 @@ impl QuotaEngine {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1398,6 +1493,7 @@ impl QuotaEngine {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1474,6 +1570,7 @@ impl QuotaEngine {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1527,6 +1624,7 @@ impl QuotaEngine {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1573,6 +1671,7 @@ impl QuotaEngine {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -1681,6 +1780,7 @@ impl QuotaEngine {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: Some(cap_at),
             attempted_at: Some(now),
@@ -1925,6 +2025,7 @@ async fn fetch_single_codex(
                 reset_cards: None,
                 account_today_tokens: None,
                 account_today_date: None,
+                account_today_source: None,
                 account_lifetime_tokens: None,
                 captured_at: None,
                 attempted_at: Some(now),
@@ -1940,7 +2041,7 @@ async fn fetch_single_codex(
             reset_cards = Some(detail);
         }
     }
-    let profile_stats = fetch_codex_profile_stats(client, &cred, now).await;
+    let profile_stats = fetch_codex_profile_stats(client, &cred).await;
 
     Some(QuotaCard {
         key: cred.key,
@@ -1959,8 +2060,9 @@ async fn fetch_single_codex(
         subscription_active_until: sub_until,
         benefits: QuotaBenefits::from_usage(&body),
         reset_cards,
-        account_today_tokens: profile_stats.as_ref().and_then(|s| s.today_tokens),
-        account_today_date: profile_stats.as_ref().and_then(|s| s.today_date.clone()),
+        account_today_tokens: None,
+        account_today_date: None,
+        account_today_source: None,
         account_lifetime_tokens: profile_stats.as_ref().map(|s| s.lifetime_tokens),
         captured_at: Some(now),
         attempted_at: Some(now),
@@ -1971,14 +2073,11 @@ async fn fetch_single_codex(
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CodexProfileStats {
     lifetime_tokens: i64,
-    today_tokens: Option<i64>,
-    today_date: Option<String>,
 }
 
 async fn fetch_codex_profile_stats(
     client: &Client,
     cred: &CodexCred,
-    now: DateTime<Utc>,
 ) -> Option<CodexProfileStats> {
     let mut req = client
         .get("https://chatgpt.com/backend-api/wham/profiles/me")
@@ -1995,50 +2094,16 @@ async fn fetch_codex_profile_stats(
         return None;
     }
     let body: Value = resp.json().await.ok()?;
-    parse_codex_profile_stats(&body, now)
+    parse_codex_profile_stats(&body)
 }
 
-fn parse_codex_profile_stats(body: &Value, now: DateTime<Utc>) -> Option<CodexProfileStats> {
+fn parse_codex_profile_stats(body: &Value) -> Option<CodexProfileStats> {
     let stats = body.get("stats")?.as_object()?;
     let lifetime_tokens = stats
         .get("lifetime_tokens")
         .and_then(|v| v.as_i64())
         .filter(|&v| v >= 0)?;
-    let today_utc = now.format("%Y-%m-%d").to_string();
-    let (today_tokens, today_date) = match stats.get("daily_usage_buckets").and_then(|v| v.as_array()) {
-        Some(buckets) => {
-            let mut valid = true;
-            let mut today_sum: i64 = 0;
-            for b in buckets {
-                let Some(obj) = b.as_object() else {
-                    valid = false;
-                    break;
-                };
-                let Some(date) = obj.get("start_date").and_then(|v| v.as_str()).map(str::trim) else {
-                    valid = false;
-                    break;
-                };
-                let Some(toks) = obj.get("tokens").and_then(|v| v.as_i64()).filter(|&n| n >= 0) else {
-                    valid = false;
-                    break;
-                };
-                if date == today_utc {
-                    today_sum = today_sum.saturating_add(toks);
-                }
-            }
-            if valid {
-                (Some(today_sum), Some(today_utc))
-            } else {
-                (None, None)
-            }
-        }
-        None => (None, None),
-    };
-    Some(CodexProfileStats {
-        lifetime_tokens,
-        today_tokens,
-        today_date,
-    })
+    Some(CodexProfileStats { lifetime_tokens })
 }
 
 fn parse_codex_usage_payload(
@@ -2136,6 +2201,7 @@ fn build_codex_card_from_cockpit_snapshot(
         reset_cards,
         account_today_tokens: None,
         account_today_date: None,
+        account_today_source: None,
         account_lifetime_tokens: None,
         captured_at: Some(captured_at),
         attempted_at: Some(now),
@@ -2650,6 +2716,7 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
         reset_cards,
         account_today_tokens: item.get("accountTodayTokens").and_then(|v| v.as_i64()).filter(|&n| n >= 0),
         account_today_date: item.get("accountTodayDate").and_then(|v| v.as_str()).map(String::from),
+        account_today_source: item.get("accountTodaySource").and_then(|v| v.as_str()).map(String::from),
         account_lifetime_tokens: item.get("accountLifetimeTokens").and_then(|v| v.as_i64()).filter(|&n| n >= 0),
         captured_at: parse_ts(item.get("capturedAt")),
         attempted_at: parse_ts(item.get("attemptedAt")),
@@ -2728,6 +2795,7 @@ fn merge_cockpit_cards(
                 reset_cards: None,
                 account_today_tokens: None,
                 account_today_date: None,
+                account_today_source: None,
                 account_lifetime_tokens: None,
                 captured_at: acc.sampled_at,
                 attempted_at: acc.sampled_at,
@@ -3167,6 +3235,7 @@ fn parse_grok_billing_card(
         reset_cards: None,
         account_today_tokens: None,
         account_today_date: None,
+        account_today_source: None,
         account_lifetime_tokens: None,
         captured_at: Some(now),
         attempted_at: Some(now),
@@ -3514,6 +3583,7 @@ mod tests {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: None,
             attempted_at: None,
@@ -3603,6 +3673,7 @@ mod tests {
             reset_cards: None,
             account_today_tokens: None,
             account_today_date: None,
+            account_today_source: None,
             account_lifetime_tokens: None,
             captured_at: Some(now),
             attempted_at: Some(now),
@@ -3796,7 +3867,6 @@ mod tests {
         assert!(merged.contains("192.168.*"));
         assert!(!merged.contains("<local>"));
 
-        let now = DateTime::parse_from_rfc3339("2026-12-26T15:00:00Z").unwrap().with_timezone(&Utc);
         let payload = serde_json::json!({
             "stats": {
                 "lifetime_tokens": 240_877_318_724_i64,
@@ -3806,26 +3876,27 @@ mod tests {
                 ]
             }
         });
-        let parsed = parse_codex_profile_stats(&payload, now).unwrap();
+        let parsed = parse_codex_profile_stats(&payload).unwrap();
         assert_eq!(parsed.lifetime_tokens, 240_877_318_724);
-        assert_eq!(parsed.today_tokens, Some(831_150_053));
-        assert_eq!(parsed.today_date.as_deref(), Some("2026-12-26"));
-
-        // Valid buckets without today's entry still report explicit 0 for today.
-        let zero_today = serde_json::json!({
-            "stats": {
-                "lifetime_tokens": 50_000,
-                "daily_usage_buckets": [
-                    { "start_date": "2026-12-25", "tokens": 12_345 }
-                ]
-            }
-        });
-        let parsed_zero = parse_codex_profile_stats(&zero_today, now).unwrap();
-        assert_eq!(parsed_zero.today_tokens, Some(0));
-        assert_eq!(parsed_zero.today_date.as_deref(), Some("2026-12-26"));
 
         // Negative lifetime_tokens rejected.
         let invalid = serde_json::json!({"stats": {"lifetime_tokens": -1}});
-        assert!(parse_codex_profile_stats(&invalid, now).is_none());
+        assert!(parse_codex_profile_stats(&invalid).is_none());
+
+        // Legacy PT/UTC cached `accountTodayTokens` without `local-jsonl` source is ignored.
+        let now = Utc::now();
+        let today_local = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
+        let mut legacy_card = parse_cached_card(&serde_json::json!({
+            "key": "codex.legacy",
+            "provider": "codex",
+            "label": "Codex",
+            "accountTodayTokens": 831_150_053_i64,
+            "accountTodayDate": today_local,
+            "windows": []
+        }))
+        .unwrap();
+        assert_eq!(legacy_card.account_today_tokens_for(now), None);
+        legacy_card.account_today_source = Some(quota_calibration::ACCOUNT_TODAY_SOURCE_LOCAL_JSONL.into());
+        assert_eq!(legacy_card.account_today_tokens_for(now), Some(831_150_053));
     }
 }

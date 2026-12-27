@@ -85,51 +85,67 @@ assert.equal(idle.windows[0].previousReset.remainingPercent, 0);
 assert.equal(Date.parse(idle.windows[0].previousReset.capturedAt), Date.parse(previousAt));
 assert.equal(quotas.find(row => row.id === selector(a)).status, 'not_observed');
 const refills = [[selector(a), 98], [selector(b), 99]];
-const todayUtc = now.slice(0, 10);
 const localNow = new Date();
 const todayLocal = `${localNow.getFullYear()}-${String(localNow.getMonth() + 1).padStart(2, '0')}-${String(localNow.getDate()).padStart(2, '0')}`;
 const resetIso = new Date(Date.now() + 86400000).toISOString();
-fs.writeFileSync(path.join(data, 'codex-token-usage-index.json'), JSON.stringify({
-  schemaVersion: 9,
-  files: [{
-    key: 'fixture-codex-pricing',
-    hasTokenData: true,
-    totalTokens: 10_000_000,
-    latestLocalDate: todayLocal,
-    latestDayTokens: 10_000_000,
-    accountingVersion: 2,
-    dailyModelUsage: [{
-      localDate: todayLocal,
-      model: 'gpt-5.4',
-      pricingTier: 'standard',
-      isLongContext: false,
-      inputTokens: 9_000_000,
-      cachedInputTokens: 8_000_000,
-      outputTokens: 1_000_000,
-      unattributedTokens: 0,
-      cacheWriteInputTokens: 0,
-    }],
-  }],
-  conversationHistory: [],
-}));
+const prevResetIso = new Date(Date.now() - 6 * 86400000).toISOString();
 fs.writeFileSync(path.join(data, 'codex-quota-token-history.json'), JSON.stringify({
   schemaVersion: 1,
   series: [
     {
       cardKey: selector(a), windowLabel: '7d', durationTicks: 6048000000000,
-      currentResetsAt: resetIso, currentMinUsedPercent: 0, currentMaxUsedPercent: 50,
-      currentObservedTokens: 5_000_000_000, currentLastObservedAt: now,
+      currentResetsAt: resetIso, currentMinUsedPercent: 93, currentMaxUsedPercent: 100,
+      currentObservedTokens: 3_042_900_000, currentLastObservedAt: now,
       currentSources: [{ sourceKey: 'profile-lifetime', lastCapturedAt: now, lastTotalTokens: 100_000_000_000 }],
-      currentActiveSource: 'profile-lifetime', currentActiveObservedTokens: 5_000_000_000,
-      completedCycleCount: 2, capacityTokenSum: 18_000_000_000, maxCapacityTokens: 10_000_000_000,
+      currentActiveSource: 'profile-lifetime', currentActiveObservedTokens: 3_042_900_000,
+      completedCycleCount: 1, capacityTokenSum: 43_470_000_000, maxCapacityTokens: 43_470_000_000,
+      calibration: {
+        version: 1,
+        plan: 'pro',
+        current: {
+          resetsAt: resetIso,
+          closedSpanPercent: 15,
+          closedRuns: 1,
+          observedTokens: 855_000_000,
+          coversCycleStart: true,
+          currentCapacityTokens: 5_700_000_000,
+          currentCapacityUsd: 11_000,
+          capacityTokensMin: 5_343_750_000,
+          capacityTokensMax: 6_107_142_857,
+          capacityUsdMin: 10_312.5,
+          capacityUsdMax: 11_785.71,
+          preliminary: false,
+          updatedAt: now,
+        },
+        samples: [
+          { resetsAt: prevResetIso, spanPercent: 99, capacityTokens: 3_840_000_000, capacityUsd: 7_596, updatedAt: now },
+          { resetsAt: resetIso, spanPercent: 15, capacityTokens: 5_700_000_000, capacityUsd: 11_000, updatedAt: now },
+        ],
+      },
     },
     {
       cardKey: selector(b), windowLabel: '7d', durationTicks: 6048000000000,
-      currentResetsAt: resetIso, currentMinUsedPercent: 0, currentMaxUsedPercent: 0,
-      currentObservedTokens: 0, currentLastObservedAt: now,
+      currentResetsAt: resetIso, currentMinUsedPercent: 0, currentMaxUsedPercent: 1,
+      currentObservedTokens: 368_500_000, currentLastObservedAt: now,
       currentSources: [{ sourceKey: 'profile-lifetime', lastCapturedAt: now, lastTotalTokens: 50_000_000_000 }],
-      currentActiveSource: 'profile-lifetime', currentActiveObservedTokens: 0,
-      completedCycleCount: 3, capacityTokenSum: 18_000_000_000, maxCapacityTokens: 7_000_000_000,
+      currentActiveSource: 'profile-lifetime', currentActiveObservedTokens: 368_500_000,
+      completedCycleCount: 1, capacityTokenSum: 43_470_000_000, maxCapacityTokens: 43_470_000_000,
+      calibration: {
+        version: 1,
+        plan: 'pro',
+        current: {
+          resetsAt: resetIso,
+          closedSpanPercent: 2,
+          closedRuns: 1,
+          observedTokens: 80_000_000,
+          coversCycleStart: true,
+          preliminary: false,
+          updatedAt: now,
+        },
+        samples: [
+          { resetsAt: prevResetIso, spanPercent: 99, capacityTokens: 3_640_000_000, capacityUsd: 6_879, updatedAt: now },
+        ],
+      },
     },
   ],
 }));
@@ -137,7 +153,8 @@ fs.writeFileSync(path.join(data, 'quota-cache.json'), JSON.stringify({
   cards: refills.map(([id], idx) => ({ key: id, provider: 1, label: 'Codex', badge: 'pro', accent: '#10a37f', active: false,
     hasAccountIdentity: true, codexImport: 0, codexAccountSelector: id, capturedAt: now,
     accountTodayTokens: idx === 0 ? 831_150_000 : 1_708_840_000,
-    accountTodayDate: todayUtc,
+    accountTodayDate: todayLocal,
+    accountTodaySource: 'local-jsonl',
     accountLifetimeTokens: idx === 0 ? 100_000_000_000 : 50_000_000_000,
     windows: [{ label: '7d', usedPercent: 0, resetsAt: resetIso, duration: '7.00:00:00' }] })),
   health: [], capturedAt: now,
@@ -154,15 +171,20 @@ for (const [idx, [id, remaining]] of refills.entries()) {
   assert.equal(window.previousReset.remainingPercent, remaining);
   assert.equal(Date.parse(window.previousReset.capturedAt), Date.parse(previousAt));
   assert.equal(row.accountTodayTokens, idx === 0 ? 831_150_000 : 1_708_840_000);
-  assert.equal(row.accountTodayDate, todayUtc);
+  assert.equal(row.accountTodayDate, todayLocal);
+  assert.equal(row.accountTodaySource, 'local-jsonl');
   if (idx === 0) {
-    assert.equal(window.tokenEstimate.currentCapacityTokens, 10_000_000_000);
-    assert.equal(window.tokenEstimate.averageCapacityTokens, 9_000_000_000);
-    assert.ok(window.estimated100PercentUsd > 0, 'current 100% USD estimate present');
+    assert.equal(window.tokenEstimate.source, 'jsonl-closed-bucket');
+    assert.equal(window.tokenEstimate.currentCapacityTokens, 5_700_000_000);
+    assert.equal(window.tokenEstimate.currentCapacityUsd, 11_000);
+    assert.equal(window.tokenEstimate.medianCapacityTokens, 4_770_000_000);
+    assert.equal(window.estimated100PercentUsd, 11_000);
   } else {
+    assert.equal(window.tokenEstimate.source, 'jsonl-closed-bucket');
     assert.equal(window.tokenEstimate.currentCapacityTokens, undefined);
-    assert.equal(window.tokenEstimate.averageCapacityTokens, 6_000_000_000);
-    assert.ok(window.estimated100PercentUsd > 0, 'historical 100% USD estimate present');
+    assert.equal(window.tokenEstimate.medianCapacityTokens, 3_640_000_000);
+    assert.equal(window.tokenEstimate.medianCapacityUsd, 6_879);
+    assert.equal(window.estimated100PercentUsd, 6_879);
   }
 }
 assert.equal(call(['remove', '--id', selector(a)]).result.changed, 1);
