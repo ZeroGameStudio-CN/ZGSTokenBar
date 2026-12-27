@@ -7,12 +7,14 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, CreateCoreWebView2EnvironmentWithOptions,
     ICoreWebView2, ICoreWebView2_3, ICoreWebView2_19, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Controller2, ICoreWebView2Controller4, ICoreWebView2Environment,
+    ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, TrySuspendCompletedHandler,
-    WebMessageReceivedEventHandler, take_pwstr,
+    CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
+    take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -460,16 +462,29 @@ impl WebPanelHost {
             set_memory_level(&wv, true);
             if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
                 let inner_rc = self.inner.clone();
+                let wv_cb = wv.clone();
                 let handler = TrySuspendCompletedHandler::create(Box::new(move |res, ok| {
+                    let mut need_resume = false;
+                    let mut should_trim = false;
                     if let Ok(mut i) = inner_rc.try_borrow_mut() {
                         if i.generation == generation {
                             i.suspend_in_flight = false;
-                            if res.is_ok() && ok && !i.visible {
-                                i.suspended = true;
+                            if i.visible {
+                                need_resume = res.is_ok() && ok;
+                            } else {
+                                if res.is_ok() && ok {
+                                    i.suspended = true;
+                                }
+                                should_trim = true;
                             }
                         }
                     }
-                    trim_process_memory();
+                    if need_resume {
+                        resume_webview(&wv_cb);
+                    }
+                    if should_trim {
+                        trim_process_memory();
+                    }
                     Ok(())
                 }));
                 let call_ok = unsafe { wv3.TrySuspend(&handler).is_ok() };
@@ -553,6 +568,9 @@ impl WebPanelHost {
                             if GetClientRect(panel_hwnd, &mut rc).is_ok() {
                                 let _ = ctrl.SetBounds(rc);
                             }
+                            if let Ok(ctrl4) = ctrl.cast::<ICoreWebView2Controller4>() {
+                                let _ = ctrl4.SetAllowExternalDrop(false);
+                            }
                             let _ = ctrl.SetIsVisible(visible);
                             if let Ok(wv) = ctrl.CoreWebView2() {
                                 if let Ok(settings) = wv.Settings() {
@@ -560,12 +578,52 @@ impl WebPanelHost {
                                     let _ = settings.SetIsZoomControlEnabled(false);
                                     let _ = settings.SetIsStatusBarEnabled(false);
                                     let _ = settings.SetAreDevToolsEnabled(false);
+                                    let _ = settings.SetAreHostObjectsAllowed(false);
                                 }
+                                let mut nav_token = 0i64;
+                                let nav_handler = NavigationStartingEventHandler::create(Box::new(
+                                    move |_sender, args| {
+                                        if let Some(a) = args {
+                                            let mut uri_raw = windows::core::PWSTR::null();
+                                            let allow = a
+                                                .Uri(&mut uri_raw)
+                                                .ok()
+                                                .map(|()| take_pwstr(uri_raw))
+                                                .is_some_and(|u| u.eq_ignore_ascii_case("about:blank"));
+                                            if !allow {
+                                                let _ = a.SetCancel(true);
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                ));
+                                let _ = wv.add_NavigationStarting(&nav_handler, &mut nav_token);
+
+                                let mut nw_token = 0i64;
+                                let nw_handler = NewWindowRequestedEventHandler::create(Box::new(
+                                    move |_sender, args| {
+                                        if let Some(a) = args {
+                                            let _ = a.SetHandled(true);
+                                        }
+                                        Ok(())
+                                    },
+                                ));
+                                let _ = wv.add_NewWindowRequested(&nw_handler, &mut nw_token);
+
                                 let msgs_rc3 = msgs_rc2.clone();
                                 let mut token = 0i64;
                                 let msg_handler = WebMessageReceivedEventHandler::create(Box::new(
                                     move |_sender, args| {
                                         if let Some(a) = args {
+                                            let mut src_raw = windows::core::PWSTR::null();
+                                            let trusted = a
+                                                .Source(&mut src_raw)
+                                                .ok()
+                                                .map(|()| take_pwstr(src_raw))
+                                                .is_some_and(|u| u.eq_ignore_ascii_case("about:blank"));
+                                            if !trusted {
+                                                return Ok(());
+                                            }
                                             let mut raw = windows::core::PWSTR::null();
                                             if a.WebMessageAsJson(&mut raw).is_ok() {
                                                 let s = take_pwstr(raw);

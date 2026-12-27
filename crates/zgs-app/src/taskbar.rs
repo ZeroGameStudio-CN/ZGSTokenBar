@@ -349,8 +349,40 @@ pub fn is_monitor_fullscreen(own_hwnd: HWND, monitor_rect: RECT) -> bool {
     }
 }
 
+/// Fast Win32-only child-window taskbar occupancy probe (zero COM/UIA; safe on STA UI thread).
+fn probe_taskbar_win32_fast(tray: HWND, tb_rect: RECT) -> Vec<(i32, i32)> {
+    let mut occupied = Vec::new();
+    let tray_notify_cls = wide("TrayNotifyWnd");
+    unsafe {
+        if let Ok(h) = FindWindowExW(Some(tray), None, PCWSTR(tray_notify_cls.as_ptr()), None) {
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_ok() && r.right > r.left {
+                occupied.push((r.left.max(tb_rect.left), r.right.min(tb_rect.right)));
+            }
+        }
+    }
+    for cls_name in ["Start", "TrayButton", "MSTaskSwWClass"] {
+        let w = wide(cls_name);
+        unsafe {
+            if let Ok(h) = FindWindowExW(Some(tray), None, PCWSTR(w.as_ptr()), None) {
+                let mut r = RECT::default();
+                if IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() {
+                    let l = r.left.max(tb_rect.left);
+                    let ri = r.right.min(tb_rect.right);
+                    // Ignore full-width container wrappers (>85% of taskbar width)
+                    if ri > l && (ri - l) < ((tb_rect.right - tb_rect.left) * 85 / 100) {
+                        occupied.push((l, ri));
+                    }
+                }
+            }
+        }
+    }
+    merge_intervals(occupied)
+}
+
 /// Probe horizontal occupied bands `(left, right)` on a taskbar using Win11 UIAutomation
 /// (with fast Win32 child-window fallback) so the dock never overlaps Start, pinned app icons, or TrayNotifyWnd.
+/// Always invoke from an MTA background thread — never synchronously on the STA UI thread.
 fn probe_taskbar_occupied(tray: HWND, tb_rect: RECT) -> Vec<(i32, i32)> {
     let mut occupied = Vec::new();
     let tray_notify_cls = wide("TrayNotifyWnd");
@@ -365,26 +397,10 @@ fn probe_taskbar_occupied(tray: HWND, tb_rect: RECT) -> Vec<(i32, i32)> {
 
     if let Some(uia_bands) = probe_taskbar_uia_occupied(tray, tb_rect) {
         occupied.extend(uia_bands);
+        merge_intervals(occupied)
     } else {
-        // Fallback to classic Win32 child classes (Start / MSTaskListWClass / ReBarWindow32)
-        for cls_name in ["Start", "TrayButton", "MSTaskSwWClass"] {
-            let w = wide(cls_name);
-            unsafe {
-                if let Ok(h) = FindWindowExW(Some(tray), None, PCWSTR(w.as_ptr()), None) {
-                    let mut r = RECT::default();
-                    if IsWindowVisible(h).as_bool() && GetWindowRect(h, &mut r).is_ok() {
-                        let l = r.left.max(tb_rect.left);
-                        let ri = r.right.min(tb_rect.right);
-                        // Ignore full-width container wrappers (>85% of taskbar width)
-                        if ri > l && (ri - l) < ((tb_rect.right - tb_rect.left) * 85 / 100) {
-                            occupied.push((l, ri));
-                        }
-                    }
-                }
-            }
-        }
+        probe_taskbar_win32_fast(tray, tb_rect)
     }
-    merge_intervals(occupied)
 }
 
 fn probe_taskbar_uia_occupied(tray: HWND, tb_rect: RECT) -> Option<Vec<(i32, i32)>> {
@@ -684,20 +700,22 @@ pub fn sync_dock_window(
     let y = tb_rect.top + (tb_h - phys_h) / 2;
     let margin = (6.0 * scale).round() as i32;
 
-    // The first measurement and geometry changes require a matching snapshot.
-    // Revalidate a stable tray away from the UI message pump. UI Automation
-    // walks Explorer's subtree and can stall even when the taskbar is healthy.
+    // Never run cross-process UI Automation synchronously on the STA UI thread:
+    // on a cache miss, seed immediately with fast Win32 child bounds and kick off the
+    // MTA `tray-occupancy` probe so Win11 XAML icon widths refine asynchronously.
     let rect_key = (tb_rect.left, tb_rect.top, tb_rect.right, tb_rect.bottom);
     let tray_hwnd = tray.0 as isize;
     let matches_tray = |c: &OccupancyCache| c.tray_hwnd == tray_hwnd && c.tb_rect == rect_key;
+    let mut needs_immediate_uia = false;
     if !state.occupancy_cache.as_ref().is_some_and(matches_tray) {
         state.invalidate_cache();
         state.occupancy_cache = Some(OccupancyCache {
             tray_hwnd,
             tb_rect: rect_key,
-            occupied: probe_taskbar_occupied(tray, tb_rect),
+            occupied: probe_taskbar_win32_fast(tray, tb_rect),
             captured_at: Instant::now(),
         });
+        needs_immediate_uia = true;
     } else if !is_dragging {
         if let Some(rx) = &state.occupancy_refresh {
             match rx.try_recv() {
@@ -711,18 +729,39 @@ pub fn sync_dock_window(
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if !skip_responsive_probe && state.occupancy_refresh.is_none()
-            && state.occupancy_cache.as_ref().is_some_and(|c| c.captured_at.elapsed().as_secs() >= 3)
-        {
-            let (tx,rx) = std::sync::mpsc::sync_channel(1);
-            let launched = std::thread::Builder::new().name("tray-occupancy".into()).spawn(move || {
-                use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() { return; }
+    }
+    if !is_dragging
+        && !skip_responsive_probe
+        && state.occupancy_refresh.is_none()
+        && (needs_immediate_uia
+            || state
+                .occupancy_cache
+                .as_ref()
+                .is_some_and(|c| c.captured_at.elapsed().as_secs() >= 3))
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let launched = std::thread::Builder::new()
+            .name("tray-occupancy".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{
+                    COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+                };
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
+                }
                 let occupied = probe_taskbar_occupied(HWND(tray_hwnd as *mut _), tb_rect);
-                unsafe { CoUninitialize(); }
-                let _ = tx.send(OccupancyCache { tray_hwnd, tb_rect:rect_key, occupied, captured_at:Instant::now() });
+                unsafe {
+                    CoUninitialize();
+                }
+                let _ = tx.send(OccupancyCache {
+                    tray_hwnd,
+                    tb_rect: rect_key,
+                    occupied,
+                    captured_at: Instant::now(),
+                });
             });
-            if launched.is_ok() { state.occupancy_refresh = Some(rx); }
+        if launched.is_ok() {
+            state.occupancy_refresh = Some(rx);
         }
     }
     let occupied = state

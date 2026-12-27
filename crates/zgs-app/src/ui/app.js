@@ -227,16 +227,31 @@
       dispatched, measured, occupied, avg, editor, cleanup, other, unmeasured, zeroCli,
     };
   }
+  function toEpochMs(ts) {
+    if (ts == null || ts === '') return null;
+    if (typeof ts === 'number') {
+      if (!Number.isFinite(ts)) return null;
+      return Math.round(ts > 1e12 ? ts : ts * 1000);
+    }
+    const s = String(ts).trim();
+    if (!s) return null;
+    if (/^-?\d+(?:\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      return Number.isFinite(n) ? Math.round(n > 1e12 ? n : n * 1000) : null;
+    }
+    const ms = Date.parse(s);
+    return Number.isFinite(ms) ? Math.round(ms) : null;
+  }
   function fmtClockTs(ts) {
-    if (ts == null) return '—';
-    const d = typeof ts === 'number' ? new Date(ts > 1e12 ? ts : ts * 1000) : new Date(ts);
+    const ms = toEpochMs(ts);
+    if (ms == null) return '—';
+    const d = new Date(ms);
     if (isNaN(d.getTime())) return '—';
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
   }
   function elapsedFromTs(ts) {
-    if (ts == null) return null;
-    const ms = typeof ts === 'number' ? (ts > 1e12 ? ts : ts * 1000) : Date.parse(ts);
-    if (!isFinite(ms)) return null;
+    const ms = toEpochMs(ts);
+    if (ms == null) return null;
     return Math.max(0, (Date.now() - ms) / 1000);
   }
   function fmtAgo(iso) {
@@ -317,7 +332,7 @@
   function uiSegBar(segments) {
     if (!segments || !segments.length) return '';
     return `<div class="bar-rail">${segments.map(s =>
-      `<div class="bar-seg" style="width:${s.pct}%;background:${s.color}"${s.title ? ` title="${esc(s.title)}"` : ''}></div>`
+      `<div class="bar-seg" style="width:${esc(s.pct)}%;background:${esc(s.color)}"${s.title ? ` title="${esc(s.title)}"` : ''}></div>`
     ).join('')}</div>`;
   }
 
@@ -1390,7 +1405,7 @@
                     <span class="trunc">${esc(w.label)}</span>
                     <span class="shrink-0"><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${w.pace?.status === 'weekly_blocked' ? t('解除周限 ', 'Unblocks ') + fmtReset(weeklyReset) : fmtReset(w.resetsAt)}</span></span>
                   </div>
-                  <div class="prog-track"><div class="prog-fill" style="width:${rem ?? 0}%;background:${col}"></div></div>
+                  <div class="prog-track"><div class="prog-fill" style="width:${rem ?? 0}%;background:${esc(col)}"></div></div>
                   ${renderQuotaEstimateLine(c.provider, w, sample)}
                   ${(paceTxt || w.previousReset) ? `<div class="win-meta">
                     <span class="${paceCls} trunc">${esc(paceTxt)}</span>
@@ -1410,9 +1425,8 @@
     if (S.mountedView !== 'router') return;
     setText($('r-clock'), fmtClockTs(Date.now()));
     document.querySelectorAll('[data-rts]').forEach(el => {
-      const ts = Number(el.dataset.rts);
+      const secs = elapsedFromTs(el.dataset.rts);
       const kind = el.dataset.rkind;
-      const secs = elapsedFromTs(ts);
       if (secs == null) return;
       if (kind === 'slotrun') {
         setText(el, `${t('已跑', 'Run')} ${fmtDur(secs)}`);
@@ -1484,8 +1498,8 @@
       if (adm || (vCounts.blockedSlots > 0) || (vCounts.gateWaiting > 0) || (branchLocks.length > 0)) {
         const chips = [];
         if (adm) {
-          if (adm.limit != null) chips.push(`${t('并发上限', 'Limit')} ${adm.limit}${adm.testLimit != null ? ` / Test ${adm.testLimit}` : ''}`);
-          if (adm.pressure) chips.push(`${t('负载', 'Pressure')} ${adm.pressure}`);
+          if (adm.limit != null) chips.push(`${t('并发上限', 'Limit')} ${esc(adm.limit)}${adm.testLimit != null ? ` / Test ${esc(adm.testLimit)}` : ''}`);
+          if (adm.pressure) chips.push(`${t('负载', 'Pressure')} ${esc(adm.pressure)}`);
           if (adm.cpuPercent != null) chips.push(`CPU ${Number(adm.cpuPercent).toFixed(0)}%`);
           if (adm.availableMb != null) chips.push(`${t('可用内存', 'Avail RAM')} ${(Number(adm.availableMb) / 1024).toFixed(1)}G`);
         }
@@ -1620,8 +1634,10 @@
       const slotsHtml = slotItems.length === 0
         ? `<div class="muted">${t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`
         : slotItems.map(x => {
-            const badgeAttr = x.busy && x.startedTs != null ? ` data-rts="${x.startedTs}" data-rkind="slotrun"` : '';
-            const hbSpan = x.hbTs != null ? `<span data-rts="${x.hbTs}" data-rkind="hb"></span>` : '';
+            const startedMs = x.busy ? toEpochMs(x.startedTs) : null;
+            const hbMs = toEpochMs(x.hbTs);
+            const badgeAttr = startedMs != null ? ` data-rts="${startedMs}" data-rkind="slotrun"` : '';
+            const hbSpan = hbMs != null ? `<span data-rts="${hbMs}" data-rkind="hb"></span>` : '';
             const badgeCls = x.alert ? 'danger' : x.reclaiming ? 'amber' : x.busy ? 'gen' : '';
             const stText = x.st === 'dirty_blocked' ? t('阻塞', 'blocked')
               : x.st === 'offline' ? t('离线', 'offline')
@@ -1634,7 +1650,7 @@
                 <span class="badge ${badgeCls}"${badgeAttr}>${esc(stText)}</span>
               </div>
               ${x.taskLbl ? `<div class="trunc text-body ${x.alert ? 'danger' : ''}">${esc(x.taskLbl)}${x.act?.phase ? ` <span class="muted">· ${esc(x.act.phase)}</span>` : ''}</div>` : ''}
-              <div class="card-sub trunc">${esc(x.mode)} · cs:${x.cs}${x.ramStr}${hbSpan}</div>
+              <div class="card-sub trunc">${esc(x.mode)} · cs:${esc(x.cs)}${esc(x.ramStr)}${hbSpan}</div>
             </div>`;
           }).join('');
       setHtml(slotsGrid, slotsHtml);
@@ -1709,14 +1725,17 @@
           <span class="card-sub">${canControl ? t('已固定 · 可执行停止/取消', 'Pinned · Controls unlocked') : t('点击行查看详情 · 固定后可控制', 'Click for detail · Pin to control')}</span>
         </div>
         <table class="data-table"><thead><tr><th>${t('槽位/项目', 'Slot')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th><th>${t('开始', 'Start')}</th><th class="num">${t('已运行', 'Elapsed')}</th><th></th></tr></thead>
-        <tbody>${allActive.map((item, idx) => `<tr class="clickable" data-rjson="${idx}">
+        <tbody>${allActive.map((item, idx) => {
+          const startedMs = toEpochMs(item.startedAt);
+          return `<tr class="clickable" data-rjson="${idx}">
             <td><b>${esc(item.slot)}</b></td>
             <td class="trunc">${esc(item.task)}</td>
             <td class="muted">${esc(item.phase)}</td>
             <td class="muted tnum">${fmtClockTs(item.startedAt)}</td>
-            <td class="num accent val"${item.startedAt != null ? ` data-rts="${item.startedAt}" data-rkind="run"` : ''}>—</td>
+            <td class="num accent val"${startedMs != null ? ` data-rts="${startedMs}" data-rkind="run"` : ''}>—</td>
             <td class="actions">${activeButtons(item)}</td>
-          </tr>`).join('')}</tbody></table>
+          </tr>`;
+        }).join('')}</tbody></table>
       </div>` : '';
       setHtml(actEl, actHtml);
     }
@@ -1733,16 +1752,14 @@
         <table class="data-table"><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务 / 等待原因', 'Task / Wait Reason')}</th><th>${t('入队', 'Queued')}</th><th class="num">${t('已等待', 'Wait')}</th><th></th></tr></thead>
         <tbody>${shownQ.map((item, idx) => {
           const ts = item.createdAt || item.updatedAt;
-
-
-
+          const tsMs = toEpochMs(ts);
           const reason = item.waitingReason ? ` <span class="amber text-xs">· ${esc(item.waitingReason)}</span>` : '';
           return `<tr class="clickable" data-rjson="${baseIdx + idx}">
             <td><span class="badge">${esc(item.priority ?? (item._direct ? 'Dir' : ''))}</span></td>
             <td class="muted">${esc(item.repoBranchKey || item.projectName || item.target || item.project || '')}</td>
             <td class="trunc">${esc(item.displayName || item.task || item.sourceTaskId || '')}${reason}</td>
             <td class="muted tnum">${fmtClockTs(ts)}</td>
-            <td class="num val"${ts != null ? ` data-rts="${ts}" data-rkind="wait"` : ''}>—</td>
+            <td class="num val"${tsMs != null ? ` data-rts="${tsMs}" data-rkind="wait"` : ''}>—</td>
             <td class="actions">${queueButtons(item)}</td>
           </tr>`;
         }).join('')}</tbody></table>
@@ -1856,7 +1873,7 @@
         <div class="setting-row"><span>${t('展开全部账号（关闭时仅显示在用账号，闲置账号收缩为 +N）', 'Expand all accounts (off = active only, idle collapsed to +N)')}</span>
           <input type="checkbox" ${s.glassDockExpanded ? 'checked' : ''} data-set-bool="glassDockExpanded"></div>
         <div class="setting-row"><span>${t('任务栏最多显示额度环数', 'Max visible taskbar rings')}</span>
-          <input class="input-num" type="number" min="1" max="12" value="${s.glassDockMaxRings ?? 8}" data-set="glassDockMaxRings"></div>
+          <input class="input-num" type="number" min="1" max="12" value="${s.glassDockMaxRings ?? 6}" data-set="glassDockMaxRings"></div>
         <div class="setting-row"><span>${t('任务栏主题色板', 'Taskbar palette')}</span>
           <select data-set="backgroundPalette">
             ${['midnight', 'navy', 'plum', 'graphite', 'slate', 'obsidian', 'frost'].map(p => `<option value="${p}" ${palette === p ? 'selected' : ''}>${p[0].toUpperCase() + p.slice(1)}</option>`).join('')}

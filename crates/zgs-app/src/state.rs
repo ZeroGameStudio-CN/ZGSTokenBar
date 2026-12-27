@@ -154,6 +154,7 @@ pub struct RuntimeCoords {
     pub reset_sys_baselines: AtomicBool,
     pub quota_in_flight: AtomicBool,
     pub quota_pending_rerun: AtomicBool,
+    pub quota_user_initiated: AtomicBool,
     pub sync_in_flight: AtomicBool,
     pub router_hist_seq: AtomicU64,
     pub op_seq: AtomicU64,
@@ -171,6 +172,7 @@ impl Default for RuntimeCoords {
             reset_sys_baselines: AtomicBool::new(false),
             quota_in_flight: AtomicBool::new(false),
             quota_pending_rerun: AtomicBool::new(false),
+            quota_user_initiated: AtomicBool::new(false),
             sync_in_flight: AtomicBool::new(false),
             router_hist_seq: AtomicU64::new(0),
             op_seq: AtomicU64::new(0),
@@ -689,16 +691,6 @@ impl SharedAppState {
         self.ring_offset != old
     }
 
-    fn persist_draft(&mut self, draft: AppSettings) -> Result<(), String> {
-        if self.settings_write_protected {
-            return Err("Settings are write-protected.".into());
-        }
-        let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-        self.settings = draft.save_merged(&self.paths).map_err(|e| e.to_string())?;
-        self.revs.settings += 1;
-        Ok(())
-    }
-
     pub fn collapsed_overflow_stats(&self) -> (usize, usize) {
         let max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
         let (in_use_rings, unused_rings) = self.partition_eligible_dock_rings();
@@ -817,7 +809,7 @@ impl SharedAppState {
             parts.insert(
                 "quota".into(),
                 json!({
-                    "rev": self.revs.quota,
+                    "rev": self.revs.quota.saturating_add(self.revs.settings),
                     "value": {
                         "quota": self.quota,
                         "cardMeta": card_meta,
@@ -1579,6 +1571,9 @@ pub fn trigger_quota_refresh(
     user_initiated: bool,
 ) {
     let coords = state.read().unwrap().coords.clone();
+    if user_initiated {
+        coords.quota_user_initiated.store(true, Ordering::Release);
+    }
     if coords.quota_in_flight.swap(true, Ordering::AcqRel) {
         coords.quota_pending_rerun.store(true, Ordering::Release);
         return;
@@ -1611,8 +1606,10 @@ pub fn trigger_quota_refresh(
             }
         }
 
+        let mut notify_user = user_initiated;
         loop {
             coords.quota_pending_rerun.store(false, Ordering::Release);
+            notify_user |= coords.quota_user_initiated.swap(false, Ordering::AcqRel);
             let (paths, settings) = {
                 let s = state.read().unwrap();
                 (s.paths.clone(), s.settings.clone())
@@ -1641,7 +1638,27 @@ pub fn trigger_quota_refresh(
                 s.quota = snap;
                 s.codex_advice = advice;
                 s.revs.quota += 1;
-                if user_initiated {
+            }
+            if let Some(ev) = alert {
+                push_ui_command(&state, main_hwnd, UiCommand::ShowBalloon(ev));
+            }
+
+            if coords.quota_pending_rerun.swap(false, Ordering::AcqRel) {
+                notify_state_dirty(&state, main_hwnd);
+                continue;
+            }
+            // Clear `quota_in_flight` BEFORE updating `operation` / `revs.operation` so the
+            // WebView2 patch always observes `"quotaBusy": false` with a strictly newer rev.
+            coords.quota_in_flight.store(false, Ordering::Release);
+            if coords.quota_pending_rerun.swap(false, Ordering::AcqRel)
+                && !coords.quota_in_flight.swap(true, Ordering::AcqRel)
+            {
+                notify_state_dirty(&state, main_hwnd);
+                continue;
+            }
+            notify_user |= coords.quota_user_initiated.swap(false, Ordering::AcqRel);
+            if let Ok(mut s) = state.write() {
+                if notify_user {
                     let msg = if err_cnt == 0 {
                         if zh {
                             format!("已刷新 {card_cnt} 个账号额度")
@@ -1654,19 +1671,13 @@ pub fn trigger_quota_refresh(
                         format!("Refreshed {card_cnt} accounts ({err_cnt} partial errors)")
                     };
                     s.set_operation("refreshQuota", "success", msg);
+                } else {
+                    s.revs.operation += 1;
                 }
             }
-            if let Some(ev) = alert {
-                push_ui_command(&state, main_hwnd, UiCommand::ShowBalloon(ev));
-            }
             notify_state_dirty(&state, main_hwnd);
-
-            if !coords.quota_pending_rerun.load(Ordering::Acquire) {
-                break;
-            }
+            break;
         }
-        coords.quota_in_flight.store(false, Ordering::Release);
-        notify_state_dirty(&state, main_hwnd);
     });
 }
 
@@ -2133,7 +2144,12 @@ pub fn spawn_background_runtime(
             if cockpit_due && !coords.sync_in_flight.swap(true, Ordering::AcqRel) {
                 last_cockpit_sync = Some(Instant::now());
                 let _ = sync_cockpit_accounts(&paths).await;
-                let _ = manage_codex_accounts(&paths, "sync", &[], &[], true, 0, true);
+                let paths_bg = paths.clone();
+                let _ = rt_q
+                    .spawn_blocking(move || {
+                        manage_codex_accounts(&paths_bg, "sync", &[], &[], true, 0, true)
+                    })
+                    .await;
                 coords.sync_in_flight.store(false, Ordering::Release);
             }
             trigger_quota_refresh(quota_state.clone(), main_hwnd_raw, &rt_q, false);
@@ -2222,25 +2238,23 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
     }
     let st2 = state.clone();
     rt.spawn_blocking(move || {
-        // Share the IPC writer. Release the state lock during disk I/O, then check the revision.
-        let (saved, rev) = {
+        // Strict lock order: SETTINGS_WRITER -> brief state lock (never held across disk I/O).
+        let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let (paths, snapshot, rev) = {
             let s = st2.read().unwrap();
             if s.settings_write_protected {
                 return;
             }
-            let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-            let (paths, snapshot, rev) = (s.paths.clone(), s.settings.clone(), s.revs.settings);
-            drop(s);
-            let saved = snapshot.save_merged(&paths);
-            if !paths.isolated_data_root
-                && let Ok(merged) = &saved
-                && merged.open_at_login != snapshot.committed().open_at_login
-                && let Ok(exe) = std::env::current_exe()
-            {
-                apply_startup_registration(merged.open_at_login, &exe);
-            }
-            (saved, rev)
+            (s.paths.clone(), s.settings.clone(), s.revs.settings)
         };
+        let saved = snapshot.save_merged(&paths);
+        if !paths.isolated_data_root
+            && let Ok(merged) = &saved
+            && merged.open_at_login != snapshot.committed().open_at_login
+            && let Ok(exe) = std::env::current_exe()
+        {
+            apply_startup_registration(merged.open_at_login, &exe);
+        }
         if let Ok(merged) = saved {
             if let Ok(mut s) = st2.write() {
                 if s.revs.settings == rev {
@@ -2268,6 +2282,54 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
             notify_state_dirty(&st2, main_hwnd);
         }
     });
+}
+
+/// Persist settings for IPC handlers on the blocking pool with strict lock order
+/// (`SETTINGS_WRITER` -> brief `state` lock, never holding `state.write()` across disk I/O).
+async fn persist_settings_ipc<F, R>(
+    state: &Arc<RwLock<SharedAppState>>,
+    rt: &tokio::runtime::Handle,
+    bump_config: bool,
+    bump_ui: bool,
+    mutate: F,
+) -> Result<(R, bool), (&'static str, String, bool)>
+where
+    F: FnOnce(&SharedAppState, &mut AppSettings) -> Result<(bool, R), (&'static str, String, bool)>
+        + Send
+        + 'static,
+    R: Send + 'static,
+{
+    let st = state.clone();
+    rt.spawn_blocking(move || {
+        let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+        let (paths, should_write, draft, out) = {
+            let s = st.read().unwrap();
+            if s.settings_write_protected {
+                return Err(("settings_unavailable", "Settings are write-protected.".into(), false));
+            }
+            let mut draft = s.settings.clone();
+            let (should_write, out) = mutate(&s, &mut draft)?;
+            (s.paths.clone(), should_write, draft, out)
+        };
+        if !should_write {
+            return Ok((out, false));
+        }
+        let merged = draft
+            .save_merged(&paths)
+            .map_err(|e| ("settings_unavailable", e.to_string(), false))?;
+        let mut s = st.write().unwrap();
+        s.settings = merged;
+        s.revs.settings += 1;
+        if bump_config {
+            s.config_revision += 1;
+        }
+        if bump_ui {
+            s.ui_revision += 1;
+        }
+        Ok((out, true))
+    })
+    .await
+    .map_err(|e| ("internal_error", format!("Settings task failed: {e}"), true))?
 }
 
 async fn handle_ipc_request(
@@ -2312,30 +2374,35 @@ async fn handle_ipc_request(
             ApiResponseEnvelope::ok(rid, json!(mods))
         }
         "plugin.setEnabled" => {
-            let Some(id) = params.get("pluginId").and_then(|v| v.as_str()) else {
+            let Some(id) = params.get("pluginId").and_then(|v| v.as_str()).map(String::from) else {
                 return ApiResponseEnvelope::err(rid, "invalid_request", "pluginId required.", false);
             };
             let Some(enabled) = params.get("enabled").and_then(|v| v.as_bool()) else {
                 return ApiResponseEnvelope::err(rid, "invalid_request", "enabled required.", false);
             };
-            let res = {
-                let mut s = state.write().unwrap();
-                if s.settings_write_protected {
-                    return ApiResponseEnvelope::err(rid, "settings_unavailable", "Settings are write-protected.", false);
+            let id_q = id.clone();
+            match persist_settings_ipc(&state, &rt, true, false, move |_s, draft| {
+                if !draft.set_module_enabled(&id_q, enabled) {
+                    return Err(("plugin_not_found", "Module not found.".into(), false));
                 }
-                let mut draft = s.settings.clone();
-                if !draft.set_module_enabled(id, enabled) {
-                    return ApiResponseEnvelope::err(rid, "plugin_not_found", "Module not found.", false);
+                Ok((true, ()))
+            })
+            .await
+            {
+                Ok(_) => {
+                    let res = state
+                        .read()
+                        .unwrap()
+                        .settings
+                        .list_modules()
+                        .into_iter()
+                        .find(|m| m.id == id);
+                    push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
+                    notify_state_dirty(&state, main_hwnd);
+                    ApiResponseEnvelope::ok(rid, json!(res))
                 }
-                if let Err(e) = s.persist_draft(draft) {
-                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
-                }
-                s.config_revision += 1;
-                s.settings.list_modules().into_iter().find(|m| m.id == id)
-            };
-            push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
-            notify_state_dirty(&state, main_hwnd);
-            ApiResponseEnvelope::ok(rid, json!(res))
+                Err((code, msg, retryable)) => ApiResponseEnvelope::err(rid, code, &msg, retryable),
+            }
         }
         "ui.mini.preview" => {
             let outcome = state.write().unwrap().preview_command(&params);
@@ -2409,145 +2476,154 @@ async fn handle_ipc_request(
             )
         }
         "ui.mini.setArea" => {
-            let response = {
-                let mut s = state.write().unwrap();
-                if params["expectedUiRevision"].as_i64().is_some_and(|n| n > 0 && n != s.ui_revision) {
-                    return ApiResponseEnvelope::err(rid, "state_conflict", "UI revision changed.", true);
+            let params_bg = params.clone();
+            match persist_settings_ipc(&state, &rt, false, true, move |s, draft| {
+                if params_bg["expectedUiRevision"]
+                    .as_i64()
+                    .is_some_and(|n| n > 0 && n != s.ui_revision)
+                {
+                    return Err(("state_conflict", "UI revision changed.".into(), true));
                 }
-                let mut draft = s.settings.clone();
-                let mut resp = match draft.set_mini_area(&params) {
-                    Ok(v) => v,
-                    Err(e) => return ApiResponseEnvelope::err(rid, "invalid_arguments", e, false),
-                };
-                if let Err(e) = s.persist_draft(draft) {
-                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
+                let resp = draft
+                    .set_mini_area(&params_bg)
+                    .map_err(|e| ("invalid_arguments", e.to_string(), false))?;
+                Ok((true, resp))
+            })
+            .await
+            {
+                Ok((mut resp, _)) => {
+                    resp["uiRevision"] = Value::from(state.read().unwrap().ui_revision);
+                    push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
+                    notify_state_dirty(&state, main_hwnd);
+                    ApiResponseEnvelope::ok(rid, resp)
                 }
-                s.ui_revision += 1;
-                resp["uiRevision"] = Value::from(s.ui_revision);
-                resp
-            };
-            push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
-            notify_state_dirty(&state, main_hwnd);
-            ApiResponseEnvelope::ok(rid, response)
+                Err((code, msg, retryable)) => ApiResponseEnvelope::err(rid, code, &msg, retryable),
+            }
         }
         "ui.mini.setCollapsed" => {
             let toggle = params.get("toggle").and_then(|v| v.as_bool()).unwrap_or(false);
-            let collapsed = {
-                let mut s = state.write().unwrap();
+            let collapsed_arg = params.get("collapsed").and_then(|v| v.as_bool()).unwrap_or(false);
+            match persist_settings_ipc(&state, &rt, false, true, move |s, draft| {
                 let next = if toggle {
                     !s.settings.mini_provider_area_collapsed
                 } else {
-                    params.get("collapsed").and_then(|v| v.as_bool()).unwrap_or(false)
+                    collapsed_arg
                 };
-                let mut draft = s.settings.clone();
                 draft.mini_provider_area_collapsed = next;
-                if let Err(e) = s.persist_draft(draft) {
-                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
+                Ok((true, next))
+            })
+            .await
+            {
+                Ok((collapsed, _)) => {
+                    push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
+                    notify_state_dirty(&state, main_hwnd);
+                    ApiResponseEnvelope::ok(rid, json!({ "collapsed": collapsed }))
                 }
-                s.ui_revision += 1;
-                next
-            };
-            push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
-            notify_state_dirty(&state, main_hwnd);
-            ApiResponseEnvelope::ok(rid, json!({ "collapsed": collapsed }))
+                Err((code, msg, retryable)) => ApiResponseEnvelope::err(rid, code, &msg, retryable),
+            }
         }
         "ui.mini.moveArea" => {
-            let Some(area_id) = params.get("areaId").and_then(|v| v.as_str()) else {
+            let Some(area_id) = params.get("areaId").and_then(|v| v.as_str()).map(String::from) else {
                 return ApiResponseEnvelope::err(rid, "invalid_request", "areaId required.", false);
             };
-            let before_id = params.get("beforeAreaId").and_then(|v| v.as_str());
+            let before_id = params.get("beforeAreaId").and_then(|v| v.as_str()).map(String::from);
             let expected_rev = params
                 .get("expectedUiRevision")
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0);
-            let (changed, order, rev) = {
-                let mut s = state.write().unwrap();
+            match persist_settings_ipc(&state, &rt, false, true, move |s, draft| {
                 if expected_rev > 0 && expected_rev != s.ui_revision {
-                    return ApiResponseEnvelope::err(
+                    return Err(("state_conflict", "UI revision changed; retry move.".into(), true));
+                }
+                let ch = draft.move_dock_block(&area_id, before_id.as_deref()).map_err(|code| {
+                    ("invalid_request", format!("Invalid dock block ({code})."), false)
+                })?;
+                Ok((ch, ch))
+            })
+            .await
+            {
+                Ok((changed, _)) => {
+                    let (order, rev) = {
+                        let s = state.read().unwrap();
+                        (s.settings.dock_block_order.clone(), s.ui_revision)
+                    };
+                    if changed {
+                        push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
+                        notify_state_dirty(&state, main_hwnd);
+                    }
+                    ApiResponseEnvelope::ok(
                         rid,
-                        "state_conflict",
-                        "UI revision changed; retry move.",
-                        true,
-                    );
+                        json!({ "changed": changed, "dockBlockOrder": order, "uiRevision": rev }),
+                    )
                 }
-                let mut draft = s.settings.clone();
-                let ch = match draft.move_dock_block(area_id, before_id) {
-                    Ok(c) => c,
-                    Err(code) => {
-                        return ApiResponseEnvelope::err(
-                            rid,
-                            "invalid_request",
-                            &format!("Invalid dock block ({code})."),
-                            false,
-                        );
-                    }
-                };
-                if ch {
-                    if let Err(e) = s.persist_draft(draft) {
-                        return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
-                    }
-                    s.ui_revision += 1;
-                }
-                (ch, s.settings.dock_block_order.clone(), s.ui_revision)
-            };
-            if changed {
-                push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
-                notify_state_dirty(&state, main_hwnd);
+                Err((code, msg, retryable)) => ApiResponseEnvelope::err(rid, code, &msg, retryable),
             }
-            ApiResponseEnvelope::ok(
-                rid,
-                json!({ "changed": changed, "dockBlockOrder": order, "uiRevision": rev }),
-            )
         }
         "ui.dock.accountDisplay" => {
-            let provider = params.get("provider").and_then(|v| v.as_str()).unwrap_or("codex");
-            let mut s = state.write().unwrap();
-            let mut draft = s.settings.clone();
-            let mut changed = false;
-            if let Some(arr) = params.get("visibleTiers").and_then(|v| v.as_array()) {
-                let tiers: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
-                draft.set_visible_tiers(provider, tiers);
-                changed = true;
-            }
-            if let Some(open) = params.get("openOverflow").and_then(|v| v.as_bool()) {
-                draft.glass_dock_expanded = open;
-                if !open {
+            let provider = params
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("codex")
+                .to_string();
+            let tiers_opt: Option<Vec<String>> = params
+                .get("visibleTiers")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+            let open_opt = params.get("openOverflow").and_then(|v| v.as_bool());
+            let scroll_rows = params["scrollRows"].as_i64();
+            let prov_bg = provider.clone();
+            let changed = if tiers_opt.is_some() || open_opt.is_some() {
+                match persist_settings_ipc(&state, &rt, false, true, move |_s, draft| {
+                    if let Some(tiers) = tiers_opt {
+                        draft.set_visible_tiers(&prov_bg, tiers);
+                    }
+                    if let Some(open) = open_opt {
+                        draft.glass_dock_expanded = open;
+                    }
+                    Ok((true, ()))
+                })
+                .await
+                {
+                    Ok((_, ch)) => ch,
+                    Err((code, msg, retryable)) => {
+                        return ApiResponseEnvelope::err(rid, code, &msg, retryable);
+                    }
+                }
+            } else {
+                false
+            };
+            let resp = {
+                let mut s = state.write().unwrap();
+                if open_opt == Some(false) {
                     s.ring_offset = 0;
                 }
-                changed = true;
-            }
-            if changed {
-                if let Err(e) = s.persist_draft(draft) {
-                    return ApiResponseEnvelope::err(rid, "settings_unavailable", &e, false);
+                let mut sync_needed = changed;
+                if let Some(n) = scroll_rows {
+                    if s.scroll_accounts(n as isize) {
+                        sync_needed = true;
+                    }
                 }
-                s.ui_revision += 1;
-                s.pending_commands.push(UiCommand::SyncPlacement);
-                notify_main_raw(main_hwnd, WM_UI_COMMAND);
-            }
-            if let Some(n) = params["scrollRows"].as_i64() {
-                let moved = s.scroll_accounts(n as isize);
-                if moved {
+                if sync_needed {
                     s.pending_commands.push(UiCommand::SyncPlacement);
                     notify_main_raw(main_hwnd, WM_UI_COMMAND);
                 }
-            }
-            let (in_use_count, hidden_when_collapsed) = s.collapsed_overflow_stats();
-            let vis_summary: Vec<Value> = s
-                .dock_model()
-                .visible_rings
-                .iter()
-                .map(|r| json!({ "provider": r.provider, "key": r.card_key, "inUse": r.in_use }))
-                .collect();
-            let resp = json!({
-                "provider": provider,
-                "visibleTiers": s.settings.visible_tiers(provider),
-                "overflowMode": if s.settings.glass_dock_expanded { "inline-expanded" } else { "collapsed" },
-                "inUseCount": in_use_count,
-                "accountOffset":s.ring_offset,
-                "hiddenWhenCollapsed": hidden_when_collapsed,
-                "visibleRings": vis_summary,
-            });
-            drop(s);
+                let (in_use_count, hidden_when_collapsed) = s.collapsed_overflow_stats();
+                let vis_summary: Vec<Value> = s
+                    .dock_model()
+                    .visible_rings
+                    .iter()
+                    .map(|r| json!({ "provider": r.provider, "key": r.card_key, "inUse": r.in_use }))
+                    .collect();
+                json!({
+                    "provider": provider,
+                    "visibleTiers": s.settings.visible_tiers(&provider),
+                    "overflowMode": if s.settings.glass_dock_expanded { "inline-expanded" } else { "collapsed" },
+                    "inUseCount": in_use_count,
+                    "accountOffset": s.ring_offset,
+                    "hiddenWhenCollapsed": hidden_when_collapsed,
+                    "visibleRings": vis_summary,
+                })
+            };
             if changed {
                 notify_state_dirty(&state, main_hwnd);
             }
@@ -2617,35 +2693,56 @@ async fn handle_ipc_request(
         "app.requestRefresh" => {
             let reload = params.get("reloadSettings").and_then(|v| v.as_bool()).unwrap_or(false);
             if reload {
+                let st_bg = state.clone();
+                let loaded = rt
+                    .spawn_blocking(move || {
+                        let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+                        let paths = st_bg.read().unwrap().paths.clone();
+                        AppSettings::load_checked(&paths)
+                    })
+                    .await;
                 let mut s = state.write().unwrap();
-                let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(loaded) = AppSettings::load_checked(&s.paths) {
-                    s.settings = loaded;
-                    s.settings_write_protected = false;
-                    s.revs.settings += 1;
-                } else {
-                    s.settings_write_protected = true;
-                    return ApiResponseEnvelope::err(
-                        rid,
-                        "settings_unavailable",
-                        "Reload failed. Last good settings retained.",
-                        true,
-                    );
+                match loaded {
+                    Ok(Ok(next)) => {
+                        s.settings = next;
+                        s.settings_write_protected = false;
+                        s.revs.settings += 1;
+                        s.revs.quota += 1;
+                    }
+                    _ => {
+                        s.settings_write_protected = true;
+                        return ApiResponseEnvelope::err(
+                            rid,
+                            "settings_unavailable",
+                            "Reload failed. Last good settings retained.",
+                            true,
+                        );
+                    }
                 }
             }
             trigger_quota_refresh(state.clone(), main_hwnd, &rt, false);
+            push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
             notify_state_dirty(&state, main_hwnd);
             ApiResponseEnvelope::ok(rid, json!({}))
         }
         "codex.accounts.manage" => {
             let paths = state.read().unwrap().paths.clone();
-            let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            let action = params
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .to_string();
             let files: Vec<String> = params.get("files").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let ids: Vec<String> = params.get("ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
             let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            match manage_codex_accounts(&paths, action, &files, &ids, all, offset, true) {
-                Ok(res) => {
+            let res = rt
+                .spawn_blocking(move || {
+                    manage_codex_accounts(&paths, &action, &files, &ids, all, offset, true)
+                })
+                .await;
+            match res {
+                Ok(Ok(res)) => {
                     if res.refresh_requested {
                         let st_c = state.clone();
                         rt.spawn_blocking(move || refresh_codex_accounts_cache(&st_c, main_hwnd));
@@ -2653,7 +2750,8 @@ async fn handle_ipc_request(
                     }
                     ApiResponseEnvelope::ok(rid, json!(res))
                 }
-                Err(e) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
+                Ok(Err(e)) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
+                Err(e) => ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true),
             }
         }
         "cockpit.accounts.manage" => {
@@ -2668,9 +2766,17 @@ async fn handle_ipc_request(
                     Err(e) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
                 }
             } else {
-                let platform = params.get("platform").and_then(|v| v.as_str());
+                let platform = params.get("platform").and_then(|v| v.as_str()).map(String::from);
                 let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                ApiResponseEnvelope::ok(rid, list_cockpit_accounts(&paths, platform, offset))
+                match rt
+                    .spawn_blocking(move || {
+                        list_cockpit_accounts(&paths, platform.as_deref(), offset)
+                    })
+                    .await
+                {
+                    Ok(v) => ApiResponseEnvelope::ok(rid, v),
+                    Err(e) => ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true),
+                }
             }
         }
         "app.requestExit" => {
@@ -2733,10 +2839,22 @@ pub fn handle_webview_message(
             let rt2 = rt.clone();
             rt.spawn(async move {
                 let cockpit_res = sync_cockpit_accounts(&paths).await;
-                let codex_res =
-                    manage_codex_accounts(&paths, "sync", &[], &[], true, 0, true);
+                let paths_bg = paths.clone();
+                let st_bg = st2.clone();
+                let codex_res = rt2
+                    .spawn_blocking(move || {
+                        let res = manage_codex_accounts(&paths_bg, "sync", &[], &[], true, 0, true);
+                        refresh_codex_accounts_cache(&st_bg, main_hwnd);
+                        res
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(zgs_core::providers::accounts::AccountsError {
+                            code: "internal_error",
+                            message: format!("Codex sync task failed: {e}"),
+                        })
+                    });
                 coords.sync_in_flight.store(false, Ordering::Release);
-                refresh_codex_accounts_cache(&st2, main_hwnd);
 
                 let (status, msg) = match (&cockpit_res, &codex_res) {
                     (Ok(cv), Ok(cx)) => {
@@ -2895,6 +3013,7 @@ pub fn handle_webview_message(
                     s.settings
                         .set_dock_item_hidden_with_aliases(dock_id, &[card_key, provider, mod_id], hidden);
                     s.revs.settings += 1;
+                    s.revs.quota += 1;
                     s.set_operation(
                         "toggleHideCard",
                         "success",
@@ -2918,6 +3037,7 @@ pub fn handle_webview_message(
                 let zh = s.settings.locale.starts_with("zh");
                 s.settings.hidden_dock_items.clear();
                 s.revs.settings += 1;
+                s.revs.quota += 1;
                 s.set_operation(
                     "clearHiddenItems",
                     "success",
@@ -2938,6 +3058,7 @@ pub fn handle_webview_message(
                     let mut s = state.write().unwrap();
                     s.settings.set_visible_tiers(prov, tiers);
                     s.revs.settings += 1;
+                    s.revs.quota += 1;
                 }
                 save_settings_bg(state, rt, main_hwnd);
                 notify_state_dirty(state, main_hwnd);
@@ -2954,6 +3075,7 @@ pub fn handle_webview_message(
                     let mut s = state.write().unwrap();
                     s.settings.set_provider_ring_window_mode(prov, mode);
                     s.revs.settings += 1;
+                    s.revs.quota += 1;
                 }
                 save_settings_bg(state, rt, main_hwnd);
                 notify_state_dirty(state, main_hwnd);
@@ -3810,5 +3932,52 @@ mod tests {
         ));
         assert_eq!(rev, 12);
         assert_eq!(quota.cards[0].account_today_tokens, Some(200_000_000));
+    }
+
+    #[test]
+    fn quota_patch_rev_advances_on_settings_change_and_operation_reports_not_busy() {
+        let tmp = std::env::temp_dir().join(format!("zgs-patch-rev-{}", uuid::Uuid::new_v4().simple()));
+        let mut paths = AppPaths::for_data_dir(tmp.clone());
+        paths.cockpit_dir = tmp.join("cockpit");
+        paths.bridge_registry = tmp.join("bridge").join("instances.json");
+        let mut s = SharedAppState::new(paths);
+        s.quota.cards = vec![test_card("codex.a", "codex", 20.0, "local", Some("h1"))];
+        s.revs.quota = 5;
+        s.revs.settings = 2;
+        s.revs.operation = 1;
+
+        let mut sent = DomainRevs::default();
+        let snap1: Value = serde_json::from_str(
+            &s.build_webview_patch("quota", true, &mut sent, true).unwrap(),
+        )
+        .unwrap();
+        let rev1 = snap1["parts"]["quota"]["rev"].as_u64().unwrap();
+        assert_eq!(rev1, 7);
+        assert_eq!(snap1["parts"]["quota"]["value"]["cardMeta"]["codex.a"]["hidden"], false);
+
+        // Simulate hiding a card via settings change ONLY (even without bumping revs.quota):
+        // quota part rev MUST still strictly increase so app.js never drops the update.
+        let did = s.quota.cards[0].dock_item_id();
+        s.settings.set_dock_item_hidden_with_aliases(&did, &["codex.a", "codex"], true);
+        s.revs.settings += 1;
+        let patch2: Value = serde_json::from_str(
+            &s.build_webview_patch("quota", true, &mut sent, false).unwrap(),
+        )
+        .unwrap();
+        let rev2 = patch2["parts"]["quota"]["rev"].as_u64().unwrap();
+        assert!(rev2 > rev1, "quota rev must advance from {rev1}, got {rev2}");
+        assert_eq!(patch2["parts"]["quota"]["value"]["cardMeta"]["codex.a"]["hidden"], true);
+
+        // Clearing quota_in_flight before bumping revs.operation delivers quotaBusy=false.
+        s.coords.quota_in_flight.store(false, Ordering::Release);
+        s.revs.operation += 1;
+        let patch3: Value = serde_json::from_str(
+            &s.build_webview_patch("quota", true, &mut sent, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(patch3["parts"]["operation"]["value"]["quotaBusy"], false);
+        assert_eq!(patch3["parts"]["operation"]["rev"], 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

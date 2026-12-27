@@ -18,9 +18,21 @@ const DEVICE_SIZE: u32 = size_of::<RAWINPUTDEVICE>() as u32;
 pub struct PressListener(HWND);
 
 fn mouse_owner() -> Result<Option<HWND>, ()> {
-    let mut devices = [RAWINPUTDEVICE::default(); 16];
-    let mut count = devices.len() as u32;
-    let read = unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, DEVICE_SIZE) };
+    let mut count = 0u32;
+    let first = unsafe { GetRegisteredRawInputDevices(None, &mut count, DEVICE_SIZE) };
+    if first == u32::MAX && count == 0 {
+        return Err(());
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut devices = vec![RAWINPUTDEVICE::default(); count as usize];
+    let read = unsafe {
+        GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, DEVICE_SIZE)
+    };
+    if read == u32::MAX {
+        return Err(());
+    }
     let devices = devices.get(..read as usize).ok_or(())?;
     Ok(devices.iter().find(|d| d.usUsagePage == 1 && d.usUsage == 2).map(|d| d.hwndTarget))
 }
@@ -38,7 +50,8 @@ impl PressListener {
 
 impl Drop for PressListener {
     fn drop(&mut self) {
-        if mouse_owner() == Ok(Some(self.0)) {
+        // Always remove our registration unless another HWND actively replaced ownership.
+        if !matches!(mouse_owner(), Ok(Some(owner)) if owner != self.0) {
             let mouse = RAWINPUTDEVICE {
                 usUsagePage: 1,
                 usUsage: 2,

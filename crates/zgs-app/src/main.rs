@@ -206,6 +206,8 @@ struct UiThreadContext {
     dock_hwnd: Cell<HWND>,
     preview_hwnd: HWND,
     explicit_quit: AtomicBool,
+    import_picker_in_flight: Arc<AtomicBool>,
+    csv_export_in_flight: Arc<AtomicBool>,
     renderer: RefCell<DockRenderer>,
     preview_renderer: RefCell<PreviewRenderer>,
     taskbar: RefCell<TaskbarHostState>,
@@ -369,7 +371,7 @@ fn main() {
         RegisterClassW(&panel_cls);
 
         let broadcast_hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
             w!("ZGSTokenBarBroadcastClass"),
             w!("ZGSTokenBar Broadcast"),
             WS_POPUP,
@@ -433,6 +435,8 @@ fn main() {
             dock_hwnd: Cell::new(dock_hwnd),
             preview_hwnd,
             explicit_quit: AtomicBool::new(false),
+            import_picker_in_flight: Arc::new(AtomicBool::new(false)),
+            csv_export_in_flight: Arc::new(AtomicBool::new(false)),
             renderer: RefCell::new(renderer),
             preview_renderer: RefCell::new(preview_renderer),
             taskbar: RefCell::new(TaskbarHostState::default()),
@@ -1185,12 +1189,26 @@ fn on_leave_check_tick(ctx: &UiThreadContext) {
     }
 }
 
+struct AtomicFlagReset(Arc<AtomicBool>);
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 fn spawn_codex_import_picker(ctx: &UiThreadContext) {
+    if ctx.import_picker_in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Pin panel so WM_ACTIVATE(WA_INACTIVE) from the native modal dialog never hides the owner.
+    ctx.panel.set_pinned(true);
+    let flag = ctx.import_picker_in_flight.clone();
     let state = ctx.state.clone();
     let main_hwnd_raw = ctx.broadcast_hwnd.0 as isize;
     let owner_raw = ctx.panel.hwnd.0 as isize;
     let zh = state.read().unwrap().settings.locale.starts_with("zh");
     std::thread::spawn(move || {
+        let _guard = AtomicFlagReset(flag);
         let files = pick_codex_json_files(HWND(owner_raw as *mut _), zh);
         if files.is_empty() {
             return;
@@ -1338,6 +1356,11 @@ fn handle_ui_commands(ctx: &UiThreadContext) {
 }
 
 fn spawn_router_csv_export(ctx: &UiThreadContext, project_key: String) {
+    if ctx.csv_export_in_flight.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    ctx.panel.set_pinned(true);
+    let flag = ctx.csv_export_in_flight.clone();
     let state = ctx.state.clone();
     let rt = ctx.rt_handle.clone();
     let main_hwnd_raw = ctx.broadcast_hwnd.0 as isize;
@@ -1358,6 +1381,7 @@ fn spawn_router_csv_export(ctx: &UiThreadContext, project_key: String) {
         (zh, pk)
     };
     if resolved_key.is_empty() {
+        flag.store(false, Ordering::Release);
         if let Ok(mut s) = state.write() {
             s.set_operation(
                 "exportRouterCsv",
@@ -1373,10 +1397,12 @@ fn spawn_router_csv_export(ctx: &UiThreadContext, project_key: String) {
         chrono::Local::now().format("%Y%m%d-%H%M")
     );
     std::thread::spawn(move || {
+        let guard = AtomicFlagReset(flag);
         let Some(path) = pick_save_csv_path(HWND(owner_raw as *mut _), &default_name, zh) else {
             return;
         };
         rt.spawn(async move {
+            let _guard = guard;
             let client = zgs_core::router::RouterClient::default();
             match client.export_csv(&resolved_key).await {
                 Ok(csv) => {
@@ -1385,7 +1411,12 @@ fn spawn_router_csv_export(ctx: &UiThreadContext, project_key: String) {
                         out.push('\u{FEFF}');
                     }
                     out.push_str(&csv);
-                    let write_res = std::fs::write(&path, out.as_bytes());
+                    let path_w = path.clone();
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        std::fs::write(&path_w, out.as_bytes())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
                     if let Ok(mut s) = state.write() {
                         match write_res {
                             Ok(_) => s.set_operation(
@@ -1640,6 +1671,13 @@ unsafe extern "system" fn broadcast_wnd_proc(
         }
         WM_TIMER if wparam.0 == TIMER_WATCHDOG => {
             if let Some(ctx) = current_ctx() {
+                if !ctx.state.read().unwrap().paths.isolated_data_root {
+                    if let Ok(mut tray) = ctx.tray.try_borrow_mut() {
+                        if !tray.is_added() {
+                            tray.ensure_installed();
+                        }
+                    }
+                }
                 let (dragging, release_preview_buf) = ctx
                     .interaction
                     .try_borrow_mut()
@@ -1741,7 +1779,7 @@ unsafe extern "system" fn broadcast_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+        WM_DISPLAYCHANGE => {
             if let Some(ctx) = current_ctx() {
                 hide_preview(&ctx);
                 if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
@@ -1756,6 +1794,52 @@ unsafe extern "system" fn broadcast_wnd_proc(
                 ctx.panel.reposition(anchor, dpi);
                 unsafe {
                     let _ = SetTimer(Some(hwnd), TIMER_SESSION_SETTLE, 700, None);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            // Filter WM_SETTINGCHANGE so unrelated system broadcasts (Environment, Policy, intl, etc.)
+            // never thrash D2D resources or dismiss the user's preview/panel.
+            let relevant_spi = matches!(wparam.0, 0x002A | 0x002F | 0x009F); // NONCLIENTMETRICS | WORKAREA | LOGICALDPIOVERRIDE
+            let area = if lparam.0 != 0 {
+                unsafe {
+                    let ptr = lparam.0 as *const u16;
+                    let mut len = 0usize;
+                    while len < 64 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    Some(String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len)))
+                }
+            } else {
+                None
+            };
+            let is_theme = area
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ImmersiveColorSet"));
+            let relevant_area = is_theme
+                || area.as_deref().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("TraySettings")
+                        || s.eq_ignore_ascii_case("WindowMetrics")
+                        || s.eq_ignore_ascii_case("UserPreferencesMask")
+                });
+            if relevant_spi || relevant_area {
+                if let Some(ctx) = current_ctx() {
+                    if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
+                        tb.invalidate_cache();
+                    }
+                    if is_theme {
+                        if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
+                            r.invalidate_cache();
+                        }
+                    }
+                    sync_placement(&ctx, false);
+                    let anchor = get_window_screen_bounds(ctx.dock());
+                    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+                    ctx.panel.reposition(anchor, dpi);
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), TIMER_SESSION_SETTLE, 700, None);
+                    }
                 }
             }
             LRESULT(0)
@@ -2292,7 +2376,10 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            show_tray_menu(hwnd, Some((x, y)));
+            // Use top-level `broadcast_hwnd` as popup owner because `dock_hwnd` may be embedded
+            // as WS_CHILD inside Shell_TrayWnd (where SetForegroundWindow(child) fails).
+            let owner = current_ctx().map(|c| c.broadcast_hwnd).unwrap_or(hwnd);
+            show_tray_menu(owner, Some((x, y)));
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_HOVER_DWELL => {

@@ -1,4 +1,4 @@
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
@@ -6,8 +6,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IMAGE_ICON, LoadImageW,
-    LR_DEFAULTSIZE, LR_SHARED, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, SetForegroundWindow,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_APP,
+    LR_DEFAULTSIZE, LR_SHARED, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_APP,
+    WM_NULL,
 };
 use windows::core::{PCSTR, PCWSTR, w};
 
@@ -61,6 +62,10 @@ impl TrayIcon {
         s
     }
 
+    pub fn is_added(&self) -> bool {
+        self.added
+    }
+
     pub fn ensure_installed(&mut self) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -74,7 +79,7 @@ impl TrayIcon {
             if let Ok(hmod) = GetModuleHandleW(None) {
                 if let Ok(icon) = LoadImageW(
                     Some(hmod.into()),
-                    PCWSTR(1 as *const u16),
+                    PCWSTR(std::ptr::without_provenance::<u16>(1)),
                     IMAGE_ICON,
                     16,
                     16,
@@ -237,6 +242,8 @@ impl TrayIcon {
                 hwnd,
                 None,
             );
+            // KB135788: force a task switch after TrackPopupMenu so subsequent popups dismiss cleanly.
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             cmd.0 as u32
         }

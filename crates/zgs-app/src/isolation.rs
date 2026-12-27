@@ -17,7 +17,8 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, INFINITE, InitializeProcThreadAttributeList,
     LPPROC_THREAD_ATTRIBUTE_LIST, OpenEventW, OpenProcess, PROCESS_CREATE_PROCESS,
     PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, STARTUPINFOEXW, STARTUPINFOW,
-    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, UpdateProcThreadAttribute, WaitForSingleObject,
+    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, UpdateProcThreadAttribute, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetWindowThreadProcessId, PostMessageW,
@@ -78,20 +79,23 @@ pub fn try_relaunch_outside_job(isolated_data_root: bool) -> bool {
         return false;
     };
     let exe_str = exe.to_string_lossy().to_string();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Forward only the documented desktop startup flag (`--settings`), dropping arbitrary args.
+    let args: Vec<String> = if std::env::args_os()
+        .skip(1)
+        .any(|a| a == OsStr::new("--settings"))
+    {
+        vec!["--settings".to_string()]
+    } else {
+        Vec::new()
+    };
     let app_cmdline = build_cmdline(&exe_str, &args);
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().to_string());
 
-    let cmd_exe = std::env::var("SystemRoot")
-        .map(|r| format!(r"{r}\System32\cmd.exe"))
-        .unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
-    let broker_cmdline = format!("{} /d /s /v:off /c \"{app_cmdline}\"", quote_arg(&cmd_exe));
-
-    // 1) Try Explorer-parented hidden cmd.exe broker (escapes non-breakaway nested jobs).
+    // 1) Try direct Explorer-parented launch (inherits Explorer's jobless lifetime without cmd.exe shell parsing).
     if run_handshake(|token| {
-        spawn_with_explorer_parent(&cmd_exe, &broker_cmdline, cwd.as_deref(), token)
+        spawn_with_explorer_parent(&exe_str, &app_cmdline, cwd.as_deref(), token)
     }) {
         return true;
     }
@@ -102,7 +106,7 @@ pub fn try_relaunch_outside_job(isolated_data_root: bool) -> bool {
     false
 }
 
-fn run_handshake<F: FnOnce(&str) -> bool>(spawn_fn: F) -> bool {
+fn run_handshake<F: FnOnce(&str) -> Option<HANDLE>>(spawn_fn: F) -> bool {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let ready_w = wide(&format!("{HANDSHAKE_PREFIX}{token}"));
     let acc_w = wide(&format!("{HANDSHAKE_PREFIX}{token}.accepted"));
@@ -114,7 +118,16 @@ fn run_handshake<F: FnOnce(&str) -> bool>(spawn_fn: F) -> bool {
             let _ = CloseHandle(ready);
             return false;
         };
-        let ok = spawn_fn(&token) && WaitForSingleObject(ready, 5_000) == WAIT_OBJECT_0;
+        let ok = if let Some(child_proc) = spawn_fn(&token) {
+            let handles = [ready, child_proc];
+            // Wait on both the readiness event and child process handle so an early child exit
+            // fails fast instead of blocking startup for 5 seconds.
+            let wait = WaitForMultipleObjects(&handles, false, 5_000);
+            let _ = CloseHandle(child_proc);
+            wait == WAIT_OBJECT_0
+        } else {
+            false
+        };
         if ok {
             let _ = SetEvent(accepted);
         }
@@ -221,7 +234,7 @@ fn spawn_with_explorer_parent(
     cmdline: &str,
     cwd: Option<&str>,
     token: &str,
-) -> bool {
+) -> Option<HANDLE> {
     let app_w = wide(app_path);
     let cwd_w = cwd.map(wide);
     let env_block = build_unicode_env_block(token);
@@ -255,7 +268,7 @@ fn spawn_with_explorer_parent(
             )
             .is_ok();
 
-            let mut spawned = false;
+            let mut child_proc = None;
             if upd_ok {
                 let mut si = STARTUPINFOEXW::default();
                 si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -277,21 +290,20 @@ fn spawn_with_explorer_parent(
                 .is_ok()
                 {
                     let _ = CloseHandle(pi.hThread);
-                    let _ = CloseHandle(pi.hProcess);
-                    spawned = true;
+                    child_proc = Some(pi.hProcess);
                 }
             }
             DeleteProcThreadAttributeList(attr_list);
             let _ = CloseHandle(parent);
-            if spawned {
-                return true;
+            if child_proc.is_some() {
+                return child_proc;
             }
         }
     }
-    false
+    None
 }
 
-fn spawn_breakaway(app_path: &str, cmdline: &str, cwd: Option<&str>, token: &str) -> bool {
+fn spawn_breakaway(app_path: &str, cmdline: &str, cwd: Option<&str>, token: &str) -> Option<HANDLE> {
     let app_w = wide(app_path);
     let cwd_w = cwd.map(wide);
     let env_block = build_unicode_env_block(token);
@@ -320,9 +332,10 @@ fn spawn_breakaway(app_path: &str, cmdline: &str, cwd: Option<&str>, token: &str
         .is_ok();
         if ok {
             let _ = CloseHandle(pi.hThread);
-            let _ = CloseHandle(pi.hProcess);
+            Some(pi.hProcess)
+        } else {
+            None
         }
-        ok
     }
 }
 
