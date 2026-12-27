@@ -651,6 +651,10 @@ impl AppSettings {
             "enableAlerts": self.enable_alerts,
             "enableAnimations": self.enable_animations,
             "embedInTaskbar": self.embed_in_taskbar,
+            "taskbarDocked": self.taskbar_docked,
+            "useTaskbarRings": self.use_taskbar_rings,
+            "autoRefreshClaudeOAuth": self.auto_refresh_claude_oauth,
+            "glassDockMaxRings": self.glass_dock_max_rings,
             "hiddenDockItems": self.hidden_dock_items,
         })
     }

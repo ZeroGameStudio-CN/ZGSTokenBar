@@ -836,7 +836,8 @@ impl UnifiedConversationScanner {
         let projects = paths.claude_dir.join("projects");
         let cutoff = now - Duration::days(14);
         let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
-        collect_recent_jsonl(&projects, cutoff, None, 2, &mut |p, mt, _| {
+        // Depth 3 traverses `<projects>/<project-slug>/<session-uuid>/subagents/agent-*.jsonl`.
+        collect_recent_jsonl(&projects, cutoff, None, 3, &mut |p, mt, _| {
             candidates.push((p, mt));
         });
         candidates.sort_by(|a, b| b.1.cmp(&a.1));
@@ -873,34 +874,43 @@ impl UnifiedConversationScanner {
         live_sessions: &mut Vec<LiveSessionState>,
     ) {
         let sessions_dir = paths.grok_dir.join("sessions");
-        let Ok(entries) = fs::read_dir(&sessions_dir) else {
-            return;
-        };
         let cutoff = now - Duration::days(14);
         let mut candidates: Vec<(String, PathBuf, DateTime<Utc>)> = Vec::new();
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() {
-                continue;
-            }
-            let mut latest: Option<DateTime<Utc>> = None;
-            for name in ["summary.json", "usage.json", "updates.jsonl"] {
-                if let Ok(meta) = fs::metadata(dir.join(name)) {
-                    if let Ok(mt) = meta.modified() {
-                        let dt: DateTime<Utc> = mt.into();
-                        if latest.is_none_or(|p| dt > p) {
-                            latest = Some(dt);
+        fn collect_grok_dirs(
+            dir: &Path,
+            cutoff: DateTime<Utc>,
+            depth: usize,
+            out: &mut Vec<(String, PathBuf, DateTime<Utc>)>,
+        ) {
+            let Ok(entries) = fs::read_dir(dir) else { return };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let sub = entry.path();
+                let mut latest: Option<DateTime<Utc>> = None;
+                for name in ["summary.json", "usage.json", "updates.jsonl"] {
+                    if let Ok(meta) = fs::metadata(sub.join(name)) {
+                        if let Ok(mt) = meta.modified() {
+                            let dt: DateTime<Utc> = mt.into();
+                            if latest.is_none_or(|p| dt > p) {
+                                latest = Some(dt);
+                            }
                         }
                     }
                 }
-            }
-            if let Some(dt) = latest {
-                if dt >= cutoff {
-                    let sid = entry.file_name().to_string_lossy().to_string();
-                    candidates.push((sid, dir, dt));
+                if let Some(dt) = latest {
+                    if dt >= cutoff {
+                        let sid = entry.file_name().to_string_lossy().to_string();
+                        out.push((sid, sub, dt));
+                    }
+                } else if depth > 1 {
+                    collect_grok_dirs(&sub, cutoff, depth - 1, out);
                 }
             }
         }
+        collect_grok_dirs(&sessions_dir, cutoff, 3, &mut candidates);
         candidates.sort_by(|a, b| b.2.cmp(&a.2));
         candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
 
@@ -2343,6 +2353,7 @@ struct ClaudeFileState {
     last_entry_type: Option<String>,
     current_msg_id: Option<String>,
     last_stop_reason: Option<String>,
+    turn_ended_by_system: bool,
     turn_duration_ms: Option<f64>,
     messages: HashMap<String, ClaudeMessage>,
     message_order: VecDeque<String>,
@@ -2374,6 +2385,7 @@ impl ClaudeFileState {
             last_entry_type: None,
             current_msg_id: None,
             last_stop_reason: None,
+            turn_ended_by_system: false,
             turn_duration_ms: None,
             messages: HashMap::new(),
             message_order: VecDeque::new(),
@@ -2465,17 +2477,25 @@ impl ClaudeFileState {
             // Clear previous message's stop_reason so streaming chunks (stop_reason=null) stay `generating`!
             self.current_msg_id = None;
             self.last_stop_reason = None;
+            self.turn_ended_by_system = false;
             if let Some(t) = ts {
                 self.last_boundary_ts = Some(t);
                 self.phase_started_at = Some(t);
             }
-        } else if ev_type == "system" && root.get("subtype").and_then(|v| v.as_str()) == Some("turn_duration") {
-            if let Some(ms) = root.get("durationMs").and_then(|v| v.as_f64()) {
-                if ms.is_finite() && ms >= 0.0 {
-                    self.turn_duration_ms = Some(ms);
+        } else if ev_type == "system" {
+            let subtype = root.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+            if subtype == "turn_duration" {
+                if let Some(ms) = root.get("durationMs").and_then(|v| v.as_f64()) {
+                    if ms.is_finite() && ms >= 0.0 {
+                        self.turn_duration_ms = Some(ms);
+                    }
                 }
+                self.turn_ended_by_system = true;
+            } else if matches!(subtype, "stop_hook_summary" | "api_error") {
+                self.turn_ended_by_system = true;
             }
         } else if ev_type == "assistant" {
+            self.turn_ended_by_system = false;
             let Some(msg) = root.get("message") else { return };
             let key = self.message_key(non_empty_str(msg, "id"), non_empty_str(&root, "requestId"));
             let usage = msg.get("usage").unwrap_or(&Value::Null);
@@ -2623,8 +2643,12 @@ impl ClaudeFileState {
     }
 
     fn is_completed(&self) -> bool {
-        self.last_entry_type.as_deref() == Some("assistant")
-            && matches!(self.last_stop_reason.as_deref(), Some("end_turn" | "stop_sequence" | "max_tokens"))
+        self.turn_ended_by_system
+            || (self.last_entry_type.as_deref() == Some("assistant")
+                && matches!(
+                    self.last_stop_reason.as_deref(),
+                    Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
+                ))
     }
 
     fn active_phase(&self) -> String {

@@ -36,22 +36,56 @@ pub struct QuotaRateSample {
 pub struct QuotaRateHistory {
     #[serde(default)]
     pub series: HashMap<String, Vec<QuotaRateSample>>,
+    #[serde(skip)]
+    write_protected: bool,
 }
 
 impl QuotaRateHistory {
     pub fn load(paths: &AppPaths) -> Self {
-        let p = paths.data_dir.join("quota-rate-history.json");
-        fs::read_to_string(p)
+        let p = paths.quota_rate_history_path();
+        if !p.exists() {
+            return Self::default();
+        }
+        match fs::read_to_string(&p)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+        {
+            Some(h) => h,
+            None => Self {
+                series: HashMap::new(),
+                write_protected: true,
+            },
+        }
     }
 
     pub fn save(&self, paths: &AppPaths) {
-        let p = paths.data_dir.join("quota-rate-history.json");
+        if self.write_protected {
+            return;
+        }
+        let p = paths.quota_rate_history_path();
         if let Ok(bytes) = serde_json::to_vec(self) {
             let _ = atomic_write_locked(&p, &bytes);
         }
+    }
+
+    /// Locked read-modify-write so concurrent readers/writers never overwrite or wipe history
+    /// on transient sharing failures.
+    pub fn record_and_save(paths: &AppPaths, cards: &[QuotaCard], now: DateTime<Utc>) -> Self {
+        let p = paths.quota_rate_history_path();
+        let Ok(_lock) = crate::paths::FileLock::acquire(&p, std::time::Duration::from_secs(3))
+        else {
+            let mut h = Self::load(paths);
+            h.record(cards, now);
+            return h;
+        };
+        let mut h = Self::load(paths);
+        h.record(cards, now);
+        if !h.write_protected {
+            if let Ok(bytes) = serde_json::to_vec(&h) {
+                let _ = crate::paths::atomic_write_unlocked(&p, &bytes);
+            }
+        }
+        h
     }
 
     pub fn record(&mut self, cards: &[QuotaCard], now: DateTime<Utc>) {

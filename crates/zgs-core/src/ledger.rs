@@ -382,6 +382,12 @@ pub struct UnifiedTokenLedger {
     journals: HashMap<PathBuf, UsageJournal>,
 }
 
+enum LedgerRead<T> {
+    Ok(T),
+    TransientIo,
+    WriteProtected,
+}
+
 impl UnifiedTokenLedger {
     pub fn new(paths: AppPaths) -> Self {
         let mut ledger = Self {
@@ -410,8 +416,19 @@ impl UnifiedTokenLedger {
     }
 
     fn reload_summary(&mut self) {
-        let codex = self.read_codex_summary();
-        let ext = self.read_ext_state();
+        let codex_res = self.read_codex_summary_locked();
+        let ext_res = self.read_ext_state_locked();
+        if matches!(codex_res, LedgerRead::TransientIo) || matches!(ext_res, LedgerRead::TransientIo) {
+            return;
+        }
+        let codex = match codex_res {
+            LedgerRead::Ok(v) => Some(v),
+            _ => None,
+        };
+        let ext = match ext_res {
+            LedgerRead::Ok(v) => Some(v),
+            _ => None,
+        };
         self.cached_summary = build_summary_from(codex, ext.as_ref());
         self.last_summary_day = Some(Local::now().date_naive());
     }
@@ -427,35 +444,80 @@ impl UnifiedTokenLedger {
         let today = Local::now().date_naive();
         let day_changed = self.last_summary_day != Some(today);
         if codex_updated.is_some() || ext_updated.is_some() || day_changed || self.cached_summary.all_time_total == 0 {
-            let codex = codex_updated.or_else(|| self.read_codex_summary());
-            let ext = ext_updated.or_else(|| self.read_ext_state());
+            let codex_res = match codex_updated {
+                Some(idx) => LedgerRead::Ok(idx),
+                None => self.read_codex_summary_locked(),
+            };
+            let ext_res = match ext_updated {
+                Some(st) => LedgerRead::Ok(st),
+                None => self.read_ext_state_locked(),
+            };
+            // On transient OS sharing/lock failure, preserve the last known good summary
+            // instead of flashing zeroed totals on the dock; retry on the next tick.
+            if matches!(codex_res, LedgerRead::TransientIo) || matches!(ext_res, LedgerRead::TransientIo) {
+                return self.cached_summary.clone();
+            }
+            let codex = match codex_res {
+                LedgerRead::Ok(v) => Some(v),
+                _ => None,
+            };
+            let ext = match ext_res {
+                LedgerRead::Ok(v) => Some(v),
+                _ => None,
+            };
             self.cached_summary = build_summary_from(codex, ext.as_ref());
             self.last_summary_day = Some(today);
         }
         self.cached_summary.clone()
     }
 
-    fn read_codex_summary(&mut self) -> Option<CodexSummaryIndex> {
+    fn open_with_sharing_retry(path: &Path) -> Result<File, std::io::Error> {
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match File::open(path) {
+                Ok(f) => return Ok(f),
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && attempt < 4 => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("open failed")))
+    }
+
+    fn read_codex_summary_locked(&mut self) -> LedgerRead<CodexSummaryIndex> {
         if self.codex_write_protected {
-            return None;
+            return LedgerRead::WriteProtected;
         }
         let p = self.paths.codex_ledger_path();
+        let Ok(_lock) = FileLock::acquire(&p, std::time::Duration::from_secs(2)) else {
+            return LedgerRead::TransientIo;
+        };
         if !p.exists() {
-            return Some(CodexSummaryIndex {
+            return LedgerRead::Ok(CodexSummaryIndex {
                 schema_version: CODEX_INDEX_SCHEMA,
                 ..Default::default()
             });
         }
-        match File::open(&p)
-            .ok()
-            .and_then(|f| serde_json::from_reader::<_, CodexSummaryIndex>(BufReader::with_capacity(64 * 1024, f)).ok())
-        {
-            Some(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
-                Some(idx)
+        let file = match Self::open_with_sharing_retry(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return LedgerRead::Ok(CodexSummaryIndex {
+                    schema_version: CODEX_INDEX_SCHEMA,
+                    ..Default::default()
+                });
             }
+            Err(_) => return LedgerRead::TransientIo,
+        };
+        match serde_json::from_reader::<_, CodexSummaryIndex>(BufReader::with_capacity(64 * 1024, file)) {
+            Ok(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
+                LedgerRead::Ok(idx)
+            }
+            Err(e) if e.is_io() => LedgerRead::TransientIo,
             _ => {
                 self.codex_write_protected = true;
-                None
+                LedgerRead::WriteProtected
             }
         }
     }
@@ -468,16 +530,47 @@ impl UnifiedTokenLedger {
         if !p.exists() {
             return Some(DiskIndex::default());
         }
-        match File::open(&p)
-            .ok()
-            .and_then(|f| serde_json::from_reader::<_, DiskIndex>(BufReader::with_capacity(64 * 1024, f)).ok())
-        {
-            Some(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
+        let file = match Self::open_with_sharing_retry(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(DiskIndex::default()),
+            Err(_) => return None,
+        };
+        match serde_json::from_reader::<_, DiskIndex>(BufReader::with_capacity(64 * 1024, file)) {
+            Ok(idx) if idx.schema_version >= 1 && idx.schema_version <= CODEX_INDEX_SCHEMA => {
                 Some(idx)
             }
+            Err(e) if e.is_io() => None,
             _ => {
                 self.codex_write_protected = true;
                 None
+            }
+        }
+    }
+
+    fn read_ext_state_locked(&mut self) -> LedgerRead<ExternalProviderLedgerState> {
+        if self.ext_write_protected {
+            return LedgerRead::WriteProtected;
+        }
+        let p = self.paths.external_ledger_path();
+        let Ok(_lock) = FileLock::acquire(&p, std::time::Duration::from_secs(2)) else {
+            return LedgerRead::TransientIo;
+        };
+        if !p.exists() {
+            return LedgerRead::Ok(ExternalProviderLedgerState::default());
+        }
+        let file = match Self::open_with_sharing_retry(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return LedgerRead::Ok(ExternalProviderLedgerState::default());
+            }
+            Err(_) => return LedgerRead::TransientIo,
+        };
+        match serde_json::from_reader::<_, ExternalProviderLedgerState>(BufReader::with_capacity(64 * 1024, file)) {
+            Ok(st) if st.schema_version == EXTERNAL_LEDGER_SCHEMA => LedgerRead::Ok(st),
+            Err(e) if e.is_io() => LedgerRead::TransientIo,
+            _ => {
+                self.ext_write_protected = true;
+                LedgerRead::WriteProtected
             }
         }
     }
@@ -490,11 +583,16 @@ impl UnifiedTokenLedger {
         if !p.exists() {
             return Some(ExternalProviderLedgerState::default());
         }
-        match File::open(&p)
-            .ok()
-            .and_then(|f| serde_json::from_reader::<_, ExternalProviderLedgerState>(BufReader::with_capacity(64 * 1024, f)).ok())
-        {
-            Some(st) if st.schema_version == EXTERNAL_LEDGER_SCHEMA => Some(st),
+        let file = match Self::open_with_sharing_retry(&p) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Some(ExternalProviderLedgerState::default());
+            }
+            Err(_) => return None,
+        };
+        match serde_json::from_reader::<_, ExternalProviderLedgerState>(BufReader::with_capacity(64 * 1024, file)) {
+            Ok(st) if st.schema_version == EXTERNAL_LEDGER_SCHEMA => Some(st),
+            Err(e) if e.is_io() => None,
             _ => {
                 self.ext_write_protected = true;
                 None
@@ -574,6 +672,7 @@ impl UnifiedTokenLedger {
 
         let mut changed = false;
         let baseline_cutoff = index.historical_baseline_at;
+        let has_historical_baseline = index.historical_baseline_tokens.is_some();
         for (key, (name, path, mtime, len)) in &discovered {
             // Reconcile any accidental lowercase-hashed duplicate from earlier build.
             if name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -615,6 +714,7 @@ impl UnifiedTokenLedger {
                 ticks,
                 previous,
                 baseline_cutoff,
+                has_historical_baseline,
                 &session_paths,
             ) {
                 if let Some(i) = slot {
@@ -677,7 +777,8 @@ impl UnifiedTokenLedger {
             }
         }
         if enabled[2] {
-            collect_recent_jsonl(&self.paths.claude_dir.join("projects"), cutoff, None, 2, &mut |p, mt, len| {
+            // Depth 3 includes `<projects>/<project-slug>/<session-uuid>/subagents/agent-*.jsonl`.
+            collect_recent_jsonl(&self.paths.claude_dir.join("projects"), cutoff, None, 3, &mut |p, mt, len| {
                 let ticks = system_time_to_dotnet_ticks(mt);
                 total_len = total_len.saturating_add(len);
                 stamp ^= file_stamp(&p, len, ticks);
@@ -719,6 +820,7 @@ impl UnifiedTokenLedger {
             }
             let mut journal = self.journals.remove(&p).unwrap_or_default();
             if let Some((by_day, by_cache, by_model)) = journal.read(&p, provider == PROVIDER_AGY, len as u64) {
+                let scanned_len = journal.length as i64;
                 // Only cache recently written, bounded journals; cold files need no resident map.
                 if self.journals.len() < 24 && journal.entries.len() <= 4096 && journal.aliases.len() <= 4096 {
                     self.journals.insert(p, journal);
@@ -730,7 +832,7 @@ impl UnifiedTokenLedger {
                     key,
                     ExternalFileEntry {
                         provider: provider.into(),
-                        length: len,
+                        length: scanned_len,
                         last_write_utc_ticks: ticks,
                         by_day,
                         by_day_cache: (!by_cache.is_empty()).then_some(by_cache),
@@ -738,6 +840,8 @@ impl UnifiedTokenLedger {
                     },
                 );
                 changed = true;
+            } else if journal.length > 0 && self.journals.len() < 24 {
+                self.journals.insert(p, journal);
             }
         }
         let mut authoritative = std::collections::HashSet::new();
@@ -1617,6 +1721,7 @@ pub(crate) fn normalize_service_tier(raw: Option<&str>) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_codex_file_totals(
     key: &str,
     path: &Path,
@@ -1624,6 +1729,7 @@ fn scan_codex_file_totals(
     ticks: i64,
     previous: Option<&CodexFileIndex>,
     historical_baseline_at: Option<DateTime<Utc>>,
+    has_historical_baseline: bool,
     session_paths: &HashMap<String, (&Path, u64)>,
 ) -> Option<CodexFileIndex> {
     // One accounting path for cold reads and every appended event. Resume only at
@@ -1650,7 +1756,7 @@ fn scan_codex_file_totals(
     }
     let prior = prior.filter(|_| start != 0);
     file.seek(SeekFrom::Start(start as u64)).ok()?;
-    let reader = BufReader::with_capacity(64 * 1024, file.take((length - start) as u64));
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take((length - start) as u64));
     // Check fork/subagent metadata to prevent double-counting inherited parent tokens!
     let fork_meta = if prior.is_none() { read_codex_fork_meta(path) } else { None };
     let parent_inherited = fork_meta.as_ref().and_then(|(parent_id, forked_at)| {
@@ -1705,8 +1811,32 @@ fn scan_codex_file_totals(
         }
     }
     let mut records = HashMap::new();
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line.ok()?;
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut scanned_end = start;
+    let mut idx = 0usize;
+    loop {
+        raw_buf.clear();
+        let n = reader.read_until(b'\n', &mut raw_buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let ended_nl = raw_buf.last() == Some(&b'\n');
+        let line_idx = idx;
+        idx += 1;
+        if ended_nl {
+            scanned_end += n as i64;
+        }
+        let Ok(line) = std::str::from_utf8(&raw_buf) else {
+            // Skip malformed UTF-8 or mid-character trailing partial line without aborting the file.
+            continue;
+        };
+        if !ended_nl {
+            if serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')).is_ok() {
+                scanned_end += n as i64;
+            } else {
+                continue;
+            }
+        }
         if !line.contains("\"token_usage_record\"")
             && !line.contains("\"token_count\"")
             && !line.contains("\"turn_context\"")
@@ -1717,6 +1847,7 @@ fn scan_codex_file_totals(
         let Ok(v) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) else {
             continue;
         };
+        let _ = line_idx;
         let rtype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
         if rtype == "inter_agent_communication_metadata" {
             // Everything before this marker in a forked/subagent rollout is replayed parent history.
@@ -1916,15 +2047,23 @@ fn scan_codex_file_totals(
         })
         .collect();
 
-    // Preserve baselineTokens from previous index entry; for newly discovered files after a
-    // historical baseline cutoff, record only pre-cutoff tokens as the file baseline.
-    let baseline_tokens = previous
-        .and_then(|p| p.baseline_tokens)
-        .or_else(|| historical_baseline_at.map(|_| tokens_before_cutoff));
+    // Preserve baselineTokens from previous index entry; recompute on accounting-version
+    // upgrade full rescans so v1->v2 fork deduplication does not swallow new post-cutoff tokens.
+    // When a historical baseline total exists without a cutoff timestamp, new files start at 0.
+    let upgrading_from_old_version =
+        prior.is_none() && previous.is_some_and(|p| p.accounting_version != CODEX_ACCOUNTING_VERSION);
+    let baseline_tokens = if upgrading_from_old_version && historical_baseline_at.is_some() {
+        Some(tokens_before_cutoff)
+    } else {
+        previous
+            .and_then(|p| p.baseline_tokens)
+            .or_else(|| historical_baseline_at.map(|_| tokens_before_cutoff))
+            .or_else(|| (has_historical_baseline && previous.is_none()).then_some(0))
+    };
 
     Some(CodexFileIndex {
         key: key.to_string(),
-        length,
+        length: scanned_end,
         last_write_time_utc_ticks: ticks,
         has_token_data: saw_any_token_event,
         total_tokens,
@@ -1949,7 +2088,7 @@ fn scan_codex_file_totals(
         spend_last_input_tokens: saw_any_token_event.then_some(last_input),
         spend_last_output_tokens: previous.and_then(|p| p.spend_last_output_tokens),
         spend_last_total_tokens: saw_any_token_event.then_some(last_total),
-        spend_scanned_length: Some(length),
+        spend_scanned_length: Some(scanned_end),
     })
 }
 
@@ -1980,15 +2119,30 @@ impl UsageJournal {
             }
         }
         let mut reader = BufReader::with_capacity(64 * 1024, file.take(length - self.length));
-        let mut line = String::new();
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut saw_partial_trailing = false;
         loop {
-            line.clear();
+            raw_buf.clear();
             let pos = self.length;
-            let size = reader.read_line(&mut line).ok()?;
+            let size = reader.read_until(b'\n', &mut raw_buf).ok()?;
             if size == 0 {
                 break;
             }
+            let ended_nl = raw_buf.last() == Some(&b'\n');
+            if !ended_nl {
+                let Ok(line) = std::str::from_utf8(&raw_buf) else {
+                    saw_partial_trailing = true;
+                    break;
+                };
+                if serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')).is_err() {
+                    saw_partial_trailing = true;
+                    break;
+                }
+            }
             self.length += size as u64;
+            let Ok(line) = std::str::from_utf8(&raw_buf) else {
+                continue;
+            };
             if !line.contains(if agy { "PLANNER_RESPONSE" } else { "\"usage\"" }) {
                 continue;
             }
@@ -2042,7 +2196,7 @@ impl UsageJournal {
                 merge_counters(&mut entry.2, values);
             }
         }
-        if self.length != length {
+        if self.length != length && !saw_partial_trailing {
             return None;
         }
         Some(self.totals())
@@ -2185,14 +2339,23 @@ fn parse_grok_updates_ledger(
     fallback_dt: DateTime<Utc>,
 ) -> Option<ExternalParsedLedger> {
     let file = File::open(path).ok()?;
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut records = HashMap::new();
-    for (idx, line) in reader.lines().enumerate() {
-        let line = line.ok()?;
+    let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut idx = 0usize;
+    loop {
+        raw_buf.clear();
+        let n = reader.read_until(b'\n', &mut raw_buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let line_idx = idx;
+        idx += 1;
+        let Ok(line) = std::str::from_utf8(&raw_buf) else { continue };
         if !line.contains("Tokens") {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) else { continue };
         let update = v.pointer("/params/update").unwrap_or(&v);
         let node = update.get("usage").unwrap_or(update);
         if node.get("totalTokens").is_none()
@@ -2204,7 +2367,7 @@ fn parse_grok_updates_ledger(
         let key = crate::scanner::non_empty_str(update, "responseId")
             .map(|x| format!("r:{x}"))
             .or_else(|| json_i64(update, "turnNumber").map(|x| format!("t:{x}")))
-            .unwrap_or_else(|| format!("line:{idx}"));
+            .unwrap_or_else(|| format!("line:{line_idx}"));
         records.insert(key, (node.clone(), parse_ts(v.get("timestamp"))));
     }
     grok_totals(records.values().map(|(v, ts)| (v, *ts)), fallback_dt)
@@ -2391,5 +2554,104 @@ mod tests {
         assert!(grand.cost_partial, "unpriced claude-fable-5 should mark all-agent total partial");
         assert!((sum.today_usd_estimate.unwrap() - 12.80).abs() < 1e-6);
         assert!(sum.today_cost_partial);
+    }
+
+    #[test]
+    fn claude_subagents_and_partial_utf8_trailing_lines_are_counted_cleanly() {
+        let root = std::env::temp_dir().join(format!("zgs-ledger-fix-{}", uuid::Uuid::new_v4()));
+        let mut paths = AppPaths::for_data_dir(root.join("data"));
+        paths.cockpit_dir = root.join("cockpit");
+        paths.codex_home = root.join("codex");
+        paths.agy_dir = root.join("agy");
+        paths.claude_dir = root.join("claude");
+        paths.grok_dir = root.join("grok");
+        paths.bridge_registry = root.join("bridge").join("instances.json");
+
+        let sub = paths
+            .claude_dir
+            .join("projects")
+            .join("proj")
+            .join("sess-1")
+            .join("subagents")
+            .join("agent-a.jsonl");
+        fs::create_dir_all(sub.parent().unwrap()).unwrap();
+        let now = Utc::now();
+        let valid_line = serde_json::json!({
+            "timestamp": now.to_rfc3339(),
+            "type": "assistant",
+            "message": {
+                "id": "msg_sub_1",
+                "model": "claude-sonnet-4",
+                "usage": { "input_tokens": 1000, "output_tokens": 250 }
+            }
+        })
+        .to_string();
+        // Append a trailing line cut mid-UTF-8 (first 2 bytes of a 3-byte Chinese char)
+        let mut bytes = format!("{valid_line}\n{{\"text\":\"").into_bytes();
+        bytes.extend_from_slice(&"中文".as_bytes()[..2]);
+        fs::write(&sub, &bytes).unwrap();
+
+        let mut ledger = UnifiedTokenLedger::new(paths.clone());
+        let sum = ledger.refresh(now);
+        assert_eq!(sum.all_time_total, 1250);
+
+        // Complete the trailing UTF-8 line and append a second message
+        let valid_line2 = serde_json::json!({
+            "timestamp": now.to_rfc3339(),
+            "type": "assistant",
+            "message": {
+                "id": "msg_sub_2",
+                "model": "claude-sonnet-4",
+                "usage": { "input_tokens": 500, "output_tokens": 100 }
+            }
+        })
+        .to_string();
+        let bytes2 = format!("{valid_line}\n{{\"text\":\"中文\"}}\n{valid_line2}\n").into_bytes();
+        fs::write(&sub, &bytes2).unwrap();
+        let sum2 = ledger.refresh(now + Duration::seconds(2));
+        assert_eq!(sum2.all_time_total, 1850);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn historical_baseline_without_timestamp_counts_new_codex_files() {
+        let root = std::env::temp_dir().join(format!("zgs-ledger-base-{}", uuid::Uuid::new_v4()));
+        let mut paths = AppPaths::for_data_dir(root.join("data"));
+        paths.cockpit_dir = root.join("cockpit");
+        paths.codex_home = root.join("codex");
+        paths.agy_dir = root.join("agy");
+        paths.claude_dir = root.join("claude");
+        paths.grok_dir = root.join("grok");
+        paths.bridge_registry = root.join("bridge").join("instances.json");
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        fs::write(
+            paths.codex_ledger_path(),
+            serde_json::json!({
+                "schemaVersion": CODEX_INDEX_SCHEMA,
+                "historicalBaselineTokens": 10000,
+                "files": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sess = paths.codex_home.join("sessions").join("rollout-new.jsonl");
+        fs::create_dir_all(sess.parent().unwrap()).unwrap();
+        let now = Utc::now();
+        let line = serde_json::json!({
+            "timestamp": now.to_rfc3339(),
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "total_tokens": 2500, "input_tokens": 2000, "output_tokens": 500 } }
+            }
+        })
+        .to_string();
+        fs::write(&sess, format!("{line}\n")).unwrap();
+
+        let mut ledger = UnifiedTokenLedger::new(paths.clone());
+        let sum = ledger.refresh(now);
+        assert_eq!(sum.codex_total, 12500);
+        let _ = fs::remove_dir_all(&root);
     }
 }

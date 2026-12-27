@@ -845,25 +845,37 @@ impl RouterClient {
                     }
                 }
                 let qcnt = view.get("queuedCount").and_then(|v| v.as_i64()).unwrap_or(0);
-                editor_queued += qcnt;
                 if direct_view_active_request(&view).is_some() {
                     running_count += 1;
                 }
                 if qcnt > 0 {
-                    let mut offset = 0;
+                    let mut offset = 0usize;
+                    let mut target_total = qcnt as usize;
                     let mut version = None;
-                    while offset < qcnt as usize {
+                    while offset < target_total {
                         let Ok(qres) = self.read_project_queue(&key, offset, 100).await else {
                             partial = true;
                             break;
                         };
                         let qver = qres.get("queueVersion").and_then(|v| v.as_str()).map(String::from);
+                        if let Some(live_total) = qres.get("total").and_then(|v| v.as_u64()) {
+                            let live = live_total as usize;
+                            if offset == 0 || version == qver {
+                                target_total = live;
+                            }
+                        }
                         let pname = view.get("projectName").and_then(|v| v.as_str()).unwrap_or(&key).to_string();
                         if let Some(arr) =
                             qres.get("items").or_else(|| qres.get("queue")).and_then(|v| v.as_array())
                         {
-                            if arr.is_empty() || (offset > 0 && version != qver) {
+                            if offset > 0 && version != qver {
                                 partial = true;
+                                break;
+                            }
+                            if arr.is_empty() {
+                                if offset < target_total {
+                                    partial = true;
+                                }
                                 break;
                             }
                             offset += arr.len();
@@ -888,6 +900,9 @@ impl RouterClient {
                             break;
                         }
                     }
+                    editor_queued += target_total as i64;
+                } else {
+                    editor_queued += qcnt;
                 }
                 active_views.push(view);
             } else {

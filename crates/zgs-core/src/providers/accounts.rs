@@ -117,7 +117,7 @@ pub fn read_imported_codex(paths: &AppPaths) -> Result<BTreeMap<String, Imported
         code: "store_unavailable",
         message: e.to_string(),
     })?;
-    let mut plaintext = dpapi_unprotect(&encrypted).map_err(|e| AccountsError {
+    let plaintext = dpapi_unprotect(&encrypted).map_err(|e| AccountsError {
         code: "store_unavailable",
         message: e.to_string(),
     })?;
@@ -125,7 +125,6 @@ pub fn read_imported_codex(paths: &AppPaths) -> Result<BTreeMap<String, Imported
         code: "store_unavailable",
         message: e.to_string(),
     })?;
-    plaintext.fill(0);
     Ok(rows.into_iter().map(|r| (r.account_id.clone(), r)).collect())
 }
 
@@ -144,15 +143,14 @@ fn write_imported_codex(
         return Ok(());
     }
     let list: Vec<&ImportedCodexLogin> = rows.values().collect();
-    let mut bytes = serde_json::to_vec(&list).map_err(|e| AccountsError {
+    let bytes = crate::dpapi::ZeroizingBytes::new(serde_json::to_vec(&list).map_err(|e| AccountsError {
         code: "store_failed",
         message: e.to_string(),
-    })?;
+    })?);
     let encrypted = dpapi_protect(&bytes).map_err(|e| AccountsError {
         code: "store_failed",
         message: e.to_string(),
     })?;
-    bytes.fill(0);
     atomic_write_unlocked(&vault, &encrypted).map_err(|e| AccountsError {
         code: "store_failed",
         message: e.to_string(),
@@ -191,9 +189,8 @@ fn save_codex_selection(
                 } else if !upgrade_to_cockpit {
                     continue;
                 }
-            } else if prev.cockpit_linked {
-                continue;
-            } else if prev == login
+            } else if prev.cockpit_linked
+                || prev == login
                 || (prev.export_fingerprint.is_some()
                     && prev.export_fingerprint == login.export_fingerprint)
             {
@@ -367,6 +364,14 @@ pub fn save_codex_token_rotation(
 }
 
 /// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes)
+fn is_safe_cockpit_account_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && !id.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0'))
+}
+
+/// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes),
 /// including cached `quota.raw_data` snapshots for offline/401 fallback.
 pub fn read_cockpit_codex_snapshots(paths: &AppPaths) -> HashMap<String, CockpitCodexSnapshot> {
     let index_path = paths.cockpit_dir.join("codex_accounts.json");
@@ -385,7 +390,7 @@ pub fn read_cockpit_codex_snapshots(paths: &AppPaths) -> HashMap<String, Cockpit
     };
     let mut out: HashMap<String, CockpitCodexSnapshot> = HashMap::new();
     for entry in arr {
-        let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+        let Some(id) = entry.get("id").and_then(|v| v.as_str()).filter(|id| is_safe_cockpit_account_id(id)) else {
             continue;
         };
         let file = accounts_dir.join(format!("{id}.json"));
@@ -441,8 +446,10 @@ pub fn read_cockpit_codex_snapshots(paths: &AppPaths) -> HashMap<String, Cockpit
     out
 }
 
-/// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes).
+/// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes),
+/// filtering out disabled/revoked logins and preferring the freshest snapshot per account_id.
 pub fn read_cockpit_codex_library(paths: &AppPaths) -> Vec<ImportedCodexLogin> {
+    let mut best: BTreeMap<String, (Option<DateTime<Utc>>, ImportedCodexLogin)> = BTreeMap::new();
     let index_path = paths.cockpit_dir.join("codex_accounts.json");
     let accounts_dir = paths.cockpit_dir.join("codex_accounts");
     let Some(key_bytes) = read_cockpit_storage_key(&paths.cockpit_dir) else {
@@ -457,10 +464,8 @@ pub fn read_cockpit_codex_library(paths: &AppPaths) -> Vec<ImportedCodexLogin> {
     let Some(arr) = val.get("accounts").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
     for entry in arr {
-        let Some(id) = entry.get("id").and_then(|v| v.as_str()) else {
+        let Some(id) = entry.get("id").and_then(|v| v.as_str()).filter(|id| is_safe_cockpit_account_id(id)) else {
             continue;
         };
         let file = accounts_dir.join(format!("{id}.json"));
@@ -473,13 +478,24 @@ pub fn read_cockpit_codex_library(paths: &AppPaths) -> Vec<ImportedCodexLogin> {
         let Some(dec) = decrypt_cockpit_envelope(&key_bytes, &env) else {
             continue;
         };
-        if let Some(login) = parse_codex_login_obj(&dec, true) {
-            if seen.insert(login.account_id.clone()) {
-                out.push(login);
-            }
+        if dec.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+            || dec.get("revoked").and_then(|v| v.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let Some(login) = parse_codex_login_obj(&dec, true) else {
+            continue;
+        };
+        let updated_at = parse_ts(dec.get("usage_updated_at"));
+        let replace = match best.get(&login.account_id) {
+            None => true,
+            Some((prev_ts, _)) => updated_at > *prev_ts,
+        };
+        if replace {
+            best.insert(login.account_id.clone(), (updated_at, login));
         }
     }
-    out
+    best.into_values().map(|(_, login)| login).collect()
 }
 
 fn masked_label(login: &ImportedCodexLogin) -> String {
@@ -853,8 +869,8 @@ pub fn manage_codex_accounts(
 }
 
 fn parse_duration_ticks(dur: Option<&Value>, duration_seconds: Option<i64>, label: &str) -> i64 {
-    if let Some(secs) = duration_seconds.filter(|&s| s > 0) {
-        return secs * 10_000_000;
+    if let Some(secs) = duration_seconds.filter(|&s| s > 0 && s <= 366 * 86_400) {
+        return secs.saturating_mul(10_000_000);
     }
     if let Some(s) = dur.and_then(|v| v.as_str()) {
         // Parse .NET TimeSpan string like "05:00:00" or "7.00:00:00"
@@ -864,8 +880,14 @@ fn parse_duration_ticks(dur: Option<&Value>, duration_seconds: Option<i64>, labe
         };
         let parts: Vec<i64> = rest.split(':').filter_map(|p| p.parse().ok()).collect();
         if parts.len() == 3 {
-            let secs = days * 86_400 + parts[0] * 3600 + parts[1] * 60 + parts[2];
-            return secs * 10_000_000;
+            let secs = days
+                .saturating_mul(86_400)
+                .saturating_add(parts[0].saturating_mul(3600))
+                .saturating_add(parts[1].saturating_mul(60))
+                .saturating_add(parts[2]);
+            if secs > 0 && secs <= 366 * 86_400 {
+                return secs.saturating_mul(10_000_000);
+            }
         }
     }
     match label {
@@ -1028,11 +1050,26 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
         .filter_map(|v| v.as_str().map(|s| s.to_string()))
         .collect();
 
+    let prev_saved = load_cockpit_saved(paths);
+    let prev_by_plat: HashMap<String, CockpitSavedPlatform> = prev_saved
+        .as_ref()
+        .map(|s| s.platforms.iter().cloned().map(|p| (p.id.clone(), p)).collect())
+        .unwrap_or_default();
+    let now = Utc::now();
+
     let mut groups = Vec::new();
     for pid in plat_ids {
         let Some(list_val) = run_cockpit_json(&exe, &["account", "list", &pid, "--json"]).await else {
+            // Preserve previously saved accounts for this platform on transient CLI failure/timeout.
+            if let Some(prev_group) = prev_by_plat.get(&pid) {
+                groups.push(prev_group.clone());
+            }
             continue;
         };
+        let prev_accs: HashMap<&str, &CockpitSavedAccount> = prev_by_plat
+            .get(&pid)
+            .map(|p| p.accounts.iter().map(|a| (a.id.as_str(), a)).collect())
+            .unwrap_or_default();
         let mut accs = Vec::new();
         if let Some(arr) = list_val.as_array() {
             for item in arr {
@@ -1047,7 +1084,7 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
                     item.get("subscription_active_until")
                         .or_else(|| item.get("subscriptionActiveUntil")),
                 ) {
-                    if sub_end <= Utc::now() {
+                    if sub_end <= now {
                         continue;
                     }
                 }
@@ -1082,6 +1119,18 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
                             saved_acc.subscription_active_until = saved_acc.subscription_active_until.or_else(|| super::subscription_until(data));
                         }
                     }
+                } else if let Some(prev) = prev_accs.get(id) {
+                    // Retain recent (<24h) cached quota windows when single-account CLI call times out.
+                    if !prev.windows.is_empty()
+                        && prev.sampled_at.is_some_and(|t| (now - t).num_hours() < 24)
+                    {
+                        saved_acc.quota_status = prev.quota_status.clone();
+                        saved_acc.sampled_at = prev.sampled_at;
+                        saved_acc.windows = prev.windows.clone();
+                        saved_acc.subscription_active_until = saved_acc
+                            .subscription_active_until
+                            .or(prev.subscription_active_until);
+                    }
                 }
                 accs.push(saved_acc);
             }
@@ -1091,7 +1140,7 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
             accounts: accs,
         });
     }
-    let prev_ids: HashSet<String> = load_cockpit_saved(paths)
+    let prev_ids: HashSet<String> = prev_saved
         .map(|s| {
             s.platforms
                 .into_iter()
@@ -1147,6 +1196,8 @@ async fn run_cockpit_json(exe: &Path, args: &[&str]) -> Option<Value> {
         std::time::Duration::from_secs(8),
         tokio::process::Command::new(exe)
             .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
             .creation_flags(0x0800_0000)
             .output(),
     )

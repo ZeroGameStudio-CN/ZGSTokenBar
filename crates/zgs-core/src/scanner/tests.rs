@@ -1900,6 +1900,87 @@ fn overflow_retains_unrounded_time_integrals_then_ages_out() {
 }
 
 #[test]
+fn grok_nested_project_session_dirs_and_claude_subagents_are_scanned() {
+    let now = Utc::now();
+    let tmp = std::env::temp_dir().join(format!("zgs-depth-scan-{}", uuid::Uuid::new_v4()));
+    let paths = isolated_paths(&tmp);
+
+    // Grok real directory layout: ~/.grok/sessions/<project-slug>/<session-uuid>/updates.jsonl
+    let grok_sess = paths.grok_dir.join("sessions").join("proj-a").join("sess-uuid-1");
+    fs::create_dir_all(&grok_sess).unwrap();
+    write_events(
+        &grok_sess.join("updates.jsonl"),
+        &[
+            json!({"timestamp": now - Duration::seconds(10), "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"text": "nested grok"}}}}),
+            json!({"timestamp": now - Duration::seconds(4), "params": {"update": {"sessionUpdate": "agent_message_chunk", "responseId": "r1", "usage": {"inputTokens": 100, "outputTokens": 300, "totalTokens": 400}, "model": "grok-4"}}}),
+        ],
+    );
+
+    // Claude subagent layout: ~/.claude/projects/<project>/<session>/subagents/agent-1.jsonl
+    let claude_sub = paths
+        .claude_dir
+        .join("projects")
+        .join("proj-c")
+        .join("sess-parent")
+        .join("subagents")
+        .join("agent-sub1.jsonl");
+    write_events(
+        &claude_sub,
+        &[
+            json!({"timestamp": now - Duration::seconds(12), "type": "user", "message": {"role": "user", "content": "subagent task"}}),
+            json!({"timestamp": now - Duration::seconds(6), "type": "assistant", "message": {"id": "msg_sub1", "model": "claude-sonnet-4", "stop_reason": "end_turn", "usage": {"input_tokens": 500, "output_tokens": 600}}}),
+        ],
+    );
+
+    let mut scanner = UnifiedConversationScanner::new();
+    let snap = scanner.refresh(&paths, now);
+    let _ = fs::remove_dir_all(&tmp);
+
+    assert!(
+        snap.turns.iter().any(|t| t.provider_id == PROVIDER_GROK && t.session_id == "sess-uuid-1"),
+        "expected nested depth-3 Grok session to be scanned"
+    );
+    assert!(
+        snap.turns.iter().any(|t| t.provider_id == PROVIDER_CLAUDE && t.session_id == "agent-sub1"),
+        "expected Claude subagent JSONL at depth 4 to be scanned"
+    );
+    assert!(snap.live_rate.measured_tok_s > 0.0);
+}
+
+#[test]
+fn claude_system_stop_hook_turn_duration_and_refusal_end_generating_phase() {
+    let now = Utc::now();
+    for (label, extra_line) in [
+        (
+            "stop_hook_summary",
+            json!({"timestamp": now - Duration::seconds(5), "type": "system", "subtype": "stop_hook_summary"}),
+        ),
+        (
+            "turn_duration",
+            json!({"timestamp": now - Duration::seconds(5), "type": "system", "subtype": "turn_duration", "durationMs": 4200}),
+        ),
+        (
+            "api_error",
+            json!({"timestamp": now - Duration::seconds(5), "type": "system", "subtype": "api_error"}),
+        ),
+        (
+            "refusal",
+            json!({"timestamp": now - Duration::seconds(5), "type": "assistant", "message": {"id": "m2", "stop_reason": "refusal", "usage": {"input_tokens": 10, "output_tokens": 5}}}),
+        ),
+    ] {
+        let mut st = ClaudeFileState::new(format!("s-{label}"));
+        let u = json!({"timestamp": now - Duration::seconds(10), "type": "user", "message": {"role": "user", "content": "hi"}});
+        let a = json!({"timestamp": now - Duration::seconds(8), "type": "assistant", "message": {"id": "m1", "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 10}}});
+        st.process_line(u.to_string().as_bytes(), now);
+        st.process_line(a.to_string().as_bytes(), now);
+        assert_eq!(st.active_phase(), "generating", "{label} should be generating before stop");
+        st.process_line(extra_line.to_string().as_bytes(), now);
+        assert!(st.is_completed(), "{label} should mark turn completed");
+        assert!(st.to_live_session(now).is_none(), "{label} must not emit phantom generating rate");
+    }
+}
+
+#[test]
 fn long_jsonl_lines_release_idle_storage_without_discarding_partial_events() {
     use std::io::Write;
     let path = std::env::temp_dir().join(format!("zgs-cursor-{}.jsonl", uuid::Uuid::new_v4()));

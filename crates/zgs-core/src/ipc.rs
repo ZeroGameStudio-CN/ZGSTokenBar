@@ -202,15 +202,155 @@ async fn write_frame<W: AsyncWriteExt + Unpin>(writer: &mut W, payload: &[u8]) -
     writer.flush().await
 }
 
+const MAX_CONCURRENT_PIPE_HANDLERS: usize = 16;
+
+struct OwnedSecurityDescriptor {
+    raw: *mut std::ffi::c_void,
+}
+
+// Self-relative Win32 SECURITY_DESCRIPTOR returned by ConvertStringSecurityDescriptorToSecurityDescriptorW
+// is read-only after creation and safe to move across threads before LocalFree on Drop.
+unsafe impl Send for OwnedSecurityDescriptor {}
+unsafe impl Sync for OwnedSecurityDescriptor {}
+
+impl Drop for OwnedSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe {
+                let _ = windows::Win32::Foundation::LocalFree(Some(
+                    windows::Win32::Foundation::HLOCAL(self.raw),
+                ));
+            }
+        }
+    }
+}
+
+fn current_user_sid_string() -> Option<String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertSidToStringSidW(sid: *mut std::ffi::c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 || needed > 65_536 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid.0, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while len < 256 && *sid_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+        let _ = LocalFree(Some(HLOCAL(sid_ptr.cast())));
+        (!sid_str.is_empty()).then_some(sid_str)
+    }
+}
+
+fn build_owner_only_pipe_sd() -> Option<OwnedSecurityDescriptor> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut std::ffi::c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    let user_sid = current_user_sid_string()?;
+    // Protected DACL granting full access only to LocalSystem and the current interactive user SID.
+    let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;{user_sid})");
+    let wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+    let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            1, // SDDL_REVISION_1
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || sd.is_null() {
+        return None;
+    }
+    Some(OwnedSecurityDescriptor { raw: sd })
+}
+
+fn create_secured_pipe_server(
+    pipe_name: &str,
+    first: bool,
+    sd: Option<&OwnedSecurityDescriptor>,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(first)
+        .reject_remote_clients(true)
+        .in_buffer_size(65_536)
+        .out_buffer_size(65_536);
+    if let Some(desc) = sd {
+        let mut sa = windows::Win32::Security::SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<windows::Win32::Security::SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: desc.raw,
+            bInheritHandle: false.into(),
+        };
+        unsafe {
+            opts.create_with_security_attributes_raw(
+                pipe_name,
+                (&mut sa as *mut windows::Win32::Security::SECURITY_ATTRIBUTES).cast(),
+            )
+        }
+    } else {
+        opts.create(pipe_name)
+    }
+}
+
 /// Client invocation over current-session Named Pipe (exact binary wire match with .NET CLI/App!).
 pub async fn invoke_pipe(
     pipe_name: &str,
     request: &ApiRequestEnvelope,
     timeout: Duration,
 ) -> ApiResponseEnvelope {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
     let req_id = request.request_id.clone();
     let res = tokio::time::timeout(timeout, async {
-        let mut client = ClientOptions::new().open(pipe_name)?;
+        let mut client = loop {
+            match ClientOptions::new().open(pipe_name) {
+                Ok(c) => break c,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         let req_bytes = serde_json::to_vec(request)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_frame(&mut client, &req_bytes).await?;
@@ -224,7 +364,18 @@ pub async fn invoke_pipe(
 
     match res {
         Ok(Ok(resp)) => resp,
-        Ok(Err(_)) => ApiResponseEnvelope::err(req_id, "app_not_running", "ZGSTokenBar is not running.", true),
+        Ok(Err(e)) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
+            ApiResponseEnvelope::err(req_id, "app_not_running", "ZGSTokenBar is not running.", true)
+        }
+        Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => ApiResponseEnvelope::err(
+            req_id,
+            "invalid_response",
+            format!("Invalid IPC response: {e}"),
+            false,
+        ),
+        Ok(Err(_)) => {
+            ApiResponseEnvelope::err(req_id, "app_not_running", "ZGSTokenBar is not running.", true)
+        }
         Err(_) => ApiResponseEnvelope::err(req_id, "timeout", "Operation timed out.", true),
     }
 }
@@ -236,22 +387,20 @@ where
     Fut: std::future::Future<Output = ApiResponseEnvelope> + Send + 'static,
 {
     let handler = Arc::new(handler);
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PIPE_HANDLERS));
     tokio::spawn(async move {
+        let sd = build_owner_only_pipe_sd();
         let mut first = true;
         loop {
-            let server = ServerOptions::new()
-                .first_pipe_instance(first)
-                .reject_remote_clients(true)
-                .in_buffer_size(65_536)
-                .out_buffer_size(65_536)
-                .create(&pipe_name);
+            let server = create_secured_pipe_server(&pipe_name, first, sd.as_ref());
             let mut server = match server {
                 Ok(s) => {
                     first = false;
                     s
                 }
                 Err(_) => {
-                    first = false;
+                    // Never clear `first` after an initial creation failure; joining a pre-existing
+                    // pipe could attach to an attacker-created instance with a permissive DACL.
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
@@ -259,8 +408,13 @@ where
             if server.connect().await.is_err() {
                 continue;
             }
+            let Ok(permit) = sem.clone().try_acquire_owned() else {
+                drop(server);
+                continue;
+            };
             let h = handler.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let Ok(Ok(Some(bytes))) =
                     tokio::time::timeout(Duration::from_secs(5), read_frame(&mut server)).await
                 else {
@@ -287,4 +441,40 @@ where
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn secured_pipe_handles_concurrent_clients_without_busy_failures() {
+        let pipe = format!(r"\\.\pipe\ZGSTokenBar.test.{}", uuid::Uuid::new_v4().simple());
+        spawn_pipe_server(pipe.clone(), |req| async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ApiResponseEnvelope::ok(req.request_id, serde_json::json!({ "echo": req.method }))
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let mut set = tokio::task::JoinSet::new();
+        for i in 0..8 {
+            let p = pipe.clone();
+            set.spawn(async move {
+                let req = ApiRequestEnvelope {
+                    schema_version: API_SCHEMA_VERSION,
+                    request_id: format!("req-{i}"),
+                    method: format!("m.{i}"),
+                    params: None,
+                };
+                invoke_pipe(&p, &req, Duration::from_secs(3)).await
+            });
+        }
+        let mut ok_count = 0usize;
+        while let Some(res) = set.join_next().await {
+            let env = res.expect("join");
+            assert!(env.ok, "unexpected error: {:?}", env.error);
+            ok_count += 1;
+        }
+        assert_eq!(ok_count, 8);
+    }
 }

@@ -114,6 +114,8 @@ struct FileWindowCycle {
     seen_mask_lo: u64,
     #[serde(rename = "mh", default)]
     seen_mask_hi: u64,
+    #[serde(rename = "mx", default)]
+    max_seen_pct: u8,
     #[serde(rename = "b", default, skip_serializing_if = "Vec::is_empty")]
     buckets: Vec<PctBucket>,
 }
@@ -123,11 +125,26 @@ impl FileWindowCycle {
         (self.seen_mask_lo as u128) | ((self.seen_mask_hi as u128) << 64)
     }
 
+    fn effective_max_seen_pct(&self) -> u8 {
+        if self.max_seen_pct > 0 {
+            return self.max_seen_pct;
+        }
+        let m = self.seen_mask();
+        if m == 0 {
+            0
+        } else {
+            (127 - m.leading_zeros()) as u8
+        }
+    }
+
     fn mark_seen(&mut self, pct: u8) {
         if pct < 64 {
             self.seen_mask_lo |= 1u64 << pct;
         } else if pct <= 100 {
             self.seen_mask_hi |= 1u64 << (pct - 64);
+        }
+        if pct <= 100 {
+            self.max_seen_pct = self.effective_max_seen_pct().max(pct);
         }
     }
 
@@ -452,7 +469,8 @@ enum Attribution {
 struct InMemoryCalibrationState {
     cache_path_key: String,
     doc: CalibrationCacheDoc,
-    disk_dirty: bool,
+    generation: u64,
+    saved_generation: u64,
     force_flush: bool,
     last_saved_at: Option<Instant>,
 }
@@ -579,9 +597,9 @@ pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> Cal
         let (mut cache_doc, force_flush) = load_calibration_cache(&cache_path);
         let cache_dirty = update_doc(&mut cache_doc);
         if cache_dirty || force_flush {
-            save_calibration_cache(&cache_path, &cache_doc);
+            let _ = save_calibration_cache(&cache_path, &cache_doc);
         }
-        let cl = cluster_window_cycles(&cache_doc);
+        let cl = cluster_window_cycles(&cache_doc, &home_owner);
         let rows = collect_today_rows(&cache_doc, &today_local);
         (cl, rows)
     } else {
@@ -611,9 +629,10 @@ pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> Cal
                     })
             };
             *guard = Some(InMemoryCalibrationState {
-                cache_path_key: path_key,
+                cache_path_key: path_key.clone(),
                 doc,
-                disk_dirty: false,
+                generation: 0,
+                saved_generation: 0,
                 force_flush,
                 last_saved_at,
             });
@@ -621,26 +640,35 @@ pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> Cal
         let st = guard.as_mut().unwrap();
         let dirty_now = update_doc(&mut st.doc);
         if dirty_now {
-            st.disk_dirty = true;
+            st.generation = st.generation.saturating_add(1);
         }
         let throttle = std::time::Duration::from_secs(CACHE_FLUSH_THROTTLE_SECS);
+        let is_dirty = st.generation != st.saved_generation;
         let should_flush = st.force_flush
-            || (st.disk_dirty
+            || (is_dirty
                 && (!cache_path.exists()
                     || st.last_saved_at.is_none_or(|t| t.elapsed() >= throttle)));
-        let flush_doc = if should_flush {
-            st.disk_dirty = false;
-            st.force_flush = false;
-            st.last_saved_at = Some(Instant::now());
-            Some(st.doc.clone())
+        let flush_job = if should_flush {
+            Some((st.generation, st.doc.clone()))
         } else {
             None
         };
-        let cl = cluster_window_cycles(&st.doc);
+        let cl = cluster_window_cycles(&st.doc, &home_owner);
         let rows = collect_today_rows(&st.doc, &today_local);
         drop(guard);
-        if let Some(doc_to_write) = flush_doc {
-            save_calibration_cache(&cache_path, &doc_to_write);
+        if let Some((snap_gen, doc_to_write)) = flush_job {
+            if save_calibration_cache(&cache_path, &doc_to_write) {
+                let mut guard2 = prod_calibration_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(st2) = guard2.as_mut().filter(|s| s.cache_path_key == path_key) {
+                    if snap_gen >= st2.saved_generation {
+                        st2.saved_generation = snap_gen;
+                        st2.force_flush = false;
+                        st2.last_saved_at = Some(Instant::now());
+                    }
+                }
+            }
         }
         (cl, rows)
     };
@@ -784,15 +812,7 @@ pub fn apply_calibration_snapshot(
         }
         match matched_cards.len() {
             1 => {
-                let mi = matched_cards[0];
-                cluster_attr[ci] = (Attribution::Card(mi), true);
-                let sel = &card_metas[mi].canonical_id;
-                for hh in &cl.home_hashes {
-                    home_seen_selectors
-                        .entry(hh.clone())
-                        .or_default()
-                        .insert(sel.clone());
-                }
+                cluster_attr[ci] = (Attribution::Card(matched_cards[0]), true);
             }
             n if n >= 2 => {
                 for &mi in &matched_cards {
@@ -801,6 +821,65 @@ pub fn apply_calibration_snapshot(
                 cluster_attr[ci] = (Attribution::Ambiguous(matched_cards), true);
             }
             _ => {}
+        }
+    }
+
+    // Disambiguate Pass-1 coincidental launches within ±120s across distinct homes:
+    // if a card matched both an own-home cluster and a foreign-owner cluster whose `resets_at_epoch`
+    // differs by >2s (distinct cycle start), reject the foreign cluster before populating
+    // `home_seen_selectors` so it neither contaminates the card's buckets nor marks the foreign home mixed.
+    let mut pass1_by_card_win: HashMap<(usize, i64), Vec<usize>> = HashMap::new();
+    for (ci, cl) in clusters.iter().enumerate() {
+        if let (Attribution::Card(mi), true) = &cluster_attr[ci] {
+            pass1_by_card_win
+                .entry((*mi, cl.window_secs))
+                .or_default()
+                .push(ci);
+        }
+    }
+    for ((mi, _), group) in pass1_by_card_win {
+        if group.len() < 2 {
+            continue;
+        }
+        let cid = card_metas[mi].canonical_id.as_str();
+        let own_resets: Vec<i64> = group
+            .iter()
+            .filter(|&&ci| {
+                clusters[ci]
+                    .home_hashes
+                    .iter()
+                    .any(|hh| home_owner.get(hh).is_some_and(|o| o == cid))
+            })
+            .map(|&ci| clusters[ci].resets_at_epoch)
+            .collect();
+        if own_resets.is_empty() {
+            continue;
+        }
+        for &ci in &group {
+            let foreign_only = !clusters[ci].home_hashes.is_empty()
+                && clusters[ci]
+                    .home_hashes
+                    .iter()
+                    .all(|hh| home_owner.get(hh).is_some_and(|o| o != cid));
+            if foreign_only
+                && own_resets
+                    .iter()
+                    .all(|&own_ra| (own_ra - clusters[ci].resets_at_epoch).abs() > 2)
+            {
+                cluster_attr[ci] = (Attribution::HomeConflict(vec![mi]), false);
+            }
+        }
+    }
+
+    for (ci, cl) in clusters.iter().enumerate() {
+        if let (Attribution::Card(mi), true) = &cluster_attr[ci] {
+            let sel = &card_metas[*mi].canonical_id;
+            for hh in &cl.home_hashes {
+                home_seen_selectors
+                    .entry(hh.clone())
+                    .or_default()
+                    .insert(sel.clone());
+            }
         }
     }
 
@@ -857,24 +936,40 @@ pub fn apply_calibration_snapshot(
     }
 
     // Pass 2b: Priority-3 (consistent non-mixed home ownership).
-    // If at least one observing home is non-mixed, all non-mixed observing homes agree on one
-    // unique owner selector S, and every mixed observing home has also observed S (or is owned by S),
-    // then cluster C consistently belongs to S across both non-mixed and mixed homes.
-    for (ci, cl) in clusters.iter().enumerate() {
-        if cluster_attr[ci].0 != Attribution::Unresolved {
-            continue;
+    // Evaluate each unresolved cluster together with any sibling clusters sharing the same
+    // `(window_secs, resets_at ± 120s, compatible plan)` so unrecorded collisions across homes
+    // (including non-mixed + mixed home conflicts) are never attributed to one owner.
+    let unresolved_indices: Vec<usize> = (0..clusters.len())
+        .filter(|&ci| cluster_attr[ci].0 == Attribution::Unresolved)
+        .collect();
+    let pass2b_candidates: HashSet<usize> = unresolved_indices.iter().copied().collect();
+    for ci in unresolved_indices {
+        let cl = &clusters[ci];
+        let mut combined_homes: HashSet<&str> = HashSet::new();
+        for (other_i, other) in clusters.iter().enumerate() {
+            if other_i == ci
+                || (other.window_secs == cl.window_secs
+                    && (other.resets_at_epoch - cl.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
+                    && plans_compatible(other.plan.as_deref(), cl.plan.as_deref())
+                    && (pass2b_candidates.contains(&other_i)
+                        || matches!(cluster_attr[other_i].0, Attribution::HomeConflict(_))))
+            {
+                for h in &other.home_hashes {
+                    combined_homes.insert(h.as_str());
+                }
+            }
         }
-        if !cl.home_hashes.is_empty() {
+        if !combined_homes.is_empty() {
             let mut non_mixed_owners: HashSet<&str> = HashSet::new();
             let mut any_non_mixed = false;
             let mut non_mixed_missing_owner = false;
             let mut mixed_list: Vec<&str> = Vec::new();
-            for h in &cl.home_hashes {
-                if mixed_homes.contains(h) {
-                    mixed_list.push(h.as_str());
+            for h in &combined_homes {
+                if mixed_homes.contains(*h) {
+                    mixed_list.push(*h);
                 } else {
                     any_non_mixed = true;
-                    match home_owner.get(h) {
+                    match home_owner.get(*h) {
                         Some(sel) => {
                             non_mixed_owners.insert(sel.as_str());
                         }
@@ -928,14 +1023,50 @@ pub fn apply_calibration_snapshot(
         }
     }
 
-    // Apply closed-bucket evaluations to `tracker` (both complete-cycle historical bootstrapping & current windows).
-    let mut cards_with_local_logs: HashSet<String> = HashSet::new();
-    let complete_cycle_min_start = snap.cutoff_epoch + COMPLETE_CYCLE_MARGIN_SECS;
-
+    // Merge attributed clusters that belong to the same `(card, window_secs, resets_at ± 120s)`
+    // (e.g., an account running across both its own home and a verified mixed home) so closed-bucket
+    // evaluation reconciles 100% of that account's local logs without losing multi-home splits.
+    let mut merged_attributed: Vec<(usize, bool, MergedCluster)> = Vec::new();
     for (ci, cl) in clusters.iter().enumerate() {
         let (Attribution::Card(mi), is_current) = &cluster_attr[ci] else {
             continue;
         };
+        if let Some((_, cur_flag, existing)) = merged_attributed.iter_mut().find(|(emi, _, ecl)| {
+            *emi == *mi
+                && ecl.window_secs == cl.window_secs
+                && (ecl.resets_at_epoch - cl.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
+        }) {
+            *cur_flag |= *is_current;
+            if existing.plan.is_none() && cl.plan.is_some() {
+                existing.plan = cl.plan.clone();
+            }
+            existing.seen_mask |= cl.seen_mask;
+            for h in &cl.home_hashes {
+                existing.home_hashes.insert(h.clone());
+            }
+            for b in &cl.buckets {
+                if b.tokens <= 0 || b.pct > 100 {
+                    continue;
+                }
+                match existing.buckets.iter_mut().find(|x| x.pct == b.pct) {
+                    Some(eb) => {
+                        eb.tokens = eb.tokens.saturating_add(b.tokens);
+                        eb.priced_usd += b.priced_usd;
+                        eb.unpriced_tokens = eb.unpriced_tokens.saturating_add(b.unpriced_tokens);
+                    }
+                    None => existing.buckets.push(b.clone()),
+                }
+            }
+        } else {
+            merged_attributed.push((*mi, *is_current, cl.clone()));
+        }
+    }
+
+    // Apply closed-bucket evaluations to `tracker` (both complete-cycle historical bootstrapping & current windows).
+    let mut cards_with_local_logs: HashSet<String> = HashSet::new();
+    let complete_cycle_min_start = snap.cutoff_epoch + COMPLETE_CYCLE_MARGIN_SECS;
+
+    for (mi, is_current, cl) in &merged_attributed {
         let mi = *mi;
         let is_current = *is_current;
         let cm = &card_metas[mi];
@@ -944,7 +1075,7 @@ pub fn apply_calibration_snapshot(
         let Some(resets_dt) = DateTime::from_timestamp(cl.resets_at_epoch, 0) else {
             continue;
         };
-        let ticks = cl.window_secs * 10_000_000;
+        let ticks = cl.window_secs.saturating_mul(10_000_000);
         if ticks <= 0 {
             continue;
         }
@@ -1231,7 +1362,10 @@ fn resolve_daily_anchor(
     DailyResolve::Unresolved
 }
 
-fn cluster_window_cycles(cache: &CalibrationCacheDoc) -> Vec<MergedCluster> {
+fn cluster_window_cycles(
+    cache: &CalibrationCacheDoc,
+    home_owner: &HashMap<String, String>,
+) -> Vec<MergedCluster> {
     let mut raw: Vec<(&FileWindowCycle, &str)> = Vec::new();
     for entry in cache.files.values() {
         for cyc in &entry.window_cycles {
@@ -1248,10 +1382,17 @@ fn cluster_window_cycles(cache: &CalibrationCacheDoc) -> Vec<MergedCluster> {
 
     let mut clusters: Vec<MergedCluster> = Vec::new();
     for (cyc, hh) in raw {
+        let cyc_owner = home_owner.get(hh).map(String::as_str);
         let target = clusters.iter_mut().rev().find(|cl| {
             cl.window_secs == cyc.window_secs
                 && (cl.resets_at_epoch - cyc.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
                 && plans_compatible(cl.plan.as_deref(), cyc.plan.as_deref())
+                && !cl.home_hashes.iter().any(|existing_hh| {
+                    match (home_owner.get(existing_hh).map(String::as_str), cyc_owner) {
+                        (Some(o1), Some(o2)) => o1 != o2,
+                        _ => false,
+                    }
+                })
         });
         if let Some(cl) = target {
             if cl.plan.is_none() && cyc.plan.is_some() {
@@ -1324,18 +1465,19 @@ fn load_calibration_cache(path: &Path) -> (CalibrationCacheDoc, bool) {
     }
 }
 
-fn save_calibration_cache(path: &Path, doc: &CalibrationCacheDoc) {
+fn save_calibration_cache(path: &Path, doc: &CalibrationCacheDoc) -> bool {
     let Ok(_lock) = FileLock::acquire(path, std::time::Duration::from_secs(3)) else {
-        return;
+        return false;
     };
-    if let Ok(bytes) = serde_json::to_vec(doc) {
-        let _ = atomic_write_unlocked(path, &bytes);
-    }
+    let Ok(bytes) = serde_json::to_vec(doc) else {
+        return false;
+    };
+    atomic_write_unlocked(path, &bytes).is_ok()
 }
 
 fn parse_rl_window(node: Option<&Value>) -> Option<(i64, i64, u8)> {
     let obj = node?.as_object()?;
-    let secs = obj
+    let secs_f = obj
         .get("limit_window_seconds")
         .and_then(|v| v.as_f64())
         .or_else(|| {
@@ -1343,8 +1485,8 @@ fn parse_rl_window(node: Option<&Value>) -> Option<(i64, i64, u8)> {
                 .and_then(|v| v.as_f64())
                 .map(|m| m * 60.0)
         })
-        .unwrap_or(0.0)
-        .round() as i64;
+        .filter(|v| v.is_finite() && *v > 0.0 && *v <= (366.0 * 86_400.0))?;
+    let secs = secs_f.round() as i64;
     if secs <= 0 {
         return None;
     }
@@ -1455,19 +1597,51 @@ fn scan_codex_calibration_file(
     let mut replay: Option<(i64, i64, i64, i64)> = None;
     let mut fallback_records: HashMap<String, (DateTime<Utc>, i64)> = HashMap::new();
 
+    const MAX_CAL_LINE_BYTES: usize = 4 * 1024 * 1024;
     let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut idx = 0usize;
     loop {
         raw_buf.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut raw_buf) else {
-            break;
-        };
-        if n == 0 {
+        if raw_buf.capacity() > 64 * 1024 {
+            raw_buf.shrink_to(4096);
+        }
+        let mut discarding = false;
+        let mut total_read = 0usize;
+        loop {
+            let chunk = match reader.fill_buf() {
+                Ok(b) if b.is_empty() => break,
+                Ok(b) => b,
+                Err(_) => {
+                    total_read = 0;
+                    break;
+                }
+            };
+            let nl = chunk.iter().position(|&b| b == b'\n');
+            let take = nl.map_or(chunk.len(), |i| i + 1);
+            total_read += take;
+            if !discarding {
+                if raw_buf.len() + take > MAX_CAL_LINE_BYTES {
+                    raw_buf.clear();
+                    raw_buf.shrink_to(4096);
+                    discarding = true;
+                } else {
+                    raw_buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            reader.consume(take);
+            if nl.is_some() {
+                break;
+            }
+        }
+        if total_read == 0 {
             break;
         }
-        let line = String::from_utf8_lossy(&raw_buf);
         let line_idx = idx;
         idx += 1;
+        if discarding {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&raw_buf);
         if !line.contains("\"token_count\"")
             && !line.contains("\"turn_context\"")
             && !line.contains("\"token_usage_record\"")
@@ -1642,16 +1816,34 @@ fn scan_codex_calibration_file(
                         if resets_at_epoch < event_cutoff.timestamp() {
                             continue;
                         }
-                        let cyc = match window_cycles.iter_mut().rev().find(|c| {
+                        // Split into a fresh cycle if `used_percent` dropped sharply (`>=5%`)
+                        // on an unchanged `resets_at` (early quota refill / reset card) so
+                        // pre-refill and post-refill bucket tokens are never double-counted.
+                        let existing_idx = window_cycles.iter().rposition(|c| {
                             c.window_secs == wsec
                                 && (c.resets_at_epoch - resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
                                 && plans_compatible(c.plan.as_deref(), plan.as_deref())
-                        }) {
-                            Some(existing) => {
-                                if existing.plan.is_none() && plan.is_some() {
-                                    existing.plan = plan.clone();
+                        });
+                        let cyc = match existing_idx {
+                            Some(pos) if pct.saturating_add(5) < window_cycles[pos].effective_max_seen_pct() => {
+                                // Early refill detected: discard pre-refill buckets for this same
+                                // resets_at so the post-refill segment starts cleanly without mixing.
+                                window_cycles[pos] = FileWindowCycle {
+                                    window_secs: wsec,
+                                    resets_at_epoch,
+                                    plan: plan.clone().or_else(|| window_cycles[pos].plan.clone()),
+                                    seen_mask_lo: 0,
+                                    seen_mask_hi: 0,
+                                    max_seen_pct: 0,
+                                    buckets: Vec::new(),
+                                };
+                                &mut window_cycles[pos]
+                            }
+                            Some(pos) => {
+                                if window_cycles[pos].plan.is_none() && plan.is_some() {
+                                    window_cycles[pos].plan = plan.clone();
                                 }
-                                existing
+                                &mut window_cycles[pos]
                             }
                             None => {
                                 window_cycles.push(FileWindowCycle {
@@ -1660,6 +1852,7 @@ fn scan_codex_calibration_file(
                                     plan: plan.clone(),
                                     seen_mask_lo: 0,
                                     seen_mask_hi: 0,
+                                    max_seen_pct: 0,
                                     buckets: Vec::new(),
                                 });
                                 window_cycles.last_mut().unwrap()
@@ -2853,6 +3046,78 @@ mod tests {
         // Parent (80M) + child post-marker turn (10M) = 90M (pre-marker 20M replay was cleared!).
         assert_eq!(cards_c[0].account_today_tokens, Some(90_000_000));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn early_refill_on_same_resets_at_resets_buckets_instead_of_doubling() {
+        let root = std::env::temp_dir().join(format!("zgs-cal-refill-{}", uuid::Uuid::new_v4()));
+        let home_a = root.join("home_a");
+        let paths = test_paths(&root, home_a.clone());
+        fs::create_dir_all(home_a.join("sessions")).unwrap();
+        let now = Utc::now();
+        let reset = now + Duration::hours(4);
+        let sel_a = codex_account_selector("acct-refill");
+        fs::write(
+            home_a.join("auth.json"),
+            serde_json::json!({ "tokens": { "account_id": "acct-refill", "access_token": "tok" } })
+                .to_string(),
+        )
+        .unwrap();
+
+        let mut lines = Vec::new();
+        let mut total = 0i64;
+        // First pass: 0% -> 20% (10M per 1%)
+        for pct in 0..=20u8 {
+            total += 10_000_000;
+            lines.push(
+                serde_json::json!({
+                    "timestamp": (now - Duration::minutes(60 - pct as i64)).to_rfc3339(),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": { "total_token_usage": { "total_tokens": total, "input_tokens": total, "cached_input_tokens": 0 } },
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "plan_type": "pro",
+                            "primary": { "used_percent": pct as f64, "window_minutes": 300, "resets_at": reset.timestamp() }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        // Early refill on SAME resets_at: pct drops back to 0% -> 20% (still 10M per 1%)
+        for pct in 0..=20u8 {
+            total += 10_000_000;
+            lines.push(
+                serde_json::json!({
+                    "timestamp": (now - Duration::minutes(25 - pct as i64)).to_rfc3339(),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": { "total_token_usage": { "total_tokens": total, "input_tokens": total, "cached_input_tokens": 0 } },
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "plan_type": "pro",
+                            "primary": { "used_percent": pct as f64, "window_minutes": 300, "resets_at": reset.timestamp() }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        fs::write(home_a.join("sessions").join("rollout-refill.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let snap = collect_calibration_snapshot(&paths, now);
+        assert_eq!(snap.clusters.len(), 1);
+        let eval = evaluate_closed_buckets(snap.clusters[0].seen_mask, &snap.clusters[0].buckets);
+        // Should reflect ~1.0B (10M * 100), NOT doubled ~2.0B!
+        let cap = eval.current_capacity_tokens.expect("expected calibrated capacity");
+        assert!(
+            (950_000_000..=1_050_000_000).contains(&cap),
+            "early refill must not double bucket capacity, got {cap} (sel={sel_a})"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

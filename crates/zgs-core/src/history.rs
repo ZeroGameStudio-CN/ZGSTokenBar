@@ -131,12 +131,14 @@ impl Query {
 
         // RFC-4180 escaping + spreadsheet formula injection neutralization
         let csv_esc = |raw: &str| -> String {
-            let safe =
-                if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{raw}") } else { raw.to_string() };
+            let trimmed = raw.trim_start_matches([' ', '\t', '\r', '\n']);
+            let needs_neutralize = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+                || trimmed.starts_with(['=', '+', '-', '@']);
+            let safe = if needs_neutralize { format!("'{raw}") } else { raw.to_string() };
             if safe.contains([',', '"', '\n', '\r']) { format!("\"{}\"", safe.replace('"', "\"\"")) } else { safe }
         };
         let mut csv = String::from(
-            "\u{FEFF}provider,session_id,turn_id,project,model,started_at,observed_at,input_tokens,cached_input_tokens,output_tokens,cache_hit_pct,estimated_usd,elapsed_s,last_llm_tok_s,turn_avg_tok_s,phase\n",
+            "\u{FEFF}provider,session_id,turn_id,project,model,started_at,observed_at,input_tokens,cached_input_tokens,output_tokens,cache_hit_pct,estimated_usd,elapsed_s,last_llm_tok_s,turn_avg_tok_s,phase\r\n",
         );
         let mut unpriced = 0;
         for t in &rows {
@@ -145,7 +147,7 @@ impl Query {
             let est_usd = cost(t);
             unpriced += usize::from(est_usd.is_none());
             csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{:.2},{},{},{}\r\n",
                 csv_esc(&t.provider_id),
                 csv_esc(&t.session_id),
                 csv_esc(&t.turn_id),

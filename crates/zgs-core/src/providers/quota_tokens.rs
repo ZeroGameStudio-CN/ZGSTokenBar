@@ -358,6 +358,10 @@ pub struct CodexQuotaTokenSeriesHistory {
     pub current_profile_anchor_used_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_profile_anchor_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_profile_safe_used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_profile_safe_tokens: Option<i64>,
     #[serde(default)]
     pub completed_cycle_count: i32,
     #[serde(default)]
@@ -393,6 +397,8 @@ struct SeriesState {
     current_profile_regressed: bool,
     current_profile_anchor_used_percent: Option<f64>,
     current_profile_anchor_tokens: Option<i64>,
+    current_profile_safe_used_percent: Option<f64>,
+    current_profile_safe_tokens: Option<i64>,
     completed_cycle_count: i32,
     capacity_token_sum: i64,
     max_capacity_tokens: Option<i64>,
@@ -418,6 +424,8 @@ impl SeriesState {
             current_profile_regressed: false,
             current_profile_anchor_used_percent: None,
             current_profile_anchor_tokens: None,
+            current_profile_safe_used_percent: None,
+            current_profile_safe_tokens: None,
             completed_cycle_count: 0,
             capacity_token_sum: 0,
             max_capacity_tokens: None,
@@ -509,6 +517,14 @@ impl SeriesState {
             (Some(p), Some(t)) => (Some(p), Some(t)),
             _ => (None, None),
         };
+        let safe_pct = src
+            .current_profile_safe_used_percent
+            .filter(|v| v.is_finite() && (PROFILE_ANCHOR_MIN_USED_PERCENT..95.0).contains(v));
+        let safe_tok = src.current_profile_safe_tokens.filter(|&v| v >= 0);
+        let (safe_pct, safe_tok) = match (safe_pct, safe_tok) {
+            (Some(p), Some(t)) => (Some(p), Some(t)),
+            _ => (None, None),
+        };
         let key = SeriesKey {
             card_key,
             window_label,
@@ -531,6 +547,8 @@ impl SeriesState {
             current_profile_regressed: src.current_profile_regressed,
             current_profile_anchor_used_percent: anchor_pct,
             current_profile_anchor_tokens: anchor_tok,
+            current_profile_safe_used_percent: safe_pct,
+            current_profile_safe_tokens: safe_tok,
             completed_cycle_count: src.completed_cycle_count,
             capacity_token_sum: src.capacity_token_sum,
             max_capacity_tokens: src.max_capacity_tokens,
@@ -565,6 +583,8 @@ impl SeriesState {
             current_profile_regressed: self.current_profile_regressed,
             current_profile_anchor_used_percent: self.current_profile_anchor_used_percent,
             current_profile_anchor_tokens: self.current_profile_anchor_tokens,
+            current_profile_safe_used_percent: self.current_profile_safe_used_percent,
+            current_profile_safe_tokens: self.current_profile_safe_tokens,
             completed_cycle_count: self.completed_cycle_count,
             capacity_token_sum: self.capacity_token_sum,
             max_capacity_tokens: self.max_capacity_tokens,
@@ -613,16 +633,31 @@ impl SeriesState {
         self.current_profile_regressed = false;
         self.current_profile_anchor_used_percent = None;
         self.current_profile_anchor_tokens = None;
+        self.current_profile_safe_used_percent = None;
+        self.current_profile_safe_tokens = None;
     }
 
     fn maybe_set_profile_anchor(&mut self, used_percent: f64, lifetime_tokens: i64) {
-        if self.current_profile_anchor_used_percent.is_none()
-            && used_percent >= PROFILE_ANCHOR_MIN_USED_PERCENT
-            && used_percent < 95.0
-            && lifetime_tokens >= 0
-        {
-            self.current_profile_anchor_used_percent = Some(used_percent);
-            self.current_profile_anchor_tokens = Some(lifetime_tokens);
+        if self.current_profile_regressed {
+            return;
+        }
+        if (PROFILE_ANCHOR_MIN_USED_PERCENT..95.0).contains(&used_percent) && lifetime_tokens >= 0 {
+            if self.current_profile_anchor_used_percent.is_none() {
+                self.current_profile_anchor_used_percent = Some(used_percent);
+                self.current_profile_anchor_tokens = Some(lifetime_tokens);
+            }
+            // Record paired `<95%` checkpoint at the exact same observation so upward spikes
+            // or later `>=95%` saturation never blind or skew multi-device rate cross-checks.
+            if self
+                .current_profile_safe_tokens
+                .is_none_or(|prev| lifetime_tokens >= prev)
+                && self
+                    .current_profile_safe_used_percent
+                    .is_none_or(|prev| used_percent >= prev)
+            {
+                self.current_profile_safe_used_percent = Some(used_percent);
+                self.current_profile_safe_tokens = Some(lifetime_tokens);
+            }
         }
     }
 
@@ -782,6 +817,18 @@ impl SeriesState {
             self.current_profile_regressed = true;
             self.current_profile_anchor_used_percent = None;
             self.current_profile_anchor_tokens = None;
+            self.current_profile_safe_used_percent = None;
+            self.current_profile_safe_tokens = None;
+            self.update_source_range(used_percent);
+            self.update_current_range(used_percent);
+            self.current_last_observed_at = max_ts(self.current_last_observed_at, captured_at);
+            return true;
+        }
+
+        if self.current_profile_regressed {
+            // Keep regression latch active for the remainder of the current cycle.
+            self.current_sources
+                .insert(PROFILE_LIFETIME_SOURCE_KEY.into(), (captured_at, lifetime_tokens));
             self.update_source_range(used_percent);
             self.update_current_range(used_percent);
             self.current_last_observed_at = max_ts(self.current_last_observed_at, captured_at);
@@ -798,7 +845,6 @@ impl SeriesState {
             self.current_source_started_at = Some(captured_at);
             self.current_source_min_used_percent = Some(used_percent);
             self.current_source_max_used_percent = Some(used_percent);
-            self.current_profile_regressed = false;
         } else {
             self.update_source_range(used_percent);
         }
@@ -1100,6 +1146,21 @@ impl CodexQuotaTokenTracker {
         }
         if !st.current_resets_at.is_some_and(|r| same_cycle(r, resets_at)) {
             return None;
+        }
+        // Prefer paired `<95%` checkpoint so both numerator and denominator come from the same
+        // pre-saturation observation (remaining valid even after the cycle crosses 95%..100%).
+        if let (Some(anchor_pct), Some(anchor_tok), Some(safe_pct), Some(safe_tok)) = (
+            st.current_profile_anchor_used_percent,
+            st.current_profile_anchor_tokens,
+            st.current_profile_safe_used_percent,
+            st.current_profile_safe_tokens,
+        ) {
+            let span = (safe_pct - anchor_pct).clamp(0.0, 100.0);
+            let delta = safe_tok.saturating_sub(anchor_tok);
+            if span >= MINIMUM_COMPLETED_SPAN_PERCENT && delta > 0 {
+                let rate = delta as f64 / span;
+                return (rate.is_finite() && rate > 0.0).then_some(rate);
+            }
         }
         let max_pct = st.current_max_used_percent.filter(|&m| m < 95.0)?;
         if let (Some(anchor_pct), Some(anchor_tok), Some(&(_, latest_tok))) = (
@@ -1803,10 +1864,22 @@ mod tests {
             .expect("valid profile rate");
         assert!((rate - 50_000_000.0).abs() < 1.0);
 
-        // At 96% (>= 95%), profile_rate_for refuses to emit a rate.
-        let c96 = sample_card("codex.cov", 96.0, reset, now + Duration::minutes(10), 14_300_000_000);
+        // At 96% (>= 95%), credits overflow must NOT corrupt the rate: `profile_rate_for` preserves
+        // the clean paired `<95%` checkpoint (50M/1%) rather than mixing in 96% overflow tokens.
+        let c96 = sample_card("codex.cov", 96.0, reset, now + Duration::minutes(10), 25_000_000_000);
         assert!(tracker.observe_cards(&[c96], now + Duration::minutes(10)));
-        assert!(tracker.profile_rate_for("codex.cov", "7d", ticks, reset).is_none());
+        let rate_after_96 = tracker
+            .profile_rate_for("codex.cov", "7d", ticks, reset)
+            .expect("paired <95% checkpoint stays valid after 96%");
+        assert!((rate_after_96 - 50_000_000.0).abs() < 1.0);
+
+        // A series that jumps directly from 10% to 96% (never achieving >=15% span below 95%)
+        // MUST refuse to emit a rate.
+        let d0 = sample_card("codex.cov96", 10.0, reset, now - Duration::minutes(30), 10_000_000_000);
+        let d96 = sample_card("codex.cov96", 96.0, reset, now, 14_300_000_000);
+        assert!(tracker.observe_cards(&[d0], now - Duration::minutes(30)));
+        assert!(tracker.observe_cards(&[d96], now));
+        assert!(tracker.profile_rate_for("codex.cov96", "7d", ticks, reset).is_none());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1991,6 +2064,22 @@ mod tests {
         let kr_after = mono.known_resets_for("codex.plan_kr", "codex.plan_kr");
         assert_eq!(kr_after.len(), 1);
         assert_eq!(kr_after[0].1, (reset + Duration::days(7)).timestamp());
+
+        // 9) Paired `<95%` profile checkpoint keeps `profile_rate_for` valid after crossing 95%..99%.
+        let mut safe_tr = CodexQuotaTokenTracker::default();
+        assert!(safe_tr.observe_cards(&[sample_card("codex.s95", 10.0, reset, now, 1_000_000)], now));
+        assert!(safe_tr.observe_cards(
+            &[sample_card("codex.s95", 40.0, reset, now + Duration::minutes(10), 4_000_000)],
+            now + Duration::minutes(10),
+        ));
+        assert!(safe_tr.observe_cards(
+            &[sample_card("codex.s95", 97.0, reset, now + Duration::minutes(20), 9_700_000)],
+            now + Duration::minutes(20),
+        ));
+        let rate = safe_tr
+            .profile_rate_for("codex.s95", "7d", ticks, reset)
+            .expect("profile_rate_for must stay available via paired <95% checkpoint");
+        assert!((rate - 100_000.0).abs() < 1.0, "got {rate}");
 
         let _ = fs::remove_dir_all(&root);
     }

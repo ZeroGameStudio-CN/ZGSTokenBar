@@ -445,23 +445,23 @@ fn sample_top_grouped_processes(
     gpu_by_pid: &HashMap<u32, f64>,
 ) -> Vec<ProcessGroupMetric> {
     let mut cap = 512 * 1024usize;
-    let mut buf: Vec<u8> = vec![0u8; cap];
+    let mut buf: Vec<u64> = vec![0u64; cap.div_ceil(8)];
     let mut ret_len = 0u32;
     let status = unsafe {
         let mut st = NtQuerySystemInformation(
             SYSTEM_PROCESS_INFORMATION,
-            buf.as_mut_ptr() as *mut _,
-            buf.len() as u32,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
             &mut ret_len,
         );
         if st == STATUS_INFO_LENGTH_MISMATCH && ret_len > 0 && (ret_len as usize) <= 32 * 1024 * 1024
         {
             cap = (ret_len as usize) + 64 * 1024;
-            buf.resize(cap, 0);
+            buf.resize(cap.div_ceil(8), 0);
             st = NtQuerySystemInformation(
                 SYSTEM_PROCESS_INFORMATION,
-                buf.as_mut_ptr() as *mut _,
-                buf.len() as u32,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
                 &mut ret_len,
             );
         }
@@ -474,10 +474,6 @@ fn sample_top_grouped_processes(
     let t_now = Instant::now();
     let mut cur_times: HashMap<u32, u64> = HashMap::new();
     // 64-bit Windows SYSTEM_PROCESS_INFORMATION offsets (documented/stable across Win10/11 x64):
-    // 0x00 NextEntryOffset (u32)
-    // 0x30 KernelTime (i64, 100ns)
-    // 0x38 UserTime (i64, 100ns)
-    // 0x38+8 = 0x38? Wait: let's read exact x64 struct offsets carefully:
     // 0x00 NextEntryOffset: u32
     // 0x04 NumberOfThreads: u32
     // 0x08 WorkingSetPrivateSize: i64
@@ -488,26 +484,40 @@ fn sample_top_grouped_processes(
     // 0x50 UniqueProcessId: usize (u64)
     let mut raw_procs: Vec<(u32, String, u64, u64)> = Vec::new();
     let mut offset = 0usize;
-    let total_len = buf.len();
+    let buf_bytes = buf.len() * 8;
+    let total_len = if ret_len > 0 {
+        (ret_len as usize).min(buf_bytes)
+    } else {
+        buf_bytes
+    };
+    let buf_start = buf.as_ptr() as usize;
+    let buf_end = buf_start + total_len;
     for _ in 0..8192 {
         if offset + 0x60 > total_len {
             break;
         }
-        let base = unsafe { buf.as_ptr().add(offset) };
-        let next_off = unsafe { *(base as *const u32) } as usize;
-        let ws_priv = unsafe { *(base.add(0x08) as *const i64) }.max(0) as u64;
-        let user_t = unsafe { *(base.add(0x28) as *const i64) }.max(0) as u64;
-        let kern_t = unsafe { *(base.add(0x30) as *const i64) }.max(0) as u64;
-        let img = unsafe { &*(base.add(0x38) as *const UnicodeString) };
-        let pid = unsafe { *(base.add(0x50) as *const usize) } as u32;
+        let base = unsafe { (buf.as_ptr() as *const u8).add(offset) };
+        let next_off = unsafe { std::ptr::read_unaligned(base as *const u32) } as usize;
+        let ws_priv = unsafe { std::ptr::read_unaligned(base.add(0x08) as *const i64) }.max(0) as u64;
+        let user_t = unsafe { std::ptr::read_unaligned(base.add(0x28) as *const i64) }.max(0) as u64;
+        let kern_t = unsafe { std::ptr::read_unaligned(base.add(0x30) as *const i64) }.max(0) as u64;
+        let img = unsafe { std::ptr::read_unaligned(base.add(0x38) as *const UnicodeString) };
+        let pid = unsafe { std::ptr::read_unaligned(base.add(0x50) as *const usize) } as u32;
         if pid != 0 && !img.buffer.is_null() && img.length > 0 && img.length <= 512 {
-            let slice = unsafe { std::slice::from_raw_parts(img.buffer, (img.length / 2) as usize) };
-            let name = String::from_utf16_lossy(slice);
-            let cpu_t = user_t.saturating_add(kern_t);
-            cur_times.insert(pid, cpu_t);
-            raw_procs.push((pid, name, cpu_t, ws_priv));
+            let p_addr = img.buffer as usize;
+            let byte_len = (img.length as usize) & !1;
+            if p_addr >= buf_start
+                && p_addr.is_multiple_of(2)
+                && p_addr.checked_add(byte_len).is_some_and(|e| e <= buf_end)
+            {
+                let slice = unsafe { std::slice::from_raw_parts(img.buffer, byte_len / 2) };
+                let name = String::from_utf16_lossy(slice);
+                let cpu_t = user_t.saturating_add(kern_t);
+                cur_times.insert(pid, cpu_t);
+                raw_procs.push((pid, name, cpu_t, ws_priv));
+            }
         }
-        if next_off == 0 {
+        if next_off == 0 || !next_off.is_multiple_of(8) || offset.saturating_add(next_off) <= offset {
             break;
         }
         offset = offset.saturating_add(next_off);
@@ -706,7 +716,7 @@ struct GpuSampleResult {
 struct PdhGpuSampler {
     query: isize,
     counter: isize,
-    buf: Vec<u8>,
+    buf: Vec<u64>,
 }
 
 unsafe impl Send for PdhGpuSampler {}
@@ -743,7 +753,7 @@ impl PdhGpuSampler {
             if PdhCollectQueryData(self.query) != 0 {
                 return None;
             }
-            let mut buf_size = self.buf.len() as u32;
+            let mut buf_size = (self.buf.len() * 8) as u32;
             let mut count = 0u32;
             let mut status = PdhGetFormattedCounterArrayW(
                 self.counter,
@@ -757,7 +767,8 @@ impl PdhGpuSampler {
                 },
             );
             if status == PDH_MORE_DATA && buf_size > 0 && buf_size <= 4 * 1024 * 1024 {
-                self.buf.resize(buf_size as usize, 0);
+                self.buf.resize((buf_size as usize).div_ceil(8), 0);
+                buf_size = (self.buf.len() * 8) as u32;
                 status = PdhGetFormattedCounterArrayW(
                     self.counter,
                     PDH_FMT_DOUBLE,
@@ -766,12 +777,17 @@ impl PdhGpuSampler {
                     self.buf.as_mut_ptr() as *mut PdhFmtCounterValueItemW,
                 );
             }
-            if status != 0 || count == 0 {
+            let buf_bytes = self.buf.len() * 8;
+            let max_items = buf_bytes / std::mem::size_of::<PdhFmtCounterValueItemW>();
+            let item_count = (count as usize).min(max_items);
+            if status != 0 || item_count == 0 {
                 return None;
             }
+            let buf_start = self.buf.as_ptr() as usize;
+            let buf_end = buf_start + buf_bytes;
             let items = std::slice::from_raw_parts(
                 self.buf.as_ptr() as *const PdhFmtCounterValueItemW,
-                count as usize,
+                item_count,
             );
             let mut by_engine: HashMap<String, (f64, String)> = HashMap::new();
             let mut by_pid: HashMap<u32, f64> = HashMap::new();
@@ -785,7 +801,7 @@ impl PdhGpuSampler {
                 if val <= 0.01 {
                     continue;
                 }
-                let inst = read_wide_ptr(it.sz_name);
+                let inst = read_wide_ptr_bounded(it.sz_name, buf_start, buf_end);
                 let (pid, eng_key, eng_type) = parse_gpu_instance(&inst);
                 let e = by_engine.entry(eng_key).or_insert((0.0, eng_type));
                 e.0 = (e.0 + val).min(100.0);
@@ -816,13 +832,18 @@ impl PdhGpuSampler {
     }
 }
 
-unsafe fn read_wide_ptr(ptr: *const u16) -> String {
+unsafe fn read_wide_ptr_bounded(ptr: *const u16, buf_start: usize, buf_end: usize) -> String {
     if ptr.is_null() {
         return String::new();
     }
+    let addr = ptr as usize;
+    if addr < buf_start || addr >= buf_end || !addr.is_multiple_of(2) {
+        return String::new();
+    }
+    let max_u16 = ((buf_end - addr) / 2).min(512);
     let mut len = 0usize;
     unsafe {
-        while len < 512 && *ptr.add(len) != 0 {
+        while len < max_u16 && *ptr.add(len) != 0 {
             len += 1;
         }
         String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))

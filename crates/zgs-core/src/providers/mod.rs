@@ -19,8 +19,8 @@ use serde_json::{Map, Value};
 use crate::activity::{jwt_claim_string, jwt_openai_account_id};
 use crate::paths::{
     AppPaths, FileLock, appdata_local, appdata_roaming, atomic_write_locked, atomic_write_unlocked,
-    codex_account_selector, hash_usage_identity, mask_email, sha256_hex, stable_card_key,
-    user_home,
+    codex_account_selector, hash_usage_identity, mask_email, normalize_cmp, sha256_hex,
+    stable_card_key, user_home,
 };
 use crate::providers::quota_tokens::CodexQuotaTokenTracker;
 use crate::providers::strategy::{
@@ -197,10 +197,13 @@ fn resolve_env_proxy() -> (ParsedProxyConfig, Option<String>) {
     (ParsedProxyConfig { all, http, https }, no_proxy)
 }
 
-fn build_http_client() -> Client {
+const MAX_PROVIDER_JSON_BYTES: usize = 512 * 1024;
+
+pub(crate) fn build_http_client_with_timeout(timeout: Duration) -> Client {
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(12))
+        .timeout(timeout)
         .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("ZGSTokenBar/3.0")
         .no_proxy();
 
@@ -236,6 +239,52 @@ fn build_http_client() -> Client {
     }
 
     builder.build().unwrap_or_else(|_| Client::new())
+}
+
+fn build_http_client() -> Client {
+    build_http_client_with_timeout(Duration::from_secs(12))
+}
+
+pub(crate) async fn read_bytes_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
+async fn read_json_bounded(resp: reqwest::Response, max_bytes: usize) -> Option<Value> {
+    let bytes = read_bytes_bounded(resp, max_bytes).await?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn oauth_refresh_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+        std::sync::OnceLock::new();
+    let map = LOCKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key.to_string())
+        .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn sanitize_network_error(err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        "network timeout".into()
+    } else if err.is_connect() {
+        "connection error".into()
+    } else if err.is_decode() {
+        "decode error".into()
+    } else {
+        "request error".into()
+    }
 }
 
 fn claude_backoff_map() -> &'static Mutex<HashMap<String, DateTime<Utc>>> {
@@ -542,39 +591,9 @@ impl QuotaEngine {
     }
 
     pub fn load_cached(&self) -> QuotaSnapshot {
-        let mut cards = Vec::new();
-        // Load quota-cache.json (compatible with both old .NET format and new Rust format).
-        if let Ok(raw) = fs::read_to_string(self.paths.quota_cache_path()) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(arr) = v.get("cards").and_then(|c| c.as_array()) {
-                    for item in arr {
-                        if let Some(card) = parse_cached_card(item) {
-                            cards.push(card);
-                        }
-                    }
-                }
-            }
-        }
-        // Merge Cockpit cached accounts (AGY, Grok, Copilot, Cursor).
         let now = Utc::now();
-        // Hydrate missing identity_hash on legacy cached Codex cards from local auth/vault
-        // so live in-use filtering works immediately on cold start before HTTP refresh!
-        let codex_hashes: HashMap<String, String> = collect_codex_credentials(&self.paths)
-            .into_iter()
-            .filter_map(|c| {
-                let h = hash_usage_identity(c.email.as_deref())?;
-                Some((c.selector, h))
-            })
-            .collect();
-        for c in &mut cards {
-            if c.provider == "codex" && c.identity_hash.is_none() {
-                if let Some(sel) = c.selector.as_deref() {
-                    if let Some(h) = codex_hashes.get(sel) {
-                        c.identity_hash = Some(h.clone());
-                    }
-                }
-            }
-        }
+        let creds = collect_codex_credentials(&self.paths);
+        let mut cards = load_cached_cards_with_creds(&self.paths, &creds, now);
         let cockpit = accounts::load_cockpit_saved(&self.paths);
         merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
         enrich_cards_with_history_and_pace(&self.paths, &mut cards, now);
@@ -589,12 +608,23 @@ impl QuotaEngine {
         let now = Utc::now();
         let mut cards = Vec::new();
 
-        let prev_cards: HashMap<String, QuotaCard> = self
-            .load_cached()
-            .cards
-            .into_iter()
-            .map(|c| (c.key.clone(), c))
-            .collect();
+        let paths_pre = self.paths.clone();
+        let need_codex = settings.is_module_enabled(MODULE_CODEX, true);
+        let (prev_cards, codex_creds): (HashMap<String, QuotaCard>, Vec<CodexCred>) =
+            tokio::task::spawn_blocking(move || {
+                let creds = collect_codex_credentials(&paths_pre);
+                let mut cached_cards = load_cached_cards_with_creds(&paths_pre, &creds, now);
+                let cockpit = accounts::load_cockpit_saved(&paths_pre);
+                merge_cockpit_cards(&mut cached_cards, cockpit.as_ref(), now);
+                enrich_cards_with_history_and_pace(&paths_pre, &mut cached_cards, now);
+                let prev = cached_cards
+                    .into_iter()
+                    .map(|c| (c.key.clone(), c))
+                    .collect();
+                (prev, if need_codex { creds } else { Vec::new() })
+            })
+            .await
+            .unwrap_or_default();
 
         let (
             codex_cards,
@@ -609,8 +639,8 @@ impl QuotaEngine {
             deepseek_card,
         ) = tokio::join!(
             async {
-                if settings.is_module_enabled(MODULE_CODEX, true) {
-                    self.fetch_codex(now).await
+                if need_codex {
+                    self.fetch_codex_with_creds(codex_creds, now).await
                 } else {
                     Vec::new()
                 }
@@ -769,8 +799,7 @@ impl QuotaEngine {
 
     // ─────────────────────────── CODEX (bounded 3x parallel) ───────────────────────────
 
-    async fn fetch_codex(&self, now: DateTime<Utc>) -> Vec<QuotaCard> {
-        let creds = collect_codex_credentials(&self.paths);
+    async fn fetch_codex_with_creds(&self, creds: Vec<CodexCred>, now: DateTime<Utc>) -> Vec<QuotaCard> {
         if creds.is_empty() {
             return Vec::new();
         }
@@ -1023,7 +1052,7 @@ impl QuotaEngine {
                 error: Some(format!("HTTP {}", resp.status().as_u16())),
             });
         }
-        let body: Value = resp.json().await.ok()?;
+        let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
         let mut windows = Vec::new();
         let push_win = |wins: &mut Vec<QuotaWindow>, node: Option<&Value>, label: &str, dur: i64| {
             if let Some(obj) = node.filter(|v| v.is_object()) {
@@ -1093,6 +1122,8 @@ impl QuotaEngine {
             tokio::process::Command::new(exe)
                 .args(["-p", "/usage", "--output-format", "json", "--print-timeout", "18s"])
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
                 .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                 .output(),
         )
@@ -1186,7 +1217,7 @@ impl QuotaEngine {
             }
             if let Ok(resp) = resp_res {
                 if resp.status().is_success() {
-                    if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(body) = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await {
                         if let Some(card) = parse_grok_billing_card(
                             &body,
                             local_selector.clone(),
@@ -1206,6 +1237,8 @@ impl QuotaEngine {
                 Duration::from_secs(15),
                 tokio::process::Command::new(exe)
                     .args(["usage", "--json"])
+                    .stdin(std::process::Stdio::null())
+                    .kill_on_drop(true)
                     .creation_flags(0x0800_0000)
                     .output(),
             )
@@ -1246,7 +1279,7 @@ impl QuotaEngine {
         if !resp.status().is_success() {
             return None;
         }
-        let body: Value = resp.json().await.ok()?;
+        let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
         let plan = body
             .get("copilot_plan")
             .or_else(|| body.get("access_type_sku"))
@@ -1337,7 +1370,7 @@ impl QuotaEngine {
         if !resp.status().is_success() {
             return None;
         }
-        let body: Value = resp.json().await.ok()?;
+        let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
         let used_pct = body
             .get("individualUsage")
             .and_then(|u| u.get("plan"))
@@ -1361,7 +1394,9 @@ impl QuotaEngine {
             accent: "#5eead4".into(),
             active: true,
             account_hint: email.as_deref().map(mask_email),
-            selector: email.clone(),
+            selector: email
+                .as_deref()
+                .map(|e| format!("cursor.{}", &sha256_hex(e.to_ascii_lowercase().as_bytes())[..10])),
             identity_hash: hash_usage_identity(email.as_deref()),
             source: "api".into(),
             windows: vec![QuotaWindow {
@@ -1405,7 +1440,7 @@ impl QuotaEngine {
         if !resp.status().is_success() {
             return None;
         }
-        let body: Value = resp.json().await.ok()?;
+        let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
         let mut windows = Vec::new();
         for (k, lbl, dur) in [
             ("rolling5h", "5h", 5 * 3600),
@@ -1483,7 +1518,7 @@ impl QuotaEngine {
         if !resp.status().is_success() {
             return None;
         }
-        let body: Value = resp.json().await.ok()?;
+        let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
         let cents = body
             .get("total")
             .and_then(|t| t.get("val"))
@@ -1501,7 +1536,7 @@ impl QuotaEngine {
             badge: Some("API".into()),
             accent: "#cbd5e1".into(),
             active: true,
-            account_hint: Some(format!("Team {}", &team_id[..team_id.len().min(8)])),
+            account_hint: Some(format!("Team {}", team_id.chars().take(8).collect::<String>())),
             selector: None,
             identity_hash: None,
             source: "api".into(),
@@ -1536,7 +1571,7 @@ impl QuotaEngine {
         if !resp.status().is_success() {
             return None;
         }
-        let body: Value = resp.json().await.ok()?;
+        let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
         let data = body.get("data").unwrap_or(&body);
         let total = data.get("total_credits").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let used = data.get("total_usage").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -1587,7 +1622,7 @@ impl QuotaEngine {
             if !resp.status().is_success() {
                 return None;
             }
-            let body: Value = resp.json().await.ok()?;
+            let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
             let is_avail = body
                 .get("is_available")
                 .and_then(|v| v.as_bool())
@@ -1697,15 +1732,25 @@ fn save_and_enrich_quota_cache(
         enrich_cards_with_history_and_pace(paths, cards, now);
         return;
     };
-    let mut reset_hist: Map<String, Value> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
-        .unwrap_or_default();
+    let (mut reset_hist, cache_write_protected): (Map<String, Value>, bool) = if !path.exists() {
+        (Map::new(), false)
+    } else {
+        match fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        {
+            Some(v) => (
+                v.get("codexResetHistory")
+                    .and_then(|h| h.as_object())
+                    .cloned()
+                    .unwrap_or_default(),
+                false,
+            ),
+            None => (Map::new(), true),
+        }
+    };
 
-    let mut rate_hist = QuotaRateHistory::load(paths);
-    rate_hist.record(cards, now);
-    rate_hist.save(paths);
+    let rate_hist = QuotaRateHistory::record_and_save(paths, cards, now);
 
     let mut token_tracker = CodexQuotaTokenTracker::load(paths);
     let mut tracker_dirty = token_tracker.observe_cards(cards, now);
@@ -1726,13 +1771,15 @@ fn save_and_enrich_quota_cache(
     update_codex_reset_history(&mut reset_hist, cards, now);
     enrich_cards_with_map(cards, &reset_hist, Some(&rate_hist), Some(&token_tracker), now);
 
-    let root = serde_json::json!({
-        "cards": cards,
-        "capturedAt": now,
-        "codexResetHistory": reset_hist,
-    });
-    if let Ok(bytes) = serde_json::to_vec(&root) {
-        let _ = atomic_write_unlocked(&path, &bytes);
+    if !cache_write_protected {
+        let root = serde_json::json!({
+            "cards": cards,
+            "capturedAt": now,
+            "codexResetHistory": reset_hist,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&root) {
+            let _ = atomic_write_unlocked(&path, &bytes);
+        }
     }
 }
 
@@ -2149,6 +2196,42 @@ fn read_codex_auth_file(path: &PathBuf, active: bool) -> Option<CodexCred> {
     })
 }
 
+fn load_cached_cards_with_creds(
+    paths: &AppPaths,
+    creds: &[CodexCred],
+    _now: DateTime<Utc>,
+) -> Vec<QuotaCard> {
+    let mut cards = Vec::new();
+    if let Ok(raw) = fs::read_to_string(paths.quota_cache_path()) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(arr) = v.get("cards").and_then(|c| c.as_array()) {
+                for item in arr {
+                    if let Some(card) = parse_cached_card(item) {
+                        cards.push(card);
+                    }
+                }
+            }
+        }
+    }
+    let codex_hashes: HashMap<&str, String> = creds
+        .iter()
+        .filter_map(|c| {
+            let h = hash_usage_identity(c.email.as_deref())?;
+            Some((c.selector.as_str(), h))
+        })
+        .collect();
+    for c in &mut cards {
+        if c.provider == "codex" && c.identity_hash.is_none() {
+            if let Some(sel) = c.selector.as_deref() {
+                if let Some(h) = codex_hashes.get(sel) {
+                    c.identity_hash = Some(h.clone());
+                }
+            }
+        }
+    }
+    cards
+}
+
 async fn fetch_single_codex(
     client: &Client,
     paths: &AppPaths,
@@ -2161,8 +2244,8 @@ async fn fetch_single_codex(
         && cred.refresh_token.as_deref().is_some_and(|s| !s.is_empty());
     let mut tried_refresh = false;
     if can_refresh && jwt_expiry(&cred.access_token).is_some_and(|exp| exp <= now + chrono::Duration::seconds(60)) {
-        tried_refresh = true;
-        refresh_codex_cred(client, paths, &mut cred).await;
+        let (_, attempted) = refresh_codex_cred(client, paths, &mut cred).await;
+        tried_refresh = attempted;
     }
 
     let send_usage = |c: &CodexCred| {
@@ -2180,7 +2263,8 @@ async fn fetch_single_codex(
     let mut resp_res = send_usage(&cred).await;
     if let Ok(r) = &resp_res {
         if r.status().as_u16() == 401 && can_refresh && !tried_refresh {
-            if refresh_codex_cred(client, paths, &mut cred).await {
+            let (updated, _) = refresh_codex_cred(client, paths, &mut cred).await;
+            if updated {
                 resp_res = send_usage(&cred).await;
             }
         }
@@ -2191,7 +2275,7 @@ async fn fetch_single_codex(
         other => {
             let err_msg = match other {
                 Ok(r) => format!("HTTP {}", r.status().as_u16()),
-                Err(e) => e.to_string(),
+                Err(e) => sanitize_network_error(&e),
             };
             // Fallback to fresh local Cockpit decrypted Codex quota snapshot (within 7 days)
             // so Cockpit-managed / expired-token accounts still show accurate quota windows!
@@ -2225,7 +2309,7 @@ async fn fetch_single_codex(
             });
         }
     };
-    let body: Value = resp.json().await.ok()?;
+    let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
     let (plan, mut reset_cards, windows, credits_balance, sub_until) =
         parse_codex_usage_payload(&body, cred.plan.clone());
     if reset_cards.as_ref().is_some_and(|rc| rc.available_count > 0 && rc.next_expiry.is_none()) {
@@ -2285,7 +2369,7 @@ async fn fetch_codex_profile_stats(
     if !resp.status().is_success() {
         return None;
     }
-    let body: Value = resp.json().await.ok()?;
+    let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
     parse_codex_profile_stats(&body)
 }
 
@@ -2422,51 +2506,94 @@ fn is_token_fresher(candidate: &str, current: &str) -> bool {
     }
 }
 
-async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexCred) -> bool {
+/// Returns `(updated, attempted_http)`.
+/// Uses per-account async mutex + `spawn_blocking` cross-process `FileLock` so Tokio worker
+/// threads never block on file lock acquisition, different imported accounts never contend on
+/// one lock, and single-use `refresh_token` rotation is persisted BEFORE releasing the lock.
+async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexCred) -> (bool, bool) {
     if oauth_refresh_disabled() {
-        return false;
+        return (false, false);
     }
     let Some(prev_refresh) = cred.refresh_token.clone().filter(|s| !s.is_empty()) else {
-        return false;
+        return (false, false);
     };
     let prev_access = cred.access_token.clone();
 
-    // Acquire cross-process lock BEFORE HTTP refresh POST so concurrent Codex/App processes
-    // never race single-use refresh tokens! Re-check disk inside the lock first.
-    let lock_target = if cred.imported {
-        paths.codex_imports_path()
+    let (async_key, lock_target) = if cred.imported {
+        let id_seed = cred.account_id.as_deref().unwrap_or(&cred.key);
+        let h = &sha256_hex(id_seed.as_bytes())[..16];
+        (
+            format!("codex-import:{id_seed}"),
+            paths.data_dir.join(format!("codex-oauth-{h}.lock")),
+        )
     } else if let Some(ap) = &cred.auth_file {
-        ap.clone()
+        (format!("codex-auth:{}", normalize_cmp(ap)), ap.clone())
     } else {
-        paths.data_dir.join("codex-oauth.lock")
+        (
+            "codex-default".to_string(),
+            paths.data_dir.join("codex-oauth.lock"),
+        )
     };
-    let Ok(_refresh_lock) = FileLock::acquire(&lock_target, Duration::from_secs(5)) else {
-        return false;
-    };
-    if let Some(ap) = &cred.auth_file {
-        if let Some(disk_cred) = read_codex_auth_file(ap, cred.active) {
-            if disk_cred.access_token != prev_access
-                && is_token_fresher(&disk_cred.access_token, &prev_access)
-            {
-                cred.access_token = disk_cred.access_token;
-                if disk_cred.refresh_token.is_some() {
-                    cred.refresh_token = disk_cred.refresh_token;
+
+    let _async_guard = oauth_refresh_lock(&async_key).lock_owned().await;
+
+    let paths_bg = paths.clone();
+    let auth_file_bg = cred.auth_file.clone();
+    let imported = cred.imported;
+    let active = cred.active;
+    let account_id_bg = cred.account_id.clone();
+    let prev_acc_bg = prev_access.clone();
+    let prev_ref_bg = prev_refresh.clone();
+    let pre_res = tokio::task::spawn_blocking(move || {
+        let Ok(lock) = FileLock::acquire(&lock_target, Duration::from_secs(5)) else {
+            return None;
+        };
+        let mut adopted: Option<(String, Option<String>)> = None;
+        if let Some(ap) = &auth_file_bg {
+            if let Some(disk_cred) = read_codex_auth_file(ap, active) {
+                let refresh_rotated = disk_cred
+                    .refresh_token
+                    .as_deref()
+                    .is_some_and(|rt| !rt.is_empty() && rt != prev_ref_bg);
+                if refresh_rotated
+                    || (disk_cred.access_token != prev_acc_bg
+                        && is_token_fresher(&disk_cred.access_token, &prev_acc_bg))
+                {
+                    adopted = Some((disk_cred.access_token, disk_cred.refresh_token));
                 }
-                return true;
             }
-        }
-    } else if cred.imported {
-        if let (Some(aid), Ok(rows)) = (cred.account_id.as_deref(), accounts::read_imported_codex(paths)) {
-            if let Some(disk) = rows.get(aid) {
-                if disk.access_token != prev_access && is_token_fresher(&disk.access_token, &prev_access) {
-                    cred.access_token = disk.access_token.clone();
-                    if !disk.refresh_token.is_empty() {
-                        cred.refresh_token = Some(disk.refresh_token.clone());
+        } else if imported {
+            if let (Some(aid), Ok(rows)) = (account_id_bg.as_deref(), accounts::read_imported_codex(&paths_bg)) {
+                if let Some(disk) = rows.get(aid) {
+                    let refresh_rotated =
+                        !disk.refresh_token.is_empty() && disk.refresh_token != prev_ref_bg;
+                    if refresh_rotated
+                        || (disk.access_token != prev_acc_bg
+                            && is_token_fresher(&disk.access_token, &prev_acc_bg))
+                    {
+                        adopted = Some((
+                            disk.access_token.clone(),
+                            (!disk.refresh_token.is_empty()).then(|| disk.refresh_token.clone()),
+                        ));
                     }
-                    return true;
                 }
             }
         }
+        Some((lock, adopted))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((_refresh_lock, adopted)) = pre_res else {
+        return (false, false);
+    };
+    if let Some((new_acc, new_rt)) = adopted {
+        cred.access_token = new_acc;
+        if new_rt.is_some() {
+            cred.refresh_token = new_rt;
+        }
+        return (true, false);
     }
 
     let resp = match client
@@ -2480,10 +2607,10 @@ async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexC
         .await
     {
         Ok(r) if r.status().is_success() => r,
-        _ => return false,
+        _ => return (false, true),
     };
-    let Ok(body) = resp.json::<Value>().await else {
-        return false;
+    let Some(body) = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await else {
+        return (false, true);
     };
     let Some(new_access) = body
         .get("access_token")
@@ -2492,7 +2619,7 @@ async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexC
         .filter(|s| !s.is_empty())
         .map(String::from)
     else {
-        return false;
+        return (false, true);
     };
     let new_refresh = body
         .get("refresh_token")
@@ -2504,40 +2631,49 @@ async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexC
         .get("id_token")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
-    // Drop lock before calling inner persistence helpers that re-acquire the same lock cleanly.
-    drop(_refresh_lock);
-
-    if cred.imported {
-        if let Some(aid) = cred.account_id.as_deref() {
-            let _ = accounts::save_codex_token_rotation(
-                paths,
-                aid,
+    // Persist while STILL holding `_refresh_lock` (and `_async_guard`) so no peer process or task
+    // can read the stale pre-rotation refresh_token in between refresh and disk commit.
+    let paths_save = paths.clone();
+    let auth_path_save = cred.auth_file.clone();
+    let aid_save = cred.account_id.clone();
+    let new_acc_save = new_access.clone();
+    let new_ref_save = new_refresh.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if imported {
+            if let Some(aid) = aid_save.as_deref() {
+                let _ = accounts::save_codex_token_rotation(
+                    &paths_save,
+                    aid,
+                    &prev_access,
+                    &prev_refresh,
+                    &new_acc_save,
+                    new_ref_save.as_deref(),
+                );
+            }
+        } else if let Some(auth_path) = auth_path_save.as_ref() {
+            let _ = persist_local_codex_auth_rotation_unlocked(
+                auth_path,
                 &prev_access,
                 &prev_refresh,
-                &new_access,
-                new_refresh.as_deref(),
+                &new_acc_save,
+                new_ref_save.as_deref(),
+                new_id.as_deref(),
             );
         }
-    } else if let Some(auth_path) = cred.auth_file.as_ref() {
-        let _ = persist_local_codex_auth_rotation(
-            auth_path,
-            &prev_access,
-            &prev_refresh,
-            &new_access,
-            new_refresh.as_deref(),
-            new_id,
-        );
-    }
+    })
+    .await;
 
     cred.access_token = new_access;
     if let Some(nr) = new_refresh {
         cred.refresh_token = Some(nr);
     }
-    true
+    (true, true)
 }
 
+#[cfg(test)]
 fn persist_local_codex_auth_rotation(
     auth_path: &PathBuf,
     prev_access: &str,
@@ -2549,31 +2685,88 @@ fn persist_local_codex_auth_rotation(
     let Ok(_lock) = FileLock::acquire(auth_path, Duration::from_secs(3)) else {
         return false;
     };
+    persist_local_codex_auth_rotation_unlocked(
+        auth_path,
+        prev_access,
+        prev_refresh,
+        new_access,
+        new_refresh,
+        new_id,
+    )
+}
+
+fn persist_local_codex_auth_rotation_unlocked(
+    auth_path: &PathBuf,
+    prev_access: &str,
+    prev_refresh: &str,
+    new_access: &str,
+    new_refresh: Option<&str>,
+    new_id: Option<&str>,
+) -> bool {
     let Ok(raw) = fs::read_to_string(auth_path) else {
         return false;
     };
     let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
         return false;
     };
-    let target = if root.get("tokens").is_some_and(|v| v.is_object()) {
+    let has_tokens_obj = root.get("tokens").is_some_and(|v| v.is_object());
+    let root_refresh_only = has_tokens_obj
+        && root
+            .get("tokens")
+            .and_then(|t| t.get("refresh_token").or_else(|| t.get("refreshToken")))
+            .is_none()
+        && root.get("refresh_token").and_then(|v| v.as_str()).is_some();
+
+    let (acc_key, ref_key) = {
+        let target = if has_tokens_obj {
+            root.get("tokens").and_then(|v| v.as_object())
+        } else {
+            root.as_object()
+        };
+        let Some(obj) = target else {
+            return false;
+        };
+        let ak = if obj.contains_key("accessToken") && !obj.contains_key("access_token") {
+            "accessToken"
+        } else {
+            "access_token"
+        };
+        let rk = if obj.contains_key("refreshToken") && !obj.contains_key("refresh_token") {
+            "refreshToken"
+        } else {
+            "refresh_token"
+        };
+        let cur_acc = obj.get(ak).and_then(|v| v.as_str()).unwrap_or("");
+        let cur_ref = if root_refresh_only {
+            root.get("refresh_token").and_then(|v| v.as_str()).unwrap_or("")
+        } else {
+            obj.get(rk).and_then(|v| v.as_str()).unwrap_or("")
+        };
+        if cur_acc != prev_access || cur_ref != prev_refresh {
+            return false;
+        }
+        (ak, rk)
+    };
+
+    if let Some(obj) = if has_tokens_obj {
         root.get_mut("tokens").and_then(|v| v.as_object_mut())
     } else {
         root.as_object_mut()
-    };
-    let Some(obj) = target else {
-        return false;
-    };
-    let cur_acc = obj.get("access_token").and_then(|v| v.as_str()).unwrap_or("");
-    let cur_ref = obj.get("refresh_token").and_then(|v| v.as_str()).unwrap_or("");
-    if cur_acc != prev_access || cur_ref != prev_refresh {
-        return false;
+    } {
+        obj.insert(acc_key.into(), Value::String(new_access.to_string()));
+        if !root_refresh_only {
+            if let Some(nr) = new_refresh {
+                obj.insert(ref_key.into(), Value::String(nr.to_string()));
+            }
+        }
+        if let Some(id) = new_id {
+            obj.insert("id_token".into(), Value::String(id.to_string()));
+        }
     }
-    obj.insert("access_token".into(), Value::String(new_access.to_string()));
-    if let Some(nr) = new_refresh {
-        obj.insert("refresh_token".into(), Value::String(nr.to_string()));
-    }
-    if let Some(id) = new_id {
-        obj.insert("id_token".into(), Value::String(id.to_string()));
+    if root_refresh_only {
+        if let (Some(nr), Some(root_obj)) = (new_refresh, root.as_object_mut()) {
+            root_obj.insert("refresh_token".into(), Value::String(nr.to_string()));
+        }
     }
     if let Some(root_obj) = root.as_object_mut() {
         root_obj.insert("last_refresh".into(), Value::String(Utc::now().to_rfc3339()));
@@ -2593,24 +2786,43 @@ async fn refresh_claude_oauth(
     if oauth_refresh_disabled() {
         return None;
     }
-    // Hold cross-process lock across the refresh POST to prevent single-use token race!
-    let Ok(_lock) = FileLock::acquire(cred_path, Duration::from_secs(5)) else {
-        return None;
-    };
-    // Re-read inside lock: if another process already rotated the token, adopt it directly!
-    if let Ok(raw) = fs::read_to_string(cred_path) {
-        if let Ok(root) = serde_json::from_str::<Value>(&raw) {
-            if let Some(oauth) = root.get("claudeAiOauth").and_then(|v| v.as_object()) {
-                let cur_acc = oauth.get("accessToken").and_then(|v| v.as_str()).unwrap_or("");
-                if !cur_acc.is_empty() && cur_acc != prev_access {
-                    let cur_ref = oauth
-                        .get("refreshToken")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
-                    return Some((cur_acc.to_string(), cur_ref));
+    let async_key = format!("claude-auth:{}", normalize_cmp(cred_path));
+    let _async_guard = oauth_refresh_lock(&async_key).lock_owned().await;
+
+    let path_bg = cred_path.clone();
+    let prev_acc_bg = prev_access.to_string();
+    let prev_ref_bg = prev_refresh.to_string();
+    let (_lock, adopted) = tokio::task::spawn_blocking(move || {
+        let Ok(lock) = FileLock::acquire(&path_bg, Duration::from_secs(5)) else {
+            return None;
+        };
+        let mut adopted = None;
+        if let Ok(raw) = fs::read_to_string(&path_bg) {
+            if let Ok(root) = serde_json::from_str::<Value>(&raw) {
+                let oauth = root.get("claudeAiOauth").unwrap_or(&root);
+                let cur_acc = oauth
+                    .get("accessToken")
+                    .or_else(|| oauth.get("access_token"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let cur_ref = oauth
+                    .get("refreshToken")
+                    .or_else(|| oauth.get("refresh_token"))
+                    .and_then(|v| v.as_str());
+                let refresh_rotated = cur_ref.is_some_and(|r| !r.is_empty() && r != prev_ref_bg);
+                if (!cur_acc.is_empty() && cur_acc != prev_acc_bg) || refresh_rotated {
+                    adopted = Some((cur_acc.to_string(), cur_ref.map(String::from)));
                 }
             }
         }
+        Some((lock, adopted))
+    })
+    .await
+    .ok()
+    .flatten()?;
+
+    if let Some(found) = adopted {
+        return Some(found);
     }
 
     let resp = client
@@ -2628,7 +2840,7 @@ async fn refresh_claude_oauth(
     if !resp.status().is_success() {
         return None;
     }
-    let body: Value = resp.json().await.ok()?;
+    let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
     let new_access = body
         .get("access_token")
         .and_then(|v| v.as_str())
@@ -2643,28 +2855,56 @@ async fn refresh_claude_oauth(
         .map(String::from);
     let expires_in = body.get("expires_in").and_then(|v| v.as_i64());
 
-    if let Ok(raw) = fs::read_to_string(cred_path) {
-        if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
-            if let Some(oauth) = root.get_mut("claudeAiOauth").and_then(|v| v.as_object_mut()) {
-                let cur_acc = oauth.get("accessToken").and_then(|v| v.as_str()).unwrap_or("");
-                let cur_ref = oauth.get("refreshToken").and_then(|v| v.as_str()).unwrap_or("");
-                if cur_acc == prev_access && cur_ref == prev_refresh {
-                    oauth.insert("accessToken".into(), Value::String(new_access.clone()));
-                    if let Some(nr) = &new_refresh {
-                        oauth.insert("refreshToken".into(), Value::String(nr.clone()));
-                    }
-                    if let Some(secs) = expires_in.filter(|&s| s > 0) {
-                        let exp_ms =
-                            (Utc::now() + chrono::Duration::seconds(secs)).timestamp_millis();
-                        oauth.insert("expiresAt".into(), Value::Number(exp_ms.into()));
-                    }
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
-                        let _ = atomic_write_unlocked(cred_path, &bytes);
+    let path_save = cred_path.clone();
+    let prev_acc_s = prev_access.to_string();
+    let prev_ref_s = prev_refresh.to_string();
+    let new_acc_s = new_access.clone();
+    let new_ref_s = new_refresh.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(raw) = fs::read_to_string(&path_save) {
+            if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
+                let target = if root.get("claudeAiOauth").is_some_and(|v| v.is_object()) {
+                    root.get_mut("claudeAiOauth").and_then(|v| v.as_object_mut())
+                } else {
+                    root.as_object_mut()
+                };
+                if let Some(oauth) = target {
+                    let ak = if oauth.contains_key("access_token") && !oauth.contains_key("accessToken") {
+                        "access_token"
+                    } else {
+                        "accessToken"
+                    };
+                    let rk = if oauth.contains_key("refresh_token") && !oauth.contains_key("refreshToken") {
+                        "refresh_token"
+                    } else {
+                        "refreshToken"
+                    };
+                    let ek = if oauth.contains_key("expires_at") && !oauth.contains_key("expiresAt") {
+                        "expires_at"
+                    } else {
+                        "expiresAt"
+                    };
+                    let cur_acc = oauth.get(ak).and_then(|v| v.as_str()).unwrap_or("");
+                    let cur_ref = oauth.get(rk).and_then(|v| v.as_str()).unwrap_or("");
+                    if cur_acc == prev_acc_s && cur_ref == prev_ref_s {
+                        oauth.insert(ak.into(), Value::String(new_acc_s));
+                        if let Some(nr) = new_ref_s {
+                            oauth.insert(rk.into(), Value::String(nr));
+                        }
+                        if let Some(secs) = expires_in.filter(|&s| s > 0) {
+                            let exp_ms =
+                                (Utc::now() + chrono::Duration::seconds(secs)).timestamp_millis();
+                            oauth.insert(ek.into(), Value::Number(exp_ms.into()));
+                        }
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+                            let _ = atomic_write_unlocked(&path_save, &bytes);
+                        }
                     }
                 }
             }
         }
-    }
+    })
+    .await;
     Some((new_access, new_refresh))
 }
 
@@ -2701,10 +2941,7 @@ async fn fetch_codex_reset_credits_detail(client: &Client, cred: &CodexCred) -> 
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.len() > 32 * 1024 {
-        return None;
-    }
+    let bytes = read_bytes_bounded(resp, 32 * 1024).await?;
     let body: Value = serde_json::from_slice(&bytes).ok()?;
     let avail = body
         .get("available_count")
@@ -3248,12 +3485,34 @@ fn read_grok_auth_token(auth_path: &Path) -> (Option<String>, Option<String>, Op
             let tok = find_string_recursive(&val, &["key", "access_token", "accessToken", "token"]);
             let rt = find_string_recursive(&val, &["refresh_token", "refreshToken"]);
             let sel = find_string_recursive(&val, &["email", "account", "user"]).or_else(|| {
-                val.as_object()
-                    .and_then(|m| {
-                        m.keys()
-                            .find(|k| !matches!(k.as_str(), "key" | "access_token" | "refresh_token" | "token"))
-                            .cloned()
-                    })
+                val.as_object().and_then(|m| {
+                    m.keys()
+                        .find(|k| {
+                            !matches!(
+                                k.as_str(),
+                                "key"
+                                    | "access_token"
+                                    | "accessToken"
+                                    | "refresh_token"
+                                    | "refreshToken"
+                                    | "token"
+                                    | "id_token"
+                                    | "idToken"
+                                    | "expires_at"
+                                    | "expiresAt"
+                                    | "expires_in"
+                                    | "expiresIn"
+                                    | "token_type"
+                                    | "tokenType"
+                                    | "scope"
+                                    | "created_at"
+                                    | "createdAt"
+                                    | "updated_at"
+                                    | "updatedAt"
+                            )
+                        })
+                        .cloned()
+                })
             });
             if tok.is_some() {
                 return (tok, rt, sel);
@@ -3273,14 +3532,34 @@ async fn refresh_grok_token(
     prev_tok: &str,
     prev_refresh: &str,
 ) -> Option<String> {
-    let Ok(_lock) = FileLock::acquire(auth_path, Duration::from_secs(5)) else {
-        return None;
-    };
-    let (disk_tok, _, _) = read_grok_auth_token(auth_path);
-    if let Some(dt) = disk_tok {
-        if dt != prev_tok {
-            return Some(dt);
-        }
+    let async_key = format!("grok-auth:{}", normalize_cmp(auth_path));
+    let _async_guard = oauth_refresh_lock(&async_key).lock_owned().await;
+
+    let path_bg = auth_path.to_path_buf();
+    let prev_tok_bg = prev_tok.to_string();
+    let prev_ref_bg = prev_refresh.to_string();
+    let (_lock, adopted) = tokio::task::spawn_blocking(move || {
+        let Ok(lock) = FileLock::acquire(&path_bg, Duration::from_secs(5)) else {
+            return None;
+        };
+        let (disk_tok, disk_rt, _) = read_grok_auth_token(&path_bg);
+        let adopted = if let Some(dt) = disk_tok {
+            let rt_changed = disk_rt.as_deref().is_some_and(|r| !r.is_empty() && r != prev_ref_bg);
+            if dt != prev_tok_bg || rt_changed {
+                Some(dt)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some((lock, adopted))
+    })
+    .await
+    .ok()
+    .flatten()?;
+    if let Some(dt) = adopted {
+        return Some(dt);
     }
     let resp = client
         .post("https://auth.x.ai/oauth2/token")
@@ -3295,7 +3574,7 @@ async fn refresh_grok_token(
     if !resp.status().is_success() {
         return None;
     }
-    let body: Value = resp.json().await.ok()?;
+    let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
     let new_tok = body
         .get("access_token")
         .and_then(|v| v.as_str())
@@ -3306,40 +3585,47 @@ async fn refresh_grok_token(
         .get("refresh_token")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Ok(raw) = fs::read_to_string(auth_path) {
-        if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
-            fn patch_obj(v: &mut Value, prev: &str, next: &str, next_rt: Option<&str>) -> bool {
-                if let Some(map) = v.as_object_mut() {
-                    for k in ["key", "access_token", "accessToken", "token"] {
-                        if map.get(k).and_then(|x| x.as_str()) == Some(prev) {
-                            map.insert(k.into(), Value::String(next.to_string()));
-                            if let Some(rt) = next_rt {
-                                let rk = if map.contains_key("refreshToken") {
-                                    "refreshToken"
-                                } else {
-                                    "refresh_token"
-                                };
-                                map.insert(rk.into(), Value::String(rt.to_string()));
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let path_save = auth_path.to_path_buf();
+    let prev_tok_s = prev_tok.to_string();
+    let new_tok_s = new_tok.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(raw) = fs::read_to_string(&path_save) {
+            if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
+                fn patch_obj(v: &mut Value, prev: &str, next: &str, next_rt: Option<&str>) -> bool {
+                    if let Some(map) = v.as_object_mut() {
+                        for k in ["key", "access_token", "accessToken", "token"] {
+                            if map.get(k).and_then(|x| x.as_str()) == Some(prev) {
+                                map.insert(k.into(), Value::String(next.to_string()));
+                                if let Some(rt) = next_rt {
+                                    let rk = if map.contains_key("refreshToken") {
+                                        "refreshToken"
+                                    } else {
+                                        "refresh_token"
+                                    };
+                                    map.insert(rk.into(), Value::String(rt.to_string()));
+                                }
+                                return true;
                             }
-                            return true;
+                        }
+                        for val in map.values_mut() {
+                            if patch_obj(val, prev, next, next_rt) {
+                                return true;
+                            }
                         }
                     }
-                    for val in map.values_mut() {
-                        if patch_obj(val, prev, next, next_rt) {
-                            return true;
-                        }
-                    }
+                    false
                 }
-                false
-            }
-            if patch_obj(&mut root, prev_tok, &new_tok, new_rt) {
-                if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
-                    let _ = atomic_write_unlocked(auth_path, &bytes);
+                if patch_obj(&mut root, &prev_tok_s, &new_tok_s, new_rt.as_deref()) {
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+                        let _ = atomic_write_unlocked(&path_save, &bytes);
+                    }
                 }
             }
         }
-    }
+    })
+    .await;
     Some(new_tok)
 }
 
@@ -3416,7 +3702,9 @@ fn parse_grok_billing_card(
         accent: "#94c5ff".into(),
         active: true,
         account_hint: local_selector.as_deref().map(mask_email).or(local_selector.clone()),
-        selector: local_selector.clone(),
+        selector: local_selector
+            .as_deref()
+            .map(|s| format!("grok.{}", &sha256_hex(s.to_ascii_lowercase().as_bytes())[..10])),
         identity_hash: hash_usage_identity(local_selector.as_deref()),
         source: "api".into(),
         windows,
@@ -3489,6 +3777,14 @@ fn read_provider_api_key(paths: &AppPaths, provider: &str, env_var: &str) -> Opt
     None
 }
 
+fn is_valid_xai_team_id(team_id: &str) -> bool {
+    !team_id.is_empty()
+        && team_id.len() <= 128
+        && team_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn read_xai_credentials(paths: &AppPaths) -> Option<(String, String)> {
     let env_k = std::env::var("XAI_MANAGEMENT_API_KEY")
         .ok()
@@ -3497,7 +3793,7 @@ fn read_xai_credentials(paths: &AppPaths) -> Option<(String, String)> {
     let env_t = std::env::var("XAI_TEAM_ID")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| is_valid_xai_team_id(s));
     if let (Some(k), Some(t)) = (env_k, env_t) {
         return Some((k, t));
     }
@@ -3505,7 +3801,8 @@ fn read_xai_credentials(paths: &AppPaths) -> Option<(String, String)> {
     let raw = fs::read_to_string(acc_p).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let k = find_string_recursive(&v, &["managementApiKey", "apiKey", "api_key", "key"])?;
-    let t = find_string_recursive(&v, &["teamId", "team_id"])?;
+    let t = find_string_recursive(&v, &["teamId", "team_id"])
+        .filter(|s| is_valid_xai_team_id(s))?;
     Some((k, t))
 }
 
@@ -3520,8 +3817,17 @@ fn resolve_deepseek_api_key(paths: &AppPaths) -> Option<String> {
     if let Ok(settings_yaml) = fs::read_to_string(dsh_home.join("settings.yaml")) {
         for line in settings_yaml.lines() {
             if let Some(rest) = line.trim().strip_prefix("apiKeyEnv:") {
-                let candidate = rest.trim().trim_matches(|c| c == '"' || c == '\'');
-                if !candidate.is_empty() {
+                let no_comment = rest.split('#').next().unwrap_or(rest);
+                let candidate = no_comment.trim().trim_matches(|c| c == '"' || c == '\'');
+                let valid_env = !candidate.is_empty()
+                    && candidate
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    && candidate
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if valid_env {
                     env_name = candidate.to_string();
                     break;
                 }

@@ -98,12 +98,7 @@ pub fn parse_latest_release(body: &Value, current_version: &str) -> Option<Relea
 
 /// Non-blocking bounded check against GitHub Releases latest endpoint.
 pub async fn check_latest_release() -> Option<ReleaseUpdateInfo> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(5))
-        .user_agent(format!("ZGSTokenBar/{PRODUCT_VERSION}"))
-        .build()
-        .ok()?;
+    let client = crate::providers::build_http_client_with_timeout(Duration::from_secs(10));
     let resp = client
         .get(LATEST_RELEASE_API)
         .header("Accept", "application/vnd.github+json")
@@ -113,13 +108,7 @@ pub async fn check_latest_release() -> Option<ReleaseUpdateInfo> {
     if !resp.status().is_success() {
         return None;
     }
-    if resp.content_length().is_some_and(|n| n > MAX_RESPONSE_BYTES as u64) {
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return None;
-    }
+    let bytes = crate::providers::read_bytes_bounded(resp, MAX_RESPONSE_BYTES).await?;
     let val: Value = serde_json::from_slice(&bytes).ok()?;
     parse_latest_release(&val, PRODUCT_VERSION)
 }

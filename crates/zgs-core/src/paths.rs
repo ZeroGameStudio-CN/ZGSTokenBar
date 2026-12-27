@@ -223,18 +223,16 @@ impl FileLock {
         let lock_path = target.with_file_name(file_name);
         let deadline = Instant::now() + timeout;
         loop {
-            match OpenOptions::new()
+            if let Ok(file) = OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(&lock_path)
             {
-                Ok(file) => {
-                    if try_lock_exclusive(&file) {
-                        return Ok(Self { _file: file });
-                    }
+                if try_lock_exclusive(&file) {
+                    return Ok(Self { _file: file });
                 }
-                Err(_) => {}
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
@@ -308,14 +306,26 @@ fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
 
     let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
     let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe {
-        MoveFileExW(
-            PCWSTR(src_w.as_ptr()),
-            PCWSTR(dst_w.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-        .map_err(|e| io::Error::from_raw_os_error(e.code().0))
+    let mut last_err = None;
+    for attempt in 0..6 {
+        let res = unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && attempt < 5 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(20 * (attempt + 1)));
+            }
+            Err(e) => return Err(e),
+        }
     }
+    Err(last_err.unwrap_or_else(|| io::Error::other("MoveFileExW failed")))
 }
 
 pub fn mask_email(email: &str) -> String {
@@ -348,9 +358,7 @@ pub fn normalize_identity_hash(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    let end = lower.len().min(16);
-    Some(lower[..end].to_string())
+    Some(trimmed.to_ascii_lowercase().chars().take(16).collect())
 }
 
 pub fn codex_account_selector(account_id: &str) -> String {

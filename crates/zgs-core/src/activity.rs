@@ -765,7 +765,8 @@ pub fn contains_path_boundary(cmdline: &str, normalized_home: &str) -> bool {
         if valid_before && valid_after {
             return true;
         }
-        from = found + 1;
+        let step = cmd_l[found..].chars().next().map_or(1, char::len_utf8);
+        from = found + step;
     }
     false
 }

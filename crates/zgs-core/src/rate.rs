@@ -502,19 +502,39 @@ pub(crate) struct FoldedWindow {
 }
 
 impl FoldedWindow {
+    fn prune_before(&mut self, cutoff: i64) {
+        let mut carry = 0.0;
+        let mut popped = false;
+        while self.changes.first_key_value().is_some_and(|(&t, _)| t < cutoff) {
+            carry += self.changes.pop_first().unwrap().1;
+            popped = true;
+        }
+        if !popped {
+            return;
+        }
+        if self.changes.is_empty() {
+            return;
+        }
+        // Derive active rate from conservation of future deltas so repeated f64
+        // folding cannot accumulate residual drift.
+        let conserved = -self.changes.values().sum::<f64>();
+        let effective = if carry.abs() < 1e-12 || conserved.abs() < 1e-12 {
+            0.0
+        } else {
+            conserved.max(0.0)
+        };
+        if effective != 0.0 {
+            *self.changes.entry(cutoff).or_default() += effective;
+        }
+    }
+
     pub fn add(&mut self, sample: &ResponseSample, now: DateTime<Utc>) {
         let cutoff = now.timestamp_millis() - SAMPLE_HORIZON_SECS * 1000;
         let end = sample.end.timestamp_millis();
         if end <= cutoff {
             return;
         }
-        let mut carry = 0.0;
-        while self.changes.first_key_value().is_some_and(|(&t, _)| t < cutoff) {
-            carry += self.changes.pop_first().unwrap().1;
-        }
-        if carry != 0.0 {
-            *self.changes.entry(cutoff).or_default() += carry;
-        }
+        self.prune_before(cutoff);
         let start = sample.start.timestamp_millis();
         let per_ms = sample.output_tokens as f64 / (end - start).max(1) as f64;
         *self.changes.entry(start.max(cutoff)).or_default() += per_ms;
@@ -526,6 +546,10 @@ impl FoldedWindow {
         let origin = now.timestamp_millis() - (SAMPLE_HORIZON_SECS - 1) * 1000;
         if self.changes.is_empty() || self.last_end <= origin {
             self.changes.clear();
+            return None;
+        }
+        self.prune_before(origin - 1000);
+        if self.changes.is_empty() {
             return None;
         }
         let mut changes = self.changes.iter().peekable();
