@@ -1016,13 +1016,35 @@ fn four_window_agy_quota_card_renders_depletion_pace_and_clean_incremental_redra
         true,
     );
     // All 4 rows render their pace/depletion forecast even when rows == 4!
+    assert!(frame.contains_label("Antigravity"));
+    assert!(frame.contains_label("Ultra"));
+    assert!(!frame.contains_label("Google AI Ultra"));
     assert!(frame.contains_label("按当前节奏约 17.7h 耗尽"));
     assert!(frame.contains_label("按当前节奏约 16m 耗尽"));
     assert!(frame.contains_label("按当前节奏约 43.6h 耗尽"));
-    assert!(frame.contains_label("已用 0%"));
+    assert!(frame.contains_label("尚未触发本轮周期"));
+    assert!(frame.contains_label("已用 0% · 满额待用"));
     // Left summary panel shows compact depletion ETA for the active primary window.
     assert!(frame.contains_label("消耗预计"));
     assert!(frame.contains_label("约 17.7h 耗尽"));
+
+    // Long window names (e.g. `Claude and GPT models · 7d`) are shortened so the percentage is never clipped!
+    let mut long_name_agy = agy.clone();
+    long_name_agy.badge = Some("g1-ultra-tier".into());
+    long_name_agy.windows[2].label = "Claude and GPT models · 7d".into();
+    long_name_agy.windows[2].used_percent = Some(96.0);
+    let long_frame = PreviewCard::quota(
+        &long_name_agy,
+        long_name_agy.windows.first(),
+        true,
+        &tokens,
+        None,
+        None,
+        &PreviewState::default(),
+        true,
+    );
+    assert!(long_frame.contains_label("Ultra"));
+    assert!(long_frame.contains_label("Claude/GPT · 7d  4%"));
 
     // Hovering row 2 (`Claude/GPT · 7d`) updates left summary & shows full pace text in bottom inspect bar.
     let hovered_row2 = PreviewCard::quota(

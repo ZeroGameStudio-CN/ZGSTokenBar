@@ -1161,13 +1161,26 @@ impl PreviewCard {
         let shown = selected.or(primary).or_else(|| card.windows.first());
         let remaining = shown.and_then(QuotaWindow::remaining_percent);
         let color = if expired || blocked { ROSE } else { quota_ink(remaining, tint) };
+        let (header_title, header_sub) = match card.account_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hint) if hint.eq_ignore_ascii_case(card.label.trim()) => {
+                (provider_card_title(&card.provider).to_owned(), hint.to_owned())
+            }
+            Some(hint) => (card.label.clone(), hint.to_owned()),
+            None => (card.label.clone(), "—".to_owned()),
+        };
         c.icon(&card.provider, 22, 73, 35);
-        c.text(Title, WHITE, 68, 81, 132, &card.label);
-        if let Some(plan) = card.badge.as_deref().filter(|p| !p.is_empty()) {
-            c.tile(196, 69, 81, 24, 7, tint, 29);
-            c.text(Right, tint, 199, 81, 69, plan);
+        if let Some(raw_plan) = card.badge.as_deref().filter(|p| !p.trim().is_empty()) {
+            let plan = compact_plan_badge(raw_plan);
+            let badge_w = estimate_badge_width(&plan);
+            let badge_x = 277 - badge_w;
+            let title_w = (badge_x - 8 - 68).max(80);
+            c.text(Title, WHITE, 68, 81, title_w, header_title);
+            c.tile(badge_x, 69, badge_w, 24, 7, tint, 29);
+            c.text(Right, tint, badge_x + 2, 81, badge_w - 10, plan);
+        } else {
+            c.text(Title, WHITE, 68, 81, 209, header_title);
         }
-        c.text(Small, DIM, 68, 104, 208, card.account_hint.as_deref().unwrap_or("—"));
+        c.text(Small, DIM, 68, 104, 209, header_sub);
         if ui.hit(14, 65, 271, 54) {
             let sampled = card
                 .captured_at
@@ -1252,7 +1265,16 @@ impl PreviewCard {
             } else {
                 window.resets_at
             };
-            c.text(Right, if limited { GOLD } else { WHITE }, 175, 205, 90, fmt_reset_short(release, now, zh));
+            let (reset_val, reset_ink) = if release.is_some() {
+                (fmt_reset_short(release, now, zh), if limited { GOLD } else { WHITE })
+            } else if window.unlimited {
+                (if zh { "不限".into() } else { "Unlimited".into() }, DIM)
+            } else if window.used_percent.is_some_and(|u| u < 0.5) {
+                (if zh { "待开启".into() } else { "Idle".into() }, DIM)
+            } else {
+                ("—".into(), DIM)
+            };
+            c.text(Right, reset_ink, 175, 205, 90, reset_val);
             if release.is_some_and(|at| at - now >= chrono::Duration::minutes(1)) {
                 c.text(
                     Detail,
@@ -1364,7 +1386,7 @@ impl PreviewCard {
             {
                 fields.push((
                     if zh { "最低余量" } else { "Lowest left" },
-                    format!("{name}   {}", quota_percent(amount)),
+                    format!("{}  {}", short_window_name(name), quota_percent(amount)),
                     quota_ink(Some(amount), tint),
                 ));
             }
@@ -1432,8 +1454,8 @@ impl PreviewCard {
                 };
                 c.inspect("benefits", *col, extra);
             }
-            c.text(Small, DIM, 22, y, 105, *label);
-            c.text(Right, *col, 128, y, 149, value);
+            c.text(Small, DIM, 22, y, 88, *label);
+            c.text(Right, *col, 112, y, 165, value);
         }
         c.text(Body, WHITE, 320, 82, 132, if zh { "配额窗口" } else { "Quota windows" });
         c.text(
@@ -1528,15 +1550,34 @@ impl PreviewCard {
             );
             c.bar(320, if compact { y + 12 } else { y + 14 }, 295, if compact { 5 } else { 6 }, rem, col);
             let reset_y = if compact { y + 26 } else { y + 33 };
-            c.text(Small, DIM, 320, reset_y, 158, reset_local(w.resets_at));
-            c.text(Detail, TEXT, 478, reset_y, 137, fmt_reset_short(w.resets_at, now, zh));
+            let idle_unstarted =
+                w.resets_at.is_none() && !w.unlimited && w.used_percent.is_some_and(|u| u < 0.5);
+            if w.resets_at.is_some() {
+                c.text(Small, DIM, 320, reset_y, 158, reset_local(w.resets_at));
+                c.text(Detail, TEXT, 478, reset_y, 137, fmt_reset_short(w.resets_at, now, zh));
+            } else {
+                let status_line = if w.unlimited {
+                    if zh { "不限额度" } else { "Unlimited quota" }
+                } else if idle_unstarted {
+                    if zh { "尚未触发本轮周期" } else { "Cycle starts on first use" }
+                } else if zh {
+                    "重置时间未提供"
+                } else {
+                    "Reset time unavailable"
+                };
+                c.text(Small, DIM, 320, reset_y, 295, status_line);
+            }
             let pace = w.pace.as_ref();
             let msg = pace
                 .map(|p| if zh { &p.label_zh } else { &p.label_en })
                 .or(w.pace_hint.as_ref())
                 .cloned()
                 .unwrap_or_else(|| {
-                    format!("{} {}", if zh { "已用" } else { "Used" }, percent(w.used_percent))
+                    if idle_unstarted {
+                        if zh { "已用 0% · 满额待用".into() } else { "Used 0% · Ready".into() }
+                    } else {
+                        format!("{} {}", if zh { "已用" } else { "Used" }, percent(w.used_percent))
+                    }
                 });
             let pace_ink = match pace.map(|p| p.status.as_str()) {
                 Some("exhausted" | "weekly_blocked") => ROSE,
@@ -1895,6 +1936,77 @@ fn elapsed(value: &Value, now: f64) -> String {
 fn speed(v: Option<f64>) -> String {
     v.map(|n| format!("{}/s", fmt_bytes_short(n))).unwrap_or_else(|| "—".into())
 }
+fn provider_card_title(provider: &str) -> &'static str {
+    match provider {
+        "antigravity" | "agy" => "Antigravity",
+        "codex" => "Codex",
+        "claude" => "Claude",
+        "grok" => "Grok",
+        "copilot" => "Copilot",
+        "cursor" => "Cursor",
+        "opencode" => "OpenCode",
+        "openrouter" => "OpenRouter",
+        "deepseek" => "DeepSeek",
+        "xai" => "xAI",
+        _ => "Account",
+    }
+}
+
+fn compact_plan_badge(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if low == "ultra" || low.contains("ai ultra") || low.contains("ultra-tier") {
+        return "Ultra".into();
+    }
+    if low == "pro" || low.contains("ai pro") || low.contains("pro-tier") {
+        return "Pro".into();
+    }
+    if low == "free" || low.contains("ai free") || low.contains("free-tier") {
+        return "Free".into();
+    }
+    if low == "plus" {
+        return "Plus".into();
+    }
+    if low == "team" {
+        return "Team".into();
+    }
+    if low == "individual" {
+        return "Individual".into();
+    }
+    trimmed.to_owned()
+}
+
+fn estimate_badge_width(label: &str) -> i32 {
+    let units: i32 = label
+        .chars()
+        .map(|c| if c.is_ascii() { 7 } else { 12 })
+        .sum();
+    (units + 16).clamp(38, 84)
+}
+
+fn short_window_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let compact = if let Some((prefix, suffix)) = trimmed.split_once('·') {
+        let p = prefix.trim();
+        let s = suffix.trim();
+        let short_p = match p.to_ascii_lowercase().as_str() {
+            "claude and gpt models" => "Claude/GPT",
+            "gemini models" => "Gemini",
+            _ => p,
+        };
+        format!("{short_p} · {s}")
+    } else {
+        trimmed.to_owned()
+    };
+    let chars: Vec<char> = compact.chars().collect();
+    if chars.len() <= 16 {
+        compact
+    } else {
+        let head: String = chars[..15].iter().collect();
+        format!("{}…", head.trim_end())
+    }
+}
+
 fn compact_pace_summary(pace: &PaceInfo, zh: bool) -> (String, u32) {
     match pace.status.as_str() {
         "weekly_blocked" => (if zh { "周限受阻".into() } else { "Weekly cap".into() }, ROSE),
