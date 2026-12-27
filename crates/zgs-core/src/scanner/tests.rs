@@ -2021,3 +2021,110 @@ fn long_jsonl_lines_release_idle_storage_without_discarding_partial_events() {
     drop(file);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn agy_early_model_resolves_from_conversation_db_and_falls_back_to_pending() {
+    use crate::agy_db::test_helpers::{create_agy_test_db, step_meta_with_enum, tmb_with_enum};
+    use crate::rate::PENDING_MODEL_LABEL;
+
+    let tmp = std::env::temp_dir().join(format!("zgs-agy-early-{}", uuid::Uuid::new_v4().simple()));
+    let paths = isolated_paths(&tmp);
+    let convs_dir = paths.agy_dir.join("conversations");
+    fs::create_dir_all(&convs_dir).unwrap();
+
+    let now = Utc::now();
+    let write_transcript = |cid: &str, body: &str| {
+        let dir = paths.agy_dir.join("brain").join(cid).join(".system_generated").join("logs");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        fs::write(&file, body).unwrap();
+        file
+    };
+
+    // 1. Settled donor session teaches enum 1535 -> gemini-4-neon-xhigh dynamically.
+    let donor_cid = "donor-neon";
+    let t_old = (now - Duration::seconds(40)).to_rfc3339();
+    let t_done = (now - Duration::seconds(35)).to_rfc3339();
+    write_transcript(
+        donor_cid,
+        &format!(
+            "{}\n{}\n",
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": t_old, "content": "hi"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t_done, "model": "gemini-4-neon-xhigh", "output_tokens": 120, "tool_calls": []}),
+        ),
+    );
+    let neon_meta = step_meta_with_enum(1535);
+    assert!(create_agy_test_db(&convs_dir.join(format!("{donor_cid}.db")), true, &[(1, 15, &neon_meta)], None));
+
+    // 2. Active first-turn session with ONLY USER_INPUT in transcript, step_type=15 enum in DB -> Neon immediately!
+    let fresh_cid = "fresh-step-enum";
+    let t_fresh = (now - Duration::seconds(6)).to_rfc3339();
+    let fresh_tf = write_transcript(
+        fresh_cid,
+        &format!(
+            "{}\n",
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": t_fresh, "content": "translate"})
+        ),
+    );
+    assert!(create_agy_test_db(&convs_dir.join(format!("{fresh_cid}.db")), true, &[(1, 15, &neon_meta)], None));
+
+    // 3. Active first-turn session whose DB only has trajectory_metadata_blob so far -> also resolves Neon!
+    let tmb_cid = "fresh-tmb-only";
+    write_transcript(
+        tmb_cid,
+        &format!(
+            "{}\n",
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": t_fresh, "content": "tmb"})
+        ),
+    );
+    let neon_tmb = tmb_with_enum(1535);
+    assert!(create_agy_test_db(&convs_dir.join(format!("{tmb_cid}.db")), false, &[(0, 14, b"\x08\x01")], Some(&neon_tmb)));
+
+    // 4. Active first-turn session without a DB -> falls back cleanly to pending (never platform name "AGY").
+    let unknown_cid = "fresh-no-db";
+    write_transcript(
+        unknown_cid,
+        &format!(
+            "{}\n",
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": t_fresh, "content": "unknown"})
+        ),
+    );
+
+    let mut scanner = UnifiedConversationScanner::new();
+    let snap = scanner.refresh(&paths, now);
+
+    assert_eq!(snap.live_rate.generating_count, 3);
+    assert_eq!(snap.live_rate.active_models.len(), 2);
+    assert_eq!(snap.live_rate.active_models[0].label, "Neon");
+    assert_eq!(snap.live_rate.active_models[0].count, 2);
+    assert!(!snap.live_rate.active_models[0].pending);
+    assert_eq!(snap.live_rate.active_models[1].label, PENDING_MODEL_LABEL);
+    assert_eq!(snap.live_rate.active_models[1].provider_id, PROVIDER_AGY);
+    assert_eq!(snap.live_rate.active_models[1].count, 1);
+    assert!(snap.live_rate.active_models[1].pending);
+    assert!(snap.live_rate.active_models.iter().all(|m| m.label != "AGY"));
+
+    let fresh_turn = snap.turns.iter().find(|t| t.session_id == fresh_cid).unwrap();
+    assert_eq!(fresh_turn.model.as_deref(), Some("gemini-4-neon-xhigh"));
+
+    // 5. Authoritative transcript PLANNER_RESPONSE overrides provisional early model.
+    use std::io::Write;
+    let t_reply = (now + Duration::seconds(2)).to_rfc3339();
+    let mut f = fs::OpenOptions::new().append(true).open(&fresh_tf).unwrap();
+    writeln!(
+        f,
+        "{}",
+        json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "RUNNING", "created_at": t_reply, "model": "gemini-4-carbon-high", "output_tokens": 50, "tool_calls": []})
+    )
+    .unwrap();
+    drop(f);
+
+    let snap2 = scanner.refresh(&paths, now + Duration::seconds(3));
+    let fresh_turn2 = snap2.turns.iter().find(|t| t.session_id == fresh_cid).unwrap();
+    assert_eq!(fresh_turn2.model.as_deref(), Some("gemini-4-carbon-high"));
+    assert!(snap2.live_rate.active_models.iter().any(|m| m.label == "Carbon" && m.count == 1));
+    assert!(snap2.live_rate.active_models.iter().any(|m| m.label == "Neon" && m.count == 1));
+    assert!(snap2.live_rate.active_models.iter().any(|m| m.pending && m.count == 1));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

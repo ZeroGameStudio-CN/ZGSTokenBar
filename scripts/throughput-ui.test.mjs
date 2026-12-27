@@ -31,6 +31,7 @@ test('usage chart, legend, and keyed session rows share display precision and pr
         { label: 'Astra', providerId: 'codex', count: 2, generating: 2, tools: 0 },
         { label: 'Neon', providerId: 'agy', count: 3, generating: 2, tools: 1 },
         { label: '<Carbon>', providerId: 'agy', count: 1, generating: 1, tools: 0 },
+        { label: 'Pending', providerId: 'agy', count: 2, generating: 2, tools: 0, pending: true },
       ],
     },
   };
@@ -40,6 +41,8 @@ test('usage chart, legend, and keyed session rows share display precision and pr
   assert.match(elements.get('u-active-models').innerHTML, /Astra.*×2/);
   assert.match(elements.get('u-active-models').innerHTML, /Neon.*×3/);
   assert.match(elements.get('u-active-models').innerHTML, /&lt;Carbon&gt;.*×1/);
+  assert.match(elements.get('u-active-models').innerHTML, /active-model-pill pending.*待识别.*×2/);
+  assert.match(elements.get('u-active-models').innerHTML, /待识别（AGY）：进行中 2/);
   S.selectedProvider = 'codex';
   patchUsageLive();
   assert.equal(elements.get('u-hero-num').textContent, '2.6');

@@ -3,7 +3,7 @@ use super::*;
 use serde_json::Value;
 use std::hash::{Hash, Hasher};
 use zgs_core::providers::{QuotaCard, QuotaWindow, strategy::CodexAccountAdvice};
-use zgs_core::rate::{ActiveModelCount, provider_display_name, round_1dp};
+use zgs_core::rate::{ActiveModelCount, ProviderRateShare, provider_display_name, round_1dp};
 use zgs_core::scanner::ConversationTurn;
 
 const WHITE: u32 = 0xf2f6ff;
@@ -576,9 +576,12 @@ impl PreviewCard {
                     p.display_name,p.share_percent,p.generating,p.tools,round_1dp(confirmed),round_1dp(estimate))
             });
         } else if models_hovered {
-            let top_col = models.first().map(|m| accent(&m.provider_id)).unwrap_or(DIM);
+            let top_col = models
+                .first()
+                .map(|m| if m.pending { DIM } else { accent(&m.provider_id) })
+                .unwrap_or(DIM);
             c.highlight(14, 124, 273, 24, top_col);
-            c.inspect("models", top_col, format_active_models_inspect(models, zh));
+            c.inspect("models", top_col, format_active_models_inspect(models, &rate.providers, zh));
         } else if ui.hit(14, 64, 272, 58) {
             c.inspect(
                 "throughput",
@@ -2371,7 +2374,42 @@ fn estimate_small_text_width(s: &str) -> i32 {
     px.ceil() as i32
 }
 
-fn format_active_models_inspect(models: &[ActiveModelCount], zh: bool) -> String {
+fn pending_providers_tag(
+    m: &ActiveModelCount,
+    providers: &[ProviderRateShare],
+) -> String {
+    let mut by_prov: Vec<(&str, usize)> = providers
+        .iter()
+        .filter_map(|p| {
+            let cnt: usize = p
+                .active_models
+                .iter()
+                .filter(|pm| pm.pending)
+                .map(|pm| pm.count)
+                .sum();
+            (cnt > 0).then_some((provider_display_name(&p.provider_id), cnt))
+        })
+        .collect();
+    if by_prov.is_empty() && !m.provider_id.is_empty() {
+        by_prov.push((provider_display_name(&m.provider_id), m.count));
+    }
+    if by_prov.len() == 1 {
+        by_prov[0].0.to_string()
+    } else {
+        by_prov.sort_by(|a, b| b.1.cmp(&a.1));
+        by_prov
+            .into_iter()
+            .map(|(name, cnt)| format!("{name} {cnt}"))
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
+fn format_active_models_inspect(
+    models: &[ActiveModelCount],
+    providers: &[ProviderRateShare],
+    zh: bool,
+) -> String {
     if models.is_empty() {
         return if zh {
             "当前无进行中的生成或工具会话".into()
@@ -2383,7 +2421,30 @@ fn format_active_models_inspect(models: &[ActiveModelCount], zh: bool) -> String
     let parts: Vec<String> = models
         .iter()
         .map(|m| {
-            if m.tools > 0 && m.generating > 0 {
+            if m.pending {
+                let name = if zh { "待识别" } else { "Pending" };
+                let prov = pending_providers_tag(m, providers);
+                let detail = if m.tools > 0 && m.generating > 0 {
+                    if zh {
+                        format!("生成{}/工具{}", m.generating, m.tools)
+                    } else {
+                        format!("{} gen/{} tools", m.generating, m.tools)
+                    }
+                } else if m.tools > 0 {
+                    if zh { "工具".into() } else { "tools".into() }
+                } else {
+                    String::new()
+                };
+                match (prov.is_empty(), detail.is_empty()) {
+                    (true, true) => format!("{name} ×{}", m.count),
+                    (false, true) => format!("{name} ×{} ({prov})", m.count),
+                    (true, false) => format!("{name} ×{} ({detail})", m.count),
+                    (false, false) => {
+                        let sep = if zh { "·" } else { " · " };
+                        format!("{name} ×{} ({prov}{sep}{detail})", m.count)
+                    }
+                }
+            } else if m.tools > 0 && m.generating > 0 {
                 if zh {
                     format!("{} ×{} (生成{}/工具{})", m.label, m.count, m.generating, m.tools)
                 } else {
@@ -2436,7 +2497,12 @@ fn render_active_model_pills(
     let mut x = LEFT;
     let mut shown = 0usize;
     for (idx, m) in models.iter().enumerate() {
-        let label = format!("{} ×{}", m.label, m.count);
+        let display_name = if m.pending {
+            if zh { "待识别" } else { "Pending" }
+        } else {
+            m.label.as_str()
+        };
+        let label = format!("{display_name} ×{}", m.count);
         let text_w = estimate_small_text_width(&label);
         let rem_after = models.len() - idx - 1;
         let overflow_reserve = if rem_after > 0 {
@@ -2450,10 +2516,16 @@ fn render_active_model_pills(
             break;
         }
         let pw = if idx == 0 { ideal_w.min(avail.max(38)) } else { ideal_w };
-        let col = accent(&m.provider_id);
-        c.tile(x, TOP, pw, HEIGHT, 6, col, 26);
-        c.tile(x + 6, CENTER_Y - 2, 4, 4, 2, col, 255);
-        c.text(Small, WHITE, x + 13, CENTER_Y, (pw - 14).max(8), label);
+        if m.pending {
+            c.tile(x, TOP, pw, HEIGHT, 6, WHITE, 14);
+            c.tile(x + 6, CENTER_Y - 2, 4, 4, 2, DIM, 190);
+            c.text(Small, DIM, x + 13, CENTER_Y, (pw - 14).max(8), label);
+        } else {
+            let col = accent(&m.provider_id);
+            c.tile(x, TOP, pw, HEIGHT, 6, col, 26);
+            c.tile(x + 6, CENTER_Y - 2, 4, 4, 2, col, 255);
+            c.text(Small, WHITE, x + 13, CENTER_Y, (pw - 14).max(8), label);
+        }
         x += pw + GAP;
         shown += 1;
     }

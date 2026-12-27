@@ -2602,6 +2602,7 @@ mod tests {
                 count: 1,
                 generating: 1,
                 tools: 0,
+                pending: false,
             }],
         });
         let mut rate_am = rate_p1.clone();
@@ -2611,6 +2612,7 @@ mod tests {
             count: 2,
             generating: 2,
             tools: 0,
+            pending: false,
         }];
         assert_ne!(
             compute_rate_preview_sig(&rate_p1, &tokens, 280, 220, 96, "midnight", true),

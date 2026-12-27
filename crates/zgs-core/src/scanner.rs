@@ -435,6 +435,12 @@ pub struct UnifiedConversationScanner {
     /// retried on subsequent sweeps as soon as an idle extra slot becomes available.
     codex_pending_active: HashSet<PathBuf>,
     codex_pending_order: VecDeque<PathBuf>,
+    /// Learned mapping from Antigravity per-conversation SQLite model enum IDs to raw model strings.
+    agy_enum_models: HashMap<u64, String>,
+    /// Model names already mapped into `agy_enum_models`, to prioritize unseen models first.
+    agy_learned_model_names: HashSet<String>,
+    /// Count of `known_step_models` already queried from each donor conversation's SQLite DB.
+    agy_db_learned_counts: HashMap<String, usize>,
     last_recorded_response_at: Option<DateTime<Utc>>,
     pub total_scanned_bytes: u64,
 }
@@ -458,6 +464,9 @@ impl UnifiedConversationScanner {
             codex_len_probe: HashMap::new(),
             codex_pending_active: HashSet::new(),
             codex_pending_order: VecDeque::new(),
+            agy_enum_models: HashMap::new(),
+            agy_learned_model_names: HashSet::new(),
+            agy_db_learned_counts: HashMap::new(),
             last_recorded_response_at: None,
             total_scanned_bytes: 0,
         }
@@ -809,17 +818,108 @@ impl UnifiedConversationScanner {
 
         let keep: HashSet<PathBuf> = candidates.iter().map(|(_, p, _)| p.clone()).collect();
         self.agy.retain(|k, _| keep.contains(k));
+        let keep_cids: HashSet<&str> = candidates.iter().map(|(cid, _, _)| cid.as_str()).collect();
+        self.agy_db_learned_counts.retain(|cid, _| keep_cids.contains(cid.as_str()));
 
-        for (conv_id, path, _) in candidates {
-            let state = self.agy.entry(path.clone()).or_insert_with(|| AgyFileState::new(conv_id));
-            self.total_scanned_bytes += state.poll_file(&path, now);
-            if let Some(turn) = state.to_turn(now) {
-                turns.push(turn);
+        // Phase A: poll all transcripts so every known `(step_index, model)` is up-to-date.
+        for (conv_id, path, _) in &candidates {
+            let state = self.agy.entry(path.clone()).or_insert_with(|| AgyFileState::new(conv_id.clone()));
+            self.total_scanned_bytes += state.poll_file(path, now);
+        }
+
+        // Phase B: for active AGY sessions whose transcript has not yet emitted a `PLANNER_RESPONSE`
+        // with `model`, read the early numeric model enum from `conversations/<conv_id>.db` and map
+        // it via dynamically learned `enum -> model` entries from already-settled AGY conversations.
+        let phase_cutoff = now - Duration::seconds(crate::rate::ACTIVE_PHASE_GRACE_SECONDS);
+        let convs_dir = paths.agy_dir.join("conversations");
+        let mut unresolved_paths: Vec<PathBuf> = Vec::new();
+        for (_, path, _) in &candidates {
+            if let Some(state) = self.agy.get(path)
+                && state.model.is_none()
+                && (state.phase == "generating" || state.phase == "tools")
+                && state.latest_observed_at().is_some_and(|t| t >= phase_cutoff)
+            {
+                unresolved_paths.push(path.clone());
             }
-            if let Some(ls) = state.to_live_session(now) {
-                live_sessions.push(ls);
+        }
+        if !unresolved_paths.is_empty() {
+            let mut missing_enums: Vec<u64> = Vec::new();
+            for path in &unresolved_paths {
+                if let Some(state) = self.agy.get_mut(path) {
+                    state.probe_early_db_enum(&convs_dir, now);
+                    if let Some(enum_id) = state.provisional_model_enum {
+                        if let Some(model) = self.agy_enum_models.get(&enum_id) {
+                            state.provisional_model = Some(model.clone());
+                        } else if !missing_enums.contains(&enum_id) {
+                            missing_enums.push(enum_id);
+                        }
+                    }
+                }
             }
-            samples.extend(&state.samples, &mut state.overflow, now);
+            if !missing_enums.is_empty() {
+                self.learn_agy_model_enums(&convs_dir, &missing_enums);
+                for path in &unresolved_paths {
+                    if let Some(state) = self.agy.get_mut(path)
+                        && let Some(enum_id) = state.provisional_model_enum
+                        && let Some(model) = self.agy_enum_models.get(&enum_id)
+                    {
+                        state.provisional_model = Some(model.clone());
+                    }
+                }
+            }
+        }
+
+        // Phase C: emit turns, live sessions, and rate samples with resolved early models.
+        for (_, path, _) in candidates {
+            if let Some(state) = self.agy.get_mut(&path) {
+                if let Some(turn) = state.to_turn(now) {
+                    turns.push(turn);
+                }
+                if let Some(ls) = state.to_live_session(now) {
+                    live_sessions.push(ls);
+                }
+                samples.extend(&state.samples, &mut state.overflow, now);
+            }
+        }
+    }
+
+    fn learn_agy_model_enums(&mut self, convs_dir: &Path, target_enums: &[u64]) {
+        const MAX_DONOR_DB_OPENS: usize = 16;
+        let mut donors: Vec<(bool, Option<DateTime<Utc>>, String, Vec<(i64, String)>)> = self
+            .agy
+            .values()
+            .filter_map(|st| {
+                if st.known_step_models.is_empty() {
+                    return None;
+                }
+                let learned_cnt = self.agy_db_learned_counts.get(&st.conv_id).copied().unwrap_or(0);
+                if st.known_step_models.len() <= learned_cnt {
+                    return None;
+                }
+                let has_unseen_model = st
+                    .known_step_models
+                    .iter()
+                    .any(|(_, m)| !self.agy_learned_model_names.contains(m));
+                Some((has_unseen_model, st.latest_observed_at(), st.conv_id.clone(), st.known_step_models.clone()))
+            })
+            .collect();
+        // Prioritize donors carrying models we have not mapped yet, then most recently active.
+        donors.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        for (_, _, conv_id, step_models) in donors.into_iter().take(MAX_DONOR_DB_OPENS) {
+            let db_path = convs_dir.join(format!("{conv_id}.db"));
+            let indices: Vec<i64> = step_models.iter().map(|(idx, _)| *idx).collect();
+            let resolved = crate::agy_db::read_step_model_enums(&db_path, &indices);
+            for (idx, enum_id) in resolved {
+                if let Some((_, model_name)) = step_models.iter().find(|(s, _)| *s == idx) {
+                    self.agy_enum_models.insert(enum_id, model_name.clone());
+                    self.agy_learned_model_names.insert(model_name.clone());
+                }
+            }
+            self.agy_db_learned_counts.insert(conv_id, step_models.len());
+            if target_enums.iter().all(|id| self.agy_enum_models.contains_key(id)) {
+                break;
+            }
         }
     }
 
@@ -1826,6 +1926,15 @@ struct AgyFileState {
     last_poll_at: Option<DateTime<Utc>>,
     title: Option<String>,
     model: Option<String>,
+    /// Early model resolved read-only from `conversations/<conv_id>.db` before the first
+    /// `PLANNER_RESPONSE` writes `model` into `transcript.jsonl`.
+    provisional_model: Option<String>,
+    provisional_model_enum: Option<u64>,
+    provisional_probe_stamp: Option<(Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64)>,
+    provisional_probe_at: Option<DateTime<Utc>>,
+    /// Distinct `(step_index, model)` pairs observed in `PLANNER_RESPONSE` lines, used to teach
+    /// `enum_id -> model` mappings dynamically without hardcoding.
+    known_step_models: Vec<(i64, String)>,
     turn_id: String,
     user_step: Option<i64>,
     has_user_input: bool,
@@ -1858,6 +1967,11 @@ impl AgyFileState {
             last_poll_at: None,
             title: None,
             model: None,
+            provisional_model: None,
+            provisional_model_enum: None,
+            provisional_probe_stamp: None,
+            provisional_probe_at: None,
+            known_step_models: Vec::new(),
             turn_id: "turn-0".into(),
             user_step: None,
             has_user_input: false,
@@ -1883,6 +1997,44 @@ impl AgyFileState {
     fn reset_state(&mut self) {
         let cid = self.conv_id.clone();
         *self = Self::new(cid);
+    }
+
+    fn effective_model(&self) -> Option<&str> {
+        self.model.as_deref().or(self.provisional_model.as_deref())
+    }
+
+    fn probe_early_db_enum(&mut self, convs_dir: &Path, now: DateTime<Utc>) {
+        let db_path = convs_dir.join(format!("{}.db", self.conv_id));
+        let Ok(db_meta) = fs::metadata(&db_path) else {
+            return;
+        };
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_meta = fs::metadata(Path::new(&wal_os)).ok();
+        let stamp = (
+            db_meta.modified().ok(),
+            db_meta.len(),
+            wal_meta.as_ref().and_then(|m| m.modified().ok()),
+            wal_meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        );
+        let unchanged = self.provisional_probe_stamp == Some(stamp);
+        if unchanged {
+            // Once an enum has been found, only re-probe on DB/WAL metadata changes.
+            // If still unresolved, allow a bounded 2s retry in case NTFS lags open WAL metadata.
+            if self.provisional_model_enum.is_some()
+                || self.provisional_probe_at.is_some_and(|t| (now - t).num_seconds() < 2)
+            {
+                return;
+            }
+        }
+        self.provisional_probe_stamp = Some(stamp);
+        self.provisional_probe_at = Some(now);
+        if let Some(enum_id) = crate::agy_db::read_conversation_model_enum(&db_path) {
+            if self.provisional_model_enum != Some(enum_id) {
+                self.provisional_model_enum = Some(enum_id);
+                self.provisional_model = None;
+            }
+        }
     }
 
     fn latest_observed_at(&self) -> Option<DateTime<Utc>> {
@@ -2115,6 +2267,9 @@ impl AgyFileState {
             self.last_resolved_end = created;
             self.phase = "generating".into();
             self.phase_started_at = created;
+            if self.model.is_none() {
+                self.provisional_probe_stamp = None;
+            }
             self.turn_raw_in = 0;
             self.turn_cache_read = 0;
             self.turn_cache_create = 0;
@@ -2129,6 +2284,16 @@ impl AgyFileState {
         } else if planner {
             if let Some(m) = non_empty_str(&root, "model") {
                 self.model = Some(m.to_owned());
+                self.provisional_model = None;
+                if let Some(sidx) = step_index
+                    && sidx >= 0
+                {
+                    if let Some(slot) = self.known_step_models.iter_mut().find(|(_, name)| name == m) {
+                        slot.0 = sidx;
+                    } else if self.known_step_models.len() < 8 {
+                        self.known_step_models.push((sidx, m.to_owned()));
+                    }
+                }
             }
             let has_tools = root.get("tool_calls").is_some_and(|v| {
                 v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|o| !o.is_empty())
@@ -2238,7 +2403,7 @@ impl AgyFileState {
             provider_id: PROVIDER_AGY.into(),
             session_id: self.conv_id.clone(),
             turn_id: Some(self.turn_id.clone()),
-            model: self.model.clone(),
+            model: self.effective_model().map(str::to_owned),
             phase: self.active_phase(),
             phase_started_at: self.phase_started_at.or(Some(obs)),
             last_activity: obs,
@@ -2283,7 +2448,7 @@ impl AgyFileState {
             instance_label: "AGY".into(),
             session_id: self.conv_id.clone(),
             turn_id: self.turn_id.clone(),
-            model: self.model.clone(),
+            model: self.effective_model().map(str::to_owned),
             effort: None,
             service_tier: None,
             project_name: None,

@@ -711,13 +711,36 @@
       const activeModels = scope ? (scopedProv?.activeModels || []) : (rate.activeModels || []);
       if (activeModels.length > 0) {
         if (amEl.style) amEl.style.display = '';
+        const pendingProvTag = (m) => {
+          const list = scope ? (scopedProv ? [scopedProv] : []) : (rate.providers || []);
+          const items = list
+            .map(p => ({
+              name: p.displayName || PROV_NAMES[p.providerId] || p.providerId,
+              cnt: (p.activeModels || []).filter(pm => pm.pending).reduce((s, pm) => s + (pm.count || 0), 0),
+            }))
+            .filter(x => x.cnt > 0);
+          if (!items.length && m.providerId) {
+            return PROV_NAMES[m.providerId] || m.providerId;
+          }
+          if (items.length === 1) return items[0].name;
+          return items.sort((a, b) => b.cnt - a.cnt).map(x => `${x.name} ${x.cnt}`).join('/');
+        };
         const amHtml = activeModels.map(m => {
-          const col = PROV_COLORS[m.providerId] || DEFAULT_ACCENT;
-          const tip = t(
-            `${m.label}：进行中 ${m.count}（生成中 ${m.generating} · 工具中 ${m.tools}）`,
-            `${m.label}: ${m.count} active (${m.generating} generating · ${m.tools} tools)`
-          );
-          return `<span class="active-model-pill" title="${esc(tip)}"><span class="dot" style="background:${col}"></span><span class="am-name">${esc(m.label)}</span><span class="am-cnt tnum">×${m.count}</span></span>`;
+          const isPending = !!m.pending;
+          const label = isPending ? t('待识别', 'Pending') : m.label;
+          const col = isPending ? 'var(--muted)' : (PROV_COLORS[m.providerId] || DEFAULT_ACCENT);
+          const provTag = isPending ? pendingProvTag(m) : '';
+          const tip = isPending
+            ? t(
+                `${label}${provTag ? `（${provTag}）` : ''}：进行中 ${m.count}（生成中 ${m.generating} · 工具中 ${m.tools}）`,
+                `${label}${provTag ? ` (${provTag})` : ''}: ${m.count} active (${m.generating} generating · ${m.tools} tools)`
+              )
+            : t(
+                `${m.label}：进行中 ${m.count}（生成中 ${m.generating} · 工具中 ${m.tools}）`,
+                `${m.label}: ${m.count} active (${m.generating} generating · ${m.tools} tools)`
+              );
+          const cls = isPending ? 'active-model-pill pending' : 'active-model-pill';
+          return `<span class="${cls}" title="${esc(tip)}"><span class="dot" style="background:${col}"></span><span class="am-name">${esc(label)}</span><span class="am-cnt tnum">×${m.count}</span></span>`;
         }).join('');
         setHtml(amEl, amHtml);
       } else {

@@ -152,6 +152,7 @@ fn native_hover_frames() {
                 count: 2,
                 generating: 2,
                 tools: 0,
+                pending: false,
             },
             zgs_core::rate::ActiveModelCount {
                 label: "Neon".into(),
@@ -159,6 +160,7 @@ fn native_hover_frames() {
                 count: 1,
                 generating: 1,
                 tools: 0,
+                pending: false,
             },
             zgs_core::rate::ActiveModelCount {
                 label: "Opus".into(),
@@ -166,6 +168,7 @@ fn native_hover_frames() {
                 count: 1,
                 generating: 0,
                 tools: 1,
+                pending: false,
             },
         ],
         ..Default::default()
@@ -766,11 +769,11 @@ fn rate_card_renders_active_model_pills_overflow_and_provider_scope() {
         active_session_count: 12,
         sparkline_60s: vec![412.5; 60],
         active_models: vec![
-            ActiveModelCount { label: "Astra".into(), provider_id: "codex".into(), count: 5, generating: 4, tools: 1 },
-            ActiveModelCount { label: "Neon".into(), provider_id: "agy".into(), count: 3, generating: 3, tools: 0 },
-            ActiveModelCount { label: "Carbon".into(), provider_id: "agy".into(), count: 2, generating: 2, tools: 0 },
-            ActiveModelCount { label: "Hydrogen".into(), provider_id: "agy".into(), count: 1, generating: 1, tools: 0 },
-            ActiveModelCount { label: "Opus".into(), provider_id: "claude".into(), count: 1, generating: 0, tools: 1 },
+            ActiveModelCount { label: "Astra".into(), provider_id: "codex".into(), count: 5, generating: 4, tools: 1, pending: false },
+            ActiveModelCount { label: "Neon".into(), provider_id: "agy".into(), count: 3, generating: 3, tools: 0, pending: false },
+            ActiveModelCount { label: "Carbon".into(), provider_id: "agy".into(), count: 2, generating: 2, tools: 0, pending: false },
+            ActiveModelCount { label: "Hydrogen".into(), provider_id: "agy".into(), count: 1, generating: 1, tools: 0, pending: false },
+            ActiveModelCount { label: "Opus".into(), provider_id: "claude".into(), count: 1, generating: 0, tools: 1, pending: false },
         ],
         providers: vec![
             ProviderRateShare {
@@ -791,6 +794,7 @@ fn rate_card_renders_active_model_pills_overflow_and_provider_scope() {
                     count: 5,
                     generating: 4,
                     tools: 1,
+                    pending: false,
                 }],
             },
             ProviderRateShare {
@@ -806,9 +810,9 @@ fn rate_card_renders_active_model_pills_overflow_and_provider_scope() {
                 latest_at: Some(now),
                 sparkline_60s: vec![192.5; 60],
                 active_models: vec![
-                    ActiveModelCount { label: "Neon".into(), provider_id: "agy".into(), count: 3, generating: 3, tools: 0 },
-                    ActiveModelCount { label: "Carbon".into(), provider_id: "agy".into(), count: 2, generating: 2, tools: 0 },
-                    ActiveModelCount { label: "Hydrogen".into(), provider_id: "agy".into(), count: 1, generating: 1, tools: 0 },
+                    ActiveModelCount { label: "Neon".into(), provider_id: "agy".into(), count: 3, generating: 3, tools: 0, pending: false },
+                    ActiveModelCount { label: "Carbon".into(), provider_id: "agy".into(), count: 2, generating: 2, tools: 0, pending: false },
+                    ActiveModelCount { label: "Hydrogen".into(), provider_id: "agy".into(), count: 1, generating: 1, tools: 0, pending: false },
                 ],
             },
         ],
@@ -854,4 +858,53 @@ fn rate_card_renders_active_model_pills_overflow_and_provider_scope() {
     assert!(idle.contains_label("进行中模型  ·  暂无"));
     let idle_en = PreviewCard::rate(&rate, &tokens, &[], &PreviewState::default(), &sys, false);
     assert!(idle_en.contains_label("Active models  ·  None"));
+
+    // Pending (unknown model) sessions render muted "待识别" / "Pending" pills and keep platform
+    // attribution in the hover inspect bar instead of masquerading as a model named "AGY".
+    rate.active_models = vec![
+        ActiveModelCount { label: "Neon".into(), provider_id: "agy".into(), count: 4, generating: 4, tools: 0, pending: false },
+        ActiveModelCount { label: "Pending".into(), provider_id: "agy".into(), count: 3, generating: 2, tools: 1, pending: true },
+    ];
+    rate.providers[1].active_models = vec![
+        ActiveModelCount { label: "Neon".into(), provider_id: "agy".into(), count: 4, generating: 4, tools: 0, pending: false },
+        ActiveModelCount { label: "Pending".into(), provider_id: "agy".into(), count: 2, generating: 2, tools: 0, pending: true },
+    ];
+    rate.providers.push(ProviderRateShare {
+        provider_id: "claude".into(),
+        display_name: "Claude".into(),
+        window_tok_s: 10.0,
+        confirmed_tok_s: 0.0,
+        estimated_tok_s: 10.0,
+        last_response_tok_s: None,
+        share_percent: 2.0,
+        generating: 0,
+        tools: 1,
+        latest_at: Some(now),
+        sparkline_60s: vec![10.0; 60],
+        active_models: vec![ActiveModelCount {
+            label: "Pending".into(),
+            provider_id: "claude".into(),
+            count: 1,
+            generating: 0,
+            tools: 1,
+            pending: true,
+        }],
+    });
+    let pending_zh = PreviewCard::rate(&rate, &tokens, &[], &PreviewState::default(), &sys, true);
+    assert!(pending_zh.contains_label("Neon ×4"));
+    assert!(pending_zh.contains_label("待识别 ×3"));
+    assert!(!pending_zh.contains_label("AGY ×2"));
+    let pending_en = PreviewCard::rate(&rate, &tokens, &[], &PreviewState::default(), &sys, false);
+    assert!(pending_en.contains_label("Pending ×3"));
+
+    let pending_hover = PreviewCard::rate(
+        &rate,
+        &tokens,
+        &[],
+        &PreviewState { pointer: Some((80, 136)), pinned: true, ..Default::default() },
+        &sys,
+        true,
+    );
+    assert_eq!(pending_hover.detail(), "models");
+    assert!(pending_hover.contains_label("进行中模型 (7)   ·   Neon ×4    待识别 ×3 (AGY 2/Claude 1·生成2/工具1)"));
 }

@@ -94,6 +94,34 @@ try {
   assert.equal(settled.observedOutputTokensPerSecond, 10);
   assert.equal(settled.generatingSessionCount, 0);
   assert.deepEqual(settled.activeModels, []);
+
+  // Verify AGY first-turn unknown model reports `pending: true` ("Pending", never "AGY"),
+  // then transitions cleanly to "Neon" once PLANNER_RESPONSE records the model.
+  const agyLogs = join(env.ANTIGRAVITY_DATA_DIR, 'brain', 'agy-pending-fixture', '.system_generated', 'logs');
+  mkdirSync(agyLogs, { recursive: true });
+  const agyTranscript = join(agyLogs, 'transcript.jsonl');
+  writeFileSync(agyTranscript, JSON.stringify({
+    step_index: 0, type: 'USER_INPUT', status: 'DONE',
+    created_at: new Date().toISOString(), content: 'hello agy',
+  }) + '\n');
+  const agyPending = await until(r => r.activeModels?.some(m => m.providerId === 'agy'));
+  assert.deepEqual(agyPending.activeModels, [
+    { label: 'Pending', providerId: 'agy', count: 1, generating: 1, tools: 0, pending: true },
+  ]);
+  appendFileSync(agyTranscript, JSON.stringify({
+    step_index: 1, type: 'PLANNER_RESPONSE', status: 'RUNNING',
+    created_at: new Date().toISOString(), model: 'gemini-4-neon-xhigh', output_tokens: 0, tool_calls: [],
+  }) + '\n');
+  const agyResolved = await until(r => r.activeModels?.some(m => m.label === 'Neon'));
+  assert.deepEqual(agyResolved.activeModels, [
+    { label: 'Neon', providerId: 'agy', count: 1, generating: 1, tools: 0 },
+  ]);
+  appendFileSync(agyTranscript, JSON.stringify({
+    step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
+    created_at: new Date().toISOString(), model: 'gemini-4-neon-xhigh', output_tokens: 0, tool_calls: [],
+  }) + '\n');
+  const agyDone = await until(r => r.generatingSessionCount === 0);
+  assert.deepEqual(agyDone.activeModels, []);
   const preview = (...args) => {
     const command = call(['mini', 'preview', ...args]);
     assert(command.ok, JSON.stringify(command.error));
@@ -149,6 +177,7 @@ try {
   assert.equal(preview('hide').view, null);
   assert.equal(inspect().preview.pinned, false);
   writeFileSync(rollout, '\n');
+  writeFileSync(agyTranscript, '\n');
   const idle = await until(r => r.observedOutputTokensPerSecond == null);
   assert.equal(idle.measuredOutputTokensPerSecond, 0);
   assert.equal(idle.estimatedOutputTokensPerSecond, 0);

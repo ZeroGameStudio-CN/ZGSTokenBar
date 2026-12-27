@@ -1,4 +1,5 @@
 pub mod activity;
+pub(crate) mod agy_db;
 pub mod dpapi;
 pub mod env_hygiene;
 pub mod history;
