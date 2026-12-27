@@ -80,6 +80,9 @@ try {
   const active = await until(r => r.estimatedOutputTokensPerSecond > 0);
   assert.equal(active.outputRateWindowSeconds, 30);
   assert.equal(active.measuredOutputTokensPerSecond, 10);
+  assert.deepEqual(active.activeModels, [
+    { label: 'example', providerId: 'codex', count: 1, generating: 1, tools: 0 },
+  ]);
   const estimate = active.estimatedOutputTokensPerSecond;
   const seconds = (Date.parse(active.outputRateCapturedAt) - start + 7000) / 1000;
   assert(Math.abs(estimate - 60 * Math.min(1, seconds / 30)) < 0.003);
@@ -90,6 +93,7 @@ try {
   const settled = await until(r => r.estimatedOutputTokensPerSecond === 0);
   assert.equal(settled.observedOutputTokensPerSecond, 10);
   assert.equal(settled.generatingSessionCount, 0);
+  assert.deepEqual(settled.activeModels, []);
   const preview = (...args) => {
     const command = call(['mini', 'preview', ...args]);
     assert(command.ok, JSON.stringify(command.error));
@@ -97,6 +101,7 @@ try {
   };
   assert.equal(preview('status').view, null);
   for (const [view, x, y, detail] of [
+    ['rate', '80', '136', 'models'],
     ['rate', '120', '190', 'history'],
     ['rate', '353', '108', 'session'],
     ['rate', '100', '270', 'provider'],

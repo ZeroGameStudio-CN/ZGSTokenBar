@@ -1327,6 +1327,7 @@ impl SharedAppState {
             output_rate_window_seconds: self.live_rate.window_seconds,
             generating_session_count: self.live_rate.generating_count,
             tools_session_count: self.live_rate.tools_count,
+            active_models: self.live_rate.active_models.clone(),
             network_receive_bytes_per_second: self.system.net_rx_bps,
             network_send_bytes_per_second: self.system.net_tx_bps,
             network_interface_count: self.system.net_interfaces,

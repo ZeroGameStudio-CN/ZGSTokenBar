@@ -3,7 +3,7 @@ use super::*;
 use serde_json::Value;
 use std::hash::{Hash, Hasher};
 use zgs_core::providers::{QuotaCard, QuotaWindow, strategy::CodexAccountAdvice};
-use zgs_core::rate::{provider_display_name, round_1dp};
+use zgs_core::rate::{ActiveModelCount, provider_display_name, round_1dp};
 use zgs_core::scanner::ConversationTurn;
 
 const WHITE: u32 = 0xf2f6ff;
@@ -122,7 +122,7 @@ impl Item {
             }
             Self::Tile(x, y, w, h, _, _, _) => (x, y, w, h),
             Self::Icon(x, y, size, _) => (x, y, size, size),
-            Self::Chart(..) => (24, 166, 250, 56),
+            Self::Chart(..) => (24, 175, 250, 52),
         };
         RECT { left: x - 2, top: y - 2, right: x + w + 2, bottom: y + h + 2 }
     }
@@ -564,8 +564,10 @@ impl PreviewCard {
             || rate_sparkline_peak(rate),
             |p| series.iter().copied().fold(p.window_tok_s, f64::max),
         );
+        let models: &[ActiveModelCount] = selected.map_or(&rate.active_models, |p| &p.active_models);
+        let models_hovered = selected.is_none() && ui.hit(14, 123, 272, 26);
         if let Some(p) = selected {
-            c.icon(&p.provider_id, 246, 78, 25);
+            c.icon(&p.provider_id, 246, 71, 25);
             c.inspect("provider", accent(&p.provider_id), if zh {
                 format!("{}   ·   占全局 {:.1}%     生成中 {}     工具中 {}     已确认 {:.1}     在途 ≈{:.1}",
                     p.display_name,p.share_percent,p.generating,p.tools,round_1dp(confirmed),round_1dp(estimate))
@@ -573,7 +575,11 @@ impl PreviewCard {
                 format!("{}   ·   {:.1}% of total     Generating {}     Tools {}     Recorded {:.1}     Est. {:.1}",
                     p.display_name,p.share_percent,p.generating,p.tools,round_1dp(confirmed),round_1dp(estimate))
             });
-        } else if ui.hit(14, 64, 272, 74) {
+        } else if models_hovered {
+            let top_col = models.first().map(|m| accent(&m.provider_id)).unwrap_or(DIM);
+            c.highlight(14, 124, 273, 24, top_col);
+            c.inspect("models", top_col, format_active_models_inspect(models, zh));
+        } else if ui.hit(14, 64, 272, 58) {
             c.inspect(
                 "throughput",
                 MINT,
@@ -587,14 +593,14 @@ impl PreviewCard {
         let hero = format_rate_hero_text(total);
 
         let (number, unit) = hero.split_once(' ').unwrap_or((&hero, ""));
-        c.text(Hero, WHITE, 21, 91, 177, number);
+        c.text(Hero, WHITE, 21, 83, 177, number);
         let unit_x = (number.len() as i32 * 20 + 30 - if number.contains('.') { 10 } else { 0 }).min(202);
-        c.text(Body, DIM, unit_x, 98, 65, unit);
+        c.text(Body, DIM, unit_x, 90, 65, unit);
         c.text(
             Small,
             MINT,
             22,
-            124,
+            112,
             124,
             format!("{} {:.1}", if zh { "已确认" } else { "Recorded" }, round_1dp(confirmed)),
         );
@@ -602,12 +608,13 @@ impl PreviewCard {
             Detail,
             BLUE,
             146,
-            124,
+            112,
             131,
             format!("{} ≈{:.1}", if zh { "在途" } else { "Live" }, round_1dp(estimate)),
         );
-        c.tile(21, 142, 257, 81, 9, BLUE, 13);
-        let cursor = ui.pointer.filter(|_| ui.hit(21, 142, 257, 81) && series.len() >= 2).map(|(x, _)| {
+        render_active_model_pills(&mut c, models, selected.map(|p| p.display_name.as_str()), zh);
+        c.tile(21, 154, 257, 75, 9, BLUE, 13);
+        let cursor = ui.pointer.filter(|_| ui.hit(21, 154, 257, 75) && series.len() >= 2).map(|(x, _)| {
             (((x - 31).clamp(0, 235) as f64 / 235.) * (series.len() - 1) as f64).round() as usize
         });
         if let Some(i) = cursor {
@@ -615,8 +622,8 @@ impl PreviewCard {
             let ts = rate.captured_at - chrono::Duration::seconds(age as i64);
             let stamp = ts.with_timezone(&Local).format("%H:%M:%S");
             let v = round_1dp(series[i]);
-            c.text(Body, MINT, 31, 157, 140, format!("{v:.1} tok/s"));
-            c.text(Detail, WHITE, 180, 157, 85, stamp.to_string());
+            c.text(Body, MINT, 31, 167, 140, format!("{v:.1} tok/s"));
+            c.text(Detail, WHITE, 180, 167, 85, stamp.to_string());
             c.inspect(
                 "history",
                 MINT,
@@ -627,14 +634,14 @@ impl PreviewCard {
                 },
             );
         } else {
-            c.text(Small, DIM, 31, 157, 166, format_rate_peak_label(peak, zh));
+            c.text(Small, DIM, 31, 167, 166, format_rate_peak_label(peak, zh));
             let last = selected.map_or(rate.latest_response_at, |p| p.latest_at);
             let age = last.map(|at| (rate.captured_at - at).num_seconds().max(0));
             c.text(
                 Detail,
                 DIM,
                 198,
-                157,
+                167,
                 69,
                 age.map(|s| if zh { format!("{s}s 前") } else { format!("{s}s ago") })
                     .unwrap_or_else(|| "—".into()),
@@ -2347,6 +2354,120 @@ fn network_summary(s: &SystemMetricsSnapshot, zh: bool) -> String {
     )
 }
 
+fn estimate_small_text_width(s: &str) -> i32 {
+    let px: f32 = s
+        .chars()
+        .map(|c| match c {
+            ' ' | '.' | '-' | '·' => 3.8,
+            'i' | 'l' | 'I' | 't' | 'f' | 'r' | 'j' => 4.4,
+            'm' | 'w' | 'M' | 'W' => 9.6,
+            'A'..='Z' => 7.6,
+            'a'..='z' | '0'..='9' => 6.4,
+            '×' | '+' => 7.4,
+            c if c.is_ascii() => 6.4,
+            _ => 11.8,
+        })
+        .sum();
+    px.ceil() as i32
+}
+
+fn format_active_models_inspect(models: &[ActiveModelCount], zh: bool) -> String {
+    if models.is_empty() {
+        return if zh {
+            "当前无进行中的生成或工具会话".into()
+        } else {
+            "No generating or tool sessions in progress".into()
+        };
+    }
+    let total: usize = models.iter().map(|m| m.count).sum();
+    let parts: Vec<String> = models
+        .iter()
+        .map(|m| {
+            if m.tools > 0 && m.generating > 0 {
+                if zh {
+                    format!("{} ×{} (生成{}/工具{})", m.label, m.count, m.generating, m.tools)
+                } else {
+                    format!("{} ×{} ({} gen/{} tools)", m.label, m.count, m.generating, m.tools)
+                }
+            } else if m.tools > 0 {
+                if zh {
+                    format!("{} ×{} (工具)", m.label, m.count)
+                } else {
+                    format!("{} ×{} (tools)", m.label, m.count)
+                }
+            } else {
+                format!("{} ×{}", m.label, m.count)
+            }
+        })
+        .collect();
+    if zh {
+        format!("进行中模型 ({total})   ·   {}", parts.join("    "))
+    } else {
+        format!("Active models ({total})   ·   {}", parts.join("    "))
+    }
+}
+
+fn render_active_model_pills(
+    c: &mut PreviewCard,
+    models: &[ActiveModelCount],
+    provider_name: Option<&str>,
+    zh: bool,
+) {
+    const LEFT: i32 = 21;
+    const RIGHT: i32 = 278;
+    const TOP: i32 = 126;
+    const HEIGHT: i32 = 20;
+    const CENTER_Y: i32 = 136;
+    const GAP: i32 = 5;
+
+    if models.is_empty() {
+        c.tile(LEFT, TOP, RIGHT - LEFT, HEIGHT, 6, WHITE, 10);
+        c.tile(LEFT + 7, CENTER_Y - 2, 4, 4, 2, DIM, 140);
+        let empty = match (provider_name, zh) {
+            (Some(name), true) => format!("{name} 进行中模型  ·  暂无"),
+            (Some(name), false) => format!("{name} active models  ·  None"),
+            (None, true) => "进行中模型  ·  暂无".into(),
+            (None, false) => "Active models  ·  None".into(),
+        };
+        c.text(Small, DIM, LEFT + 16, CENTER_Y, RIGHT - LEFT - 22, empty);
+        return;
+    }
+
+    let mut x = LEFT;
+    let mut shown = 0usize;
+    for (idx, m) in models.iter().enumerate() {
+        let label = format!("{} ×{}", m.label, m.count);
+        let text_w = estimate_small_text_width(&label);
+        let rem_after = models.len() - idx - 1;
+        let overflow_reserve = if rem_after > 0 {
+            GAP + (estimate_small_text_width(&format!("+{rem_after}")) + 14).max(26)
+        } else {
+            0
+        };
+        let avail = RIGHT - x - overflow_reserve;
+        let ideal_w = (text_w + 19).max(38);
+        if idx > 0 && ideal_w > avail {
+            break;
+        }
+        let pw = if idx == 0 { ideal_w.min(avail.max(38)) } else { ideal_w };
+        let col = accent(&m.provider_id);
+        c.tile(x, TOP, pw, HEIGHT, 6, col, 26);
+        c.tile(x + 6, CENTER_Y - 2, 4, 4, 2, col, 255);
+        c.text(Small, WHITE, x + 13, CENTER_Y, (pw - 14).max(8), label);
+        x += pw + GAP;
+        shown += 1;
+    }
+    let hidden = models.len().saturating_sub(shown);
+    if hidden > 0 {
+        let more = format!("+{hidden}");
+        let mw = (estimate_small_text_width(&more) + 14).max(26).min((RIGHT - x).max(22));
+        if x + mw <= RIGHT {
+            c.tile(x, TOP, mw, HEIGHT, 6, WHITE, 18);
+            c.text(Small, DIM, x + 7, CENTER_Y, (mw - 10).max(8), more);
+        }
+    }
+}
+
 unsafe fn draw_curve(
     factory: &ID2D1Factory,
     rt: &ID2D1DCRenderTarget,
@@ -2360,15 +2481,15 @@ unsafe fn draw_curve(
         let max = values.iter().copied().max().unwrap_or(0).max(10) as f32;
         let point = |i: usize| Vector2 {
             X: 31. + i as f32 * 235. / (values.len() - 1) as f32,
-            Y: 214. - (values[i] as f32 / max) * 41.,
+            Y: 221. - (values[i] as f32 / max) * 38.,
         };
         let area = factory.CreatePathGeometry()?;
         let path = area.Open()?;
-        path.BeginFigure(Vector2 { X: 31., Y: 214. }, D2D1_FIGURE_BEGIN_FILLED);
+        path.BeginFigure(Vector2 { X: 31., Y: 221. }, D2D1_FIGURE_BEGIN_FILLED);
         for i in 0..values.len() {
             path.AddLine(point(i));
         }
-        path.AddLine(Vector2 { X: 266., Y: 214. });
+        path.AddLine(Vector2 { X: 266., Y: 221. });
         path.EndFigure(D2D1_FIGURE_END_CLOSED);
         path.Close()?;
         let stops = [
@@ -2378,8 +2499,8 @@ unsafe fn draw_curve(
         let gradient = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
         let brush = rt.CreateLinearGradientBrush(
             &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 { X: 31., Y: 173. },
-                endPoint: Vector2 { X: 31., Y: 214. },
+                startPoint: Vector2 { X: 31., Y: 183. },
+                endPoint: Vector2 { X: 31., Y: 221. },
             },
             None,
             &gradient,
@@ -2392,7 +2513,7 @@ unsafe fn draw_curve(
         let tip = point(cursor.unwrap_or(values.len() - 1));
         if cursor.is_some() {
             let marker = rt.CreateSolidColorBrush(&ink(WHITE, 180), None)?;
-            rt.DrawLine(Vector2 { X: tip.X, Y: 170. }, Vector2 { X: tip.X, Y: 216. }, &marker, 1., None);
+            rt.DrawLine(Vector2 { X: tip.X, Y: 179. }, Vector2 { X: tip.X, Y: 223. }, &marker, 1., None);
             rt.FillEllipse(&D2D1_ELLIPSE { point: tip, radiusX: 5., radiusY: 5. }, &marker);
         }
         rt.FillEllipse(&D2D1_ELLIPSE { point: tip, radiusX: 3., radiusY: 3. }, &stroke);

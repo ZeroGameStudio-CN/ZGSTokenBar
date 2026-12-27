@@ -118,12 +118,27 @@ pub struct LiveSessionState {
     pub last_activity: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveModelCount {
+    /// Compact human-readable model label (e.g. "Neon", "Carbon", "Astra", "Opus").
+    pub label: String,
+    /// Primary provider ID for color tinting ("codex", "agy", "claude", "grok").
+    pub provider_id: String,
+    /// Total in-progress sessions (`generating + tools`).
+    pub count: usize,
+    pub generating: usize,
+    pub tools: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRateView {
     pub provider_id: String,
     pub session_id: String,
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Effective contribution to the global 30s sliding window (`confirmed_tok_s + estimated_tok_s`).
     /// Sum across all sessions equals `LiveOutputRate.total_tok_s` within floating-point tolerance.
     pub window_tok_s: f64,
@@ -163,6 +178,9 @@ pub struct ProviderRateShare {
     /// 60-second 1s-resolution 30s sliding-window throughput curve scoped strictly to this provider.
     #[serde(default)]
     pub sparkline_60s: Vec<f64>,
+    /// In-progress (`generating + tools`) sessions grouped by short model family label.
+    #[serde(default)]
+    pub active_models: Vec<ActiveModelCount>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -187,6 +205,9 @@ pub struct LiveOutputRate {
     pub sparkline_60s: Vec<f64>,
     pub providers: Vec<ProviderRateShare>,
     pub sessions: Vec<SessionRateView>,
+    /// Global in-progress (`generating + tools`) sessions grouped by short model family label.
+    #[serde(default)]
+    pub active_models: Vec<ActiveModelCount>,
 }
 
 pub fn provider_display_name(id: &str) -> &'static str {
@@ -207,6 +228,247 @@ pub fn provider_order(id: &str) -> u8 {
         PROVIDER_CLAUDE => 3,
         _ => 99,
     }
+}
+
+fn capitalize_word(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = String::with_capacity(word.len());
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+            out
+        }
+        None => String::new(),
+    }
+}
+
+fn is_date_like_token(tok: &str) -> bool {
+    (tok.len() == 8 || tok.len() == 4) && tok.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_version_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_digit() || is_date_like_token(tok) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_digit() || *b == b'.' || (*b == b'o' && bytes.len() == 2))
+}
+
+fn is_noise_suffix(tok: &str) -> bool {
+    is_date_like_token(tok)
+        || matches!(
+            tok,
+            "xhigh"
+                | "high"
+                | "medium"
+                | "med"
+                | "low"
+                | "max"
+                | "minimal"
+                | "tiered"
+                | "preview"
+                | "latest"
+                | "exp"
+                | "experimental"
+                | "thinking"
+                | "build"
+                | "standard"
+                | "priority"
+                | "flex"
+                | "fast"
+        )
+}
+
+/// Normalize a raw provider/API model ID (e.g. `gemini-4-neon-xhigh`,
+/// `gemini-4-carbon-high`, `gpt-6.3-astra`, `claude-opus-4-6`, `grok-4.7-build`)
+/// into a compact, human-readable family label (`Neon`, `Carbon`, `Astra`, `Opus`, `Grok-4.7`).
+/// Falls back cleanly to `provider_display_name(provider_id)` when no model is known yet.
+pub fn short_model_label(raw: Option<&str>, provider_id: &str) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return provider_display_name(provider_id).to_string();
+    };
+    let tail = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+    if tail.is_empty() {
+        return provider_display_name(provider_id).to_string();
+    }
+    let low = tail.to_ascii_lowercase();
+    let tokens: Vec<&str> = low
+        .split(|c: char| matches!(c, '-' | '_' | ' ' | '(' | ')' | ':' | '/'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return provider_display_name(provider_id).to_string();
+    }
+    let has = |needle: &str| tokens.contains(&needle);
+
+    // 1. Google Gemini / Antigravity named families
+    let is_orch = has("orchestrator");
+    if has("neon") {
+        return if is_orch { "Orch-Neon".into() } else { "Neon".into() };
+    }
+    if has("carbon") {
+        return if is_orch { "Orch-Carbon".into() } else { "Carbon".into() };
+    }
+    if has("helium") {
+        return "Helium".into();
+    }
+    if has("hydrogen") {
+        return "Hydrogen".into();
+    }
+    if is_orch {
+        return "Orchestrator".into();
+    }
+
+    // 2. OpenAI / Codex named families
+    if has("astra") {
+        return "Astra".into();
+    }
+    if has("sol") {
+        return "Sol".into();
+    }
+    if has("luna") {
+        return "Luna".into();
+    }
+    if has("terra") {
+        return "Terra".into();
+    }
+    if has("spark") {
+        return "Spark".into();
+    }
+
+    // 3. Anthropic / Claude families
+    if has("opus") {
+        return "Opus".into();
+    }
+    if has("sonnet") {
+        return "Sonnet".into();
+    }
+    if has("haiku") {
+        return "Haiku".into();
+    }
+    if has("fable") {
+        return "Fable".into();
+    }
+
+    // 4. xAI / Grok families
+    if tokens[0] == "grok" {
+        if has("code") {
+            return "Grok-Code".into();
+        }
+        if let Some(ver) = tokens.iter().skip(1).copied().find(|t| is_version_token(t)) {
+            if has("mini") {
+                return format!("Grok-{ver}-Mini");
+            }
+            if has("fast") {
+                return format!("Grok-{ver}-Fast");
+            }
+            return format!("Grok-{ver}");
+        }
+        return "Grok".into();
+    }
+
+    // 5. OpenAI numbered GPT / o-series (plus future gpt-<ver>-<codename> auto-detection)
+    if tokens[0] == "gpt" {
+        if let Some(ver_idx) = tokens.iter().skip(1).position(|t| is_version_token(t)).map(|i| i + 1) {
+            let ver = tokens[ver_idx];
+            if let Some(&cand) = tokens.get(ver_idx + 1) {
+                if cand.bytes().all(|b| b.is_ascii_alphabetic())
+                    && !is_noise_suffix(cand)
+                    && !matches!(cand, "codex" | "chat" | "turbo" | "mini" | "nano" | "pro")
+                {
+                    return capitalize_word(cand);
+                }
+            }
+            if has("mini") {
+                return format!("{ver}-Mini");
+            }
+            if has("nano") {
+                return format!("{ver}-Nano");
+            }
+            return format!("GPT-{ver}");
+        }
+        return "GPT".into();
+    }
+    if tokens[0] == "codex" && has("mini") {
+        return "Codex-Mini".into();
+    }
+    if matches!(tokens[0], "o1" | "o3" | "o4") {
+        if has("pro") {
+            return format!("{}-Pro", tokens[0]);
+        }
+        if has("mini") {
+            return format!("{}-Mini", tokens[0]);
+        }
+        return tokens[0].to_string();
+    }
+
+    // 6. Numbered Gemini / future gemini-<ver>-<codename> auto-detection
+    if tokens[0] == "gemini" {
+        if let Some(ver_idx) = tokens.iter().skip(1).position(|t| is_version_token(t)).map(|i| i + 1) {
+            let ver = tokens[ver_idx];
+            if let Some(&cand) = tokens.get(ver_idx + 1) {
+                if cand.bytes().all(|b| b.is_ascii_alphabetic())
+                    && !is_noise_suffix(cand)
+                    && !matches!(cand, "pro" | "flash" | "lite" | "ultra" | "nano")
+                {
+                    return capitalize_word(cand);
+                }
+            }
+            if has("flash") && has("lite") {
+                return format!("G{ver}-Lite");
+            }
+            if has("flash") {
+                return format!("G{ver}-Flash");
+            }
+            if has("pro") {
+                return format!("G{ver}-Pro");
+            }
+            return format!("Gemini-{ver}");
+        }
+        if has("flash") && has("lite") {
+            return "Flash-Lite".into();
+        }
+        if has("flash") {
+            return "Flash".into();
+        }
+        if has("pro") {
+            return "Gemini-Pro".into();
+        }
+        return "Gemini".into();
+    }
+
+    // 7. Generic fallback: strip trailing noise/effort/date segments while preserving identity
+    let mut raw_parts: Vec<&str> = tail
+        .split('-')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    while raw_parts.len() > 1
+        && raw_parts
+            .last()
+            .is_some_and(|p| is_noise_suffix(&p.to_ascii_lowercase()))
+    {
+        raw_parts.pop();
+    }
+    let cleaned = raw_parts.join("-");
+    if cleaned.is_empty() {
+        provider_display_name(provider_id).to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn sort_active_models(models: &mut [ActiveModelCount]) {
+    models.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.generating.cmp(&a.generating))
+            .then_with(|| provider_order(&a.provider_id).cmp(&provider_order(&b.provider_id)))
+            .then_with(|| a.label.cmp(&b.label))
+    });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -447,6 +709,9 @@ pub(crate) fn compute_rate_with_history(
     let mut provider_latest_at: HashMap<String, DateTime<Utc>> = HashMap::new();
     let mut provider_latest_speed: HashMap<String, (DateTime<Utc>, f64)> = HashMap::new();
     let mut in_flight_intervals: Vec<InFlightInterval> = Vec::new();
+    // Active (generating + tools) session counts grouped by short model label, both globally and per provider.
+    let mut global_model_counts: BTreeMap<String, (usize, usize, BTreeMap<String, usize>)> = BTreeMap::new();
+    let mut provider_model_counts: HashMap<String, BTreeMap<String, (usize, usize)>> = HashMap::new();
 
     for key in all_keys {
         let acc = per_session.get(&key);
@@ -456,6 +721,37 @@ pub(crate) fn compute_rate_with_history(
         let active_live =
             live.filter(|s| s.last_activity >= phase_cutoff && s.last_activity <= now + Duration::seconds(5));
         let phase = active_live.map(|s| s.phase.clone()).unwrap_or_else(|| "idle".to_string());
+        let resolved_model = live
+            .and_then(|s| s.model.as_deref())
+            .or_else(|| latest.and_then(|ls| ls.model.as_deref()))
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+
+        if let Some(s) = active_live {
+            let is_gen = s.phase == "generating";
+            let is_tools = s.phase == "tools";
+            if is_gen || is_tools {
+                let label = short_model_label(resolved_model, key.0);
+                let g = global_model_counts.entry(label.clone()).or_default();
+                if is_gen {
+                    g.0 += 1;
+                } else {
+                    g.1 += 1;
+                }
+                *g.2.entry(key.0.to_owned()).or_default() += 1;
+
+                let p = provider_model_counts
+                    .entry(key.0.to_owned())
+                    .or_default()
+                    .entry(label)
+                    .or_default();
+                if is_gen {
+                    p.0 += 1;
+                } else {
+                    p.1 += 1;
+                }
+            }
+        }
 
         // Compute disjoint bounded in-flight estimate for actively generating sessions,
         // and preserve recent generating intervals (within 60s of grace expiry) for accurate sparkline history.
@@ -529,6 +825,7 @@ pub(crate) fn compute_rate_with_history(
                 turn_id: live
                     .and_then(|s| s.turn_id.clone())
                     .or_else(|| latest.and_then(|s| s.turn_id.clone())),
+                model: resolved_model.map(str::to_owned),
                 window_tok_s,
                 confirmed_tok_s,
                 estimated_tok_s,
@@ -610,6 +907,19 @@ pub(crate) fn compute_rate_with_history(
                 *sum += v;
             }
             let prov_spark = points.into_iter().map(round_1dp).collect();
+            let mut prov_models: Vec<ActiveModelCount> = provider_model_counts
+                .remove(&pid)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(label, (generating, tools))| ActiveModelCount {
+                    label,
+                    provider_id: pid.clone(),
+                    count: generating + tools,
+                    generating,
+                    tools,
+                })
+                .collect();
+            sort_active_models(&mut prov_models);
             ProviderRateShare {
                 display_name: provider_display_name(&pid).to_string(),
                 window_tok_s: w,
@@ -621,6 +931,7 @@ pub(crate) fn compute_rate_with_history(
                 tools: provider_tools.get(&pid).copied().unwrap_or(0),
                 latest_at: provider_latest_at.get(&pid).copied(),
                 sparkline_60s: prov_spark,
+                active_models: prov_models,
                 provider_id: pid,
             }
         })
@@ -630,6 +941,27 @@ pub(crate) fn compute_rate_with_history(
             .total_cmp(&a.window_tok_s)
             .then_with(|| provider_order(&a.provider_id).cmp(&provider_order(&b.provider_id)))
     });
+
+    let mut active_models: Vec<ActiveModelCount> = global_model_counts
+        .into_iter()
+        .map(|(label, (generating, tools, by_prov))| {
+            let primary_provider = by_prov
+                .into_iter()
+                .max_by(|(p1, c1), (p2, c2)| {
+                    c1.cmp(c2).then_with(|| provider_order(p2).cmp(&provider_order(p1)))
+                })
+                .map(|(p, _)| p)
+                .unwrap_or_default();
+            ActiveModelCount {
+                label,
+                provider_id: primary_provider,
+                count: generating + tools,
+                generating,
+                tools,
+            }
+        })
+        .collect();
+    sort_active_models(&mut active_models);
 
     global[SPARKLINE_SECONDS - 1] = total_effective;
     let sparkline = global.into_iter().map(round_1dp).collect();
@@ -650,6 +982,7 @@ pub(crate) fn compute_rate_with_history(
         sparkline_60s: sparkline,
         providers,
         sessions: sessions_out,
+        active_models,
     }
 }
 
@@ -1126,5 +1459,117 @@ mod tests {
         );
         let r_left = compute_live_rate(&[left], &[], now);
         assert!((r_left.measured_tok_s - (50.0 / 30.0)).abs() < 0.02);
+    }
+
+    #[test]
+    fn short_model_label_maps_codenames_families_and_fallbacks_cleanly() {
+        for (raw, prov, expected) in [
+            (Some("gemini-4-neon-xhigh"), PROVIDER_AGY, "Neon"),
+            (Some("gemini-4-neon-high"), PROVIDER_AGY, "Neon"),
+            (Some("Gemini Neon (XHigh)"), PROVIDER_AGY, "Neon"),
+            (Some("gemini-4-carbon-medium"), PROVIDER_AGY, "Carbon"),
+            (Some("gemini-4-helium-high"), PROVIDER_AGY, "Helium"),
+            (Some("gemini-4-hydrogen-tiered-high"), PROVIDER_AGY, "Hydrogen"),
+            (Some("Orchestrator (Neon)"), PROVIDER_AGY, "Orch-Neon"),
+            (Some("gemini-3.1-pro-preview"), PROVIDER_AGY, "G3.1-Pro"),
+            (Some("gemini-2.5-flash"), PROVIDER_AGY, "G2.5-Flash"),
+            (Some("gemini-5-argon-xhigh"), PROVIDER_AGY, "Argon"),
+            (Some("gpt-6.3-astra"), PROVIDER_CODEX, "Astra"),
+            (Some("openai/gpt-6.3-astra-max"), PROVIDER_CODEX, "Astra"),
+            (Some("gpt-6.2-sol"), PROVIDER_CODEX, "Sol"),
+            (Some("gpt-6-luna"), PROVIDER_CODEX, "Luna"),
+            (Some("gpt-5.6-terra"), PROVIDER_CODEX, "Terra"),
+            (Some("gpt-5.3-codex-spark"), PROVIDER_CODEX, "Spark"),
+            (Some("gpt-5.4"), PROVIDER_CODEX, "GPT-5.4"),
+            (Some("gpt-5.4-mini"), PROVIDER_CODEX, "5.4-Mini"),
+            (Some("gpt-5.3-codex"), PROVIDER_CODEX, "GPT-5.3"),
+            (Some("gpt-7.0-nova"), PROVIDER_CODEX, "Nova"),
+            (Some("o3-pro"), PROVIDER_CODEX, "o3-Pro"),
+            (Some("o4-mini"), PROVIDER_CODEX, "o4-Mini"),
+            (Some("claude-opus-4-6"), PROVIDER_CLAUDE, "Opus"),
+            (Some("claude-sonnet-4-6"), PROVIDER_CLAUDE, "Sonnet"),
+            (Some("claude-haiku-4-5-20251001"), PROVIDER_CLAUDE, "Haiku"),
+            (Some("opus"), PROVIDER_CLAUDE, "Opus"),
+            (Some("grok-4"), PROVIDER_GROK, "Grok-4"),
+            (Some("grok-4.7-build"), PROVIDER_GROK, "Grok-4.7"),
+            (Some("grok-code-fast-1"), PROVIDER_GROK, "Grok-Code"),
+            (Some("example"), PROVIDER_CODEX, "example"),
+            (None, PROVIDER_CODEX, "Codex"),
+            (Some("  "), PROVIDER_AGY, "AGY"),
+        ] {
+            assert_eq!(short_model_label(raw, prov), expected, "raw={raw:?} prov={prov}");
+        }
+    }
+
+    #[test]
+    fn active_models_aggregate_generating_and_tools_globally_and_per_provider() {
+        let now = Utc::now();
+        let mk_live = |prov: &str, sid: &str, model: Option<&str>, phase: &str, age_s: i64| LiveSessionState {
+            provider_id: prov.into(),
+            session_id: sid.into(),
+            turn_id: Some("t1".into()),
+            model: model.map(str::to_owned),
+            phase: phase.into(),
+            phase_started_at: Some(now - Duration::seconds(age_s + 5)),
+            last_activity: now - Duration::seconds(age_s),
+        };
+        let sessions = vec![
+            mk_live(PROVIDER_CODEX, "c1", Some("gpt-6.3-astra"), "generating", 2),
+            mk_live(PROVIDER_CODEX, "c2", Some("gpt-6.3-astra"), "generating", 4),
+            mk_live(PROVIDER_CODEX, "c3", Some("gpt-6.3-astra"), "tools", 5),
+            mk_live(PROVIDER_AGY, "a1", Some("gemini-4-neon-xhigh"), "generating", 3),
+            mk_live(PROVIDER_AGY, "a2", Some("gemini-4-neon-high"), "generating", 6),
+            mk_live(PROVIDER_AGY, "a3", Some("gemini-4-carbon-high"), "tools", 7),
+            // Stale (>180s) and idle sessions MUST NOT be counted as in-progress!
+            mk_live(PROVIDER_AGY, "a_stale", Some("gemini-4-helium-high"), "generating", 190),
+            mk_live(PROVIDER_CLAUDE, "cl_idle", Some("claude-opus-4-6"), "idle", 1),
+        ];
+        let rate = compute_live_rate(&[], &sessions, now);
+        assert_eq!(rate.generating_count, 4);
+        assert_eq!(rate.tools_count, 2);
+        assert_eq!(
+            rate.active_models,
+            vec![
+                ActiveModelCount {
+                    label: "Astra".into(),
+                    provider_id: PROVIDER_CODEX.into(),
+                    count: 3,
+                    generating: 2,
+                    tools: 1,
+                },
+                ActiveModelCount {
+                    label: "Neon".into(),
+                    provider_id: PROVIDER_AGY.into(),
+                    count: 2,
+                    generating: 2,
+                    tools: 0,
+                },
+                ActiveModelCount {
+                    label: "Carbon".into(),
+                    provider_id: PROVIDER_AGY.into(),
+                    count: 1,
+                    generating: 0,
+                    tools: 1,
+                },
+            ]
+        );
+        let agy = rate.providers.iter().find(|p| p.provider_id == PROVIDER_AGY).unwrap();
+        assert_eq!(agy.active_models.len(), 2);
+        assert_eq!(agy.active_models[0].label, "Neon");
+        assert_eq!(agy.active_models[0].count, 2);
+        assert_eq!(agy.active_models[1].label, "Carbon");
+        assert_eq!(agy.active_models[1].count, 1);
+        let codex = rate.providers.iter().find(|p| p.provider_id == PROVIDER_CODEX).unwrap();
+        assert_eq!(codex.active_models.len(), 1);
+        assert_eq!(codex.active_models[0].label, "Astra");
+        assert_eq!(codex.active_models[0].count, 3);
+        // Sum invariant across global and per-provider lists
+        assert_eq!(
+            rate.active_models.iter().map(|m| m.count).sum::<usize>(),
+            rate.generating_count + rate.tools_count
+        );
+        for p in &rate.providers {
+            assert_eq!(p.active_models.iter().map(|m| m.count).sum::<usize>(), p.generating + p.tools);
+        }
     }
 }

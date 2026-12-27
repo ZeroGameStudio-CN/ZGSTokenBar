@@ -4,7 +4,8 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 test('usage chart, legend, and keyed session rows share display precision and provider scope', () => {
-  const elements = new Map(['u-hero-num', 'u-rate-title', 'u-rate-legend', 'u-rate-rail'].map(id => [id, { dataset: {} }]));
+  const elements = new Map(['u-hero-num', 'u-rate-title', 'u-rate-legend', 'u-rate-rail', 'u-active-models']
+    .map(id => [id, { dataset: {}, style: {} }]));
   const page = {
     document: {
       addEventListener() {}, querySelectorAll: () => [], getElementById: id => elements.get(id),
@@ -15,15 +16,35 @@ test('usage chart, legend, and keyed session rows share display precision and pr
   vm.runInNewContext(script.replace("post('ready');",
     'window.test = { S, patchUsageLive, renderSessionInner, reconcileSessionsList };'), page);
   const { S, patchUsageLive, renderSessionInner, reconcileSessionsList } = page.window.test;
-  const p = { providerId: 'codex', displayName: 'Codex', windowTokS: 2.55, sharePercent: 25, sparkline60s: [0, 2.6] };
+  const p = {
+    providerId: 'codex', displayName: 'Codex', windowTokS: 2.55, sharePercent: 25, sparkline60s: [0, 2.6],
+    activeModels: [{ label: 'Astra', providerId: 'codex', count: 2, generating: 2, tools: 0 }],
+  };
   const turn = { ...p, sessionId: 's', turnId: 't', phase: 'completed', title: 'Original' };
   S.mountedView = 'usage';
-  S.parts.live = { liveRate: { totalTokS: 10.2, providers: [p], sparkline60s: [0, 10.2] } };
+  S.parts.live = {
+    liveRate: {
+      totalTokS: 10.2,
+      providers: [p],
+      sparkline60s: [0, 10.2],
+      activeModels: [
+        { label: 'Astra', providerId: 'codex', count: 2, generating: 2, tools: 0 },
+        { label: 'Neon', providerId: 'agy', count: 3, generating: 2, tools: 1 },
+        { label: '<Carbon>', providerId: 'agy', count: 1, generating: 1, tools: 0 },
+      ],
+    },
+  };
   patchUsageLive();
   assert.equal(elements.get('u-hero-num').textContent, '10.2');
+  assert.equal(elements.get('u-active-models').style.display, '');
+  assert.match(elements.get('u-active-models').innerHTML, /Astra.*×2/);
+  assert.match(elements.get('u-active-models').innerHTML, /Neon.*×3/);
+  assert.match(elements.get('u-active-models').innerHTML, /&lt;Carbon&gt;.*×1/);
   S.selectedProvider = 'codex';
   patchUsageLive();
   assert.equal(elements.get('u-hero-num').textContent, '2.6');
+  assert.match(elements.get('u-active-models').innerHTML, /Astra.*×2/);
+  assert.doesNotMatch(elements.get('u-active-models').innerHTML, /Neon/);
   assert.match(elements.get('u-rate-legend').innerHTML, /Codex 2\.6/);
   assert.match(elements.get('u-rate-rail').innerHTML, /100\.0%/);
   assert.match(renderSessionInner(turn, false), /30s贡献 2\.6/);
@@ -38,6 +59,7 @@ test('usage chart, legend, and keyed session rows share display precision and pr
   assert.doesNotMatch(elements.get('u-rate-title').textContent, /undefined/);
   assert.match(elements.get('u-rate-legend').innerHTML, /&lt;offline&gt;/);
   assert.equal(elements.get('u-hero-num').textContent, '—');
+  assert.equal(elements.get('u-active-models').style.display, 'none');
 });
 
 test('subscription badges retain reported zeroes, expiry and billing semantics', () => {

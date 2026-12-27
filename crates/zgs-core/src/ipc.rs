@@ -111,6 +111,8 @@ pub struct WindowInspection {
     pub output_rate_window_seconds: i64,
     pub generating_session_count: usize,
     pub tools_session_count: usize,
+    #[serde(default)]
+    pub active_models: Vec<crate::rate::ActiveModelCount>,
     pub network_receive_bytes_per_second: Option<f64>,
     pub network_send_bytes_per_second: Option<f64>,
     pub network_interface_count: usize,

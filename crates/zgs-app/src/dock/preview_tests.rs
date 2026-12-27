@@ -145,6 +145,29 @@ fn native_hover_frames() {
         sparkline_60s: (0..60)
             .map(|i| (i as f64 * 0.43).sin() * 22.0 + (i as f64 * 0.16).sin() * 38.0 + 74.0 + i as f64 * 1.78)
             .collect(),
+        active_models: vec![
+            zgs_core::rate::ActiveModelCount {
+                label: "Astra".into(),
+                provider_id: "codex".into(),
+                count: 2,
+                generating: 2,
+                tools: 0,
+            },
+            zgs_core::rate::ActiveModelCount {
+                label: "Neon".into(),
+                provider_id: "agy".into(),
+                count: 1,
+                generating: 1,
+                tools: 0,
+            },
+            zgs_core::rate::ActiveModelCount {
+                label: "Opus".into(),
+                provider_id: "claude".into(),
+                count: 1,
+                generating: 0,
+                tools: 1,
+            },
+        ],
         ..Default::default()
     };
     rate.sparkline_60s[59] = 186.4;
@@ -154,6 +177,12 @@ fn native_hover_frames() {
         ("claude", "Claude", 24.1, 0.0, 0),
         ("grok", "Grok", 12.2, 0.0, 0),
     ] {
+        let prov_models = rate
+            .active_models
+            .iter()
+            .filter(|m| m.provider_id == id)
+            .cloned()
+            .collect();
         rate.providers.push(zgs_core::rate::ProviderRateShare {
             provider_id: id.into(),
             display_name: name.into(),
@@ -166,6 +195,7 @@ fn native_hover_frames() {
             tools: usize::from(id == "claude"),
             latest_at: Some(now),
             sparkline_60s: rate.sparkline_60s.iter().map(|n| n * speed / 186.4).collect(),
+            active_models: prov_models,
         });
     }
     let sys = SystemMetricsSnapshot {
@@ -387,6 +417,7 @@ fn native_hover_frames() {
         for (kind, frame) in [
             ("subscription", quota(&codex, &hovering(180, 133))),
             ("benefits", quota(&codex, &hovering(231, 321))),
+            ("models", PreviewCard::rate(&rate, &tokens, &turns, &hovering(80, 136), &sys, zh)),
             ("history", PreviewCard::rate(&rate, &tokens, &turns, &hovering(156, 191), &sys, zh)),
             ("session", PreviewCard::rate(&rate, &tokens, &turns, &hovering(415, 164), &sys, zh)),
             ("provider", PreviewCard::rate(&rate, &tokens, &turns, &hovering(124, 302), &sys, zh)),
@@ -715,4 +746,112 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
     let frame_vol =
         PreviewCard::quota(&volatile, volatile.windows.first(), true, &tokens, None, None, &ui, true);
     assert!(frame_vol.contains_label("波动待稳 (18%)"));
+}
+
+#[test]
+fn rate_card_renders_active_model_pills_overflow_and_provider_scope() {
+    use zgs_core::rate::{ActiveModelCount, ProviderRateShare};
+
+    let now = Utc::now();
+    let tokens = UnifiedTokenSummary::default();
+    let sys = SystemMetricsSnapshot::default();
+    let mut rate = LiveOutputRate {
+        captured_at: now,
+        total_tok_s: Some(412.5),
+        measured_tok_s: 210.0,
+        estimated_tok_s: 202.5,
+        window_seconds: 30,
+        generating_count: 10,
+        tools_count: 2,
+        active_session_count: 12,
+        sparkline_60s: vec![412.5; 60],
+        active_models: vec![
+            ActiveModelCount { label: "Astra".into(), provider_id: "codex".into(), count: 5, generating: 4, tools: 1 },
+            ActiveModelCount { label: "Neon".into(), provider_id: "agy".into(), count: 3, generating: 3, tools: 0 },
+            ActiveModelCount { label: "Carbon".into(), provider_id: "agy".into(), count: 2, generating: 2, tools: 0 },
+            ActiveModelCount { label: "Hydrogen".into(), provider_id: "agy".into(), count: 1, generating: 1, tools: 0 },
+            ActiveModelCount { label: "Opus".into(), provider_id: "claude".into(), count: 1, generating: 0, tools: 1 },
+        ],
+        providers: vec![
+            ProviderRateShare {
+                provider_id: "codex".into(),
+                display_name: "Codex".into(),
+                window_tok_s: 220.0,
+                confirmed_tok_s: 120.0,
+                estimated_tok_s: 100.0,
+                last_response_tok_s: Some(65.0),
+                share_percent: 53.3,
+                generating: 4,
+                tools: 1,
+                latest_at: Some(now),
+                sparkline_60s: vec![220.0; 60],
+                active_models: vec![ActiveModelCount {
+                    label: "Astra".into(),
+                    provider_id: "codex".into(),
+                    count: 5,
+                    generating: 4,
+                    tools: 1,
+                }],
+            },
+            ProviderRateShare {
+                provider_id: "agy".into(),
+                display_name: "AGY".into(),
+                window_tok_s: 192.5,
+                confirmed_tok_s: 90.0,
+                estimated_tok_s: 102.5,
+                last_response_tok_s: Some(72.0),
+                share_percent: 46.7,
+                generating: 6,
+                tools: 0,
+                latest_at: Some(now),
+                sparkline_60s: vec![192.5; 60],
+                active_models: vec![
+                    ActiveModelCount { label: "Neon".into(), provider_id: "agy".into(), count: 3, generating: 3, tools: 0 },
+                    ActiveModelCount { label: "Carbon".into(), provider_id: "agy".into(), count: 2, generating: 2, tools: 0 },
+                    ActiveModelCount { label: "Hydrogen".into(), provider_id: "agy".into(), count: 1, generating: 1, tools: 0 },
+                ],
+            },
+        ],
+        ..Default::default()
+    };
+
+    let overview = PreviewCard::rate(&rate, &tokens, &[], &PreviewState::default(), &sys, true);
+    assert!(overview.contains_label("Astra ×5"));
+    assert!(overview.contains_label("Neon ×3"));
+    assert!(overview.contains_label("Carbon ×2"));
+    assert!(overview.contains_label("+2"));
+
+    let hovered = PreviewCard::rate(
+        &rate,
+        &tokens,
+        &[],
+        &PreviewState { pointer: Some((80, 136)), pinned: true, ..Default::default() },
+        &sys,
+        true,
+    );
+    assert_eq!(hovered.detail(), "models");
+    assert!(hovered.contains_label(
+        "进行中模型 (12)   ·   Astra ×5 (生成4/工具1)    Neon ×3    Carbon ×2    Hydrogen ×1    Opus ×1 (工具)"
+    ));
+
+    // Hovering AGY provider row scopes the active model pills strictly to AGY.
+    let scoped = PreviewCard::rate(
+        &rate,
+        &tokens,
+        &[],
+        &PreviewState { pointer: Some((80, 302)), pinned: true, ..Default::default() },
+        &sys,
+        true,
+    );
+    assert_eq!(scoped.detail(), "provider");
+    assert!(scoped.contains_label("Neon ×3"));
+    assert!(scoped.contains_label("Carbon ×2"));
+    assert!(!scoped.contains_label("Astra ×5"));
+
+    // Empty state renders a clean placeholder without shifting the chart.
+    rate.active_models.clear();
+    let idle = PreviewCard::rate(&rate, &tokens, &[], &PreviewState::default(), &sys, true);
+    assert!(idle.contains_label("进行中模型  ·  暂无"));
+    let idle_en = PreviewCard::rate(&rate, &tokens, &[], &PreviewState::default(), &sys, false);
+    assert!(idle_en.contains_label("Active models  ·  None"));
 }

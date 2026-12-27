@@ -543,6 +543,7 @@
               <div><span class="hero-num" id="u-hero-num">—</span><span class="hero-unit">tok/s</span></div>
               <span class="card-sub">${t('累计', 'Total')} <b class="text-hero tnum" id="u-all-total">—</b></span>
             </div>
+            <div class="active-models-bar" id="u-active-models" style="display:none"></div>
             <div class="spark-wrap">
               <svg class="spark-svg" viewBox="0 0 270 40" preserveAspectRatio="none">
                 <defs><linearGradient id="sg" x1="0" y1="0" x2="0" y2="1">
@@ -690,6 +691,25 @@
     setText($('u-hero-num'), hasRate ? fmt1dp(heroDisplayVal) : '—');
     setText($('u-gen-cnt'), String(genCount));
     setText($('u-tool-cnt'), String(toolCount));
+    const amEl = $('u-active-models');
+    if (amEl) {
+      const activeModels = scope ? (scopedProv?.activeModels || []) : (rate.activeModels || []);
+      if (activeModels.length > 0) {
+        if (amEl.style) amEl.style.display = '';
+        const amHtml = activeModels.map(m => {
+          const col = PROV_COLORS[m.providerId] || DEFAULT_ACCENT;
+          const tip = t(
+            `${m.label}：进行中 ${m.count}（生成中 ${m.generating} · 工具中 ${m.tools}）`,
+            `${m.label}: ${m.count} active (${m.generating} generating · ${m.tools} tools)`
+          );
+          return `<span class="active-model-pill" title="${esc(tip)}"><span class="dot" style="background:${col}"></span><span class="am-name">${esc(m.label)}</span><span class="am-cnt tnum">×${m.count}</span></span>`;
+        }).join('');
+        setHtml(amEl, amHtml);
+      } else {
+        if (amEl.style) amEl.style.display = 'none';
+        setHtml(amEl, '');
+      }
+    }
     const max = Math.max(10, ...pts) * 1.1;
     const w = 270, h = 40;
     const coords = pts.map((v, i) => [(i / (pts.length - 1)) * w, h - 2 - ((Math.max(0, v) / max) * (h - 6))]);

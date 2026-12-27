@@ -2596,7 +2596,27 @@ mod tests {
             tools: 0,
             latest_at: None,
             sparkline_60s: vec![0.0; 60],
+            active_models: vec![zgs_core::rate::ActiveModelCount {
+                label: "Astra".into(),
+                provider_id: "codex".into(),
+                count: 1,
+                generating: 1,
+                tools: 0,
+            }],
         });
+        let mut rate_am = rate_p1.clone();
+        rate_am.active_models = vec![zgs_core::rate::ActiveModelCount {
+            label: "Astra".into(),
+            provider_id: "codex".into(),
+            count: 2,
+            generating: 2,
+            tools: 0,
+        }];
+        assert_ne!(
+            compute_rate_preview_sig(&rate_p1, &tokens, 280, 220, 96, "midnight", true),
+            compute_rate_preview_sig(&rate_am, &tokens, 280, 220, 96, "midnight", true),
+            "active model overview change must invalidate preview cache"
+        );
         let mut rate_p2 = rate_p1.clone();
         rate_p2.providers[0].confirmed_tok_s = 0.0;
         rate_p2.providers[0].estimated_tok_s = 50.0;
