@@ -37,10 +37,7 @@ pub fn sha256_hex(input: &[u8]) -> String {
 }
 
 pub fn user_home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    crate::env_hygiene::resolve_user_home()
 }
 
 pub fn appdata_roaming() -> PathBuf {

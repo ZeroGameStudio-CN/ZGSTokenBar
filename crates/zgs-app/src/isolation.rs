@@ -165,6 +165,7 @@ fn build_unicode_env_block(token: &str) -> Vec<u16> {
     for (k, v) in std::env::vars() {
         vars.insert(k.to_ascii_uppercase(), (k, v));
     }
+    zgs_core::env_hygiene::sanitize_detached_app_env(&mut vars);
     vars.insert(
         RELAUNCH_ENV.to_ascii_uppercase(),
         (RELAUNCH_ENV.to_string(), token.to_string()),

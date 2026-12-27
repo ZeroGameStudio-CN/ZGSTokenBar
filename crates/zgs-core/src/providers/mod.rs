@@ -1117,9 +1117,11 @@ impl QuotaEngine {
 
     async fn fetch_antigravity_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
         let exe = find_agy_executable()?;
+        let mut cmd = tokio::process::Command::new(exe);
+        crate::env_hygiene::configure_agy_cli_command(&mut cmd);
         let output = tokio::time::timeout(
             Duration::from_secs(25),
-            tokio::process::Command::new(exe)
+            cmd
                 .args(["-p", "/usage", "--output-format", "json", "--print-timeout", "18s"])
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
                 .stdin(std::process::Stdio::null())

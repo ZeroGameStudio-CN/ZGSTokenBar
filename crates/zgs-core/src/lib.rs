@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod dpapi;
+pub mod env_hygiene;
 pub mod history;
 pub mod ipc;
 pub mod ledger;
