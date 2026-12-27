@@ -240,3 +240,44 @@ test('quota panel renders per-account local-day today tokens and calibrated 100%
   assert.match(multiNullCovHtml, /含多端·不入历史/);
   assert.doesNotMatch(multiNullCovHtml, /0%/);
 });
+
+test('quota panel scopes weekly_blocked reset time per model group and displays AGY depletion pace', () => {
+  const { S, patchQuota, elements } = panelHarness('q-grid', 'q-scroll', 'q-advice', 'q-count');
+  S.mountedView = 'quota';
+  S.parts.settings = { settings: { antigravityPrimaryGroup: 'Gemini Models' } };
+  const farFuture = new Date(Date.now() + 72 * 3600_000).toISOString();
+  const nearFuture = new Date(Date.now() + 24 * 3600_000).toISOString();
+  S.parts.quota = {
+    todayLocalDate: '2026-12-27',
+    cardMeta: { 'cockpit:antigravity:u1': { dockStatus: 'visible' } },
+    quota: {
+      cards: [{
+        key: 'cockpit:antigravity:u1',
+        provider: 'antigravity',
+        label: 'u***@gmail.com',
+        badge: 'Google AI Ultra',
+        accent: '#739df5',
+        windows: [
+          {
+            label: 'Gemini · 7d', usedPercent: 100, durationSeconds: 604800, resetsAt: nearFuture,
+            pace: { status: 'exhausted', labelZh: '已耗尽 · 等待重置', labelEn: 'Depleted · Waiting for reset' },
+          },
+          {
+            label: 'Gemini · 5h', usedPercent: 15, durationSeconds: 18000, resetsAt: nearFuture,
+            pace: { status: 'weekly_blocked', labelZh: '周限额已耗尽 · 短窗受阻', labelEn: 'Weekly limit full · 5h blocked' },
+          },
+          {
+            label: 'Claude/GPT · 7d', usedPercent: 100, durationSeconds: 604800, resetsAt: farFuture,
+            pace: { status: 'warning', hoursToEmpty: 43.6, labelZh: '按当前节奏约 43.6h 耗尽', labelEn: '~43.6h to empty' },
+          },
+        ],
+      }],
+    },
+  };
+  patchQuota();
+  const html = elements.get('q-grid').innerHTML;
+  assert.match(html, /按当前节奏约 43\.6h 耗尽/);
+  // Gemini · 5h weekly_blocked must show Gemini · 7d's ~24h reset, NOT Claude/GPT · 7d's ~72h reset!
+  assert.match(html, /解除周限 (23h|24h|1d)/);
+  assert.doesNotMatch(html, /解除周限 3d/);
+});

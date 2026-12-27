@@ -538,12 +538,16 @@ impl QuotaCard {
             "5h" | "short" => pool
                 .iter()
                 .copied()
-                .find(|w| w.label.contains("5h"))
+                .find(|w| w.label.contains("5h") || w.duration_seconds == 18_000)
                 .or_else(|| pool.first().copied()),
             "7d" | "1w" | "long" => pool
                 .iter()
                 .copied()
-                .find(|w| w.label.contains("7d") || w.label.contains("1w"))
+                .find(|w| {
+                    w.label.contains("7d")
+                        || w.label.contains("1w")
+                        || w.duration_seconds == 604_800
+                })
                 .or_else(|| pool.last().copied()),
             _ => pool
                 .iter()
@@ -1144,7 +1148,7 @@ impl QuotaEngine {
         });
         let (windows, raw_email, badge) = match &val_opt {
             Some(val) => {
-                let wins = parse_agy_usage_windows(val);
+                let wins = parse_agy_usage_windows_at(val, now);
                 let em = find_string_recursive(val, &["email", "userEmail", "account_email"]);
                 let tier = find_string_recursive(val, &["tier", "plan", "planName", "subscription_tier"]);
                 (wins, em, tier)
@@ -3187,15 +3191,21 @@ fn merge_cockpit_cards(
                     .sampled_at
                     .is_some_and(|s| (now - s).num_hours() <= 24);
             let windows: Vec<QuotaWindow> = if fresh {
+                let sample_ref = acc.sampled_at.unwrap_or(now);
                 acc.windows
                     .iter()
                     .map(|w| {
                         let expired = w.resets_at.is_some_and(|r| r <= now);
+                        let duration_seconds = if w.duration_seconds > 0 {
+                            w.duration_seconds
+                        } else {
+                            infer_window_duration_for(provider, &w.label, w.resets_at, sample_ref)
+                        };
                         QuotaWindow {
                             label: w.label.clone(),
                             used_percent: if expired { Some(0.0) } else { w.used_percent },
                             resets_at: if expired { None } else { w.resets_at },
-                            duration_seconds: infer_window_duration_secs(&w.label),
+                            duration_seconds,
                             unlimited: w.unlimited,
                             previous_reset: None,
                             pace_hint: None,
@@ -3236,7 +3246,12 @@ fn merge_cockpit_cards(
     }
 }
 
+#[cfg(test)]
 fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
+    parse_agy_usage_windows_at(val, Utc::now())
+}
+
+fn parse_agy_usage_windows_at(val: &Value, now: DateTime<Utc>) -> Vec<QuotaWindow> {
     let mut out = Vec::new();
     // 1) Official agy CLI v2 format: `command.data.groups[].buckets[]` (`window`, `remaining_fraction`, `reset_time`)
     let groups = val
@@ -3287,6 +3302,7 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
                         let short_w = match wlow.as_str() {
                             s if s.contains("5h") || s.contains("5_hour") || s.contains("five") => "5h",
                             s if s.contains("7d") || s.contains("week") || s.contains("1w") => "7d",
+                            s if s.contains("30d") || s.contains("month") => "30d",
                             s if s.contains("24h") || s.contains("day") => "1d",
                             other => other,
                         };
@@ -3295,16 +3311,27 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
                         } else {
                             format!("{gname} · {short_w}")
                         };
+                        let resets_at = parse_ts(
+                            b.get("reset_time")
+                                .or_else(|| b.get("resetTime"))
+                                .or_else(|| b.get("resets_at"))
+                                .or_else(|| b.get("resetsAt")),
+                        );
+                        let explicit_dur = b
+                            .get("duration_seconds")
+                            .or_else(|| b.get("durationSeconds"))
+                            .or_else(|| b.get("window_seconds"))
+                            .or_else(|| b.get("windowSeconds"))
+                            .and_then(|v| v.as_i64())
+                            .filter(|&d| d > 0 && d <= 366 * 86_400);
+                        let duration_seconds = explicit_dur.unwrap_or_else(|| {
+                            infer_window_duration_for("antigravity", &label, resets_at, now)
+                        });
                         out.push(QuotaWindow {
-                            duration_seconds: infer_window_duration_secs(&label),
+                            duration_seconds,
                             label,
                             used_percent: used,
-                            resets_at: parse_ts(
-                                b.get("reset_time")
-                                    .or_else(|| b.get("resetTime"))
-                                    .or_else(|| b.get("resets_at"))
-                                    .or_else(|| b.get("resetsAt")),
-                            ),
+                            resets_at,
                             unlimited: false,
                             previous_reset: None,
                             pace_hint: None,
@@ -3328,7 +3355,10 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
         .or_else(|| val.get("windows"))
         .and_then(|v| v.as_array());
     if let Some(items) = arr {
+        let mut canonical: [Option<QuotaWindow>; 4] = [None, None, None, None];
+        let mut fallback = Vec::new();
         for m in items {
+            let raw_name = m.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let name = m
                 .get("displayName")
                 .or_else(|| m.get("display_name"))
@@ -3350,23 +3380,51 @@ fn parse_agy_usage_windows(val: &Value) -> Vec<QuotaWindow> {
                 .map(|r| (100.0 - r).clamp(0.0, 100.0))
                 .or_else(|| m.get("usedPercent").and_then(|v| v.as_f64()));
             if used.is_some() {
-                out.push(QuotaWindow {
-                    label: name.to_string(),
-                    used_percent: used,
-                    resets_at: parse_ts(
-                        m.get("resetTime")
-                            .or_else(|| m.get("reset_time"))
-                            .or_else(|| m.get("resetsAt")),
-                    ),
-                    duration_seconds: infer_window_duration_secs(name),
-                    unlimited: false,
-                    previous_reset: None,
-                    pace_hint: None,
-                    pace: None,
-                    token_estimate: None,
-                });
+                let resets_at = parse_ts(
+                    m.get("resetTime")
+                        .or_else(|| m.get("reset_time"))
+                        .or_else(|| m.get("resetsAt")),
+                );
+                let canonical_slot = match raw_name {
+                    "gemini-weekly" => Some((0, "Gemini · 7d", 7 * 86_400)),
+                    "gemini-5h" => Some((1, "Gemini · 5h", 5 * 3600)),
+                    "3p-weekly" => Some((2, "Claude/GPT · 7d", 7 * 86_400)),
+                    "3p-5h" => Some((3, "Claude/GPT · 5h", 5 * 3600)),
+                    _ => None,
+                };
+                if let Some((idx, label, dur)) = canonical_slot {
+                    canonical[idx] = Some(QuotaWindow {
+                        label: label.to_string(),
+                        used_percent: used,
+                        resets_at,
+                        duration_seconds: dur,
+                        unlimited: false,
+                        previous_reset: None,
+                        pace_hint: None,
+                        pace: None,
+                        token_estimate: None,
+                    });
+                } else {
+                    fallback.push(QuotaWindow {
+                        label: name.to_string(),
+                        used_percent: used,
+                        resets_at,
+                        duration_seconds: infer_window_duration_for("antigravity", name, resets_at, now),
+                        unlimited: false,
+                        previous_reset: None,
+                        pace_hint: None,
+                        pace: None,
+                        token_estimate: None,
+                    });
+                }
             }
         }
+        let canonical_list: Vec<QuotaWindow> = canonical.into_iter().flatten().collect();
+        out = if !canonical_list.is_empty() {
+            canonical_list
+        } else {
+            fallback
+        };
     }
     out.truncate(12);
     out
@@ -3919,11 +3977,15 @@ fn enrich_cards_with_map(
 ) {
     for card in cards.iter_mut() {
         let sel = card.selector.as_deref().unwrap_or(&card.key);
-        let siblings = card.windows.clone();
+        let cap_ref = card.captured_at.unwrap_or(now);
         for w in &mut card.windows {
             if w.duration_seconds <= 0 {
-                w.duration_seconds = infer_window_duration_secs(&w.label);
+                w.duration_seconds =
+                    infer_window_duration_for(&card.provider, &w.label, w.resets_at, cap_ref);
             }
+        }
+        let siblings = card.windows.clone();
+        for w in &mut card.windows {
             if card.provider == "codex" && w.previous_reset.is_none() {
                 let ticks = window_duration_ticks(&w.label, w.duration_seconds);
                 let key = strategy::reset_history_key(sel, &w.label, ticks);
@@ -3988,16 +4050,45 @@ fn enrich_cards_with_map(
 
 fn infer_window_duration_secs(label: &str) -> i64 {
     let l = label.to_ascii_lowercase();
-    if l.contains("5h") {
+    if l.contains("5h") || l.contains("5_hour") || l.contains("five hour") {
         18_000
-    } else if l.contains("7d") || l.contains("1w") {
+    } else if l.contains("7d") || l.contains("1w") || l.contains("weekly") {
         604_800
-    } else if l.contains("30d") {
+    } else if l.contains("30d") || l.contains("monthly") {
         2_592_000
-    } else if l.contains("1d") || l.contains("24h") {
+    } else if l.contains("1d") || l.contains("24h") || l.contains("daily") {
         86_400
     } else {
         0
+    }
+}
+
+fn infer_window_duration_for(
+    provider: &str,
+    label: &str,
+    resets_at: Option<DateTime<Utc>>,
+    reference_time: DateTime<Utc>,
+) -> i64 {
+    let from_label = infer_window_duration_secs(label);
+    if from_label > 0 {
+        return from_label;
+    }
+    match provider {
+        "copilot" | "cursor" => 30 * 86_400,
+        "antigravity" => {
+            let Some(reset) = resets_at else {
+                return 0;
+            };
+            let rem = (reset - reference_time).num_seconds();
+            if rem > 0 && rem <= 5 * 3600 + 15 * 60 {
+                5 * 3600
+            } else if rem > 5 * 3600 + 15 * 60 && rem <= 7 * 86_400 + 3600 {
+                7 * 86_400
+            } else {
+                0
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -4214,6 +4305,7 @@ mod tests {
                             used_percent: Some(8.0),
                             resets_at: Some(now + ChronoDuration::days(3)),
                             unlimited: false,
+                            duration_seconds: 0,
                         },
                         accounts::CockpitSavedWindow {
                             id: "Gemini · 5h".into(),
@@ -4221,6 +4313,7 @@ mod tests {
                             used_percent: Some(31.0),
                             resets_at: Some(now - ChronoDuration::minutes(30)),
                             unlimited: false,
+                            duration_seconds: 0,
                         },
                     ],
                 }],
@@ -4235,6 +4328,73 @@ mod tests {
         assert_eq!(p.unwrap().remaining_percent(), Some(92.0));
         assert_eq!(s.unwrap().label, "Gemini · 5h");
         assert_eq!(s.unwrap().remaining_percent(), Some(100.0));
+    }
+
+    #[test]
+    fn cockpit_legacy_per_model_agy_and_copilot_infer_durations_and_pace() {
+        let now = Utc::now();
+        let saved = accounts::CockpitSavedAccounts {
+            synced_at: now,
+            platforms: vec![
+                accounts::CockpitSavedPlatform {
+                    id: "antigravity".into(),
+                    accounts: vec![accounts::CockpitSavedAccount {
+                        id: "agy-model-only".into(),
+                        label: "u***@example.com".into(),
+                        identity_hash: None,
+                        name_hash: None,
+                        plan: Some("g1-ultra-tier".into()),
+                        subscription_active_until: None,
+                        quota_status: "available".into(),
+                        sampled_at: Some(now - ChronoDuration::minutes(2)),
+                        windows: vec![accounts::CockpitSavedWindow {
+                            id: "Gemini Neon (XHigh)".into(),
+                            label: "Gemini Neon (XHigh)".into(),
+                            used_percent: Some(90.0),
+                            resets_at: Some(now + ChronoDuration::hours(2)),
+                            unlimited: false,
+                            duration_seconds: 0,
+                        }],
+                    }],
+                },
+                accounts::CockpitSavedPlatform {
+                    id: "github-copilot".into(),
+                    accounts: vec![accounts::CockpitSavedAccount {
+                        id: "gh-1".into(),
+                        label: "dev".into(),
+                        identity_hash: None,
+                        name_hash: None,
+                        plan: Some("pro".into()),
+                        subscription_active_until: None,
+                        quota_status: "available".into(),
+                        sampled_at: Some(now - ChronoDuration::minutes(2)),
+                        windows: vec![accounts::CockpitSavedWindow {
+                            id: "chat".into(),
+                            label: "chat".into(),
+                            used_percent: Some(60.0),
+                            resets_at: Some(now + ChronoDuration::days(20)),
+                            unlimited: false,
+                            duration_seconds: 0,
+                        }],
+                    }],
+                },
+            ],
+        };
+        let mut cards = Vec::new();
+        merge_cockpit_cards(&mut cards, Some(&saved), now);
+        enrich_cards_with_map(&mut cards, &Map::new(), None, None, now);
+
+        let agy = cards.iter().find(|c| c.provider == "antigravity").unwrap();
+        assert_eq!(agy.windows[0].duration_seconds, 18_000);
+        let agy_pace = agy.windows[0].pace.as_ref().expect("AGY pace computed");
+        assert_eq!(agy_pace.status, "warning");
+        assert!(agy_pace.label_zh.contains("耗尽"));
+
+        let copilot = cards.iter().find(|c| c.provider == "copilot").unwrap();
+        assert_eq!(copilot.windows[0].duration_seconds, 30 * 86_400);
+        let cp_pace = copilot.windows[0].pace.as_ref().expect("Copilot pace computed");
+        assert_eq!(cp_pace.status, "warning");
+        assert!(cp_pace.label_zh.contains("耗尽"));
     }
 
     #[test]

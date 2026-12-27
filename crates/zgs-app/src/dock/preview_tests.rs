@@ -908,3 +908,169 @@ fn rate_card_renders_active_model_pills_overflow_and_provider_scope() {
     assert_eq!(pending_hover.detail(), "models");
     assert!(pending_hover.contains_label("进行中模型 (7)   ·   Neon ×4    待识别 ×3 (AGY 2/Claude 1·生成2/工具1)"));
 }
+
+#[test]
+fn four_window_agy_quota_card_renders_depletion_pace_and_clean_incremental_redraw() {
+    let now = Utc::now();
+    let mut agy: QuotaCard = serde_json::from_value(json!({
+        "provider": "antigravity",
+        "key": "cockpit:antigravity:ultra-4win",
+        "active": true,
+        "source": "cockpit-cache",
+        "label": "a***@gmail.com",
+        "badge": "Google AI Ultra",
+        "accountHint": "a***@gmail.com",
+        "accent": "#739df5",
+        "capturedAt": now - chrono::Duration::minutes(2),
+        "windows": []
+    }))
+    .unwrap();
+    agy.windows = vec![
+        QuotaWindow {
+            label: "Gemini · 7d".into(),
+            used_percent: Some(24.0),
+            resets_at: Some(now + chrono::Duration::days(3)),
+            duration_seconds: 604_800,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: Some("按当前节奏约 17.7h 耗尽".into()),
+            pace: Some(PaceInfo {
+                status: "warning".into(),
+                projected_remaining_percent: Some(0.0),
+                hours_to_empty: Some(17.7),
+                label_zh: "按当前节奏约 17.7h 耗尽".into(),
+                label_en: "~17.7h to empty".into(),
+            }),
+            token_estimate: None,
+        },
+        QuotaWindow {
+            label: "Gemini · 5h".into(),
+            used_percent: Some(93.0),
+            resets_at: Some(now + chrono::Duration::hours(2)),
+            duration_seconds: 18_000,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: Some("按当前节奏约 16m 耗尽".into()),
+            pace: Some(PaceInfo {
+                status: "warning".into(),
+                projected_remaining_percent: Some(0.0),
+                hours_to_empty: Some(16.0 / 60.0),
+                label_zh: "按当前节奏约 16m 耗尽".into(),
+                label_en: "~16m to empty".into(),
+            }),
+            token_estimate: None,
+        },
+        QuotaWindow {
+            label: "Claude/GPT · 7d".into(),
+            used_percent: Some(73.0),
+            resets_at: Some(now + chrono::Duration::days(2)),
+            duration_seconds: 604_800,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: Some("按当前节奏约 43.6h 耗尽".into()),
+            pace: Some(PaceInfo {
+                status: "warning".into(),
+                projected_remaining_percent: Some(0.0),
+                hours_to_empty: Some(43.6),
+                label_zh: "按当前节奏约 43.6h 耗尽".into(),
+                label_en: "~43.6h to empty".into(),
+            }),
+            token_estimate: None,
+        },
+        QuotaWindow {
+            label: "Claude/GPT · 5h".into(),
+            used_percent: Some(0.0),
+            resets_at: None,
+            duration_seconds: 18_000,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        },
+    ];
+    let mut tokens = UnifiedTokenSummary::default();
+    tokens.periods.insert(
+        "today".into(),
+        vec![serde_json::from_value(json!({
+            "providerId": "agy",
+            "displayName": "AGY",
+            "tokens": 642_000_000_i64,
+            "sharePercent": 100.0,
+            "inputTokens": 500_000_000_i64,
+            "cacheReadTokens": 420_000_000_i64,
+            "cacheWriteTokens": 0_i64,
+            "cacheHitPercent": 84.0
+        }))
+        .unwrap()],
+    );
+
+    let frame = PreviewCard::quota(
+        &agy,
+        agy.windows.first(),
+        true,
+        &tokens,
+        None,
+        None,
+        &PreviewState::default(),
+        true,
+    );
+    // All 4 rows render their pace/depletion forecast even when rows == 4!
+    assert!(frame.contains_label("按当前节奏约 17.7h 耗尽"));
+    assert!(frame.contains_label("按当前节奏约 16m 耗尽"));
+    assert!(frame.contains_label("按当前节奏约 43.6h 耗尽"));
+    assert!(frame.contains_label("已用 0%"));
+    // Left summary panel shows compact depletion ETA for the active primary window.
+    assert!(frame.contains_label("消耗预计"));
+    assert!(frame.contains_label("约 17.7h 耗尽"));
+
+    // Hovering row 2 (`Claude/GPT · 7d`) updates left summary & shows full pace text in bottom inspect bar.
+    let hovered_row2 = PreviewCard::quota(
+        &agy,
+        agy.windows.first(),
+        true,
+        &tokens,
+        None,
+        None,
+        &PreviewState { pointer: Some((400, 250)), pinned: true, ..Default::default() },
+        true,
+    );
+    assert_eq!(hovered_row2.detail(), "quota");
+    assert!(hovered_row2.contains_label("约 43.6h 耗尽"));
+    assert!(!hovered_row2.contains_label("预计余 0%"));
+
+    // Verify Direct2D rendering & clipped incremental redraw across 4-row AGY card.
+    let (w, h) = PreviewRenderer::unified_logical_size();
+    let mut renderer = PreviewRenderer::new().unwrap();
+    for dpi in [96u32, 144] {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                w * dpi as i32 / 96,
+                h * dpi as i32 / 96,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        renderer.warm(hwnd);
+        renderer.present(hwnd, dpi, "midnight", &frame);
+        check_frame(&renderer, &format!("agy-4win-{dpi}"));
+        renderer.present(hwnd, dpi, "midnight", &hovered_row2);
+        let incremental = pixels(&renderer);
+        renderer.invalidate();
+        renderer.present(hwnd, dpi, "midnight", &hovered_row2);
+        let full = pixels(&renderer);
+        let diff = incremental.iter().zip(&full).filter(|(x, y)| x.abs_diff(**y) > 2).count();
+        assert_eq!(diff, 0, "{dpi} DPI 4-row AGY clipped vs full redraw");
+        check_frame(&renderer, &format!("agy-4win-hover-{dpi}"));
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+}

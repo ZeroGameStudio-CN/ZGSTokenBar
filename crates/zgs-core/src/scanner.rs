@@ -3496,7 +3496,16 @@ pub(crate) fn collect_recent_jsonl<F: FnMut(PathBuf, std::time::SystemTime, u64)
 pub(crate) fn parse_ts(val: Option<&Value>) -> Option<DateTime<Utc>> {
     let v = val?;
     if let Some(s) = v.as_str() {
-        return DateTime::parse_from_rfc3339(s).ok().map(|dt| dt.with_timezone(&Utc));
+        let trimmed = s.trim();
+        if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+            return Some(dt.with_timezone(&Utc));
+        }
+        if trimmed.len() == 10 {
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+                return d.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
+            }
+        }
+        return None;
     }
     if let Some(i) = v.as_i64() {
         if i <= 0 {

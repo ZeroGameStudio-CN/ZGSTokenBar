@@ -238,8 +238,81 @@ pub struct QuotaAlertEvent {
     pub warning: bool,
 }
 
+/// Extract the normalized model/pool prefix for grouped windows (e.g. `"Gemini · 5h"` -> `Some("gemini")`,
+/// `"Claude/GPT · 7d"` -> `Some("claude/gpt")`, `"Opus · 1w"` -> `Some("opus")`), returning `None`
+/// for account-wide bare duration windows (`"5h"`, `"7d"`, `"1w"`, `"1d"`, `"24h"`, `"30d"`).
+pub fn window_group_key(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if let Some((prefix, suffix)) = trimmed.split_once('·') {
+        let p = prefix.trim();
+        if !p.is_empty() && !suffix.trim().is_empty() {
+            return Some(p.to_ascii_lowercase());
+        }
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.is_empty() || matches!(low.as_str(), "5h" | "7d" | "1w" | "1d" | "24h" | "30d") {
+        None
+    } else {
+        Some(low)
+    }
+}
+
+/// Whether a sibling weekly window applies to the given short window.
+/// Grouped short windows (`Gemini · 5h`) are blocked only by their own group's weekly window
+/// (`Gemini · 7d`) or an account-wide weekly window (`None`), never by another group (`Claude/GPT · 7d`).
+/// Account-wide short windows (`5h`) are blocked only by account-wide weekly windows (`7d`/`1w`),
+/// never by model-specific caps (`Opus · 1w`).
+pub fn same_weekly_group(short_label: &str, weekly_label: &str) -> bool {
+    match (window_group_key(short_label), window_group_key(weekly_label)) {
+        (None, None) => true,
+        (None, Some(_)) => false,
+        (Some(_), None) => true,
+        (Some(sg), Some(wg)) => sg == wg,
+    }
+}
+
+fn is_weekly_window(w: &QuotaWindow) -> bool {
+    let low = w.label.to_ascii_lowercase();
+    w.duration_seconds >= 5 * 86_400 || low.contains("7d") || low.contains("1w")
+}
+
+/// Return the latest future reset time among exhausted weekly windows that actually block `target`.
+pub fn weekly_release_for(
+    windows: &[QuotaWindow],
+    target: Option<&QuotaWindow>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let target = target?;
+    windows
+        .iter()
+        .filter(|w| {
+            w.label != target.label
+                && !w.unlimited
+                && is_weekly_window(w)
+                && same_weekly_group(&target.label, &w.label)
+                && w.used_percent.is_some_and(|u| u >= 99.5)
+        })
+        .filter_map(|w| w.resets_at)
+        .filter(|at| *at > now)
+        .max()
+}
+
+fn format_depletion_labels(secs_to_empty: f64) -> (String, String, f64) {
+    let hrs = secs_to_empty / 3600.0;
+    let (zh, en) = if hrs < 1.0 {
+        let m = (secs_to_empty / 60.0).max(1.0);
+        (format!("按当前节奏约 {:.0}m 耗尽", m), format!("~{:.0}m to empty", m))
+    } else if hrs < 48.0 {
+        (format!("按当前节奏约 {:.1}h 耗尽", hrs), format!("~{:.1}h to empty", hrs))
+    } else {
+        let d = hrs / 24.0;
+        (format!("按当前节奏约 {:.1}d 耗尽", d), format!("~{:.1}d to empty", d))
+    };
+    (zh, en, hrs)
+}
+
 /// Compute structured bilingual pace forecast from elapsed cycle burn rate + recent rate history,
-/// plus detect `weekly_blocked` (5h active while sibling 7d/1w window is 100% depleted).
+/// plus detect `weekly_blocked` (5h active while matching sibling 7d/1w window is 100% depleted).
 pub fn compute_pace_info(w: &QuotaWindow, now: DateTime<Utc>) -> Option<PaceInfo> {
     compute_pace_info_with_context(w, &[], &[], now)
 }
@@ -255,13 +328,14 @@ pub fn compute_pace_info_with_context(
     }
     let used = w.used_percent?;
     // Detect WeeklyBlocked: short window (<= 24h, e.g. 5h) still has remaining quota,
-    // but sibling weekly (7d/1w) window is exhausted!
+    // but a matching-group (or account-wide) sibling weekly (7d/1w) window is exhausted!
     if used < 99.5 && w.duration_seconds > 0 && w.duration_seconds <= 86_400 {
         let weekly_exhausted = sibling_windows.iter().any(|sw| {
             sw.label != w.label
-                && (sw.duration_seconds >= 5 * 86_400
-                    || sw.label.contains("7d")
-                    || sw.label.contains("1w"))
+                && !sw.unlimited
+                && is_weekly_window(sw)
+                && same_weekly_group(&w.label, &sw.label)
+                && sw.resets_at.is_none_or(|r| r > now)
                 && sw.used_percent.is_some_and(|u| u >= 99.5)
         });
         if weekly_exhausted {
@@ -274,13 +348,9 @@ pub fn compute_pace_info_with_context(
             });
         }
     }
-    let resets_at = w.resets_at?;
-    let dur = w.duration_seconds;
-    if dur <= 0 || resets_at <= now {
+    if w.resets_at.is_some_and(|r| r <= now) {
         return None;
     }
-    let rem_secs = (resets_at - now).num_seconds() as f64;
-    let elapsed_secs = (dur as f64 - rem_secs).max(0.0);
     if used >= 99.5 {
         return Some(PaceInfo {
             status: "exhausted".into(),
@@ -290,25 +360,61 @@ pub fn compute_pace_info_with_context(
             label_en: "Depleted · Waiting for reset".into(),
         });
     }
-    if used < 1.0 || elapsed_secs < 300.0 {
+    if used < 1.0 {
         return None;
     }
-    let cycle_burn = used / elapsed_secs;
-    // Blend recent sample slope (within current cycle, >= 5m span) with cycle average for responsive forecasts
+
+    let cycle_burn = match (w.resets_at, w.duration_seconds) {
+        (Some(resets_at), dur) if dur > 0 => {
+            let rem_secs = (resets_at - now).num_seconds() as f64;
+            let elapsed_secs = dur as f64 - rem_secs;
+            if elapsed_secs >= 300.0 {
+                Some(used / elapsed_secs)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    // Recent sample slope within the current cycle (>= 5m span).
+    // When `resets_at` is known, match only samples carrying the same reset cycle so pre-cycle
+    // idle `resets_at: None` samples never dilute the active burn rate.
     let recent_burn = {
-        let valid: Vec<&QuotaRateSample> = samples
-            .iter()
-            .filter(|s| {
-                s.resets_at
-                    .is_none_or(|sr| (sr - resets_at).num_minutes().abs() < 20)
-            })
-            .collect();
+        let mut valid: Vec<&QuotaRateSample> = match w.resets_at {
+            Some(resets_at) => samples
+                .iter()
+                .filter(|s| {
+                    s.captured_at <= now + Duration::minutes(2)
+                        && s.resets_at
+                            .is_some_and(|sr| (sr - resets_at).num_minutes().abs() < 20)
+                })
+                .collect(),
+            None => samples
+                .iter()
+                .filter(|s| {
+                    s.captured_at <= now + Duration::minutes(2)
+                        && (now - s.captured_at) <= Duration::hours(6)
+                })
+                .collect(),
+        };
+        if w.resets_at.is_none() && valid.len() >= 2 {
+            // Keep only the contiguous suffix after any reset drop.
+            if let Some(pos) = valid
+                .windows(2)
+                .rposition(|pair| pair[1].used_percent + 5.0 < pair[0].used_percent)
+            {
+                valid.drain(0..=pos);
+            }
+        }
         if valid.len() >= 2 {
             let first = valid.first().unwrap();
             let last = valid.last().unwrap();
+            let fresh_enough =
+                w.resets_at.is_some() || (now - last.captured_at) <= Duration::hours(2);
             let dt = (last.captured_at - first.captured_at).num_seconds() as f64;
             let du = last.used_percent - first.used_percent;
-            if dt >= 300.0 && du > 0.1 {
+            if fresh_enough && dt >= 300.0 && du > 0.1 {
                 Some(du / dt)
             } else {
                 None
@@ -317,36 +423,43 @@ pub fn compute_pace_info_with_context(
             None
         }
     };
-    let burn_per_sec = match recent_burn {
-        Some(rb) => rb * 0.6 + cycle_burn * 0.4,
-        None => cycle_burn,
+
+    let burn_per_sec = match (recent_burn, cycle_burn) {
+        (Some(rb), Some(cb)) => rb * 0.6 + cb * 0.4,
+        (Some(rb), None) => rb,
+        (None, Some(cb)) => cb,
+        (None, None) => return None,
     };
-    let projected_total_used = used + burn_per_sec * rem_secs;
-    if projected_total_used < 100.0 {
-        let left_at_reset = (100.0 - projected_total_used).clamp(0.0, 99.0);
-        Some(PaceInfo {
-            status: "safe".into(),
-            projected_remaining_percent: Some(left_at_reset),
-            hours_to_empty: None,
-            label_zh: format!("按当前节奏重置时余 {:.0}%", left_at_reset),
-            label_en: format!("~{:.0}% left at reset", left_at_reset),
-        })
+
+    if let Some(resets_at) = w.resets_at {
+        let rem_secs = (resets_at - now).num_seconds() as f64;
+        let projected_total_used = used + burn_per_sec * rem_secs;
+        if projected_total_used < 100.0 {
+            let left_at_reset = (100.0 - projected_total_used).clamp(0.0, 99.0);
+            Some(PaceInfo {
+                status: "safe".into(),
+                projected_remaining_percent: Some(left_at_reset),
+                hours_to_empty: None,
+                label_zh: format!("按当前节奏重置时余 {:.0}%", left_at_reset),
+                label_en: format!("~{:.0}% left at reset", left_at_reset),
+            })
+        } else {
+            let rem_pct = (100.0 - used).max(0.0);
+            let (zh, en, hrs) = format_depletion_labels(rem_pct / burn_per_sec);
+            Some(PaceInfo {
+                status: "warning".into(),
+                projected_remaining_percent: Some(0.0),
+                hours_to_empty: Some(hrs),
+                label_zh: zh,
+                label_en: en,
+            })
+        }
     } else {
         let rem_pct = (100.0 - used).max(0.0);
-        let secs_to_empty = rem_pct / burn_per_sec;
-        let hrs = secs_to_empty / 3600.0;
-        let (zh, en) = if hrs < 1.0 {
-            let m = (secs_to_empty / 60.0).max(1.0);
-            (format!("按当前节奏约 {:.0}m 耗尽", m), format!("~{:.0}m to empty", m))
-        } else if hrs < 48.0 {
-            (format!("按当前节奏约 {:.1}h 耗尽", hrs), format!("~{:.1}h to empty", hrs))
-        } else {
-            let d = hrs / 24.0;
-            (format!("按当前节奏约 {:.1}d 耗尽", d), format!("~{:.1}d to empty", d))
-        };
+        let (zh, en, hrs) = format_depletion_labels(rem_pct / burn_per_sec);
         Some(PaceInfo {
             status: "warning".into(),
-            projected_remaining_percent: Some(0.0),
+            projected_remaining_percent: None,
             hours_to_empty: Some(hrs),
             label_zh: zh,
             label_en: en,
@@ -969,5 +1082,155 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pace.status, "weekly_blocked");
+    }
+
+    #[test]
+    fn pace_isolates_weekly_blocked_by_group_and_handles_unknown_duration_samples() {
+        let now = Utc::now();
+        let gem_7d_reset = now + Duration::days(6);
+        let claude_7d_reset = now + Duration::days(2);
+        let gem_5h_reset = now + Duration::hours(2);
+        let agy_windows = vec![
+            QuotaWindow {
+                label: "Gemini · 7d".into(),
+                used_percent: Some(5.0),
+                resets_at: Some(gem_7d_reset),
+                duration_seconds: 604_800,
+                unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
+                pace: None,
+                token_estimate: None,
+            },
+            QuotaWindow {
+                label: "Gemini · 5h".into(),
+                used_percent: Some(70.0),
+                resets_at: Some(gem_5h_reset),
+                duration_seconds: 18_000,
+                unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
+                pace: None,
+                token_estimate: None,
+            },
+            QuotaWindow {
+                label: "Claude/GPT · 7d".into(),
+                used_percent: Some(100.0),
+                resets_at: Some(claude_7d_reset),
+                duration_seconds: 604_800,
+                unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
+                pace: None,
+                token_estimate: None,
+            },
+            QuotaWindow {
+                label: "Claude/GPT · 5h".into(),
+                used_percent: Some(10.0),
+                resets_at: Some(gem_5h_reset),
+                duration_seconds: 18_000,
+                unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
+                pace: None,
+                token_estimate: None,
+            },
+        ];
+
+        // Claude/GPT · 7d being 100% used must NOT block Gemini · 5h!
+        let gem_5h_pace =
+            compute_pace_info_with_context(&agy_windows[1], &[], &agy_windows, now).unwrap();
+        assert_eq!(gem_5h_pace.status, "warning");
+        assert!(gem_5h_pace.hours_to_empty.is_some());
+        assert!(gem_5h_pace.label_zh.contains("耗尽"));
+
+        // Claude/GPT · 5h IS blocked by Claude/GPT · 7d, with Claude/GPT · 7d's reset time.
+        let claude_5h_pace =
+            compute_pace_info_with_context(&agy_windows[3], &[], &agy_windows, now).unwrap();
+        assert_eq!(claude_5h_pace.status, "weekly_blocked");
+        assert_eq!(weekly_release_for(&agy_windows, Some(&agy_windows[3]), now), Some(claude_7d_reset));
+        assert_eq!(weekly_release_for(&agy_windows, Some(&agy_windows[1]), now), None);
+
+        // Claude model-specific Opus · 1w must NOT block account-wide 5h!
+        let claude_wins = vec![
+            QuotaWindow {
+                label: "5h".into(),
+                used_percent: Some(25.0),
+                resets_at: Some(now + Duration::hours(3)),
+                duration_seconds: 18_000,
+                unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
+                pace: None,
+                token_estimate: None,
+            },
+            QuotaWindow {
+                label: "Opus · 1w".into(),
+                used_percent: Some(100.0),
+                resets_at: Some(now + Duration::days(3)),
+                duration_seconds: 604_800,
+                unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
+                pace: None,
+                token_estimate: None,
+            },
+        ];
+        let claude_5h =
+            compute_pace_info_with_context(&claude_wins[0], &[], &claude_wins, now).unwrap();
+        assert_ne!(claude_5h.status, "weekly_blocked");
+
+        // Unknown duration_seconds (0) still computes depletion ETA from QuotaRateHistory samples,
+        // ignoring stale pre-cycle `resets_at: None` idle samples.
+        let unknown_dur = QuotaWindow {
+            label: "Gemini Neon (XHigh)".into(),
+            used_percent: Some(90.0),
+            resets_at: Some(now + Duration::hours(2)),
+            duration_seconds: 0,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        };
+        let samples = vec![
+            QuotaRateSample {
+                captured_at: now - Duration::hours(5),
+                used_percent: 0.0,
+                resets_at: None,
+            },
+            QuotaRateSample {
+                captured_at: now - Duration::minutes(60),
+                used_percent: 60.0,
+                resets_at: unknown_dur.resets_at,
+            },
+            QuotaRateSample {
+                captured_at: now,
+                used_percent: 90.0,
+                resets_at: unknown_dur.resets_at,
+            },
+        ];
+        let pace_unknown =
+            compute_pace_info_with_context(&unknown_dur, &samples, &[], now).unwrap();
+        assert_eq!(pace_unknown.status, "warning");
+        // 30%/h burn with 10% remaining -> ~20m to empty (NOT diluted by the 5h-old None sample!).
+        let hrs = pace_unknown.hours_to_empty.unwrap();
+        assert!((hrs - (1.0 / 3.0)).abs() < 0.05, "unexpected hrs={hrs}");
+        assert!(pace_unknown.label_zh.contains("20m"));
+
+        // Exhausted window with unknown duration and no resets_at still reports `exhausted`.
+        let exhausted = QuotaWindow {
+            label: "Custom".into(),
+            used_percent: Some(100.0),
+            resets_at: None,
+            duration_seconds: 0,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        };
+        let pace_ex = compute_pace_info_with_context(&exhausted, &[], &[], now).unwrap();
+        assert_eq!(pace_ex.status, "exhausted");
     }
 }

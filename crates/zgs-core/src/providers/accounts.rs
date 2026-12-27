@@ -901,6 +901,10 @@ fn parse_duration_ticks(dur: Option<&Value>, duration_seconds: Option<i64>, labe
 // COCKPIT ACCOUNTS ROSTER SYNC (compatible with cockpit-accounts.json)
 // ═══════════════════════════════════════════════════════════════════════
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CockpitSavedWindow {
@@ -913,6 +917,8 @@ pub struct CockpitSavedWindow {
     pub resets_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub unlimited: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub duration_seconds: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1215,36 +1221,67 @@ fn parse_cockpit_quota_windows(platform: &str, data: &Value) -> Vec<CockpitSaved
     match platform {
         "antigravity" | "antigravity_ide" => {
             if let Some(models) = data.get("models").and_then(|v| v.as_array()) {
+                // Prioritize the 4 canonical pool summary buckets so accounts that also list
+                // 20+ per-model 5h mirrors ahead of them never lose their 7d/5h summary windows
+                // to the 8-window truncation limit.
+                let mut canonical: [Option<CockpitSavedWindow>; 4] = [None, None, None, None];
+                let mut fallback = Vec::new();
                 for m in models {
                     let Some(name) = m.get("name").and_then(|v| v.as_str()) else { continue };
                     let Some(rem) = m.get("percentage").and_then(|v| v.as_f64()) else { continue };
-                    let label = match name {
-                        "gemini-weekly" => "Gemini · 7d".to_string(),
-                        "gemini-5h" => "Gemini · 5h".to_string(),
-                        "3p-weekly" => "Claude/GPT · 7d".to_string(),
-                        "3p-5h" => "Claude/GPT · 5h".to_string(),
-                        _ => m
+                    let used_percent = Some((100.0 - rem).clamp(0.0, 100.0));
+                    let resets_at = parse_ts(m.get("reset_time"));
+                    let canonical_slot = match name {
+                        "gemini-weekly" => Some((0, "Gemini · 7d", 7 * 86_400)),
+                        "gemini-5h" => Some((1, "Gemini · 5h", 5 * 3600)),
+                        "3p-weekly" => Some((2, "Claude/GPT · 7d", 7 * 86_400)),
+                        "3p-5h" => Some((3, "Claude/GPT · 5h", 5 * 3600)),
+                        _ => None,
+                    };
+                    if let Some((idx, label, dur)) = canonical_slot {
+                        canonical[idx] = Some(CockpitSavedWindow {
+                            id: label.to_string(),
+                            label: label.to_string(),
+                            used_percent,
+                            resets_at,
+                            unlimited: false,
+                            duration_seconds: dur,
+                        });
+                    } else {
+                        let label = m
                             .get("display_name")
                             .and_then(|v| v.as_str())
                             .unwrap_or(name)
-                            .to_string(),
-                    };
-                    out.push(CockpitSavedWindow {
-                        id: label.clone(),
-                        label,
-                        used_percent: Some((100.0 - rem).clamp(0.0, 100.0)),
-                        resets_at: parse_ts(m.get("reset_time")),
-                        unlimited: false,
-                    });
+                            .to_string();
+                        fallback.push(CockpitSavedWindow {
+                            id: label.clone(),
+                            label,
+                            used_percent,
+                            resets_at,
+                            unlimited: false,
+                            duration_seconds: 0,
+                        });
+                    }
+                }
+                let canonical_list: Vec<CockpitSavedWindow> =
+                    canonical.into_iter().flatten().collect();
+                if !canonical_list.is_empty() {
+                    out = canonical_list;
+                } else {
+                    out = fallback;
                 }
             }
         }
         "github-copilot" => {
             if let Some(wins) = data.get("windows").and_then(|v| v.as_object()) {
-                let reset = parse_ts(data.get("resetDate"));
+                let reset = parse_ts(data.get("resetDate"))
+                    .or_else(|| parse_ts(data.get("limitedResetAt")));
                 for key in ["premium_interactions", "chat", "completions"] {
                     if let Some(q) = wins.get(key) {
                         let unlimited = q.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if !unlimited && q.get("hasQuota").and_then(|v| v.as_bool()) == Some(false) {
+                            continue;
+                        }
                         let rem = q.get("remainingPercent").and_then(|v| v.as_f64());
                         out.push(CockpitSavedWindow {
                             id: key.into(),
@@ -1252,6 +1289,7 @@ fn parse_cockpit_quota_windows(platform: &str, data: &Value) -> Vec<CockpitSaved
                             used_percent: if unlimited { None } else { rem.map(|r| (100.0 - r).clamp(0.0, 100.0)) },
                             resets_at: reset,
                             unlimited,
+                            duration_seconds: 30 * 86_400,
                         });
                     }
                 }
@@ -1265,6 +1303,7 @@ fn parse_cockpit_quota_windows(platform: &str, data: &Value) -> Vec<CockpitSaved
                     used_percent: Some(used.clamp(0.0, 100.0)),
                     resets_at: parse_ts(data.get("periodEnd")),
                     unlimited: false,
+                    duration_seconds: 7 * 86_400,
                 });
             }
         }
@@ -1280,6 +1319,7 @@ fn parse_cockpit_quota_windows(platform: &str, data: &Value) -> Vec<CockpitSaved
                     used_percent: Some(used.clamp(0.0, 100.0)),
                     resets_at: parse_ts(data.get("plan").and_then(|p| p.get("resetDate"))),
                     unlimited: false,
+                    duration_seconds: 30 * 86_400,
                 });
             }
         }
@@ -1287,4 +1327,92 @@ fn parse_cockpit_quota_windows(platform: &str, data: &Value) -> Vec<CockpitSaved
     }
     out.truncate(8);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cockpit_antigravity_preserves_canonical_windows_ahead_of_per_model_entries() {
+        let mut models = Vec::new();
+        for i in 0..15 {
+            models.push(json!({
+                "display_name": format!("Gemini Model {i}"),
+                "name": format!("gemini-model-{i}"),
+                "percentage": 6,
+                "reset_time": "2026-12-27T12:08:53Z"
+            }));
+        }
+        models.push(json!({
+            "display_name": "Weekly Limit Remaining",
+            "name": "gemini-weekly",
+            "percentage": 75,
+            "reset_time": "2026-12-30T11:11:46Z"
+        }));
+        models.push(json!({
+            "display_name": "Five Hour Limit Remaining",
+            "name": "gemini-5h",
+            "percentage": 6,
+            "reset_time": "2026-12-27T12:08:53Z"
+        }));
+        models.push(json!({
+            "display_name": "Weekly Limit Remaining",
+            "name": "3p-weekly",
+            "percentage": 18,
+            "reset_time": "2026-12-30T14:22:11Z"
+        }));
+        models.push(json!({
+            "display_name": "Five Hour Limit Remaining",
+            "name": "3p-5h",
+            "percentage": 100,
+            "reset_time": ""
+        }));
+
+        let wins = parse_cockpit_quota_windows("antigravity", &json!({ "models": models }));
+        let labels: Vec<&str> = wins.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, vec!["Gemini · 7d", "Gemini · 5h", "Claude/GPT · 7d", "Claude/GPT · 5h"]);
+        assert_eq!(wins[0].duration_seconds, 604_800);
+        assert_eq!(wins[0].used_percent, Some(25.0));
+        assert_eq!(wins[1].duration_seconds, 18_000);
+        assert_eq!(wins[1].used_percent, Some(94.0));
+        assert_eq!(wins[2].duration_seconds, 604_800);
+        assert_eq!(wins[2].used_percent, Some(82.0));
+        assert_eq!(wins[3].duration_seconds, 18_000);
+        assert_eq!(wins[3].resets_at, None);
+    }
+
+    #[test]
+    fn cockpit_copilot_parses_date_only_reset_skips_unentitled_and_sets_monthly_duration() {
+        let data = json!({
+            "limitedResetAt": 1_799_020_800_i64,
+            "resetDate": "2027-01-01",
+            "windows": {
+                "chat": { "entitlement": 200.0, "hasQuota": true, "remaining": 150.0, "remainingPercent": 75.0, "unlimited": false },
+                "completions": { "entitlement": 2000.0, "hasQuota": true, "remaining": 2000.0, "remainingPercent": 100.0, "unlimited": false },
+                "premium_interactions": { "entitlement": 0.0, "hasQuota": false, "remaining": 0.0, "remainingPercent": 0.0, "unlimited": false }
+            }
+        });
+        let wins = parse_cockpit_quota_windows("github-copilot", &data);
+        let labels: Vec<&str> = wins.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, vec!["chat", "completions"]);
+        assert_eq!(wins[0].duration_seconds, 30 * 86_400);
+        assert_eq!(wins[0].used_percent, Some(25.0));
+        assert_eq!(
+            wins[0].resets_at.map(|t| t.format("%Y-%m-%d").to_string()),
+            Some("2027-01-01".into())
+        );
+
+        let cursor = parse_cockpit_quota_windows(
+            "cursor",
+            &json!({ "plan": { "usedPercent": 42.0, "resetDate": "2027-01-15" } }),
+        );
+        assert_eq!(cursor.len(), 1);
+        assert_eq!(cursor[0].duration_seconds, 30 * 86_400);
+        assert_eq!(
+            cursor[0].resets_at.map(|t| t.format("%Y-%m-%d").to_string()),
+            Some("2027-01-15".into())
+        );
+    }
 }

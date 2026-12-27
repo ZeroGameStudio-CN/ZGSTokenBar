@@ -2,7 +2,10 @@
 use super::*;
 use serde_json::Value;
 use std::hash::{Hash, Hasher};
-use zgs_core::providers::{QuotaCard, QuotaWindow, strategy::CodexAccountAdvice};
+use zgs_core::providers::{
+    QuotaCard, QuotaWindow,
+    strategy::{CodexAccountAdvice, PaceInfo, weekly_release_for},
+};
 use zgs_core::rate::{ActiveModelCount, ProviderRateShare, provider_display_name, round_1dp};
 use zgs_core::scanner::ConversationTurn;
 
@@ -1093,15 +1096,6 @@ impl PreviewCard {
         let tint = accent(&card.provider);
         let expired = card.subscription_active_until.is_some_and(|end| end <= now);
         let blocked = primary.and_then(|w| w.pace.as_ref()).is_some_and(|p| p.status == "weekly_blocked");
-        let weekly_release = card
-            .windows
-            .iter()
-            .filter(|w| {
-                w.duration_seconds >= 5 * 86400 && !w.unlimited && w.used_percent.is_some_and(|v| v >= 99.5)
-            })
-            .filter_map(|w| w.resets_at)
-            .filter(|at| *at > now)
-            .max();
         let (state, ink) = if expired {
             (if zh { "已到期" } else { "Expired" }, ROSE)
         } else if card.error.is_some() {
@@ -1253,7 +1247,11 @@ impl PreviewCard {
         c.text(if amount.len() <= 7 { Hero } else { Number }, color, 33, 208, 154, amount);
         if let Some(window) = shown {
             let limited = window.pace.as_ref().is_some_and(|p| p.status == "weekly_blocked");
-            let release = if limited { weekly_release } else { window.resets_at };
+            let release = if limited {
+                weekly_release_for(&card.windows, Some(window), now)
+            } else {
+                window.resets_at
+            };
             c.text(Right, if limited { GOLD } else { WHITE }, 175, 205, 90, fmt_reset_short(release, now, zh));
             if release.is_some_and(|at| at - now >= chrono::Duration::minutes(1)) {
                 c.text(
@@ -1371,6 +1369,12 @@ impl PreviewCard {
                 ));
             }
         }
+        if fields.len() < 4 {
+            if let Some(pace) = shown.and_then(|w| w.pace.as_ref()) {
+                let (summary, pace_col) = compact_pace_summary(pace, zh);
+                fields.push((if zh { "消耗预计" } else { "Pace" }, summary, pace_col));
+            }
+        }
         if fields.len() < 2 {
             if let Some(prev) = shown.and_then(|w| w.previous_reset.as_ref()) {
                 fields.push((
@@ -1417,6 +1421,12 @@ impl PreviewCard {
                         ));
                     }
                     parts.join("   ·   ")
+                } else if matches!(*label, "消耗预计" | "Pace") {
+                    if let Some((w, p)) = shown.and_then(|w| w.pace.as_ref().map(|p| (w, p))) {
+                        format!("{}  ·  {}", w.label, if zh { &p.label_zh } else { &p.label_en })
+                    } else {
+                        format!("{label}   {value}")
+                    }
                 } else {
                     format!("{label}   {value}")
                 };
@@ -1456,7 +1466,8 @@ impl PreviewCard {
         }
         let usd_per_token = tokens.provider_usd_per_token(&card.provider);
         for (i, w) in card.windows.iter().skip(offset).take(c.2.capacity).enumerate() {
-            let y = 113 + i as i32 * pitch;
+            let compact = rows >= 4;
+            let y = (if compact { 111 } else { 113 }) + i as i32 * pitch;
             let rem = w.remaining_percent();
             let chosen = selected.is_some_and(|s| std::ptr::eq(s, w));
             let main = primary.is_some_and(|s| std::ptr::eq(s, w));
@@ -1480,26 +1491,20 @@ impl PreviewCard {
                         )
                     })
                     .unwrap_or_default();
-                let projected = w
+                let pace_detail = w
                     .pace
                     .as_ref()
-                    .and_then(|p| p.projected_remaining_percent)
-                    .map(|v| {
-                        format!("  ·  {} {}", if zh { "预计余" } else { "Forecast" }, quota_percent(v))
-                    })
+                    .map(|p| format!("  ·  {}", if zh { &p.label_zh } else { &p.label_en }))
                     .unwrap_or_default();
                 let est_detail = resolved
                     .as_ref()
                     .map(|est| format_estimate_inspect(est, zh))
                     .unwrap_or_default();
                 let line = if !est_detail.is_empty() {
-                    format!(
-                        "{}  ·  {est_detail}{prior}",
-                        w.label
-                    )
+                    format!("{}  ·  {est_detail}{prior}{pace_detail}", w.label)
                 } else {
                     format!(
-                        "{}     {} {}{prior}{projected}",
+                        "{}     {} {}{prior}{pace_detail}",
                         w.label,
                         if zh { "重置" } else { "Resets" },
                         reset_local(w.resets_at)
@@ -1521,83 +1526,87 @@ impl PreviewCard {
                 84,
                 if w.unlimited { "∞".into() } else { rem.map(quota_percent).unwrap_or_else(|| "—".into()) },
             );
-            c.bar(320, y + 14, 295, 6, rem, col);
-            c.text(Small, DIM, 320, y + 33, 158, reset_local(w.resets_at));
-            c.text(Detail, TEXT, 478, y + 33, 137, fmt_reset_short(w.resets_at, now, zh));
-            if rows <= 3 {
-                let pace = w.pace.as_ref();
-                let msg = pace
-                    .map(|p| if zh { &p.label_zh } else { &p.label_en })
-                    .or(w.pace_hint.as_ref())
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        format!("{} {}", if zh { "已用" } else { "Used" }, percent(w.used_percent))
-                    });
-                let warning = pace.is_some_and(|p| p.status != "safe");
-                c.text(Small, if warning { GOLD } else { DIM }, 320, y + 51, 295, msg);
-                if rows == 2 {
-                    let prev = w
-                        .previous_reset
-                        .as_ref()
-                        .map(|v| quota_percent(v.remaining_percent))
-                        .unwrap_or_else(|| "—".into());
-                    let forecast = pace
-                        .and_then(|p| p.projected_remaining_percent)
-                        .map(quota_percent)
-                        .unwrap_or_else(|| "—".into());
-                    c.tile(320, y + 66, 295, 24, 6, WHITE, 10);
-                    c.text(
-                        Small,
-                        TEXT,
-                        329,
-                        y + 78,
-                        135,
-                        format!("{}  {prev}", if zh { "上轮余" } else { "Prev" }),
+            c.bar(320, if compact { y + 12 } else { y + 14 }, 295, if compact { 5 } else { 6 }, rem, col);
+            let reset_y = if compact { y + 26 } else { y + 33 };
+            c.text(Small, DIM, 320, reset_y, 158, reset_local(w.resets_at));
+            c.text(Detail, TEXT, 478, reset_y, 137, fmt_reset_short(w.resets_at, now, zh));
+            let pace = w.pace.as_ref();
+            let msg = pace
+                .map(|p| if zh { &p.label_zh } else { &p.label_en })
+                .or(w.pace_hint.as_ref())
+                .cloned()
+                .unwrap_or_else(|| {
+                    format!("{} {}", if zh { "已用" } else { "Used" }, percent(w.used_percent))
+                });
+            let pace_ink = match pace.map(|p| p.status.as_str()) {
+                Some("exhausted" | "weekly_blocked") => ROSE,
+                Some("warning") => GOLD,
+                _ => DIM,
+            };
+            let warning = pace.is_some_and(|p| p.status != "safe");
+            c.text(Small, pace_ink, 320, if compact { y + 42 } else { y + 51 }, 295, msg);
+            if rows == 2 {
+                let prev = w
+                    .previous_reset
+                    .as_ref()
+                    .map(|v| quota_percent(v.remaining_percent))
+                    .unwrap_or_else(|| "—".into());
+                let forecast = pace
+                    .and_then(|p| p.projected_remaining_percent)
+                    .map(quota_percent)
+                    .unwrap_or_else(|| "—".into());
+                c.tile(320, y + 66, 295, 24, 6, WHITE, 10);
+                c.text(
+                    Small,
+                    TEXT,
+                    329,
+                    y + 78,
+                    135,
+                    format!("{}  {prev}", if zh { "上轮余" } else { "Prev" }),
+                );
+                c.text(
+                    Detail,
+                    if warning { pace_ink } else { TEXT },
+                    462,
+                    y + 78,
+                    144,
+                    format!("{}  {forecast}", if zh { "预计重置时余" } else { "Forecast" }),
+                );
+                if let Some(est) = &resolved {
+                    let has_cap = est.capacity_tokens.is_some() || est.capacity_usd.is_some();
+                    let warn_multi = est.multi_device_partial && !est.capacity_is_history;
+                    let pill_accent = if warn_multi {
+                        GOLD
+                    } else if has_cap {
+                        MINT
+                    } else {
+                        WHITE
+                    };
+                    c.tile(
+                        320,
+                        y + 94,
+                        295,
+                        24,
+                        6,
+                        pill_accent,
+                        if has_cap { 16 } else { 10 },
                     );
+                    let (left_txt, right_txt) = format_estimate_pill(est, zh);
+                    c.text(Small, if has_cap { WHITE } else { TEXT }, 329, y + 106, 138, left_txt);
                     c.text(
                         Detail,
-                        if warning { GOLD } else { TEXT },
-                        462,
-                        y + 78,
-                        144,
-                        format!("{}  {forecast}", if zh { "预计重置时余" } else { "Forecast" }),
-                    );
-                    if let Some(est) = &resolved {
-                        let has_cap = est.capacity_tokens.is_some() || est.capacity_usd.is_some();
-                        let warn_multi = est.multi_device_partial && !est.capacity_is_history;
-                        let pill_accent = if warn_multi {
+                        if warn_multi {
                             GOLD
                         } else if has_cap {
                             MINT
                         } else {
-                            WHITE
-                        };
-                        c.tile(
-                            320,
-                            y + 94,
-                            295,
-                            24,
-                            6,
-                            pill_accent,
-                            if has_cap { 16 } else { 10 },
-                        );
-                        let (left_txt, right_txt) = format_estimate_pill(est, zh);
-                        c.text(Small, if has_cap { WHITE } else { TEXT }, 329, y + 106, 138, left_txt);
-                        c.text(
-                            Detail,
-                            if warn_multi {
-                                GOLD
-                            } else if has_cap {
-                                MINT
-                            } else {
-                                DIM
-                            },
-                            466,
-                            y + 106,
-                            140,
-                            right_txt,
-                        );
-                    }
+                            DIM
+                        },
+                        466,
+                        y + 106,
+                        140,
+                        right_txt,
+                    );
                 }
             }
         }
@@ -1886,6 +1895,39 @@ fn elapsed(value: &Value, now: f64) -> String {
 fn speed(v: Option<f64>) -> String {
     v.map(|n| format!("{}/s", fmt_bytes_short(n))).unwrap_or_else(|| "—".into())
 }
+fn compact_pace_summary(pace: &PaceInfo, zh: bool) -> (String, u32) {
+    match pace.status.as_str() {
+        "weekly_blocked" => (if zh { "周限受阻".into() } else { "Weekly cap".into() }, ROSE),
+        "exhausted" => (if zh { "已耗尽".into() } else { "Depleted".into() }, ROSE),
+        "warning" => {
+            let text = pace
+                .hours_to_empty
+                .map(|hrs| {
+                    if hrs < 1.0 {
+                        let m = (hrs * 60.0).max(1.0);
+                        if zh { format!("约 {m:.0}m 耗尽") } else { format!("~{m:.0}m to empty") }
+                    } else if hrs < 48.0 {
+                        if zh { format!("约 {hrs:.1}h 耗尽") } else { format!("~{hrs:.1}h to empty") }
+                    } else {
+                        let d = hrs / 24.0;
+                        if zh { format!("约 {d:.1}d 耗尽") } else { format!("~{d:.1}d to empty") }
+                    }
+                })
+                .unwrap_or_else(|| if zh { pace.label_zh.clone() } else { pace.label_en.clone() });
+            (text, GOLD)
+        }
+        _ => {
+            let text = pace
+                .projected_remaining_percent
+                .map(|rem| {
+                    if zh { format!("重置时余 {rem:.0}%") } else { format!("~{rem:.0}% at reset") }
+                })
+                .unwrap_or_else(|| if zh { pace.label_zh.clone() } else { pace.label_en.clone() });
+            (text, TEXT)
+        }
+    }
+}
+
 fn quota_ink(v: Option<f64>, accent: u32) -> u32 {
     match v {
         None => DIM,

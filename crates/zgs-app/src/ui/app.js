@@ -1372,6 +1372,22 @@
       }
       return '';
     };
+    const windowGroupKey = (label) => {
+      const trimmed = String(label || '').trim();
+      const dotIdx = trimmed.indexOf('·');
+      if (dotIdx > 0 && trimmed.slice(dotIdx + 1).trim()) {
+        return trimmed.slice(0, dotIdx).trim().toLowerCase();
+      }
+      const low = trimmed.toLowerCase();
+      if (!low || ['5h', '7d', '1w', '1d', '24h', '30d'].includes(low)) return null;
+      return low;
+    };
+    const sameWeeklyGroup = (shortLabel, weeklyLabel) => {
+      const sg = windowGroupKey(shortLabel);
+      const wg = windowGroupKey(weeklyLabel);
+      if (sg == null) return wg == null;
+      return wg == null || sg === wg;
+    };
     const scrollEl = $('q-scroll');
     const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
     const grid = $('q-grid');
@@ -1392,7 +1408,6 @@
             const shownWins = filterCardWindows(c);
             const shownLabels = new Set(shownWins.map(w => w.label));
             const allWindows = [...shownWins, ...(c.windows || []).filter(w => !shownLabels.has(w.label))];
-            const weeklyReset = allWindows.filter(w => !w.unlimited && w.durationSeconds >= 432000 && w.usedPercent >= 99.5 && Date.parse(w.resetsAt) > Date.now()).map(w => w.resetsAt).sort().at(-1);
             const otherLow = c.provider === 'antigravity'
               ? (c.windows || []).find(w => !shownLabels.has(w.label) && !w.unlimited && w.usedPercent != null && (100 - w.usedPercent) <= 20)
               : null;
@@ -1423,6 +1438,12 @@
                 const paceObj = w.pace;
                 const paceTxt = paceObj ? (zh() ? paceObj.labelZh : paceObj.labelEn) : (w.paceHint || '');
                 const paceCls = paceObj ? ((paceObj.status === 'exhausted' || paceObj.status === 'weekly_blocked') ? 'danger' : paceObj.status === 'warning' ? 'amber' : 'muted') : 'muted';
+                const weeklyReset = allWindows
+                  .filter(sw => sw.label !== w.label && !sw.unlimited
+                    && (sw.durationSeconds >= 432000 || /7d|1w/i.test(sw.label || ''))
+                    && sameWeeklyGroup(w.label, sw.label)
+                    && sw.usedPercent >= 99.5 && Date.parse(sw.resetsAt) > Date.now())
+                  .map(sw => sw.resetsAt).sort().at(-1);
                 return `<div class="q-win">
                   <div class="card-head text-body tnum">
                     <span class="trunc">${esc(w.label)}</span>
