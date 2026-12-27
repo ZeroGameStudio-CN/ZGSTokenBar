@@ -441,6 +441,8 @@ pub struct UnifiedConversationScanner {
     agy_learned_model_names: HashSet<String>,
     /// Count of `known_step_models` already queried from each donor conversation's SQLite DB.
     agy_db_learned_counts: HashMap<String, usize>,
+    /// Overflow AGY conversation IDs (beyond the 24 active window) already inspected on cold-start misses.
+    agy_overflow_donor_checked: HashSet<String>,
     last_recorded_response_at: Option<DateTime<Utc>>,
     pub total_scanned_bytes: u64,
 }
@@ -467,6 +469,7 @@ impl UnifiedConversationScanner {
             agy_enum_models: HashMap::new(),
             agy_learned_model_names: HashSet::new(),
             agy_db_learned_counts: HashMap::new(),
+            agy_overflow_donor_checked: HashSet::new(),
             last_recorded_response_at: None,
             total_scanned_bytes: 0,
         }
@@ -814,6 +817,12 @@ impl UnifiedConversationScanner {
             }
         }
         candidates.sort_by(|a, b| b.2.cmp(&a.2));
+        let overflow_candidates: Vec<(String, PathBuf)> = candidates
+            .iter()
+            .skip(MAX_SESSIONS_PER_PROVIDER)
+            .take(16)
+            .map(|(cid, p, _)| (cid.clone(), p.clone()))
+            .collect();
         candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
 
         let keep: HashSet<PathBuf> = candidates.iter().map(|(_, p, _)| p.clone()).collect();
@@ -857,7 +866,7 @@ impl UnifiedConversationScanner {
                 }
             }
             if !missing_enums.is_empty() {
-                self.learn_agy_model_enums(&convs_dir, &missing_enums);
+                self.learn_agy_model_enums(&convs_dir, &missing_enums, &overflow_candidates);
                 for path in &unresolved_paths {
                     if let Some(state) = self.agy.get_mut(path)
                         && let Some(enum_id) = state.provisional_model_enum
@@ -883,9 +892,16 @@ impl UnifiedConversationScanner {
         }
     }
 
-    fn learn_agy_model_enums(&mut self, convs_dir: &Path, target_enums: &[u64]) {
+    fn learn_agy_model_enums(
+        &mut self,
+        convs_dir: &Path,
+        target_enums: &[u64],
+        overflow_candidates: &[(String, PathBuf)],
+    ) {
         const MAX_DONOR_DB_OPENS: usize = 16;
-        let mut donors: Vec<(bool, Option<DateTime<Utc>>, String, Vec<(i64, String)>)> = self
+        const MAX_OVERFLOW_DONOR_OPENS: usize = 8;
+
+        let mut donors: Vec<(Option<DateTime<Utc>>, String, Vec<(i64, String)>)> = self
             .agy
             .values()
             .filter_map(|st| {
@@ -896,29 +912,80 @@ impl UnifiedConversationScanner {
                 if st.known_step_models.len() <= learned_cnt {
                     return None;
                 }
-                let has_unseen_model = st
-                    .known_step_models
-                    .iter()
-                    .any(|(_, m)| !self.agy_learned_model_names.contains(m));
-                Some((has_unseen_model, st.latest_observed_at(), st.conv_id.clone(), st.known_step_models.clone()))
+                Some((st.latest_observed_at(), st.conv_id.clone(), st.known_step_models.clone()))
             })
             .collect();
-        // Prioritize donors carrying models we have not mapped yet, then most recently active.
-        donors.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        donors.sort_by(|a, b| b.0.cmp(&a.0));
 
-        for (_, _, conv_id, step_models) in donors.into_iter().take(MAX_DONOR_DB_OPENS) {
-            let db_path = convs_dir.join(format!("{conv_id}.db"));
-            let indices: Vec<i64> = step_models.iter().map(|(idx, _)| *idx).collect();
-            let resolved = crate::agy_db::read_step_model_enums(&db_path, &indices);
-            for (idx, enum_id) in resolved {
-                if let Some((_, model_name)) = step_models.iter().find(|(s, _)| *s == idx) {
-                    self.agy_enum_models.insert(enum_id, model_name.clone());
-                    self.agy_learned_model_names.insert(model_name.clone());
-                }
+        let mut opens = 0usize;
+        let mut deferred: Vec<(String, Vec<(i64, String)>)> = Vec::new();
+        let all_mapped = |map: &HashMap<u64, String>| target_enums.iter().all(|id| map.contains_key(id));
+
+        // Pass 1: dynamically skip donors whose models are already represented in `agy_learned_model_names`
+        // so cold-start bursts of one model do not burn all 16 opens before reaching another model's donor.
+        for (_, conv_id, step_models) in donors {
+            if opens >= MAX_DONOR_DB_OPENS || all_mapped(&self.agy_enum_models) {
+                return;
             }
+            let has_unseen = step_models.iter().any(|(_, m)| !self.agy_learned_model_names.contains(m));
+            if !has_unseen {
+                deferred.push((conv_id, step_models));
+                continue;
+            }
+            self.learn_agy_donor_db(convs_dir, &conv_id, &step_models);
             self.agy_db_learned_counts.insert(conv_id, step_models.len());
-            if target_enums.iter().all(|id| self.agy_enum_models.contains_key(id)) {
-                break;
+            opens += 1;
+        }
+
+        // Pass 2: if a target enum is still unmapped (e.g., alternate enum for an already-seen model name),
+        // fall back to deferred in-window donors.
+        for (conv_id, step_models) in deferred {
+            if opens >= MAX_DONOR_DB_OPENS || all_mapped(&self.agy_enum_models) {
+                return;
+            }
+            self.learn_agy_donor_db(convs_dir, &conv_id, &step_models);
+            self.agy_db_learned_counts.insert(conv_id, step_models.len());
+            opens += 1;
+        }
+
+        // Pass 3: cold-start burst fallback — if all 24 active slots are fresh `USER_INPUT`-only sessions,
+        // inspect up to 8 settled transcripts just beyond the 24-session cap without adding them to `self.agy`.
+        if all_mapped(&self.agy_enum_models) || opens >= MAX_DONOR_DB_OPENS {
+            return;
+        }
+        let mut overflow_opens = 0usize;
+        for (conv_id, transcript_path) in overflow_candidates {
+            if opens >= MAX_DONOR_DB_OPENS
+                || overflow_opens >= MAX_OVERFLOW_DONOR_OPENS
+                || all_mapped(&self.agy_enum_models)
+            {
+                return;
+            }
+            if self.agy_overflow_donor_checked.contains(conv_id) {
+                continue;
+            }
+            if self.agy_overflow_donor_checked.len() >= 512 {
+                self.agy_overflow_donor_checked.clear();
+            }
+            self.agy_overflow_donor_checked.insert(conv_id.clone());
+            let step_models = extract_agy_transcript_step_models(transcript_path);
+            if step_models.is_empty() {
+                continue;
+            }
+            self.learn_agy_donor_db(convs_dir, conv_id, &step_models);
+            opens += 1;
+            overflow_opens += 1;
+        }
+    }
+
+    fn learn_agy_donor_db(&mut self, convs_dir: &Path, conv_id: &str, step_models: &[(i64, String)]) {
+        let db_path = convs_dir.join(format!("{conv_id}.db"));
+        let indices: Vec<i64> = step_models.iter().map(|(idx, _)| *idx).collect();
+        let resolved = crate::agy_db::read_step_model_enums(&db_path, &indices);
+        for (idx, enum_id) in resolved {
+            if let Some((_, model_name)) = step_models.iter().find(|(s, _)| *s == idx) {
+                self.agy_enum_models.insert(enum_id, model_name.clone());
+                self.agy_learned_model_names.insert(model_name.clone());
             }
         }
     }
@@ -1920,6 +1987,65 @@ enum AgyStepOutcome {
     Rejected,
 }
 
+fn is_only_finish_tool(root: &Value) -> bool {
+    root.get("tool_calls")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            !arr.is_empty()
+                && arr.iter().all(|tc| tc.get("name").and_then(|n| n.as_str()) == Some("finish"))
+        })
+}
+
+/// Read up to 4 distinct `(step_index, model)` pairs from the tail of an overflow AGY transcript
+/// without retaining it in `UnifiedConversationScanner::agy`.
+fn extract_agy_transcript_step_models(path: &Path) -> Vec<(i64, String)> {
+    const MAX_TAIL_READ: u64 = 256 * 1024;
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let start = len.saturating_sub(MAX_TAIL_READ);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let mut out: Vec<(i64, String)> = Vec::new();
+    let mut lines = buf.split(|&b| b == b'\n');
+    if start > 0 {
+        // Discard partial first line when seeking into the middle of a large file.
+        let _ = lines.next();
+    }
+    for raw in lines {
+        let line = strip_utf8_bom(raw);
+        if !contains_bytes(line, b"\"PLANNER_RESPONSE\"") || !contains_bytes(line, b"\"model\"") {
+            continue;
+        }
+        let Ok(root) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if root.get("type").and_then(|v| v.as_str()) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let Some(sidx) = json_i64(&root, "step_index").filter(|&i| i >= 0) else {
+            continue;
+        };
+        let Some(model) = non_empty_str(&root, "model") else {
+            continue;
+        };
+        if let Some(slot) = out.iter_mut().find(|(_, m)| m == model) {
+            slot.0 = sidx;
+        } else if out.len() < 4 {
+            out.push((sidx, model.to_owned()));
+        }
+    }
+    out
+}
+
 struct AgyFileState {
     conv_id: String,
     cursor: JsonlCursor,
@@ -1935,6 +2061,9 @@ struct AgyFileState {
     /// Distinct `(step_index, model)` pairs observed in `PLANNER_RESPONSE` lines, used to teach
     /// `enum_id -> model` mappings dynamically without hardcoding.
     known_step_models: Vec<(i64, String)>,
+    /// True when the latest `PLANNER_RESPONSE` invoked only the terminal `finish` tool, so its
+    /// immediately following `GENERIC:DONE` step closes the turn instead of re-entering `generating`.
+    pending_terminal_tool: bool,
     turn_id: String,
     user_step: Option<i64>,
     has_user_input: bool,
@@ -1972,6 +2101,7 @@ impl AgyFileState {
             provisional_probe_stamp: None,
             provisional_probe_at: None,
             known_step_models: Vec::new(),
+            pending_terminal_tool: false,
             turn_id: "turn-0".into(),
             user_step: None,
             has_user_input: false,
@@ -2262,6 +2392,7 @@ impl AgyFileState {
         if ev_type == "USER_INPUT" {
             self.user_step = step_index;
             self.has_user_input = true;
+            self.pending_terminal_tool = false;
             self.turn_id = format!("turn-{step}");
             self.turn_start = created;
             self.last_resolved_end = created;
@@ -2298,6 +2429,11 @@ impl AgyFileState {
             let has_tools = root.get("tool_calls").is_some_and(|v| {
                 v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|o| !o.is_empty())
             });
+            if has_tools {
+                self.pending_terminal_tool = is_only_finish_tool(&root);
+            } else if !same_step {
+                self.pending_terminal_tool = false;
+            }
             let done = status.as_deref().is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("DONE"));
             let cold_gap = ((output as f64) / 10.0).clamp(60.0, 600.0) as i64;
             let mut tools = has_tools;
@@ -2343,6 +2479,10 @@ impl AgyFileState {
                     self.phase_started_at = created;
                 }
                 self.phase = "tools".into();
+            } else if self.pending_terminal_tool {
+                self.pending_terminal_tool = false;
+                self.phase = "completed".into();
+                self.phase_started_at = None;
             } else if self.phase != "completed" && self.phase != "idle" {
                 self.phase = "generating".into();
                 if let Some(ts) = created {

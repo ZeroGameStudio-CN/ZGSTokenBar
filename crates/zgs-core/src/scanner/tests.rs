@@ -2128,3 +2128,158 @@ fn agy_early_model_resolves_from_conversation_db_and_falls_back_to_pending() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn agy_donor_dedup_reaches_older_model_on_first_pass_and_handles_24_burst_overflow() {
+    use crate::agy_db::test_helpers::{create_agy_test_db, step_meta_with_enum};
+    use std::time::{Duration as StdDuration, SystemTime};
+
+    let tmp = std::env::temp_dir().join(format!("zgs-agy-dedup-{}", uuid::Uuid::new_v4().simple()));
+    let paths = isolated_paths(&tmp);
+    let convs_dir = paths.agy_dir.join("conversations");
+    fs::create_dir_all(&convs_dir).unwrap();
+
+    let now = Utc::now();
+    let base_sys = SystemTime::now();
+    let write_with_mtime = |cid: &str, body: &str, age_secs: u64| {
+        let dir = paths.agy_dir.join("brain").join(cid).join(".system_generated").join("logs");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        fs::write(&file, body).unwrap();
+        let mt = base_sys - StdDuration::from_secs(age_secs);
+        let _ = fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(mt);
+    };
+
+    let neon_meta = step_meta_with_enum(1535);
+    let carbon_meta = step_meta_with_enum(1427);
+
+    // 1. 18 newer Neon donors + 1 older Carbon donor (#19) + 1 fresh Carbon USER_INPUT session:
+    // Pass 1 MUST skip duplicate Neon donors after learning Neon once and resolve Carbon on the FIRST refresh!
+    for i in 0..18 {
+        let cid = format!("donor-neon-{i:02}");
+        let ts = (now - Duration::seconds(20 + i as i64)).to_rfc3339();
+        write_with_mtime(
+            &cid,
+            &format!(
+                "{}\n{}\n",
+                json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts}),
+                json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts, "model": "gemini-4-neon-xhigh", "output_tokens": 50, "tool_calls": []}),
+            ),
+            20 + i as u64,
+        );
+        assert!(create_agy_test_db(&convs_dir.join(format!("{cid}.db")), true, &[(1, 15, &neon_meta)], None));
+    }
+    let ts_old = (now - Duration::seconds(90)).to_rfc3339();
+    write_with_mtime(
+        "donor-carbon-older",
+        &format!(
+            "{}\n{}\n",
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts_old}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts_old, "model": "gemini-4-carbon-high", "output_tokens": 50, "tool_calls": []}),
+        ),
+        90,
+    );
+    assert!(create_agy_test_db(&convs_dir.join("donor-carbon-older.db"), true, &[(1, 15, &carbon_meta)], None));
+
+    let ts_fresh = (now - Duration::seconds(3)).to_rfc3339();
+    write_with_mtime(
+        "fresh-carbon",
+        &format!("{}\n", json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts_fresh})),
+        3,
+    );
+    assert!(create_agy_test_db(&convs_dir.join("fresh-carbon.db"), true, &[(1, 15, &carbon_meta)], None));
+
+    let mut scanner = UnifiedConversationScanner::new();
+    let snap = scanner.refresh(&paths, now);
+    assert_eq!(snap.live_rate.active_models.len(), 1);
+    assert_eq!(snap.live_rate.active_models[0].label, "Carbon");
+    assert_eq!(snap.live_rate.active_models[0].count, 1);
+    assert!(!snap.live_rate.active_models[0].pending);
+    // Verify donor dedup skipped the other 17 Neon DBs (only 1 Neon + 1 Carbon donor opened!)
+    assert_eq!(scanner.agy_db_learned_counts.len(), 2);
+
+    // 2. Cold-start 24-burst overflow fallback: 24 fresh USER_INPUT sessions fill MAX_SESSIONS_PER_PROVIDER,
+    // while the settled donor sits at position #25. Pass 3 MUST resolve all 24 into Neon on tick 1!
+    let tmp2 = std::env::temp_dir().join(format!("zgs-agy-burst-{}", uuid::Uuid::new_v4().simple()));
+    let paths2 = isolated_paths(&tmp2);
+    let convs2 = paths2.agy_dir.join("conversations");
+    fs::create_dir_all(&convs2).unwrap();
+    let write2 = |cid: &str, body: &str, age_secs: u64| {
+        let dir = paths2.agy_dir.join("brain").join(cid).join(".system_generated").join("logs");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("transcript.jsonl");
+        fs::write(&file, body).unwrap();
+        let mt = base_sys - StdDuration::from_secs(age_secs);
+        let _ = fs::OpenOptions::new().write(true).open(&file).unwrap().set_modified(mt);
+    };
+    for i in 0..MAX_SESSIONS_PER_PROVIDER {
+        let cid = format!("burst-{i:02}");
+        write2(
+            &cid,
+            &format!("{}\n", json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts_fresh})),
+            2 + i as u64,
+        );
+        assert!(create_agy_test_db(&convs2.join(format!("{cid}.db")), true, &[(1, 15, &neon_meta)], None));
+    }
+    write2(
+        "overflow-donor-25",
+        &format!(
+            "{}\n{}\n",
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts_old}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts_old, "model": "gemini-4-neon-xhigh", "output_tokens": 80, "tool_calls": []}),
+        ),
+        120,
+    );
+    assert!(create_agy_test_db(&convs2.join("overflow-donor-25.db"), true, &[(1, 15, &neon_meta)], None));
+
+    let mut scanner2 = UnifiedConversationScanner::new();
+    let snap_burst = scanner2.refresh(&paths2, now);
+    assert_eq!(snap_burst.live_rate.generating_count, MAX_SESSIONS_PER_PROVIDER);
+    assert_eq!(snap_burst.live_rate.active_models.len(), 1);
+    assert_eq!(snap_burst.live_rate.active_models[0].label, "Neon");
+    assert_eq!(snap_burst.live_rate.active_models[0].count, MAX_SESSIONS_PER_PROVIDER);
+    assert!(!snap_burst.live_rate.active_models[0].pending);
+
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn agy_finish_terminal_tool_completes_turn_without_phantom_generating() {
+    let now = Utc::now();
+    let mut st = AgyFileState::new("agy-finish-worker".into());
+
+    // Turn 1: USER_INPUT -> PLANNER_RESPONSE(finish, 150 tok) -> GENERIC:DONE => completed, 0 generating!
+    let t0 = now - Duration::seconds(12);
+    let t1 = now - Duration::seconds(10);
+    let t2 = now - Duration::seconds(7);
+    for ev in [
+        json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": t0.to_rfc3339(), "content": "shard 1"}),
+        json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t1.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 150, "tool_calls": [{"name": "finish", "args": {"result": "{}"}}]}),
+        json!({"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": t2.to_rfc3339()}),
+    ] {
+        st.process_line(ev.to_string().as_bytes(), t2, now, true);
+    }
+    assert_eq!(st.phase, "completed");
+    assert!(st.to_live_session(now).is_none(), "finished subagent must not inflate generating/in-flight");
+    let turn1 = st.to_turn(now).unwrap();
+    assert!(turn1.completed);
+    let rate1 = compute_live_rate(&st.samples, &[], now);
+    assert!((rate1.measured_tok_s - 5.0).abs() < 0.05, "completed finish turn still records confirmed 150/30 tok/s");
+    assert_eq!(rate1.generating_count, 0);
+    assert!(rate1.active_models.is_empty());
+
+    // Turn 2: subsequent USER_INPUT resumes normally, and non-finish tool (run_command) still returns to generating!
+    let t3 = now - Duration::seconds(5);
+    let t4 = now - Duration::seconds(4);
+    let t5 = now - Duration::seconds(2);
+    for ev in [
+        json!({"step_index": 3, "type": "USER_INPUT", "status": "DONE", "created_at": t3.to_rfc3339(), "content": "shard 2"}),
+        json!({"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t4.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 30, "tool_calls": [{"name": "run_command"}]}),
+        json!({"step_index": 5, "type": "GENERIC", "status": "DONE", "created_at": t5.to_rfc3339()}),
+    ] {
+        st.process_line(ev.to_string().as_bytes(), t5, now, true);
+    }
+    assert_eq!(st.phase, "generating");
+    assert!(st.to_live_session(now).is_some());
+}

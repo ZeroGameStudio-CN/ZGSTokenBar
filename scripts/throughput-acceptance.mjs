@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { utimesSync, appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { utimesSync, appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as wait } from 'node:timers/promises';
 
 const [cliPath, output] = process.argv.slice(2);
@@ -96,7 +97,7 @@ try {
   assert.deepEqual(settled.activeModels, []);
 
   // Verify AGY first-turn unknown model reports `pending: true` ("Pending", never "AGY"),
-  // then transitions cleanly to "Neon" once PLANNER_RESPONSE records the model.
+  // then transitions cleanly to "Neon" once PLANNER_RESPONSE records the model, and `finish` closes the turn.
   const agyLogs = join(env.ANTIGRAVITY_DATA_DIR, 'brain', 'agy-pending-fixture', '.system_generated', 'logs');
   mkdirSync(agyLogs, { recursive: true });
   const agyTranscript = join(agyLogs, 'transcript.jsonl');
@@ -118,10 +119,54 @@ try {
   ]);
   appendFileSync(agyTranscript, JSON.stringify({
     step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE',
-    created_at: new Date().toISOString(), model: 'gemini-4-neon-xhigh', output_tokens: 0, tool_calls: [],
+    created_at: new Date().toISOString(), model: 'gemini-4-neon-xhigh', output_tokens: 0,
+    tool_calls: [{ name: 'finish', args: { result: '{}' } }],
+  }) + '\n' + JSON.stringify({
+    step_index: 2, type: 'GENERIC', status: 'DONE',
+    created_at: new Date().toISOString(),
   }) + '\n');
-  const agyDone = await until(r => r.generatingSessionCount === 0);
+  const agyDone = await until(r => r.generatingSessionCount === 0 && r.toolsSessionCount === 0);
   assert.deepEqual(agyDone.activeModels, []);
+
+  // Verify packaged binary resolves early AGY model via winsqlite3.dll from `conversations/<cid>.db`
+  // before any PLANNER_RESPONSE exists, without leaving `-wal`/`-shm` sidecars on closed donor DBs.
+  const agyConvsDir = join(env.ANTIGRAVITY_DATA_DIR, 'conversations');
+  mkdirSync(agyConvsDir, { recursive: true });
+  const stepMeta1535 = Buffer.from([0x58, 0xff, 0x0b]); // protobuf field 11 varint = 1535
+  const writeAgyDb = (name) => {
+    const dbPath = join(agyConvsDir, `${name}.db`);
+    const db = new DatabaseSync(dbPath);
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0, metadata BLOB);');
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 15, 8, ?)').run(stepMeta1535);
+    db.close();
+    return dbPath;
+  };
+  const donorDbPath = writeAgyDb('agy-db-donor');
+  const earlyDbPath = writeAgyDb('agy-db-early');
+  const donorLogs = join(env.ANTIGRAVITY_DATA_DIR, 'brain', 'agy-db-donor', '.system_generated', 'logs');
+  const earlyLogs = join(env.ANTIGRAVITY_DATA_DIR, 'brain', 'agy-db-early', '.system_generated', 'logs');
+  mkdirSync(donorLogs, { recursive: true });
+  mkdirSync(earlyLogs, { recursive: true });
+  const donorTranscript = join(donorLogs, 'transcript.jsonl');
+  const earlyTranscript = join(earlyLogs, 'transcript.jsonl');
+  const donorTs = new Date(Date.now() - 40000).toISOString();
+  writeFileSync(donorTranscript,
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: donorTs, content: 'donor' }) + '\n' +
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: donorTs, model: 'gemini-4-neon-xhigh', output_tokens: 0, tool_calls: [] }) + '\n');
+  writeFileSync(earlyTranscript,
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: new Date().toISOString(), content: 'early' }) + '\n');
+  const earlyResolved = await until(r => r.activeModels?.some(m => m.label === 'Neon' && m.count === 1));
+  assert.deepEqual(earlyResolved.activeModels, [
+    { label: 'Neon', providerId: 'agy', count: 1, generating: 1, tools: 0 },
+  ]);
+  assert.equal(existsSync(`${donorDbPath}-wal`), false, 'closed donor DB must not gain stray -wal');
+  assert.equal(existsSync(`${donorDbPath}-shm`), false, 'closed donor DB must not gain stray -shm');
+  assert.equal(existsSync(`${earlyDbPath}-wal`), false, 'closed early DB must not gain stray -wal');
+  assert.equal(existsSync(`${earlyDbPath}-shm`), false, 'closed early DB must not gain stray -shm');
+  writeFileSync(earlyTranscript, '\n');
+  writeFileSync(donorTranscript, '\n');
+  const afterEarlyClear = await until(r => r.generatingSessionCount === 0);
+  assert.deepEqual(afterEarlyClear.activeModels, []);
   const preview = (...args) => {
     const command = call(['mini', 'preview', ...args]);
     assert(command.ok, JSON.stringify(command.error));

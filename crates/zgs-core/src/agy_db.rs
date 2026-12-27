@@ -114,7 +114,8 @@ impl Drop for StmtGuard {
 }
 
 fn sqlite_file_uri(path: &Path, immutable: bool) -> Option<CString> {
-    let raw = path.to_str()?;
+    let abs = std::path::absolute(path).ok();
+    let raw = abs.as_deref().unwrap_or(path).to_str()?;
     let normalized = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
         format!("//{}", rest.replace('\\', "/"))
     } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
@@ -145,10 +146,15 @@ fn sqlite_file_uri(path: &Path, immutable: bool) -> Option<CString> {
     CString::new(encoded).ok()
 }
 
-fn has_non_empty_wal(db_path: &Path) -> bool {
+fn has_live_wal_sidecars(db_path: &Path) -> bool {
     let mut wal = db_path.as_os_str().to_os_string();
     wal.push("-wal");
-    std::fs::metadata(Path::new(&wal)).is_ok_and(|m| m.len() > 0)
+    if std::fs::metadata(Path::new(&wal)).is_ok_and(|m| m.len() > 0) {
+        return true;
+    }
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    Path::new(&shm).exists()
 }
 
 impl ReadonlyDb {
@@ -157,16 +163,13 @@ impl ReadonlyDb {
             return None;
         }
         let api = sqlite()?;
-        if let Some(db) = Self::open_with_mode(api, path, false) {
-            return Some(db);
-        }
-        // A cleanly closed WAL database without a `-shm` index cannot always be opened
-        // read-only unless `immutable=1` is set. Only use `immutable=1` when no live `-wal`
-        // exists so uncommitted WAL frames are never skipped.
-        if !has_non_empty_wal(path) {
-            return Self::open_with_mode(api, path, true);
-        }
-        None
+        // If no active WAL/SHM sidecar exists (cleanly closed WAL or non-WAL DB), open with
+        // `immutable=1` directly so SQLite never creates stray 0-byte `-wal` / 32 KiB `-shm`
+        // files in AGY's conversations directory (and works even in read-only directories).
+        // When a live `-wal` or `-shm` is present, open with plain `mode=ro` to see all
+        // committed WAL frames.
+        let immutable = !has_live_wal_sidecars(path);
+        Self::open_with_mode(api, path, immutable)
     }
 
     fn open_with_mode(api: &'static WinSqlite, path: &Path, immutable: bool) -> Option<Self> {
@@ -500,24 +503,27 @@ pub(crate) mod test_helpers {
         steps: &[(i64, i64, &[u8])],
         tmb: Option<&[u8]>,
     ) -> bool {
-        let Some(api) = sqlite() else {
-            return false;
-        };
+        create_agy_test_db_keep_open(path, wal_mode, false, steps, tmb).is_some()
+    }
+
+    pub(crate) struct LiveTestDb {
+        _inner: ReadonlyDb,
+    }
+
+    pub(crate) fn create_agy_test_db_keep_open(
+        path: &Path,
+        wal_mode: bool,
+        disable_autocheckpoint: bool,
+        steps: &[(i64, i64, &[u8])],
+        tmb: Option<&[u8]>,
+    ) -> Option<LiveTestDb> {
+        let api = sqlite()?;
         let (exec_fn, bind_i64, bind_blob) = unsafe {
-            let Ok(module) =
-                LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-            else {
-                return false;
-            };
-            let Some(e) = GetProcAddress(module, PCSTR(b"sqlite3_exec\0".as_ptr())) else {
-                return false;
-            };
-            let Some(bi) = GetProcAddress(module, PCSTR(b"sqlite3_bind_int64\0".as_ptr())) else {
-                return false;
-            };
-            let Some(bb) = GetProcAddress(module, PCSTR(b"sqlite3_bind_blob\0".as_ptr())) else {
-                return false;
-            };
+            let module =
+                LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let e = GetProcAddress(module, PCSTR(b"sqlite3_exec\0".as_ptr()))?;
+            let bi = GetProcAddress(module, PCSTR(b"sqlite3_bind_int64\0".as_ptr()))?;
+            let bb = GetProcAddress(module, PCSTR(b"sqlite3_bind_blob\0".as_ptr()))?;
             (
                 std::mem::transmute::<_, ExecFn>(e),
                 std::mem::transmute::<_, BindInt64Fn>(bi),
@@ -541,17 +547,25 @@ pub(crate) mod test_helpers {
                     (api.close_v2)(raw);
                 }
             }
-            return false;
+            return None;
         }
         let db = ReadonlyDb { api, raw };
 
-        let setup = if wal_mode {
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0, metadata BLOB);
-             CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);"
-        } else {
-            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0, metadata BLOB);
-             CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);"
+        let setup = match (wal_mode, disable_autocheckpoint) {
+            (true, true) => {
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0, metadata BLOB);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);"
+            }
+            (true, false) => {
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0, metadata BLOB);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);"
+            }
+            (false, _) => {
+                "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0, metadata BLOB);
+                 CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);"
+            }
         };
         let csetup = CString::new(setup).unwrap();
         let rc = unsafe {
@@ -586,8 +600,7 @@ pub(crate) mod test_helpers {
                 assert_ne!((api.step)(stmt.raw), SQLITE_ROW);
             }
         }
-        drop(db);
-        true
+        Some(LiveTestDb { _inner: db })
     }
 }
 
@@ -630,6 +643,22 @@ mod tests {
         // Latest planner step wins over earlier step and over tmb
         assert_eq!(read_conversation_model_enum(&db1), Some(1427));
         assert_eq!(read_step_model_enums(&db1, &[1, 5, 99, -1]), vec![(1, 1535), (5, 1427)]);
+        // Reading a cleanly closed WAL DB MUST NOT create stray `-wal` or `-shm` sidecar files!
+        assert!(!tmp.join("conv-1.db-wal").exists(), "closed WAL read must not create -wal");
+        assert!(!tmp.join("conv-1.db-shm").exists(), "closed WAL read must not create -shm");
+
+        // Live WAL DB with uncheckpointed rows (open writer handle) MUST still be readable!
+        let db_live = tmp.join("conv-live-wal.db");
+        let _writer = create_agy_test_db_keep_open(&db_live, true, true, &[(1, 15, &m1)], None)
+            .expect("create live WAL DB");
+        assert!(has_live_wal_sidecars(&db_live));
+        assert_eq!(read_conversation_model_enum(&db_live), Some(1535));
+        drop(_writer);
+
+        // Relative path URI is normalized to an absolute file:/// URI
+        let rel_uri = sqlite_file_uri(Path::new("relative\\sub#1.db"), true).unwrap();
+        let rel_str = rel_uri.to_str().unwrap();
+        assert!(rel_str.starts_with("file:///") && rel_str.contains("sub%231.db?mode=ro&immutable=1"));
 
         // When no step_type=15 row exists yet, falls back to trajectory_metadata_blob
         let db2 = tmp.join("conv-tmb-only.db");
