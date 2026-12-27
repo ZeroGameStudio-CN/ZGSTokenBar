@@ -1,5 +1,7 @@
 fn main() {
+    println!("cargo:rerun-if-changed=../../assets/app.manifest");
     let mut res = winresource::WindowsResource::new();
+    res.set_manifest_file("../../assets/app.manifest");
     res.set("ProductName", "ZGSTokenBar CLI");
     res.set("FileDescription", "Command-line control for ZGSTokenBar");
     res.set("CompanyName", "ZeroGameStudio");

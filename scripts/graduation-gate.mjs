@@ -302,7 +302,7 @@ async function runGate() {
     process.exit(1);
   }
 
-  const testFiles = readdirSync('scripts')
+  const testFiles = readdirSync(join(repoRoot, 'scripts'))
     .filter(file => file.endsWith('.test.mjs'))
     .sort()
     .map(file => `scripts/${file}`);
@@ -327,6 +327,7 @@ async function runGate() {
   const cliOutput = join(portableOutput, `ZGSTokenBar-v${productVersion}`);
   const retiredCommandsOutput = join(artifactsPath, 'retired-commands');
   let artifactsRemoved = false;
+  const activeChildren = new Set();
 
   function removeArtifacts() {
     if (artifactsRemoved) return;
@@ -337,6 +338,20 @@ async function runGate() {
       console.warn(`Could not remove temporary build artifacts: ${error.message}`);
     }
   }
+
+  let terminating = false;
+  function handleSignal(signal) {
+    if (terminating) return;
+    terminating = true;
+    for (const child of activeChildren) {
+      try { child.kill(); } catch {}
+    }
+    cacheLock?.release();
+    removeArtifacts();
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  }
+  process.once('SIGINT', () => handleSignal('SIGINT'));
+  process.once('SIGTERM', () => handleSignal('SIGTERM'));
 
   function formatDuration(ms) {
     const seconds = ms / 1000;
@@ -354,7 +369,11 @@ async function runGate() {
     }
 
     return new Promise((resolvePromise) => {
-      const child = spawn(command, args, { stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit' });
+      const child = spawn(command, args, {
+        cwd: repoRoot,
+        stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+      });
+      activeChildren.add(child);
       const chunks = [];
       if (buffered) {
         child.stdout.on('data', chunk => chunks.push({ stream: 'stdout', chunk }));
@@ -365,6 +384,7 @@ async function runGate() {
       const finish = (code, errorMessage = null) => {
         if (settled) return;
         settled = true;
+        activeChildren.delete(child);
         const elapsed = formatDuration(Date.now() - startedAt);
         if (buffered) {
           console.log(`\n> ${label} (${elapsed})`);

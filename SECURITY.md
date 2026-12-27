@@ -1,7 +1,7 @@
 # Security Policy
 
-Enabled ZGSTokenBar Providers read local Claude, Codex, and DeepSeek Harness credentials only to request their documented quota or read-only balance snapshots. The DeepSeek credential stays inside its isolated process Provider and is never returned to the desktop host. Report vulnerabilities through a private GitHub security advisory.
+Enabled built-in ZGSTokenBar providers read existing local CLI/editor credentials only to request their documented quota or read-only balance snapshots. Raw credentials are never returned over the local named-pipe API, CLI output, or UI snapshots. Report vulnerabilities through a private GitHub security advisory.
 
 Include the affected version, reproduction steps, relevant files or requests, and redacted logs. Never attach tokens, complete credential files, conversation contents, or personal paths.
 
-The supported security posture is: no telemetry, no cloud sync, no separate credential backup, atomic credential refresh, credential-bound balance caches, and disabled-provider network isolation.
+The supported security posture is: no telemetry, no cloud sync, DPAPI CurrentUser encryption for imported Codex account backups (`codex-imports.v1.dpapi`), locked atomic credential refresh, redirect-disabled and size-bounded HTTPS provider requests, current-user DACL named-pipe IPC with remote clients rejected, WebView2 strict CSP and external-drop/navigation blocking, and disabled-provider network isolation.

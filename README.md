@@ -11,7 +11,7 @@ ZGSTokenBar is an open-source, local-first Windows taskbar companion written in 
   - Separates per-session **Last-LLM decode speed** (excluding tool execution time via Codex `token_usage_record` and Grok `apiDurationMs`) from **30s window contribution** and **whole-turn average**.
   - The estimate stays at full confidence for 120 seconds of silence and fades to zero by 180 seconds. A 240-second history supports the 60-point chart.
 - **Local data** uses `%APPDATA%\ZGSTokenBar` (`settings.json` v2, `codex-token-usage-index.json` schema 9 with `historicalBaselineTokens`, `provider-token-ledger-v1.json` schema 2, `quota-cache.json`, `codex-imports.v1.dpapi`, `cockpit-accounts.json`, and `network-traffic-history.json`).
-- **Multi-provider quota & account sync**: Built-in Codex (OAuth, interactive bridge, DPAPI vault, Cockpit), Claude, Antigravity (local + Cockpit), Grok, and DeepSeek balance monitoring with tier filtering (`free`, `plus`, `pro`, `ultra`, `other`) and `previousReset` tracking.
+- **Multi-provider quota & account sync**: Built-in Codex (OAuth, interactive bridge, DPAPI vault, Cockpit), Claude, Antigravity (local + Cockpit), Grok, Cursor, GitHub Copilot, DeepSeek, OpenCode, xAI, and OpenRouter monitoring with tier filtering (`free`, `plus`, `pro`, `ultra`, `other`) and `previousReset` tracking.
 - **Router v5 Live Board**: Direct Core + Verify Router v5 client (`http://127.0.0.1:18761`) with online verification slots, queues, searchable terminal history, and raw JSON detail modal.
 - **Local Named Pipe IPC & native CLI**: Session-scoped named pipe (`\\.\pipe\ZGSTokenBar.v1.s<sid>`, remote clients rejected) and `ZGSTokenBar.Cli.exe` with `--json` readback.
 - **No telemetry or cloud sync.**
@@ -19,7 +19,7 @@ ZGSTokenBar is an open-source, local-first Windows taskbar companion written in 
 ## Requirements
 
 - Windows 10 or 11 (x64) with Microsoft Edge WebView2 Runtime (preinstalled on Windows 11).
-- Building from source: Rust stable (`rust-toolchain.toml`) and Node.js 24+ (lightweight task/verification runner, zero npm dependencies).
+- Building from source: Rust stable (`rust-toolchain.toml`), PowerShell 7 (`pwsh`), and Node.js 24+ (lightweight task/verification runner, zero npm dependencies).
 
 ## Build and verify
 
@@ -28,7 +28,7 @@ npm run verify
 npm run dist
 ```
 
-`npm run verify` runs the complete non-interactive graduation gate (static hygiene checks, Node contract tests, `cargo test --workspace`, portable packaging, CLI acceptance suites, and `git diff --check`). `npm run dist` creates the portable package, ZIP archive, and SHA-256 checksums under `release/`.
+`npm run verify` runs the complete non-interactive graduation gate (static hygiene checks, Node contract tests, `cargo test --workspace --locked`, portable packaging, 4 packaged CLI acceptance suites, and `git diff --check`). `npm run dist` creates the portable package, ZIP archive, and SHA-256 checksums under `release/`.
 
 ## CLI
 

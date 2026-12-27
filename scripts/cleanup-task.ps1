@@ -133,16 +133,22 @@ function Snapshot-Branch($Branch) {
 }
 
 function Write-Receipt {
-  $json = $report | ConvertTo-Json -Depth 12
   if ($receiptDirectory) {
-    $name = if ($Apply) { 'result.json' } else { 'preview.json' }
-    $destination = Join-Path $receiptDirectory $name
-    Assert-NoLinks $destination
-    $staging = Join-Path $receiptDirectory ('.receipt-' + [guid]::NewGuid().ToString('N') + '.tmp')
-    [IO.File]::WriteAllText($staging, $json, [Text.UTF8Encoding]::new($false))
-    [IO.File]::Move($staging, $destination, $true)
+    try {
+      $name = if ($Apply) { 'result.json' } else { 'preview.json' }
+      $destination = Join-Path $receiptDirectory $name
+      Assert-NoLinks $destination
+      $staging = Join-Path $receiptDirectory ('.receipt-' + [guid]::NewGuid().ToString('N') + '.tmp')
+      $jsonDisk = $report | ConvertTo-Json -Depth 12
+      [IO.File]::WriteAllText($staging, $jsonDisk, [Text.UTF8Encoding]::new($false))
+      [IO.File]::Move($staging, $destination, $true)
+    } catch {
+      $report.ok = $false
+      $report.errors += "Failed to write receipt: $($_.Exception.Message)"
+      if ($script:exitCode -eq 0) { $script:exitCode = 3 }
+    }
   }
-  Write-Output $json
+  Write-Output ($report | ConvertTo-Json -Depth 12)
 }
 
 try {

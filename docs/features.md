@@ -3,9 +3,8 @@
 - Docked or floating compact Mini with topology-aware placement.
 - Claude and Codex quota windows with reset time, health, caching, and pace estimates.
 - Separate, default-collapsed Grok and Antigravity cards have independent Settings switches. Antigravity reads its model quota through the signed-in local CLI; Grok reports unavailable when its local CLI cannot expose plan usage.
-- Bundled DeepSeek Harness balance Provider with local credential discovery, no duplicate API-key entry, and account-bound cached fallback.
-- Codex multi-account display ordered by plan and remaining quota.
-- Local Codex token and cache-hit summaries plus Today, Yesterday, and 30-day API-equivalent USD estimates without conversation-content retention.
+- Built-in providers (Codex, Claude, Antigravity, Grok, Cursor, GitHub Copilot, DeepSeek, OpenCode, xAI, OpenRouter) with individual module switches and no duplicate API-key entry.
+- Local Codex, Claude (including subagent rollouts), Antigravity, and Grok token/cache-hit summaries plus Today, 7d, 30d, and All-Time API-equivalent USD estimates without conversation-content retention.
 - Hover over a platform to filter the native session list. Move into the list to browse that platform. The tray usage page also offers model filtering, provider ordering, collapsible ledgers and a 30-day calendar breakdown.
 - Local Codex history export covers the latest retained turn per session, including archived rollouts. Date filters use the local start date. The monitor keeps its own smaller working set.
 - The quota view separates per-account Codex local-calendar-day usage attributed from local JSONL logs (`local-jsonl` with persistent authoritative `knownResets` across reset cards and multi-instance switches, falling back to provider-wide totals when unobserved or ambiguous), calibrates per-window 100% token and API-equivalent USD capacity via 21-day complete-cycle closed-bucket synchronous JSONL math (`>=5%` preliminary, `>=15%` + 3-segment check + multi-device coverage cross-check archived to `codex-quota-token-history.json` schema v1), and falls back to the outlier-proof median of the last 3 calibrated cycles.

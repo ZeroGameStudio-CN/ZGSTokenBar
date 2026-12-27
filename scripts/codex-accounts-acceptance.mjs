@@ -12,7 +12,11 @@ const cockpitAccounts = path.join(cockpit, 'codex_accounts');
 const source = path.join(fixture, 'accounts to import.json');
 const other = path.join(fixture, 'second.json');
 const env = { ...process.env, ZGSTOKENBAR_DATA_DIRECTORY: data, COCKPIT_TOOLS_DATA_DIR: cockpit };
-const help = spawnSync(cli, ['help', '--json'], { encoding: 'utf8', env, windowsHide: true });
+for (const key of ['CODEX_HOME', 'ANTIGRAVITY_DATA_DIR', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE']) {
+  env[key] = path.join(fixture, 'sandbox', key);
+  fs.mkdirSync(env[key], { recursive: true });
+}
+const help = spawnSync(cli, ['help', '--json'], { encoding: 'utf8', env, windowsHide: true, timeout: 15000 });
 assert.ifError(help.error);
 assert.equal(help.status, 0);
 const commands = JSON.parse(help.stdout).result.commands;

@@ -45,7 +45,7 @@ jobs:
             throw "Tag $env:GITHUB_REF_NAME does not match product version v$version."
           }
       - run: npm run verify -- --mode=tests
-      - name: Prepare signing certificate
+      - name: Build and sign portable release
         shell: pwsh
         env:
           SIGNING_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 }}
@@ -55,12 +55,19 @@ jobs:
               [string]::IsNullOrWhiteSpace($env:SIGNING_CERTIFICATE_PASSWORD)) {
             throw 'Public releases require both Windows signing certificate secrets.'
           }
-          $certificate = Join-Path $env:RUNNER_TEMP 'zgstokenbar-signing.pfx'
-          [IO.File]::WriteAllBytes($certificate, [Convert]::FromBase64String($env:SIGNING_CERTIFICATE_BASE64))
-          "WIN_CSC_LINK=$certificate" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "WIN_CSC_KEY_PASSWORD=$env:SIGNING_CERTIFICATE_PASSWORD" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          'ZTB_REQUIRE_SIGNATURE=1' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - run: npm run dist
+          $certificate = Join-Path $env:RUNNER_TEMP "zgstokenbar-signing-$([Guid]::NewGuid().ToString('N')).pfx"
+          try {
+            [IO.File]::WriteAllBytes($certificate, [Convert]::FromBase64String($env:SIGNING_CERTIFICATE_BASE64))
+            $env:WIN_CSC_LINK = $certificate
+            $env:WIN_CSC_KEY_PASSWORD = $env:SIGNING_CERTIFICATE_PASSWORD
+            $env:ZTB_REQUIRE_SIGNATURE=1
+            npm run dist
+            if ($LASTEXITCODE -ne 0) { throw "npm run dist failed with exit code $LASTEXITCODE." }
+          } finally {
+            $env:WIN_CSC_LINK = $null
+            $env:WIN_CSC_KEY_PASSWORD = $null
+            if (Test-Path -LiteralPath $certificate) { Remove-Item -LiteralPath $certificate -Force }
+          }
       - name: Verify signed portable release
         shell: pwsh
         run: |
@@ -75,7 +82,7 @@ jobs:
           $acceptDir = Join-Path $env:RUNNER_TEMP "signed-acceptance-$([Guid]::NewGuid().ToString('N'))"
           try {
             $cli = Join-Path $packageDir 'ZGSTokenBar.Cli.exe'
-            foreach ($script in @('retired-commands-acceptance.mjs', 'codex-accounts-acceptance.mjs', 'config-prefs-acceptance.mjs')) {
+            foreach ($script in @('throughput-acceptance.mjs', 'retired-commands-acceptance.mjs', 'codex-accounts-acceptance.mjs', 'config-prefs-acceptance.mjs')) {
               & node "scripts/$script" $cli (Join-Path $acceptDir $script)
               if ($LASTEXITCODE -ne 0) { throw "Signed package acceptance failed ($script): $LASTEXITCODE" }
             }

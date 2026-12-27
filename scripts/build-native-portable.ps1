@@ -101,7 +101,7 @@ function Sign-And-Verify([string] $Path) {
 
   $signTool = Find-SignTool
   if (-not $signTool) { throw 'signtool.exe is required for native code signing.' }
-  & $signTool sign /fd SHA256 /td SHA256 /tr 'http://timestamp.digicert.com' /f $certificate /p $password $Path
+  & $signTool sign /fd SHA256 /td SHA256 /tr 'https://timestamp.digicert.com' /f $certificate /p $password $Path
   if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE." }
   & $signTool verify /pa /all /tw $Path
   if ($LASTEXITCODE -ne 0) { throw "signtool timestamp verification failed with exit code $LASTEXITCODE." }

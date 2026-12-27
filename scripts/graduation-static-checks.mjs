@@ -98,6 +98,8 @@ const activeFiles = [
   ...collectTextFiles('scripts'),
   ...collectTextFiles('docs'),
   ...collectTextFiles('.github'),
+  'assets/THIRD_PARTY_NOTICES.md',
+  'assets/app.manifest',
   'Cargo.toml',
   'rust-toolchain.toml',
   'package.json',
@@ -116,11 +118,19 @@ const forbiddenText = [
   ['C:\\', 'Users\\', '2025'].join(''),
   ['100.', '64.', '0.', '14'].join(''),
 ];
+const forbiddenPatterns = [
+  new RegExp(['c:', '(?:\\/|\\\\+)', 'users', '(?:\\/|\\\\+)', '2025'].join(''), 'i'),
+];
 for (const file of activeFiles) {
   const source = fs.readFileSync(file, 'utf8');
   for (const forbidden of forbiddenText) {
     if (source.toLowerCase().includes(forbidden.toLowerCase())) {
       fail(`public source contains private or legacy text in ${file}`);
+    }
+  }
+  for (const pattern of forbiddenPatterns) {
+    if (pattern.test(source)) {
+      fail(`public source contains private path pattern in ${file}`);
     }
   }
 }

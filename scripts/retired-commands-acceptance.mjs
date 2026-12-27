@@ -12,8 +12,29 @@ const configPath = path.join(profile, 'config.toml');
 const config = 'model = "synthetic-root"\n';
 fs.writeFileSync(configPath, config);
 
+const env = { ...process.env };
+for (const key of [
+  'ZGSTOKENBAR_DATA_DIRECTORY',
+  'COCKPIT_TOOLS_DATA_DIR',
+  'CODEX_HOME',
+  'ANTIGRAVITY_DATA_DIR',
+  'CLAUDE_CONFIG_DIR',
+  'GROK_HOME',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'USERPROFILE',
+]) {
+  env[key] = path.join(fixtureRoot, 'sandbox', key);
+  fs.mkdirSync(env[key], { recursive: true });
+}
+
 function invoke(args, status) {
-  const result = spawnSync(cliPath, ['--json', ...args], { encoding: 'utf8', windowsHide: true });
+  const result = spawnSync(cliPath, ['--json', ...args], {
+    encoding: 'utf8',
+    env,
+    windowsHide: true,
+    timeout: 15000,
+  });
   if (result.error) throw result.error;
   assert.equal(result.status, status, result.stdout + result.stderr);
   assert.equal(result.stderr, '');

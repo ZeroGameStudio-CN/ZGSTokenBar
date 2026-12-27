@@ -8,6 +8,10 @@ if (!cli || !fixture) throw new Error('Expected published CLI path and fixture r
 fs.mkdirSync(fixture, { recursive: true });
 const data = path.join(fixture, 'isolated-data');
 const env = { ...process.env, ZGSTOKENBAR_DATA_DIRECTORY: data };
+for (const key of ['COCKPIT_TOOLS_DATA_DIR', 'CODEX_HOME', 'ANTIGRAVITY_DATA_DIR', 'CLAUDE_CONFIG_DIR', 'GROK_HOME', 'APPDATA', 'LOCALAPPDATA', 'USERPROFILE']) {
+  env[key] = path.join(fixture, 'sandbox', key);
+  fs.mkdirSync(env[key], { recursive: true });
+}
 
 function invoke(args, expectedStatus = 0) {
   const result = spawnSync(cli, [...args, '--json'], {
@@ -76,6 +80,40 @@ const resetProvider = invoke(['--profile', 'headless', 'config', 'prefs', '--pro
 assert.equal(resetProvider.result.usageSelectedProvider, '');
 assert.deepEqual(resetProvider.result.usageBoardCollapsedLedgers, []);
 
+const extended = invoke([
+  '--profile', 'headless', 'config', 'prefs',
+  '--taskbar-docked', 'false',
+  '--taskbar-rings', 'false',
+  '--auto-refresh-claude', 'true',
+  '--max-rings', '9',
+  '--provider-ring-mode', 'codex:5h',
+  '--hide-dock-item', 'codex:test-card',
+]);
+assert.equal(extended.result.taskbarDocked, false);
+assert.equal(extended.result.useTaskbarRings, false);
+assert.equal(extended.result.autoRefreshClaudeOAuth, true);
+assert.equal(extended.result.glassDockMaxRings, 9);
+assert.equal(extended.result.dockRingProviderWindowModes.codex, '5h');
+assert.ok(extended.result.hiddenDockItems.includes('codex:test-card'));
+
+const cleared = invoke([
+  '--profile', 'headless', 'config', 'prefs',
+  '--provider-ring-mode', 'clear',
+  '--clear-hidden-items',
+]);
+assert.deepEqual(cleared.result.dockRingProviderWindowModes, {});
+assert.deepEqual(cleared.result.hiddenDockItems, []);
+
+const badRevMove = invoke(['--profile', 'headless', 'mini', 'move', 'rate', '--expected-ui-revision', 'not-a-num'], 2);
+assert.equal(badRevMove.error.code, 'invalid_arguments');
+const moved = invoke(['--profile', 'headless', 'mini', 'move', 'rate', 'accounts']);
+assert.equal(moved.result.changed, true);
+assert.equal(moved.result.dockBlockOrder[0], 'rate');
+const expOverflow = invoke(['--profile', 'headless', 'mini', 'overflow', 'expand']);
+assert.equal(expOverflow.result.overflowMode, 'inline-expanded');
+const badTimeout = invoke(['--timeout', '0', 'help'], 2);
+assert.equal(badTimeout.error.code, 'invalid_arguments');
+
 const modules = invoke(['--profile', 'headless', 'plugin', 'list']);
 assert.ok(Array.isArray(modules.result) && modules.result.some(m => m.id === 'zgstokenbar.monitor.router'));
 const enabledRouter = invoke(['--profile', 'headless', 'plugin', 'enable', 'zgstokenbar.monitor.router']);
@@ -90,7 +128,7 @@ const futurePayload = '{"schemaVersion":999,"locale":"zh-CN","usageBreakdownPeri
 fs.writeFileSync(futurePath, futurePayload);
 const futureRes = spawnSync(cli, ['--profile', 'headless', 'config', 'prefs', '--period', 'all', '--json'], {
   encoding: 'utf8',
-  env: { ...process.env, ZGSTOKENBAR_DATA_DIRECTORY: futureData },
+  env: { ...env, ZGSTOKENBAR_DATA_DIRECTORY: futureData },
   windowsHide: true,
   timeout: 15000,
 });
