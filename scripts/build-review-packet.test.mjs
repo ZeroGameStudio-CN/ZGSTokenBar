@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -63,25 +64,48 @@ test('extractDiffCoveredLines and renderDeduplicatedContext omit lines already s
   assert.match(slice.rendered, /6 \| line6/);
 });
 
-test('buildReviewPacket produces a bounded deduplicated packet from repo git history', () => {
-  const repoRoot = process.cwd();
-  const packet = buildReviewPacket(repoRoot, {
-    range: 'HEAD~1..HEAD',
-    staged: false,
-    maxBytes: 200_000,
-    unified: 3,
-    contexts: [{ filePath: 'Cargo.toml', start: 1, end: 10 }],
-    includeLog: true,
-    includeStat: true,
-  });
-  assert.ok(packet.bytes > 0);
-  assert.equal(packet.withinBudget, true);
-  assert.match(packet.content, /# Review Packet/);
-  assert.match(packet.content, /## Unified Diff/);
-  assert.match(packet.content, /### Cargo\.toml:1-10/);
-
+test('buildReviewPacket produces a bounded deduplicated packet from an isolated git repo', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ztb-review-pkt-'));
   try {
+    const repo = path.join(tempDir, 'repo');
+    fs.mkdirSync(repo, { recursive: true });
+    const env = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: path.join(tempDir, 'gitconfig'),
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    };
+    const git = (...args) => {
+      const res = spawnSync('git', args, { cwd: repo, env, encoding: 'utf8', windowsHide: true });
+      assert.ifError(res.error);
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+    };
+    git('init', '-b', 'main');
+    git('config', 'user.name', 'Packet Fixture');
+    git('config', 'user.email', 'packet@example.test');
+    fs.writeFileSync(path.join(repo, 'demo.txt'), 'a1\na2\na3\na4\na5\na6\n', 'utf8');
+    git('add', 'demo.txt');
+    git('commit', '-m', 'initial');
+    fs.writeFileSync(path.join(repo, 'demo.txt'), 'a1\na2\nchanged3\na4\na5\na6\n', 'utf8');
+    git('add', 'demo.txt');
+    git('commit', '-m', 'update line 3');
+
+    const packet = buildReviewPacket(repo, {
+      range: 'HEAD~1..HEAD',
+      staged: false,
+      maxBytes: 200_000,
+      unified: 1,
+      contexts: [{ filePath: 'demo.txt', start: 1, end: 6 }],
+      includeLog: true,
+      includeStat: true,
+    });
+    assert.ok(packet.bytes > 0);
+    assert.equal(packet.withinBudget, true);
+    assert.match(packet.content, /# Review Packet/);
+    assert.match(packet.content, /## Unified Diff/);
+    assert.match(packet.content, /### demo\.txt:1-6/);
+    assert.match(packet.content, /already shown in diff omitted/);
+
     const outPath = path.join(tempDir, 'packet.md');
     fs.writeFileSync(outPath, packet.content, 'utf8');
     assert.equal(fs.statSync(outPath).size, packet.bytes);

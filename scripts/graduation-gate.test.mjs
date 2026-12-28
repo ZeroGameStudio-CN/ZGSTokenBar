@@ -333,23 +333,17 @@ test('next process safely takes over when a previous reclaimer is SIGKILLed whil
 
 test('graduation-gate CLI fails closed with exit code 2 when --reuse-cache lock is held', () => {
   const repoRoot = process.cwd();
-  const cacheDir = resolveReuseCacheDir(repoRoot);
-  const existedBefore = fs.existsSync(cacheDir);
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ztb-cli-lock-test-'));
+  const cacheDir = path.join(tempRoot, 'cache');
   let ownedLock = null;
   try {
     ownedLock = acquireCacheLock(cacheDir, { repoRoot });
-  } catch (error) {
-    if (error?.code !== 'ECACHELOCKED') throw error;
-  }
-  try {
-    const result = runGateCli(['--mode=tests', '--reuse-cache']);
+    const result = runGateCli(['--mode=tests', '--reuse-cache'], { ZTB_REUSE_CACHE_DIR: cacheDir });
     assert.equal(result.status, 2);
     assert.match(result.stderr, /already locked by active PID/i);
   } finally {
     ownedLock?.release();
-    if (!existedBefore && ownedLock) {
-      fs.rmSync(cacheDir, { recursive: true, force: true });
-    }
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
 
