@@ -1124,3 +1124,122 @@ fn four_window_agy_quota_card_renders_depletion_pace_and_clean_incremental_redra
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 }
+
+#[test]
+fn rate_card_merges_hovered_day_total_and_providers_into_activity_panel() {
+    use std::collections::BTreeMap;
+
+    let now = Utc::now();
+    let rate = LiveOutputRate {
+        captured_at: now,
+        total_tok_s: Some(142.8),
+        window_seconds: 30,
+        measured_tok_s: 90.0,
+        estimated_tok_s: 52.8,
+        latest_response_at: Some(now - chrono::Duration::seconds(3)),
+        generating_count: 2,
+        tools_count: 1,
+        active_session_count: 3,
+        sparkline_60s: vec![120.0; 60],
+        ..Default::default()
+    };
+    let sys = SystemMetricsSnapshot::default();
+    let mut tokens = UnifiedTokenSummary {
+        today_total: 4_810_000_000,
+        all_time_total: 1_198_964_568_041,
+        day_average_84d: 3_560_000_000,
+        week_average_12w: 24_920_000_000,
+        today_usd_estimate: Some(128.4),
+        ..Default::default()
+    };
+    tokens.heatmap_84d = (0..84)
+        .map(|i| HeatmapDay {
+            date: (now - chrono::Duration::days(83 - i)).date_naive().to_string(),
+            total: 1_200_000_000,
+            by_provider: BTreeMap::new(),
+        })
+        .collect();
+
+    // Target cell i=25 -> j=58 -> x = 321 + 58/7*9 = 393, y = 316 + 58%7*8 = 332 (hit center 396, 335).
+    // Note `days` reverses `heatmap_84d`, so i=25 corresponds to index 83-25 = 58.
+    let target_idx = 58;
+    let target_date = tokens.heatmap_84d[target_idx].date.clone();
+    let short_date = target_date.get(5..).unwrap_or(&target_date).to_string();
+
+    // Case 1: 4 providers -> 2x2 grid + prominent formatted total beside heatmap.
+    tokens.heatmap_84d[target_idx] = HeatmapDay {
+        date: target_date.clone(),
+        total: 4_812_390_123,
+        by_provider: BTreeMap::from([
+            ("codex".into(), 3_120_000_000),
+            ("agy".into(), 1_450_000_000),
+            ("claude".into(), 182_390_123),
+            ("grok".into(), 60_000_000),
+        ]),
+    };
+    let hover = PreviewState { pointer: Some((396, 335)), pinned: true, ..Default::default() };
+    let frame_4 = PreviewCard::rate(&rate, &tokens, &[], &hover, &sys, true);
+    assert_eq!(frame_4.detail(), "day");
+    assert!(frame_4.contains_label(&format!("{short_date} 总计")));
+    assert!(frame_4.contains_label("4.81B"));
+    assert!(frame_4.contains_label("Codex"));
+    assert!(frame_4.contains_label("3.12B"));
+    assert!(frame_4.contains_label("AGY"));
+    assert!(frame_4.contains_label("1.45B"));
+    assert!(frame_4.contains_label("Claude"));
+    assert!(frame_4.contains_label("Grok"));
+    // Idle rows (`今日 / 日均 / 累计`) are replaced cleanly in-place while hovering a day.
+    assert!(!frame_4.contains_label("日均"));
+
+    // Case 2: 2 providers -> spacious 2-row list beside heatmap.
+    tokens.heatmap_84d[target_idx].by_provider = BTreeMap::from([
+        ("codex".into(), 3_120_000_000),
+        ("agy".into(), 1_692_390_123),
+    ]);
+    let frame_2 = PreviewCard::rate(&rate, &tokens, &[], &hover, &sys, true);
+    assert!(frame_2.contains_label(&format!("{short_date} 总计")));
+    assert!(frame_2.contains_label("4.81B"));
+    assert!(frame_2.contains_label("1.69B"));
+
+    // Case 3: 0 tokens day -> clean empty state.
+    tokens.heatmap_84d[target_idx].total = 0;
+    tokens.heatmap_84d[target_idx].by_provider.clear();
+    let frame_0 = PreviewCard::rate(&rate, &tokens, &[], &hover, &sys, true);
+    assert!(frame_0.contains_label("当日无用量记录"));
+
+    // Visual render & incremental redraw check.
+    let (w, h) = PreviewRenderer::unified_logical_size();
+    let mut renderer = PreviewRenderer::new().unwrap();
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            w * 144 / 96,
+            h * 144 / 96,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    renderer.warm(hwnd);
+    let idle = PreviewCard::rate(&rate, &tokens, &[], &PreviewState::default(), &sys, true);
+    renderer.present(hwnd, 144, "midnight", &idle);
+    renderer.present(hwnd, 144, "midnight", &frame_4);
+    let inc = pixels(&renderer);
+    renderer.invalidate();
+    renderer.present(hwnd, 144, "midnight", &frame_4);
+    let full = pixels(&renderer);
+    assert_eq!(inc.iter().zip(&full).filter(|(a, b)| a.abs_diff(**b) > 2).count(), 0);
+    check_frame(&renderer, "rate-day-4prov-144");
+    renderer.present(hwnd, 144, "midnight", &frame_2);
+    check_frame(&renderer, "rate-day-2prov-144");
+    renderer.present(hwnd, 144, "midnight", &frame_0);
+    check_frame(&renderer, "rate-day-0prov-144");
+    unsafe { DestroyWindow(hwnd).unwrap() };
+}

@@ -330,3 +330,74 @@ test('quota panel scopes weekly_blocked reset time per model group and displays 
   assert.match(html, /解除周限 (23h|24h|1d)/);
   assert.doesNotMatch(html, /解除周限 3d/);
 });
+
+test('usage activity hover shows formatted daily total and per-provider breakdown and survives re-hover', () => {
+  const listeners = new Map();
+  const makeEl = () => ({
+    dataset: {}, style: {}, innerHTML: '', textContent: '',
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      toggle(c, on) { if (on) this.set.add(c); else this.set.delete(c); },
+      contains(c) { return this.set.has(c); },
+    },
+  });
+  const elements = new Map(['u-activity-viz', 'u-heat-tip'].map(id => [id, makeEl()]));
+  let timers = [];
+  const page = {
+    document: {
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      querySelectorAll: () => [],
+      getElementById: id => elements.get(id),
+    },
+    window: {},
+    setInterval() {},
+    setTimeout(fn) { timers.push(fn); return timers.length; },
+    clearTimeout() {},
+  };
+  const source = readFileSync('crates/zgs-app/src/ui/app.js', 'utf8');
+  vm.runInNewContext(source.replace("post('ready');", 'window.panel = { S, patchUsageLedger };'), page);
+  const { S, patchUsageLedger } = page.window.panel;
+  S.mountedView = 'usage';
+  S.period = 'all';
+  S.parts.ledger = {
+    heatmap84d: Array.from({ length: 84 }, (_, i) => ({
+      date: `2026-12-${String((i % 28) + 1).padStart(2, '0')}`,
+      total: i === 83 ? 4_810_000_000 : 100_000_000,
+      byProvider: i === 83 ? { codex: 3_120_000_000, agy: 1_690_000_000 } : { codex: 100_000_000 },
+    })),
+  };
+  patchUsageLedger();
+  const vizHtml = elements.get('u-activity-viz').innerHTML;
+  assert.match(vizHtml, /data-htotal="4810000000"/);
+  assert.match(vizHtml, /data-hbreak="codex:3120000000,agy:1690000000"/);
+
+  const cell = {
+    dataset: { hdate: '2026-12-28', hval: '4810000000', htotal: '4810000000', hbreak: 'codex:3120000000,agy:1690000000' },
+    closest: () => cell,
+    contains: () => false,
+  };
+  const tip = elements.get('u-heat-tip');
+  listeners.get('mouseover')({ target: cell });
+  assert.ok(tip.classList.contains('active'));
+  assert.match(tip.innerHTML, /2026-12-28/);
+  assert.match(tip.innerHTML, /总计.*4\.81B/);
+  assert.match(tip.innerHTML, /Codex 3\.12B/);
+  assert.match(tip.innerHTML, /AGY 1\.69B/);
+
+  // Mouseout restores default tip, and hovering the same cell again re-applies hover HTML!
+  listeners.get('mouseout')({ target: cell, relatedTarget: null });
+  timers.forEach(fn => fn());
+  assert.ok(!tip.classList.contains('active'));
+  assert.doesNotMatch(tip.innerHTML, /Codex 3\.12B/);
+  listeners.get('mouseover')({ target: cell });
+  assert.match(tip.innerHTML, /总计.*4\.81B/);
+
+  // Scoped provider shows both provider tokens and full daily total.
+  S.selectedProvider = 'codex';
+  const scopedCell = { ...cell, dataset: { ...cell.dataset, hval: '3120000000' }, closest: () => scopedCell };
+  listeners.get('mouseover')({ target: scopedCell });
+  assert.match(tip.innerHTML, /Codex.*3\.12B/);
+  assert.match(tip.innerHTML, /总计 4\.81B/);
+});

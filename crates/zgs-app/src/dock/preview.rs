@@ -842,6 +842,7 @@ impl PreviewCard {
         }
         let days: Vec<_> = tokens.heatmap_84d.iter().rev().take(84).collect();
         let max = days.iter().map(|d| d.total).max().unwrap_or(1).max(1);
+        let mut hovered_day = None;
         for i in 0..84 {
             let value = days.get(i).map_or(0, |d| d.total.max(0));
             let alpha = if value > 0 { 45 + (210.0 * (value as f64 / max as f64).sqrt()) as u8 } else { 20 };
@@ -849,39 +850,142 @@ impl PreviewCard {
             let (x, y) = (321 + j / 7 * 9, 316 + j % 7 * 8);
             if let Some(day) = days.get(i).filter(|_| ui.hit(x - 1, y - 1, 9, 8)) {
                 c.tile(x - 1, y - 1, 9, 8, 2, WHITE, 255);
-                let parts = day
-                    .by_provider
-                    .iter()
-                    .filter(|(_, n)| **n > 0)
-                    .map(|(id, n)| format!("{} {}", provider_display_name(id), fmt_tokens_short(*n)))
-                    .collect::<Vec<_>>()
-                    .join("     ");
-                c.inspect("day", MINT, format!("{}   ·   {} tokens      {}", day.date, day.total, parts));
+                hovered_day = Some(*day);
             }
             c.tile(x, y, 7, 6, 1, MINT, alpha);
         }
-        let labels = if zh { ["今日", "日均", "累计"] } else { ["Today", "Daily avg", "All time"] };
-        for (i, (label, n)) in labels
-            .into_iter()
-            .zip([tokens.today_total, tokens.day_average_84d, tokens.all_time_total])
-            .enumerate()
-        {
-            let y = 320 + i as i32 * 23;
-            if ui.hit(439, y - 11, 182, 23) {
-                c.highlight(439, y - 10, 182, 21, MINT);
-                let avg = fmt_tokens_short(tokens.week_average_12w);
-                c.inspect(
-                    "tokens",
-                    MINT,
-                    if zh {
-                        format!("{label}    {n} tokens     ·     近 12 周周均 {avg}")
-                    } else {
-                        format!("{label}    {n} tokens     ·     12-week average {avg}")
-                    },
-                );
+        if let Some(day) = hovered_day {
+            let day_total = day.total.max(0);
+            let mut providers: Vec<(&str, i64)> = day
+                .by_provider
+                .iter()
+                .filter(|(_, n)| **n > 0)
+                .map(|(id, n)| (id.as_str(), *n))
+                .collect();
+            providers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+            // Merge hovered day total + per-provider breakdown directly into the activity
+            // summary block beside the heatmap instead of burying it in small footer text.
+            c.tile(436, 309, 186, 69, 8, MINT, 14);
+            c.tile(436, 315, 2, 57, 1, MINT, 210);
+            let short_date = day.date.get(5..).unwrap_or(&day.date);
+            c.text(
+                Body,
+                WHITE,
+                444,
+                322,
+                94,
+                format!("{short_date} {}", if zh { "总计" } else { "Total" }),
+            );
+            c.text(Right, MINT, 538, 322, 78, fmt_tokens_short(day_total));
+            c.tile(444, 335, 172, 1, 0, WHITE, 20);
+
+            let avg_ratio = (tokens.day_average_84d > 0 && day_total > 0)
+                .then(|| (day_total as f64 / tokens.day_average_84d as f64) * 100.0);
+
+            if providers.is_empty() {
+                if let Some(pct) = avg_ratio {
+                    c.text(Small, DIM, 444, 355, 98, if zh { "较 12 周日均" } else { "vs 12w avg" });
+                    c.text(Detail, TEXT, 542, 355, 74, format!("{pct:.0}%"));
+                } else {
+                    c.text(
+                        Small,
+                        DIM,
+                        444,
+                        355,
+                        172,
+                        if day_total > 0 {
+                            format!("{} tok", fmt_grouped_int(day_total))
+                        } else if zh {
+                            "当日无用量记录".into()
+                        } else {
+                            "No usage recorded".into()
+                        },
+                    );
+                }
+            } else if providers.len() <= 2 {
+                for (row, (id, n)) in providers.iter().enumerate() {
+                    let y = 348 + row as i32 * 18;
+                    c.tile(444, y - 2, 4, 4, 2, accent(id), 255);
+                    c.text(Small, TEXT, 453, y, 85, provider_display_name(id));
+                    c.text(Detail, WHITE, 538, y, 78, fmt_tokens_short(*n));
+                }
+                if providers.len() == 1 {
+                    if let Some(pct) = avg_ratio {
+                        c.text(Small, DIM, 444, 366, 94, if zh { "较 12 周日均" } else { "vs 12w avg" });
+                        c.text(Detail, DIM, 538, 366, 78, format!("{pct:.0}%"));
+                    }
+                }
+            } else {
+                for (idx, (id, n)) in providers.iter().take(4).enumerate() {
+                    let col_x = 443 + (idx as i32 % 2) * 90;
+                    let row_y = 348 + (idx as i32 / 2) * 18;
+                    c.tile(col_x, row_y - 2, 4, 4, 2, accent(id), 255);
+                    c.text(Small, DIM, col_x + 6, row_y, 38, provider_display_name(id));
+                    c.text(Detail, TEXT, col_x + 44, row_y, 40, fmt_tokens_short(*n));
+                }
             }
-            c.text(Small, DIM, 448, y, 76, label);
-            c.text(Right, if i == 0 { MINT } else { WHITE }, 525, y, 91, fmt_tokens_short(n));
+
+            let ratio_sfx = avg_ratio
+                .map(|pct| {
+                    if zh {
+                        format!("  ·  占 12 周日均 {pct:.0}%")
+                    } else {
+                        format!("  ·  {pct:.0}% of 12w avg")
+                    }
+                })
+                .unwrap_or_default();
+            c.inspect(
+                "day",
+                MINT,
+                if zh {
+                    format!(
+                        "{}  ·  总计 {} ({} tokens){ratio_sfx}",
+                        day.date,
+                        fmt_tokens_short(day_total),
+                        fmt_grouped_int(day_total),
+                    )
+                } else {
+                    format!(
+                        "{}  ·  Total {} ({} tokens){ratio_sfx}",
+                        day.date,
+                        fmt_tokens_short(day_total),
+                        fmt_grouped_int(day_total),
+                    )
+                },
+            );
+        } else {
+            let labels = if zh { ["今日", "日均", "累计"] } else { ["Today", "Daily avg", "All time"] };
+            for (i, (label, n)) in labels
+                .into_iter()
+                .zip([tokens.today_total, tokens.day_average_84d, tokens.all_time_total])
+                .enumerate()
+            {
+                let y = 320 + i as i32 * 23;
+                if ui.hit(439, y - 11, 182, 23) {
+                    c.highlight(439, y - 10, 182, 21, MINT);
+                    let avg = fmt_tokens_short(tokens.week_average_12w);
+                    c.inspect(
+                        "tokens",
+                        MINT,
+                        if zh {
+                            format!(
+                                "{label}    {} ({} tokens)     ·     近 12 周周均 {avg}",
+                                fmt_tokens_short(n),
+                                fmt_grouped_int(n),
+                            )
+                        } else {
+                            format!(
+                                "{label}    {} ({} tokens)     ·     12-week average {avg}",
+                                fmt_tokens_short(n),
+                                fmt_grouped_int(n),
+                            )
+                        },
+                    );
+                }
+                c.text(Small, DIM, 448, y, 76, label);
+                c.text(Right, if i == 0 { MINT } else { WHITE }, 525, y, 91, fmt_tokens_short(n));
+            }
         }
         c
     }
@@ -2178,6 +2282,23 @@ fn resolve_window_estimate(
         calibrated_cycles: 0,
         is_local: true,
     })
+}
+
+fn fmt_grouped_int(n: i64) -> String {
+    let neg = n < 0;
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + usize::from(neg));
+    if neg {
+        out.push('-');
+    }
+    let rem = digits.len() % 3;
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (i % 3 == rem) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn fmt_usd_compact(v: f64) -> String {

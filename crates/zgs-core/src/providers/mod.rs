@@ -24,7 +24,7 @@ use crate::paths::{
 };
 use crate::providers::quota_tokens::CodexQuotaTokenTracker;
 use crate::providers::strategy::{
-    CodexResetCards, PaceInfo, QuotaRateHistory, compute_pace_info_with_context,
+    CodexResetCards, PaceInfo, QuotaRateHistory, compute_pace_info_observed,
     lookup_previous_reset, update_codex_reset_history, window_duration_ticks,
 };
 use crate::scanner::parse_ts;
@@ -4012,7 +4012,7 @@ fn enrich_cards_with_map(
             let samples = rate_history
                 .map(|rh| rh.samples_for(&card.key, &w.label))
                 .unwrap_or(&[]);
-            let pace = compute_pace_info_with_context(w, samples, &siblings, now);
+            let pace = compute_pace_info_observed(w, samples, &siblings, card.captured_at, now);
             w.pace_hint = pace.as_ref().map(|p| p.label_zh.clone());
             w.pace = pace;
         }
@@ -4094,7 +4094,7 @@ fn infer_window_duration_for(
 
 #[cfg(test)]
 fn compute_pace_hint(w: &QuotaWindow, now: DateTime<Utc>) -> Option<String> {
-    compute_pace_info_with_context(w, &[], &[], now).map(|p| p.label_zh)
+    compute_pace_info_observed(w, &[], &[], None, now).map(|p| p.label_zh)
 }
 
 /// Build per-provider account count summary matching `window inspect --json` `dockAccountCounts`.

@@ -274,7 +274,9 @@
     return Math.min(100, Math.max(0, (cached / input) * 100));
   }
   function setText(el, txt) {
-    if (el && el.textContent !== txt) el.textContent = txt;
+    if (!el) return;
+    el._lastHtml = undefined;
+    if (el.textContent !== txt) el.textContent = txt;
   }
   function setHtml(el, html) {
     if (!el) return false;
@@ -1116,6 +1118,14 @@
     // Unified Activity Visualization synced 1:1 with selected period & daily/weekly grain!
     const hDays = token.heatmap84d || [];
     const dayVal = day => scope ? ((day.byProvider && day.byProvider[scope]) || 0) : (day.total || 0);
+    const encodeBreak = (byProv) => {
+      if (!byProv) return '';
+      return Object.entries(byProv)
+        .filter(([, n]) => n > 0)
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map(([id, n]) => `${id}:${n}`)
+        .join(',');
+    };
     const vizEl = $('u-activity-viz');
     let defaultTip = '';
     if (vizEl) {
@@ -1132,7 +1142,8 @@
           const pct = v > 0 ? Math.max(6, Math.round((v / max7) * 100)) : 0;
           const op = isTodayOnly ? (isLast ? 1 : 0.28) : 0.90;
           const dLbl = (day.date || '').slice(5);
-          return `<div class="dbar-item ${isTodayOnly && isLast ? 'dbar-focus' : ''}" data-hdate="${esc(day.date)}" data-hval="${v}">
+          const brk = encodeBreak(day.byProvider);
+          return `<div class="dbar-item ${isTodayOnly && isLast ? 'dbar-focus' : ''}" data-hdate="${esc(day.date)}" data-hval="${v}" data-htotal="${day.total || 0}" data-hbreak="${esc(brk)}">
             <div class="dbar-track"><div class="dbar-fill" style="height:${pct}%;background:${accent};opacity:${op}"></div></div>
             <span class="dbar-lbl">${esc(dLbl)}</span>
           </div>`;
@@ -1149,16 +1160,23 @@
           const chunk = src.slice(Math.max(i, 0), i + 7);
           if (!chunk.length) continue;
           const wSum = chunk.reduce((acc, d) => acc + dayVal(d), 0);
+          const wTot = chunk.reduce((acc, d) => acc + (d.total || 0), 0);
+          const byProv = {};
+          for (const d of chunk) {
+            for (const [pid, n] of Object.entries(d.byProvider || {})) {
+              if (n > 0) byProv[pid] = (byProv[pid] || 0) + n;
+            }
+          }
           const startD = (chunk[0].date || '').slice(5);
           const endD = (chunk[chunk.length - 1].date || '').slice(5);
-          weeks.push({ label: endD, range: `${startD} ~ ${endD}`, val: wSum });
+          weeks.push({ label: endD, range: `${startD} ~ ${endD}`, val: wSum, total: wTot, brk: encodeBreak(byProv) });
         }
         const maxW = Math.max(1, ...weeks.map(w => w.val));
         const totW = weeks.reduce((a, w) => a + w.val, 0);
         vizHtml = `<div class="week-bars" style="grid-template-columns:repeat(${Math.max(1, weeks.length)},1fr)">${weeks.map((wk, idx) => {
           const pct = wk.val > 0 ? Math.max(6, Math.round((wk.val / maxW) * 100)) : 0;
           const isLast = idx === weeks.length - 1;
-          return `<div class="wbar-col ${isLast ? 'dbar-focus' : ''}" data-hdate="${esc(wk.range)}" data-hval="${wk.val}">
+          return `<div class="wbar-col ${isLast ? 'dbar-focus' : ''}" data-hdate="${esc(wk.range)}" data-hval="${wk.val}" data-htotal="${wk.total}" data-hbreak="${esc(wk.brk)}">
             <div class="dbar-track"><div class="dbar-fill" style="height:${pct}%;background:${accent};opacity:${isLast ? 1 : 0.85}"></div></div>
             <span class="dbar-lbl">${idx % (weeks.length > 6 ? 2 : 1) === 0 || isLast ? esc(wk.label) : ''}</span>
           </div>`;
@@ -1176,7 +1194,7 @@
           const alpha = [0.06, 0.28, 0.52, 0.76, 1.0][level];
           const bg = level === 0 ? 'var(--tray)' : accent;
           const op = level === 0 ? 1 : alpha;
-          return `<div class="hcell" style="background:${bg};opacity:${op}" data-hdate="${esc(day.date)}" data-hval="${v}"></div>`;
+          return `<div class="hcell" style="background:${bg};opacity:${op}" data-hdate="${esc(day.date)}" data-hval="${v}" data-htotal="${day.total || 0}" data-hbreak="${esc(encodeBreak(day.byProvider))}"></div>`;
         }).join('')}</div>`;
         defaultTip = `${t('近30天日均', '30d avg')} ${fmtTok(Math.round(sum30 / Math.max(1, last30.length)))} · ${t('活跃', 'Active')} ${activeDays}/${last30.length}${t('天', 'd')}`;
       } else {
@@ -1189,7 +1207,7 @@
           const alpha = [0.06, 0.25, 0.48, 0.74, 1.0][level];
           const bg = level === 0 ? 'var(--tray)' : accent;
           const op = level === 0 ? 1 : alpha;
-          return `<div class="hcell" style="background:${bg};opacity:${op}" data-hdate="${esc(day.date)}" data-hval="${v}"></div>`;
+          return `<div class="hcell" style="background:${bg};opacity:${op}" data-hdate="${esc(day.date)}" data-hval="${v}" data-htotal="${day.total || 0}" data-hbreak="${esc(encodeBreak(day.byProvider))}"></div>`;
         }).join('')}</div>`;
         defaultTip = `${t('12周日均', '12w day avg')} ${fmtTok(Math.round(hSum / Math.max(1, hDays.length)))} · ${t('周均', 'Wk avg')} ${fmtTok(Math.round(hSum / 12))}`;
       }
@@ -1198,7 +1216,8 @@
     S._defaultHeatTip = defaultTip;
     const tip = $('u-heat-tip');
     if (tip && !tip.dataset.hovering) {
-      setText(tip, defaultTip);
+      if (tip.classList) tip.classList.remove('active');
+      setHtml(tip, esc(defaultTip));
     }
   }
 
@@ -2378,6 +2397,28 @@
     }
   });
 
+  function formatHeatHoverHtml(hc) {
+    const hdate = hc.dataset.hdate || '';
+    const val = Number(hc.dataset.hval || 0);
+    const total = Number(hc.dataset.htotal != null ? hc.dataset.htotal : val);
+    const scope = S.selectedProvider;
+    const parts = (hc.dataset.hbreak || '')
+      .split(',')
+      .filter(Boolean)
+      .map(item => {
+        const [id, raw] = item.split(':');
+        return { id, n: Number(raw || 0) };
+      })
+      .filter(p => p.n > 0);
+    const main = scope
+      ? `<b>${esc(hdate)}</b> · ${esc(PROV_NAMES[scope] || scope)} <b class="heat-tot">${fmtTok(val)}</b> <span class="muted">/ ${t('总计', 'Total')} ${fmtTok(total)}</span>`
+      : `<b>${esc(hdate)}</b> · ${t('总计', 'Total')} <b class="heat-tot">${fmtTok(total)}</b>`;
+    const chips = !scope && parts.length > 0
+      ? `<span class="heat-break">${parts.map(p => `<span class="heat-chip"><span class="dot" style="background:${PROV_COLORS[p.id] || DEFAULT_ACCENT}"></span>${esc(PROV_NAMES[p.id] || p.id)} ${fmtTok(p.n)}</span>`).join('')}</span>`
+      : '';
+    return `<span class="heat-main">${main}</span>${chips}`;
+  }
+
   document.addEventListener('mouseover', e => {
     const hc = e.target.closest('.hcell,.wbar-col,.dbar-item');
     if (hc) {
@@ -2386,7 +2427,8 @@
       const tip = $('u-heat-tip');
       if (tip) {
         tip.dataset.hovering = '1';
-        setText(tip, `${hc.dataset.hdate} · ${fmtTok(Number(hc.dataset.hval))} tokens`);
+        if (tip.classList) tip.classList.add('active');
+        setHtml(tip, formatHeatHoverHtml(hc));
       }
     }
   });
@@ -2405,7 +2447,8 @@
         const tip = $('u-heat-tip');
         if (tip) {
           delete tip.dataset.hovering;
-          setText(tip, S._defaultHeatTip || '');
+          if (tip.classList) tip.classList.remove('active');
+          setHtml(tip, esc(S._defaultHeatTip || ''));
         }
       }, 55);
     }

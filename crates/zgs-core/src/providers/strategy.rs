@@ -40,6 +40,63 @@ pub struct QuotaRateHistory {
     write_protected: bool,
 }
 
+fn is_rate_cycle_edge(a: &QuotaRateSample, b: &QuotaRateSample) -> bool {
+    match (a.resets_at, b.resets_at) {
+        (Some(ar), Some(br)) => (br - ar).num_minutes().abs() >= 20,
+        (None, Some(_)) | (Some(_), None) => true,
+        (None, None) => b.used_percent + 5.0 < a.used_percent,
+    }
+}
+
+/// Multi-resolution time-stratified compaction so high-frequency polling never crushes
+/// long-horizon circadian history:
+/// - Last 6h: 2-minute resolution (or 30s on >=0.5% jumps) for crisp short-window tracking.
+/// - 6h..48h: 30-minute buckets for full circadian day/night cycles.
+/// - 48h..192h (8d): 2-hour buckets covering a complete 7d cycle.
+fn compact_rate_series(vec: &mut Vec<QuotaRateSample>, now: DateTime<Utc>) {
+    let cutoff = now - Duration::hours(192);
+    vec.retain(|s| s.captured_at >= cutoff);
+    if vec.len() <= 2 {
+        return;
+    }
+    let mut kept = Vec::with_capacity(vec.len().min(420));
+    kept.push(vec[0].clone());
+    for i in 1..vec.len() - 1 {
+        let s = &vec[i];
+        let prev = kept.last().unwrap();
+        let next = &vec[i + 1];
+        if s.captured_at <= prev.captured_at {
+            continue;
+        }
+        let edge = is_rate_cycle_edge(prev, s) || is_rate_cycle_edge(s, next);
+        let dt = (s.captured_at - prev.captured_at).num_seconds();
+        let age = (now - s.captured_at).num_seconds().max(0);
+        let keep = if edge {
+            true
+        } else if age <= 6 * 3600 {
+            dt >= 120 || (dt >= 30 && (s.used_percent - prev.used_percent).abs() >= 0.5)
+        } else if age <= 48 * 3600 {
+            dt >= 1800
+        } else {
+            dt >= 7200
+        };
+        if keep {
+            kept.push(s.clone());
+        }
+    }
+    let last = vec.last().unwrap();
+    if kept.last().is_none_or(|p| last.captured_at > p.captured_at) {
+        kept.push(last.clone());
+    } else if let Some(tail) = kept.last_mut() {
+        *tail = last.clone();
+    }
+    if kept.len() > 420 {
+        let excess = kept.len() - 420;
+        kept.drain(0..excess);
+    }
+    *vec = kept;
+}
+
 impl QuotaRateHistory {
     pub fn load(paths: &AppPaths) -> Self {
         let p = paths.quota_rate_history_path();
@@ -89,9 +146,16 @@ impl QuotaRateHistory {
     }
 
     pub fn record(&mut self, cards: &[QuotaCard], now: DateTime<Utc>) {
-        let cutoff = now - Duration::hours(26);
+        let cutoff = now - Duration::hours(192);
+        for v in self.series.values_mut() {
+            v.retain(|s| s.captured_at >= cutoff);
+        }
         for card in cards {
             if card.error.is_some() {
+                continue;
+            }
+            let sample_ts = card.captured_at.unwrap_or(now).min(now);
+            if sample_ts < cutoff {
                 continue;
             }
             for w in &card.windows {
@@ -103,22 +167,25 @@ impl QuotaRateHistory {
                 };
                 let key = format!("{}\0{}", card.key, w.label);
                 let vec = self.series.entry(key).or_default();
-                vec.retain(|s| s.captured_at >= cutoff);
-                let should_push = vec.last().is_none_or(|last| {
-                    (now - last.captured_at).num_seconds() >= 120
-                        || (last.used_percent - used).abs() >= 0.5
-                });
-                if should_push {
-                    vec.push(QuotaRateSample {
-                        captured_at: now,
-                        used_percent: used,
-                        resets_at: w.resets_at,
-                    });
-                    if vec.len() > 120 {
-                        let excess = vec.len() - 120;
-                        vec.drain(0..excess);
+                let candidate = QuotaRateSample {
+                    captured_at: sample_ts,
+                    used_percent: used,
+                    resets_at: w.resets_at,
+                };
+                let should_push = match vec.last() {
+                    None => true,
+                    Some(last) => {
+                        let dt = (sample_ts - last.captured_at).num_seconds();
+                        dt > 0
+                            && (is_rate_cycle_edge(last, &candidate)
+                                || dt >= 120
+                                || (dt >= 30 && (last.used_percent - used).abs() >= 0.5))
                     }
+                };
+                if should_push {
+                    vec.push(candidate);
                 }
+                compact_rate_series(vec, now);
             }
         }
         self.series.retain(|_, v| !v.is_empty());
@@ -311,16 +378,129 @@ fn format_depletion_labels(secs_to_empty: f64) -> (String, String, f64) {
     (zh, en, hrs)
 }
 
-/// Compute structured bilingual pace forecast from elapsed cycle burn rate + recent rate history,
-/// plus detect `weekly_blocked` (5h active while matching sibling 7d/1w window is 100% depleted).
+/// Exact shifted exponential moments J_k(d) = ∫_0^d y^k exp(-y) dy for k = 0, 1, 2.
+/// Switches to a 6-term Taylor series for d < 1e-2 to prevent catastrophic cancellation.
+fn exp_segment_moments(d: f64) -> (f64, f64, f64) {
+    if d < 1e-2 {
+        let j0 = d
+            * (1.0
+                - d * (0.5
+                    - d * (1.0 / 6.0
+                        - d * (1.0 / 24.0 - d * (1.0 / 120.0 - d / 720.0)))));
+        let j1 = d
+            * d
+            * (0.5
+                - d * (1.0 / 3.0
+                    - d * (0.125 - d * (1.0 / 30.0 - d * (1.0 / 144.0 - d / 840.0)))));
+        let j2 = d
+            * d
+            * d
+            * (1.0 / 3.0
+                - d * (0.25 - d * (0.1 - d * (1.0 / 36.0 - d * (1.0 / 168.0 - d / 960.0)))));
+        (j0, j1, j2)
+    } else {
+        let ed = (-d).exp();
+        let j0 = -(-d).exp_m1();
+        let j1 = j0 - d * ed;
+        let j2 = 2.0 * j1 - d * d * ed;
+        (j0, j1, j2)
+    }
+}
+
+/// Two-pass centered Continuous-Time Exponentially Weighted Least Squares (CT-EWLS) slope
+/// over piecewise-linear observations `(unix_secs, used_percent)`, returning burn rate in `%/sec`.
+///
+/// Properties:
+/// - Exactly invariant to sampling density and multi-resolution downsampling.
+/// - Cancels zero-mean measurement jitter (e.g. AGY ±0.5%) and smooths integer staircases (Codex 1%).
+/// - Exact recovery on linear trajectories with zero catastrophic cancellation.
+fn ct_ewls_rate(pts: &[(f64, f64)], tau_secs: f64) -> Option<f64> {
+    if pts.len() < 2 || !tau_secs.is_finite() || tau_secs <= 0.0 {
+        return None;
+    }
+    let t_ref = pts.last()?.0;
+
+    // Pass 1: weighted means s_bar and u_bar over age s = t_ref - t.
+    let (mut total_w, mut total_ms, mut total_mu) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for pair in pts.windows(2) {
+        let (t0, u0) = pair[0];
+        let (t1, u1) = pair[1];
+        let dt = t1 - t0;
+        if dt <= 0.5 {
+            continue;
+        }
+        let sa = (t_ref - t1).max(0.0);
+        let xa = sa / tau_secs;
+        if xa > 60.0 {
+            continue;
+        }
+        let d = dt / tau_secs;
+        let ea = (-xa).exp();
+        let (j0, j1, _) = exp_segment_moments(d);
+        let scale = tau_secs * ea;
+        let c1 = (u0 - u1) / dt;
+        total_w += scale * j0;
+        total_ms += scale * (sa * j0 + tau_secs * j1);
+        total_mu += scale * (u1 * j0 + c1 * tau_secs * j1);
+    }
+    if total_w <= 1e-12 {
+        return None;
+    }
+    let s_bar = total_ms / total_w;
+    let u_bar = total_mu / total_w;
+
+    // Pass 2: centered variance Var(s) and covariance Cov(s, u).
+    let (mut var_s, mut cov_su) = (0.0_f64, 0.0_f64);
+    for pair in pts.windows(2) {
+        let (t0, u0) = pair[0];
+        let (t1, u1) = pair[1];
+        let dt = t1 - t0;
+        if dt <= 0.5 {
+            continue;
+        }
+        let sa = (t_ref - t1).max(0.0);
+        let xa = sa / tau_secs;
+        if xa > 60.0 {
+            continue;
+        }
+        let d = dt / tau_secs;
+        let ea = (-xa).exp();
+        let (j0, j1, j2) = exp_segment_moments(d);
+        let scale = tau_secs * ea;
+        let c1 = (u0 - u1) / dt;
+        let a_c = sa - s_bar;
+        let u_c = u1 - u_bar;
+        var_s += scale * (a_c * a_c * j0 + 2.0 * a_c * tau_secs * j1 + tau_secs * tau_secs * j2);
+        cov_su +=
+            scale * (a_c * u_c * j0 + tau_secs * (u_c + c1 * a_c) * j1 + c1 * tau_secs * tau_secs * j2);
+    }
+    if var_s <= 1e-12 {
+        return None;
+    }
+    let rate = -cov_su / var_s;
+    rate.is_finite().then_some(rate.max(0.0))
+}
+
+/// Compute structured bilingual pace forecast using horizon-matched multi-scale CT-EWLS,
+/// plus detect `weekly_blocked` (short window active while matching sibling 7d/1w window is depleted).
 pub fn compute_pace_info(w: &QuotaWindow, now: DateTime<Utc>) -> Option<PaceInfo> {
-    compute_pace_info_with_context(w, &[], &[], now)
+    compute_pace_info_observed(w, &[], &[], None, now)
 }
 
 pub fn compute_pace_info_with_context(
     w: &QuotaWindow,
     samples: &[QuotaRateSample],
     sibling_windows: &[QuotaWindow],
+    now: DateTime<Utc>,
+) -> Option<PaceInfo> {
+    compute_pace_info_observed(w, samples, sibling_windows, None, now)
+}
+
+pub fn compute_pace_info_observed(
+    w: &QuotaWindow,
+    samples: &[QuotaRateSample],
+    sibling_windows: &[QuotaWindow],
+    captured_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Option<PaceInfo> {
     if w.unlimited {
@@ -364,75 +544,151 @@ pub fn compute_pace_info_with_context(
         return None;
     }
 
-    let cycle_burn = match (w.resets_at, w.duration_seconds) {
-        (Some(resets_at), dur) if dur > 0 => {
-            let rem_secs = (resets_at - now).num_seconds() as f64;
-            let elapsed_secs = dur as f64 - rem_secs;
-            if elapsed_secs >= 300.0 {
-                Some(used / elapsed_secs)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    // Recent sample slope within the current cycle (>= 5m span).
-    // When `resets_at` is known, match only samples carrying the same reset cycle so pre-cycle
-    // idle `resets_at: None` samples never dilute the active burn rate.
-    let recent_burn = {
-        let mut valid: Vec<&QuotaRateSample> = match w.resets_at {
-            Some(resets_at) => samples
-                .iter()
-                .filter(|s| {
-                    s.captured_at <= now + Duration::minutes(2)
-                        && s.resets_at
-                            .is_some_and(|sr| (sr - resets_at).num_minutes().abs() < 20)
-                })
-                .collect(),
-            None => samples
-                .iter()
-                .filter(|s| {
-                    s.captured_at <= now + Duration::minutes(2)
-                        && (now - s.captured_at) <= Duration::hours(6)
-                })
-                .collect(),
-        };
-        if w.resets_at.is_none() && valid.len() >= 2 {
-            // Keep only the contiguous suffix after any reset drop.
-            if let Some(pos) = valid
-                .windows(2)
-                .rposition(|pair| pair[1].used_percent + 5.0 < pair[0].used_percent)
-            {
-                valid.drain(0..=pos);
-            }
-        }
-        if valid.len() >= 2 {
-            let first = valid.first().unwrap();
-            let last = valid.last().unwrap();
-            let fresh_enough =
-                w.resets_at.is_some() || (now - last.captured_at) <= Duration::hours(2);
-            let dt = (last.captured_at - first.captured_at).num_seconds() as f64;
-            let du = last.used_percent - first.used_percent;
-            if fresh_enough && dt >= 300.0 && du > 0.1 {
-                Some(du / dt)
-            } else {
-                None
-            }
+    // Do not fabricate live pace forecasts from stale cached snapshots.
+    let obs_at = captured_at.map(|c| c.min(now)).unwrap_or(now);
+    if captured_at.is_some() {
+        let stale_limit = if w.duration_seconds > 86_400 {
+            Duration::hours(12)
         } else {
-            None
+            Duration::hours(2)
+        };
+        if (now - obs_at) > stale_limit {
+            return None;
         }
+    }
+
+    // Collect contiguous same-cycle samples up to the observation timestamp.
+    let mut valid: Vec<&QuotaRateSample> = match w.resets_at {
+        Some(resets_at) => samples
+            .iter()
+            .filter(|s| {
+                s.captured_at <= obs_at + Duration::minutes(2)
+                    && s.resets_at
+                        .is_some_and(|sr| (sr - resets_at).num_minutes().abs() < 20)
+            })
+            .collect(),
+        None => samples
+            .iter()
+            .filter(|s| {
+                s.captured_at <= obs_at + Duration::minutes(2)
+                    && (obs_at - s.captured_at) <= Duration::hours(6)
+            })
+            .collect(),
+    };
+    let mut had_mid_cycle_drop = false;
+    if valid.len() >= 2 {
+        if let Some(pos) = valid
+            .windows(2)
+            .rposition(|pair| pair[1].used_percent + 5.0 < pair[0].used_percent)
+        {
+            valid.drain(0..=pos);
+            had_mid_cycle_drop = true;
+        }
+    }
+    if w.resets_at.is_none()
+        && valid
+            .last()
+            .is_none_or(|last| (obs_at - last.captured_at) > Duration::hours(2))
+    {
+        return None;
+    }
+
+    let to_secs = |t: DateTime<Utc>| t.timestamp_millis() as f64 / 1000.0;
+    let obs_secs = to_secs(obs_at);
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(valid.len() + 2);
+    for s in &valid {
+        let ts = to_secs(s.captured_at).min(obs_secs);
+        if let Some(last) = pts.last_mut() {
+            if ts <= last.0 + 0.5 {
+                last.1 = s.used_percent;
+                continue;
+            }
+        }
+        pts.push((ts, s.used_percent));
+    }
+    if let Some(last) = pts.last_mut() {
+        if obs_secs > last.0 + 1.0 {
+            pts.push((obs_secs, used));
+        } else {
+            last.1 = used;
+        }
+    } else if w.resets_at.is_some() && w.duration_seconds > 0 {
+        pts.push((obs_secs, used));
+    }
+
+    // Prepend exact cycle-start anchor (t_start, 0%) when known and no mid-cycle refill occurred.
+    let mut anchored = false;
+    if !had_mid_cycle_drop {
+        if let (Some(resets_at), dur) = (w.resets_at, w.duration_seconds) {
+            if dur > 0 && !pts.is_empty() {
+                let t_start = to_secs(resets_at - Duration::seconds(dur));
+                if pts[0].0 > t_start + 60.0 && pts[0].1 >= 0.0 {
+                    pts.insert(0, (t_start, 0.0));
+                    anchored = true;
+                }
+            }
+        }
+    }
+    if pts.len() < 2 {
+        return None;
+    }
+    let span_secs = pts.last().unwrap().0 - pts[0].0;
+    if span_secs < 300.0 {
+        return None;
+    }
+    // Quantization guard: ignore noisy 1% integer ticks immediately after a cycle reset.
+    if w.duration_seconds > 86_400 && span_secs < 3600.0 && used < 2.5 {
+        return None;
+    }
+    if w.duration_seconds > 0 && w.duration_seconds <= 86_400 && span_secs < 900.0 && used < 2.0 {
+        return None;
+    }
+
+    let rem_pct = (100.0 - used).max(0.0);
+    let rem_secs = w.resets_at.map(|r| (r - now).num_seconds().max(0) as f64);
+
+    let burn_per_sec = if w.duration_seconds > 86_400 {
+        // Long window (7d / 30d): horizon-matched dual-scale CT-EWLS.
+        // - Short scale (tau=35m, eff ~70m) tracks current session intensity and imminent depletion.
+        // - Long scale (tau=24h for 7d / 48h for 30d) captures multi-day circadian cycles.
+        let tau_short = 35.0 * 60.0;
+        let tau_long = if w.duration_seconds >= 14 * 86_400 {
+            48.0 * 3600.0
+        } else {
+            24.0 * 3600.0
+        };
+        let r_short = ct_ewls_rate(&pts, tau_short)?;
+        let r_long_ewls = ct_ewls_rate(&pts, tau_long)?;
+        let r_circadian = if anchored {
+            let cycle_rate = (used / span_secs).max(0.0);
+            let multi_day = -(-span_secs / 86_400.0).exp_m1();
+            multi_day * r_long_ewls + (1.0 - multi_day) * cycle_rate
+        } else {
+            r_long_ewls
+        };
+        let probe_rate = r_circadian.max(0.5 * r_short).max(1e-9);
+        let probe_runway = rem_pct / probe_rate;
+        let h_eff = rem_secs.map_or(probe_runway, |rs| rs.min(probe_runway));
+        let w_short = 0.12 + 0.73 * (-h_eff / (8.0 * 3600.0)).exp();
+        w_short * r_short + (1.0 - w_short) * r_circadian
+    } else if w.duration_seconds > 0 {
+        // Short window (5h / 1d): responsive single-session CT-EWLS.
+        let dur = w.duration_seconds as f64;
+        let tau_short = (0.06 * dur).clamp(18.0 * 60.0, 60.0 * 60.0);
+        let tau_mid = (0.30 * dur).min(4.0 * 3600.0);
+        let r_short = ct_ewls_rate(&pts, tau_short)?;
+        let r_mid = ct_ewls_rate(&pts, tau_mid)?;
+        let probe_rate = r_short.max(r_mid).max(1e-9);
+        let probe_runway = rem_pct / probe_rate;
+        let h_eff = rem_secs.map_or(probe_runway, |rs| rs.min(probe_runway));
+        let w_short = 0.55 + 0.35 * (-h_eff / (1.5 * 3600.0)).exp();
+        w_short * r_short + (1.0 - w_short) * r_mid
+    } else {
+        // Unknown window duration: sample-only CT-EWLS (tau=30m).
+        ct_ewls_rate(&pts, 30.0 * 60.0)?
     };
 
-    let burn_per_sec = match (recent_burn, cycle_burn) {
-        (Some(rb), Some(cb)) => rb * 0.6 + cb * 0.4,
-        (Some(rb), None) => rb,
-        (None, Some(cb)) => cb,
-        (None, None) => return None,
-    };
-
-    if let Some(resets_at) = w.resets_at {
-        let rem_secs = (resets_at - now).num_seconds() as f64;
+    if let Some(rem_secs) = rem_secs {
         let projected_total_used = used + burn_per_sec * rem_secs;
         if projected_total_used < 100.0 {
             let left_at_reset = (100.0 - projected_total_used).clamp(0.0, 99.0);
@@ -444,7 +700,6 @@ pub fn compute_pace_info_with_context(
                 label_en: format!("~{:.0}% left at reset", left_at_reset),
             })
         } else {
-            let rem_pct = (100.0 - used).max(0.0);
             let (zh, en, hrs) = format_depletion_labels(rem_pct / burn_per_sec);
             Some(PaceInfo {
                 status: "warning".into(),
@@ -454,8 +709,7 @@ pub fn compute_pace_info_with_context(
                 label_en: en,
             })
         }
-    } else {
-        let rem_pct = (100.0 - used).max(0.0);
+    } else if burn_per_sec > 1e-9 {
         let (zh, en, hrs) = format_depletion_labels(rem_pct / burn_per_sec);
         Some(PaceInfo {
             status: "warning".into(),
@@ -464,6 +718,8 @@ pub fn compute_pace_info_with_context(
             label_zh: zh,
             label_en: en,
         })
+    } else {
+        None
     }
 }
 
@@ -1232,5 +1488,177 @@ mod tests {
         };
         let pace_ex = compute_pace_info_with_context(&exhausted, &[], &[], now).unwrap();
         assert_eq!(pace_ex.status, "exhausted");
+    }
+
+    #[test]
+    fn ct_ewls_is_sampling_invariant_cancels_jitter_and_recovers_integer_staircase() {
+        // 1) Exact sampling-density invariance on a linear trajectory (true 5%/h).
+        let coarse = vec![(0.0, 0.0), (10.0 * 3600.0, 50.0)];
+        let dense: Vec<(f64, f64)> = (0..=100)
+            .map(|i| (i as f64 * 360.0, i as f64 * 0.5))
+            .collect();
+        let r_coarse = ct_ewls_rate(&coarse, 3600.0).unwrap() * 3600.0;
+        let r_dense = ct_ewls_rate(&dense, 3600.0).unwrap() * 3600.0;
+        assert!((r_coarse - 5.0).abs() < 1e-9, "coarse={r_coarse}");
+        assert!((r_dense - 5.0).abs() < 1e-9, "dense={r_dense}");
+
+        // 2) Tiny d = dt/tau numerical stability (Taylor branch, d < 1e-2).
+        let tiny = vec![(0.0, 10.0), (300.0, 12.5)]; // 30%/h over 5 min
+        let r_tiny = ct_ewls_rate(&tiny, 24.0 * 3600.0).unwrap() * 3600.0;
+        assert!((r_tiny - 30.0).abs() < 1e-6, "tiny={r_tiny}");
+
+        // 3) Zero-mean AGY ±0.4% jitter over 4h stays near zero on short scale.
+        let mut jitter = vec![(0.0, 0.0)];
+        let base_t = 116.0 * 3600.0;
+        for i in 0..40 {
+            let t = base_t + i as f64 * 360.0;
+            let u = 50.0 + if i % 2 == 0 { -0.4 } else { 0.4 };
+            jitter.push((t, u));
+        }
+        let r_jit = ct_ewls_rate(&jitter, 30.0 * 60.0).unwrap() * 3600.0;
+        assert!(r_jit < 0.05, "jitter leaked into short rate: {r_jit}%/h");
+
+        // 4) Codex 1% integer staircase at true 3%/h recovers within 5% even right after a step.
+        let stair: Vec<(f64, f64)> = (0..=120)
+            .map(|i| {
+                let hrs = i as f64 * 2.0 / 60.0;
+                (hrs * 3600.0, (hrs * 3.0).floor())
+            })
+            .collect();
+        let r_stair = ct_ewls_rate(&stair, 25.0 * 60.0).unwrap() * 3600.0;
+        assert!((r_stair - 3.0).abs() < 0.2, "stair={r_stair}");
+    }
+
+    #[test]
+    fn pace_horizon_matching_handles_circadian_imminent_idle_stale_and_quantization() {
+        let now = Utc::now();
+
+        // 1) 7d window: 4 days steady 10%/day (40%), then 2h afternoon sprint (+6% -> 46%).
+        // Horizon-matched circadian model must NOT panic from a 2h daytime sprint.
+        let reset_7d = now + Duration::hours(70);
+        let w7_steady = QuotaWindow {
+            label: "Gemini · 7d".into(),
+            used_percent: Some(46.0),
+            resets_at: Some(reset_7d),
+            duration_seconds: 7 * 86_400,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        };
+        let sprint_samples = vec![
+            QuotaRateSample { captured_at: now - Duration::hours(2), used_percent: 40.0, resets_at: Some(reset_7d) },
+            QuotaRateSample { captured_at: now - Duration::hours(1), used_percent: 43.0, resets_at: Some(reset_7d) },
+            QuotaRateSample { captured_at: now, used_percent: 46.0, resets_at: Some(reset_7d) },
+        ];
+        let p_steady =
+            compute_pace_info_observed(&w7_steady, &sprint_samples, &[], Some(now), now).unwrap();
+        assert_eq!(p_steady.status, "safe", "expected safe, got {p_steady:?}");
+
+        // 2) 7d window near empty (95% used, 5% left) with active +8%/h burst:
+        // Short horizon automatically increases active-session weight and warns promptly (< 3h).
+        let reset_low = now + Duration::hours(54);
+        let w7_low = QuotaWindow {
+            label: "Claude/GPT · 7d".into(),
+            used_percent: Some(95.0),
+            resets_at: Some(reset_low),
+            duration_seconds: 7 * 86_400,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        };
+        let low_samples = vec![
+            QuotaRateSample { captured_at: now - Duration::hours(1), used_percent: 87.0, resets_at: Some(reset_low) },
+            QuotaRateSample { captured_at: now - Duration::minutes(30), used_percent: 91.0, resets_at: Some(reset_low) },
+            QuotaRateSample { captured_at: now, used_percent: 95.0, resets_at: Some(reset_low) },
+        ];
+        let p_low =
+            compute_pace_info_observed(&w7_low, &low_samples, &[], Some(now), now).unwrap();
+        assert_eq!(p_low.status, "warning");
+        assert!(p_low.hours_to_empty.unwrap() < 2.5, "unexpected hrs={:?}", p_low.hours_to_empty);
+
+        // 3) 5h window: early 1h burst (40%), then 1.5h completely idle -> smoothly relaxes to safe
+        // instead of falling back to cycle_burn when recent delta is 0.
+        let reset_5h = now + Duration::hours(2) + Duration::minutes(30);
+        let w5_idle = QuotaWindow {
+            label: "5h".into(),
+            used_percent: Some(40.0),
+            resets_at: Some(reset_5h),
+            duration_seconds: 5 * 3600,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        };
+        let idle_samples = vec![
+            QuotaRateSample { captured_at: now - Duration::minutes(150), used_percent: 0.0, resets_at: Some(reset_5h) },
+            QuotaRateSample { captured_at: now - Duration::minutes(90), used_percent: 40.0, resets_at: Some(reset_5h) },
+            QuotaRateSample { captured_at: now - Duration::minutes(45), used_percent: 40.0, resets_at: Some(reset_5h) },
+            QuotaRateSample { captured_at: now, used_percent: 40.0, resets_at: Some(reset_5h) },
+        ];
+        let p_idle =
+            compute_pace_info_observed(&w5_idle, &idle_samples, &[], Some(now), now).unwrap();
+        assert_eq!(p_idle.status, "safe", "idle 5h should relax to safe: {p_idle:?}");
+        assert!(p_idle.projected_remaining_percent.unwrap() > 45.0);
+
+        // 4) Stale cached reading (21h old on 7d) must NOT fabricate a live burn forecast.
+        let stale_cap = now - Duration::hours(21);
+        assert!(compute_pace_info_observed(&w7_low, &[], &[], Some(stale_cap), now).is_none());
+
+        // 5) Early 1% integer tick 10 minutes after a 7d reset must NOT blow up into a fake ETA.
+        let w7_early = QuotaWindow {
+            label: "7d".into(),
+            used_percent: Some(1.0),
+            resets_at: Some(now + Duration::days(7) - Duration::minutes(10)),
+            duration_seconds: 7 * 86_400,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        };
+        assert!(compute_pace_info_observed(&w7_early, &[], &[], Some(now), now).is_none());
+    }
+
+    #[test]
+    fn rate_history_compacts_multi_resolution_across_7d_and_dedups_stale_snapshots() {
+        let base = Utc::now() - Duration::hours(168);
+        let reset = base + Duration::hours(168);
+        let mut hist = QuotaRateHistory::default();
+
+        // Simulate 1-minute/2-minute active polling across a full 7 days (5,040 ticks!).
+        for step in 0..=5040 {
+            let t = base + Duration::minutes(step * 2);
+            let used = (step as f64 / 5040.0) * 80.0;
+            let mut card = mk_codex_card("active", 10.0, used, reset, t);
+            card.windows.remove(0);
+            hist.record(&[card], t);
+        }
+        let end = base + Duration::hours(168);
+        let samples = hist.samples_for("active", "7d");
+        assert!(samples.len() <= 420, "compaction cap exceeded: {}", samples.len());
+        let span_hours = (samples.last().unwrap().captured_at - samples.first().unwrap().captured_at)
+            .num_hours();
+        assert!(span_hours >= 165, "expected full 7d span, got {span_hours}h");
+        // Last 6h must preserve fine resolution (>= 120 samples).
+        let recent_6h = samples
+            .iter()
+            .filter(|s| (end - s.captured_at) <= Duration::hours(6))
+            .count();
+        assert!(recent_6h >= 120, "expected fine 6h tail, got {recent_6h} samples");
+
+        // Stale cached card with frozen captured_at must record only 1 point across repeated polls.
+        let stale_cap = end - Duration::hours(20);
+        for k in 0..10 {
+            let poll_t = end + Duration::minutes(k * 5);
+            let mut stale = mk_codex_card("stale", 0.0, 45.0, reset, stale_cap);
+            stale.windows.remove(0);
+            hist.record(&[stale], poll_t);
+        }
+        assert_eq!(hist.samples_for("stale", "7d").len(), 1);
     }
 }

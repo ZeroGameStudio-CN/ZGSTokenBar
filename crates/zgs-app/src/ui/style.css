@@ -477,7 +477,20 @@ body.light .data-table tr:hover td { background: rgba(15,23,42,0.03); }
 .dbar-fill { width: 100%; border-radius: 3px 3px 0 0; }
 .dbar-lbl { font-size: 9px; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1; }
 .dbar-item.dbar-focus .dbar-lbl, .wbar-col.dbar-focus .dbar-lbl { color: var(--hero); font-weight: 700; }
-.heat-tip { font-size: 10.5px; color: var(--secondary); min-height: 15px; }
+.heat-tip {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 8px;
+  font-size: 11px; color: var(--secondary); min-height: 18px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 6px; transition: background .1s, border-color .1s;
+}
+.heat-tip.active {
+  padding: 4px 7px; background: var(--tile); border: 1px solid var(--accent-border);
+  color: var(--primary);
+}
+.heat-main { display: inline-flex; align-items: baseline; gap: 4px; flex-wrap: wrap; }
+.heat-tot { color: var(--ok); font-weight: 700; }
+.heat-break { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 10.5px; color: var(--secondary); }
+.heat-chip { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
 
 /* Sessions, Model Speeds & Top Processes */
 .sessions-card { flex: 1; min-height: 0; }
