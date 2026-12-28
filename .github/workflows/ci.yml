@@ -23,7 +23,6 @@ jobs:
     timeout-minutes: 25
     env:
       CARGO_INCREMENTAL: "0"
-      ZTB_REUSE_CACHE_DIR: ${{ runner.temp }}\ztb-cargo-cache-${{ matrix.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -33,6 +32,8 @@ jobs:
       - name: Inspect Rust stable toolchain
         id: rust
         shell: pwsh
+        env:
+          MATRIX_MODE: ${{ matrix.mode }}
         run: |
           if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
             rustup toolchain install stable --profile minimal --no-self-update
@@ -41,7 +42,10 @@ jobs:
           Write-Output $rustcVer
           cargo --version
           $verKey = ($rustcVer -replace '[^a-zA-Z0-9._-]', '_')
+          $cacheDir = Join-Path $env:RUNNER_TEMP "ztb-cargo-cache-$env:MATRIX_MODE"
           "version=$verKey" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "cache_dir=$cacheDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "ZTB_REUSE_CACHE_DIR=$cacheDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -53,7 +57,7 @@ jobs:
             windows-cargo-
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ env.ZTB_REUSE_CACHE_DIR }}
+          path: ${{ steps.rust.outputs.cache_dir }}
           key: windows-target-v1-${{ matrix.mode }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
       - run: npm run verify -- --mode=${{ matrix.mode }} --reuse-cache
       - name: Trim workspace artifacts and lock before cache save

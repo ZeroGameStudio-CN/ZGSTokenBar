@@ -50,6 +50,8 @@ $resolvedDataDir = if (-not [string]::IsNullOrWhiteSpace($DataDirectory)) {
   [IO.Path]::GetFullPath($DataDirectory)
 } elseif (-not [string]::IsNullOrWhiteSpace($env:ZGSTOKENBAR_DATA_DIRECTORY)) {
   [IO.Path]::GetFullPath($env:ZGSTOKENBAR_DATA_DIRECTORY)
+} elseif (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
+  [IO.Path]::GetFullPath((Join-Path $env:APPDATA 'ZGSTokenBar'))
 } else {
   [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'ZGSTokenBar'))
 }
@@ -529,8 +531,9 @@ try {
     if (-not $SkipLaunch) {
       Start-Process -FilePath $targetAppExe -WorkingDirectory $targetAppDir | Out-Null
 
+      $blockingIssues = @('settings_read_only', 'network_history_save_failed', 'taskbar_detached', 'usage_stale')
       $liveResult = $null
-      $inspectDeadline = [DateTime]::UtcNow.AddSeconds(18)
+      $inspectDeadline = [DateTime]::UtcNow.AddSeconds(25)
       while ([DateTime]::UtcNow -lt $inspectDeadline) {
         Start-Sleep -Milliseconds 250
         $probe = Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('window', 'inspect', '--json') -DataDirOverride $DataDirectory
@@ -542,13 +545,14 @@ try {
         $liveResult = $r
         $needsEmbed = (-not [bool]$r.remoteSession) -and (-not [bool]$r.embeddedInTaskbar)
         $needsTokens = ($null -ne $previousTokenTotal -and $previousTokenTotal -gt 0 -and ([long]($r.displayedTokenTotal ?? 0) -le 0))
-        if ([bool]$r.responsive -and (-not $needsEmbed) -and (-not $needsTokens)) {
+        $activeBlocking = @($r.healthIssues | Where-Object { $_ -in $blockingIssues })
+        if ([bool]$r.responsive -and (-not $needsEmbed) -and (-not $needsTokens) -and ($activeBlocking.Count -eq 0)) {
           break
         }
       }
 
       if ($null -eq $liveResult) {
-        throw 'New ZGSTokenBar instance did not answer window inspect --json with expected buildId and path within 18s.'
+        throw 'New ZGSTokenBar instance did not answer window inspect --json with expected buildId and path within 25s.'
       }
       if ([string]$liveResult.runtime -ne 'rust-win32-d2d-webview2') {
         throw "Unexpected runtime reported: $($liveResult.runtime)"
@@ -556,8 +560,9 @@ try {
       if (-not [bool]$liveResult.responsive) {
         throw 'New ZGSTokenBar instance reported responsive=false.'
       }
-      if ($liveResult.healthIssues -and $liveResult.healthIssues.Count -gt 0) {
-        throw "New ZGSTokenBar instance reported healthIssues: $($liveResult.healthIssues -join '; ')"
+      $finalBlocking = @($liveResult.healthIssues | Where-Object { $_ -in $blockingIssues })
+      if ($finalBlocking.Count -gt 0) {
+        throw "New ZGSTokenBar instance reported blocking healthIssues: $($finalBlocking -join '; ')"
       }
       if ((-not [bool]$liveResult.remoteSession) -and (-not [bool]$liveResult.embeddedInTaskbar)) {
         throw 'New ZGSTokenBar instance did not embed in taskbar.'

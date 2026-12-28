@@ -15,6 +15,8 @@ test('public CI runs the complete Rust graduation gate on hosted Windows', () =>
   assert.ok(workflow.includes('npm run verify -- --mode=${{ matrix.mode }}'));
   assert.doesNotMatch(workflow + releaseWorkflow, /cache: npm/);
   assert.doesNotMatch(workflow, /self-hosted|zgs-build-executor|tail\.zerogamestudio/i);
+  const beforeSteps = workflow.split(/^\s*steps:\s*$/m)[0] ?? '';
+  assert.doesNotMatch(beforeSteps, /\$\{\{\s*runner\./, 'job-level env must not reference runner.* context');
 });
 
 test('tag releases fail closed unless signed portable assets pass the gate', () => {
