@@ -917,12 +917,29 @@ impl PreviewCard {
                     }
                 }
             } else {
-                for (idx, (id, n)) in providers.iter().take(4).enumerate() {
+                let overflow = providers.len() > 4;
+                let direct_count = if overflow { 3 } else { providers.len() };
+                for (idx, (id, n)) in providers.iter().take(direct_count).enumerate() {
                     let col_x = 443 + (idx as i32 % 2) * 90;
                     let row_y = 348 + (idx as i32 / 2) * 18;
                     c.tile(col_x, row_y - 2, 4, 4, 2, accent(id), 255);
                     c.text(Small, DIM, col_x + 6, row_y, 38, provider_display_name(id));
                     c.text(Detail, TEXT, col_x + 44, row_y, 40, fmt_tokens_short(*n));
+                }
+                if overflow {
+                    let rest_cnt = providers.len() - 3;
+                    let rest_sum: i64 = providers[3..].iter().map(|(_, n)| *n).sum();
+                    let (col_x, row_y) = (443 + 90, 348 + 18);
+                    c.tile(col_x, row_y - 2, 4, 4, 2, DIM, 255);
+                    c.text(
+                        Small,
+                        DIM,
+                        col_x + 6,
+                        row_y,
+                        38,
+                        if zh { format!("+{rest_cnt}项") } else { format!("+{rest_cnt}") },
+                    );
+                    c.text(Detail, TEXT, col_x + 44, row_y, 40, fmt_tokens_short(rest_sum));
                 }
             }
 

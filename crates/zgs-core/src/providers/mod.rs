@@ -24,8 +24,9 @@ use crate::paths::{
 };
 use crate::providers::quota_tokens::CodexQuotaTokenTracker;
 use crate::providers::strategy::{
-    CodexResetCards, PaceInfo, QuotaRateHistory, compute_pace_info_observed,
-    lookup_previous_reset, update_codex_reset_history, window_duration_ticks,
+    CodexResetCards, PaceInfo, QuotaRateHistory, QuotaSnapshotStabilizer,
+    compute_pace_info_observed, lookup_previous_reset, update_codex_reset_history,
+    window_duration_ticks,
 };
 use crate::scanner::parse_ts;
 use crate::settings::{
@@ -609,6 +610,14 @@ impl QuotaEngine {
     }
 
     pub async fn refresh_all(&self, settings: &AppSettings) -> QuotaSnapshot {
+        self.refresh_all_with_stabilizer(settings, None).await
+    }
+
+    pub async fn refresh_all_with_stabilizer(
+        &self,
+        settings: &AppSettings,
+        stabilizer: Option<Arc<Mutex<QuotaSnapshotStabilizer>>>,
+    ) -> QuotaSnapshot {
         let now = Utc::now();
         let mut cards = Vec::new();
 
@@ -788,6 +797,14 @@ impl QuotaEngine {
         let cards = tokio::task::spawn_blocking(move || {
             let cockpit = accounts::load_cockpit_saved(&paths_bg);
             merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
+            // Stabilize transient >=10% upward glitches BEFORE recording rate history,
+            // computing pace forecasts, or persisting quota-cache.json so glitches never
+            // contradict UI pace or poison multi-day history.
+            if let Some(stab) = stabilizer {
+                if let Ok(mut st) = stab.lock() {
+                    st.stabilize(&mut cards, now);
+                }
+            }
             save_and_enrich_quota_cache(&paths_bg, &mut cards, codex_local_usage, now);
             cards
         })

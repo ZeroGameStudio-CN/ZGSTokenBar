@@ -31,13 +31,27 @@ pub struct QuotaRateSample {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub const QUOTA_RATE_HISTORY_VERSION: u8 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaRateHistory {
+    #[serde(default)]
+    pub version: u8,
     #[serde(default)]
     pub series: HashMap<String, Vec<QuotaRateSample>>,
     #[serde(skip)]
     write_protected: bool,
+}
+
+impl Default for QuotaRateHistory {
+    fn default() -> Self {
+        Self {
+            version: QUOTA_RATE_HISTORY_VERSION,
+            series: HashMap::new(),
+            write_protected: false,
+        }
+    }
 }
 
 fn is_rate_cycle_edge(a: &QuotaRateSample, b: &QuotaRateSample) -> bool {
@@ -48,17 +62,12 @@ fn is_rate_cycle_edge(a: &QuotaRateSample, b: &QuotaRateSample) -> bool {
     }
 }
 
-/// Multi-resolution time-stratified compaction so high-frequency polling never crushes
-/// long-horizon circadian history:
-/// - Last 6h: 2-minute resolution (or 30s on >=0.5% jumps) for crisp short-window tracking.
-/// - 6h..48h: 30-minute buckets for full circadian day/night cycles.
-/// - 48h..192h (8d): 2-hour buckets covering a complete 7d cycle.
-fn compact_rate_series(vec: &mut Vec<QuotaRateSample>, now: DateTime<Utc>) {
-    let cutoff = now - Duration::hours(192);
-    vec.retain(|s| s.captured_at >= cutoff);
-    if vec.len() <= 2 {
-        return;
-    }
+fn compact_rate_pass(
+    vec: &[QuotaRateSample],
+    now: DateTime<Utc>,
+    recent_min_dt: i64,
+    allow_jump_substep: bool,
+) -> Vec<QuotaRateSample> {
     let mut kept = Vec::with_capacity(vec.len().min(420));
     kept.push(vec[0].clone());
     for i in 1..vec.len() - 1 {
@@ -74,7 +83,10 @@ fn compact_rate_series(vec: &mut Vec<QuotaRateSample>, now: DateTime<Utc>) {
         let keep = if edge {
             true
         } else if age <= 6 * 3600 {
-            dt >= 120 || (dt >= 30 && (s.used_percent - prev.used_percent).abs() >= 0.5)
+            dt >= recent_min_dt
+                || (allow_jump_substep
+                    && dt >= 30
+                    && (s.used_percent - prev.used_percent).abs() >= 0.5)
         } else if age <= 48 * 3600 {
             dt >= 1800
         } else {
@@ -89,6 +101,28 @@ fn compact_rate_series(vec: &mut Vec<QuotaRateSample>, now: DateTime<Utc>) {
         kept.push(last.clone());
     } else if let Some(tail) = kept.last_mut() {
         *tail = last.clone();
+    }
+    kept
+}
+
+/// Multi-resolution time-stratified compaction so high-frequency polling never crushes
+/// long-horizon circadian history:
+/// - Last 6h: 2-minute resolution (or 30s on >=0.5% jumps), thinned first if over cap so
+///   older 6h..192h tiers are never evicted by short-term polling bursts or jitter.
+/// - 6h..48h: 30-minute buckets for full circadian day/night cycles.
+/// - 48h..192h (8d): 2-hour buckets covering a complete 7d cycle.
+fn compact_rate_series(vec: &mut Vec<QuotaRateSample>, now: DateTime<Utc>) {
+    let cutoff = now - Duration::hours(192);
+    vec.retain(|s| s.captured_at >= cutoff);
+    if vec.len() <= 2 {
+        return;
+    }
+    let mut kept = compact_rate_pass(vec, now, 120, true);
+    if kept.len() > 420 {
+        kept = compact_rate_pass(&kept, now, 120, false);
+    }
+    if kept.len() > 420 {
+        kept = compact_rate_pass(&kept, now, 300, false);
     }
     if kept.len() > 420 {
         let excess = kept.len() - 420;
@@ -107,8 +141,12 @@ impl QuotaRateHistory {
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
         {
-            Some(h) => h,
-            None => Self {
+            Some(h) if h.version == QUOTA_RATE_HISTORY_VERSION => h,
+            // Legacy v0/v1 history stamped poll-time `now` on stale cached cards; reset cleanly to v2
+            // so stale plateaus cannot fabricate burn cliffs when cached cards later refresh.
+            Some(h) if h.version < QUOTA_RATE_HISTORY_VERSION => Self::default(),
+            _ => Self {
+                version: QUOTA_RATE_HISTORY_VERSION,
                 series: HashMap::new(),
                 write_protected: true,
             },
@@ -557,8 +595,8 @@ pub fn compute_pace_info_observed(
         }
     }
 
-    // Collect contiguous same-cycle samples up to the observation timestamp.
-    let mut valid: Vec<&QuotaRateSample> = match w.resets_at {
+    // Collect same-cycle samples up to the observation timestamp.
+    let valid: Vec<&QuotaRateSample> = match w.resets_at {
         Some(resets_at) => samples
             .iter()
             .filter(|s| {
@@ -575,16 +613,6 @@ pub fn compute_pace_info_observed(
             })
             .collect(),
     };
-    let mut had_mid_cycle_drop = false;
-    if valid.len() >= 2 {
-        if let Some(pos) = valid
-            .windows(2)
-            .rposition(|pair| pair[1].used_percent + 5.0 < pair[0].used_percent)
-        {
-            valid.drain(0..=pos);
-            had_mid_cycle_drop = true;
-        }
-    }
     if w.resets_at.is_none()
         && valid
             .last()
@@ -616,6 +644,32 @@ pub fn compute_pace_info_observed(
         pts.push((obs_secs, used));
     }
 
+    // Strip isolated 1-sample upward glitches (e.g. 30% -> 90% -> 30%) on same-cycle windows
+    // so a transient spike never amputates prior circadian history as a mid-cycle refill.
+    if w.resets_at.is_some() && pts.len() >= 3 {
+        let mut cleaned = Vec::with_capacity(pts.len());
+        cleaned.push(pts[0]);
+        for i in 1..pts.len() - 1 {
+            let prev_u = cleaned.last().unwrap().1;
+            let cur_u = pts[i].1;
+            let next_u = pts[i + 1].1;
+            if cur_u > prev_u + 5.0 && next_u <= prev_u + 5.0 {
+                continue;
+            }
+            cleaned.push(pts[i]);
+        }
+        cleaned.push(*pts.last().unwrap());
+        pts = cleaned;
+    }
+
+    let mut had_mid_cycle_drop = false;
+    if pts.len() >= 2 {
+        if let Some(pos) = pts.windows(2).rposition(|pair| pair[1].1 + 5.0 < pair[0].1) {
+            pts.drain(0..=pos);
+            had_mid_cycle_drop = true;
+        }
+    }
+
     // Prepend exact cycle-start anchor (t_start, 0%) when known and no mid-cycle refill occurred.
     let mut anchored = false;
     if !had_mid_cycle_drop {
@@ -645,7 +699,12 @@ pub fn compute_pace_info_observed(
     }
 
     let rem_pct = (100.0 - used).max(0.0);
-    let rem_secs = w.resets_at.map(|r| (r - now).num_seconds().max(0) as f64);
+    // Keep time reference consistent with `obs_at` (where `used` and `burn_per_sec` were observed)
+    // so aging snapshots never silently flip `warning` to `safe` or overstate depletion ETA.
+    let lag_secs = (now - obs_at).num_seconds().max(0) as f64;
+    let rem_from_obs = w
+        .resets_at
+        .map(|r| (r - obs_at).num_seconds().max(0) as f64);
 
     let burn_per_sec = if w.duration_seconds > 86_400 {
         // Long window (7d / 30d): horizon-matched dual-scale CT-EWLS.
@@ -668,7 +727,7 @@ pub fn compute_pace_info_observed(
         };
         let probe_rate = r_circadian.max(0.5 * r_short).max(1e-9);
         let probe_runway = rem_pct / probe_rate;
-        let h_eff = rem_secs.map_or(probe_runway, |rs| rs.min(probe_runway));
+        let h_eff = rem_from_obs.map_or(probe_runway, |rs| rs.min(probe_runway));
         let w_short = 0.12 + 0.73 * (-h_eff / (8.0 * 3600.0)).exp();
         w_short * r_short + (1.0 - w_short) * r_circadian
     } else if w.duration_seconds > 0 {
@@ -680,7 +739,7 @@ pub fn compute_pace_info_observed(
         let r_mid = ct_ewls_rate(&pts, tau_mid)?;
         let probe_rate = r_short.max(r_mid).max(1e-9);
         let probe_runway = rem_pct / probe_rate;
-        let h_eff = rem_secs.map_or(probe_runway, |rs| rs.min(probe_runway));
+        let h_eff = rem_from_obs.map_or(probe_runway, |rs| rs.min(probe_runway));
         let w_short = 0.55 + 0.35 * (-h_eff / (1.5 * 3600.0)).exp();
         w_short * r_short + (1.0 - w_short) * r_mid
     } else {
@@ -688,8 +747,8 @@ pub fn compute_pace_info_observed(
         ct_ewls_rate(&pts, 30.0 * 60.0)?
     };
 
-    if let Some(rem_secs) = rem_secs {
-        let projected_total_used = used + burn_per_sec * rem_secs;
+    if let Some(rem_from_obs) = rem_from_obs {
+        let projected_total_used = used + burn_per_sec * rem_from_obs;
         if projected_total_used < 100.0 {
             let left_at_reset = (100.0 - projected_total_used).clamp(0.0, 99.0);
             Some(PaceInfo {
@@ -700,7 +759,12 @@ pub fn compute_pace_info_observed(
                 label_en: format!("~{:.0}% left at reset", left_at_reset),
             })
         } else {
-            let (zh, en, hrs) = format_depletion_labels(rem_pct / burn_per_sec);
+            let secs_from_now = rem_pct / burn_per_sec - lag_secs;
+            if secs_from_now <= 0.0 {
+                // Depletion would have occurred during unrefreshed lag; do not assert unconfirmed ETA.
+                return None;
+            }
+            let (zh, en, hrs) = format_depletion_labels(secs_from_now);
             Some(PaceInfo {
                 status: "warning".into(),
                 projected_remaining_percent: Some(0.0),
@@ -710,7 +774,11 @@ pub fn compute_pace_info_observed(
             })
         }
     } else if burn_per_sec > 1e-9 {
-        let (zh, en, hrs) = format_depletion_labels(rem_pct / burn_per_sec);
+        let secs_from_now = rem_pct / burn_per_sec - lag_secs;
+        if secs_from_now <= 0.0 {
+            return None;
+        }
+        let (zh, en, hrs) = format_depletion_labels(secs_from_now);
         Some(PaceInfo {
             status: "warning".into(),
             projected_remaining_percent: None,
@@ -1660,5 +1728,163 @@ mod tests {
             hist.record(&[stale], poll_t);
         }
         assert_eq!(hist.samples_for("stale", "7d").len(), 1);
+    }
+
+    #[test]
+    fn rate_history_high_frequency_jitter_never_evicts_circadian_tiers_and_migrates_legacy_v0() {
+        // 1) 162h of baseline points followed by 6h of 30s polling with ±0.5% jitter (720 ticks!)
+        // must thin 0..6h first and preserve the full ~168h circadian span inside <= 420 points.
+        let start = Utc::now() - Duration::hours(168);
+        let reset = start + Duration::hours(168);
+        let mut hist = QuotaRateHistory::default();
+        for hr in 0..162 {
+            let t = start + Duration::hours(hr);
+            let mut card = mk_codex_card("jitter", 0.0, (hr as f64 / 168.0) * 60.0, reset, t);
+            card.windows.remove(0);
+            hist.record(&[card], t);
+        }
+        let burst_start = start + Duration::hours(162);
+        for step in 1..=720 {
+            let t = burst_start + Duration::seconds(step * 30);
+            let u = 58.0 + if step % 2 == 0 { 0.6 } else { 0.0 };
+            let mut card = mk_codex_card("jitter", 0.0, u, reset, t);
+            card.windows.remove(0);
+            hist.record(&[card], t);
+        }
+        let samples = hist.samples_for("jitter", "7d");
+        assert!(samples.len() <= 420, "exceeded cap: {}", samples.len());
+        let span_hours = (samples.last().unwrap().captured_at - samples.first().unwrap().captured_at)
+            .num_hours();
+        assert!(
+            span_hours >= 165,
+            "high-frequency 30s jitter evicted multi-day circadian tiers: span={span_hours}h len={}",
+            samples.len()
+        );
+        let recent_6h = samples
+            .iter()
+            .filter(|s| (start + Duration::hours(168) - s.captured_at) <= Duration::hours(6))
+            .count();
+        assert!(recent_6h >= 120, "expected >=120 fine points in 0..6h, got {recent_6h}");
+
+        // 2) Legacy v0 quota-rate-history.json (no `version` field) resets cleanly to v2 on load,
+        // while future schema versions enter write_protected mode without overwriting.
+        let tmp = std::env::temp_dir().join(format!(
+            "ztb-rate-hist-mig-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let paths = AppPaths::for_data_dir(tmp.clone());
+        let legacy_json = json!({
+            "series": {
+                "stale\07d": [{
+                    "capturedAt": Utc::now(),
+                    "usedPercent": 40.0,
+                    "resetsAt": reset,
+                }]
+            }
+        });
+        std::fs::write(
+            paths.quota_rate_history_path(),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+        let migrated = QuotaRateHistory::load(&paths);
+        assert_eq!(migrated.version, QUOTA_RATE_HISTORY_VERSION);
+        assert!(migrated.series.is_empty(), "legacy v0 now-stamped plateau must reset on v2 load");
+        assert!(!migrated.write_protected);
+
+        let future_json = json!({ "version": 99, "series": {} });
+        std::fs::write(
+            paths.quota_rate_history_path(),
+            serde_json::to_vec(&future_json).unwrap(),
+        )
+        .unwrap();
+        let future = QuotaRateHistory::load(&paths);
+        assert!(future.write_protected, "future schema version must be write-protected");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pace_handles_aging_snapshot_time_base_and_isolated_glitch_without_wiping_history() {
+        let t0 = Utc::now();
+        let reset_5h = t0 + Duration::minutes(90); // 3.5h elapsed at t0
+        let w5 = QuotaWindow {
+            label: "5h".into(),
+            used_percent: Some(80.0),
+            resets_at: Some(reset_5h),
+            duration_seconds: 5 * 3600,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        };
+        // Steady 16%/h slope observed at t0 -> projected 80 + 16*1.5 = 104% -> warning (~1.25h).
+        let samples = vec![
+            QuotaRateSample { captured_at: t0 - Duration::hours(2), used_percent: 48.0, resets_at: Some(reset_5h) },
+            QuotaRateSample { captured_at: t0 - Duration::hours(1), used_percent: 64.0, resets_at: Some(reset_5h) },
+            QuotaRateSample { captured_at: t0, used_percent: 80.0, resets_at: Some(reset_5h) },
+        ];
+        let p0 = compute_pace_info_observed(&w5, &samples, &[], Some(t0), t0).unwrap();
+        assert_eq!(p0.status, "warning");
+        let hrs0 = p0.hours_to_empty.unwrap();
+
+        // Advance `now` by 30m while snapshot `captured_at` stays frozen at t0:
+        // Must STAY warning (never flip to safe!) and ETA must decrease by ~0.5h.
+        let p30 = compute_pace_info_observed(&w5, &samples, &[], Some(t0), t0 + Duration::minutes(30)).unwrap();
+        assert_eq!(p30.status, "warning", "aging snapshot flipped warning -> safe: {p30:?}");
+        let hrs30 = p30.hours_to_empty.unwrap();
+        assert!((hrs0 - hrs30 - 0.5).abs() < 0.05, "hrs0={hrs0} hrs30={hrs30}");
+
+        // Advance `now` past projected depletion time (80m > 75m) while still within 2h stale_limit:
+        // Depletion is unconfirmed during lag -> returns None.
+        assert!(compute_pace_info_observed(&w5, &samples, &[], Some(t0), t0 + Duration::minutes(80)).is_none());
+
+        // Isolated 1-sample upward glitch (30% -> 95% -> 30%) inside same reset cycle must NOT
+        // wipe pre-glitch circadian history or disable the cycle-start anchor.
+        let reset_7d = t0 + Duration::hours(68);
+        let w7 = QuotaWindow {
+            label: "7d".into(),
+            used_percent: Some(30.0),
+            resets_at: Some(reset_7d),
+            duration_seconds: 7 * 86_400,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        };
+        let glitch_samples = vec![
+            QuotaRateSample { captured_at: t0 - Duration::hours(2), used_percent: 29.5, resets_at: Some(reset_7d) },
+            QuotaRateSample { captured_at: t0 - Duration::minutes(10), used_percent: 95.0, resets_at: Some(reset_7d) },
+            QuotaRateSample { captured_at: t0, used_percent: 30.0, resets_at: Some(reset_7d) },
+        ];
+        let p_rec = compute_pace_info_observed(&w7, &glitch_samples, &[], Some(t0), t0).unwrap();
+        assert_eq!(p_rec.status, "safe", "isolated glitch corrupted recovery forecast: {p_rec:?}");
+        assert!(p_rec.projected_remaining_percent.unwrap() > 40.0);
+
+        // Stabilizer applied BEFORE history/pace prevents transient glitch from contradicting UI pace.
+        let mut stab = QuotaSnapshotStabilizer::default();
+        let mut hist = QuotaRateHistory::default();
+        let mut base_cards = vec![mk_codex_card("g1", 20.0, 30.0, reset_7d, t0 - Duration::minutes(5))];
+        stab.stabilize(&mut base_cards, t0 - Duration::minutes(5));
+        hist.record(&base_cards, t0 - Duration::minutes(5));
+
+        let mut glitch_cards = vec![mk_codex_card("g1", 20.0, 100.0, reset_7d, t0)];
+        stab.stabilize(&mut glitch_cards, t0);
+        assert_eq!(glitch_cards[0].windows[1].used_percent, Some(30.0));
+        hist.record(&glitch_cards, t0);
+        let pace_glitch = compute_pace_info_observed(
+            &glitch_cards[0].windows[1],
+            hist.samples_for("g1", "7d"),
+            &glitch_cards[0].windows,
+            glitch_cards[0].captured_at,
+            t0,
+        )
+        .unwrap();
+        assert_eq!(pace_glitch.status, "safe", "stabilized glitch card must not show exhausted/warning");
     }
 }

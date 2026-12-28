@@ -1207,6 +1207,22 @@ fn rate_card_merges_hovered_day_total_and_providers_into_activity_panel() {
     let frame_0 = PreviewCard::rate(&rate, &tokens, &[], &hover, &sys, true);
     assert!(frame_0.contains_label("当日无用量记录"));
 
+    // Case 4: 5+ providers -> top 3 + `+2项` overflow slot summing remaining providers.
+    tokens.heatmap_84d[target_idx] = HeatmapDay {
+        date: target_date.clone(),
+        total: 5_000_000_000,
+        by_provider: BTreeMap::from([
+            ("codex".into(), 3_000_000_000),
+            ("agy".into(), 1_200_000_000),
+            ("claude".into(), 500_000_000),
+            ("grok".into(), 200_000_000),
+            ("opencode".into(), 100_000_000),
+        ]),
+    };
+    let frame_5 = PreviewCard::rate(&rate, &tokens, &[], &hover, &sys, true);
+    assert!(frame_5.contains_label("+2项"));
+    assert!(frame_5.contains_label("300.0M"));
+
     // Visual render & incremental redraw check.
     let (w, h) = PreviewRenderer::unified_logical_size();
     let mut renderer = PreviewRenderer::new().unwrap();

@@ -1128,6 +1128,7 @@
     };
     const vizEl = $('u-activity-viz');
     let defaultTip = '';
+    let vizReplaced = false;
     if (vizEl) {
       let vizHtml = '';
       if (S.period === 'today' || S.period === 'week') {
@@ -1211,13 +1212,20 @@
         }).join('')}</div>`;
         defaultTip = `${t('12周日均', '12w day avg')} ${fmtTok(Math.round(hSum / Math.max(1, hDays.length)))} · ${t('周均', 'Wk avg')} ${fmtTok(Math.round(hSum / 12))}`;
       }
-      setHtml(vizEl, vizHtml);
+      vizReplaced = setHtml(vizEl, vizHtml);
     }
     S._defaultHeatTip = defaultTip;
     const tip = $('u-heat-tip');
-    if (tip && !tip.dataset.hovering) {
-      if (tip.classList) tip.classList.remove('active');
-      setHtml(tip, esc(defaultTip));
+    if (tip) {
+      if (vizReplaced && tip.dataset.hovering) {
+        delete tip.dataset.hovering;
+        clearTimeout(S._heatLeaveTimer);
+        S._heatLeaveTimer = 0;
+      }
+      if (!tip.dataset.hovering) {
+        if (tip.classList) tip.classList.remove('active');
+        setHtml(tip, esc(defaultTip));
+      }
     }
   }
 

@@ -479,12 +479,13 @@ body.light .data-table tr:hover td { background: rgba(15,23,42,0.03); }
 .dbar-item.dbar-focus .dbar-lbl, .wbar-col.dbar-focus .dbar-lbl { color: var(--hero); font-weight: 700; }
 .heat-tip {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 3px 8px;
-  font-size: 11px; color: var(--secondary); min-height: 18px;
+  padding: 4px 7px; border: 1px solid transparent; border-radius: 6px;
+  font-size: 11px; color: var(--secondary); min-height: 26px;
   font-variant-numeric: tabular-nums;
-  border-radius: 6px; transition: background .1s, border-color .1s;
+  transition: background .1s, border-color .1s;
 }
 .heat-tip.active {
-  padding: 4px 7px; background: var(--tile); border: 1px solid var(--accent-border);
+  background: var(--tile); border-color: var(--accent-border);
   color: var(--primary);
 }
 .heat-main { display: inline-flex; align-items: baseline; gap: 4px; flex-wrap: wrap; }

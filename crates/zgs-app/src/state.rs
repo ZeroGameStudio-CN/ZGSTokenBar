@@ -161,7 +161,7 @@ pub struct RuntimeCoords {
     pub quota_wake: tokio::sync::Notify,
     pub milestone_tracker: Mutex<QuotaMilestoneTracker>,
     pub milestone_primed: AtomicBool,
-    pub stabilizer: Mutex<QuotaSnapshotStabilizer>,
+    pub stabilizer: Arc<Mutex<QuotaSnapshotStabilizer>>,
 }
 
 impl Default for RuntimeCoords {
@@ -179,7 +179,7 @@ impl Default for RuntimeCoords {
             quota_wake: tokio::sync::Notify::new(),
             milestone_tracker: Mutex::new(QuotaMilestoneTracker::default()),
             milestone_primed: AtomicBool::new(false),
-            stabilizer: Mutex::new(QuotaSnapshotStabilizer::default()),
+            stabilizer: Arc::new(Mutex::new(QuotaSnapshotStabilizer::default())),
         }
     }
 }
@@ -1616,11 +1616,10 @@ pub fn trigger_quota_refresh(
                 (s.paths.clone(), s.settings.clone())
             };
             let engine = QuotaEngine::new(paths);
-            let mut snap = engine.refresh_all(&settings).await;
+            let mut snap = engine
+                .refresh_all_with_stabilizer(&settings, Some(coords.stabilizer.clone()))
+                .await;
             let now = Utc::now();
-            if let Ok(mut st) = coords.stabilizer.lock() {
-                st.stabilize(&mut snap.cards, now);
-            }
             let advice = recommend_codex_accounts(&snap.cards, now);
             let zh = settings.locale.to_ascii_lowercase().starts_with("zh");
             let alert = coords

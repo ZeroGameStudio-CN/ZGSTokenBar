@@ -400,4 +400,12 @@ test('usage activity hover shows formatted daily total and per-provider breakdow
   listeners.get('mouseover')({ target: scopedCell });
   assert.match(tip.innerHTML, /Codex.*3\.12B/);
   assert.match(tip.innerHTML, /总计 4\.81B/);
+
+  // Live ledger DOM replacement while hovered resets sticky hover state cleanly.
+  S.selectedProvider = '';
+  S.parts.ledger.heatmap84d[83].total = 5_100_000_000;
+  patchUsageLedger();
+  assert.ok(!tip.dataset.hovering);
+  assert.ok(!tip.classList.contains('active'));
+  assert.match(tip.innerHTML, /12周日均/);
 });
