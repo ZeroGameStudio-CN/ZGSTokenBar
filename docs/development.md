@@ -13,7 +13,7 @@ Default agent closeout and standing local-update authorization are defined in [A
 ## Workspace Layout
 
 ```text
-Cargo.toml                    Rust workspace root (3 crates, release opt-level="z", thin LTO)
+Cargo.toml                    Rust workspace root (3 crates, release opt-level="z", thin LTO, CGU=16, dev deps debug=0)
 rust-toolchain.toml           Pinned stable Rust channel
 crates/zgs-core/              Settings, sliding-window tok/s engine, unified conversation scanner,
                               token ledgers (schema 9 + v1), DPAPI/AES-GCM vault, quota providers,
@@ -34,18 +34,25 @@ npm run cli -- help --json
 npm run dist
 npm run verify
 npm run verify:fast
+npm run verify:reuse
+npm run deploy:local -- -StageDir <verified-export-dir>
+npm run review:packet -- --range origin/main..HEAD --out <packet.md> --json
 ```
 
 `npm run verify` runs the complete non-interactive graduation gate:
 1. Phase 0: `scripts/graduation-static-checks.mjs` and fast Node contract and UI tests.
-2. Phase 1–2: `cargo test --workspace --locked` in an isolated temporary target directory (or locked reuse cache with `--reuse-cache`).
-3. Phase 3: `scripts/build-native-portable.ps1` producing the exact 4-file portable directory (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `ZGSTokenBar.Cli.exe`, `ZGSTokenBar.exe`), ZIP archive, and SHA-256 manifest, plus `scripts/task-cleanup.test.mjs`.
-4. Phase 4: End-to-end isolated CLI acceptance against the packaged `ZGSTokenBar.Cli.exe`:
+2. Phase 1–3: `cargo test --workspace --locked` and `scripts/build-native-portable.ps1` producing the exact 4-file portable directory (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `ZGSTokenBar.Cli.exe`, `ZGSTokenBar.exe`), ZIP archive, and SHA-256 manifest, plus `scripts/task-cleanup.test.mjs`. On isolated `--mode=all` runs with `>= 8` CPU cores, tests and portable packaging execute in parallel using separate temporary Cargo target directories; with `--reuse-cache`, both share the locked reuse cache (`ZTB_REUSE_CACHE_DIR` overrides the default temp cache path). When `sccache` is installed on `PATH` and `RUSTC_WRAPPER` is unset (and `ZTB_NO_SCCACHE` is not `1`), the gate and packager automatically enable `RUSTC_WRAPPER=sccache` with `CARGO_INCREMENTAL=0`.
+3. Phase 4: End-to-end isolated CLI acceptance against the packaged `ZGSTokenBar.Cli.exe`:
    - `scripts/retired-commands-acceptance.mjs`
    - `scripts/codex-accounts-acceptance.mjs`
    - `scripts/config-prefs-acceptance.mjs`
    - `scripts/throughput-acceptance.mjs` verifies `window inspect --json` with a short-lived isolated monitor, including PID, executable, SHA-256, data directory, the recorded and estimated split, completion, and idle output.
-5. Phase 5: `git diff --check` and `git diff --cached --check`.
+4. Phase 5: `git diff --check` and `git diff --cached --check`.
+5. Optional `--export-release <empty-dir>`: only after all phases pass, exports the exact verified portable directory, ZIP, SHA-256 manifest, and `verified-export.json` (commit + SHA-256 binding) so local deployment reuses the verified artifact with zero redundant release compilation.
+
+`scripts/deploy-local.ps1` (`npm run deploy:local`) automates local release replacement: verifies a clean `main` synced with `origin/main`, inspects path reparse points while keeping `%APPDATA%\ZGSTokenBar` strictly read-only, consumes `-StageDir` (or runs the graduation gate into an auto-cleaned temp stage), backs up the active `release/ZGSTokenBar-v<ver>` to `release/backups/v<ver>-pre-<short-sha>`, gracefully exits via `ZGSTokenBar.Cli.exe app quit --json`, swaps atomically with SHA-256 checks, relaunches, verifies `window inspect --json` plus an external Win32 `IsProcessInJob` (`NOT_IN_JOB`) check, and conditionally rolls back only if the live/on-disk target is confirmed to still be the newly deployed build. Existing backups are never pruned unless `-KeepBackups <N>` (`N >= 1`) is explicitly supplied.
+
+`scripts/build-review-packet.mjs` (`npm run review:packet`) builds a compact, byte-budgeted (`--max-bytes`, default `130000`) review packet from `--range` or `--staged`, automatically omitting diff-covered lines from `--context <path>:<start>-<end>` slices.
 
 ## Live throughput and hover previews
 

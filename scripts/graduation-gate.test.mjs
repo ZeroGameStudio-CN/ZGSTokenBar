@@ -8,8 +8,11 @@ import { pathToFileURL } from 'node:url';
 
 import {
   acquireCacheLock,
+  exportVerifiedRelease,
   parseGateOptions,
+  resolveCompilerCacheEnv,
   resolveReuseCacheDir,
+  validateExportReleaseDir,
 } from './graduation-gate.mjs';
 
 function runGateCli(args, extraEnv = {}) {
@@ -348,4 +351,112 @@ test('graduation-gate CLI fails closed with exit code 2 when --reuse-cache lock 
       fs.rmSync(cacheDir, { recursive: true, force: true });
     }
   }
+});
+
+test('parseGateOptions and CLI enforce --export-release contracts', () => {
+  const eqForm = parseGateOptions(['--mode=all', '--export-release=tmp/out'], {});
+  assert.equal(eqForm.ok, true);
+  assert.equal(eqForm.exportRelease, 'tmp/out');
+
+  const splitForm = parseGateOptions(['--mode=package', '--export-release', 'tmp/out2'], {});
+  assert.equal(splitForm.ok, true);
+  assert.equal(splitForm.exportRelease, 'tmp/out2');
+
+  assert.equal(parseGateOptions(['--mode=tests', '--export-release=tmp/out'], {}).ok, false);
+  assert.equal(parseGateOptions(['--export-release'], {}).ok, false);
+  assert.equal(parseGateOptions(['--export-release='], {}).ok, false);
+  assert.equal(parseGateOptions(['--export-release=a', '--export-release=b'], {}).ok, false);
+
+  const cliReject = runGateCli(['--mode=tests', '--export-release', path.join(os.tmpdir(), 'unused-export')]);
+  assert.equal(cliReject.status, 2);
+  assert.match(cliReject.stderr, /--export-release requires --mode=all or --mode=package/i);
+});
+
+test('resolveCompilerCacheEnv respects opt-out, preset wrapper, and auto-detection', () => {
+  const disabled = resolveCompilerCacheEnv({ ZTB_NO_SCCACHE: '1' }, { detectSccache: () => 'sccache' });
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.reason, 'disabled');
+  assert.deepEqual(disabled.envOverrides, {});
+
+  const preset = resolveCompilerCacheEnv({ RUSTC_WRAPPER: 'custom-cache' }, { detectSccache: () => 'sccache' });
+  assert.equal(preset.enabled, false);
+  assert.equal(preset.reason, 'preset');
+  assert.deepEqual(preset.envOverrides, {});
+
+  const detected = resolveCompilerCacheEnv({}, { detectSccache: () => 'sccache' });
+  assert.equal(detected.enabled, true);
+  assert.deepEqual(detected.envOverrides, { RUSTC_WRAPPER: 'sccache', CARGO_INCREMENTAL: '0' });
+
+  const missing = resolveCompilerCacheEnv({}, { detectSccache: () => null });
+  assert.equal(missing.enabled, false);
+  assert.equal(missing.reason, 'not_found');
+});
+
+test('validateExportReleaseDir and exportVerifiedRelease fail closed and emit verified-export.json', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ztb-export-test-'));
+  try {
+    const repoRoot = process.cwd();
+    const fakePortable = path.join(root, 'portable');
+    const version = '3.0.0';
+    const appDir = path.join(fakePortable, `ZGSTokenBar-v${version}`);
+    fs.mkdirSync(appDir, { recursive: true });
+    const appBytes = Buffer.from('app-payload');
+    const cliBytes = Buffer.from('cli-payload');
+    const zipBytes = Buffer.from('zip-payload');
+    fs.writeFileSync(path.join(appDir, 'ZGSTokenBar.exe'), appBytes);
+    fs.writeFileSync(path.join(appDir, 'ZGSTokenBar.Cli.exe'), cliBytes);
+    fs.writeFileSync(path.join(appDir, 'LICENSE'), 'MIT');
+    fs.writeFileSync(path.join(appDir, 'THIRD_PARTY_NOTICES.md'), '# Notices');
+    const zipName = `ZGSTokenBar-Portable-v${version}.zip`;
+    fs.writeFileSync(path.join(fakePortable, zipName), zipBytes);
+
+    const hashOf = buf => spawnSync(
+      process.execPath,
+      ['-e', `import('node:crypto').then(c=>process.stdout.write(c.createHash('sha256').update(Buffer.from(${JSON.stringify(buf.toString())})).digest('hex')))`],
+      { encoding: 'utf8' },
+    ).stdout.trim();
+    const appHash = hashOf(appBytes);
+    const cliHash = hashOf(cliBytes);
+    const zipHash = hashOf(zipBytes);
+    fs.writeFileSync(
+      path.join(fakePortable, `ZGSTokenBar-v${version}-SHA256.txt`),
+      `${appHash.toUpperCase()} *ZGSTokenBar.exe\n${cliHash.toUpperCase()} *ZGSTokenBar.Cli.exe\n${zipHash.toUpperCase()} *${zipName}\n`,
+      'utf8',
+    );
+
+    const exportDir = path.join(root, 'exported');
+    const result = exportVerifiedRelease({
+      portableOutput: fakePortable,
+      exportDir,
+      productVersion: version,
+      repoRoot,
+      mode: 'package',
+    });
+    assert.equal(result.metadata.version, version);
+    assert.equal(result.metadata.appSha256, appHash);
+    assert.equal(result.metadata.cliSha256, cliHash);
+    assert.equal(result.metadata.zipSha256, zipHash);
+    assert.equal(fs.existsSync(path.join(exportDir, 'verified-export.json')), true);
+
+    // Non-empty directory must fail closed
+    assert.throws(
+      () => validateExportReleaseDir(exportDir, repoRoot, fakePortable),
+      /must be empty/i,
+    );
+    // Repo root itself must fail closed
+    assert.throws(
+      () => validateExportReleaseDir(repoRoot, repoRoot, fakePortable),
+      /cannot target repository root/i,
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('resolveReuseCacheDir supports explicit ZTB_REUSE_CACHE_DIR override when passed env', () => {
+  const overridePath = path.join(os.tmpdir(), 'custom-ztb-cache');
+  const resolved = resolveReuseCacheDir(process.cwd(), os.tmpdir(), {
+    env: { ZTB_REUSE_CACHE_DIR: overridePath },
+  });
+  assert.equal(resolved, path.resolve(overridePath));
 });

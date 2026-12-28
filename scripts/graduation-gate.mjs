@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
+  cpSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,8 +12,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { spawn } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +33,50 @@ export function parseGateOptions(argv = process.argv.slice(2), env = process.env
   const hasSmoke = argv.includes('--smoke');
   const hasFullCaptures = argv.includes('--full-captures');
   const requireSignature = env.ZTB_REQUIRE_SIGNATURE === '1';
+
+  let exportRelease = null;
+  let exportCount = 0;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--export-release') {
+      exportCount += 1;
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        return {
+          ok: false,
+          exitCode: 2,
+          error: '--export-release requires a destination directory path.',
+        };
+      }
+      exportRelease = next.trim();
+      i += 1;
+    } else if (arg.startsWith('--export-release=')) {
+      exportCount += 1;
+      const value = arg.slice('--export-release='.length).trim();
+      if (!value) {
+        return {
+          ok: false,
+          exitCode: 2,
+          error: '--export-release requires a destination directory path.',
+        };
+      }
+      exportRelease = value;
+    }
+  }
+  if (exportCount > 1) {
+    return {
+      ok: false,
+      exitCode: 2,
+      error: '--export-release may only be specified once.',
+    };
+  }
+  if (exportRelease && !runPackage) {
+    return {
+      ok: false,
+      exitCode: 2,
+      error: '--export-release requires --mode=all or --mode=package.',
+    };
+  }
 
   if (hasSmoke && hasFullCaptures) {
     return {
@@ -66,14 +112,143 @@ export function parseGateOptions(argv = process.argv.slice(2), env = process.env
     requireSignature,
     smokeCaptures,
     reuseCache,
+    exportRelease,
   };
+}
+
+function defaultDetectSccache() {
+  const probe = spawnSync('sccache', ['--version'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 3000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return !probe.error && probe.status === 0 ? 'sccache' : null;
+}
+
+export function resolveCompilerCacheEnv(
+  env = process.env,
+  { detectSccache = defaultDetectSccache } = {},
+) {
+  if (env.ZTB_NO_SCCACHE === '1') {
+    return { enabled: false, reason: 'disabled', wrapper: null, envOverrides: {} };
+  }
+  if (typeof env.RUSTC_WRAPPER === 'string' && env.RUSTC_WRAPPER.trim().length > 0) {
+    return { enabled: false, reason: 'preset', wrapper: env.RUSTC_WRAPPER.trim(), envOverrides: {} };
+  }
+  const wrapper = detectSccache();
+  if (!wrapper) {
+    return { enabled: false, reason: 'not_found', wrapper: null, envOverrides: {} };
+  }
+  return {
+    enabled: true,
+    reason: 'detected',
+    wrapper,
+    envOverrides: {
+      RUSTC_WRAPPER: wrapper,
+      CARGO_INCREMENTAL: '0',
+    },
+  };
+}
+
+export function validateExportReleaseDir(targetPath, repoRoot, artifactsPath = null) {
+  const resolved = resolve(targetPath);
+  const norm = p => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p));
+  const normTarget = norm(resolved);
+  const normRepo = norm(repoRoot);
+  if (normTarget === normRepo || normTarget.startsWith(join(normRepo, '.git'))) {
+    throw new Error(`--export-release cannot target repository root or .git: ${resolved}`);
+  }
+  if (artifactsPath) {
+    const normArt = norm(artifactsPath);
+    if (normTarget === normArt || normTarget.startsWith(normArt + (process.platform === 'win32' ? '\\' : '/'))) {
+      throw new Error(`--export-release cannot be inside temporary gate artifacts: ${resolved}`);
+    }
+  }
+  if (existsSync(resolved)) {
+    const stat = lstatSync(resolved);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`--export-release target must not be a symlink: ${resolved}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`--export-release target already exists and is not a directory: ${resolved}`);
+    }
+    if (readdirSync(resolved).length > 0) {
+      throw new Error(`--export-release target directory must be empty: ${resolved}`);
+    }
+  }
+  return resolved;
+}
+
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+export function exportVerifiedRelease({
+  portableOutput,
+  exportDir,
+  productVersion,
+  repoRoot,
+  mode,
+}) {
+  const validatedDir = validateExportReleaseDir(exportDir, repoRoot, portableOutput);
+  mkdirSync(validatedDir, { recursive: true });
+  const appDirName = `ZGSTokenBar-v${productVersion}`;
+  const zipName = `ZGSTokenBar-Portable-v${productVersion}.zip`;
+  const checksumName = `ZGSTokenBar-v${productVersion}-SHA256.txt`;
+
+  cpSync(join(portableOutput, appDirName), join(validatedDir, appDirName), { recursive: true });
+  cpSync(join(portableOutput, zipName), join(validatedDir, zipName));
+  cpSync(join(portableOutput, checksumName), join(validatedDir, checksumName));
+
+  const appSha256 = sha256File(join(validatedDir, appDirName, 'ZGSTokenBar.exe'));
+  const cliSha256 = sha256File(join(validatedDir, appDirName, 'ZGSTokenBar.Cli.exe'));
+  const zipSha256 = sha256File(join(validatedDir, zipName));
+
+  const manifestText = readFileSync(join(validatedDir, checksumName), 'utf8').toLowerCase();
+  for (const [label, expectedHash] of [
+    ['ZGSTokenBar.exe', appSha256],
+    ['ZGSTokenBar.Cli.exe', cliSha256],
+    [zipName, zipSha256],
+  ]) {
+    if (!manifestText.includes(expectedHash)) {
+      throw new Error(`Exported ${label} SHA-256 (${expectedHash}) missing from ${checksumName}`);
+    }
+  }
+
+  let commit = '';
+  const gitHead = spawnSync('git', ['rev-parse', 'HEAD'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 5000,
+  });
+  if (!gitHead.error && gitHead.status === 0) {
+    commit = gitHead.stdout.trim();
+  }
+
+  const metadata = {
+    schemaVersion: 1,
+    version: productVersion,
+    commit,
+    mode,
+    exportedAt: new Date().toISOString(),
+    appSha256,
+    cliSha256,
+    zipSha256,
+  };
+  writeFileSync(join(validatedDir, 'verified-export.json'), `${JSON.stringify(metadata, null, 2)}\n`, 'utf8');
+  return { exportDir: validatedDir, metadata };
 }
 
 export function resolveReuseCacheDir(
   repoRoot = process.cwd(),
   baseTmpDir = tmpdir(),
-  { platform = process.platform } = {},
+  { platform = process.platform, env = {} } = {},
 ) {
+  if (typeof env?.ZTB_REUSE_CACHE_DIR === 'string' && env.ZTB_REUSE_CACHE_DIR.trim().length > 0) {
+    return resolve(env.ZTB_REUSE_CACHE_DIR.trim());
+  }
   const resolvedRoot = resolve(repoRoot);
   const normalizedRoot = platform === 'win32' ? resolvedRoot.toLowerCase() : resolvedRoot;
   const hash12 = createHash('sha256').update(normalizedRoot).digest('hex').slice(0, 12);
@@ -293,13 +468,29 @@ async function runGate() {
     console.error(options.error);
     process.exit(options.exitCode);
   }
-  const { mode, runTests, runPackage, reuseCache } = options;
+  const { mode, runTests, runPackage, reuseCache, exportRelease } = options;
 
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const productVersion = readWorkspaceVersion(repoRoot);
   if (!productVersion) {
     console.error('Cargo.toml does not define [workspace.package] version.');
     process.exit(1);
+  }
+
+  let validatedExportDir = null;
+  if (exportRelease) {
+    try {
+      validatedExportDir = validateExportReleaseDir(exportRelease, repoRoot);
+    } catch (error) {
+      console.error(error.message);
+      process.exit(2);
+    }
+  }
+
+  const compilerCache = resolveCompilerCacheEnv(process.env);
+  const childEnv = { ...process.env, ...compilerCache.envOverrides };
+  if (compilerCache.enabled) {
+    console.log(`[cache] sccache enabled (${compilerCache.wrapper}, CARGO_INCREMENTAL=0)`);
   }
 
   const testFiles = readdirSync(join(repoRoot, 'scripts'))
@@ -310,8 +501,17 @@ async function runGate() {
   const fastTestFiles = testFiles.filter(file => !file.includes('cleanup'));
 
   const artifactsPath = mkdtempSync(join(tmpdir(), 'zgstokenbar-verify-'));
+  if (validatedExportDir) {
+    try {
+      validateExportReleaseDir(validatedExportDir, repoRoot, artifactsPath);
+    } catch (error) {
+      rmSync(artifactsPath, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      console.error(error.message);
+      process.exit(2);
+    }
+  }
   const buildArtifactsPath = reuseCache
-    ? resolveReuseCacheDir(repoRoot)
+    ? resolveReuseCacheDir(repoRoot, tmpdir(), { env: process.env })
     : join(artifactsPath, 'cargo-target');
   let cacheLock = null;
   if (reuseCache) {
@@ -371,6 +571,8 @@ async function runGate() {
     return new Promise((resolvePromise) => {
       const child = spawn(command, args, {
         cwd: repoRoot,
+        env: childEnv,
+        windowsHide: true,
         stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit',
       });
       activeChildren.add(child);
@@ -434,33 +636,56 @@ async function runGate() {
     ]);
 
     const runCleanupTests = () => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true });
+    const canParallelTestAndPackage = mode === 'all' && !reuseCache && availableParallelism() >= 8;
 
-    // Phase 1-2: Rust workspace unit + integration tests (isolated cargo target dir).
-    if (failureCode === 0 && runTests) {
-      const tasks = [
+    if (failureCode === 0 && canParallelTestAndPackage) {
+      // Phase 1-3 (parallel on >=8-core isolated runs): separate Cargo target dirs saturate CPU cores while sharing sccache.
+      const testTargetDir = join(artifactsPath, 'cargo-target-tests');
+      const releaseTargetDir = join(artifactsPath, 'cargo-target-release');
+      const parallelTasks = [
         () => runCommand('cargo', [
           'test',
           '--workspace',
           '--locked',
-          '--target-dir', buildArtifactsPath,
-        ], { buffered: mode === 'tests' }),
-      ];
-      if (mode === 'tests' && cleanupTestFiles.length > 0) tasks.push(runCleanupTests);
-      failureCode = await runParallel(tasks);
-    }
-
-    // Phase 3: Build portable Rust release package (+ cleanup tests when mode=all).
-    if (failureCode === 0 && runPackage) {
-      const phase3Tasks = [
+          '--target-dir', testTargetDir,
+        ], { buffered: true }),
         () => runCommand('pwsh', [
           '-NoProfile',
           '-File', 'scripts/build-native-portable.ps1',
           '-ReleaseDirectory', portableOutput,
-          '-TargetDirectory', buildArtifactsPath,
+          '-TargetDirectory', releaseTargetDir,
         ], { buffered: true }),
       ];
-      if (mode === 'all' && cleanupTestFiles.length > 0) phase3Tasks.push(runCleanupTests);
-      failureCode = await runParallel(phase3Tasks);
+      if (cleanupTestFiles.length > 0) parallelTasks.push(runCleanupTests);
+      failureCode = await runParallel(parallelTasks);
+    } else {
+      // Phase 1-2: Rust workspace unit + integration tests (isolated cargo target dir or locked reuse cache).
+      if (failureCode === 0 && runTests) {
+        const tasks = [
+          () => runCommand('cargo', [
+            'test',
+            '--workspace',
+            '--locked',
+            '--target-dir', buildArtifactsPath,
+          ], { buffered: mode === 'tests' }),
+        ];
+        if (mode === 'tests' && cleanupTestFiles.length > 0) tasks.push(runCleanupTests);
+        failureCode = await runParallel(tasks);
+      }
+
+      // Phase 3: Build portable Rust release package (+ cleanup tests when mode=all).
+      if (failureCode === 0 && runPackage) {
+        const phase3Tasks = [
+          () => runCommand('pwsh', [
+            '-NoProfile',
+            '-File', 'scripts/build-native-portable.ps1',
+            '-ReleaseDirectory', portableOutput,
+            '-TargetDirectory', buildArtifactsPath,
+          ], { buffered: true }),
+        ];
+        if (mode === 'all' && cleanupTestFiles.length > 0) phase3Tasks.push(runCleanupTests);
+        failureCode = await runParallel(phase3Tasks);
+      }
     }
 
     // Verify exact 4-file portable layout before CLI acceptance.
@@ -504,6 +729,20 @@ async function runGate() {
         ['git', ['diff', '--check']],
         ['git', ['diff', '--cached', '--check']],
       ]);
+    }
+
+    // Export the exact verified portable release ONLY after all phases succeed.
+    if (failureCode === 0 && validatedExportDir) {
+      const exported = exportVerifiedRelease({
+        portableOutput,
+        exportDir: validatedExportDir,
+        productVersion,
+        repoRoot,
+        mode,
+      });
+      console.log(
+        `\n[export] Verified portable release exported to ${exported.exportDir} (appSha256=${exported.metadata.appSha256})`,
+      );
     }
   } finally {
     cacheLock?.release();

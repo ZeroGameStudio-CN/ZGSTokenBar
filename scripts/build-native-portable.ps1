@@ -154,10 +154,25 @@ New-Item -ItemType Directory -Path $artifactsPath -Force | Out-Null
 
 try {
   Push-Location -LiteralPath $root
+  $prevRustcWrapper = $env:RUSTC_WRAPPER
+  $prevCargoIncremental = $env:CARGO_INCREMENTAL
+  $setAutoSccache = $false
   try {
+    if ($env:ZTB_NO_SCCACHE -ne '1' -and [string]::IsNullOrWhiteSpace($env:RUSTC_WRAPPER)) {
+      $sccacheCmd = Get-Command sccache -ErrorAction SilentlyContinue
+      if ($sccacheCmd) {
+        $env:RUSTC_WRAPPER = $sccacheCmd.Source
+        $env:CARGO_INCREMENTAL = '0'
+        $setAutoSccache = $true
+      }
+    }
     & cargo build --release --workspace --locked --target-dir $artifactsPath
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   } finally {
+    if ($setAutoSccache) {
+      $env:RUSTC_WRAPPER = $prevRustcWrapper
+      $env:CARGO_INCREMENTAL = $prevCargoIncremental
+    }
     Pop-Location
   }
 

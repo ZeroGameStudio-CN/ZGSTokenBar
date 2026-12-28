@@ -21,8 +21,27 @@ jobs:
         mode: [tests, package]
     runs-on: windows-latest
     timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: "0"
+      ZTB_REUSE_CACHE_DIR: ${{ runner.temp }}\ztb-cargo-cache-${{ matrix.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Inspect Rust stable toolchain
+        id: rust
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
+            rustup toolchain install stable --profile minimal --no-self-update
+          }
+          $rustcVer = (rustc --version).Trim()
+          Write-Output $rustcVer
+          cargo --version
+          $verKey = ($rustcVer -replace '[^a-zA-Z0-9._-]', '_')
+          "version=$verKey" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -32,14 +51,32 @@ jobs:
           key: windows-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             windows-cargo-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          node-version: 24
-          package-manager-cache: false
-      - name: Ensure Rust stable toolchain
+          path: ${{ env.ZTB_REUSE_CACHE_DIR }}
+          key: windows-target-v1-${{ matrix.mode }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+      - run: npm run verify -- --mode=${{ matrix.mode }} --reuse-cache
+      - name: Trim workspace artifacts and lock before cache save
+        if: always()
         shell: pwsh
         run: |
-          rustup update stable --no-self-update
-          rustc --version
-          cargo --version
-      - run: npm run verify -- --mode=${{ matrix.mode }}
+          $cacheDir = $env:ZTB_REUSE_CACHE_DIR
+          if (-not (Test-Path -LiteralPath $cacheDir)) { exit 0 }
+          $lockFile = Join-Path $cacheDir 'cache.lock'
+          if (Test-Path -LiteralPath $lockFile) { Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue }
+          foreach ($profile in @('debug', 'release')) {
+            $pDir = Join-Path $cacheDir $profile
+            if (-not (Test-Path -LiteralPath $pDir)) { continue }
+            $incDir = Join-Path $pDir 'incremental'
+            if (Test-Path -LiteralPath $incDir) { Remove-Item -LiteralPath $incDir -Recurse -Force -ErrorAction SilentlyContinue }
+            Get-ChildItem -LiteralPath $pDir -Force -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^(ZGSTokenBar|zgs[-_])' } |
+              Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            foreach ($sub in @('deps', '.fingerprint', 'build')) {
+              $subDir = Join-Path $pDir $sub
+              if (-not (Test-Path -LiteralPath $subDir)) { continue }
+              Get-ChildItem -LiteralPath $subDir -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match '^(lib)?(ZGSTokenBar|zgs[-_])' } |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }

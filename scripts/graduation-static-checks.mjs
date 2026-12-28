@@ -48,6 +48,7 @@ if (!/^pwsh\s+-NoProfile\b/.test(packageConfig.scripts.dist)) {
 for (const scriptPath of [
   'scripts/build-native-portable.ps1',
   'scripts/cleanup-task.ps1',
+  'scripts/deploy-local.ps1',
 ]) {
   const source = fs.readFileSync(scriptPath, 'utf8');
   if (!/^#Requires -Version 7\.0\s/m.test(source)) {

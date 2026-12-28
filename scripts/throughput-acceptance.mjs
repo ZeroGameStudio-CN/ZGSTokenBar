@@ -73,7 +73,7 @@ async function until(matches) {
     assert.equal(child.exitCode, null);
     const result = inspect();
     if (result && matches(result)) return result;
-    await wait(180);
+    await wait(75);
   } while (Date.now() < deadline);
   assert.fail('Timed out waiting for packaged throughput sample');
 }
@@ -288,7 +288,7 @@ const second = spawn(app, ['--isolated-monitor'], { env, windowsHide: true, stdi
 const secondExit = once(second,'exit');
 let checked = false;
 try {
-  for(let i=0;i<45;i++) {
+  for(let i=0;i<90;i++) {
     const r=call(['window','inspect']);
     if(r.ok && r.result.processId===second.pid && r.result.buildId.toLowerCase()===buildId &&
       resolve(r.result.dataDirectory).toLowerCase()===env.ZGSTOKENBAR_DATA_DIRECTORY.toLowerCase()){
@@ -298,7 +298,7 @@ try {
       assert(Array.isArray(r.result.healthIssues));
       break;
     }
-    await wait(150);
+    await wait(75);
   }
   assert(checked);
 } finally {

@@ -1933,7 +1933,14 @@ pub fn spawn_background_runtime(
                 first_pass = false;
                 crate::webview::trim_process_memory();
             }
-            tokio::time::sleep(Duration::from_millis(if fast_tick { 1000 } else { 2000 })).await;
+            tokio::time::sleep(Duration::from_millis(if inspect_only {
+                200
+            } else if fast_tick {
+                1000
+            } else {
+                2000
+            }))
+            .await;
         }
     });
 

@@ -14,6 +14,9 @@
     "dist": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-native-portable.ps1",
     "verify": "node scripts/graduation-gate.mjs",
     "verify:fast": "node scripts/graduation-gate.mjs --mode=tests --reuse-cache",
+    "verify:reuse": "node scripts/graduation-gate.mjs --reuse-cache",
+    "deploy:local": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-local.ps1",
+    "review:packet": "node scripts/build-review-packet.mjs",
     "audit:security": "npm audit --audit-level=high"
   },
   "keywords": [
