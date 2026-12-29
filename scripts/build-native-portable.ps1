@@ -270,7 +270,7 @@ try {
     $committed = $true
   }
   catch {
-    foreach ($item in @($moved | Sort-Object Name -Descending)) {
+    foreach ($item in @($moved | Sort-Object { $_.Name } -Descending)) {
       if (Test-Path -LiteralPath $item.Final) {
         Move-Item -LiteralPath $item.Final -Destination $item.Stage
       }

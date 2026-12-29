@@ -58,7 +58,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.rust.outputs.cache_dir }}
-          key: windows-target-v1-${{ matrix.mode }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml') }}
+          key: windows-target-v1-${{ matrix.mode }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml') }}
       - run: npm run verify -- --mode=${{ matrix.mode }} --reuse-cache
       - name: Trim workspace artifacts and lock before cache save
         if: always()

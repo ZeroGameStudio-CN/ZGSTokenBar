@@ -10,8 +10,8 @@ ZGSTokenBar 是一个开源、本地优先的 Windows 任务栏 AI 用量监控�
   - 每次响应按与窗口重叠的时间比例计入。总速由已确认输出和在途估算组成。
   - 将**最近一次 LLM 纯解码速率**（Codex 优先解析 `token_usage_record` 扣除工具耗时，Grok 优先使用 `apiDurationMs`）、**30s 窗口贡献**与**整轮平均速率**清晰拆分展示。
   - 在途估算在静默 120 秒内保持满置信，随后线性衰减，180 秒归零。保留 240 秒历史用于绘制 60 秒曲线。
-- **本机数据**沿用 `%APPDATA%\ZGSTokenBar` 下的 `settings.json`（v2）、`codex-token-usage-index.json`（schema 9，完整保留 `historicalBaselineTokens` 历史总账）、`provider-token-ledger-v1.json`（schema 2）、`quota-cache.json`、`codex-imports.v1.dpapi`、`cockpit-accounts.json` 与 `network-traffic-history.json`。
-- **多平台配额与账号同步**：内置 Codex（本机 OAuth、Bridge 多实例、DPAPI 导入库、Cockpit 同步，保留 `previousReset`）、Claude、Antigravity（本机 + Cockpit）、Grok、Cursor、GitHub Copilot、DeepSeek、OpenCode、xAI 与 OpenRouter 监控，支持按套餐档位过滤显示。
+- **本机数据**沿用 `%APPDATA%\ZGSTokenBar` 下的 `settings.json`（v2）、`codex-token-usage-index.json`（schema 9，完整保留 `historicalBaselineTokens` 历史总账）、`provider-token-ledger-v1.json`（schema 2）、`quota-cache.json`、`codex-imports.v1.dpapi`、`provider-accounts.v1.dpapi`、`cockpit-accounts.json` 与 `network-traffic-history.json`。
+- **多平台配额与账号同步**：内置 Codex（本机 OAuth、Bridge 多实例、DPAPI 导入库，保留 `previousReset`）、Claude、Antigravity（本机 CLI + DPAPI 库）、Grok、Cursor、GitHub Copilot、DeepSeek、OpenCode、xAI 与 OpenRouter 监控，通过独立 DPAPI 凭据库直查配额（支持按需一次性从 Cockpit 导入，运行时零依赖），并支持按套餐档位过滤显示。
 - **Router v5 实时看板**：直连本机 `http://127.0.0.1:18761` Direct Core + Verify Router v5，实时展示在线验证槽位、等待队列、可搜索历史记录及原始 JSON 详情弹窗。
 - **会话隔离命名管道与原生 CLI**：`\\.\pipe\ZGSTokenBar.v1.s<sid>`（内核级拒绝远程客户端）及完整 `ZGSTokenBar.Cli.exe --json` 命令行控制。
 - **无遥测、无云同步。**
@@ -35,6 +35,7 @@ ZGSTokenBar.Cli.exe app status --json
 ZGSTokenBar.Cli.exe window inspect --json
 ZGSTokenBar.Cli.exe config prefs --json
 ZGSTokenBar.Cli.exe plugin list --json
+ZGSTokenBar.Cli.exe accounts list --json
 ZGSTokenBar.Cli.exe codex-accounts quota --json
 ZGSTokenBar.Cli.exe cockpit-accounts sync --json
 ZGSTokenBar.Cli.exe codex-usage summary --json

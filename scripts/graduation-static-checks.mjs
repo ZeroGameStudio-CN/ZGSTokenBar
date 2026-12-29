@@ -45,6 +45,9 @@ for (const script of ['build', 'test', 'dist', 'verify']) {
 if (!/^pwsh\s+-NoProfile\b/.test(packageConfig.scripts.dist)) {
   fail('dist script must invoke PowerShell 7 through pwsh');
 }
+if (packageConfig.scripts['deploy:local'] && !/^pwsh\s+-NoProfile\b/.test(packageConfig.scripts['deploy:local'])) {
+  fail('deploy:local script must invoke PowerShell 7 through pwsh');
+}
 for (const scriptPath of [
   'scripts/build-native-portable.ps1',
   'scripts/cleanup-task.ps1',
@@ -94,6 +97,22 @@ if (!/name\s*=\s*"zgs-cli"/.test(cliManifest)) {
   fail('crates/zgs-cli/Cargo.toml must build the zgs-cli binary');
 }
 
+const noticesSource = fs.readFileSync('assets/THIRD_PARTY_NOTICES.md', 'utf8');
+const appSourceBundle = collectTextFiles('crates/zgs-app/src')
+  .map(file => fs.readFileSync(file, 'utf8'))
+  .join('\n');
+if (fs.existsSync('assets/icons')) {
+  for (const entry of fs.readdirSync('assets/icons', { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    if (!appSourceBundle.includes(`assets/icons/${entry.name}`)) {
+      fail(`unused icon asset not referenced in crates/zgs-app/src: assets/icons/${entry.name}`);
+    }
+    if (!noticesSource.includes(entry.name)) {
+      fail(`icon asset missing attribution in assets/THIRD_PARTY_NOTICES.md: assets/icons/${entry.name}`);
+    }
+  }
+}
+
 const activeFiles = [
   ...collectTextFiles('crates'),
   ...collectTextFiles('scripts'),
@@ -104,6 +123,9 @@ const activeFiles = [
   'Cargo.toml',
   'rust-toolchain.toml',
   'package.json',
+  '.gitignore',
+  '.gitleaks.toml',
+  'AGENTS.md',
   'README.md',
   'README.zh-CN.md',
   'SECURITY.md',

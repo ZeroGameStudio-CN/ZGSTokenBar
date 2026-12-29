@@ -2,12 +2,6 @@ node_modules/
 dist/
 release/
 target/
-artifacts/taskbar-mini/
-native/**/bin/
-native/**/obj/
-**/bin/
-**/obj/
-native/*.png
 assets/screenshot.png
 assets/icon.png
 assets/icon-128.png

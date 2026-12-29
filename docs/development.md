@@ -13,7 +13,7 @@ Default agent closeout and standing local-update authorization are defined in [A
 ## Workspace Layout
 
 ```text
-Cargo.toml                    Rust workspace root (3 crates, release opt-level="z", thin LTO, CGU=16, dev deps debug=0)
+Cargo.toml                    Rust workspace root (3 crates, release opt-level="z", fat LTO, CGU=16, dev deps debug=0)
 rust-toolchain.toml           Pinned stable Rust channel
 crates/zgs-core/              Settings, sliding-window tok/s engine, unified conversation scanner,
                               token ledgers (schema 9 + v1), DPAPI/AES-GCM vault, quota providers,
@@ -21,7 +21,7 @@ crates/zgs-core/              Settings, sliding-window tok/s engine, unified con
 crates/zgs-cli/               Native Rust CLI (packaged as ZGSTokenBar.Cli.exe)
 crates/zgs-app/               Native Win32 + Direct2D/DirectWrite taskbar dock, tray icon,
                               host job-object escape, lazy WebView2 SPA panels (embedded HTML/CSS/JS)
-assets/                       10 official provider PNG icons, app.manifest, THIRD_PARTY_NOTICES.md
+assets/                       9 official provider PNG icons, icon.ico, readme-icon.png, app.manifest, THIRD_PARTY_NOTICES.md
 scripts/                      Portable packaging, graduation gate, contract tests, CLI acceptance, cleanup
 ```
 

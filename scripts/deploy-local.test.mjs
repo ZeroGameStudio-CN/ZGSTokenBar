@@ -161,6 +161,25 @@ test('deploy-local fails closed on tampered checksum or mismatched verified-expo
     assert.equal(res.json.ok, false);
     assert.match(res.json.error, /SHA-256 mismatch/i);
     assert.equal(fs.existsSync(path.join(releaseRoot, `ZGSTokenBar-v${version}`)), false);
+
+    // Mismatched cliSha256 or zipSha256 in verified-export.json must also fail closed
+    for (const field of ['cliSha256', 'zipSha256']) {
+      const stageMetaBad = path.join(root, `stage-meta-bad-${field}`);
+      createFakePackage(stageMetaBad, version, `meta-${field}`, { writeMetaCommit: '0'.repeat(40) });
+      const metaPath = path.join(stageMetaBad, 'verified-export.json');
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      meta[field] = 'f'.repeat(64);
+      fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
+      const metaRes = runDeploy([
+        '-StageDir', stageMetaBad,
+        '-ReleaseRoot', releaseRoot,
+        '-SkipGitCheck',
+        '-SkipLaunch',
+      ]);
+      assert.notEqual(metaRes.status, 0);
+      assert.equal(metaRes.json.ok, false);
+      assert.match(metaRes.json.error, new RegExp(`verified-export\\.json ${field} mismatch`, 'i'));
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

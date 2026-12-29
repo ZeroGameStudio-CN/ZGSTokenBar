@@ -6,12 +6,12 @@ ZGSTokenBar v3.0.0 is a native single-process Rust application (`crates/zgs-core
 
 | Provider | Account / Credential Source | Quota / Balance Endpoint |
 | --- | --- | --- |
-| Codex | `~/.codex/auth.json`, bridge instances, DPAPI vault (`codex-imports.v1.dpapi`), and Cockpit sync | `GET https://chatgpt.com/backend-api/wham/usage` (+ `/wham/profiles/me` and reset cards) |
+| Codex | `~/.codex/auth.json`, bridge instances, DPAPI vault (`codex-imports.v1.dpapi`), and optional one-shot Cockpit import | `GET https://chatgpt.com/backend-api/wham/usage` (+ `/wham/profiles/me` and `/wham/rate-limit-reset-credits`) |
 | Claude | `~/.claude/.credentials.json` (optional auto-refresh when enabled) | `GET https://api.anthropic.com/api/oauth/usage` |
-| Antigravity / Gemini | Local AGY CLI (`agy --prompt /usage --output-format json`) + Cockpit cache | Headless CLI quota JSON (closed stdin, `CREATE_NO_WINDOW`, `kill_on_drop`, bounded timeout) |
-| Grok | `~/.grok/auth.json`, `GROK_OAUTH_TOKEN`, or `grok usage --json` fallback | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` |
-| Cursor | Cursor `state.vscdb` (`cursorAuth/accessToken`) | `GET https://cursor.com/api/usage-summary` |
-| GitHub Copilot | GitHub CLI `hosts.yml` and Copilot `hosts.json` / `apps.json` | `GET https://api.github.com/copilot_internal/user` |
+| Antigravity / Gemini | Local AGY CLI (`agy usage --json`) and DPAPI vault (`provider-accounts.v1.dpapi`, no runtime Cockpit dependency) | Headless `agy usage --json` (closed stdin, `CREATE_NO_WINDOW`, `kill_on_drop`, bounded timeout; isolated per-account staging for vault entries) |
+| Grok | `~/.grok/auth.json`, `GROK_OAUTH_TOKEN`, DPAPI vault (`provider-accounts.v1.dpapi`), or `grok usage --json` fallback | `GET https://cli-chat-proxy.grok.com/v1/billing?format=credits` |
+| Cursor | Cursor `state.vscdb` (`cursorAuth/accessToken`) and DPAPI vault (`provider-accounts.v1.dpapi`) | `GET https://cursor.com/api/usage-summary` |
+| GitHub Copilot | GitHub CLI `hosts.yml`, Copilot `hosts.json` / `apps.json`, and DPAPI vault (`provider-accounts.v1.dpapi`) | `GET https://api.github.com/copilot_internal/user` |
 | DeepSeek | `DEEPSEEK_API_KEY` or `~/.deepseek/` / `.env` config | `GET https://api.deepseek.com/user/balance` |
 | OpenCode | OpenCode `auth.json` | `GET https://opencode.ai/zen/go/v1/usage` |
 | xAI platform | `XAI_MANAGEMENT_API_KEY` / `XAI_API_KEY` + `XAI_TEAM_ID` (or `~/.xai/config.json`) | `GET https://management-api.x.ai/v1/billing/teams/{team}/prepaid/balance` |

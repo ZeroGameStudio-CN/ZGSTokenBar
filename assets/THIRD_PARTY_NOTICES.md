@@ -13,7 +13,6 @@ This document lists third-party assets and statically linked Rust crates distrib
 - `cursor-official-icon.png` is Cursor's official site icon (<https://cursor.com/apple-touch-icon.png>).
 - `opencode-official-icon.png` is OpenCode's official site icon (<https://opencode.ai/apple-touch-icon.png>).
 - `openrouter-official-icon.png` is OpenRouter's official site favicon (<https://openrouter.ai/favicon.ico>).
-- `fluent-clock-20-regular.png` (repository asset) is a rasterized copy of `ic_fluent_clock_20_regular` from Microsoft's Fluent UI System Icons: <https://github.com/microsoft/fluentui-system-icons>
 
 The provider marks are used only to identify the services whose quota data is displayed. Anthropic, Claude, OpenAI, ChatGPT, DeepSeek, xAI, Grok, Google, Antigravity, Cursor, OpenCode, OpenRouter, and their marks are trademarks of their respective owners and do not imply endorsement.
 
@@ -159,7 +158,7 @@ Generated from `Cargo.lock` (`cargo tree --target x86_64-pc-windows-msvc -e norm
 
 ### MIT License
 
-Applies to Fluent UI System Icons (`Copyright (c) 2020 Microsoft Corporation`), LobeHub Icons (`Copyright (c) LobeHub`), and MIT-licensed Rust crates listed above (by their respective copyright holders):
+Applies to LobeHub Icons (`Copyright (c) LobeHub`) and MIT-licensed Rust crates listed above (by their respective copyright holders):
 
 > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 >

@@ -127,12 +127,15 @@ function Invoke-ZtbCli([string] $CliPath, [string[]] $Arguments, [string] $DataD
   }
   $proc = [Diagnostics.Process]::Start($psi)
   try {
-    $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $proc.StandardError.ReadToEnd()
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
     if (-not $proc.WaitForExit(10000)) {
       try { $proc.Kill() } catch {}
       throw "CLI timed out: $CliPath $($Arguments -join ' ')"
     }
+    [void][Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask), 2000)
+    $stdout = if ($stdoutTask.IsCompletedSuccessfully) { $stdoutTask.Result } else { '' }
+    $stderr = if ($stderrTask.IsCompletedSuccessfully) { $stderrTask.Result } else { '' }
     $parsed = $null
     if (-not [string]::IsNullOrWhiteSpace($stdout)) {
       try { $parsed = $stdout | ConvertFrom-Json -AsHashtable } catch { $parsed = $null }
@@ -248,6 +251,20 @@ function Copy-PackageSet([string] $SrcDir, [string] $DstDir, [string] $Ver) {
   }
 }
 
+function Start-TargetApp([string] $ExePath, [string] $WorkDir, [string] $DataDirOverride) {
+  if ([string]::IsNullOrWhiteSpace($DataDirOverride)) {
+    Start-Process -FilePath $ExePath -WorkingDirectory $WorkDir | Out-Null
+    return
+  }
+  $psi = [Diagnostics.ProcessStartInfo]::new()
+  $psi.FileName = $ExePath
+  $psi.WorkingDirectory = $WorkDir
+  $psi.UseShellExecute = $false
+  $psi.Environment['ZGSTOKENBAR_DATA_DIRECTORY'] = [IO.Path]::GetFullPath($DataDirOverride)
+  $proc = [Diagnostics.Process]::Start($psi)
+  if ($proc) { $proc.Dispose() }
+}
+
 function Swap-ReleaseAtomically([string] $SrcPackageRoot, [string] $DstReleaseRoot, [string] $Ver) {
   $guid = [Guid]::NewGuid().ToString('N')
   $stageSwap = Join-Path $DstReleaseRoot ".deploy-stage-$guid"
@@ -285,7 +302,7 @@ function Swap-ReleaseAtomically([string] $SrcPackageRoot, [string] $DstReleaseRo
     }
     $committed = $true
   } catch {
-    foreach ($item in @($movedNew | Sort-Object Name -Descending)) {
+    foreach ($item in @($movedNew | Sort-Object { $_.Name } -Descending)) {
       if (Test-Path -LiteralPath $item.Final) {
         try { Move-Item -LiteralPath $item.Final -Destination $item.Stage } catch {}
       }
@@ -297,8 +314,10 @@ function Swap-ReleaseAtomically([string] $SrcPackageRoot, [string] $DstReleaseRo
     }
     throw
   } finally {
-    if ($committed -and (Test-Path -LiteralPath $oldHold)) {
-      Remove-Item -LiteralPath $oldHold -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $oldHold) {
+      if ($committed -or @(Get-ChildItem -LiteralPath $oldHold -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+        Remove-Item -LiteralPath $oldHold -Recurse -Force -ErrorAction SilentlyContinue
+      }
     }
     if (Test-Path -LiteralPath $stageSwap) {
       Remove-Item -LiteralPath $stageSwap -Recurse -Force -ErrorAction SilentlyContinue
@@ -444,6 +463,12 @@ try {
     if ($meta.appSha256 -and $meta.appSha256.ToLowerInvariant() -ne $expectedAppSha256) {
       throw 'verified-export.json appSha256 mismatch.'
     }
+    if ($meta.cliSha256 -and $meta.cliSha256.ToLowerInvariant() -ne $expectedCliSha256) {
+      throw 'verified-export.json cliSha256 mismatch.'
+    }
+    if ($meta.zipSha256 -and $meta.zipSha256.ToLowerInvariant() -ne $expectedZipSha256) {
+      throw 'verified-export.json zipSha256 mismatch.'
+    }
     if (-not $SkipGitCheck -and $meta.commit -and $meta.commit -ne $headSha) {
       throw "Staged build commit ($($meta.commit)) does not match HEAD ($headSha)."
     }
@@ -518,6 +543,11 @@ try {
       }
       Wait-FileUnlocked $targetAppExe 4000
       Wait-FileUnlocked $targetCliExe 4000
+    } elseif (-not $SkipLaunch) {
+      $unresponsivePids = @(Get-RunningAppPidsForExe $targetAppExe)
+      if ($unresponsivePids.Count -gt 0) {
+        throw "Existing ZGSTokenBar process(es) ($($unresponsivePids -join ', ')) are running from $targetAppExe but did not answer window inspect; exit cleanly before deploying."
+      }
     }
 
     # 8) Atomic file replacement & post-copy SHA-256 verification
@@ -529,7 +559,7 @@ try {
 
     # 9) Launch & runtime acceptance + external Win32 job-object check
     if (-not $SkipLaunch) {
-      Start-Process -FilePath $targetAppExe -WorkingDirectory $targetAppDir | Out-Null
+      Start-TargetApp -ExePath $targetAppExe -WorkDir $targetAppDir -DataDirOverride $DataDirectory
 
       $blockingIssues = @('settings_read_only', 'network_history_save_failed', 'taskbar_detached', 'usage_stale')
       $liveResult = $null
@@ -672,7 +702,7 @@ try {
           throw 'Restored backup SHA-256 mismatch.'
         }
         if (-not $SkipLaunch -and $wasRunning) {
-          Start-Process -FilePath $targetAppExe -WorkingDirectory $targetAppDir | Out-Null
+          Start-TargetApp -ExePath $targetAppExe -WorkDir $targetAppDir -DataDirOverride $DataDirectory
         }
         $rollbackInfo.status = 'restored'
         $rollbackInfo.reason = "Restored recorded backup from $backupDir"

@@ -2,7 +2,7 @@
 
 - Docked or floating compact Mini with topology-aware placement.
 - Claude and Codex quota windows with reset time, health, caching, and pace estimates.
-- Separate, default-collapsed Grok and Antigravity cards have independent Settings switches. Antigravity reads its model quota through the signed-in local CLI; Grok reports unavailable when its local CLI cannot expose plan usage.
+- Separate, default-collapsed Grok and Antigravity cards have independent Settings switches. Antigravity reads its model quota through the signed-in local CLI and independent DPAPI vault (`provider-accounts.v1.dpapi`); Grok queries its billing endpoint directly or via vault credentials and reports unavailable when no credential or CLI quota is available.
 - Built-in providers (Codex, Claude, Antigravity, Grok, Cursor, GitHub Copilot, DeepSeek, OpenCode, xAI, OpenRouter) with individual module switches and no duplicate API-key entry.
 - Local Codex, Claude (including subagent rollouts), Antigravity, and Grok token/cache-hit summaries plus Today, 7d, 30d, and All-Time API-equivalent USD estimates without conversation-content retention.
 - Hover over a platform to filter the native session list. Move into the list to browse that platform. The tray usage page also offers model filtering, provider ordering, collapsible ledgers and a 30-day calendar breakdown.
@@ -14,5 +14,4 @@
 - Local CPU, memory, disk, and GPU metrics.
 - Start-at-login registration.
 - Reorderable Mini blocks with per-block collapse and width preferences. Account width limits the number of visible rings.
-- Built-in providers with individual switches.
 - Current-user named-pipe API and a native Rust CLI.
