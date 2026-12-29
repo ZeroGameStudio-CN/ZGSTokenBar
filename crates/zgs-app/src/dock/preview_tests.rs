@@ -1390,3 +1390,80 @@ fn hover_preview_192dpi_atomic_present_warm_isolation_and_failure_recovery() {
 
     unsafe { DestroyWindow(hwnd).unwrap() };
 }
+
+#[test]
+fn quota_card_renders_official_reset_forecast_and_hover_details() {
+    let now = Utc::now();
+    let card: QuotaCard = serde_json::from_value(json!({
+        "provider": "codex",
+        "key": "codex.forecast.test",
+        "active": true,
+        "source": "api",
+        "label": "Codex · Pro",
+        "badge": "Pro",
+        "accent": "#45bfa3",
+        "capturedAt": now,
+        "windows": [{
+            "label": "5h",
+            "usedPercent": 22.0,
+            "resetsAt": now + chrono::Duration::hours(3),
+            "durationSeconds": 18000
+        }]
+    }))
+    .unwrap();
+    let forecast = zgs_core::reset_forecast::ProviderResetForecast {
+        provider: "codex".into(),
+        product: "Codex".into(),
+        status: "imminent".into(),
+        active_forecast: Some(zgs_core::reset_forecast::ResetForecastEvent {
+            event_id: "2137714741552595054".into(),
+            signal: "imminent".into(),
+            announced_at: Some(now - chrono::Duration::hours(2)),
+            expected_at: Some(now + chrono::Duration::hours(14)),
+            summary_zh: "官方称明天将再次重置额度。".into(),
+            summary_en: "Official reset scheduled tomorrow.".into(),
+            source: "deepseek+reset-archive".into(),
+            via: Some("NextReset".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let tokens = UnifiedTokenSummary::default();
+    let ui_hover = PreviewState { pointer: Some((120, 299)), pinned: true, ..Default::default() };
+
+    let zh_card = PreviewCard::quota_with_forecast(
+        &card,
+        card.windows.first(),
+        true,
+        &tokens,
+        None,
+        None,
+        Some(&forecast),
+        &ui_hover,
+        true,
+    );
+    assert!(zh_card.contains_label("官方预告"), "missing zh forecast label");
+    assert_eq!(zh_card.detail(), "benefits");
+    assert!(
+        zh_card.contains_text("官方称明天将再次重置额度"),
+        "hovering forecast row must inspect Chinese summary"
+    );
+
+    let en_card = PreviewCard::quota_with_forecast(
+        &card,
+        card.windows.first(),
+        true,
+        &tokens,
+        None,
+        None,
+        Some(&forecast),
+        &ui_hover,
+        false,
+    );
+    assert!(en_card.contains_label("Forecast"), "missing en forecast label");
+    assert_eq!(en_card.detail(), "benefits");
+    assert!(
+        en_card.contains_text("Official reset scheduled tomorrow"),
+        "hovering forecast row must inspect English summary"
+    );
+}

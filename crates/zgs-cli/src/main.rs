@@ -13,11 +13,13 @@ use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::{
     list_cockpit_accounts, manage_codex_accounts, manage_provider_accounts, sync_cockpit_accounts,
 };
+use zgs_core::reset_forecast::{load_cached_reset_forecast, refresh_reset_forecast};
 use zgs_core::router::{RouterClient, is_hex};
 use zgs_core::settings::{
-    ALL_MODULES, AppSettings, SettingsError, apply_startup_registration, normalize_grain,
-    normalize_period, normalize_provider_list, normalize_ring_window_mode, normalize_router_scope,
-    normalize_selected_provider, parse_tiers,
+    ALL_MODULES, AppSettings, MODULE_RESET_FORECAST, SettingsError, apply_startup_registration,
+    normalize_grain, normalize_period, normalize_provider_list, normalize_reset_forecast_mode,
+    normalize_ring_window_mode, normalize_router_scope, normalize_selected_provider, parse_tiers,
+    validate_reset_forecast_url,
 };
 
 struct CliOpts {
@@ -162,6 +164,7 @@ async fn dispatch(opts: &CliOpts) -> i32 {
         "mini" => cmd_mini(rest, opts).await,
         "window" => cmd_window(rest, opts).await,
         "router" => cmd_router(rest, opts).await,
+        "reset-forecast" => cmd_reset_forecast(rest, opts).await,
         "accounts" => cmd_accounts(rest, opts).await,
         "codex-accounts" => cmd_codex_accounts(rest, opts).await,
         "cockpit-accounts" => cmd_cockpit_accounts(rest, opts).await,
@@ -192,6 +195,7 @@ fn cmd_help(as_json: bool) -> i32 {
         "mini move <dock-block-id> [before-dock-block-id] [--expected-ui-revision <n>]",
         "window inspect",
         "router show|hide|verify|history|details|projects|project <key|all>",
+        "reset-forecast status|refresh|config [--mode auto|custom|public|off] [--url <https-url|none>] [--poll-minutes <1-60>] [--alerts on|off] [--enable|--disable]",
         "accounts list|preview|import|verify|remove (see accounts help)",
         "codex-accounts list|preview|sync|import|remove|quota|strategy|tiers|open (see codex-accounts help)",
         "cockpit-accounts sync|list [--platform <id>] [--offset <n>]",
@@ -1581,6 +1585,270 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
         json!({"output": out_path, "rows": result.rows,"scope":"codex","range":range,"sort":sort_by,"retention":"latest-turn-per-session","unpricedRows":result.unpriced}),
         None,
     )
+}
+
+async fn cmd_reset_forecast(args: &[String], opts: &CliOpts) -> i32 {
+    let sub = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "status".into());
+    let rest: &[String] = if args.len() > 1 { &args[1..] } else { &[] };
+    match sub.as_str() {
+        "help" | "-h" | "--help" => emit_ok(
+            opts.json,
+            "reset-forecast help",
+            json!({
+                "commands": [
+                    "reset-forecast status",
+                    "reset-forecast refresh",
+                    "reset-forecast config [--mode auto|custom|public|off] [--url <https-url|none>] [--poll-minutes <1-60>] [--alerts on|off] [--enable|--disable]"
+                ]
+            }),
+            Some(
+                "reset-forecast status|refresh|config\n  config options:\n    --mode auto|custom|public|off\n    --url <https-url|http://127.0.0.1:...|none>\n    --poll-minutes <1-60>\n    --alerts on|off\n    --enable | --disable",
+            ),
+        ),
+        "status" => {
+            if !rest.is_empty() {
+                return emit_err(
+                    opts.json,
+                    "reset-forecast status",
+                    "invalid_arguments",
+                    "reset-forecast status takes no arguments.",
+                    false,
+                    2,
+                );
+            }
+            if opts.profile != "headless" {
+                let resp = invoke_desktop("resetForecast.get", None, opts).await;
+                if let Some(code) = desktop_or_fallback(resp, "reset-forecast status", opts) {
+                    return code;
+                }
+            }
+            let paths = AppPaths::resolve();
+            let settings = match AppSettings::load_checked(&paths) {
+                Ok(s) => s,
+                Err(e) => {
+                    return emit_err(
+                        opts.json,
+                        "reset-forecast status",
+                        "settings_unavailable",
+                        &e.to_string(),
+                        false,
+                        4,
+                    );
+                }
+            };
+            let snap = load_cached_reset_forecast(&paths, &settings);
+            emit_ok(
+                opts.json,
+                "reset-forecast status",
+                json!({
+                    "enabled": settings.is_reset_forecast_enabled(),
+                    "moduleEnabled": settings.is_module_enabled(MODULE_RESET_FORECAST, false),
+                    "mode": settings.reset_forecast_mode,
+                    "feedUrl": settings.reset_forecast_feed_url,
+                    "pollMinutes": settings.reset_forecast_poll_minutes,
+                    "alerts": settings.reset_forecast_alerts,
+                    "snapshot": snap,
+                }),
+                None,
+            )
+        }
+        "refresh" => {
+            if !rest.is_empty() {
+                return emit_err(
+                    opts.json,
+                    "reset-forecast refresh",
+                    "invalid_arguments",
+                    "reset-forecast refresh takes no arguments.",
+                    false,
+                    2,
+                );
+            }
+            if opts.profile != "headless" {
+                let eff_timeout = if opts.timeout_explicit {
+                    opts.timeout
+                } else {
+                    opts.timeout.max(Duration::from_secs(20))
+                };
+                let resp = invoke_desktop_with_timeout("resetForecast.refresh", None, eff_timeout).await;
+                if let Some(code) = desktop_or_fallback(resp, "reset-forecast refresh", opts) {
+                    return code;
+                }
+            }
+            let paths = AppPaths::resolve();
+            let settings = match AppSettings::load_checked(&paths) {
+                Ok(s) => s,
+                Err(e) => {
+                    return emit_err(
+                        opts.json,
+                        "reset-forecast refresh",
+                        "settings_unavailable",
+                        &e.to_string(),
+                        false,
+                        4,
+                    );
+                }
+            };
+            let zh = settings.locale.to_ascii_lowercase().starts_with("zh");
+            let (snap, _) = refresh_reset_forecast(&paths, &settings, zh).await;
+            emit_ok(
+                opts.json,
+                "reset-forecast refresh",
+                json!({
+                    "enabled": settings.is_reset_forecast_enabled(),
+                    "mode": settings.reset_forecast_mode,
+                    "feedUrl": settings.reset_forecast_feed_url,
+                    "pollMinutes": settings.reset_forecast_poll_minutes,
+                    "alerts": settings.reset_forecast_alerts,
+                    "snapshot": snap,
+                }),
+                None,
+            )
+        }
+        "config" => {
+            let mut enabled: Option<bool> = None;
+            let mut mode: Option<String> = None;
+            let mut feed_url: Option<String> = None;
+            let mut poll_minutes: Option<i64> = None;
+            let mut alerts: Option<bool> = None;
+            let mut i = 0usize;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--enable" => enabled = Some(true),
+                    "--disable" => enabled = Some(false),
+                    "--mode" => {
+                        i += 1;
+                        let Some(raw) = rest.get(i) else {
+                            return emit_err(opts.json, "reset-forecast config", "invalid_arguments", "Missing value for --mode.", false, 2);
+                        };
+                        let Some(norm) = normalize_reset_forecast_mode(raw) else {
+                            return emit_err(opts.json, "reset-forecast config", "invalid_arguments", "Expected --mode auto|custom|public|off.", false, 2);
+                        };
+                        mode = Some(norm.to_string());
+                    }
+                    "--url" => {
+                        i += 1;
+                        let Some(raw) = rest.get(i) else {
+                            return emit_err(opts.json, "reset-forecast config", "invalid_arguments", "Missing value for --url.", false, 2);
+                        };
+                        let val = if raw.eq_ignore_ascii_case("none") || raw.eq_ignore_ascii_case("clear") {
+                            String::new()
+                        } else {
+                            match validate_reset_forecast_url(raw) {
+                                Ok(v) => v,
+                                Err(e) => return emit_err(opts.json, "reset-forecast config", "invalid_arguments", e, false, 2),
+                            }
+                        };
+                        feed_url = Some(val);
+                    }
+                    "--poll-minutes" => {
+                        i += 1;
+                        let Some(n) = rest.get(i).and_then(|v| v.parse::<i64>().ok()) else {
+                            return emit_err(opts.json, "reset-forecast config", "invalid_arguments", "Expected integer 1..60 for --poll-minutes.", false, 2);
+                        };
+                        if !(1..=60).contains(&n) {
+                            return emit_err(opts.json, "reset-forecast config", "invalid_arguments", "--poll-minutes must be between 1 and 60.", false, 2);
+                        }
+                        poll_minutes = Some(n);
+                    }
+                    "--alerts" => {
+                        i += 1;
+                        let Some(raw) = rest.get(i) else {
+                            return emit_err(opts.json, "reset-forecast config", "invalid_arguments", "Missing value for --alerts.", false, 2);
+                        };
+                        alerts = match raw.to_ascii_lowercase().as_str() {
+                            "on" | "true" | "1" => Some(true),
+                            "off" | "false" | "0" => Some(false),
+                            _ => return emit_err(opts.json, "reset-forecast config", "invalid_arguments", "Expected --alerts on|off.", false, 2),
+                        };
+                    }
+                    other => {
+                        return emit_err(
+                            opts.json,
+                            "reset-forecast config",
+                            "invalid_arguments",
+                            &format!("Unknown option for reset-forecast config: {other}"),
+                            false,
+                            2,
+                        );
+                    }
+                }
+                i += 1;
+            }
+            if enabled.is_none() && mode.is_none() && feed_url.is_none() && poll_minutes.is_none() && alerts.is_none() {
+                // Read-only view of current config
+                let paths = AppPaths::resolve();
+                let settings = match AppSettings::load_checked(&paths) {
+                    Ok(s) => s,
+                    Err(e) => return emit_err(opts.json, "reset-forecast config", "settings_unavailable", &e.to_string(), false, 4),
+                };
+                return emit_ok(
+                    opts.json,
+                    "reset-forecast config",
+                    json!({
+                        "enabled": settings.is_reset_forecast_enabled(),
+                        "moduleEnabled": settings.is_module_enabled(MODULE_RESET_FORECAST, false),
+                        "mode": settings.reset_forecast_mode,
+                        "feedUrl": settings.reset_forecast_feed_url,
+                        "pollMinutes": settings.reset_forecast_poll_minutes,
+                        "alerts": settings.reset_forecast_alerts,
+                    }),
+                    None,
+                );
+            }
+
+            let mut payload = serde_json::Map::new();
+            if let Some(v) = enabled { payload.insert("enabled".into(), json!(v)); }
+            if let Some(v) = &mode { payload.insert("mode".into(), json!(v)); }
+            if let Some(v) = &feed_url { payload.insert("feedUrl".into(), json!(v)); }
+            if let Some(v) = poll_minutes { payload.insert("pollMinutes".into(), json!(v)); }
+            if let Some(v) = alerts { payload.insert("alerts".into(), json!(v)); }
+
+            if opts.profile != "headless" {
+                let resp = invoke_desktop("resetForecast.configure", Some(Value::Object(payload)), opts).await;
+                if let Some(code) = desktop_or_fallback(resp, "reset-forecast config", opts) {
+                    return code;
+                }
+            }
+            let paths = AppPaths::resolve();
+            let mut settings = match AppSettings::load_checked(&paths) {
+                Ok(s) => s,
+                Err(e) => return emit_err(opts.json, "reset-forecast config", "settings_unavailable", &e.to_string(), false, 4),
+            };
+            if let Some(v) = enabled { settings.set_module_enabled(MODULE_RESET_FORECAST, v); }
+            if let Some(v) = mode { settings.reset_forecast_mode = v; }
+            if let Some(v) = feed_url { settings.reset_forecast_feed_url = v; }
+            if let Some(v) = poll_minutes { settings.reset_forecast_poll_minutes = v as i32; }
+            if let Some(v) = alerts { settings.reset_forecast_alerts = v; }
+            let saved = match settings.save_merged(&paths) {
+                Ok(s) => s,
+                Err(e) => return emit_err(opts.json, "reset-forecast config", "settings_unavailable", &e.to_string(), false, 4),
+            };
+            emit_ok(
+                opts.json,
+                "reset-forecast config",
+                json!({
+                    "enabled": saved.is_reset_forecast_enabled(),
+                    "moduleEnabled": saved.is_module_enabled(MODULE_RESET_FORECAST, false),
+                    "mode": saved.reset_forecast_mode,
+                    "feedUrl": saved.reset_forecast_feed_url,
+                    "pollMinutes": saved.reset_forecast_poll_minutes,
+                    "alerts": saved.reset_forecast_alerts,
+                }),
+                None,
+            )
+        }
+        other => emit_err(
+            opts.json,
+            "reset-forecast",
+            "invalid_arguments",
+            &format!("Unknown reset-forecast subcommand: {other}. Expected status|refresh|config|help."),
+            false,
+            2,
+        ),
+    }
 }
 
 fn file_sha256(path: &str) -> Option<String> {

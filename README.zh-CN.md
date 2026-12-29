@@ -25,7 +25,7 @@ npm run verify
 npm run dist
 ```
 
-`npm run verify` 执行完整的非交互终审门禁（静态检查、Node 契约测试、`cargo test --workspace --locked`、便携打包、4 套独立 CLI 验收及 `git diff --check`）；`npm run dist` 在 `release/` 下生成便携目录、ZIP 与 SHA-256 校验文件。
+`npm run verify` 执行完整的非交互终审门禁（静态检查、Node 契约测试、`cargo test --workspace --locked`、便携打包、5 套独立 CLI 验收及 `git diff --check`）；`npm run dist` 在 `release/` 下生成便携目录、ZIP 与 SHA-256 校验文件。
 
 ## 常用 CLI
 
@@ -40,6 +40,7 @@ ZGSTokenBar.Cli.exe codex-accounts quota --json
 ZGSTokenBar.Cli.exe cockpit-accounts sync --json
 ZGSTokenBar.Cli.exe codex-usage summary --json
 ZGSTokenBar.Cli.exe router verify --json
+ZGSTokenBar.Cli.exe reset-forecast status --json
 ```
 
 更多开发与验收约定见 [开发文档](docs/development.md) 与 [隐私与安全](docs/privacy-security.md)。

@@ -11,6 +11,7 @@ use zgs_core::ledger::UnifiedTokenLedger;
 use zgs_core::providers::accounts::manage_codex_accounts;
 use zgs_core::providers::strategy::{QuotaAlertEvent, recommend_codex_accounts};
 use zgs_core::providers::{QuotaEngine, QuotaSnapshot};
+use zgs_core::reset_forecast::{ResetForecastSnapshot, refresh_reset_forecast};
 use zgs_core::router::{RouterClient, RouterDayBucket, RouterOverview};
 use zgs_core::scanner::UnifiedConversationScanner;
 use zgs_core::settings::{MODULE_ROUTER, MODULE_SYSTEM_METRICS, apply_startup_registration};
@@ -44,6 +45,116 @@ pub fn refresh_codex_accounts_cache(state: &Arc<RwLock<SharedAppState>>, main_hw
         s.revs.accounts += 1;
     }
     notify_state_dirty(state, main_hwnd);
+}
+
+/// Single-flight reset-forecast refresh coordinator: deduplicates triggers, updates cached snapshot,
+/// and posts deduplicated tray balloon alerts when new official reset notices arrive.
+pub fn trigger_reset_forecast_refresh(
+    state: Arc<RwLock<SharedAppState>>,
+    main_hwnd: isize,
+    rt: &tokio::runtime::Handle,
+    user_initiated: bool,
+) {
+    let coords = read_state(&state).coords.clone();
+    if user_initiated {
+        coords.forecast_user_initiated.store(true, Ordering::Release);
+    }
+    if coords.forecast_in_flight.swap(true, Ordering::AcqRel) {
+        coords.forecast_pending_rerun.store(true, Ordering::Release);
+        return;
+    }
+    if user_initiated {
+        let zh = read_state(&state).is_zh();
+        {
+            let mut s = write_state(&state);
+            s.set_operation(
+                "refreshResetForecast",
+                "pending",
+                if zh { "正在刷新官方重置预告..." } else { "Refreshing reset forecasts..." },
+            );
+        }
+        notify_state_dirty(&state, main_hwnd);
+    }
+
+    rt.spawn(async move {
+        let mut notify_user = user_initiated;
+        loop {
+            coords.forecast_pending_rerun.store(false, Ordering::Release);
+            notify_user |= coords.forecast_user_initiated.swap(false, Ordering::AcqRel);
+            let (paths, settings, zh) = {
+                let s = read_state(&state);
+                (s.paths.clone(), s.settings.clone(), s.is_zh())
+            };
+            let (snap, alert) = if settings.is_reset_forecast_enabled() {
+                refresh_reset_forecast(&paths, &settings, zh).await
+            } else {
+                (ResetForecastSnapshot::disabled(&settings.reset_forecast_mode), None)
+            };
+            let active = snap.active_count();
+            let err_opt = snap.error.clone();
+            let enabled = snap.enabled;
+            let src_kind = snap.source_kind.clone();
+            {
+                let mut s = write_state(&state);
+                s.reset_forecast = snap;
+                s.revs.quota += 1;
+                s.revs.settings += 1;
+            }
+            if let Some(ev) = alert {
+                push_ui_command(&state, main_hwnd, UiCommand::ShowBalloon(ev));
+            }
+            if coords.forecast_pending_rerun.swap(false, Ordering::AcqRel) {
+                notify_state_dirty(&state, main_hwnd);
+                continue;
+            }
+            coords.forecast_in_flight.store(false, Ordering::Release);
+            if coords.forecast_pending_rerun.swap(false, Ordering::AcqRel)
+                && !coords.forecast_in_flight.swap(true, Ordering::AcqRel)
+            {
+                notify_state_dirty(&state, main_hwnd);
+                continue;
+            }
+            notify_user |= coords.forecast_user_initiated.swap(false, Ordering::AcqRel);
+            {
+                let mut s = write_state(&state);
+                if notify_user {
+                    let (status, msg) = if !enabled {
+                        (
+                            "success",
+                            if zh {
+                                "重置预告模块当前已关闭".to_string()
+                            } else {
+                                "Reset forecast module is disabled".to_string()
+                            },
+                        )
+                    } else if let Some(err) = err_opt {
+                        (
+                            "error",
+                            if zh {
+                                format!("重置预告刷新异常：{err}")
+                            } else {
+                                format!("Reset forecast error: {err}")
+                            },
+                        )
+                    } else {
+                        (
+                            "success",
+                            if zh {
+                                format!("重置预告已更新（{src_kind} · {active} 条有效信号）")
+                            } else {
+                                format!("Reset forecast updated ({src_kind} · {active} active)")
+                            },
+                        )
+                    };
+                    s.set_operation("refreshResetForecast", status, msg);
+                } else {
+                    s.revs.operation += 1;
+                }
+            }
+            notify_state_dirty(&state, main_hwnd);
+            break;
+        }
+    });
 }
 
 /// Single-flight quota refresh coordinator: deduplicates concurrent triggers, updates milestone alerts,
@@ -850,6 +961,38 @@ pub fn spawn_background_runtime(
                 }
             }
             if sleep_or_shutdown(&coords, Duration::from_secs(12 * 3600)).await {
+                break;
+            }
+        }
+    });
+
+    // 7) Scheduled reset-forecast polling loop (skips network completely when disabled; wakes immediately on config change)
+    let rf_state = state.clone();
+    let rt_rf = rt.handle().clone();
+    rt.spawn(async move {
+        let coords = read_state(&rf_state).coords.clone();
+        loop {
+            if coords.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let (enabled, mins) = {
+                let s = read_state(&rf_state);
+                (
+                    s.settings.is_reset_forecast_enabled(),
+                    s.settings.reset_forecast_poll_minutes.clamp(1, 60) as u64,
+                )
+            };
+            if enabled {
+                trigger_reset_forecast_refresh(rf_state.clone(), main_hwnd_raw, &rt_rf, false);
+            }
+            let wait_secs = if enabled { mins * 60 } else { 3600 };
+            if sleep_or_wake_or_shutdown(
+                &coords,
+                &coords.forecast_wake,
+                Duration::from_secs(wait_secs),
+            )
+            .await
+            {
                 break;
             }
         }

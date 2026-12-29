@@ -14,4 +14,5 @@
 - Local CPU, memory, disk, and GPU metrics.
 - Start-at-login registration.
 - Reorderable Mini blocks with per-block collapse and width preferences. Account width limits the number of visible rings.
+- Optional official reset-forecast tracker (`zgstokenbar.monitor.reset-forecast`, off by default): supports custom read-only JSON snapshots (`zgs-reset-forecast/v1`, auto-fallback to public structured `codex-resets.com` / `nextreset.org` feeds) with dock ring badges, native hover-card forecast row, WebView quota banner & history, deduplicated tray balloon alerts, and `ZGSTokenBar.Cli.exe reset-forecast status|refresh|config --json`.
 - Current-user named-pipe API and a native Rust CLI.

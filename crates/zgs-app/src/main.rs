@@ -631,7 +631,9 @@ fn main() {
 }
 
 fn open_trusted_release_url(url: &str) {
-    if !url.starts_with("https://github.com/ZeroGameStudio-CN/ZGSTokenBar/releases/") {
+    let allowed = url.starts_with("https://github.com/ZeroGameStudio-CN/ZGSTokenBar/releases/")
+        || zgs_core::reset_forecast::is_trusted_notice_url(url);
+    if !allowed {
         return;
     }
     let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();

@@ -41,6 +41,7 @@
     expandedTurnKey: '',
     quotaFilter: 'all',
     strategyExpanded: false,
+    forecastExpanded: false,
     routerScope: 'today',
     routerProject: 'all',
     routerSlot: '',
@@ -483,6 +484,7 @@
         )}
         <div class="body-scroll" id="q-scroll">
           <div id="q-focus-bar"></div>
+          <div id="q-reset-forecast-banner"></div>
           <div id="q-strategy-banner"></div>
           <div class="cards-grid" id="q-grid"></div>
         </div>`;
@@ -531,6 +533,7 @@
         <div class="body-scroll" id="s-scroll">
           <div class="card" id="s-dock-card"></div>
           <div class="card" id="s-general-card"></div>
+          <div class="card" id="s-forecast-card"></div>
           <div class="card" id="s-modules-card"></div>
           <div class="card" id="s-codex-card"></div>
           <div class="card" id="s-about-card"></div>
@@ -1282,6 +1285,105 @@
       }
     }
 
+    // Official Reset Forecast Banner (Codex & Antigravity)
+    const rfEl = $('q-reset-forecast-banner');
+    if (rfEl) {
+      const rf = qData.resetForecast || null;
+      if (!rf || !rf.enabled) {
+        setHtml(rfEl, '');
+      } else {
+        const provOrder = ['codex', 'antigravity'];
+        const provEntries = [
+          ...provOrder.map(k => rf.providers?.[k]).filter(Boolean),
+          ...Object.entries(rf.providers || {})
+            .filter(([k]) => !provOrder.includes(k))
+            .map(([, v]) => v),
+        ];
+        const sigMeta = (sig) => {
+          switch (sig) {
+            case 'imminent': return [t('额度重置预告', 'Scheduled Reset'), 'amber'];
+            case 'precursor': return [t('重置预告线索', 'Reset Signal'), 'amber'];
+            case 'banked': return [t('可手动重置额度', 'Banked Reset'), 'ok'];
+            case 'rolling_out': return [t('正在推送重置', 'Rolling Out'), 'ok'];
+            case 'completed': return [t('官方已重置', 'Official Reset'), 'ok'];
+            default: return [t('暂无预告', 'Quiet'), ''];
+          }
+        };
+        const hasImminent = provEntries.some(p => p.status === 'imminent' || p.status === 'precursor');
+        const hasFreshReset = provEntries.some(p => p.status === 'rolling_out' || p.status === 'completed' || p.status === 'banked');
+        const cardCls = hasImminent ? 'card card-forecast-amber' : (hasFreshReset ? 'card card-forecast-ok' : 'card');
+        const srcTag = rf.sourceKind === 'custom'
+          ? t('自建监控源', 'Custom Feed')
+          : rf.fallbackUsed
+            ? t('公开源（已回退）', 'Public (Fallback)')
+            : rf.sourceKind === 'public'
+              ? t('公开结构化源', 'Public Feeds')
+              : rf.sourceKind === 'cache'
+                ? t('本地缓存', 'Cached')
+                : t('等待拉取', 'Pending');
+        const rfStamp = rf.generatedAt || rf.capturedAt ? fmtAgo(rf.generatedAt || rf.capturedAt) : '—';
+        const recentAll = [];
+        for (const p of provEntries) {
+          for (const ev of (p.recentEvents || []).slice(0, 4)) {
+            recentAll.push({ product: p.product || p.provider, provider: p.provider, ...ev });
+          }
+        }
+        recentAll.sort((a, b) => (Date.parse(b.announcedAt || '') || 0) - (Date.parse(a.announcedAt || '') || 0));
+        const renderProvItem = (p) => {
+          const ev = p.activeForecast || p.latestReset || null;
+          const [sigLbl, sigCls] = sigMeta(p.status);
+          const color = PROV_COLORS[p.provider] || DEFAULT_ACCENT;
+          const summary = ev
+            ? (zh() ? (ev.summaryZh || ev.translationZh || ev.originalText || sigLbl) : (ev.summaryEn || ev.originalText || ev.summaryZh || sigLbl))
+            : t('近期未收到官方全站重置通知', 'No recent official reset notice');
+          const timeLine = ev?.expectedAt
+            ? `${t('预计', 'ETA')} <b class="tnum">${esc(fmtLocalShort(ev.expectedAt))}</b> · <span class="amber tnum">${esc(fmtReset(ev.expectedAt))}</span>`
+            : (ev?.announcedAt ? `${t('公告于', 'Posted')} <span class="tnum">${esc(fmtLocalShort(ev.announcedAt))}</span>` : '');
+          const scopeChips = (ev?.modelScope || []).map(m => `<span class="badge">${esc(m)}</span>`).join('');
+          const linkBtn = ev?.url
+            ? `<button class="tiny-btn" data-notice-url="${esc(ev.url)}">${t('原帖 ↗', 'Source ↗')}</button>`
+            : '';
+          return `<div class="rf-item">
+            <div class="card-head">
+              <span class="row-sm min-0"><span class="dot" style="background:${color}"></span><b>${esc(p.product || PROV_NAMES[p.provider] || p.provider)}</b><span class="badge ${sigCls}">${esc(sigLbl)}</span>${scopeChips}</span>
+              ${linkBtn}
+            </div>
+            ${timeLine ? `<div class="card-sub">${timeLine}</div>` : ''}
+            <div class="rf-summary">${esc(summary)}</div>
+          </div>`;
+        };
+        const histHtml = S.forecastExpanded && recentAll.length > 0
+          ? `<div class="rf-history">${recentAll.slice(0, 8).map(ev => {
+              const [sl, sc] = sigMeta(ev.signal);
+              const txt = zh() ? (ev.summaryZh || ev.translationZh || ev.originalText || sl) : (ev.summaryEn || ev.originalText || ev.summaryZh || sl);
+              return `<div class="rf-hist-row">
+                <span class="row-sm min-0"><span class="badge">${esc(ev.product)}</span><span class="badge ${sc}">${esc(sl)}</span><span class="trunc">${esc(txt)}</span></span>
+                <span class="row-sm shrink-0 muted tnum">${esc(fmtLocalShort(ev.expectedAt || ev.announcedAt || ''))}${ev.url ? ` <button class="tiny-btn" data-notice-url="${esc(ev.url)}">↗</button>` : ''}</span>
+              </div>`;
+            }).join('')}</div>`
+          : '';
+        setHtml(rfEl, `<div class="${cardCls}">
+          <div class="card-head">
+            <span class="row-sm min-0">
+              <span class="card-title text-hero">${t('官方额度重置预告', 'Official Reset Forecast')}</span>
+              <span class="badge ${rf.stale ? 'amber' : 'accent'}">${esc(srcTag)}</span>
+              ${rf.stale ? `<span class="badge danger">${t('已陈旧', 'Stale')}</span>` : ''}
+              <span class="card-sub">${esc(rfStamp)}</span>
+            </span>
+            <span class="row-sm shrink-0">
+              ${recentAll.length > 0 ? `<button class="tiny-btn" data-act="toggleForecastHistory">${S.forecastExpanded ? t('收起历史', 'Hide') : `${t('历史', 'History')} (${recentAll.length})`}</button>` : ''}
+              <button class="tiny-btn" data-act="refreshResetForecast" ${op.forecastBusy ? 'disabled' : ''}>${op.forecastBusy ? t('刷新中...', 'Checking...') : t('刷新预告', 'Refresh')}</button>
+            </span>
+          </div>
+          ${rf.error ? `<div class="card-sub danger">${esc(rf.error)}</div>` : ''}
+          ${provEntries.length > 0
+            ? `<div class="rf-grid">${provEntries.map(renderProvItem).join('')}</div>`
+            : `<div class="card-sub">${t('暂未获取到重置预告，点击右侧「刷新预告」或前往设置检查源地址。', 'No forecast data yet. Click Refresh or check Settings.')}</div>`}
+          ${histHtml}
+        </div>`);
+      }
+    }
+
     // Codex Smart Usage Strategy Banner
     const stratEl = $('q-strategy-banner');
     if (stratEl) {
@@ -1914,7 +2016,7 @@
     if (S.mountedView !== 'settings') return false;
     // Never clobber an active <select> or <input> being edited by the user!
     const active = document.activeElement;
-    if (active && (active.tagName === 'SELECT' || (active.tagName === 'INPUT' && active.type === 'number'))) {
+    if (active && (active.tagName === 'SELECT' || (active.tagName === 'INPUT' && (active.type === 'number' || active.type === 'text' || active.type === 'url')))) {
       return false;
     }
     const sd = S.parts.settings || {};
@@ -2034,6 +2136,43 @@
           <input type="checkbox" ${s.usageBoardLightTheme ? 'checked' : ''} data-set-bool="usageBoardLightTheme"></div>
         <div class="setting-row"><span>${t('开机自动启动', 'Launch at login')}</span>
           <input type="checkbox" ${s.openAtLogin ? 'checked' : ''} data-set-bool="openAtLogin"></div>
+      `);
+    }
+
+    const forecastCard = $('s-forecast-card');
+    if (forecastCard) {
+      const rfMod = mods.find(m => m.id === 'zgstokenbar.monitor.reset-forecast');
+      const rfOn = !!rfMod?.enabled;
+      const rfMode = s.resetForecastMode || 'auto';
+      const rfUrl = s.resetForecastFeedUrl || '';
+      const rfPoll = s.resetForecastPollMinutes ?? 5;
+      const rfAlerts = s.resetForecastAlerts !== false;
+      setHtml(forecastCard, `
+        <div class="card-head">
+          <span class="card-title">${t('官方重置预告（Codex / AGY）', 'Official Reset Forecast (Codex / AGY)')}</span>
+          <button class="tiny-btn" data-act="refreshResetForecast" ${op.forecastBusy ? 'disabled' : ''}>${op.forecastBusy ? t('检测中...', 'Testing...') : t('立即拉取 / 测试', 'Fetch / Test')}</button>
+        </div>
+        <div class="card-sub">${t('支持自建只读 JSON 快照与公开结构化源（codex-resets.com / nextreset.org），关闭时不发起任何网络请求', 'Supports custom read-only JSON snapshots and public feeds (codex-resets.com / nextreset.org); makes zero requests when off')}</div>
+        <div class="setting-row"><span>${t('启用官方重置预告', 'Enable official reset forecast')}</span>
+          <input type="checkbox" ${rfOn ? 'checked' : ''} data-mod="zgstokenbar.monitor.reset-forecast"></div>
+        <div class="setting-row"><span>${t('数据源策略', 'Source mode')}</span>
+          <select data-set="resetForecastMode">
+            <option value="auto" ${rfMode === 'auto' ? 'selected' : ''}>${t('自动（优先自建源，异常回退公开源）', 'Auto (custom first, public fallback)')}</option>
+            <option value="custom" ${rfMode === 'custom' ? 'selected' : ''}>${t('仅自定义只读 JSON 源', 'Custom JSON feed only')}</option>
+            <option value="public" ${rfMode === 'public' ? 'selected' : ''}>${t('仅公开结构化源', 'Public structured feeds only')}</option>
+            <option value="off" ${rfMode === 'off' ? 'selected' : ''}>${t('关闭', 'Off')}</option>
+          </select></div>
+        <div class="setting-row">
+          <span>${t('自定义快照 URL（可选，仅存本机）', 'Custom feed URL (optional, local only)')}</span>
+          <div class="rf-url-row">
+            <input class="input-text" id="rf-url-input" type="url" placeholder="https://.../reset-forecast.json" value="${esc(rfUrl)}">
+            <button class="tiny-btn" data-act="saveForecastUrl">${t('保存', 'Save')}</button>
+          </div>
+        </div>
+        <div class="setting-row"><span>${t('轮询间隔（分钟）', 'Poll interval (min)')}</span>
+          <input class="input-num" type="number" min="1" max="60" value="${rfPoll}" data-set="resetForecastPollMinutes"></div>
+        <div class="setting-row"><span>${t('收到新官方重置预告时弹出系统通知', 'Show tray notification on new official reset notice')}</span>
+          <input type="checkbox" ${rfAlerts ? 'checked' : ''} data-set-bool="resetForecastAlerts"></div>
       `);
     }
 
@@ -2251,8 +2390,14 @@
       return;
     }
 
-    const el = e.target.closest('[data-model-key],[data-rctrl],[data-rcat],[data-rpage],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-move-blk],[data-tkey]');
+    const el = e.target.closest('[data-notice-url],[data-model-key],[data-rctrl],[data-rcat],[data-rpage],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-move-blk],[data-tkey]');
     if (!el) return;
+
+    if (el.dataset.noticeUrl) {
+      e.stopPropagation();
+      post('openNoticeUrl', { url: el.dataset.noticeUrl });
+      return;
+    }
 
     if (el.dataset.rctrl) {
       e.stopPropagation();
@@ -2369,6 +2514,14 @@
       if (a === 'toggleTheme') { S.light = !S.light; post('setPref', { key: 'usageBoardLightTheme', value: S.light }); syncTopbarControls(); }
       else if (a === 'togglePin') { S.pinned = !S.pinned; post('setPinned', { pinned: S.pinned }); syncTopbarControls(); S.dirty.add('router'); scheduleFlush(); }
       else if (a === 'toggleStrategy') { S.strategyExpanded = !S.strategyExpanded; S.dirty.add('quota'); scheduleFlush(); }
+      else if (a === 'toggleForecastHistory') { S.forecastExpanded = !S.forecastExpanded; S.dirty.add('quota'); scheduleFlush(); }
+      else if (a === 'saveForecastUrl') {
+        const inp = $('rf-url-input');
+        if (inp) {
+          post('setSetting', { key: 'resetForecastFeedUrl', value: inp.value.trim() });
+          showToast('success', t('已保存重置预告源地址并触发刷新', 'Saved reset forecast URL'));
+        }
+      }
       else if (a === 'cancelRemove') { S.confirmRemoveId = ''; patchAccounts(); }
       else if (a === 'dismissToast') { S.toast = null; renderToast(); }
       else if (a === 'cancelRouterConfirm') { S.routerConfirm = null; renderModal(); }

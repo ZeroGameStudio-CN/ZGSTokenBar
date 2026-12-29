@@ -284,6 +284,10 @@ impl PreviewCard {
     pub fn contains_label(&self, label: &str) -> bool {
         self.0.iter().any(|item| matches!(item,Item::Text(_,_,_,_,_,s) if s==label))
     }
+    #[cfg(test)]
+    pub fn contains_text(&self, needle: &str) -> bool {
+        self.0.iter().any(|item| matches!(item, Item::Text(_, _, _, _, _, s) if s.contains(needle)))
+    }
     pub fn viewport(&self) -> Viewport {
         self.2
     }
@@ -1213,6 +1217,21 @@ impl PreviewCard {
         ui: &PreviewState,
         zh: bool,
     ) -> Self {
+        Self::quota_with_forecast(card, primary, in_use, tokens, advice, usage, None, ui, zh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn quota_with_forecast(
+        card: &QuotaCard,
+        primary: Option<&QuotaWindow>,
+        in_use: bool,
+        tokens: &UnifiedTokenSummary,
+        advice: Option<&CodexAccountAdvice>,
+        usage: Option<&std::collections::BTreeMap<String, crate::state::WindowSample>>,
+        forecast: Option<&zgs_core::reset_forecast::ProviderResetForecast>,
+        ui: &PreviewState,
+        zh: bool,
+    ) -> Self {
         let now = Utc::now();
         let tint = accent(&card.provider);
         let expired = card.subscription_active_until.is_some_and(|end| end <= now);
@@ -1438,7 +1457,36 @@ impl PreviewCard {
             );
         }
 
-        let mut fields = Vec::with_capacity(4);
+        let mut fields = Vec::with_capacity(5);
+        if let Some(ev) = forecast.and_then(|f| f.display_event()) {
+            let is_pending = matches!(ev.signal.as_str(), "imminent" | "precursor");
+            let f_label = if is_pending {
+                if zh { "官方预告" } else { "Forecast" }
+            } else if ev.signal == "banked" {
+                if zh { "重置额度" } else { "Banked" }
+            } else if zh {
+                "官方重置"
+            } else {
+                "Official"
+            };
+            let f_val = if let Some(exp) = ev.expected_at {
+                let local_str = exp.with_timezone(&Local).format("%m/%d %H:%M").to_string();
+                let rem_s = fmt_reset_short(Some(exp), now, zh);
+                if exp > now {
+                    format!("{rem_s} · {local_str}")
+                } else {
+                    format!("{local_str} · {}", if zh { "预计已到" } else { "Due" })
+                }
+            } else if let Some(ann) = ev.announced_at {
+                let local_str = ann.with_timezone(&Local).format("%m/%d %H:%M").to_string();
+                let sig_s = zgs_core::reset_forecast::signal_label(&ev.signal, zh);
+                format!("{sig_s} · {local_str}")
+            } else {
+                zgs_core::reset_forecast::signal_label(&ev.signal, zh).to_string()
+            };
+            let f_col = if is_pending { GOLD } else { MINT };
+            fields.push((f_label, f_val, f_col));
+        }
         if card.provider == "codex" || (card.credits_balance.is_some() && card.balance_text.is_none()) {
             let credits = if billing.credits_unlimited {
                 if zh { "不限".into() } else { "Unlimited".into() }
@@ -1534,7 +1582,24 @@ impl PreviewCard {
             let y = 299 + i as i32 * 23;
             if ui.hit(14, y - 11, 271, 23) {
                 c.highlight(14, y - 10, 271, 21, *col);
-                let extra = if let Some(rc) =
+                let extra = if let Some(ev) = forecast
+                    .and_then(|f| f.display_event())
+                    .filter(|_| matches!(*label, "官方预告" | "官方重置" | "重置额度" | "Forecast" | "Official" | "Banked"))
+                {
+                    let sig = zgs_core::reset_forecast::signal_label(&ev.signal, zh);
+                    let summary = ev.display_summary(zh);
+                    let src = ev.via.as_deref().unwrap_or(ev.source.as_str());
+                    if let Some(exp) = ev.expected_at {
+                        let ts = exp.with_timezone(&Local).format("%m/%d %H:%M");
+                        if zh {
+                            format!("{sig} · 预计 {ts} · {summary} ({src})")
+                        } else {
+                            format!("{sig} · ETA {ts} · {summary} ({src})")
+                        }
+                    } else {
+                        format!("{sig} · {summary} ({src})")
+                    }
+                } else if let Some(rc) =
                     card.reset_cards.as_ref().filter(|_| matches!(*label, "重置卡" | "Reset cards"))
                 {
                     let n = rc.applicable_count.map(|n| n.to_string()).unwrap_or_else(|| "—".into());

@@ -1417,6 +1417,44 @@ impl DockRenderer {
                 );
             }
 
+            // Official reset-forecast beacon at top-left corner when provider has an active/fresh notice
+            if let Some(badge) = ring.forecast_badge {
+                let bx = left + 4.4;
+                let by = r_cy - outer_rad + 2.6;
+                let (glow, core) = match badge {
+                    "imminent" => (rgba(246, 189, 86, 0.34), rgba(246, 189, 86, 1.0)),
+                    "banked" => (rgba(56, 217, 212, 0.34), rgba(56, 217, 212, 1.0)),
+                    _ => (rgba(76, 195, 168, 0.34), rgba(76, 195, 168, 1.0)),
+                };
+                solid.SetColor(&glow);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: bx, Y: by },
+                        radiusX: 4.6,
+                        radiusY: 4.6,
+                    },
+                    solid,
+                );
+                solid.SetColor(&rgba(10, 12, 18, 0.88));
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: bx, Y: by },
+                        radiusX: 3.3,
+                        radiusY: 3.3,
+                    },
+                    solid,
+                );
+                solid.SetColor(&core);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: bx, Y: by },
+                        radiusX: 2.35,
+                        radiusY: 2.35,
+                    },
+                    solid,
+                );
+            }
+
             // Sleek bottom-left corner % (or compact balance) pill chip
             let (chip_txt, critical) = match ring.remaining_percent {
                 Some(rem) => (format!("{:.0}%", rem), rem <= 15.0 || ring.weekly_blocked),
@@ -2226,6 +2264,7 @@ fn compute_dock_frame_sig(model: &DockRenderModel, pw: u32, ph: u32, dpi: u32) -
         r.expected_remaining_percent.map(|v| v.round() as i32).hash(&mut h);
         r.account_index.hash(&mut h);
         r.balance_text.hash(&mut h);
+        r.forecast_badge.hash(&mut h);
     }
     h.finish()
 }
@@ -2656,6 +2695,7 @@ mod tests {
                 balance_text: None,
                 expected_remaining_percent: Some(60.0),
                 account_index: None,
+                forecast_badge: None,
             }],
             hidden_ring_count: 0,
             overflow_urgent: false,

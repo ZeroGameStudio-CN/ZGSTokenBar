@@ -22,6 +22,7 @@ pub const MODULE_GROK: &str = "zgstokenbar.provider.grok-local";
 pub const MODULE_COPILOT: &str = "zgstokenbar.provider.copilot";
 pub const MODULE_CURSOR: &str = "zgstokenbar.provider.cursor";
 pub const MODULE_ROUTER: &str = "zgstokenbar.monitor.router";
+pub const MODULE_RESET_FORECAST: &str = "zgstokenbar.monitor.reset-forecast";
 pub const MODULE_DEEPSEEK: &str = "zgstokenbar.provider.ai-gateway";
 pub const MODULE_OPENCODE: &str = "zgstokenbar.provider.opencode";
 pub const MODULE_XAI: &str = "zgstokenbar.provider.xai";
@@ -45,6 +46,7 @@ pub const ALL_MODULES: &[(&str, &str, bool, bool)] = &[
     (MODULE_XAI, "xAI", false, false),
     (MODULE_OPENROUTER, "OpenRouter", false, false),
     (MODULE_ROUTER, "Router", false, false),
+    (MODULE_RESET_FORECAST, "Reset Forecast", false, false),
     (MODULE_DEEPSEEK, "DeepSeek Harness", false, false),
 ];
 
@@ -123,6 +125,12 @@ fn default_ring_mode() -> String {
 fn default_agy_group() -> String {
     "gemini".to_string()
 }
+fn default_reset_forecast_mode() -> String {
+    "auto".to_string()
+}
+fn default_reset_forecast_poll_minutes() -> i32 {
+    5
+}
 
 /// Full backwards-compatible representation of `%APPDATA%\ZGSTokenBar\settings.json`.
 /// Unknown or legacy fields are preserved verbatim via `#[serde(flatten)]`.
@@ -195,6 +203,14 @@ pub struct AppSettings {
     pub window_x: Option<i32>,
     #[serde(default)]
     pub window_y: Option<i32>,
+    #[serde(default = "default_reset_forecast_mode", deserialize_with = "de_null_default")]
+    pub reset_forecast_mode: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub reset_forecast_feed_url: String,
+    #[serde(default = "default_reset_forecast_poll_minutes")]
+    pub reset_forecast_poll_minutes: i32,
+    #[serde(default = "default_true")]
+    pub reset_forecast_alerts: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
     #[serde(skip)]
@@ -237,6 +253,10 @@ impl Default for AppSettings {
             locale: "zh-CN".to_string(),
             window_x: None,
             window_y: None,
+            reset_forecast_mode: default_reset_forecast_mode(),
+            reset_forecast_feed_url: String::new(),
+            reset_forecast_poll_minutes: default_reset_forecast_poll_minutes(),
+            reset_forecast_alerts: true,
             extra: BTreeMap::new(),
             base: None,
         }
@@ -429,6 +449,20 @@ impl AppSettings {
             let m = normalize_ring_window_mode(&self.dock_ring_window_mode);
             if m.is_empty() { "smart" } else { m }.to_string()
         };
+        self.reset_forecast_mode = normalize_reset_forecast_mode(&self.reset_forecast_mode)
+            .unwrap_or("auto")
+            .to_string();
+        self.reset_forecast_poll_minutes = self.reset_forecast_poll_minutes.clamp(1, 60);
+        if let Ok(valid) = validate_reset_forecast_url(&self.reset_forecast_feed_url) {
+            self.reset_forecast_feed_url = valid;
+        } else {
+            self.reset_forecast_feed_url.clear();
+        }
+    }
+
+    pub fn is_reset_forecast_enabled(&self) -> bool {
+        self.is_module_enabled(MODULE_RESET_FORECAST, false)
+            && !self.reset_forecast_mode.eq_ignore_ascii_case("off")
     }
 
     pub fn move_dock_block(
@@ -664,6 +698,11 @@ impl AppSettings {
             "autoRefreshClaudeOAuth": self.auto_refresh_claude_oauth,
             "glassDockMaxRings": self.glass_dock_max_rings,
             "hiddenDockItems": self.hidden_dock_items,
+            "resetForecastEnabled": self.is_module_enabled(MODULE_RESET_FORECAST, false),
+            "resetForecastMode": self.reset_forecast_mode,
+            "resetForecastFeedUrl": self.reset_forecast_feed_url,
+            "resetForecastPollMinutes": self.reset_forecast_poll_minutes,
+            "resetForecastAlerts": self.reset_forecast_alerts,
         })
     }
 }
@@ -708,6 +747,51 @@ pub fn normalize_router_scope(v: &str) -> Option<&'static str> {
         "all" => Some("all"),
         _ => None,
     }
+}
+
+pub fn normalize_reset_forecast_mode(v: &str) -> Option<&'static str> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some("auto"),
+        "custom" => Some("custom"),
+        "public" => Some("public"),
+        "off" | "disabled" => Some("off"),
+        _ => None,
+    }
+}
+
+/// Validate an optional custom reset-forecast feed URL.
+/// Empty string clears the URL. Allows `https://` or loopback `http://` (for local tests).
+pub fn validate_reset_forecast_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL must be <= 512 chars without whitespace or control characters.");
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("URL must use https:// (or loopback http://127.0.0.1 / http://localhost).");
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("URL authority must be a valid host without embedded credentials.");
+    }
+    let host = if let Some(bracket) = authority.strip_prefix('[') {
+        bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("URL host is empty.");
+    }
+    if !is_https && !matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err("Non-loopback reset forecast feed URLs must use https://.");
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn normalize_provider_token(v: &str) -> Option<&'static str> {

@@ -139,6 +139,10 @@ impl AppPaths {
         self.data_dir.join("quota-cache.json")
     }
 
+    pub fn reset_forecast_cache_path(&self) -> PathBuf {
+        self.data_dir.join("reset-forecast-cache.json")
+    }
+
     pub fn quota_rate_history_path(&self) -> PathBuf {
         self.data_dir.join("quota-rate-history.json")
     }

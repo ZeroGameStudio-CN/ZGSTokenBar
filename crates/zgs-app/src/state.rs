@@ -24,6 +24,7 @@ use zgs_core::providers::strategy::{
 };
 use zgs_core::providers::{QuotaEngine, QuotaSnapshot, dock_account_counts};
 use zgs_core::rate::LiveOutputRate;
+use zgs_core::reset_forecast::{ResetForecastSnapshot, load_cached_reset_forecast};
 use zgs_core::router::{RouterDayBucket, RouterHistoryMeta, RouterOverview};
 use zgs_core::scanner::ConversationTurn;
 use zgs_core::settings::{
@@ -37,7 +38,7 @@ use crate::dock::{DockHitZone, PreviewCard, PreviewRenderer, PreviewState, Previ
 pub use runtime::{
     refresh_codex_accounts_cache, save_settings_bg, shutdown_background_runtime,
     spawn_background_runtime, trigger_quota_refresh, trigger_quota_refresh_with_options,
-    trigger_router_history_fetch,
+    trigger_reset_forecast_refresh, trigger_router_history_fetch,
 };
 pub use webview_bridge::handle_webview_message;
 #[cfg(test)]
@@ -87,6 +88,8 @@ pub struct DockRingItem {
     pub has_error: bool,
     pub in_use: bool,
     pub balance_text: Option<String>,
+    /// Optional official reset forecast badge ("imminent" | "banked" | "completed")
+    pub forecast_badge: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -179,9 +182,13 @@ pub struct RuntimeCoords {
     pub quota_user_initiated: AtomicBool,
     pub quota_force_refresh: AtomicBool,
     pub sync_in_flight: AtomicBool,
+    pub forecast_in_flight: AtomicBool,
+    pub forecast_pending_rerun: AtomicBool,
+    pub forecast_user_initiated: AtomicBool,
     pub router_hist_seq: AtomicU64,
     pub op_seq: AtomicU64,
     pub quota_wake: tokio::sync::Notify,
+    pub forecast_wake: tokio::sync::Notify,
     pub milestone_tracker: Mutex<QuotaMilestoneTracker>,
     pub milestone_primed: AtomicBool,
     pub stabilizer: Arc<Mutex<QuotaSnapshotStabilizer>>,
@@ -203,9 +210,13 @@ impl Default for RuntimeCoords {
             quota_user_initiated: AtomicBool::new(false),
             quota_force_refresh: AtomicBool::new(false),
             sync_in_flight: AtomicBool::new(false),
+            forecast_in_flight: AtomicBool::new(false),
+            forecast_pending_rerun: AtomicBool::new(false),
+            forecast_user_initiated: AtomicBool::new(false),
             router_hist_seq: AtomicU64::new(0),
             op_seq: AtomicU64::new(0),
             quota_wake: tokio::sync::Notify::new(),
+            forecast_wake: tokio::sync::Notify::new(),
             milestone_tracker: Mutex::new(QuotaMilestoneTracker::default()),
             milestone_primed: AtomicBool::new(false),
             stabilizer: Arc::new(Mutex::new(QuotaSnapshotStabilizer::default())),
@@ -251,6 +262,7 @@ pub struct SharedAppState {
     pub activity: UsageActivitySnapshot,
     pub(super) samples: BTreeMap<String, BTreeMap<String, WindowSample>>,
     pub quota: QuotaSnapshot,
+    pub reset_forecast: ResetForecastSnapshot,
     pub codex_advice: Vec<CodexAccountAdvice>,
     pub codex_accounts_cache: Vec<CodexAccountRow>,
     pub codex_accounts_total: usize,
@@ -394,6 +406,7 @@ impl SharedAppState {
             .map(|b| sha256_hex(&b));
         let engine = QuotaEngine::new(paths.clone());
         let quota = engine.load_cached();
+        let reset_forecast = load_cached_reset_forecast(&paths, &settings);
         let codex_advice = recommend_codex_accounts(&quota.cards, Utc::now());
         let activity = if paths.isolated_data_root {
             UsageActivitySnapshot::default()
@@ -425,6 +438,7 @@ impl SharedAppState {
             activity,
             samples: Default::default(),
             quota,
+            reset_forecast,
             codex_advice,
             codex_accounts_cache: Vec::new(),
             codex_accounts_total: 0,
@@ -794,6 +808,13 @@ impl SharedAppState {
             if rem.is_some() || card.balance_text.is_some() || card.active || in_use {
                 let urgent = rem.is_some_and(|r| r < 20.0) || card.error.is_some();
                 *provider_counts.entry(card.provider.as_str()).or_default() += 1;
+                let forecast_badge = if self.settings.is_reset_forecast_enabled() {
+                    self.reset_forecast
+                        .provider(&card.provider)
+                        .and_then(|p| p.dock_badge())
+                } else {
+                    None
+                };
                 let item = DockRingItem {
                     card_key: card.key.clone(),
                     provider: card.provider.clone(),
@@ -807,6 +828,7 @@ impl SharedAppState {
                     has_error: card.error.is_some(),
                     in_use,
                     balance_text: card.balance_text.clone(),
+                    forecast_badge,
                 };
                 eligible.push((item, urgent, in_use));
             }
@@ -984,6 +1006,7 @@ impl SharedAppState {
                     "rev": self.revs.quota.saturating_add(self.revs.settings),
                     "value": {
                         "quota": self.quota,
+                        "resetForecast": self.reset_forecast,
                         "cardMeta": card_meta,
                         "codexAdvice": self.codex_advice,
                         "focusCardKey": self.focus_card_key,
@@ -1072,6 +1095,7 @@ impl SharedAppState {
                         "updatedAt": self.operation.updated_at,
                         "quotaBusy": self.coords.quota_in_flight.load(Ordering::Relaxed),
                         "syncBusy": self.coords.sync_in_flight.load(Ordering::Relaxed),
+                        "forecastBusy": self.coords.forecast_in_flight.load(Ordering::Relaxed),
                     }
                 }),
             );
@@ -1130,13 +1154,19 @@ impl SharedAppState {
                 let mode = self.settings.ring_window_mode_for(&card.provider);
                 let primary = card.select_primary_and_secondary(mode, &self.settings.antigravity_primary_group).0;
                 let advice = self.codex_advice.iter().find(|a| a.key == *key);
-                PreviewCard::quota(
+                let forecast = self
+                    .settings
+                    .is_reset_forecast_enabled()
+                    .then(|| self.reset_forecast.provider(&card.provider))
+                    .flatten();
+                PreviewCard::quota_with_forecast(
                     card,
                     primary,
                     self.activity.is_card_in_use(card),
                     &self.tokens,
                     advice,
                     self.samples.get(key),
+                    forecast,
                     ui,
                     zh,
                 )
@@ -1339,6 +1369,11 @@ impl SharedAppState {
                     "hasBillingPeriod": c.benefits.billing_end.is_some(),
                     "hasCreditsInfo": c.credits_balance.is_some() || c.benefits.credits_unlimited || c.benefits.has_credits.is_some(),
                     "hasResetCardsInfo": c.reset_cards.is_some(),
+                    "hasResetForecast": self.settings.is_reset_forecast_enabled()
+                        && self.reset_forecast.provider(&c.provider).and_then(|p| p.display_event()).is_some(),
+                    "resetForecastStatus": self.settings.is_reset_forecast_enabled()
+                        .then(|| self.reset_forecast.provider(&c.provider).map(|p| p.status.as_str()))
+                        .flatten(),
                 })
             })
         } else { None };
@@ -1467,6 +1502,10 @@ impl SharedAppState {
             "routerPage":if self.router_history_mode {"history"} else {"live"},
             "routerHistoryOffset":self.router_history_offset,"routerHistoryIncomplete":self.router_history_meta.incomplete,
             "routerAvailable":self.router.available,"routerStale":self.router.stale,"codexImportVisible":self.import_preview.open,
+            "resetForecastEnabled":self.settings.is_reset_forecast_enabled(),
+            "resetForecastSource":self.reset_forecast.source_kind,
+            "resetForecastStale":self.reset_forecast.stale,
+            "resetForecastActiveCount":self.reset_forecast.active_count(),
             "pendingConversationCount":self.turns.iter().filter(|t| !t.completed && !t.interrupted && !t.stale).count()
         });
         WindowInspection {

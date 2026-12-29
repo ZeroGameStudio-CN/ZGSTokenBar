@@ -409,3 +409,64 @@ test('usage activity hover shows formatted daily total and per-provider breakdow
   assert.ok(!tip.classList.contains('active'));
   assert.match(tip.innerHTML, /12周日均/);
 });
+
+test('quota panel renders official reset forecast banner when enabled and hides when disabled', () => {
+  const { S, patchQuota, elements } = panelHarness('q-grid', 'q-scroll', 'q-reset-forecast-banner', 'q-strategy-banner');
+  S.mountedView = 'quota';
+  S.parts.settings = { settings: {} };
+  S.parts.quota = {
+    todayLocalDate: '2026-12-29',
+    cardMeta: {},
+    quota: { cards: [] },
+    resetForecast: { enabled: false, sourceKind: 'disabled', providers: {} },
+  };
+  patchQuota();
+  assert.equal(elements.get('q-reset-forecast-banner').innerHTML, '');
+
+  const futureIso = new Date(Date.now() + 10 * 3600_000).toISOString();
+  const recentIso = new Date(Date.now() - 2 * 3600_000).toISOString();
+  S.parts.quota.resetForecast = {
+    enabled: true,
+    mode: 'auto',
+    sourceKind: 'custom',
+    stale: false,
+    generatedAt: recentIso,
+    providers: {
+      codex: {
+        provider: 'codex',
+        product: 'Codex',
+        status: 'imminent',
+        activeForecast: {
+          eventId: '2137714741552595054',
+          signal: 'imminent',
+          announcedAt: recentIso,
+          expectedAt: futureIso,
+          summaryZh: '官方称明天将再次重置额度。',
+          url: 'https://x.com/thsottiaux/status/2137714741552595054',
+        },
+        recentEvents: [],
+      },
+      antigravity: {
+        provider: 'antigravity',
+        product: 'AGY',
+        status: 'rolling_out',
+        latestReset: {
+          eventId: '2137657618319728735',
+          signal: 'rolling_out',
+          announcedAt: recentIso,
+          summaryZh: 'AGY 宣布重置 Gemini 额度。',
+          url: 'https://x.com/_mohansolo/status/2137657618319728735',
+          modelScope: ['Gemini'],
+        },
+        recentEvents: [],
+      },
+    },
+  };
+  patchQuota();
+  const bannerHtml = elements.get('q-reset-forecast-banner').innerHTML;
+  assert.match(bannerHtml, /官方额度重置预告/);
+  assert.match(bannerHtml, /自建监控源/);
+  assert.match(bannerHtml, /官方称明天将再次重置额度/);
+  assert.match(bannerHtml, /AGY 宣布重置 Gemini 额度/);
+  assert.match(bannerHtml, /data-notice-url="https:\/\/x\.com\/thsottiaux\/status\/2137714741552595054"/);
+});

@@ -28,7 +28,7 @@ npm run verify
 npm run dist
 ```
 
-`npm run verify` runs the complete non-interactive graduation gate (static hygiene checks, Node contract tests, `cargo test --workspace --locked`, portable packaging, 4 packaged CLI acceptance suites, and `git diff --check`). `npm run dist` creates the portable package, ZIP archive, and SHA-256 checksums under `release/`.
+`npm run verify` runs the complete non-interactive graduation gate (static hygiene checks, Node contract tests, `cargo test --workspace --locked`, portable packaging, 5 packaged CLI acceptance suites, and `git diff --check`). `npm run dist` creates the portable package, ZIP archive, and SHA-256 checksums under `release/`.
 
 ## CLI
 
@@ -45,6 +45,7 @@ ZGSTokenBar.Cli.exe cockpit-accounts sync --json
 ZGSTokenBar.Cli.exe codex-usage summary --json
 ZGSTokenBar.Cli.exe router verify --json
 ZGSTokenBar.Cli.exe router projects --json
+ZGSTokenBar.Cli.exe reset-forecast status --json
 ```
 
 See [development](docs/development.md) and [privacy and security](docs/privacy-security.md).

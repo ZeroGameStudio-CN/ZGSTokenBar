@@ -1,0 +1,1441 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use chrono::{DateTime, Local, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::paths::{AppPaths, FileLock, atomic_write_unlocked, read_to_string_bounded};
+use crate::providers::strategy::QuotaAlertEvent;
+use crate::providers::{MAX_SMALL_JSON_BYTES, build_http_client_with_timeout, read_bytes_bounded};
+use crate::scanner::parse_ts;
+use crate::settings::{AppSettings, MODULE_RESET_FORECAST};
+
+pub const PUBLIC_CODEX_RESETS_URL: &str = "https://codex-resets.com/api/v1/status";
+pub const PUBLIC_NEXTRESET_AGY_URL: &str = "https://nextreset.org/api/v1/antigravity/events.json";
+
+const CACHE_SCHEMA_VERSION: u8 = 1;
+const MAX_CACHE_BYTES: usize = 512 * 1024;
+const MAX_NOTIFIED_IDS: usize = 64;
+const MAX_RECENT_EVENTS: usize = 10;
+const DEFAULT_STALE_AFTER_SECONDS: i64 = 900;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetForecastEvent {
+    pub event_id: String,
+    /// "imminent" | "precursor" | "rolling_out" | "completed" | "banked"
+    pub signal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub deadline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_text: Option<String>,
+    #[serde(default)]
+    pub summary_zh: String,
+    #[serde(default)]
+    pub summary_en: String,
+    #[serde(default)]
+    pub translation_zh: String,
+    #[serde(default)]
+    pub original_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_scope: Vec<String>,
+}
+
+impl ResetForecastEvent {
+    pub fn display_summary(&self, zh: bool) -> String {
+        if zh {
+            if !self.summary_zh.trim().is_empty() {
+                return self.summary_zh.trim().to_string();
+            }
+            if !self.translation_zh.trim().is_empty() {
+                return self.translation_zh.trim().to_string();
+            }
+            if !self.original_text.trim().is_empty() {
+                return self.original_text.trim().to_string();
+            }
+        } else {
+            if !self.summary_en.trim().is_empty() {
+                return self.summary_en.trim().to_string();
+            }
+            if !self.original_text.trim().is_empty() {
+                return self.original_text.trim().to_string();
+            }
+            if !self.summary_zh.trim().is_empty() {
+                return self.summary_zh.trim().to_string();
+            }
+        }
+        signal_label(&self.signal, zh).to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderResetForecast {
+    /// "codex" | "antigravity"
+    pub provider: String,
+    pub product: String,
+    /// "imminent" | "precursor" | "banked" | "rolling_out" | "completed" | "quiet"
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub health_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_forecast: Option<ResetForecastEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_reset: Option<ResetForecastEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_events: Vec<ResetForecastEvent>,
+}
+
+impl ProviderResetForecast {
+    /// Primary event to surface in compact banners/hover cards when active or recently completed.
+    pub fn display_event(&self) -> Option<&ResetForecastEvent> {
+        if let Some(ev) = self.active_forecast.as_ref() {
+            return Some(ev);
+        }
+        if matches!(self.status.as_str(), "rolling_out" | "completed") {
+            return self.latest_reset.as_ref();
+        }
+        None
+    }
+
+    /// Dock badge classification: `Some("imminent" | "banked" | "completed")` when attention-worthy.
+    pub fn dock_badge(&self) -> Option<&'static str> {
+        match self.status.as_str() {
+            "imminent" | "precursor" => Some("imminent"),
+            "banked" => Some("banked"),
+            "rolling_out" | "completed" => Some("completed"),
+            _ => None,
+        }
+    }
+
+    pub fn recompute_status(&mut self, now: DateTime<Utc>) {
+        let mut all: Vec<ResetForecastEvent> = Vec::new();
+        if let Some(ev) = &self.active_forecast {
+            all.push(ev.clone());
+        }
+        if let Some(ev) = &self.latest_reset {
+            if !all.iter().any(|x| x.event_id == ev.event_id) {
+                all.push(ev.clone());
+            }
+        }
+        for ev in &self.recent_events {
+            if !all.iter().any(|x| x.event_id == ev.event_id) {
+                all.push(ev.clone());
+            }
+        }
+        all.sort_by(|a, b| {
+            b.announced_at
+                .cmp(&a.announced_at)
+                .then_with(|| compare_event_ids(&b.event_id, &a.event_id))
+        });
+
+        let latest_reset = all
+            .iter()
+            .find(|e| matches!(e.signal.as_str(), "completed" | "rolling_out"))
+            .cloned();
+
+        let active_forecast = all
+            .iter()
+            .find(|e| {
+                if !matches!(e.signal.as_str(), "imminent" | "precursor" | "banked") {
+                    return false;
+                }
+                if let Some(rst) = &latest_reset {
+                    match (rst.announced_at, e.announced_at) {
+                        (Some(rt), Some(et)) if rt > et => return false,
+                        (Some(rt), Some(et)) if rt < et => {}
+                        _ => {
+                            if numeric_event_id(&rst.event_id)
+                                .zip(numeric_event_id(&e.event_id))
+                                .is_some_and(|(r, f)| r > f)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if let Some(exp) = e.expected_at {
+                    now <= exp + chrono::Duration::hours(6)
+                } else if let Some(ann) = e.announced_at {
+                    let ttl = if e.signal == "banked" { 48 } else { 36 };
+                    now <= ann + chrono::Duration::hours(ttl)
+                } else {
+                    true
+                }
+            })
+            .cloned();
+
+        self.status = if let Some(f) = &active_forecast {
+            f.signal.clone()
+        } else if let Some(rst) = &latest_reset {
+            let age_hours = rst
+                .announced_at
+                .map(|t| (now - t).num_seconds())
+                .unwrap_or(i64::MAX);
+            if rst.signal == "rolling_out" && age_hours <= 24 * 3600 {
+                "rolling_out".to_string()
+            } else if rst.signal == "completed" && age_hours <= 12 * 3600 {
+                "completed".to_string()
+            } else {
+                "quiet".to_string()
+            }
+        } else {
+            "quiet".to_string()
+        };
+        self.active_forecast = active_forecast;
+        self.latest_reset = latest_reset;
+        self.recent_events = all.into_iter().take(MAX_RECENT_EVENTS).collect();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetForecastSnapshot {
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u8,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: String,
+    /// "custom" | "public" | "cache" | "disabled" | "none"
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<DateTime<Utc>>,
+    #[serde(default = "default_stale_secs")]
+    pub stale_after_seconds: i64,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub fallback_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderResetForecast>,
+}
+
+fn default_schema_v1() -> u8 {
+    CACHE_SCHEMA_VERSION
+}
+
+fn default_stale_secs() -> i64 {
+    DEFAULT_STALE_AFTER_SECONDS
+}
+
+impl Default for ResetForecastSnapshot {
+    fn default() -> Self {
+        Self {
+            schema_version: CACHE_SCHEMA_VERSION,
+            enabled: false,
+            mode: "auto".to_string(),
+            source_kind: "disabled".to_string(),
+            service: None,
+            generated_at: None,
+            captured_at: None,
+            stale_after_seconds: DEFAULT_STALE_AFTER_SECONDS,
+            stale: false,
+            fallback_used: false,
+            error: None,
+            providers: BTreeMap::new(),
+        }
+    }
+}
+
+impl ResetForecastSnapshot {
+    pub fn disabled(mode: &str) -> Self {
+        Self {
+            enabled: false,
+            mode: mode.to_string(),
+            source_kind: "disabled".to_string(),
+            ..Default::default()
+        }
+    }
+
+    pub fn provider(&self, provider: &str) -> Option<&ProviderResetForecast> {
+        let key = canonical_provider(provider);
+        self.providers.get(key)
+    }
+
+    pub fn recompute_all(&mut self, now: DateTime<Utc>) {
+        for p in self.providers.values_mut() {
+            p.recompute_status(now);
+        }
+        let max_age = self.stale_after_seconds.clamp(120, 86_400);
+        if let Some(ref_ts) = self.generated_at.or(self.captured_at) {
+            if (now - ref_ts).num_seconds() > max_age {
+                self.stale = true;
+            }
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.providers
+            .values()
+            .filter(|p| p.dock_badge().is_some())
+            .count()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetForecastCache {
+    #[serde(default = "default_schema_v1")]
+    pub schema_version: u8,
+    #[serde(default)]
+    pub snapshot: ResetForecastSnapshot,
+    #[serde(default)]
+    pub notified_event_ids: Vec<String>,
+    #[serde(default)]
+    pub primed: bool,
+}
+
+impl ResetForecastCache {
+    pub fn load(paths: &AppPaths) -> Self {
+        let p = paths.reset_forecast_cache_path();
+        if !p.exists() {
+            return Self::default();
+        }
+        let mut cache = read_to_string_bounded(&p, MAX_CACHE_BYTES)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default();
+        cache.snapshot.recompute_all(Utc::now());
+        cache
+    }
+
+    pub fn save(&self, paths: &AppPaths) {
+        let p = paths.reset_forecast_cache_path();
+        let Ok(_lock) = FileLock::acquire(&p, Duration::from_secs(2)) else {
+            return;
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let _ = atomic_write_unlocked(&p, &bytes);
+        }
+    }
+}
+
+pub fn canonical_provider(provider: &str) -> &str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" => "antigravity",
+        "codex" => "codex",
+        _ => provider,
+    }
+}
+
+pub fn signal_label(signal: &str, zh: bool) -> &'static str {
+    match (signal, zh) {
+        ("imminent", true) => "额度重置预告",
+        ("imminent", false) => "Reset Scheduled",
+        ("precursor", true) => "重置预告线索",
+        ("precursor", false) => "Reset Signal",
+        ("rolling_out", true) => "正在推送重置",
+        ("rolling_out", false) => "Reset Rolling Out",
+        ("completed", true) => "官方已重置",
+        ("completed", false) => "Official Reset",
+        ("banked", true) => "可手动重置额度",
+        ("banked", false) => "Banked Reset",
+        (_, true) => "暂无预告",
+        (_, false) => "Quiet",
+    }
+}
+
+/// Strictly allowlist public official/tracker HTTPS hosts for clickable notice links.
+pub fn is_trusted_notice_url(raw: &str) -> bool {
+    let url = raw.trim();
+    if url.len() > 512 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return false;
+    }
+    let host = authority.to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "x.com"
+            | "www.x.com"
+            | "codex-resets.com"
+            | "www.codex-resets.com"
+            | "nextreset.org"
+            | "www.nextreset.org"
+            | "agyhub.dev"
+            | "www.agyhub.dev"
+            | "codexradar.com"
+            | "www.codexradar.com"
+            | "codex-reset-radar.pages.dev"
+    )
+}
+
+fn sanitize_url(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|u| is_trusted_notice_url(u))
+        .map(String::from)
+}
+
+fn numeric_event_id(id: &str) -> Option<u128> {
+    id.parse::<u128>()
+        .ok()
+        .or_else(|| id.rsplit('-').next()?.parse::<u128>().ok())
+}
+
+fn compare_event_ids(a: &str, b: &str) -> std::cmp::Ordering {
+    match (numeric_event_id(a), numeric_event_id(b)) {
+        (Some(na), Some(nb)) => na.cmp(&nb),
+        _ => a.cmp(b),
+    }
+}
+
+fn bound_str(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn parse_event_v1(v: &Value) -> Option<ResetForecastEvent> {
+    let obj = v.as_object()?;
+    let event_id = obj.get("eventId").and_then(|x| x.as_str())?.trim();
+    let signal = obj.get("signal").and_then(|x| x.as_str())?.trim().to_ascii_lowercase();
+    if event_id.is_empty()
+        || !matches!(
+            signal.as_str(),
+            "imminent" | "precursor" | "rolling_out" | "completed" | "banked"
+        )
+    {
+        return None;
+    }
+    let model_scope = obj
+        .get("modelScope")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    let summary_zh = bound_str(obj.get("summaryZh").and_then(|x| x.as_str()).unwrap_or(""), 400);
+    let summary_en = bound_str(obj.get("summaryEn").and_then(|x| x.as_str()).unwrap_or(""), 400);
+    let translation_zh = bound_str(obj.get("translationZh").and_then(|x| x.as_str()).unwrap_or(""), 600);
+    let original_text = bound_str(obj.get("originalText").and_then(|x| x.as_str()).unwrap_or(""), 600);
+    Some(ResetForecastEvent {
+        event_id: bound_str(event_id, 64),
+        signal,
+        announced_at: parse_ts(obj.get("announcedAt")),
+        expected_at: parse_ts(obj.get("expectedAt")),
+        deadline: obj.get("deadline").and_then(|x| x.as_bool()).unwrap_or(false),
+        eta_text: obj
+            .get("etaText")
+            .and_then(|x| x.as_str())
+            .map(|s| bound_str(s, 80))
+            .filter(|s| !s.is_empty()),
+        summary_zh,
+        summary_en,
+        translation_zh,
+        original_text,
+        url: sanitize_url(obj.get("url").and_then(|x| x.as_str())),
+        author: obj
+            .get("author")
+            .and_then(|x| x.as_str())
+            .map(|s| bound_str(s.trim_start_matches('@'), 40))
+            .filter(|s| !s.is_empty()),
+        source: bound_str(obj.get("source").and_then(|x| x.as_str()).unwrap_or("custom"), 60),
+        via: obj
+            .get("via")
+            .and_then(|x| x.as_str())
+            .map(|s| bound_str(s, 40))
+            .filter(|s| !s.is_empty()),
+        model_scope,
+    })
+}
+
+/// Parse `zgs-reset-forecast/v1` snapshot (produced by external-monitors or compatible service).
+pub fn parse_zgs_forecast_v1(val: &Value, now: DateTime<Utc>) -> Option<ResetForecastSnapshot> {
+    if val.get("schemaVersion").and_then(|x| x.as_u64()) != Some(1) {
+        return None;
+    }
+    let provs_obj = val.get("providers")?.as_object()?;
+    let mut providers = BTreeMap::new();
+    for (raw_key, pval) in provs_obj {
+        let Some(pobj) = pval.as_object() else {
+            continue;
+        };
+        let pid = canonical_provider(
+            pobj.get("provider")
+                .and_then(|x| x.as_str())
+                .unwrap_or(raw_key),
+        )
+        .to_string();
+        let product = pobj
+            .get("product")
+            .and_then(|x| x.as_str())
+            .map(|s| bound_str(s, 40))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if pid == "codex" {
+                    "Codex".into()
+                } else if pid == "antigravity" {
+                    "AGY".into()
+                } else {
+                    pid.clone()
+                }
+            });
+        let recent_events = pobj
+            .get("recentEvents")
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(parse_event_v1).collect())
+            .unwrap_or_default();
+        let mut entry = ProviderResetForecast {
+            provider: pid.clone(),
+            product,
+            status: pobj
+                .get("status")
+                .and_then(|x| x.as_str())
+                .unwrap_or("quiet")
+                .to_string(),
+            last_checked_at: parse_ts(pobj.get("lastCheckedAt")),
+            source: pobj
+                .get("source")
+                .and_then(|x| x.as_str())
+                .map(|s| bound_str(s, 40)),
+            health_status: pobj
+                .get("healthStatus")
+                .and_then(|x| x.as_str())
+                .unwrap_or("ok")
+                .to_string(),
+            active_forecast: pobj.get("activeForecast").and_then(parse_event_v1),
+            latest_reset: pobj.get("latestReset").and_then(parse_event_v1),
+            recent_events,
+        };
+        entry.recompute_status(now);
+        providers.insert(pid, entry);
+    }
+    let generated_at = parse_ts(val.get("generatedAt"));
+    let stale_after = val
+        .get("staleAfterSeconds")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(DEFAULT_STALE_AFTER_SECONDS)
+        .clamp(120, 86_400);
+    let mut snap = ResetForecastSnapshot {
+        schema_version: CACHE_SCHEMA_VERSION,
+        enabled: true,
+        mode: "custom".to_string(),
+        source_kind: "custom".to_string(),
+        service: val
+            .get("service")
+            .and_then(|x| x.as_str())
+            .map(|s| bound_str(s, 60)),
+        generated_at,
+        captured_at: Some(now),
+        stale_after_seconds: stale_after,
+        stale: false,
+        fallback_used: false,
+        error: None,
+        providers,
+    };
+    snap.recompute_all(now);
+    Some(snap)
+}
+
+/// Parse public `https://codex-resets.com/api/v1/status` JSON payload.
+pub fn parse_codex_resets_v1(val: &Value, now: DateTime<Utc>) -> Option<ProviderResetForecast> {
+    let meta = val.get("meta")?.as_object()?;
+    if meta.get("api_version").and_then(|x| x.as_str()) != Some("v1") {
+        return None;
+    }
+    let data = val.get("data")?.as_object()?;
+    let generated_at = parse_ts(meta.get("generated_at"));
+
+    let parse_item = |item: &Value, signal: &str| -> Option<ResetForecastEvent> {
+        let obj = item.as_object()?;
+        let id = obj.get("id").and_then(|x| x.as_str())?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let text = bound_str(obj.get("text").and_then(|x| x.as_str()).unwrap_or(""), 600);
+        let src = obj.get("source").and_then(|x| x.as_object());
+        let url = sanitize_url(src.and_then(|s| s.get("url")).and_then(|x| x.as_str()));
+        let author = src
+            .and_then(|s| s.get("author"))
+            .and_then(|x| x.as_str())
+            .map(|s| bound_str(s.trim_start_matches('@'), 40))
+            .filter(|s| !s.is_empty());
+        let expected_at = if signal == "imminent" {
+            parse_ts(obj.get("scheduled_for"))
+        } else {
+            None
+        };
+        let summary_zh = match signal {
+            "imminent" => "Codex 官方计划新一轮额度重置。".to_string(),
+            "rolling_out" => "Codex 额度重置正在推送中。".to_string(),
+            _ => "Codex 官方额度已重置。".to_string(),
+        };
+        let summary_en = if !text.is_empty() {
+            text.clone()
+        } else {
+            signal_label(signal, false).to_string()
+        };
+        Some(ResetForecastEvent {
+            event_id: bound_str(id, 64),
+            signal: signal.to_string(),
+            announced_at: parse_ts(obj.get("announced_at")),
+            expected_at,
+            deadline: false,
+            eta_text: None,
+            summary_zh,
+            summary_en,
+            translation_zh: String::new(),
+            original_text: text,
+            url,
+            author,
+            source: "codex-resets-api".to_string(),
+            via: Some("CodexResets".to_string()),
+            model_scope: Vec::new(),
+        })
+    };
+
+    let mut events = Vec::new();
+    if let Some(ev) = data.get("scheduled_reset").and_then(|v| parse_item(v, "imminent")) {
+        events.push(ev);
+    }
+    if let Some(ev) = data.get("active_watch").and_then(|v| parse_item(v, "rolling_out")) {
+        events.push(ev);
+    }
+    if let Some(ev) = data.get("latest_reset").and_then(|v| parse_item(v, "completed")) {
+        events.push(ev);
+    }
+
+    let mut prov = ProviderResetForecast {
+        provider: "codex".to_string(),
+        product: "Codex".to_string(),
+        status: "quiet".to_string(),
+        last_checked_at: generated_at.or(Some(now)),
+        source: Some("codex-resets-api".to_string()),
+        health_status: "ok".to_string(),
+        active_forecast: None,
+        latest_reset: None,
+        recent_events: events,
+    };
+    prov.recompute_status(now);
+    Some(prov)
+}
+
+/// Parse public `https://nextreset.org/api/v1/antigravity/events.json` JSON payload.
+pub fn parse_nextreset_agy_v1(val: &Value, now: DateTime<Utc>) -> Option<ProviderResetForecast> {
+    if val.get("schemaVersion").and_then(|x| x.as_str()) != Some("1.0")
+        || val.get("productId").and_then(|x| x.as_str()) != Some("antigravity")
+    {
+        return None;
+    }
+    let arr = val.get("events")?.as_array()?;
+    let data_as_of = parse_ts(val.get("dataAsOf"));
+    let mut events = Vec::new();
+    for ev in arr.iter().take(20) {
+        let Some(obj) = ev.as_object() else { continue };
+        let lc = obj
+            .get("lifecycle")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let signal = match lc.as_str() {
+            "scheduled" | "promised" | "upcoming" | "imminent" => "imminent",
+            "rolling_out" => "rolling_out",
+            "confirmed" | "completed" => "completed",
+            _ => continue,
+        };
+        let models: Vec<String> = ev
+            .pointer("/modelScope/models")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                    .take(8)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let first_evidence = obj
+            .get("evidence")
+            .and_then(|x| x.as_array())
+            .and_then(|a| {
+                a.iter()
+                    .find(|item| {
+                        item.get("author")
+                            .and_then(|x| x.as_str())
+                            .is_some_and(|au| au.eq_ignore_ascii_case("_mohansolo"))
+                    })
+                    .or_else(|| a.first())
+            })
+            .and_then(|x| x.as_object());
+
+        let event_id = first_evidence
+            .and_then(|e| e.get("postId"))
+            .and_then(|x| x.as_str())
+            .or_else(|| obj.get("eventId").and_then(|x| x.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(event_id) = event_id else { continue };
+
+        let text = bound_str(
+            first_evidence
+                .and_then(|e| e.get("text"))
+                .and_then(|x| x.as_str())
+                .unwrap_or(""),
+            600,
+        );
+        let url = sanitize_url(
+            first_evidence
+                .and_then(|e| e.get("sourceUrl"))
+                .and_then(|x| x.as_str()),
+        );
+        let author = first_evidence
+            .and_then(|e| e.get("author"))
+            .and_then(|x| x.as_str())
+            .map(|s| bound_str(s.trim_start_matches('@'), 40));
+        let scope_label = if models.is_empty() {
+            "使用额度".to_string()
+        } else {
+            format!("{} 额度", models.join("/"))
+        };
+        let summary_zh = match signal {
+            "imminent" => format!("AGY 计划重置 {scope_label}。"),
+            "rolling_out" => format!("AGY 正在全量推送 {scope_label} 重置。"),
+            _ => format!("AGY 宣布重置 {scope_label}。"),
+        };
+        let summary_en = if !text.is_empty() {
+            text.clone()
+        } else {
+            format!("Antigravity {} ({})", signal_label(signal, false), models.join("/"))
+        };
+        events.push(ResetForecastEvent {
+            event_id: bound_str(event_id, 64),
+            signal: signal.to_string(),
+            announced_at: parse_ts(obj.get("announcementAt"))
+                .or_else(|| first_evidence.and_then(|e| parse_ts(e.get("publishedAt")))),
+            expected_at: parse_ts(obj.get("expectedAt")),
+            deadline: false,
+            eta_text: None,
+            summary_zh,
+            summary_en,
+            translation_zh: String::new(),
+            original_text: text,
+            url,
+            author,
+            source: "nextreset-agy".to_string(),
+            via: Some("NextReset".to_string()),
+            model_scope: models,
+        });
+    }
+
+    let mut prov = ProviderResetForecast {
+        provider: "antigravity".to_string(),
+        product: "AGY".to_string(),
+        status: "quiet".to_string(),
+        last_checked_at: data_as_of.or(Some(now)),
+        source: Some("nextreset-agy".to_string()),
+        health_status: "ok".to_string(),
+        active_forecast: None,
+        latest_reset: None,
+        recent_events: events,
+    };
+    prov.recompute_status(now);
+    Some(prov)
+}
+
+/// Optional parser for `codex-reset-radar` v2.0 public summary JSON (when configured as custom URL).
+pub fn parse_codex_radar_v2(val: &Value, now: DateTime<Utc>) -> Option<ProviderResetForecast> {
+    if val.get("service").and_then(|x| x.as_str()) != Some("codex-reset-radar") {
+        return None;
+    }
+    let window = val.get("window")?.as_object()?;
+    let status_raw = window.get("status").and_then(|x| x.as_str()).unwrap_or("");
+    let signal = if window.get("open").and_then(|x| x.as_bool()) == Some(true) {
+        "rolling_out"
+    } else if status_raw.eq_ignore_ascii_case("completed") {
+        "completed"
+    } else if status_raw.eq_ignore_ascii_case("scheduled") || status_raw.eq_ignore_ascii_case("imminent") {
+        "imminent"
+    } else {
+        "quiet"
+    };
+    let mut events = Vec::new();
+    if signal != "quiet" {
+        let eid = val
+            .pointer("/completion_observation/event_id")
+            .and_then(|x| x.as_str())
+            .or_else(|| window.get("occurred_on").and_then(|x| x.as_str()))
+            .unwrap_or("codex-radar");
+        let title = window.get("title").and_then(|x| x.as_str()).unwrap_or("");
+        let msg = window.get("message").and_then(|x| x.as_str()).unwrap_or("");
+        let summary_zh = bound_str(if !title.is_empty() { title } else { msg }, 400);
+        let summary_en = bound_str(
+            val.pointer("/prediction/summary_en")
+                .and_then(|x| x.as_str())
+                .unwrap_or(msg),
+            400,
+        );
+        let announced_at = parse_ts(window.get("official_confirmation_published_at"))
+            .or_else(|| parse_ts(window.get("opened_at")))
+            .or_else(|| {
+                window
+                    .get("occurred_on")
+                    .and_then(|x| x.as_str())
+                    .and_then(|d| parse_ts(Some(&Value::String(format!("{d}T00:00:00Z")))))
+            });
+        events.push(ResetForecastEvent {
+            event_id: bound_str(eid, 64),
+            signal: signal.to_string(),
+            announced_at,
+            expected_at: None,
+            deadline: false,
+            eta_text: None,
+            summary_zh,
+            summary_en,
+            translation_zh: String::new(),
+            original_text: bound_str(msg, 600),
+            url: sanitize_url(window.get("source_url").and_then(|x| x.as_str())),
+            author: None,
+            source: "codex-reset-radar".to_string(),
+            via: Some("CodexRadar".to_string()),
+            model_scope: Vec::new(),
+        });
+    }
+    let mut prov = ProviderResetForecast {
+        provider: "codex".to_string(),
+        product: "Codex".to_string(),
+        status: "quiet".to_string(),
+        last_checked_at: parse_ts(val.get("monitored_at")).or(Some(now)),
+        source: Some("codex-reset-radar".to_string()),
+        health_status: "ok".to_string(),
+        active_forecast: None,
+        latest_reset: None,
+        recent_events: events,
+    };
+    prov.recompute_status(now);
+    Some(prov)
+}
+
+/// Auto-detect and parse any supported reset-forecast JSON payload from a custom feed URL.
+pub fn parse_custom_payload(val: &Value, now: DateTime<Utc>) -> Option<ResetForecastSnapshot> {
+    if let Some(snap) = parse_zgs_forecast_v1(val, now) {
+        return Some(snap);
+    }
+    if let Some(codex) = parse_codex_resets_v1(val, now) {
+        let mut providers = BTreeMap::new();
+        providers.insert("codex".to_string(), codex);
+        return Some(ResetForecastSnapshot {
+            schema_version: CACHE_SCHEMA_VERSION,
+            enabled: true,
+            mode: "custom".to_string(),
+            source_kind: "custom".to_string(),
+            service: Some("codex-resets".to_string()),
+            generated_at: parse_ts(val.pointer("/meta/generated_at")),
+            captured_at: Some(now),
+            stale_after_seconds: DEFAULT_STALE_AFTER_SECONDS,
+            stale: false,
+            fallback_used: false,
+            error: None,
+            providers,
+        });
+    }
+    if let Some(agy) = parse_nextreset_agy_v1(val, now) {
+        let mut providers = BTreeMap::new();
+        providers.insert("antigravity".to_string(), agy);
+        return Some(ResetForecastSnapshot {
+            schema_version: CACHE_SCHEMA_VERSION,
+            enabled: true,
+            mode: "custom".to_string(),
+            source_kind: "custom".to_string(),
+            service: Some("nextreset".to_string()),
+            generated_at: parse_ts(val.get("dataAsOf")),
+            captured_at: Some(now),
+            stale_after_seconds: DEFAULT_STALE_AFTER_SECONDS,
+            stale: false,
+            fallback_used: false,
+            error: None,
+            providers,
+        });
+    }
+    if let Some(radar) = parse_codex_radar_v2(val, now) {
+        let mut providers = BTreeMap::new();
+        providers.insert("codex".to_string(), radar);
+        return Some(ResetForecastSnapshot {
+            schema_version: CACHE_SCHEMA_VERSION,
+            enabled: true,
+            mode: "custom".to_string(),
+            source_kind: "custom".to_string(),
+            service: Some("codex-reset-radar".to_string()),
+            generated_at: parse_ts(val.get("monitored_at")),
+            captured_at: Some(now),
+            stale_after_seconds: 3600,
+            stale: false,
+            fallback_used: false,
+            error: None,
+            providers,
+        });
+    }
+    None
+}
+
+fn build_direct_http_client(timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("ZGSTokenBar/3.0")
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or("");
+    let auth = rest.split('/').next().unwrap_or("");
+    let host = if let Some(b) = auth.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        auth.split(':').next().unwrap_or("")
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+async fn send_json_request(client: &reqwest::Client, url: &str) -> Result<Value, (String, bool)> {
+    let resp = client
+        .get(url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| (format!("request failed: {e}"), e.is_connect() || e.is_timeout()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err((format!("HTTP {}", status.as_u16()), false));
+    }
+    let bytes = read_bytes_bounded(resp, MAX_SMALL_JSON_BYTES as usize)
+        .await
+        .ok_or_else(|| ("response exceeded size limit".to_string(), false))?;
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| (format!("invalid JSON: {e}"), false))
+}
+
+async fn fetch_json_bounded(url: &str) -> Result<Value, String> {
+    if is_loopback_url(url) {
+        let direct = build_direct_http_client(Duration::from_secs(8));
+        return send_json_request(&direct, url).await.map_err(|(e, _)| e);
+    }
+    let client = build_http_client_with_timeout(Duration::from_secs(10));
+    match send_json_request(&client, url).await {
+        Ok(v) => Ok(v),
+        Err((first_err, true)) => {
+            // If system proxy fails to reach a private/LAN/mesh endpoint, retry once direct.
+            let direct = build_direct_http_client(Duration::from_secs(6));
+            send_json_request(&direct, url)
+                .await
+                .map_err(|_| first_err)
+        }
+        Err((e, false)) => Err(e),
+    }
+}
+
+async fn fetch_public_sources(
+    now: DateTime<Utc>,
+    cached: &ResetForecastSnapshot,
+) -> (ResetForecastSnapshot, usize) {
+    let (codex_res, agy_res) = tokio::join!(
+        fetch_json_bounded(PUBLIC_CODEX_RESETS_URL),
+        fetch_json_bounded(PUBLIC_NEXTRESET_AGY_URL),
+    );
+    let mut providers = BTreeMap::new();
+    let mut errs = Vec::new();
+    let mut ok_count = 0usize;
+
+    match codex_res.and_then(|v| {
+        parse_codex_resets_v1(&v, now).ok_or_else(|| "unexpected codex-resets schema".to_string())
+    }) {
+        Ok(p) => {
+            providers.insert("codex".to_string(), p);
+            ok_count += 1;
+        }
+        Err(e) => {
+            errs.push(format!("codex: {e}"));
+            if let Some(old) = cached.providers.get("codex") {
+                let mut cloned = old.clone();
+                cloned.recompute_status(now);
+                providers.insert("codex".to_string(), cloned);
+            }
+        }
+    }
+
+    match agy_res.and_then(|v| {
+        parse_nextreset_agy_v1(&v, now).ok_or_else(|| "unexpected nextreset-agy schema".to_string())
+    }) {
+        Ok(p) => {
+            providers.insert("antigravity".to_string(), p);
+            ok_count += 1;
+        }
+        Err(e) => {
+            errs.push(format!("antigravity: {e}"));
+            if let Some(old) = cached.providers.get("antigravity") {
+                let mut cloned = old.clone();
+                cloned.recompute_status(now);
+                providers.insert("antigravity".to_string(), cloned);
+            }
+        }
+    }
+
+    let mut snap = ResetForecastSnapshot {
+        schema_version: CACHE_SCHEMA_VERSION,
+        enabled: true,
+        mode: "public".to_string(),
+        source_kind: if ok_count > 0 { "public" } else { "cache" }.to_string(),
+        service: Some("public-reset-feeds".to_string()),
+        generated_at: (ok_count > 0).then_some(now).or(cached.generated_at),
+        captured_at: (ok_count > 0).then_some(now).or(cached.captured_at),
+        stale_after_seconds: 1800,
+        stale: ok_count == 0,
+        fallback_used: false,
+        error: (!errs.is_empty()).then(|| errs.join("; ")),
+        providers,
+    };
+    snap.recompute_all(now);
+    (snap, ok_count)
+}
+
+/// Evaluate newly observed forecast/reset events against deduplicated cache state.
+/// Cold start primes existing IDs without firing notifications; subsequent new events fire once.
+pub fn evaluate_alert(
+    cache: &mut ResetForecastCache,
+    snap: &ResetForecastSnapshot,
+    alerts_enabled: bool,
+    zh: bool,
+    now: DateTime<Utc>,
+) -> Option<QuotaAlertEvent> {
+    if !snap.enabled || snap.providers.is_empty() {
+        return None;
+    }
+
+    let collect_ids = |s: &ResetForecastSnapshot| -> Vec<String> {
+        let mut ids = Vec::new();
+        for p in s.providers.values() {
+            for ev in p
+                .active_forecast
+                .iter()
+                .chain(p.latest_reset.iter())
+                .chain(p.recent_events.iter())
+            {
+                let key = format!("{}:{}:{}", p.provider, ev.event_id, ev.signal);
+                if !ids.contains(&key) {
+                    ids.push(key);
+                }
+            }
+        }
+        ids
+    };
+
+    if !cache.primed {
+        for id in collect_ids(snap) {
+            if !cache.notified_event_ids.contains(&id) {
+                cache.notified_event_ids.push(id);
+            }
+        }
+        if cache.notified_event_ids.len() > MAX_NOTIFIED_IDS {
+            let excess = cache.notified_event_ids.len() - MAX_NOTIFIED_IDS;
+            cache.notified_event_ids.drain(0..excess);
+        }
+        cache.primed = true;
+        return None;
+    }
+
+    let mut chosen: Option<(&ProviderResetForecast, &ResetForecastEvent)> = None;
+    for p in snap.providers.values() {
+        let Some(ev) = p.display_event() else {
+            continue;
+        };
+        if !matches!(
+            ev.signal.as_str(),
+            "imminent" | "banked" | "rolling_out" | "completed"
+        ) {
+            continue;
+        }
+        if matches!(ev.signal.as_str(), "completed" | "rolling_out")
+            && ev
+                .announced_at
+                .is_some_and(|t| (now - t).num_seconds() > 12 * 3600)
+        {
+            continue;
+        }
+        let key = format!("{}:{}:{}", p.provider, ev.event_id, ev.signal);
+        if cache.notified_event_ids.contains(&key) {
+            continue;
+        }
+        cache.notified_event_ids.push(key);
+        if chosen.is_none() {
+            chosen = Some((p, ev));
+        }
+    }
+    if cache.notified_event_ids.len() > MAX_NOTIFIED_IDS {
+        let excess = cache.notified_event_ids.len() - MAX_NOTIFIED_IDS;
+        cache.notified_event_ids.drain(0..excess);
+    }
+
+    if !alerts_enabled {
+        return None;
+    }
+    let (prov, ev) = chosen?;
+    let label = signal_label(&ev.signal, zh);
+    let title = format!("{} · {}", prov.product, label);
+    let eta_part = ev.expected_at.map(|t| {
+        let local = t.with_timezone(&Local).format("%m/%d %H:%M");
+        if zh {
+            format!("预计 {local}  ·  ")
+        } else {
+            format!("ETA {local}  ·  ")
+        }
+    });
+    let body = format!(
+        "{}{}",
+        eta_part.unwrap_or_default(),
+        bound_str(&ev.display_summary(zh), 160)
+    );
+    Some(QuotaAlertEvent {
+        title,
+        body,
+        warning: matches!(ev.signal.as_str(), "imminent" | "precursor"),
+    })
+}
+
+/// Fetch, merge, cache, and evaluate reset forecasts according to `AppSettings`.
+pub async fn refresh_reset_forecast(
+    paths: &AppPaths,
+    settings: &AppSettings,
+    zh: bool,
+) -> (ResetForecastSnapshot, Option<QuotaAlertEvent>) {
+    let now = Utc::now();
+    let mode = settings.reset_forecast_mode.clone();
+    if !settings.is_reset_forecast_enabled() {
+        return (ResetForecastSnapshot::disabled(&mode), None);
+    }
+
+    let mut cache = ResetForecastCache::load(paths);
+    let custom_url = settings.reset_forecast_feed_url.trim();
+    let mut snap: ResetForecastSnapshot;
+
+    match mode.as_str() {
+        "custom" => {
+            if custom_url.is_empty() {
+                snap = cache.snapshot.clone();
+                snap.enabled = true;
+                snap.mode = "custom".to_string();
+                snap.source_kind = if snap.providers.is_empty() { "none" } else { "cache" }.to_string();
+                snap.stale = true;
+                snap.fallback_used = false;
+                snap.error = Some("No custom reset forecast URL configured.".to_string());
+                snap.recompute_all(now);
+            } else {
+                match fetch_json_bounded(custom_url).await.and_then(|v| {
+                    parse_custom_payload(&v, now)
+                        .ok_or_else(|| "unrecognized reset forecast JSON schema".to_string())
+                }) {
+                    Ok(mut parsed) => {
+                        parsed.mode = "custom".to_string();
+                        snap = parsed;
+                    }
+                    Err(e) => {
+                        snap = cache.snapshot.clone();
+                        snap.enabled = true;
+                        snap.mode = "custom".to_string();
+                        snap.source_kind = if snap.providers.is_empty() { "none" } else { "cache" }.to_string();
+                        snap.stale = true;
+                        snap.fallback_used = false;
+                        snap.error = Some(e);
+                        snap.recompute_all(now);
+                    }
+                }
+            }
+        }
+        "public" => {
+            let (mut pub_snap, _) = fetch_public_sources(now, &cache.snapshot).await;
+            pub_snap.mode = "public".to_string();
+            snap = pub_snap;
+        }
+        _ => {
+            // "auto": prefer configured custom feed URL; gracefully fall back to public feeds if unreachable.
+            if !custom_url.is_empty() {
+                match fetch_json_bounded(custom_url).await.and_then(|v| {
+                    parse_custom_payload(&v, now)
+                        .ok_or_else(|| "unrecognized reset forecast JSON schema".to_string())
+                }) {
+                    Ok(mut parsed) => {
+                        parsed.mode = "auto".to_string();
+                        snap = parsed;
+                    }
+                    Err(custom_err) => {
+                        let (mut pub_snap, ok_count) = fetch_public_sources(now, &cache.snapshot).await;
+                        pub_snap.mode = "auto".to_string();
+                        pub_snap.fallback_used = ok_count > 0;
+                        if ok_count == 0 {
+                            pub_snap.error = Some(format!(
+                                "custom ({custom_err}); public ({})",
+                                pub_snap.error.unwrap_or_default()
+                            ));
+                        }
+                        snap = pub_snap;
+                    }
+                }
+            } else {
+                let (mut pub_snap, _) = fetch_public_sources(now, &cache.snapshot).await;
+                pub_snap.mode = "auto".to_string();
+                snap = pub_snap;
+            }
+        }
+    }
+
+    let allow_alerts = settings.enable_alerts && settings.reset_forecast_alerts;
+    let alert = evaluate_alert(&mut cache, &snap, allow_alerts, zh, now);
+    cache.snapshot = snap.clone();
+    cache.save(paths);
+    (snap, alert)
+}
+
+pub fn load_cached_reset_forecast(paths: &AppPaths, settings: &AppSettings) -> ResetForecastSnapshot {
+    if !settings.is_reset_forecast_enabled() {
+        return ResetForecastSnapshot::disabled(&settings.reset_forecast_mode);
+    }
+    let mut cache = ResetForecastCache::load(paths);
+    cache.snapshot.enabled = true;
+    cache.snapshot.mode = settings.reset_forecast_mode.clone();
+    if cache.snapshot.providers.is_empty() && cache.snapshot.source_kind == "disabled" {
+        cache.snapshot.source_kind = "none".to_string();
+    }
+    cache.snapshot.recompute_all(Utc::now());
+    cache.snapshot
+}
+
+pub fn is_reset_forecast_module_id(id: &str) -> bool {
+    id == MODULE_RESET_FORECAST
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_zgs_v1_snapshot_and_ages_out_expired_forecasts() {
+        let now = DateTime::parse_from_rfc3339("2026-12-29T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let payload = json!({
+            "schemaVersion": 1,
+            "service": "zgs-external-monitors",
+            "generatedAt": "2026-12-29T14:55:00Z",
+            "staleAfterSeconds": 900,
+            "providers": {
+                "codex": {
+                    "provider": "codex",
+                    "product": "Codex",
+                    "status": "imminent",
+                    "lastCheckedAt": "2026-12-29T14:54:00Z",
+                    "source": "nextreset",
+                    "healthStatus": "ok",
+                    "activeForecast": {
+                        "eventId": "2137714741552595054",
+                        "signal": "imminent",
+                        "announcedAt": "2026-12-29T00:58:05Z",
+                        "expectedAt": "2026-12-30T08:00:00Z",
+                        "summaryZh": "官方称明天将再次重置额度。",
+                        "translationZh": "明天会再次重置。",
+                        "originalText": "@mgeorgi We will reset again tomorrow",
+                        "url": "https://x.com/thsottiaux/status/2137714741552595054",
+                        "author": "thsottiaux",
+                        "source": "deepseek+reset-archive"
+                    },
+                    "latestReset": null,
+                    "recentEvents": []
+                },
+                "antigravity": {
+                    "provider": "antigravity",
+                    "product": "AGY",
+                    "status": "rolling_out",
+                    "lastCheckedAt": "2026-12-29T14:54:10Z",
+                    "source": "nextreset",
+                    "healthStatus": "ok",
+                    "activeForecast": null,
+                    "latestReset": {
+                        "eventId": "2137657618319728735",
+                        "signal": "rolling_out",
+                        "announcedAt": "2026-12-28T21:11:06Z",
+                        "summaryZh": "AGY 宣布重置 Gemini 额度。",
+                        "url": "https://x.com/_mohansolo/status/2137657618319728735",
+                        "author": "_mohansolo",
+                        "modelScope": ["Gemini"]
+                    },
+                    "recentEvents": []
+                }
+            }
+        });
+
+        let mut snap = parse_zgs_forecast_v1(&payload, now).expect("valid v1");
+        assert!(!snap.stale);
+        assert_eq!(snap.providers["codex"].status, "imminent");
+        assert_eq!(snap.providers["codex"].dock_badge(), Some("imminent"));
+        assert_eq!(snap.providers["antigravity"].status, "rolling_out");
+        assert_eq!(snap.providers["antigravity"].dock_badge(), Some("completed"));
+
+        // 8 hours past expectedAt -> expires to quiet
+        let later = DateTime::parse_from_rfc3339("2026-12-30T16:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        snap.recompute_all(later);
+        assert!(snap.stale);
+        assert_eq!(snap.providers["codex"].status, "quiet");
+        assert!(snap.providers["codex"].active_forecast.is_none());
+        assert_eq!(snap.providers["antigravity"].status, "quiet");
+    }
+
+    #[test]
+    fn parses_public_codex_resets_and_nextreset_agy_payloads() {
+        let now = DateTime::parse_from_rfc3339("2026-12-29T14:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let codex_json = json!({
+            "meta": {"api_version": "v1", "generated_at": "2026-12-29T14:29:54Z"},
+            "data": {
+                "latest_reset": {
+                    "id": "observed-2137685978311720999",
+                    "announced_at": "2026-12-29T00:00:00Z",
+                    "text": "Codex usage limits have been reset.",
+                    "source": {"url": "https://x.com/thsottiaux/status/2137685978311720999"}
+                },
+                "scheduled_reset": {
+                    "id": "2137714741552595054",
+                    "announced_at": "2026-12-29T00:58:05Z",
+                    "scheduled_for": "2026-12-30T08:00:00Z",
+                    "text": "@mgeorgi We will reset again tomorrow",
+                    "source": {"author": "thsottiaux", "url": "https://x.com/thsottiaux/status/2137714741552595054"}
+                }
+            }
+        });
+        let codex = parse_codex_resets_v1(&codex_json, now).expect("codex parsed");
+        assert_eq!(codex.status, "imminent");
+        assert_eq!(
+            codex.active_forecast.as_ref().unwrap().event_id,
+            "2137714741552595054"
+        );
+        assert!(codex.active_forecast.as_ref().unwrap().expected_at.is_some());
+
+        let agy_json = json!({
+            "schemaVersion": "1.0",
+            "productId": "antigravity",
+            "dataAsOf": "2026-12-29T13:32:04Z",
+            "events": [{
+                "eventId": "antigravity-2137657618319728735",
+                "lifecycle": "rolling_out",
+                "announcementAt": "2026-12-28T21:11:06Z",
+                "modelScope": {"models": ["Gemini"]},
+                "evidence": [{
+                    "postId": "2137657618319728735",
+                    "author": "_mohansolo",
+                    "sourceUrl": "https://x.com/_mohansolo/status/2137657618319728735",
+                    "publishedAt": "2026-12-28T21:11:06Z",
+                    "text": "Resetting Gemini quota again for all Antigravity users!"
+                }]
+            }]
+        });
+        let agy = parse_nextreset_agy_v1(&agy_json, now).expect("agy parsed");
+        assert_eq!(agy.status, "rolling_out");
+        assert_eq!(
+            agy.latest_reset.as_ref().unwrap().model_scope,
+            vec!["Gemini".to_string()]
+        );
+    }
+
+    #[test]
+    fn alert_primes_without_spam_and_deduplicates_new_events() {
+        let now = DateTime::parse_from_rfc3339("2026-12-29T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut cache = ResetForecastCache::default();
+        let make_snap = |eid: &str, sig: &str| {
+            let mut providers = BTreeMap::new();
+            let ev = ResetForecastEvent {
+                event_id: eid.to_string(),
+                signal: sig.to_string(),
+                announced_at: Some(now - chrono::Duration::minutes(10)),
+                expected_at: Some(now + chrono::Duration::hours(2)),
+                summary_zh: "测试重置预告".to_string(),
+                ..Default::default()
+            };
+            let mut p = ProviderResetForecast {
+                provider: "codex".into(),
+                product: "Codex".into(),
+                status: sig.into(),
+                active_forecast: (sig == "imminent").then(|| ev.clone()),
+                latest_reset: (sig == "completed").then(|| ev.clone()),
+                recent_events: vec![ev],
+                ..Default::default()
+            };
+            p.recompute_status(now);
+            providers.insert("codex".into(), p);
+            ResetForecastSnapshot {
+                enabled: true,
+                providers,
+                ..Default::default()
+            }
+        };
+
+        // Cold boot primes without alert
+        let snap1 = make_snap("100", "imminent");
+        assert!(evaluate_alert(&mut cache, &snap1, true, true, now).is_none());
+        assert!(cache.primed);
+        // Same event stays silent
+        assert!(evaluate_alert(&mut cache, &snap1, true, true, now).is_none());
+        // Brand-new event fires once
+        let snap2 = make_snap("200", "imminent");
+        let ev = evaluate_alert(&mut cache, &snap2, true, true, now).expect("new event fires");
+        assert!(ev.title.contains("Codex"));
+        assert!(ev.warning);
+        // Repeat of same new event does not re-fire
+        assert!(evaluate_alert(&mut cache, &snap2, true, true, now).is_none());
+    }
+
+    #[test]
+    fn notice_url_allowlist_blocks_untrusted_hosts_and_schemes() {
+        assert!(is_trusted_notice_url("https://x.com/thsottiaux/status/2137714741552595054"));
+        assert!(is_trusted_notice_url("https://codex-resets.com/"));
+        assert!(is_trusted_notice_url("https://nextreset.org/tibo-updates/"));
+        assert!(!is_trusted_notice_url("http://x.com/thsottiaux/status/1"));
+        assert!(!is_trusted_notice_url("https://evil.example/status/1"));
+        assert!(!is_trusted_notice_url("https://x.com@evil.example/status/1"));
+        assert!(!is_trusted_notice_url("javascript:alert(1)"));
+    }
+}

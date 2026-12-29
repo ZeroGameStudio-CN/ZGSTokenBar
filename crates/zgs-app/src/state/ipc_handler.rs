@@ -8,14 +8,18 @@ use zgs_core::ipc::{ApiRequestEnvelope, ApiResponseEnvelope, UiBounds};
 use zgs_core::providers::accounts::{
     list_cockpit_accounts, manage_codex_accounts, manage_provider_accounts, sync_cockpit_accounts,
 };
-use zgs_core::settings::AppSettings;
+use zgs_core::reset_forecast::{ResetForecastSnapshot, refresh_reset_forecast};
+use zgs_core::settings::{
+    AppSettings, MODULE_RESET_FORECAST, normalize_reset_forecast_mode, validate_reset_forecast_url,
+};
 
 use crate::dock::DockLayout;
 
 use super::{
     SETTINGS_WRITER, SharedAppState, UiCommand, WM_UI_COMMAND, notify_main_raw, notify_state_dirty,
     push_ui_command, read_state, refresh_codex_accounts_cache, trigger_quota_refresh,
-    trigger_quota_refresh_with_options, trigger_router_history_fetch, write_state,
+    trigger_quota_refresh_with_options, trigger_reset_forecast_refresh,
+    trigger_router_history_fetch, write_state,
 };
 
 /// Persist settings for IPC handlers on the blocking pool with strict lock order
@@ -90,7 +94,7 @@ pub(super) async fn handle_ipc_request(
                     "processId": std::process::id(),
                     "profile": "desktop",
                     "runtime": "rust",
-                    "capabilities": ["named-pipe", "modules", "mini", "window-inspect", "router"],
+                    "capabilities": ["named-pipe", "modules", "mini", "window-inspect", "router", "reset-forecast"],
                     "revisions": {
                         "revision": s.config_revision + s.ui_revision,
                         "configRevision": s.config_revision,
@@ -129,6 +133,15 @@ pub(super) async fn handle_ipc_request(
                         .list_modules()
                         .into_iter()
                         .find(|m| m.id == id);
+                    if id == MODULE_RESET_FORECAST {
+                        if !enabled {
+                            let mut s = write_state(&state);
+                            s.reset_forecast = ResetForecastSnapshot::disabled(&s.settings.reset_forecast_mode);
+                            s.revs.quota += 1;
+                        } else {
+                            read_state(&state).coords.forecast_wake.notify_one();
+                        }
+                    }
                     push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
                     notify_state_dirty(&state, main_hwnd);
                     ApiResponseEnvelope::ok(rid, json!(res))
@@ -573,6 +586,112 @@ pub(super) async fn handle_ipc_request(
                     Ok(v) => ApiResponseEnvelope::ok(rid, v),
                     Err(e) => ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true),
                 }
+            }
+        }
+        "resetForecast.get" => {
+            let s = read_state(&state);
+            let mut snap = s.reset_forecast.clone();
+            snap.recompute_all(chrono::Utc::now());
+            ApiResponseEnvelope::ok(
+                rid,
+                json!({
+                    "enabled": s.settings.is_reset_forecast_enabled(),
+                    "moduleEnabled": s.settings.is_module_enabled(MODULE_RESET_FORECAST, false),
+                    "mode": s.settings.reset_forecast_mode,
+                    "feedUrl": s.settings.reset_forecast_feed_url,
+                    "pollMinutes": s.settings.reset_forecast_poll_minutes,
+                    "alerts": s.settings.reset_forecast_alerts,
+                    "snapshot": snap,
+                }),
+            )
+        }
+        "resetForecast.refresh" => {
+            let (paths, settings, zh) = {
+                let s = read_state(&state);
+                (s.paths.clone(), s.settings.clone(), s.is_zh())
+            };
+            let (snap, alert) = refresh_reset_forecast(&paths, &settings, zh).await;
+            {
+                let mut s = write_state(&state);
+                s.reset_forecast = snap.clone();
+                s.revs.quota += 1;
+                s.revs.settings += 1;
+            }
+            if let Some(ev) = alert {
+                push_ui_command(&state, main_hwnd, UiCommand::ShowBalloon(ev));
+            }
+            notify_state_dirty(&state, main_hwnd);
+            ApiResponseEnvelope::ok(
+                rid,
+                json!({
+                    "enabled": settings.is_reset_forecast_enabled(),
+                    "mode": settings.reset_forecast_mode,
+                    "feedUrl": settings.reset_forecast_feed_url,
+                    "pollMinutes": settings.reset_forecast_poll_minutes,
+                    "alerts": settings.reset_forecast_alerts,
+                    "snapshot": snap,
+                }),
+            )
+        }
+        "resetForecast.configure" => {
+            let p_bg = params.clone();
+            match persist_settings_ipc(&state, &rt, true, false, move |_s, draft| {
+                let mut changed = false;
+                if let Some(en) = p_bg.get("enabled").and_then(|v| v.as_bool()) {
+                    draft.set_module_enabled(MODULE_RESET_FORECAST, en);
+                    changed = true;
+                }
+                if let Some(raw_mode) = p_bg.get("mode").and_then(|v| v.as_str()) {
+                    let Some(m) = normalize_reset_forecast_mode(raw_mode) else {
+                        return Err(("invalid_arguments", "Expected mode auto|custom|public|off.".into(), false));
+                    };
+                    draft.reset_forecast_mode = m.to_string();
+                    changed = true;
+                }
+                if let Some(raw_url) = p_bg.get("feedUrl").and_then(|v| v.as_str()) {
+                    let clean = validate_reset_forecast_url(raw_url)
+                        .map_err(|e| ("invalid_arguments", e.to_string(), false))?;
+                    draft.reset_forecast_feed_url = clean;
+                    changed = true;
+                }
+                if let Some(mins) = p_bg.get("pollMinutes").and_then(|v| v.as_i64()) {
+                    if !(1..=60).contains(&mins) {
+                        return Err(("invalid_arguments", "pollMinutes must be between 1 and 60.".into(), false));
+                    }
+                    draft.reset_forecast_poll_minutes = mins as i32;
+                    changed = true;
+                }
+                if let Some(al) = p_bg.get("alerts").and_then(|v| v.as_bool()) {
+                    draft.reset_forecast_alerts = al;
+                    changed = true;
+                }
+                Ok((changed, draft.clone()))
+            })
+            .await
+            {
+                Ok((updated, _)) => {
+                    if !updated.is_reset_forecast_enabled() {
+                        let mut s = write_state(&state);
+                        s.reset_forecast = ResetForecastSnapshot::disabled(&updated.reset_forecast_mode);
+                        s.revs.quota += 1;
+                    } else {
+                        trigger_reset_forecast_refresh(state.clone(), main_hwnd, &rt, false);
+                        read_state(&state).coords.forecast_wake.notify_one();
+                    }
+                    notify_state_dirty(&state, main_hwnd);
+                    ApiResponseEnvelope::ok(
+                        rid,
+                        json!({
+                            "enabled": updated.is_reset_forecast_enabled(),
+                            "moduleEnabled": updated.is_module_enabled(MODULE_RESET_FORECAST, false),
+                            "mode": updated.reset_forecast_mode,
+                            "feedUrl": updated.reset_forecast_feed_url,
+                            "pollMinutes": updated.reset_forecast_poll_minutes,
+                            "alerts": updated.reset_forecast_alerts,
+                        }),
+                    )
+                }
+                Err((code, msg, retryable)) => ApiResponseEnvelope::err(rid, code, &msg, retryable),
             }
         }
         "app.requestExit" => {

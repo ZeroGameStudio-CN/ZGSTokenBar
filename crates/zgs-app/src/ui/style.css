@@ -218,6 +218,70 @@ html, body {
   border-color: var(--accent-border);
   background: linear-gradient(135deg, rgba(122,162,247,0.09), var(--card));
 }
+.card-forecast-amber {
+  border-color: var(--amber-border);
+  background: linear-gradient(135deg, var(--amber-soft), var(--card));
+}
+.card-forecast-ok {
+  border-color: var(--ok-border);
+  background: linear-gradient(135deg, var(--ok-soft), var(--card));
+}
+.rf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px;
+}
+.rf-item {
+  background: var(--tile);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.rf-summary {
+  font-size: 11px;
+  color: var(--primary);
+  line-height: 1.38;
+  word-break: break-word;
+}
+.rf-history {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.rf-hist-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+}
+.rf-url-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  max-width: 340px;
+}
+.input-text {
+  flex: 1;
+  min-width: 140px;
+  background: var(--tile);
+  color: var(--hero);
+  border: 1px solid var(--border-hi);
+  border-radius: var(--radius-sm);
+  padding: 3px 7px;
+  font: inherit;
+  font-size: 11px;
+  outline: none;
+  user-select: text;
+}
+.input-text:focus { border-color: var(--accent); }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
 .card-title { font-size: 11px; font-weight: 600; color: var(--secondary); white-space: nowrap; }
 .card-sub { font-size: 10.5px; color: var(--muted); }

@@ -4,13 +4,18 @@ use std::sync::{Arc, RwLock};
 use chrono::Utc;
 use serde_json::Value;
 use zgs_core::providers::accounts::{manage_codex_accounts, sync_cockpit_accounts};
+use zgs_core::reset_forecast::{ResetForecastSnapshot, is_trusted_notice_url};
 use zgs_core::router::RouterClient;
-use zgs_core::settings::provider_module_id;
+use zgs_core::settings::{
+    MODULE_RESET_FORECAST, normalize_reset_forecast_mode, provider_module_id,
+    validate_reset_forecast_url,
+};
 
 use super::{
     ImportPreviewState, SharedAppState, UiCommand, notify_state_dirty, read_state,
     refresh_codex_accounts_cache, save_settings_bg, trigger_quota_refresh,
-    trigger_quota_refresh_with_options, trigger_router_history_fetch, write_state,
+    trigger_quota_refresh_with_options, trigger_reset_forecast_refresh,
+    trigger_router_history_fetch, write_state,
 };
 
 /// Apply a message arriving from the embedded WebView2 UI (non-blocking, with explicit operation feedback!).
@@ -36,6 +41,19 @@ pub fn handle_webview_message(
             if let Some(u) = url {
                 return Some(UiCommand::OpenUrl(u));
             }
+        }
+        "openNoticeUrl" => {
+            if let Some(url) = v
+                .get("url")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|u| is_trusted_notice_url(u))
+            {
+                return Some(UiCommand::OpenUrl(url.to_string()));
+            }
+        }
+        "refreshResetForecast" => {
+            trigger_reset_forecast_refresh(state.clone(), main_hwnd, rt, true);
         }
         "refreshQuota" => {
             trigger_quota_refresh(state.clone(), main_hwnd, rt, true);
@@ -582,7 +600,16 @@ pub fn handle_webview_message(
                 {
                     let mut s = write_state(state);
                     s.settings.set_module_enabled(id, en);
+                    if id == MODULE_RESET_FORECAST && !en {
+                        s.reset_forecast =
+                            ResetForecastSnapshot::disabled(&s.settings.reset_forecast_mode);
+                        s.revs.quota += 1;
+                    }
                     s.revs.settings += 1;
+                }
+                if id == MODULE_RESET_FORECAST && en {
+                    trigger_reset_forecast_refresh(state.clone(), main_hwnd, rt, false);
+                    read_state(state).coords.forecast_wake.notify_one();
                 }
                 save_settings_bg(state, rt, main_hwnd);
                 notify_state_dirty(state, main_hwnd);
@@ -594,6 +621,7 @@ pub fn handle_webview_message(
             let val = v.get("value")?;
             let mut placement_changed = false;
             let mut wake_quota = false;
+            let mut wake_forecast = false;
             let mut reload_router_hist = false;
             {
                 let mut s = write_state(state);
@@ -723,12 +751,60 @@ pub fn handle_webview_message(
                             placement_changed = true;
                         }
                     }
+                    "resetForecastMode" => {
+                        if let Some(x) = val.as_str().and_then(normalize_reset_forecast_mode) {
+                            s.settings.reset_forecast_mode = x.to_string();
+                            if x == "off" {
+                                s.reset_forecast = ResetForecastSnapshot::disabled(x);
+                                s.revs.quota += 1;
+                            } else {
+                                wake_forecast = true;
+                            }
+                        }
+                    }
+                    "resetForecastFeedUrl" => {
+                        if let Some(x) = val.as_str() {
+                            let zh = s.is_zh();
+                            match validate_reset_forecast_url(x) {
+                                Ok(clean) => {
+                                    s.settings.reset_forecast_feed_url = clean;
+                                    wake_forecast = true;
+                                }
+                                Err(err) => {
+                                    s.set_operation(
+                                        "saveSettings",
+                                        "error",
+                                        if zh {
+                                            format!("重置预告源 URL 无效：{err}")
+                                        } else {
+                                            format!("Invalid reset forecast URL: {err}")
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "resetForecastPollMinutes" => {
+                        if let Some(n) = val.as_i64() {
+                            s.settings.reset_forecast_poll_minutes = (n as i32).clamp(1, 60);
+                            wake_forecast = true;
+                        }
+                    }
+                    "resetForecastAlerts" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.reset_forecast_alerts = b;
+                        }
+                    }
                     _ => {}
                 }
                 s.revs.settings += 1;
             }
             if wake_quota {
                 read_state(state).coords.quota_wake.notify_one();
+            }
+            if wake_forecast {
+                trigger_reset_forecast_refresh(state.clone(), main_hwnd, rt, false);
+                read_state(state).coords.forecast_wake.notify_one();
             }
             if reload_router_hist {
                 trigger_router_history_fetch(state.clone(), main_hwnd, rt);
