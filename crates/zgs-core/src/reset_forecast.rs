@@ -578,6 +578,40 @@ pub fn canonical_provider(provider: &str) -> &str {
     }
 }
 
+/// Format short & full local timezone tags (e.g. `("北京", "北京时间")` on UTC+8 in Chinese,
+/// or `("UTC+8", "UTC+8")` in English, and `("UTC-8", "本地时间(UTC-8)")` in other zones).
+pub fn tz_labels_for_offset(offset_secs: i32, zh: bool) -> (String, String) {
+    if offset_secs == 8 * 3600 {
+        return if zh {
+            ("北京".to_string(), "北京时间".to_string())
+        } else {
+            ("UTC+8".to_string(), "UTC+8".to_string())
+        };
+    }
+    let utc = if offset_secs == 0 {
+        "UTC".to_string()
+    } else {
+        let sign = if offset_secs >= 0 { '+' } else { '-' };
+        let abs = offset_secs.unsigned_abs();
+        let h = abs / 3600;
+        let m = (abs % 3600) / 60;
+        if m == 0 {
+            format!("UTC{sign}{h}")
+        } else {
+            format!("UTC{sign}{h}:{m:02}")
+        }
+    };
+    if zh {
+        (utc.clone(), format!("本地时间({utc})"))
+    } else {
+        (utc.clone(), utc)
+    }
+}
+
+pub fn local_tz_labels(dt: DateTime<Local>, zh: bool) -> (String, String) {
+    tz_labels_for_offset(dt.offset().local_minus_utc(), zh)
+}
+
 pub fn signal_label(signal: &str, zh: bool) -> &'static str {
     match (signal, zh) {
         ("imminent", true) => "额度重置预告",
@@ -1356,27 +1390,28 @@ pub fn evaluate_alert(
     let label = signal_label(&ev.signal, zh);
     let title = format!("{} · {}", prov.product, label);
     let eta_part = if let Some(t) = ev.expected_at {
+        let local_dt = t.with_timezone(&Local);
+        let (_, tz_full) = local_tz_labels(local_dt, zh);
+        let local_ts = local_dt.format("%m/%d %H:%M");
         if ev.is_expected_time_exact() {
-            let local = t.with_timezone(&Local).format("%m/%d %H:%M");
             if ev.deadline {
                 Some(if zh {
-                    format!("最晚 {local} 前  ·  ")
+                    format!("最晚 {tz_full} {local_ts} 前  ·  ")
                 } else {
-                    format!("By {local}  ·  ")
+                    format!("By {local_ts} {tz_full}  ·  ")
                 })
             } else {
                 Some(if zh {
-                    format!("预计 {local}  ·  ")
+                    format!("预计 {tz_full} {local_ts}  ·  ")
                 } else {
-                    format!("ETA {local}  ·  ")
+                    format!("ETA {local_ts} {tz_full}  ·  ")
                 })
             }
         } else {
-            let day = t.with_timezone(&Local).format("%m/%d");
             Some(if zh {
-                format!("大致 {day} 左右（时间未定）  ·  ")
+                format!("大致 {tz_full} {local_ts} 前（未定钟点）  ·  ")
             } else {
-                format!("Approx. {day} (time TBD)  ·  ")
+                format!("Approx. by {local_ts} {tz_full} (hour TBD)  ·  ")
             })
         }
     } else if matches!(ev.signal.as_str(), "imminent" | "precursor") {
@@ -1736,6 +1771,14 @@ mod tests {
         assert!(text_has_explicit_clock_time("by 8pm PST", true));
         assert!(text_has_explicit_clock_time("2小时内", true));
         assert!(text_has_explicit_clock_time("明天下午4点", true));
+
+        assert_eq!(tz_labels_for_offset(8 * 3600, true), ("北京".into(), "北京时间".into()));
+        assert_eq!(tz_labels_for_offset(8 * 3600, false), ("UTC+8".into(), "UTC+8".into()));
+        assert_eq!(
+            tz_labels_for_offset(-8 * 3600, true),
+            ("UTC-8".into(), "本地时间(UTC-8)".into())
+        );
+        assert_eq!(tz_labels_for_offset(0, false), ("UTC".into(), "UTC".into()));
     }
 
     #[test]

@@ -1470,30 +1470,39 @@ impl PreviewCard {
                 "Official"
             };
             let f_val = if let Some(exp) = ev.expected_at {
+                let exp_local = exp.with_timezone(&Local);
+                let (tz_short, _) = zgs_core::reset_forecast::local_tz_labels(exp_local, zh);
+                let local_str = exp_local.format("%m/%d %H:%M").to_string();
                 if ev.is_expected_time_exact() {
-                    let local_str = exp.with_timezone(&Local).format("%m/%d %H:%M").to_string();
-                    let rem_s = fmt_reset_short(Some(exp), now, zh);
-                    if exp > now {
-                        if ev.deadline {
-                            format!("≤{rem_s} · {local_str}")
-                        } else {
-                            format!("{rem_s} · {local_str}")
-                        }
-                    } else {
-                        format!("{local_str} · {}", if zh { "预计已到" } else { "Due" })
-                    }
-                } else {
-                    let day_str = exp.with_timezone(&Local).format("%m/%d").to_string();
                     if exp > now {
                         if zh {
-                            format!("约 {day_str} · 未定钟点")
+                            if ev.deadline {
+                                format!("{tz_short} {local_str}前")
+                            } else {
+                                format!("{tz_short} {local_str}")
+                            }
+                        } else if ev.deadline {
+                            format!("By {local_str} {tz_short}")
                         } else {
-                            format!("~{day_str} · Time TBD")
+                            format!("{local_str} {tz_short}")
                         }
                     } else if zh {
-                        format!("约 {day_str} · 待确认")
+                        format!("{tz_short} {local_str} · 已到")
                     } else {
-                        format!("~{day_str} · Pending")
+                        format!("{local_str} {tz_short} · Due")
+                    }
+                } else if exp > now {
+                    if zh {
+                        format!("约 {tz_short} {local_str}前")
+                    } else {
+                        format!("~By {local_str} {tz_short}")
+                    }
+                } else {
+                    let day_str = exp_local.format("%m/%d").to_string();
+                    if zh {
+                        format!("约 {tz_short} {day_str} · 待确认")
+                    } else {
+                        format!("~{day_str} {tz_short} · Pending")
                     }
                 }
             } else if is_pending {
@@ -1505,9 +1514,14 @@ impl PreviewCard {
                     "Soon · Time TBD".to_string()
                 }
             } else if let Some(ann) = ev.announced_at {
-                let local_str = ann.with_timezone(&Local).format("%m/%d %H:%M").to_string();
-                let sig_s = zgs_core::reset_forecast::signal_label(&ev.signal, zh);
-                format!("{sig_s} · {local_str}")
+                let ann_local = ann.with_timezone(&Local);
+                let (tz_short, _) = zgs_core::reset_forecast::local_tz_labels(ann_local, zh);
+                let local_str = ann_local.format("%m/%d %H:%M").to_string();
+                if zh {
+                    format!("{tz_short} {local_str}")
+                } else {
+                    format!("{local_str} {tz_short}")
+                }
             } else {
                 zgs_core::reset_forecast::signal_label(&ev.signal, zh).to_string()
             };
@@ -1617,26 +1631,32 @@ impl PreviewCard {
                     let summary = ev.display_summary(zh);
                     let src = ev.via.as_deref().unwrap_or(ev.source.as_str());
                     if let Some(exp) = ev.expected_at {
+                        let exp_local = exp.with_timezone(&Local);
+                        let (_, tz_full) = zgs_core::reset_forecast::local_tz_labels(exp_local, zh);
+                        let ts = exp_local.format("%m/%d %H:%M");
+                        let rem_s = fmt_reset_short(Some(exp), now, zh);
                         if ev.is_expected_time_exact() {
-                            let ts = exp.with_timezone(&Local).format("%m/%d %H:%M");
                             if ev.deadline {
                                 if zh {
-                                    format!("{sig} · 最晚 {ts} 前 · {summary} ({src})")
+                                    format!("{sig} · 最晚 {tz_full} {ts} 前（{rem_s}） · {summary} ({src})")
                                 } else {
-                                    format!("{sig} · By {ts} · {summary} ({src})")
+                                    format!("{sig} · By {ts} {tz_full} ({rem_s}) · {summary} ({src})")
                                 }
                             } else if zh {
-                                format!("{sig} · 预计 {ts} · {summary} ({src})")
+                                format!("{sig} · 预计 {tz_full} {ts}（{rem_s}） · {summary} ({src})")
                             } else {
-                                format!("{sig} · ETA {ts} · {summary} ({src})")
+                                format!("{sig} · ETA {ts} {tz_full} ({rem_s}) · {summary} ({src})")
                             }
-                        } else {
-                            let day = exp.with_timezone(&Local).format("%m/%d");
+                        } else if exp > now {
                             if zh {
-                                format!("{sig} · 大致 {day} 左右（未定具体时间） · {summary} ({src})")
+                                format!("{sig} · 大致 {tz_full} {ts} 前（约 {rem_s} 内，未定具体钟点） · {summary} ({src})")
                             } else {
-                                format!("{sig} · Approx. {day} (exact time TBD) · {summary} ({src})")
+                                format!("{sig} · Approx. by {ts} {tz_full} (~{rem_s}, hour TBD) · {summary} ({src})")
                             }
+                        } else if zh {
+                            format!("{sig} · 大致 {tz_full} {ts} 前（待确认） · {summary} ({src})")
+                        } else {
+                            format!("{sig} · Approx. by {ts} {tz_full} (pending) · {summary} ({src})")
                         }
                     } else if matches!(ev.signal.as_str(), "imminent" | "precursor") {
                         if zh {

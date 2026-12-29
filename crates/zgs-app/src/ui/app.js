@@ -175,13 +175,15 @@
     const mi = String(d.getMinutes()).padStart(2, '0');
     return `${mm}-${dd} ${hh}:${mi}`;
   }
-  function fmtLocalDate(iso) {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return '';
-    const mm = String(d.getMonth() + 1).padStart(2, '0');
-    const dd = String(d.getDate()).padStart(2, '0');
-    return `${mm}-${dd}`;
+  function localTzLabel() {
+    const offMin = -new Date().getTimezoneOffset();
+    if (offMin === 480) return zh() ? '北京时间' : 'UTC+8';
+    const sign = offMin >= 0 ? '+' : '-';
+    const abs = Math.abs(offMin);
+    const h = Math.floor(abs / 60);
+    const m = abs % 60;
+    const utc = abs === 0 ? 'UTC' : (m ? `UTC${sign}${h}:${String(m).padStart(2, '0')}` : `UTC${sign}${h}`);
+    return zh() ? `本地时间(${utc})` : utc;
   }
   function fmtDur(secs) {
     if (secs == null || !isFinite(secs) || secs < 0) return '—';
@@ -1337,6 +1339,8 @@
           }
         }
         recentAll.sort((a, b) => (Date.parse(b.announcedAt || '') || 0) - (Date.parse(a.announcedAt || '') || 0));
+        const tzLabel = localTzLabel();
+        const fmtWithTz = (ts) => zh() ? `${tzLabel} ${ts}` : `${ts} ${tzLabel}`;
         const renderProvItem = (p) => {
           const ev = p.activeForecast || p.latestReset || null;
           const [sigLbl, sigCls] = sigMeta(p.status);
@@ -1345,19 +1349,34 @@
             ? (zh() ? (ev.summaryZh || ev.translationZh || ev.originalText || sigLbl) : (ev.summaryEn || ev.originalText || ev.summaryZh || sigLbl))
             : t('近期未收到官方全站重置通知', 'No recent official reset notice');
           const postedPart = ev?.announcedAt
-            ? ` · ${t('公告于', 'Posted')} <span class="tnum">${esc(fmtLocalShort(ev.announcedAt))}</span>`
+            ? ` · ${t('公告于', 'Posted')} <span class="tnum">${esc(fmtWithTz(fmtLocalShort(ev.announcedAt)))}</span>`
             : '';
-          const timeLine = ev?.expectedAt
-            ? (ev.expectedTimeExact
-              ? `${ev.deadline ? t('最晚', 'By') : t('预计', 'ETA')} <b class="tnum">${esc(fmtLocalShort(ev.expectedAt))}</b>${ev.deadline ? t(' 前', '') : ''} · <span class="amber tnum">${esc(fmtReset(ev.expectedAt))}</span>`
-              : `${t('大致预计', 'Approx.')} <b class="tnum">${esc(fmtLocalDate(ev.expectedAt))}${t(' 左右', '')}</b> · <span class="muted">${t('未定具体时间', 'Exact time TBD')}</span>${postedPart}`)
-            : (p.activeForecast
-              ? (ev?.etaText
-                ? `${t('大致预计', 'Approx.')} <b>${esc(ev.etaText)}</b> · <span class="muted">${t('未定具体时间', 'Exact time TBD')}</span>${postedPart}`
-                : `<span class="muted">${t('具体时间未定', 'Time TBD')}</span>${postedPart}`)
-              : (ev?.announcedAt
-                ? `${(!p.activeForecast && p.status === 'quiet') ? t('上次重置', 'Last reset') : t('公告于', 'Posted')} <span class="tnum">${esc(fmtLocalShort(ev.announcedAt))}</span>`
-                : ''));
+          const origEtaHint = ev?.etaText && /\b(?:pst|pdt|pt|utc|gmt|est|edt|am|pm)\b/i.test(ev.etaText)
+            ? ` <span class="muted">(${t('原帖', 'orig.')} ${esc(ev.etaText)})</span>`
+            : '';
+          let timeLine = '';
+          if (ev?.expectedAt) {
+            const expMs = Date.parse(ev.expectedAt);
+            const isFuture = isFinite(expMs) && expMs > Date.now();
+            const expLabel = fmtWithTz(fmtLocalShort(ev.expectedAt));
+            if (ev.expectedTimeExact) {
+              const remHtml = isFuture
+                ? `<span class="amber tnum">${esc(fmtReset(ev.expectedAt))}${t(' 后', '')}</span>`
+                : `<span class="amber">${t('预计已到', 'Due')}</span>`;
+              timeLine = `${ev.deadline ? t('最晚', 'By') : t('预计', 'ETA')} <b class="tnum">${esc(expLabel)}</b>${ev.deadline ? t(' 前', '') : ''} · ${remHtml}${origEtaHint}`;
+            } else {
+              const remHtml = isFuture
+                ? `<span class="amber tnum">${t('约 ', 'within ~')}${esc(fmtReset(ev.expectedAt))}${t(' 内', '')}</span>`
+                : `<span class="muted">${t('待确认', 'Pending')}</span>`;
+              timeLine = `${t('大致预计', 'Approx. by')} <b class="tnum">${esc(expLabel)}${t(' 前', '')}</b> · ${remHtml} · <span class="muted">${t('原帖未定具体钟点', 'Exact hour TBD')}</span>${postedPart}`;
+            }
+          } else if (p.activeForecast) {
+            timeLine = ev?.etaText
+              ? `${t('大致预计', 'Approx.')} <b>${esc(ev.etaText)}</b> · <span class="muted">${t('未定具体钟点', 'Exact hour TBD')}</span>${postedPart}`
+              : `<span class="muted">${t('具体时间未定', 'Time TBD')}</span>${postedPart}`;
+          } else if (ev?.announcedAt) {
+            timeLine = `${(!p.activeForecast && p.status === 'quiet') ? t('上次重置', 'Last reset') : t('公告于', 'Posted')} <span class="tnum">${esc(fmtWithTz(fmtLocalShort(ev.announcedAt)))}</span>`;
+          }
           const scopeChips = (ev?.modelScope || []).map(m => `<span class="badge">${esc(m)}</span>`).join('');
           const linkBtn = ev?.url
             ? `<button class="tiny-btn" data-notice-url="${esc(ev.url)}">${t('原帖 ↗', 'Source ↗')}</button>`
@@ -1376,7 +1395,7 @@
               const [sl, sc] = sigMeta(ev.signal);
               const txt = zh() ? (ev.summaryZh || ev.translationZh || ev.originalText || sl) : (ev.summaryEn || ev.originalText || ev.summaryZh || sl);
               const tsText = ev.expectedAt
-                ? (ev.expectedTimeExact ? fmtLocalShort(ev.expectedAt) : `${t('约 ', '~')}${fmtLocalDate(ev.expectedAt)}`)
+                ? (ev.expectedTimeExact ? fmtLocalShort(ev.expectedAt) : `${t('约 ', '~')}${fmtLocalShort(ev.expectedAt)}${t('前', '')}`)
                 : fmtLocalShort(ev.announcedAt || '');
               return `<div class="rf-hist-row">
                 <span class="row-sm min-0"><span class="badge">${esc(ev.product)}</span><span class="badge ${sc}">${esc(sl)}</span><span class="trunc">${esc(txt)}</span></span>
@@ -1389,6 +1408,7 @@
             <span class="row-sm min-0">
               <span class="card-title text-hero">${t('官方额度重置预告', 'Official Reset Forecast')}</span>
               <span class="badge ${rf.stale ? 'amber' : 'accent'}">${esc(srcTag)}</span>
+              <span class="badge">${esc(tzLabel)}</span>
               ${rf.stale ? `<span class="badge danger">${t('已陈旧', 'Stale')}</span>` : ''}
               <span class="card-sub">${esc(rfStamp)}</span>
             </span>

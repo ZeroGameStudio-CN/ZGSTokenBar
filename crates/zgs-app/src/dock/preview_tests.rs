@@ -1444,12 +1444,20 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
         &ui_hover,
         true,
     );
+    let (tz_short_zh, tz_full_zh) = zgs_core::reset_forecast::local_tz_labels(Local::now(), true);
+    let (tz_short_en, _) = zgs_core::reset_forecast::local_tz_labels(Local::now(), false);
+
     assert!(zh_card.contains_label("官方预告"), "missing zh forecast label");
-    assert!(zh_card.contains_text("未定钟点"), "fuzzy tomorrow forecast must not masquerade as exact hour");
+    assert!(
+        zh_card.contains_text(&format!("约 {tz_short_zh}")) && zh_card.contains_text("前"),
+        "fuzzy tomorrow forecast must label approximate local/Beijing window"
+    );
     assert_eq!(zh_card.detail(), "benefits");
     assert!(
-        zh_card.contains_text("大致") && zh_card.contains_text("官方称明天将再次重置额度"),
-        "hovering fuzzy forecast row must show approximate phrasing and Chinese summary"
+        zh_card.contains_text(&format!("大致 {tz_full_zh}"))
+            && zh_card.contains_text("未定具体钟点")
+            && zh_card.contains_text("官方称明天将再次重置额度"),
+        "hovering fuzzy forecast row must show Beijing/local timezone, approximate phrasing and Chinese summary"
     );
 
     let en_card = PreviewCard::quota_with_forecast(
@@ -1464,14 +1472,19 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
         false,
     );
     assert!(en_card.contains_label("Forecast"), "missing en forecast label");
-    assert!(en_card.contains_text("Time TBD"), "en fuzzy forecast must show Time TBD");
+    assert!(
+        en_card.contains_text("~By ") && en_card.contains_text(&tz_short_en),
+        "en fuzzy forecast must show approximate deadline with timezone"
+    );
     assert_eq!(en_card.detail(), "benefits");
     assert!(
-        en_card.contains_text("Approx.") && en_card.contains_text("Official reset scheduled tomorrow"),
+        en_card.contains_text("Approx. by")
+            && en_card.contains_text("hour TBD")
+            && en_card.contains_text("Official reset scheduled tomorrow"),
         "hovering en fuzzy forecast row must inspect approximate detail and summary"
     );
 
-    // Explicit clock time forecast renders concrete deadline countdown and clock hour.
+    // Explicit clock time forecast renders concrete deadline with local/Beijing timezone.
     let mut exact_forecast = forecast.clone();
     if let Some(ev) = exact_forecast.active_forecast.as_mut() {
         ev.deadline = true;
@@ -1490,6 +1503,6 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
         &ui_hover,
         true,
     );
-    assert!(exact_zh.contains_text("≤") && !exact_zh.contains_text("未定钟点"));
-    assert!(exact_zh.contains_text("最晚"));
+    assert!(exact_zh.contains_text(&tz_short_zh) && !exact_zh.contains_text("未定具体钟点"));
+    assert!(exact_zh.contains_text(&format!("最晚 {tz_full_zh}")));
 }
