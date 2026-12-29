@@ -561,17 +561,23 @@ async function runGate() {
     return `${minutes}m ${remainder}s`;
   }
 
-  function runCommand(command, args, { buffered = false } = {}) {
+  function runCommand(command, args, { buffered = false, envOverride = null } = {}) {
     const startedAt = Date.now();
     const label = `${command} ${args.join(' ')}`;
     if (!buffered) {
       console.log(`\n> ${label}`);
     }
+    const effectiveEnv = envOverride ? { ...childEnv, ...envOverride } : childEnv;
+    if (envOverride) {
+      for (const [k, v] of Object.entries(envOverride)) {
+        if (v === undefined) delete effectiveEnv[k];
+      }
+    }
 
     return new Promise((resolvePromise) => {
       const child = spawn(command, args, {
         cwd: repoRoot,
-        env: childEnv,
+        env: effectiveEnv,
         windowsHide: true,
         stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit',
       });
@@ -629,26 +635,39 @@ async function runGate() {
   const gateStartedAt = Date.now();
   let failureCode = 0;
   try {
-    // Phase 0: instant fail-fast on static checks and fast Node contract tests.
-    failureCode = await runParallel([
-      () => runCommand('node', ['scripts/graduation-static-checks.mjs'], { buffered: true }),
-      () => runCommand('node', ['--test', ...fastTestFiles], { buffered: true }),
-    ]);
+    // Phase 0: instant (~0.2s) fail-fast on static checks; fast Node tests overlap with Rust builds.
+    failureCode = await runCommand('node', ['scripts/graduation-static-checks.mjs'], { buffered: true });
 
-    const runCleanupTests = () => runCommand('node', ['--test', '--test-concurrency=2', ...cleanupTestFiles], { buffered: true });
-    const canParallelTestAndPackage = mode === 'all' && !reuseCache && availableParallelism() >= 8;
+    const cleanupConcurrency = String(Math.max(2, Math.min(4, availableParallelism())));
+    const runFastTests = () => runCommand('node', ['--test', ...fastTestFiles], { buffered: true });
+    const runCleanupTests = () => runCommand(
+      'node',
+      ['--test', `--test-concurrency=${cleanupConcurrency}`, ...cleanupTestFiles],
+      { buffered: true },
+    );
+    const warmLocalTestEnv = (targetDir) => (
+      reuseCache && !process.env.CI && existsSync(join(targetDir, 'debug', 'deps'))
+        ? { CARGO_INCREMENTAL: '1', RUSTC_WRAPPER: undefined }
+        : null
+    );
+    const canParallelTestAndPackage = mode === 'all' && availableParallelism() >= 8;
 
     if (failureCode === 0 && canParallelTestAndPackage) {
-      // Phase 1-3 (parallel on >=8-core isolated runs): separate Cargo target dirs saturate CPU cores while sharing sccache.
-      const testTargetDir = join(artifactsPath, 'cargo-target-tests');
-      const releaseTargetDir = join(artifactsPath, 'cargo-target-release');
+      // Phase 1-3 (parallel on >=8-core runs, including locked --reuse-cache): separate Cargo
+      // target subdirs saturate CPU cores without contending on the same Cargo artifact directory.
+      const testTargetDir = reuseCache
+        ? join(buildArtifactsPath, 'tests')
+        : join(artifactsPath, 'cargo-target-tests');
+      const releaseTargetDir = reuseCache
+        ? join(buildArtifactsPath, 'release')
+        : join(artifactsPath, 'cargo-target-release');
       const parallelTasks = [
         () => runCommand('cargo', [
           'test',
           '--workspace',
           '--locked',
           '--target-dir', testTargetDir,
-        ], { buffered: true }),
+        ], { buffered: true, envOverride: warmLocalTestEnv(testTargetDir) }),
         () => runCommand('pwsh', [
           '-NoProfile',
           '-File', 'scripts/build-native-portable.ps1',
@@ -656,6 +675,7 @@ async function runGate() {
           '-TargetDirectory', releaseTargetDir,
         ], { buffered: true }),
       ];
+      if (fastTestFiles.length > 0) parallelTasks.push(runFastTests);
       if (cleanupTestFiles.length > 0) parallelTasks.push(runCleanupTests);
       failureCode = await runParallel(parallelTasks);
     } else {
@@ -667,13 +687,14 @@ async function runGate() {
             '--workspace',
             '--locked',
             '--target-dir', buildArtifactsPath,
-          ], { buffered: mode === 'tests' }),
+          ], { buffered: mode === 'tests', envOverride: warmLocalTestEnv(buildArtifactsPath) }),
         ];
+        if (fastTestFiles.length > 0) tasks.push(runFastTests);
         if (mode === 'tests' && cleanupTestFiles.length > 0) tasks.push(runCleanupTests);
         failureCode = await runParallel(tasks);
       }
 
-      // Phase 3: Build portable Rust release package (+ cleanup tests when mode=all).
+      // Phase 3: Build portable Rust release package (+ cleanup tests when mode=all; fast tests when mode=package).
       if (failureCode === 0 && runPackage) {
         const phase3Tasks = [
           () => runCommand('pwsh', [
@@ -683,6 +704,7 @@ async function runGate() {
             '-TargetDirectory', buildArtifactsPath,
           ], { buffered: true }),
         ];
+        if (mode === 'package' && fastTestFiles.length > 0) phase3Tasks.push(runFastTests);
         if (mode === 'all' && cleanupTestFiles.length > 0) phase3Tasks.push(runCleanupTests);
         failureCode = await runParallel(phase3Tasks);
       }

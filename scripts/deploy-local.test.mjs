@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import { describe, test } from 'node:test';
 
 function sha256(bufOrStr) {
   return createHash('sha256').update(bufOrStr).digest('hex');
@@ -49,20 +49,42 @@ function createFakePackage(rootDir, version, label, { writeMetaCommit = null } =
 }
 
 function runDeploy(args) {
-  const proc = spawnSync(
-    'pwsh',
-    ['-NoProfile', '-NonInteractive', '-File', 'scripts/deploy-local.ps1', ...args, '-Json'],
-    { encoding: 'utf8', windowsHide: true, timeout: 20_000 },
-  );
-  if (proc.error) throw proc.error;
-  let parsed = null;
-  try {
-    parsed = JSON.parse(proc.stdout.trim());
-  } catch {}
-  return { status: proc.status, stdout: proc.stdout, stderr: proc.stderr, json: parsed };
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      'pwsh',
+      ['-NoProfile', '-NonInteractive', '-File', 'scripts/deploy-local.ps1', ...args, '-Json'],
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill(); } catch {}
+    }, 30_000);
+    child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    child.on('error', err => {
+      clearTimeout(timer);
+      rejectPromise(err);
+    });
+    child.on('close', status => {
+      clearTimeout(timer);
+      if (timedOut) {
+        rejectPromise(new Error('deploy-local timed out'));
+        return;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(stdout.trim());
+      } catch {}
+      resolvePromise({ status, stdout, stderr, json: parsed });
+    });
+  });
 }
 
-test('deploy-local supports dry-run, backup, atomic swap, SHA-256 verification, and opt-in backup rotation in isolation', () => {
+describe('deploy-local', { concurrency: true }, () => {
+test('deploy-local supports dry-run, backup, atomic swap, SHA-256 verification, and opt-in backup rotation in isolation', async () => {
   const version = readWorkspaceVersion();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ztb-deploy-test-'));
   try {
@@ -77,7 +99,7 @@ test('deploy-local supports dry-run, backup, atomic swap, SHA-256 verification, 
     const v2 = createFakePackage(stageV2, version, 'v2');
 
     // Initial deploy into empty isolated releaseRoot
-    const first = runDeploy([
+    const first = await runDeploy([
       '-StageDir', stageV1,
       '-ReleaseRoot', releaseRoot,
       '-DataDirectory', fakeData,
@@ -90,7 +112,7 @@ test('deploy-local supports dry-run, backup, atomic swap, SHA-256 verification, 
     assert.equal(first.json.backupDir, null);
 
     // Dry-run of v2 must not modify v1
-    const dry = runDeploy([
+    const dry = await runDeploy([
       '-StageDir', stageV2,
       '-ReleaseRoot', releaseRoot,
       '-DataDirectory', fakeData,
@@ -104,7 +126,7 @@ test('deploy-local supports dry-run, backup, atomic swap, SHA-256 verification, 
     assert.equal(sha256(fs.readFileSync(path.join(releaseRoot, `ZGSTokenBar-v${version}`, 'ZGSTokenBar.exe'))), v1.appHash);
 
     // Deploy v2 over v1: backs up v1 and swaps v2 cleanly without touching data dir
-    const second = runDeploy([
+    const second = await runDeploy([
       '-StageDir', stageV2,
       '-ReleaseRoot', releaseRoot,
       '-DataDirectory', fakeData,
@@ -125,7 +147,7 @@ test('deploy-local supports dry-run, backup, atomic swap, SHA-256 verification, 
     assert.equal(fs.readFileSync(path.join(fakeData, 'settings.json'), 'utf8'), '{"keep":true}');
 
     // Third deploy with -KeepBackups 1 retains only newest backup
-    const third = runDeploy([
+    const third = await runDeploy([
       '-StageDir', stageV1,
       '-ReleaseRoot', releaseRoot,
       '-DataDirectory', fakeData,
@@ -142,7 +164,7 @@ test('deploy-local supports dry-run, backup, atomic swap, SHA-256 verification, 
   }
 });
 
-test('deploy-local fails closed on tampered checksum or mismatched verified-export metadata', () => {
+test('deploy-local fails closed on tampered checksum or mismatched verified-export metadata', async () => {
   const version = readWorkspaceVersion();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ztb-deploy-fail-'));
   try {
@@ -151,7 +173,7 @@ test('deploy-local fails closed on tampered checksum or mismatched verified-expo
     createFakePackage(stageBad, version, 'tampered');
     fs.appendFileSync(path.join(stageBad, `ZGSTokenBar-v${version}`, 'ZGSTokenBar.exe'), 'corrupt');
 
-    const res = runDeploy([
+    const res = await runDeploy([
       '-StageDir', stageBad,
       '-ReleaseRoot', releaseRoot,
       '-SkipGitCheck',
@@ -163,14 +185,14 @@ test('deploy-local fails closed on tampered checksum or mismatched verified-expo
     assert.equal(fs.existsSync(path.join(releaseRoot, `ZGSTokenBar-v${version}`)), false);
 
     // Mismatched cliSha256 or zipSha256 in verified-export.json must also fail closed
-    for (const field of ['cliSha256', 'zipSha256']) {
+    await Promise.all(['cliSha256', 'zipSha256'].map(async (field) => {
       const stageMetaBad = path.join(root, `stage-meta-bad-${field}`);
       createFakePackage(stageMetaBad, version, `meta-${field}`, { writeMetaCommit: '0'.repeat(40) });
       const metaPath = path.join(stageMetaBad, 'verified-export.json');
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
       meta[field] = 'f'.repeat(64);
       fs.writeFileSync(metaPath, JSON.stringify(meta), 'utf8');
-      const metaRes = runDeploy([
+      const metaRes = await runDeploy([
         '-StageDir', stageMetaBad,
         '-ReleaseRoot', releaseRoot,
         '-SkipGitCheck',
@@ -179,8 +201,9 @@ test('deploy-local fails closed on tampered checksum or mismatched verified-expo
       assert.notEqual(metaRes.status, 0);
       assert.equal(metaRes.json.ok, false);
       assert.match(metaRes.json.error, new RegExp(`verified-export\\.json ${field} mismatch`, 'i'));
-    }
+    }));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
 });

@@ -4,9 +4,13 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, test } from 'node:test';
+import { after, before, describe, test } from 'node:test';
 
 const scriptSource = path.resolve('scripts/cleanup-task.ps1');
+const fixtureBranch = 'codex/cleanup-fixture';
+let templateRoot = null;
+let templateRepo = null;
+let templateCommit = null;
 
 function execAsync(command, args, { cwd, env, timeout = 30000 } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -52,23 +56,15 @@ async function fixture(t) {
   const taskId = `cleanup-test-${randomUUID().replaceAll('-', '')}`;
   const output = path.join(os.tmpdir(), `zgstokenbar-${taskId}-${randomUUID().replaceAll('-', '')}`);
   const repo = path.join(base, 'repo');
-  fs.mkdirSync(path.join(repo, 'scripts'), { recursive: true });
+  fs.cpSync(templateRepo, repo, { recursive: true });
   fs.mkdirSync(path.join(output, 'nested'), { recursive: true });
   fs.writeFileSync(path.join(output, 'nested', 'artifact.txt'), 'task-owned data');
   fs.writeFileSync(path.join(output, 'literal [1].txt'), 'literal filename');
   const script = path.join(repo, 'scripts', 'cleanup-task.ps1');
-  fs.copyFileSync(scriptSource, script);
   const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(base, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
   const git = (...args) => run('git', args, repo, env);
-  await git('init', '-b', 'main');
-  await git('config', 'user.name', 'Cleanup fixture');
-  await git('config', 'user.email', 'cleanup@example.test');
-  await git('add', 'scripts/cleanup-task.ps1');
-  await git('commit', '-m', 'fixture');
-  const commit = await git('rev-parse', 'HEAD');
-  await git('update-ref', 'refs/remotes/origin/main', commit);
-  const branch = 'codex/cleanup-fixture';
-  await git('branch', branch);
+  const commit = templateCommit;
+  const branch = fixtureBranch;
   const manifest = path.join(repo, 'release', 'task-cleanup', taskId, 'manifest.json');
   const scope = { schemaVersion: 1, taskId, temporaryRoots: [output], localBranches: [{ name: branch, commit }] };
   const save = () => {
@@ -100,6 +96,33 @@ async function rejected(result, f) {
 }
 
 describe('task-cleanup', { concurrency: 4 }, () => {
+  before(async () => {
+    templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'zgstokenbar-cleanup-tpl-'));
+    templateRepo = path.join(templateRoot, 'repo');
+    fs.mkdirSync(path.join(templateRepo, 'scripts'), { recursive: true });
+    fs.copyFileSync(scriptSource, path.join(templateRepo, 'scripts', 'cleanup-task.ps1'));
+    const env = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: path.join(templateRoot, 'gitconfig'),
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    };
+    const git = (...args) => run('git', args, templateRepo, env);
+    await git('init', '-b', 'main');
+    await git('config', 'user.name', 'Cleanup fixture');
+    await git('config', 'user.email', 'cleanup@example.test');
+    await git('add', 'scripts/cleanup-task.ps1');
+    await git('commit', '-m', 'fixture');
+    templateCommit = await git('rev-parse', 'HEAD');
+    await git('update-ref', 'refs/remotes/origin/main', templateCommit);
+    await git('branch', fixtureBranch);
+  });
+
+  after(() => {
+    if (templateRoot) {
+      fs.rmSync(templateRoot, { recursive: true, force: true });
+    }
+  });
   test('cleanup previews exact scope, applies with closed stdin, and is idempotent', async t => {
     const f = await fixture(t);
     const preview = await f.invoke();

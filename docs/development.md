@@ -13,7 +13,7 @@ Default agent closeout and standing local-update authorization are defined in [A
 ## Workspace Layout
 
 ```text
-Cargo.toml                    Rust workspace root (3 crates, release opt-level="z", fat LTO, CGU=16, dev deps debug=0)
+Cargo.toml                    Rust workspace root (3 crates, release opt-level="z", thin LTO, CGU=16, dev line-tables-only, dev deps debug=0)
 rust-toolchain.toml           Pinned stable Rust channel
 crates/zgs-core/              Settings, sliding-window tok/s engine, unified conversation scanner,
                               token ledgers (schema 9 + v1), DPAPI/AES-GCM vault, quota providers,
@@ -40,8 +40,8 @@ npm run review:packet -- --range origin/main..HEAD --out <packet.md> --json
 ```
 
 `npm run verify` runs the complete non-interactive graduation gate:
-1. Phase 0: `scripts/graduation-static-checks.mjs` and fast Node contract and UI tests.
-2. Phase 1–3: `cargo test --workspace --locked` and `scripts/build-native-portable.ps1` producing the exact 4-file portable directory (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `ZGSTokenBar.Cli.exe`, `ZGSTokenBar.exe`), ZIP archive, and SHA-256 manifest, plus `scripts/task-cleanup.test.mjs`. On isolated `--mode=all` runs with `>= 8` CPU cores, tests and portable packaging execute in parallel using separate temporary Cargo target directories; with `--reuse-cache`, both share the locked reuse cache (`ZTB_REUSE_CACHE_DIR` overrides the default temp cache path). When `sccache` is installed on `PATH` and `RUSTC_WRAPPER` is unset (and `ZTB_NO_SCCACHE` is not `1`), the gate and packager automatically enable `RUSTC_WRAPPER=sccache` with `CARGO_INCREMENTAL=0`.
+1. Phase 0: instant fail-fast `scripts/graduation-static-checks.mjs`.
+2. Phase 1–3: `cargo test --workspace --locked`, `scripts/build-native-portable.ps1` producing the exact 4-file portable directory (`LICENSE`, `THIRD_PARTY_NOTICES.md`, `ZGSTokenBar.Cli.exe`, `ZGSTokenBar.exe`), ZIP archive, and SHA-256 manifest, fast Node contract/UI tests, and `scripts/task-cleanup.test.mjs`. On `--mode=all` runs with `>= 8` CPU cores, tests and portable packaging execute in parallel using separate Cargo target subdirectories (either fresh temporary directories or `<reuse-cache>/tests` and `<reuse-cache>/release` under the locked `--reuse-cache` dir; `ZTB_REUSE_CACHE_DIR` overrides the default temp cache path). When `sccache` is installed on `PATH` and `RUSTC_WRAPPER` is unset (and `ZTB_NO_SCCACHE` is not `1`), the gate and packager automatically enable `RUSTC_WRAPPER=sccache` with `CARGO_INCREMENTAL=0`; warm local `--reuse-cache` debug test runs automatically re-enable `CARGO_INCREMENTAL=1` for fast single-file iteration.
 3. Phase 4: End-to-end isolated CLI acceptance against the packaged `ZGSTokenBar.Cli.exe`:
    - `scripts/retired-commands-acceptance.mjs`
    - `scripts/codex-accounts-acceptance.mjs`

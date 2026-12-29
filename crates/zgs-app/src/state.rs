@@ -2223,7 +2223,7 @@ pub fn spawn_background_runtime(
                 crate::webview::trim_process_memory();
             }
             let wait_ms = if inspect_only {
-                200
+                100
             } else if fast_tick {
                 1000
             } else {

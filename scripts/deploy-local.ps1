@@ -11,6 +11,7 @@ param(
   [string] $ReleaseRoot,
   [string] $DataDirectory,
   [switch] $PackageOnly,
+  [switch] $ReuseCache,
   [switch] $SkipGitCheck,
   [switch] $SkipLaunch,
   [switch] $DryRun,
@@ -172,10 +173,14 @@ function Get-RunningAppPidsForExe([string] $ExePath) {
   $normalized = [IO.Path]::GetFullPath($ExePath)
   $pids = [Collections.Generic.List[int]]::new()
   try {
-    $procs = Get-CimInstance Win32_Process -Filter "Name='ZGSTokenBar.exe'" -ErrorAction SilentlyContinue
-    foreach ($p in $procs) {
-      if ($p.ExecutablePath -and [string]::Equals([IO.Path]::GetFullPath($p.ExecutablePath), $normalized, [StringComparison]::OrdinalIgnoreCase)) {
-        $pids.Add([int]$p.ProcessId)
+    foreach ($p in [Diagnostics.Process]::GetProcessesByName('ZGSTokenBar')) {
+      try {
+        $modPath = $p.MainModule.FileName
+        if ($modPath -and [string]::Equals([IO.Path]::GetFullPath($modPath), $normalized, [StringComparison]::OrdinalIgnoreCase)) {
+          $pids.Add([int]$p.Id)
+        }
+      } catch {} finally {
+        $p.Dispose()
       }
     }
   } catch {}
@@ -406,6 +411,7 @@ try {
     $ownedStageDir = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) ("zgstokenbar-deploy-stage-" + [Guid]::NewGuid().ToString('N'))))
     $gateMode = if ($PackageOnly) { 'package' } else { 'all' }
     $gateArgs = @('scripts/graduation-gate.mjs', "--mode=$gateMode", '--export-release', $ownedStageDir)
+    if ($ReuseCache) { $gateArgs += '--reuse-cache' }
     Push-Location -LiteralPath $repoRoot
     try {
       & node @gateArgs

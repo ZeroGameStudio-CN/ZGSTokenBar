@@ -22,18 +22,21 @@ base64 = "0.22"
 aes-gcm = "0.10"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros", "process"] }
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
 windows = "0.62"
 windows-core = "0.62"
 webview2-com = "0.39"
 png = "0.18"
+
+[profile.dev]
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = 0
 
 [profile.release]
 opt-level = "z"
-lto = true
+lto = "thin"
 codegen-units = 16
 strip = "symbols"
 panic = "abort"

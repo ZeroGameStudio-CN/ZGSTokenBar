@@ -209,9 +209,14 @@ try {
     throw "Unexpected native package contents: $($packageFiles.Name -join ', ')"
   }
 
-  Compress-Archive -LiteralPath $packageFiles.FullName -DestinationPath $zipStage -CompressionLevel Optimal
-
   Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $outputStage,
+    $zipStage,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false
+  )
+
   $archive = [System.IO.Compression.ZipFile]::OpenRead($zipStage)
   try {
     $entries = @($archive.Entries)
