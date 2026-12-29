@@ -59,6 +59,7 @@ pub struct AppPaths {
     pub cockpit_dir: PathBuf,
     pub codex_home: PathBuf,
     pub agy_dir: PathBuf,
+    pub cockpit_agy_root: PathBuf,
     pub claude_dir: PathBuf,
     pub grok_dir: PathBuf,
     pub bridge_registry: PathBuf,
@@ -79,11 +80,25 @@ impl AppPaths {
         let cockpit_dir = env_path("COCKPIT_TOOLS_DATA_DIR")
             .unwrap_or_else(|| home.join(".antigravity_cockpit"));
         let codex_home = env_path("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
-        let agy_dir = env_path("ANTIGRAVITY_DATA_DIR")
+        let explicit_agy = env_path("ANTIGRAVITY_DATA_DIR");
+        let agy_dir = explicit_agy
+            .clone()
             .unwrap_or_else(|| home.join(".gemini").join("antigravity"));
+        let local_appdata = appdata_local();
+        let cockpit_agy_root = env_path("COCKPIT_ANTIGRAVITY_ROOT").unwrap_or_else(|| {
+            if isolated_data_root && explicit_agy.is_some() {
+                if let Some(real_prof) = crate::env_hygiene::os_user_profile_dir() {
+                    let host_local = real_prof.join("AppData").join("Local");
+                    if normalize_cmp(&local_appdata) == normalize_cmp(&host_local) {
+                        return data_dir.join("cockpit-tools-antigravity");
+                    }
+                }
+            }
+            local_appdata.join("CockpitTools-Antigravity")
+        });
         let claude_dir = env_path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
         let grok_dir = env_path("GROK_HOME").unwrap_or_else(|| home.join(".grok"));
-        let bridge_registry = appdata_local()
+        let bridge_registry = local_appdata
             .join("ZGS")
             .join("codex-home-bridge")
             .join("instances.json");
@@ -93,6 +108,7 @@ impl AppPaths {
             cockpit_dir,
             codex_home,
             agy_dir,
+            cockpit_agy_root,
             claude_dir,
             grok_dir,
             bridge_registry,
@@ -101,6 +117,7 @@ impl AppPaths {
 
     pub fn for_data_dir(data_dir: PathBuf) -> Self {
         let mut p = Self::resolve();
+        p.cockpit_agy_root = data_dir.join("cockpit-tools-antigravity");
         p.data_dir = data_dir;
         p.isolated_data_root = true;
         p
@@ -170,6 +187,31 @@ impl AppPaths {
                 }
             }
         }
+        let registry_db = self.cockpit_dir.join("instance_registry.sqlite");
+        if let Some(rows) = crate::agy_db::query_readonly_text_rows(
+            &registry_db,
+            "SELECT user_data_dir, profile FROM instance_profiles WHERE registry = 'codex_instances.json' ORDER BY position ASC",
+            2,
+        ) {
+            for row in rows {
+                if let Some(h) = row.first().and_then(|v| v.as_deref())
+                    && !h.trim().is_empty()
+                {
+                    push(PathBuf::from(h.trim()));
+                }
+                if let Some(prof_raw) = row.get(1).and_then(|v| v.as_deref())
+                    && let Ok(item) = serde_json::from_str::<serde_json::Value>(prof_raw)
+                {
+                    for key in ["user_data_dir", "userDataDir", "codexHome", "codex_home"] {
+                        if let Some(h) = item.get(key).and_then(|v| v.as_str())
+                            && !h.trim().is_empty()
+                        {
+                            push(PathBuf::from(h.trim()));
+                        }
+                    }
+                }
+            }
+        }
         let cockpit_instances = self.cockpit_dir.join("codex_instances.json");
         if let Ok(raw) = fs::read_to_string(&cockpit_instances) {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -187,6 +229,35 @@ impl AppPaths {
             }
         }
         homes
+    }
+
+    /// Discover all Antigravity data roots (`~/.gemini/antigravity` plus isolated
+    /// `%LOCALAPPDATA%\CockpitTools-Antigravity\<instance-uuid>\.gemini\antigravity` instances).
+    pub fn discover_agy_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push = |p: PathBuf| {
+            let key = normalize_cmp(&p);
+            if !key.is_empty() && seen.insert(key) {
+                dirs.push(p);
+            }
+        };
+        push(self.agy_dir.clone());
+        if let Ok(entries) = fs::read_dir(&self.cockpit_agy_root) {
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for sub in subdirs {
+                let cand = sub.join(".gemini").join("antigravity");
+                if cand.is_dir() {
+                    push(cand);
+                }
+            }
+        }
+        dirs
     }
 }
 

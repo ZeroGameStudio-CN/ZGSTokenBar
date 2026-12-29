@@ -792,47 +792,70 @@ impl UnifiedConversationScanner {
         samples: &mut RateInputs,
         live_sessions: &mut Vec<LiveSessionState>,
     ) {
-        let brain = paths.agy_dir.join("brain");
-        let Ok(entries) = fs::read_dir(&brain) else {
-            return;
-        };
         let cutoff = now - Duration::days(7);
-        let mut candidates: Vec<(String, PathBuf, std::time::SystemTime)> = Vec::new();
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_dir() {
+        let mut by_conv: HashMap<String, (PathBuf, PathBuf, u64, std::time::SystemTime)> =
+            HashMap::new();
+        for agy_root in paths.discover_agy_dirs() {
+            let brain = agy_root.join("brain");
+            let convs_dir = agy_root.join("conversations");
+            let Ok(entries) = fs::read_dir(&brain) else {
                 continue;
-            }
-            let conv_id = entry.file_name().to_string_lossy().to_string();
-            let transcript = p.join(".system_generated").join("logs").join("transcript.jsonl");
-            if let Ok(meta) = fs::metadata(&transcript) {
-                if meta.len() > 0 {
-                    if let Ok(mt) = meta.modified() {
-                        let dt: DateTime<Utc> = mt.into();
-                        if dt >= cutoff {
-                            candidates.push((conv_id, transcript, mt));
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let conv_id = entry.file_name().to_string_lossy().to_string();
+                let transcript = p.join(".system_generated").join("logs").join("transcript.jsonl");
+                if let Ok(meta) = fs::metadata(&transcript)
+                    && meta.len() > 0
+                    && let Ok(mt) = meta.modified()
+                {
+                    let dt: DateTime<Utc> = mt.into();
+                    if dt >= cutoff {
+                        let replace = by_conv
+                            .get(&conv_id)
+                            .is_none_or(|(_, _, prev_len, prev_mt)| {
+                                (meta.len(), mt) > (*prev_len, *prev_mt)
+                            });
+                        if replace {
+                            by_conv.insert(conv_id, (convs_dir.clone(), transcript, meta.len(), mt));
                         }
                     }
                 }
             }
         }
-        candidates.sort_by(|a, b| b.2.cmp(&a.2));
-        let overflow_candidates: Vec<(String, PathBuf)> = candidates
+        if by_conv.is_empty() {
+            self.agy.clear();
+            self.agy_db_learned_counts.clear();
+            return;
+        }
+        let mut candidates: Vec<(String, PathBuf, PathBuf, std::time::SystemTime)> = by_conv
+            .into_iter()
+            .map(|(cid, (cdir, tr, _, mt))| (cid, cdir, tr, mt))
+            .collect();
+        candidates.sort_by(|a, b| b.3.cmp(&a.3));
+        let overflow_candidates: Vec<(String, PathBuf, PathBuf)> = candidates
             .iter()
             .skip(MAX_SESSIONS_PER_PROVIDER)
             .take(16)
-            .map(|(cid, p, _)| (cid.clone(), p.clone()))
+            .map(|(cid, cdir, p, _)| (cid.clone(), cdir.clone(), p.clone()))
             .collect();
         candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
 
-        let keep: HashSet<PathBuf> = candidates.iter().map(|(_, p, _)| p.clone()).collect();
+        let keep: HashSet<PathBuf> = candidates.iter().map(|(_, _, p, _)| p.clone()).collect();
         self.agy.retain(|k, _| keep.contains(k));
-        let keep_cids: HashSet<&str> = candidates.iter().map(|(cid, _, _)| cid.as_str()).collect();
+        let keep_cids: HashSet<&str> = candidates.iter().map(|(cid, _, _, _)| cid.as_str()).collect();
         self.agy_db_learned_counts.retain(|cid, _| keep_cids.contains(cid.as_str()));
 
         // Phase A: poll all transcripts so every known `(step_index, model)` is up-to-date.
-        for (conv_id, path, _) in &candidates {
-            let state = self.agy.entry(path.clone()).or_insert_with(|| AgyFileState::new(conv_id.clone()));
+        for (conv_id, convs_dir, path, _) in &candidates {
+            let state = self
+                .agy
+                .entry(path.clone())
+                .or_insert_with(|| AgyFileState::new(conv_id.clone()));
+            state.convs_dir = convs_dir.clone();
             self.total_scanned_bytes += state.poll_file(path, now);
         }
 
@@ -840,9 +863,9 @@ impl UnifiedConversationScanner {
         // with `model`, read the early numeric model enum from `conversations/<conv_id>.db` and map
         // it via dynamically learned `enum -> model` entries from already-settled AGY conversations.
         let phase_cutoff = now - Duration::seconds(crate::rate::ACTIVE_PHASE_GRACE_SECONDS);
-        let convs_dir = paths.agy_dir.join("conversations");
+        let default_convs_dir = paths.agy_dir.join("conversations");
         let mut unresolved_paths: Vec<PathBuf> = Vec::new();
-        for (_, path, _) in &candidates {
+        for (_, _, path, _) in &candidates {
             if let Some(state) = self.agy.get(path)
                 && state.model.is_none()
                 && (state.phase == "generating" || state.phase == "tools")
@@ -855,7 +878,12 @@ impl UnifiedConversationScanner {
             let mut missing_enums: Vec<u64> = Vec::new();
             for path in &unresolved_paths {
                 if let Some(state) = self.agy.get_mut(path) {
-                    state.probe_early_db_enum(&convs_dir, now);
+                    let cdir = if state.convs_dir.as_os_str().is_empty() {
+                        default_convs_dir.clone()
+                    } else {
+                        state.convs_dir.clone()
+                    };
+                    state.probe_early_db_enum(&cdir, now);
                     if let Some(enum_id) = state.provisional_model_enum {
                         if let Some(model) = self.agy_enum_models.get(&enum_id) {
                             state.provisional_model = Some(model.clone());
@@ -866,7 +894,7 @@ impl UnifiedConversationScanner {
                 }
             }
             if !missing_enums.is_empty() {
-                self.learn_agy_model_enums(&convs_dir, &missing_enums, &overflow_candidates);
+                self.learn_agy_model_enums(&default_convs_dir, &missing_enums, &overflow_candidates);
                 for path in &unresolved_paths {
                     if let Some(state) = self.agy.get_mut(path)
                         && let Some(enum_id) = state.provisional_model_enum
@@ -879,7 +907,7 @@ impl UnifiedConversationScanner {
         }
 
         // Phase C: emit turns, live sessions, and rate samples with resolved early models.
-        for (_, path, _) in candidates {
+        for (_, _, path, _) in candidates {
             if let Some(state) = self.agy.get_mut(&path) {
                 if let Some(turn) = state.to_turn(now) {
                     turns.push(turn);
@@ -894,14 +922,14 @@ impl UnifiedConversationScanner {
 
     fn learn_agy_model_enums(
         &mut self,
-        convs_dir: &Path,
+        default_convs_dir: &Path,
         target_enums: &[u64],
-        overflow_candidates: &[(String, PathBuf)],
+        overflow_candidates: &[(String, PathBuf, PathBuf)],
     ) {
         const MAX_DONOR_DB_OPENS: usize = 16;
         const MAX_OVERFLOW_DONOR_OPENS: usize = 8;
 
-        let mut donors: Vec<(Option<DateTime<Utc>>, String, Vec<(i64, String)>)> = self
+        let mut donors: Vec<(Option<DateTime<Utc>>, String, PathBuf, Vec<(i64, String)>)> = self
             .agy
             .values()
             .filter_map(|st| {
@@ -912,38 +940,48 @@ impl UnifiedConversationScanner {
                 if st.known_step_models.len() <= learned_cnt {
                     return None;
                 }
-                Some((st.latest_observed_at(), st.conv_id.clone(), st.known_step_models.clone()))
+                let cdir = if st.convs_dir.as_os_str().is_empty() {
+                    default_convs_dir.to_path_buf()
+                } else {
+                    st.convs_dir.clone()
+                };
+                Some((
+                    st.latest_observed_at(),
+                    st.conv_id.clone(),
+                    cdir,
+                    st.known_step_models.clone(),
+                ))
             })
             .collect();
         donors.sort_by(|a, b| b.0.cmp(&a.0));
 
         let mut opens = 0usize;
-        let mut deferred: Vec<(String, Vec<(i64, String)>)> = Vec::new();
+        let mut deferred: Vec<(String, PathBuf, Vec<(i64, String)>)> = Vec::new();
         let all_mapped = |map: &HashMap<u64, String>| target_enums.iter().all(|id| map.contains_key(id));
 
         // Pass 1: dynamically skip donors whose models are already represented in `agy_learned_model_names`
         // so cold-start bursts of one model do not burn all 16 opens before reaching another model's donor.
-        for (_, conv_id, step_models) in donors {
+        for (_, conv_id, convs_dir, step_models) in donors {
             if opens >= MAX_DONOR_DB_OPENS || all_mapped(&self.agy_enum_models) {
                 return;
             }
             let has_unseen = step_models.iter().any(|(_, m)| !self.agy_learned_model_names.contains(m));
             if !has_unseen {
-                deferred.push((conv_id, step_models));
+                deferred.push((conv_id, convs_dir, step_models));
                 continue;
             }
-            self.learn_agy_donor_db(convs_dir, &conv_id, &step_models);
+            self.learn_agy_donor_db(&convs_dir, &conv_id, &step_models);
             self.agy_db_learned_counts.insert(conv_id, step_models.len());
             opens += 1;
         }
 
         // Pass 2: if a target enum is still unmapped (e.g., alternate enum for an already-seen model name),
         // fall back to deferred in-window donors.
-        for (conv_id, step_models) in deferred {
+        for (conv_id, convs_dir, step_models) in deferred {
             if opens >= MAX_DONOR_DB_OPENS || all_mapped(&self.agy_enum_models) {
                 return;
             }
-            self.learn_agy_donor_db(convs_dir, &conv_id, &step_models);
+            self.learn_agy_donor_db(&convs_dir, &conv_id, &step_models);
             self.agy_db_learned_counts.insert(conv_id, step_models.len());
             opens += 1;
         }
@@ -954,7 +992,7 @@ impl UnifiedConversationScanner {
             return;
         }
         let mut overflow_opens = 0usize;
-        for (conv_id, transcript_path) in overflow_candidates {
+        for (conv_id, convs_dir, transcript_path) in overflow_candidates {
             if opens >= MAX_DONOR_DB_OPENS
                 || overflow_opens >= MAX_OVERFLOW_DONOR_OPENS
                 || all_mapped(&self.agy_enum_models)
@@ -2048,6 +2086,7 @@ fn extract_agy_transcript_step_models(path: &Path) -> Vec<(i64, String)> {
 
 struct AgyFileState {
     conv_id: String,
+    convs_dir: PathBuf,
     cursor: JsonlCursor,
     last_poll_at: Option<DateTime<Utc>>,
     title: Option<String>,
@@ -2092,6 +2131,7 @@ impl AgyFileState {
     fn new(conv_id: String) -> Self {
         Self {
             conv_id,
+            convs_dir: PathBuf::new(),
             cursor: JsonlCursor::default(),
             last_poll_at: None,
             title: None,
@@ -2126,7 +2166,9 @@ impl AgyFileState {
 
     fn reset_state(&mut self) {
         let cid = self.conv_id.clone();
+        let cdir = self.convs_dir.clone();
         *self = Self::new(cid);
+        self.convs_dir = cdir;
     }
 
     fn effective_model(&self) -> Option<&str> {

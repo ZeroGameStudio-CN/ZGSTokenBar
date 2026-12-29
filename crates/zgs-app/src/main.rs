@@ -534,59 +534,9 @@ fn adapt_taskbar_ring_cap(
     is_dragging: bool,
 ) -> bool {
     let mut s = ctx.state.write().unwrap();
-    if !docked {
-        if s.adaptive_ring_cap.is_some() {
-            s.adaptive_ring_cap = None;
-            return true;
-        }
-        return false;
-    }
-    if is_dragging {
-        return false;
-    }
-    let Some(budget) = clear_lw.filter(|&w| w >= 96) else {
-        return false;
-    };
-    let configured_max = if expanded { 12 } else { s.settings.glass_dock_max_rings.clamp(1, 12) as usize };
-    let cur_cap = s.adaptive_ring_cap;
-    let cur_eff = cur_cap.unwrap_or(configured_max).min(configured_max);
-    let cur_w = DockRenderer::logical_width(&s.dock_model_for_cap(Some(cur_eff)));
-
-    let next_cap = if cur_w > budget && cur_eff > 0 {
-        let mut chosen = 0usize;
-        for c in (0..cur_eff).rev() {
-            if DockRenderer::logical_width(&s.dock_model_for_cap(Some(c))) <= budget {
-                chosen = c;
-                break;
-            }
-        }
-        Some(chosen)
-    } else if cur_cap.is_some() && cur_eff < configured_max {
-        // 16 DIP hysteresis prevents oscillation when taskbar items subtly shift width
-        let expand_budget = budget - 16;
-        let mut best = cur_eff;
-        for c in (cur_eff + 1)..=configured_max {
-            if DockRenderer::logical_width(&s.dock_model_for_cap(Some(c))) <= expand_budget {
-                best = c;
-            } else {
-                break;
-            }
-        }
-        if best >= configured_max {
-            None
-        } else {
-            Some(best)
-        }
-    } else {
-        cur_cap
-    };
-
-    if next_cap != cur_cap {
-        s.adaptive_ring_cap = next_cap;
-        true
-    } else {
-        false
-    }
+    state::apply_adaptive_taskbar_ring_cap(&mut s, clear_lw, docked, expanded, is_dragging, |st, c| {
+        DockRenderer::logical_width(&st.dock_model_for_cap(Some(c)))
+    })
 }
 
 fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {

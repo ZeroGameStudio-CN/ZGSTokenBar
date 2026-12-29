@@ -242,7 +242,13 @@ impl DockLayout {
                         } else {
                             x + 2.0
                         };
-                        let cr = cl + 22.0;
+                        let chip_w = if model.show_collapse_overflow && model.hidden_ring_count > 0
+                        {
+                            28.0
+                        } else {
+                            22.0
+                        };
+                        let cr = cl + chip_w;
                         layout.overflow_rect = Some((cl, cr));
                         layout.hit_zones.push(HitRect {
                             zone: DockHitZone::Overflow,
@@ -911,9 +917,12 @@ impl DockRenderer {
                                 rt.DrawRoundedRectangle(&chip, &edge, 0.8, None);
                             }
                             if model.hidden_ring_count > 0 {
-                                let lbl: Vec<u16> = format!("+{}", model.hidden_ring_count)
-                                    .encode_utf16()
-                                    .collect();
+                                let chip_str = if model.show_collapse_overflow {
+                                    format!("‹+{}", model.hidden_ring_count)
+                                } else {
+                                    format!("+{}", model.hidden_ring_count)
+                                };
+                                let lbl: Vec<u16> = chip_str.encode_utf16().collect();
                                 let txt_col = if urgent_chip {
                                     rgba(255, 214, 220, 0.98)
                                 } else {
@@ -1441,7 +1450,7 @@ impl DockRenderer {
                 Some(rem) => (format!("{:.0}%", rem), rem <= 15.0 || ring.weekly_blocked),
                 None => match ring.balance_text.as_deref() {
                     Some(bal) => (compact_balance_chip(bal), false),
-                    None => ("—".to_string(), false),
+                    None => ("—".to_string(), ring.has_error),
                 },
             };
             self.draw_corner_chip(rt, left + 0.5, cy + 16.0, &chip_txt, critical, hovered);
@@ -2031,6 +2040,7 @@ fn compute_dock_frame_sig(model: &DockRenderModel, pw: u32, ph: u32, dpi: u32) -
     model.dragging_window.hash(&mut h);
     model.router_enabled.hash(&mut h);
     model.router_state.hash(&mut h);
+    model.router_attention.hash(&mut h);
     model.router_queued.hash(&mut h);
     model.show_system.hash(&mut h);
     model.cpu_pct.map(|v| v.round() as i32).hash(&mut h);
@@ -2047,10 +2057,12 @@ fn compute_dock_frame_sig(model: &DockRenderModel, pw: u32, ph: u32, dpi: u32) -
         r.remaining_percent.map(|v| v.round() as i32).hash(&mut h);
         r.secondary_remaining_percent.map(|v| v.round() as i32).hash(&mut h);
         r.pace_warning.hash(&mut h);
+        r.weekly_blocked.hash(&mut h);
         r.has_error.hash(&mut h);
         r.in_use.hash(&mut h);
         r.expected_remaining_percent.map(|v| v.round() as i32).hash(&mut h);
         r.account_index.hash(&mut h);
+        r.balance_text.hash(&mut h);
     }
     h.finish()
 }
@@ -2663,6 +2675,22 @@ mod tests {
             compute_dock_frame_sig(&dm_b, 300, 40, 96),
             "main dock integer boundary crossing at >=100 tok/s must invalidate frame cache"
         );
+
+        // router_attention, weekly_blocked, and balance_text flips must also invalidate dock frame cache!
+        let base_dm = sample_model(false);
+        let base_sig = compute_dock_frame_sig(&base_dm, 300, 40, 96);
+
+        let mut dm_attn = base_dm.clone();
+        dm_attn.router_attention = !dm_attn.router_attention;
+        assert_ne!(base_sig, compute_dock_frame_sig(&dm_attn, 300, 40, 96));
+
+        let mut dm_wb = base_dm.clone();
+        dm_wb.visible_rings[0].weekly_blocked = !dm_wb.visible_rings[0].weekly_blocked;
+        assert_ne!(base_sig, compute_dock_frame_sig(&dm_wb, 300, 40, 96));
+
+        let mut dm_bal = base_dm.clone();
+        dm_bal.visible_rings[0].balance_text = Some("$42.50".into());
+        assert_ne!(base_sig, compute_dock_frame_sig(&dm_bal, 300, 40, 96));
     }
 }
 

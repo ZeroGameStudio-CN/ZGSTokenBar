@@ -1163,7 +1163,7 @@ impl QuotaEngine {
             let end = stdout_str.rfind('}')?;
             serde_json::from_str(&stdout_str[start..=end]).ok()
         });
-        let (windows, raw_email, badge) = match &val_opt {
+        let (windows, mut raw_email, badge) = match &val_opt {
             Some(val) => {
                 let wins = parse_agy_usage_windows_at(val, now);
                 let em = find_string_recursive(val, &["email", "userEmail", "account_email"]);
@@ -1174,6 +1174,9 @@ impl QuotaEngine {
         };
         if windows.is_empty() {
             return None;
+        }
+        if raw_email.as_deref().is_none_or(|e| !e.contains('@')) && !self.paths.isolated_data_root {
+            raw_email = crate::activity::antigravity_signed_in_account(&self.paths);
         }
         Some(QuotaCard {
             key: "antigravity.local".into(),
@@ -2244,6 +2247,19 @@ fn load_cached_cards_with_creds(
         })
         .collect();
     for c in &mut cards {
+        if c.error.as_deref() == Some("available") {
+            c.error = None;
+        }
+        if c.key == "antigravity.local"
+            && c.identity_hash.is_none()
+            && !paths.isolated_data_root
+            && let Some(email) = crate::activity::antigravity_signed_in_account(paths)
+        {
+            if c.account_hint.is_none() {
+                c.account_hint = Some(mask_email(&email));
+            }
+            c.identity_hash = hash_usage_identity(Some(&email));
+        }
         if c.provider == "codex" && c.identity_hash.is_none() {
             if let Some(sel) = c.selector.as_deref() {
                 if let Some(h) = codex_hashes.get(sel) {
@@ -3176,12 +3192,95 @@ fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
     })
 }
 
+fn build_cockpit_cache_card(
+    key: String,
+    provider: &str,
+    accent: &str,
+    acc: &accounts::CockpitSavedAccount,
+    now: DateTime<Utc>,
+) -> QuotaCard {
+    let usable = accounts::has_usable_cockpit_windows(acc, now);
+    let windows: Vec<QuotaWindow> = if usable {
+        let sample_ref = acc.sampled_at.unwrap_or(now);
+        acc.windows
+            .iter()
+            .map(|w| {
+                let expired = w.resets_at.is_some_and(|r| r <= now);
+                let duration_seconds = if w.duration_seconds > 0 {
+                    w.duration_seconds
+                } else {
+                    infer_window_duration_for(provider, &w.label, w.resets_at, sample_ref)
+                };
+                QuotaWindow {
+                    label: w.label.clone(),
+                    used_percent: if expired { Some(0.0) } else { w.used_percent },
+                    resets_at: if expired { None } else { w.resets_at },
+                    duration_seconds,
+                    unlimited: w.unlimited,
+                    previous_reset: None,
+                    pace_hint: None,
+                    pace: None,
+                    token_estimate: None,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let error = if usable {
+        None
+    } else {
+        match acc.quota_status.as_str() {
+            "" | "available" => {
+                if acc
+                    .sampled_at
+                    .is_some_and(|s| (now - s) > chrono::Duration::days(7))
+                {
+                    Some("stale".into())
+                } else {
+                    Some("unavailable".into())
+                }
+            }
+            other => Some(other.to_string()),
+        }
+    };
+    QuotaCard {
+        key,
+        provider: provider.into(),
+        label: acc.label.clone(),
+        badge: acc.plan.clone(),
+        accent: accent.into(),
+        active: false,
+        account_hint: Some(acc.label.clone()),
+        selector: None,
+        identity_hash: acc.identity_hash.clone(),
+        source: "cockpit-cache".into(),
+        windows,
+        balance_text: None,
+        credits_balance: None,
+        subscription_active_until: acc.subscription_active_until,
+        benefits: Default::default(),
+        reset_cards: None,
+        account_today_tokens: None,
+        account_today_date: None,
+        account_today_source: None,
+        account_lifetime_tokens: None,
+        captured_at: acc.sampled_at,
+        attempted_at: acc.sampled_at,
+        error,
+    }
+}
+
 fn merge_cockpit_cards(
     cards: &mut Vec<QuotaCard>,
     saved: Option<&accounts::CockpitSavedAccounts>,
     now: DateTime<Utc>,
 ) {
     let Some(saved) = saved else { return };
+    // `cockpit-accounts.json` is authoritative for `source == "cockpit-cache"` cards; strip any
+    // previously persisted `cockpit-cache` entries loaded from `quota-cache.json` before merging.
+    cards.retain(|c| c.source != "cockpit-cache");
+
     for group in &saved.platforms {
         let (provider, accent) = match group.id.as_str() {
             "antigravity" | "antigravity_ide" => ("antigravity", "#739df5"),
@@ -3192,73 +3291,46 @@ fn merge_cockpit_cards(
         };
         for acc in &group.accounts {
             let key = format!("cockpit:{provider}:{}", acc.id);
-            // Preserve the local reading. Only supplement missing subscription
-            // metadata when both provider and stable account identity match.
-            if let Some(card) = cards.iter_mut().find(|c| c.key == key ||
-                (c.provider == provider && c.source != "cockpit-cache"
-                && acc.identity_hash.as_deref().filter(|id| !id.is_empty())
-                    .zip(c.identity_hash.as_deref()).is_some_and(|(a,b)|a.eq_ignore_ascii_case(b)))) {
-                if card.subscription_active_until.is_none() && acc.subscription_active_until.is_some_and(|t| t>now) {
+            let acc_norm_id = acc
+                .identity_hash
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash);
+            if let Some(card) = cards.iter_mut().find(|c| {
+                c.key == key
+                    || (c.provider == provider
+                        && acc_norm_id.is_some()
+                        && c.identity_hash
+                            .as_deref()
+                            .and_then(crate::paths::normalize_identity_hash)
+                            == acc_norm_id)
+            }) {
+                if card.source == "cockpit-cache" {
+                    let next_card =
+                        build_cockpit_cache_card(key, provider, accent, acc, now);
+                    let replace = (card.windows.is_empty() && !next_card.windows.is_empty())
+                        || (next_card.captured_at > card.captured_at
+                            && (!next_card.windows.is_empty() || card.windows.is_empty()));
+                    if replace {
+                        *card = next_card;
+                    }
+                    continue;
+                }
+                // Preserve live local readings (`antigravity.local`, `grok`, `copilot`) while
+                // supplementing missing plan badge, masked email hint, and subscription end.
+                if card.badge.is_none() && acc.plan.is_some() {
+                    card.badge = acc.plan.clone();
+                }
+                if card.account_hint.is_none() && !acc.label.is_empty() {
+                    card.account_hint = Some(acc.label.clone());
+                }
+                if card.subscription_active_until.is_none()
+                    && acc.subscription_active_until.is_some_and(|t| t > now)
+                {
                     card.subscription_active_until = acc.subscription_active_until;
                 }
                 continue;
             }
-            let fresh = acc.quota_status == "available"
-                && acc
-                    .sampled_at
-                    .is_some_and(|s| (now - s).num_hours() <= 24);
-            let windows: Vec<QuotaWindow> = if fresh {
-                let sample_ref = acc.sampled_at.unwrap_or(now);
-                acc.windows
-                    .iter()
-                    .map(|w| {
-                        let expired = w.resets_at.is_some_and(|r| r <= now);
-                        let duration_seconds = if w.duration_seconds > 0 {
-                            w.duration_seconds
-                        } else {
-                            infer_window_duration_for(provider, &w.label, w.resets_at, sample_ref)
-                        };
-                        QuotaWindow {
-                            label: w.label.clone(),
-                            used_percent: if expired { Some(0.0) } else { w.used_percent },
-                            resets_at: if expired { None } else { w.resets_at },
-                            duration_seconds,
-                            unlimited: w.unlimited,
-                            previous_reset: None,
-                            pace_hint: None,
-                            pace: None,
-                            token_estimate: None,
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            cards.push(QuotaCard {
-                key,
-                provider: provider.into(),
-                label: acc.label.clone(),
-                badge: acc.plan.clone(),
-                accent: accent.into(),
-                active: false,
-                account_hint: Some(acc.label.clone()),
-                selector: None,
-                identity_hash: acc.identity_hash.clone(),
-                source: "cockpit-cache".into(),
-                windows,
-                balance_text: None,
-                credits_balance: None,
-                subscription_active_until: acc.subscription_active_until,
-                benefits: Default::default(),
-                reset_cards: None,
-                account_today_tokens: None,
-                account_today_date: None,
-                account_today_source: None,
-                account_lifetime_tokens: None,
-                captured_at: acc.sampled_at,
-                attempted_at: acc.sampled_at,
-                error: if fresh { None } else { Some(acc.quota_status.clone()) },
-            });
+            cards.push(build_cockpit_cache_card(key, provider, accent, acc, now));
         }
     }
 }
@@ -4591,6 +4663,7 @@ mod tests {
             cockpit_dir: root.join("cockpit"),
             codex_home: home.clone(),
             agy_dir: root.join("agy"),
+            cockpit_agy_root: root.join("cockpit-agy"),
             claude_dir: root.join("claude"),
             grok_dir: root.join("grok"),
             bridge_registry: root.join("bridge").join("instances.json"),
@@ -4756,5 +4829,161 @@ mod tests {
         assert_eq!(saved_cards[1]["windows"][0]["usedPercent"].as_f64(), Some(12.0));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_cockpit_cards_retains_7d_windows_clears_available_error_and_merges_agy_local() {
+        let now = Utc::now();
+        let sampled_40h_ago = now - ChronoDuration::hours(40);
+        let sampled_10d_ago = now - ChronoDuration::days(10);
+        let future_7d_reset = now + ChronoDuration::days(3);
+        let expired_5h_reset = now - ChronoDuration::hours(35);
+
+        let local_hash = hash_usage_identity(Some("ultra1@example.com")).unwrap();
+        let second_hash = hash_usage_identity(Some("ultra2@example.com")).unwrap();
+        let stale_hash = hash_usage_identity(Some("stale@example.com")).unwrap();
+        let sub_until = now + ChronoDuration::days(20);
+
+        // Start with:
+        // 1) `antigravity.local` from `agy -p /usage` (has live windows + email hash, missing badge/sub_until)
+        // 2) A previously persisted broken `source: "cockpit-cache"` ghost from old `quota-cache.json` (`err = "available"`, 0 windows)
+        let mut cards = vec![
+            QuotaCard {
+                key: "antigravity.local".into(),
+                provider: "antigravity".into(),
+                label: "Antigravity".into(),
+                badge: None,
+                accent: "#739df5".into(),
+                active: true,
+                account_hint: None,
+                selector: None,
+                identity_hash: Some(local_hash.clone()),
+                source: "agy-cli".into(),
+                windows: vec![QuotaWindow {
+                    label: "Gemini · 7d".into(),
+                    used_percent: Some(12.0),
+                    resets_at: Some(future_7d_reset),
+                    duration_seconds: 604_800,
+                    unlimited: false,
+                    previous_reset: None,
+                    pace_hint: None,
+                    pace: None,
+                    token_estimate: None,
+                }],
+                balance_text: None,
+                credits_balance: None,
+                subscription_active_until: None,
+                benefits: Default::default(),
+                reset_cards: None,
+                account_today_tokens: None,
+                account_today_date: None,
+                account_today_source: None,
+                account_lifetime_tokens: None,
+                captured_at: Some(now),
+                attempted_at: Some(now),
+                error: None,
+            },
+            QuotaCard {
+                key: "cockpit:antigravity:u2".into(),
+                provider: "antigravity".into(),
+                label: "u***2@example.com".into(),
+                badge: Some("g1-ultra-tier".into()),
+                accent: "#739df5".into(),
+                active: false,
+                account_hint: Some("u***2@example.com".into()),
+                selector: None,
+                identity_hash: Some(second_hash.clone()),
+                source: "cockpit-cache".into(),
+                windows: Vec::new(),
+                balance_text: None,
+                credits_balance: None,
+                subscription_active_until: None,
+                benefits: Default::default(),
+                reset_cards: None,
+                account_today_tokens: None,
+                account_today_date: None,
+                account_today_source: None,
+                account_lifetime_tokens: None,
+                captured_at: Some(sampled_40h_ago),
+                attempted_at: Some(sampled_40h_ago),
+                error: Some("available".into()),
+            },
+        ];
+
+        let mk_saved_acc = |id: &str, lbl: &str, hash: &str, sampled: DateTime<Utc>| {
+            accounts::CockpitSavedAccount {
+                id: id.into(),
+                label: lbl.into(),
+                identity_hash: Some(hash.into()),
+                name_hash: None,
+                plan: Some("g1-ultra-tier".into()),
+                subscription_active_until: Some(sub_until),
+                quota_status: "available".into(),
+                sampled_at: Some(sampled),
+                windows: vec![
+                    accounts::CockpitSavedWindow {
+                        id: "Gemini · 7d".into(),
+                        label: "Gemini · 7d".into(),
+                        used_percent: Some(25.0),
+                        resets_at: Some(future_7d_reset),
+                        unlimited: false,
+                        duration_seconds: 604_800,
+                    },
+                    accounts::CockpitSavedWindow {
+                        id: "Gemini · 5h".into(),
+                        label: "Gemini · 5h".into(),
+                        used_percent: Some(94.0),
+                        resets_at: Some(expired_5h_reset),
+                        unlimited: false,
+                        duration_seconds: 18_000,
+                    },
+                ],
+            }
+        };
+
+        // Include duplicate `antigravity` + `antigravity_ide` platforms to verify deduplication.
+        let saved = accounts::CockpitSavedAccounts {
+            synced_at: sampled_40h_ago,
+            platforms: vec![
+                accounts::CockpitSavedPlatform {
+                    id: "antigravity".into(),
+                    accounts: vec![
+                        mk_saved_acc("u1", "u***1@example.com", &local_hash, sampled_40h_ago),
+                        mk_saved_acc("u2", "u***2@example.com", &second_hash, sampled_40h_ago),
+                        mk_saved_acc("u3", "s***e@example.com", &stale_hash, sampled_10d_ago),
+                    ],
+                },
+                accounts::CockpitSavedPlatform {
+                    id: "antigravity_ide".into(),
+                    accounts: vec![
+                        mk_saved_acc("u1_alias", "u***1@example.com", &local_hash, sampled_40h_ago),
+                        mk_saved_acc("u2_alias", "u***2@example.com", &second_hash, sampled_40h_ago),
+                    ],
+                },
+            ],
+        };
+
+        merge_cockpit_cards(&mut cards, Some(&saved), now);
+
+        // Exactly 3 cards: `antigravity.local` (merged with u1), `u2` (40h old -> valid!), `u3` (10d old -> stale).
+        assert_eq!(cards.len(), 3);
+
+        let local = cards.iter().find(|c| c.key == "antigravity.local").unwrap();
+        assert_eq!(local.badge.as_deref(), Some("g1-ultra-tier"));
+        assert_eq!(local.account_hint.as_deref(), Some("u***1@example.com"));
+        assert_eq!(local.subscription_active_until, Some(sub_until));
+        assert_eq!(local.windows[0].used_percent, Some(12.0), "live agy-cli reading stays authoritative");
+
+        let u2 = cards.iter().find(|c| c.key == "cockpit:antigravity:u2").unwrap();
+        assert_eq!(u2.error, None, "40h snapshot within 7d must clear error and never report 'available'");
+        assert_eq!(u2.windows.len(), 2);
+        assert_eq!(u2.windows[0].used_percent, Some(25.0));
+        assert_eq!(u2.windows[0].resets_at, Some(future_7d_reset));
+        assert_eq!(u2.windows[1].used_percent, Some(0.0), "expired 5h window auto-resets to 0% used");
+        assert_eq!(u2.windows[1].resets_at, None);
+
+        let u3 = cards.iter().find(|c| c.key == "cockpit:antigravity:u3").unwrap();
+        assert!(u3.windows.is_empty());
+        assert_eq!(u3.error.as_deref(), Some("stale"), ">7d snapshot reports 'stale', never 'available'");
     }
 }

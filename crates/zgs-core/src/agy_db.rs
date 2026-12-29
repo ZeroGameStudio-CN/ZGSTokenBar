@@ -18,6 +18,7 @@ use windows::core::{PCSTR, w};
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
+const SQLITE_NULL: c_int = 5;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 const SQLITE_OPEN_URI: c_int = 0x0000_0040;
 const BUSY_TIMEOUT_MS: c_int = 50;
@@ -33,7 +34,9 @@ type PrepareV2Fn = unsafe extern "system" fn(
     *mut *const c_char,
 ) -> c_int;
 type StepFn = unsafe extern "system" fn(*mut c_void) -> c_int;
+type ColumnTypeFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
 type ColumnInt64Fn = unsafe extern "system" fn(*mut c_void, c_int) -> i64;
+type ColumnTextFn = unsafe extern "system" fn(*mut c_void, c_int) -> *const u8;
 type ColumnBlobFn = unsafe extern "system" fn(*mut c_void, c_int) -> *const c_void;
 type ColumnBytesFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
 type FinalizeFn = unsafe extern "system" fn(*mut c_void) -> c_int;
@@ -44,7 +47,9 @@ struct WinSqlite {
     busy_timeout: BusyTimeoutFn,
     prepare_v2: PrepareV2Fn,
     step: StepFn,
+    column_type: ColumnTypeFn,
     column_int64: ColumnInt64Fn,
+    column_text: ColumnTextFn,
     column_blob: ColumnBlobFn,
     column_bytes: ColumnBytesFn,
     finalize: FinalizeFn,
@@ -73,7 +78,9 @@ fn sqlite() -> Option<&'static WinSqlite> {
                 busy_timeout: sym!("sqlite3_busy_timeout", BusyTimeoutFn),
                 prepare_v2: sym!("sqlite3_prepare_v2", PrepareV2Fn),
                 step: sym!("sqlite3_step", StepFn),
+                column_type: sym!("sqlite3_column_type", ColumnTypeFn),
                 column_int64: sym!("sqlite3_column_int64", ColumnInt64Fn),
+                column_text: sym!("sqlite3_column_text", ColumnTextFn),
                 column_blob: sym!("sqlite3_column_blob", ColumnBlobFn),
                 column_bytes: sym!("sqlite3_column_bytes", ColumnBytesFn),
                 finalize: sym!("sqlite3_finalize", FinalizeFn),
@@ -232,6 +239,42 @@ impl StmtGuard {
             std::slice::from_raw_parts(ptr as *const u8, len as usize)
         }
     }
+
+    fn col_text(&self, col: c_int) -> Option<String> {
+        unsafe {
+            if (self.api.column_type)(self.raw, col) == SQLITE_NULL {
+                return None;
+            }
+            // SQLite requires calling sqlite3_column_text before sqlite3_column_bytes.
+            let ptr = (self.api.column_text)(self.raw, col);
+            let len = (self.api.column_bytes)(self.raw, col);
+            if ptr.is_null() || len < 0 {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len as usize);
+            std::str::from_utf8(slice).ok().map(str::to_string)
+        }
+    }
+}
+
+/// Execute a read-only SQLite query against `db_path` (using `immutable=1` when no live WAL/SHM
+/// sidecars exist so zero sidecar files are ever created) and return `col_count` UTF-8 columns per row.
+pub(crate) fn query_readonly_text_rows(
+    db_path: &Path,
+    sql: &str,
+    col_count: usize,
+) -> Option<Vec<Vec<Option<String>>>> {
+    let db = ReadonlyDb::open(db_path)?;
+    let stmt = db.prepare(sql)?;
+    let mut rows = Vec::new();
+    while stmt.step_row() {
+        let mut row = Vec::with_capacity(col_count);
+        for c in 0..col_count {
+            row.push(stmt.col_text(c as c_int));
+        }
+        rows.push(row);
+    }
+    Some(rows)
 }
 
 // ─────────────────────── Minimal Safe Protobuf Wire Parser ───────────────────────
@@ -601,6 +644,60 @@ pub(crate) mod test_helpers {
             }
         }
         Some(LiveTestDb { _inner: db })
+    }
+
+    /// Create an arbitrary SQLite fixture database for read-only integration tests.
+    pub(crate) fn create_sqlite_fixture_db(path: &Path, wal_mode: bool, sql_batch: &str) -> bool {
+        let Some(api) = sqlite() else { return false };
+        let exec_fn = unsafe {
+            let Ok(module) =
+                LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            else {
+                return false;
+            };
+            let Some(e) = GetProcAddress(module, PCSTR(b"sqlite3_exec\0".as_ptr())) else {
+                return false;
+            };
+            std::mem::transmute::<_, ExecFn>(e)
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let cpath = CString::new(path.to_str().unwrap()).unwrap();
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (api.open_v2)(
+                cpath.as_ptr(),
+                &mut raw,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                std::ptr::null(),
+            )
+        };
+        if rc != SQLITE_OK || raw.is_null() {
+            if !raw.is_null() {
+                unsafe {
+                    (api.close_v2)(raw);
+                }
+            }
+            return false;
+        }
+        let db = ReadonlyDb { api, raw };
+        let full_sql = if wal_mode {
+            format!("PRAGMA journal_mode=WAL;\n{sql_batch}")
+        } else {
+            sql_batch.to_string()
+        };
+        let csql = CString::new(full_sql).unwrap();
+        let rc = unsafe {
+            exec_fn(
+                db.raw,
+                csql.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        rc == SQLITE_OK
     }
 }
 

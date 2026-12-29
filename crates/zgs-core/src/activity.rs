@@ -398,66 +398,54 @@ where
         }
     }
 
-    // 1) Map Cockpit codex_accounts.json id -> email hash.
+    // 1) Map Cockpit codex_accounts.sqlite / codex_accounts.json id -> email hash.
     let cockpit_email_by_id = read_cockpit_codex_email_map(&paths.cockpit_dir);
 
-    // 2) Inspect Cockpit codex_instances.json (bound lastPid + unmanaged root fallback + userDataDir).
-    let instances_path = paths.cockpit_dir.join("codex_instances.json");
-    if let Some(root) = read_bounded_json(&instances_path) {
+    // 2) Inspect Cockpit instance_registry.sqlite (fallback codex_instances.json):
+    //    bound lastPid + unmanaged root fallback + userDataDir.
+    if let Some((instances, default_settings)) = read_cockpit_codex_instances(&paths.cockpit_dir) {
         let mut active_managed_pids: HashSet<u32> = HashSet::new();
 
-        if let Some(arr) = root.get("instances").and_then(|v| v.as_array()) {
-            for inst in arr {
-                let bind_id = inst
-                    .get("bindAccountId")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                let last_pid = parse_pid_field(inst.get("lastPid"));
-                let user_dir = inst
-                    .get("userDataDir")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty());
+        for inst in &instances {
+            let bind_id = inst.bind_account_id.as_deref();
+            let last_pid = inst.last_pid;
+            let user_dir = inst.user_data_dir.as_deref();
 
-                let pid_alive = last_pid.is_some_and(|p| codex_procs.contains_key(&p));
-                let dir_active = user_dir.is_some_and(|d| {
-                    let norm = normalize_dir_str(d);
-                    cmdlines.iter().any(|c| contains_path_boundary(c, &norm))
-                        || has_recent_session_activity(Path::new(&norm), now, RECENT_SESSION_WINDOW)
-                });
+            let pid_alive = last_pid.is_some_and(|p| codex_procs.contains_key(&p));
+            let dir_active = user_dir.is_some_and(|d| {
+                let norm = normalize_dir_str(d);
+                cmdlines.iter().any(|c| contains_path_boundary(c, &norm))
+                    || has_recent_session_activity(Path::new(&norm), now, RECENT_SESSION_WINDOW)
+            });
 
-                if pid_alive {
-                    if let Some(p) = last_pid {
-                        active_managed_pids.insert(p);
-                    }
+            if pid_alive {
+                if let Some(p) = last_pid {
+                    active_managed_pids.insert(p);
                 }
-                if pid_alive || dir_active {
-                    // Prefer the instance's actual auth.json over Cockpit's bindAccountId
-                    // because bindAccountId goes stale when accounts are switched in place.
-                    let resolved_from_auth = user_dir.is_some_and(|d| {
-                        record_auth_identity(
-                            &Path::new(d).join("auth.json"),
-                            &mut active_selectors,
-                            &mut active_identities,
-                        )
-                    });
-                    if !resolved_from_auth {
-                        if let Some(bid) = bind_id {
-                            if let Some(h) = cockpit_email_by_id.get(bid) {
-                                active_identities.insert(h.clone());
-                            }
+            }
+            if pid_alive || dir_active {
+                // Prefer the instance's actual auth.json over Cockpit's bindAccountId
+                // because bindAccountId goes stale when accounts are switched in place.
+                let resolved_from_auth = user_dir.is_some_and(|d| {
+                    record_auth_identity(
+                        &Path::new(d).join("auth.json"),
+                        &mut active_selectors,
+                        &mut active_identities,
+                    )
+                });
+                if !resolved_from_auth {
+                    if let Some(bid) = bind_id {
+                        if let Some(h) = cockpit_email_by_id.get(bid) {
+                            active_identities.insert(h.clone());
                         }
                     }
                 }
             }
         }
 
-        if let Some(def) = root.get("defaultSettings").and_then(|v| v.as_object()) {
-            let default_bind = def
-                .get("bindAccountId")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(String::from);
-            let def_pid = parse_pid_field(def.get("lastPid"));
+        if let Some(def) = default_settings {
+            let default_bind = def.bind_account_id;
+            let def_pid = def.last_pid;
             let def_pid_alive = def_pid.is_some_and(|p| codex_procs.contains_key(&p));
             let active_root_count = codex_procs
                 .values()
@@ -520,12 +508,181 @@ where
     (active_selectors, active_identities, homes)
 }
 
+struct CockpitInstanceBinding {
+    bind_account_id: Option<String>,
+    last_pid: Option<u32>,
+    user_data_dir: Option<String>,
+}
+
+struct CockpitDefaultBinding {
+    bind_account_id: Option<String>,
+    last_pid: Option<u32>,
+}
+
+fn read_cockpit_codex_instances(
+    cockpit_dir: &Path,
+) -> Option<(Vec<CockpitInstanceBinding>, Option<CockpitDefaultBinding>)> {
+    let registry_db = cockpit_dir.join("instance_registry.sqlite");
+    let prof_rows = crate::agy_db::query_readonly_text_rows(
+        &registry_db,
+        "SELECT user_data_dir, account_id, profile FROM instance_profiles WHERE registry = 'codex_instances.json' ORDER BY position ASC",
+        3,
+    );
+    let state_rows = crate::agy_db::query_readonly_text_rows(
+        &registry_db,
+        "SELECT state FROM instance_registry WHERE registry = 'codex_instances.json' LIMIT 1",
+        1,
+    );
+
+    let has_sqlite_data = prof_rows.as_ref().is_some_and(|r| !r.is_empty())
+        || state_rows.as_ref().is_some_and(|r| !r.is_empty());
+
+    if has_sqlite_data {
+        let mut instances = Vec::new();
+        for row in prof_rows.unwrap_or_default() {
+            let col_dir = row
+                .first()
+                .and_then(|v| v.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let col_aid = row
+                .get(1)
+                .and_then(|v| v.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let prof_json = row
+                .get(2)
+                .and_then(|v| v.as_deref())
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            let bind_account_id = col_aid.or_else(|| {
+                prof_json
+                    .as_ref()
+                    .and_then(|v| v.get("bindAccountId"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+            let user_data_dir = col_dir.or_else(|| {
+                prof_json
+                    .as_ref()
+                    .and_then(|v| v.get("userDataDir").or_else(|| v.get("user_data_dir")))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            });
+            let last_pid = prof_json
+                .as_ref()
+                .and_then(|v| parse_pid_field(v.get("lastPid")));
+            instances.push(CockpitInstanceBinding {
+                bind_account_id,
+                last_pid,
+                user_data_dir,
+            });
+        }
+        let mut default_binding = state_rows
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten())
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|st| {
+                let def = st
+                    .get("defaultSettings")
+                    .or_else(|| st.get("defaults"))?
+                    .as_object()?;
+                Some(CockpitDefaultBinding {
+                    bind_account_id: def
+                        .get("bindAccountId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                    last_pid: parse_pid_field(def.get("lastPid")),
+                })
+            });
+        if default_binding.is_none() {
+            if let Some(json_root) = read_bounded_json(&cockpit_dir.join("codex_instances.json"))
+                && let Some(def) = json_root.get("defaultSettings").and_then(|v| v.as_object())
+            {
+                default_binding = Some(CockpitDefaultBinding {
+                    bind_account_id: def
+                        .get("bindAccountId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from),
+                    last_pid: parse_pid_field(def.get("lastPid")),
+                });
+            }
+        }
+        return Some((instances, default_binding));
+    }
+
+    let root = read_bounded_json(&cockpit_dir.join("codex_instances.json"))?;
+    let mut instances = Vec::new();
+    if let Some(arr) = root.get("instances").and_then(|v| v.as_array()) {
+        for inst in arr {
+            instances.push(CockpitInstanceBinding {
+                bind_account_id: inst
+                    .get("bindAccountId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+                last_pid: parse_pid_field(inst.get("lastPid")),
+                user_data_dir: inst
+                    .get("userDataDir")
+                    .or_else(|| inst.get("user_data_dir"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            });
+        }
+    }
+    let default_binding = root
+        .get("defaultSettings")
+        .and_then(|v| v.as_object())
+        .map(|def| CockpitDefaultBinding {
+            bind_account_id: def
+                .get("bindAccountId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            last_pid: parse_pid_field(def.get("lastPid")),
+        });
+    Some((instances, default_binding))
+}
+
 fn read_cockpit_codex_email_map(cockpit_dir: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let Some(root) = read_bounded_json(&cockpit_dir.join("codex_accounts.json")) else {
-        return map;
-    };
-    if let Some(arr) = root.get("accounts").and_then(|v| v.as_array()) {
+    if let Some(rows) = crate::agy_db::query_readonly_text_rows(
+        &cockpit_dir.join("codex_accounts.sqlite"),
+        "SELECT account_id, email FROM summaries WHERE source = 0 ORDER BY position ASC",
+        2,
+    ) {
+        for row in rows {
+            let Some(id) = row.first().and_then(|v| v.as_deref()).filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let email = row.get(1).and_then(|v| v.as_deref());
+            if let Some(h) = hash_usage_identity(email)
+                .as_deref()
+                .and_then(normalize_identity_hash)
+            {
+                map.insert(id.trim().to_string(), h);
+            }
+        }
+    }
+    if let Some(root) = read_bounded_json(&cockpit_dir.join("codex_accounts.json"))
+        && let Some(arr) = root.get("accounts").and_then(|v| v.as_array())
+    {
         for item in arr {
             let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
                 continue;
@@ -535,7 +692,7 @@ fn read_cockpit_codex_email_map(cockpit_dir: &Path) -> HashMap<String, String> {
                 .as_deref()
                 .and_then(normalize_identity_hash)
             {
-                map.insert(id.to_string(), h);
+                map.entry(id.to_string()).or_insert(h);
             }
         }
     }
@@ -1257,6 +1414,117 @@ mod tests {
         assert!(snap.is_card_in_use(&real_card));
         assert!(!snap.is_card_in_use(&stale_def_card), "stale defaultSettings.bindAccountId must not mark idle card in-use");
         assert!(!snap.is_card_in_use(&stale_inst_card), "stale instance bindAccountId must not mark idle card in-use");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cockpit_sqlite_instance_registry_and_accounts_keep_idle_gui_window_in_use() {
+        let tmp = std::env::temp_dir().join(format!("zgs-sqlite-act-{}", uuid::Uuid::new_v4().simple()));
+        let cockpit_dir = tmp.join("cockpit");
+        let codex_home = tmp.join("codex-default");
+        let pro2_dir = tmp.join("codex-pro2");
+        fs::create_dir_all(&cockpit_dir).unwrap();
+        fs::create_dir_all(&codex_home).unwrap();
+        fs::create_dir_all(&pro2_dir).unwrap();
+
+        // Stale legacy JSON has a dead PID 32844 and wrong account binding.
+        let pro2_escaped = pro2_dir.to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            cockpit_dir.join("codex_instances.json"),
+            format!(
+                r#"{{"defaultSettings":{{"bindAccountId":"codex_old","lastPid":11111}},"instances":[{{"bindAccountId":"codex_old","lastPid":32844,"userDataDir":"{pro2_escaped}"}}]}}"#
+            ),
+        )
+        .unwrap();
+
+        // Authoritative SQLite tables record live PID 60940 for pro2 and current email summaries.
+        let reg_db = cockpit_dir.join("instance_registry.sqlite");
+        let prof_json = serde_json::json!({
+            "id": "inst-pro2",
+            "name": "pro2",
+            "bindAccountId": "codex_pro2",
+            "lastPid": 60940,
+            "userDataDir": pro2_dir.to_string_lossy(),
+        })
+        .to_string()
+        .replace('\'', "''");
+        let state_json = serde_json::json!({
+            "active": true,
+            "defaults": {
+                "bindAccountId": "codex_def",
+                "lastPid": 60900
+            }
+        })
+        .to_string()
+        .replace('\'', "''");
+        let pro2_sql_dir = pro2_dir.to_string_lossy().replace('\'', "''");
+        assert!(crate::agy_db::test_helpers::create_sqlite_fixture_db(
+            &reg_db,
+            true,
+            &format!(
+                "CREATE TABLE instance_registry (registry TEXT PRIMARY KEY, active INTEGER NOT NULL, state TEXT NOT NULL);
+                 CREATE TABLE instance_profiles (registry TEXT NOT NULL, position INTEGER NOT NULL, instance_id TEXT NOT NULL, user_data_dir TEXT NOT NULL, account_id TEXT, profile TEXT NOT NULL, PRIMARY KEY(registry, position));
+                 INSERT INTO instance_registry VALUES ('codex_instances.json', 1, '{state_json}');
+                 INSERT INTO instance_profiles VALUES ('codex_instances.json', 0, 'inst-pro2', '{pro2_sql_dir}', 'codex_pro2', '{prof_json}');"
+            ),
+        ));
+
+        let acc_db = cockpit_dir.join("codex_accounts.sqlite");
+        assert!(crate::agy_db::test_helpers::create_sqlite_fixture_db(
+            &acc_db,
+            true,
+            "CREATE TABLE summaries (source INTEGER NOT NULL, position INTEGER NOT NULL, account_id TEXT NOT NULL, email TEXT NOT NULL, name TEXT, created_at INTEGER NOT NULL, last_used INTEGER NOT NULL, plan_type TEXT, PRIMARY KEY(source, position));
+             INSERT INTO summaries VALUES (0, 0, 'codex_def', 'def@example.com', 'Def', 1, 2, 'chatgptpro');
+             INSERT INTO summaries VALUES (0, 1, 'codex_pro2', 'pro2@example.com', 'Pro2', 1, 2, 'chatgptpro');
+             INSERT INTO summaries VALUES (0, 2, 'codex_idle', 'idle@example.com', 'Idle', 1, 2, 'chatgptpro');",
+        ));
+
+        let mut paths = AppPaths::for_data_dir(tmp.join("data"));
+        paths.cockpit_dir = cockpit_dir.clone();
+        paths.codex_home = codex_home;
+        paths.bridge_registry = tmp.join("missing-bridge.json");
+
+        // `discover_codex_homes` finds `pro2_dir` from SQLite even if absent from JSON.
+        assert!(
+            paths
+                .discover_codex_homes()
+                .iter()
+                .any(|p| crate::paths::normalize_cmp(p) == crate::paths::normalize_cmp(&pro2_dir))
+        );
+
+        // ChatGPT.exe GUI windows (PIDs 60900 and 60940) are open and idle (>5m without session writes,
+        // and cmdline only has `--user-data-dir=...codex-app-data`, NOT `CODEX_HOME`).
+        let procs = vec![
+            ProcessEntry { pid: 100, parent_pid: 1, name: "ZGSTokenBar".into() },
+            ProcessEntry { pid: 60900, parent_pid: 1, name: "ChatGPT".into() },
+            ProcessEntry { pid: 60940, parent_pid: 1, name: "ChatGPT".into() },
+        ];
+        let visible: HashSet<u32> = [60900, 60940].into_iter().collect();
+        let snap = detect_from_snapshot(
+            &paths,
+            &procs,
+            100,
+            Some(&visible),
+            &|pid| match pid {
+                60900 | 60940 => Some(r#""ChatGPT.exe" --user-data-dir="C:\Users\alice\AppData\Local\codex-app-data\h1""#.into()),
+                _ => None,
+            },
+            SystemTime::now(),
+        );
+
+        // Closed WAL DB reads MUST NOT leave -wal or -shm sidecar files behind.
+        assert!(!cockpit_dir.join("instance_registry.sqlite-wal").exists());
+        assert!(!cockpit_dir.join("instance_registry.sqlite-shm").exists());
+        assert!(!cockpit_dir.join("codex_accounts.sqlite-wal").exists());
+
+        let def_card = mk_card("codex.def", "codex", "cockpit", false, None, hash_usage_identity(Some("def@example.com")).as_deref());
+        let pro2_card = mk_card("codex.pro2", "codex", "cockpit", false, None, hash_usage_identity(Some("pro2@example.com")).as_deref());
+        let idle_card = mk_card("codex.idle", "codex", "cockpit", false, None, hash_usage_identity(Some("idle@example.com")).as_deref());
+
+        assert!(snap.is_card_in_use(&def_card));
+        assert!(snap.is_card_in_use(&pro2_card), "pro2 live PID 60940 from SQLite must stay in-use");
+        assert!(!snap.is_card_in_use(&idle_card));
 
         let _ = fs::remove_dir_all(&tmp);
     }

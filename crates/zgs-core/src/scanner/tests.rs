@@ -108,6 +108,7 @@ fn isolated_paths(root: &Path) -> AppPaths {
         cockpit_dir: root.join("cockpit"),
         codex_home: root.join("codex"),
         agy_dir: root.join("agy"),
+        cockpit_agy_root: root.join("cockpit-agy"),
         claude_dir: root.join("claude"),
         grok_dir: root.join("grok"),
         bridge_registry: root.join("bridge.json"),
@@ -2282,4 +2283,116 @@ fn agy_finish_terminal_tool_completes_turn_without_phantom_generating() {
     }
     assert_eq!(st.phase, "generating");
     assert!(st.to_live_session(now).is_some());
+}
+
+#[test]
+fn multi_instance_cockpit_agy_roots_scan_turns_db_enums_and_ledger_without_double_counting() {
+    use crate::agy_db::test_helpers::{create_agy_test_db, step_meta_with_enum};
+    use crate::ledger::UnifiedTokenLedger;
+
+    let tmp = std::env::temp_dir().join(format!("zgs-multi-agy-{}", uuid::Uuid::new_v4().simple()));
+    let paths = isolated_paths(&tmp);
+    fs::create_dir_all(&paths.data_dir).unwrap();
+
+    let inst_a = paths
+        .cockpit_agy_root
+        .join("11111111-1111-1111-1111-111111111111")
+        .join(".gemini")
+        .join("antigravity");
+    let inst_b = paths
+        .cockpit_agy_root
+        .join("22222222-2222-2222-2222-222222222222")
+        .join(".gemini")
+        .join("antigravity");
+
+    let now = Utc::now();
+    let t_donor_0 = now - Duration::seconds(20);
+    let t_donor_1 = now - Duration::seconds(15);
+    let t_live = now - Duration::seconds(5);
+
+    // Instance A: settled donor conversation + DB mapping enum 1599 -> "gemini-4-carbon-high"
+    let donor_tr = inst_a
+        .join("brain")
+        .join("conv-donor")
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    fs::create_dir_all(donor_tr.parent().unwrap()).unwrap();
+    fs::create_dir_all(inst_a.join("conversations")).unwrap();
+    let donor_lines = [
+        json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": t_donor_0.to_rfc3339(), "content": "donor task"}),
+        json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t_donor_1.to_rfc3339(), "model": "gemini-4-carbon-high", "input_tokens": 1000, "output_tokens": 250}),
+    ]
+    .map(|v| v.to_string())
+    .join("\n")
+        + "\n";
+    fs::write(&donor_tr, &donor_lines).unwrap();
+    let m1599 = step_meta_with_enum(1599);
+    assert!(create_agy_test_db(
+        &inst_a.join("conversations").join("conv-donor.db"),
+        true,
+        &[(1, 15, &m1599)],
+        None,
+    ));
+
+    // Also place an older/shorter copy of `conv-donor` in default `paths.agy_dir` to ensure deduplication.
+    let dup_tr = paths
+        .agy_dir
+        .join("brain")
+        .join("conv-donor")
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    fs::create_dir_all(dup_tr.parent().unwrap()).unwrap();
+    fs::write(
+        &dup_tr,
+        format!("{}\n", json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": t_donor_0.to_rfc3339(), "content": "dup"})),
+    )
+    .unwrap();
+
+    // Instance B: active generating conversation (USER_INPUT only) whose early DB records enum 1599!
+    let live_tr = inst_b
+        .join("brain")
+        .join("conv-live-b")
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    fs::create_dir_all(live_tr.parent().unwrap()).unwrap();
+    fs::create_dir_all(inst_b.join("conversations")).unwrap();
+    fs::write(
+        &live_tr,
+        format!("{}\n", json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": t_live.to_rfc3339(), "content": "live carbon"})),
+    )
+    .unwrap();
+    assert!(create_agy_test_db(
+        &inst_b.join("conversations").join("conv-live-b.db"),
+        true,
+        &[(1, 15, &m1599)],
+        None,
+    ));
+
+    let mut scanner = UnifiedConversationScanner::new();
+    let snap = scanner.refresh_enabled(&paths, now, [false, true, false, false]);
+    assert_eq!(snap.turns.len(), 2, "must discover turns across CockpitTools-Antigravity instances without duplicate conv_id");
+    let live_turn = snap.turns.iter().find(|t| t.session_id == "conv-live-b").unwrap();
+    assert_eq!(
+        live_turn.model.as_deref(),
+        Some("gemini-4-carbon-high"),
+        "early DB enum in instance B must learn from donor DB in instance A"
+    );
+
+    let mut ledger = UnifiedTokenLedger::new(paths.clone());
+    let summary = ledger.refresh(now);
+    let agy_share = summary
+        .periods
+        .get("all")
+        .and_then(|rows| rows.iter().find(|p| p.provider_id == "agy"))
+        .expect("agy provider share");
+    assert_eq!(
+        agy_share.tokens, 1250,
+        "external ledger must aggregate isolated instance tokens without double counting"
+    );
+    assert_eq!(summary.all_time_total, 1250);
+
+    let _ = fs::remove_dir_all(&tmp);
 }

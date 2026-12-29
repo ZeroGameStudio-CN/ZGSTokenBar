@@ -371,28 +371,49 @@ fn is_safe_cockpit_account_id(id: &str) -> bool {
         && !id.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0'))
 }
 
+fn read_cockpit_codex_index_ids(cockpit_dir: &Path) -> Vec<String> {
+    if let Some(rows) = crate::agy_db::query_readonly_text_rows(
+        &cockpit_dir.join("codex_accounts.sqlite"),
+        "SELECT account_id FROM summaries WHERE source = 0 ORDER BY position ASC",
+        1,
+    ) {
+        let ids: Vec<String> = rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .map(|s| s.trim().to_string())
+            .filter(|id| is_safe_cockpit_account_id(id))
+            .collect();
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    let index_path = cockpit_dir.join("codex_accounts.json");
+    let Ok(raw) = fs::read_to_string(&index_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("accounts").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|entry| entry.get("id").and_then(|v| v.as_str()))
+        .filter(|id| is_safe_cockpit_account_id(id))
+        .map(String::from)
+        .collect()
+}
+
 /// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes),
 /// including cached `quota.raw_data` snapshots for offline/401 fallback.
 pub fn read_cockpit_codex_snapshots(paths: &AppPaths) -> HashMap<String, CockpitCodexSnapshot> {
-    let index_path = paths.cockpit_dir.join("codex_accounts.json");
     let accounts_dir = paths.cockpit_dir.join("codex_accounts");
     let Some(key_bytes) = read_cockpit_storage_key(&paths.cockpit_dir) else {
         return HashMap::new();
     };
-    let Ok(raw) = fs::read_to_string(&index_path) else {
-        return HashMap::new();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return HashMap::new();
-    };
-    let Some(arr) = val.get("accounts").and_then(|v| v.as_array()) else {
-        return HashMap::new();
-    };
+    let ids = read_cockpit_codex_index_ids(&paths.cockpit_dir);
     let mut out: HashMap<String, CockpitCodexSnapshot> = HashMap::new();
-    for entry in arr {
-        let Some(id) = entry.get("id").and_then(|v| v.as_str()).filter(|id| is_safe_cockpit_account_id(id)) else {
-            continue;
-        };
+    for id in ids {
         let file = accounts_dir.join(format!("{id}.json"));
         let Ok(enc_raw) = fs::read_to_string(&file) else {
             continue;
@@ -450,24 +471,12 @@ pub fn read_cockpit_codex_snapshots(paths: &AppPaths) -> HashMap<String, Cockpit
 /// filtering out disabled/revoked logins and preferring the freshest snapshot per account_id.
 pub fn read_cockpit_codex_library(paths: &AppPaths) -> Vec<ImportedCodexLogin> {
     let mut best: BTreeMap<String, (Option<DateTime<Utc>>, ImportedCodexLogin)> = BTreeMap::new();
-    let index_path = paths.cockpit_dir.join("codex_accounts.json");
     let accounts_dir = paths.cockpit_dir.join("codex_accounts");
     let Some(key_bytes) = read_cockpit_storage_key(&paths.cockpit_dir) else {
         return Vec::new();
     };
-    let Ok(raw) = fs::read_to_string(&index_path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(arr) = val.get("accounts").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    for entry in arr {
-        let Some(id) = entry.get("id").and_then(|v| v.as_str()).filter(|id| is_safe_cockpit_account_id(id)) else {
-            continue;
-        };
+    let ids = read_cockpit_codex_index_ids(&paths.cockpit_dir);
+    for id in ids {
         let file = accounts_dir.join(format!("{id}.json"));
         let Ok(enc_raw) = fs::read_to_string(&file) else {
             continue;
@@ -963,6 +972,46 @@ pub fn load_cockpit_saved(paths: &AppPaths) -> Option<CockpitSavedAccounts> {
     serde_json::from_str(&raw).ok()
 }
 
+pub fn canon_cockpit_platform(p: &str) -> &str {
+    match p {
+        "antigravity_ide" => "antigravity",
+        "codebuddy_cn_cli" => "codebuddy_cn",
+        other => other,
+    }
+}
+
+/// Returns whether a saved Cockpit account's quota snapshot has valid usable windows at `now`.
+/// Matches Codex's 7-day Cockpit snapshot window (with expired short windows resetting to 0% used).
+pub(crate) fn has_usable_cockpit_windows(acc: &CockpitSavedAccount, now: DateTime<Utc>) -> bool {
+    if acc.windows.is_empty() {
+        return false;
+    }
+    if !matches!(acc.quota_status.as_str(), "available" | "") {
+        return false;
+    }
+    let Some(sampled) = acc.sampled_at else {
+        return false;
+    };
+    let age = now - sampled;
+    age <= chrono::Duration::days(7) && age >= chrono::Duration::minutes(-5)
+}
+
+fn deduplicate_cockpit_platforms(raw_ids: Vec<String>) -> Vec<(String, String)> {
+    let raw_set: HashSet<&str> = raw_ids.iter().map(String::as_str).collect();
+    let mut seen_canon = HashSet::new();
+    let mut out = Vec::new();
+    for raw in &raw_ids {
+        let canon = canon_cockpit_platform(raw.as_str());
+        if raw != canon && raw_set.contains(canon) {
+            continue;
+        }
+        if seen_canon.insert(canon.to_string()) {
+            out.push((raw.clone(), canon.to_string()));
+        }
+    }
+    out
+}
+
 pub fn list_cockpit_accounts(
     paths: &AppPaths,
     platform: Option<&str>,
@@ -970,29 +1019,27 @@ pub fn list_cockpit_accounts(
 ) -> Value {
     let saved = load_cockpit_saved(paths);
     let now = Utc::now();
-    fn canon(p: &str) -> &str {
-        match p {
-            "antigravity_ide" => "antigravity",
-            "codebuddy_cn_cli" => "codebuddy_cn",
-            other => other,
-        }
-    }
     let mut platforms_out = Vec::new();
     let mut rows = Vec::new();
     if let Some(s) = &saved {
+        let mut seen_plats = HashSet::new();
         for g in &s.platforms {
+            let canon_id = canon_cockpit_platform(&g.id);
+            if !seen_plats.insert(canon_id) {
+                continue;
+            }
             if let Some(filter) = platform {
-                if canon(&g.id) != canon(filter) {
+                if canon_id != canon_cockpit_platform(filter) {
                     continue;
                 }
             }
             let avail = g
                 .accounts
                 .iter()
-                .filter(|a| a.quota_status == "available" && a.sampled_at.is_some_and(|t| (now - t).num_hours() <= 24))
+                .filter(|a| has_usable_cockpit_windows(a, now))
                 .count();
             platforms_out.push(serde_json::json!({
-                "platform": g.id,
+                "platform": canon_id,
                 "total": g.accounts.len(),
                 "quotaAvailable": avail,
             }));
@@ -1001,16 +1048,22 @@ pub fn list_cockpit_accounts(
                     .windows
                     .iter()
                     .map(|w| {
+                        let expired = w.resets_at.is_some_and(|r| r <= now);
+                        let rem = if expired {
+                            Some(100.0)
+                        } else {
+                            w.used_percent.map(|u| (100.0 - u).clamp(0.0, 100.0))
+                        };
                         serde_json::json!({
                             "label": w.label,
-                            "remainingPercent": w.used_percent.map(|u| (100.0 - u).clamp(0.0, 100.0)),
-                            "resetsAt": w.resets_at,
+                            "remainingPercent": rem,
+                            "resetsAt": if expired { None } else { w.resets_at },
                             "unlimited": w.unlimited,
                         })
                     })
                     .collect();
                 rows.push(serde_json::json!({
-                    "platform": g.id,
+                    "platform": canon_id,
                     "id": acc.id,
                     "label": acc.label,
                     "plan": acc.plan,
@@ -1035,7 +1088,27 @@ pub fn list_cockpit_accounts(
     })
 }
 
+fn apply_cockpit_quota_json(canon_pid: &str, saved_acc: &mut CockpitSavedAccount, q: &Value) {
+    if let Some(quota) = q.get("quota") {
+        saved_acc.quota_status = quota
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unavailable")
+            .to_string();
+        saved_acc.sampled_at = parse_ts(quota.get("updatedAt"));
+        if let Some(data) = quota.get("data") {
+            saved_acc.windows = parse_cockpit_quota_windows(canon_pid, data);
+            saved_acc.subscription_active_until = saved_acc
+                .subscription_active_until
+                .or_else(|| super::subscription_until(data));
+        }
+    }
+}
+
 pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsError> {
+    const COCKPIT_QUOTA_REFRESH_MAX_AGE_SECS: i64 = 25 * 60;
+    const COCKPIT_REFRESH_CONCURRENCY: usize = 3;
+
     let exe = find_cockpit_cli().ok_or_else(|| AccountsError {
         code: "cockpit_cli_unavailable",
         message: "Cockpit's account CLI is unavailable.".into(),
@@ -1046,7 +1119,7 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
             code: "cockpit_cli_unavailable",
             message: "Cockpit's account CLI failed.".into(),
         })?;
-    let plat_ids: Vec<String> = plats_val
+    let raw_plat_ids: Vec<String> = plats_val
         .as_array()
         .ok_or_else(|| AccountsError {
             code: "cockpit_invalid_response",
@@ -1055,28 +1128,40 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
         .iter()
         .filter_map(|v| v.as_str().map(|s| s.to_string()))
         .collect();
+    let plat_pairs = deduplicate_cockpit_platforms(raw_plat_ids);
 
     let prev_saved = load_cockpit_saved(paths);
-    let prev_by_plat: HashMap<String, CockpitSavedPlatform> = prev_saved
-        .as_ref()
-        .map(|s| s.platforms.iter().cloned().map(|p| (p.id.clone(), p)).collect())
-        .unwrap_or_default();
+    let mut prev_by_plat: HashMap<String, CockpitSavedPlatform> = HashMap::new();
+    if let Some(s) = &prev_saved {
+        for p in &s.platforms {
+            let cid = canon_cockpit_platform(&p.id).to_string();
+            prev_by_plat.entry(cid.clone()).or_insert_with(|| CockpitSavedPlatform {
+                id: cid,
+                accounts: p.accounts.clone(),
+            });
+        }
+    }
     let now = Utc::now();
 
     let mut groups = Vec::new();
-    for pid in plat_ids {
-        let Some(list_val) = run_cockpit_json(&exe, &["account", "list", &pid, "--json"]).await else {
+    for (cli_pid, canon_pid) in plat_pairs {
+        let Some(list_val) = run_cockpit_json(&exe, &["account", "list", &cli_pid, "--json"]).await
+        else {
             // Preserve previously saved accounts for this platform on transient CLI failure/timeout.
-            if let Some(prev_group) = prev_by_plat.get(&pid) {
+            if let Some(prev_group) = prev_by_plat.get(&canon_pid) {
                 groups.push(prev_group.clone());
             }
             continue;
         };
         let prev_accs: HashMap<&str, &CockpitSavedAccount> = prev_by_plat
-            .get(&pid)
+            .get(&canon_pid)
             .map(|p| p.accounts.iter().map(|a| (a.id.as_str(), a)).collect())
             .unwrap_or_default();
         let mut accs = Vec::new();
+        let mut refresh_indices: Vec<usize> = Vec::new();
+        let supports_quota_refresh =
+            matches!(canon_pid.as_str(), "antigravity" | "github-copilot" | "grok" | "cursor");
+
         if let Some(arr) = list_val.as_array() {
             for item in arr {
                 let Some(id) = item.get("id").and_then(|v| v.as_str()) else { continue };
@@ -1100,7 +1185,7 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
                     .filter(|e| e.contains('@'))
                     .map(mask_email)
                     .or_else(|| name.map(|s| s.to_string()))
-                    .unwrap_or_else(|| pid.clone());
+                    .unwrap_or_else(|| canon_pid.clone());
                 let mut saved_acc = CockpitSavedAccount {
                     id: id.to_string(),
                     label,
@@ -1112,24 +1197,12 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
                     sampled_at: None,
                     windows: Vec::new(),
                 };
-                if let Some(q) = run_cockpit_json(&exe, &["account", "quota", &pid, id, "--json"]).await {
-                    if let Some(quota) = q.get("quota") {
-                        saved_acc.quota_status = quota
-                            .get("status")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unavailable")
-                            .to_string();
-                        saved_acc.sampled_at = parse_ts(quota.get("updatedAt"));
-                        if let Some(data) = quota.get("data") {
-                            saved_acc.windows = parse_cockpit_quota_windows(&pid, data);
-                            saved_acc.subscription_active_until = saved_acc.subscription_active_until.or_else(|| super::subscription_until(data));
-                        }
-                    }
+                if let Some(q) =
+                    run_cockpit_json(&exe, &["account", "quota", &cli_pid, id, "--json"]).await
+                {
+                    apply_cockpit_quota_json(&canon_pid, &mut saved_acc, &q);
                 } else if let Some(prev) = prev_accs.get(id) {
-                    // Retain recent (<24h) cached quota windows when single-account CLI call times out.
-                    if !prev.windows.is_empty()
-                        && prev.sampled_at.is_some_and(|t| (now - t).num_hours() < 24)
-                    {
+                    if has_usable_cockpit_windows(prev, now) {
                         saved_acc.quota_status = prev.quota_status.clone();
                         saved_acc.sampled_at = prev.sampled_at;
                         saved_acc.windows = prev.windows.clone();
@@ -1138,11 +1211,47 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
                             .or(prev.subscription_active_until);
                     }
                 }
+                let needs_live_refresh = supports_quota_refresh
+                    && (saved_acc.quota_status != "available"
+                        || saved_acc.windows.is_empty()
+                        || saved_acc.sampled_at.is_none_or(|t| {
+                            (now - t).num_seconds() > COCKPIT_QUOTA_REFRESH_MAX_AGE_SECS
+                        }));
+                let idx = accs.len();
                 accs.push(saved_acc);
+                if needs_live_refresh {
+                    refresh_indices.push(idx);
+                }
             }
         }
+
+        for chunk in refresh_indices.chunks(COCKPIT_REFRESH_CONCURRENCY) {
+            let mut join_set = tokio::task::JoinSet::new();
+            for &idx in chunk {
+                let exe_c = exe.clone();
+                let cli_pid_c = cli_pid.clone();
+                let acc_id = accs[idx].id.clone();
+                join_set.spawn(async move {
+                    let res = run_cockpit_json_timeout(
+                        &exe_c,
+                        &["account", "quota", &cli_pid_c, &acc_id, "--refresh", "--json"],
+                        15,
+                    )
+                    .await;
+                    (idx, res)
+                });
+            }
+            while let Some(Ok((idx, Some(q)))) = join_set.join_next().await {
+                let mut candidate = accs[idx].clone();
+                apply_cockpit_quota_json(&canon_pid, &mut candidate, &q);
+                if !candidate.windows.is_empty() || accs[idx].windows.is_empty() {
+                    accs[idx] = candidate;
+                }
+            }
+        }
+
         groups.push(CockpitSavedPlatform {
-            id: pid,
+            id: canon_pid,
             accounts: accs,
         });
     }
@@ -1150,7 +1259,10 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
         .map(|s| {
             s.platforms
                 .into_iter()
-                .flat_map(|p| p.accounts.into_iter().map(move |a| format!("{}:{}", p.id, a.id)))
+                .flat_map(|p| {
+                    let cid = canon_cockpit_platform(&p.id).to_string();
+                    p.accounts.into_iter().map(move |a| format!("{cid}:{}", a.id))
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1198,10 +1310,15 @@ fn find_cockpit_cli() -> Option<PathBuf> {
 }
 
 async fn run_cockpit_json(exe: &Path, args: &[&str]) -> Option<Value> {
+    run_cockpit_json_timeout(exe, args, 8).await
+}
+
+async fn run_cockpit_json_timeout(exe: &Path, args: &[&str], timeout_secs: u64) -> Option<Value> {
+    let mut cmd = tokio::process::Command::new(exe);
+    crate::env_hygiene::configure_agy_cli_command(&mut cmd);
     let out = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        tokio::process::Command::new(exe)
-            .args(args)
+        std::time::Duration::from_secs(timeout_secs),
+        cmd.args(args)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .creation_flags(0x0800_0000)

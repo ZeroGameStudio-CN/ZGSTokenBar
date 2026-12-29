@@ -430,8 +430,7 @@ fn probe_taskbar_uia_occupied(tray: HWND, tb_rect: RECT) -> Option<Vec<(i32, i32
             req.AddProperty(prop).ok()?;
         }
         let root = uia.ElementFromHandleBuildCache(tray, &req).ok()?;
-        let mut remaining = 256usize;
-        let mut apps: Option<(i32, i32)> = None;
+        let mut remaining = 512usize;
         let mut start_seen = false;
         let mut bands = Vec::new();
         walk_uia_taskbar(
@@ -440,13 +439,9 @@ fn probe_taskbar_uia_occupied(tray: HWND, tb_rect: RECT) -> Option<Vec<(i32, i32
             tb_rect,
             0,
             &mut remaining,
-            &mut apps,
             &mut start_seen,
             &mut bands,
         );
-        if let Some(a) = apps {
-            bands.push(a);
-        }
         (start_seen || !bands.is_empty()).then_some(bands)
     }
 }
@@ -458,7 +453,6 @@ unsafe fn walk_uia_taskbar(
     tb_rect: RECT,
     depth: usize,
     remaining: &mut usize,
-    apps: &mut Option<(i32, i32)>,
     start_seen: &mut bool,
     bands: &mut Vec<(i32, i32)>,
 ) {
@@ -488,19 +482,19 @@ unsafe fn walk_uia_taskbar(
                 ctrl_type,
                 50000 | 50002 | 50003 | 50004 | 50005 | 50011 | 50013 | 50019 | 50031
             );
-        if !offscreen && (is_target || matches!(auto_id.as_str(), "TaskbarFrameRepeater" | "StartButton")) {
+        // Do NOT treat `TaskbarFrameRepeater` itself as a single occupied span: on Win11 XAML
+        // taskbars it spans from Start all the way to the right edge of the monitor (~90% width),
+        // swallowing the entire clear gap between centered app buttons and `TrayNotifyWnd`.
+        // Its actual interactive children (`StartButton`, app buttons, search, tray icons) are
+        // individually collected below with the `< 85%` width guard.
+        if !offscreen && (is_target || auto_id == "StartButton") {
             if let Ok(r) = elem.CachedBoundingRectangle() {
                 let l = r.left.max(tb_rect.left);
                 let ri = r.right.min(tb_rect.right);
                 let t = r.top.max(tb_rect.top);
                 let b = r.bottom.min(tb_rect.bottom);
                 if ri > l && b > t {
-                    if auto_id == "TaskbarFrameRepeater" {
-                        *apps = Some(match *apps {
-                            Some((al, ar)) => (al.min(l), ar.max(ri)),
-                            None => (l, ri),
-                        });
-                    } else if auto_id == "StartButton" {
+                    if auto_id == "StartButton" {
                         *start_seen = true;
                         bands.push((l, ri));
                     } else if (ri - l) < ((tb_rect.right - tb_rect.left) * 85 / 100) {
@@ -524,7 +518,6 @@ unsafe fn walk_uia_taskbar(
                     tb_rect,
                     depth + 1,
                     remaining,
-                    apps,
                     start_seen,
                     bands,
                 );

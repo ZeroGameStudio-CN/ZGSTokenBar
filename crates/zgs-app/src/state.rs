@@ -263,6 +263,94 @@ pub struct SharedAppState {
 
 static SETTINGS_WRITER: Mutex<()> = Mutex::new(());
 
+/// Recompute `SharedAppState::adaptive_ring_cap` for taskbar docking:
+/// - Clears `adaptive_ring_cap` when undocked, when inline-expanded (`glass_dock_expanded`), or
+///   when no valid `>= 96 DIP` taskbar gap reading exists so stale `Some(0)` caps never linger.
+/// - In collapsed mode, floors the adaptive cap at `min(in_use_count, configured_max)` so active
+///   in-use accounts are never crushed to 0 rings on narrow / RDP taskbars.
+pub fn apply_adaptive_taskbar_ring_cap<F>(
+    s: &mut SharedAppState,
+    clear_lw: Option<i32>,
+    docked: bool,
+    expanded: bool,
+    is_dragging: bool,
+    measure_width_for_cap: F,
+) -> bool
+where
+    F: Fn(&SharedAppState, usize) -> i32,
+{
+    if !docked || expanded {
+        if s.adaptive_ring_cap.is_some() {
+            s.adaptive_ring_cap = None;
+            return true;
+        }
+        return false;
+    }
+    if is_dragging {
+        return false;
+    }
+    let Some(budget) = clear_lw.filter(|&w| w >= 96) else {
+        if s.adaptive_ring_cap.is_some() {
+            s.adaptive_ring_cap = None;
+            return true;
+        }
+        return false;
+    };
+    let configured_max = s.settings.glass_dock_max_rings.clamp(1, 12) as usize;
+    let min_in_use = s.eligible_in_use_ring_count().min(configured_max);
+    let cur_cap = s.adaptive_ring_cap;
+    let cur_eff = cur_cap
+        .unwrap_or(configured_max)
+        .clamp(min_in_use, configured_max);
+    let cur_w = measure_width_for_cap(s, cur_eff);
+
+    let next_cap = if cur_w > budget && cur_eff > min_in_use {
+        let mut chosen = min_in_use;
+        for c in (min_in_use..cur_eff).rev() {
+            if measure_width_for_cap(s, c) <= budget {
+                chosen = c;
+                break;
+            }
+        }
+        if chosen >= configured_max {
+            None
+        } else {
+            Some(chosen)
+        }
+    } else if cur_cap.is_some() && cur_eff < configured_max {
+        // 16 DIP hysteresis prevents oscillation when taskbar items subtly shift width
+        let expand_budget = budget - 16;
+        let mut best = cur_eff;
+        for c in (cur_eff + 1)..=configured_max {
+            if measure_width_for_cap(s, c) <= expand_budget {
+                best = c;
+            } else {
+                break;
+            }
+        }
+        if best >= configured_max {
+            None
+        } else {
+            Some(best)
+        }
+    } else if cur_cap.is_some_and(|c| c < min_in_use) {
+        if min_in_use >= configured_max {
+            None
+        } else {
+            Some(min_in_use)
+        }
+    } else {
+        cur_cap
+    };
+
+    if next_cap != cur_cap {
+        s.adaptive_ring_cap = next_cap;
+        true
+    } else {
+        false
+    }
+}
+
 impl SharedAppState {
     pub fn new(paths: AppPaths) -> Self {
         let (settings, settings_write_protected) = AppSettings::load_or_default(&paths);
@@ -541,11 +629,15 @@ impl SharedAppState {
             let mut all_vis: Vec<DockRingItem> = Vec::with_capacity(in_use_rings.len() + unused_rings.len());
             all_vis.extend(in_use_rings.into_iter().map(|(item, _)| item));
             all_vis.extend(unused_rings.into_iter().map(|(item, _)| item));
-            // Show `<` collapse chip whenever collapsing would fold at least one idle/overflow ring.
-            let cap = cap_override.unwrap_or(12).min(limit.unwrap_or(12)).clamp(1, 12);
-            let start = self.ring_offset.min(all_vis.len().saturating_sub(cap));
-            let offscreen = all_vis.len() > cap;
-            (all_vis.into_iter().skip(start).take(cap).collect(), 0, false, collapsed_hidden_count > 0 || offscreen)
+            // Expanded mode is an explicit user override to view rings inline; only honor the
+            // user's explicit `mini width accounts` limit (up to 12), never crushing to 1 via
+            // `adaptive_ring_cap`.
+            let cap = limit.unwrap_or(12).clamp(1, 12);
+            let total_rings = all_vis.len();
+            let start = self.ring_offset.min(total_rings.saturating_sub(cap));
+            let visible: Vec<DockRingItem> = all_vis.into_iter().skip(start).take(cap).collect();
+            let offscreen_count = total_rings.saturating_sub(visible.len());
+            (visible, offscreen_count, false, true)
         } else {
             let urgent = collapsed_hidden.iter().any(|(_, u)| *u);
             (collapsed_visible, collapsed_hidden_count, urgent, false)
@@ -691,8 +783,25 @@ impl SharedAppState {
         self.ring_offset != old
     }
 
+    pub fn eligible_in_use_ring_count(&self) -> usize {
+        self.partition_eligible_dock_rings().0.len()
+    }
+
     pub fn collapsed_overflow_stats(&self) -> (usize, usize) {
-        let max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
+        let mut max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
+        if self.settings.taskbar_docked && !self.settings.glass_dock_expanded {
+            if let Some(cap) = self.adaptive_ring_cap {
+                max_rings = max_rings.min(cap);
+            }
+        }
+        if let Some(cap) = self
+            .settings
+            .mini_area("accounts")
+            .1
+            .map(|w| ((w - 24) / 32).max(1) as usize)
+        {
+            max_rings = max_rings.min(cap);
+        }
         let (in_use_rings, unused_rings) = self.partition_eligible_dock_rings();
         let in_use_count = in_use_rings.len();
         let (_, collapsed_hidden) = select_collapsed_rings(&in_use_rings, &unused_rings, max_rings);
@@ -3983,6 +4092,103 @@ mod tests {
         .unwrap();
         assert_eq!(patch3["parts"]["operation"]["value"]["quotaBusy"], false);
         assert_eq!(patch3["parts"]["operation"]["rev"], 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn adaptive_ring_cap_preserves_in_use_floor_and_never_clamps_expanded_mode() {
+        let tmp = std::env::temp_dir().join(format!("zgs-ring-cap-{}", uuid::Uuid::new_v4().simple()));
+        let mut paths = AppPaths::for_data_dir(tmp.clone());
+        paths.cockpit_dir = tmp.join("cockpit");
+        paths.bridge_registry = tmp.join("bridge").join("instances.json");
+        let mut s = SharedAppState::new(paths);
+        s.settings.taskbar_docked = true;
+        s.settings.glass_dock_max_rings = 6;
+        s.quota.cards = vec![
+            test_card("codex.1", "codex", 10.0, "local", Some("h1")),
+            test_card("codex.2", "codex", 20.0, "cockpit", Some("h2")),
+            test_card(
+                "cockpit:antigravity:u1",
+                "antigravity",
+                15.0,
+                "cockpit-cache",
+                Some("4BE83DEA76C4144C492F438E6B39D2CE3A78F70D465D809BFE3CE6EE64BE7987"),
+            ),
+            test_card(
+                "cockpit:antigravity:u2",
+                "antigravity",
+                25.0,
+                "cockpit-cache",
+                Some("FDA1E9EF2718EFE81928F9C28C9CC9ED2144E38D33BFAA948923BEEE4D19EE60"),
+            ),
+            test_card("codex.idle", "codex", 50.0, "cockpit", Some("h_idle")),
+        ];
+        // Note: `test_card` uses badge "Pro"; include "pro" in antigravity visible tiers for test cards.
+        s.settings.antigravity_dock_visible_tiers = Some(vec!["pro".into(), "ultra".into()]);
+        s.activity = UsageActivitySnapshot {
+            home_selectors: Default::default(),
+            provider_active: [
+                ("codex".into(), Some(true)),
+                ("antigravity".into(), Some(true)),
+            ]
+            .into_iter()
+            .collect(),
+            active_antigravity_identities: Some(
+                ["4be83dea76c4144c".into(), "fda1e9ef2718efe8".into()]
+                    .into_iter()
+                    .collect(),
+            ),
+            active_codex_selectors: Some(["codex.1".into(), "codex.2".into()].into_iter().collect()),
+            active_codex_identities: HashSet::new(),
+            active_grok_identities: HashSet::new(),
+        };
+
+        let synthetic_width = |_st: &SharedAppState, c: usize| 186 + (c as i32) * 32;
+
+        // 1) Narrow 127 DIP RDP taskbar in collapsed mode: floors adaptive cap at 4 in-use rings (never 0!)
+        s.settings.glass_dock_expanded = false;
+        assert!(apply_adaptive_taskbar_ring_cap(
+            &mut s,
+            Some(127),
+            true,
+            false,
+            false,
+            synthetic_width
+        ));
+        assert_eq!(s.adaptive_ring_cap, Some(4));
+        let m_col = s.dock_model();
+        assert_eq!(m_col.visible_rings.len(), 4);
+        assert_eq!(m_col.hidden_ring_count, 1);
+        assert_eq!(s.collapsed_overflow_stats(), (4, 1));
+
+        // 2) Even if a stale `Some(0)` existed before expanding, expanded mode clears it and renders all 5 rings!
+        s.adaptive_ring_cap = Some(0);
+        s.settings.glass_dock_expanded = true;
+        let m_before_clear = s.dock_model();
+        assert_eq!(m_before_clear.visible_rings.len(), 5);
+        assert!(apply_adaptive_taskbar_ring_cap(
+            &mut s,
+            Some(127),
+            true,
+            true,
+            false,
+            synthetic_width
+        ));
+        assert_eq!(s.adaptive_ring_cap, None);
+
+        // 3) Missing `clear_lw` (`None`) clears stale adaptive cap instead of leaving `Some(0)` stuck.
+        s.adaptive_ring_cap = Some(0);
+        s.settings.glass_dock_expanded = false;
+        assert!(apply_adaptive_taskbar_ring_cap(
+            &mut s,
+            None,
+            true,
+            false,
+            false,
+            synthetic_width
+        ));
+        assert_eq!(s.adaptive_ring_cap, None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

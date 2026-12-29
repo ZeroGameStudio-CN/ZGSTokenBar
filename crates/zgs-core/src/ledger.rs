@@ -751,29 +751,46 @@ impl UnifiedTokenLedger {
         let mut total_len = 0u64;
         let mut stamp = 0i64;
 
-        if enabled[1]
-            && let Ok(entries) = fs::read_dir(self.paths.agy_dir.join("brain"))
-        {
-            for entry in entries.flatten() {
-                let p = entry
-                    .path()
-                    .join(".system_generated")
-                    .join("logs")
-                    .join("transcript.jsonl");
-                if let Ok(meta) = fs::metadata(&p) {
-                    if meta.len() == 0 {
-                        continue;
+        if enabled[1] {
+            let mut by_conv: HashMap<String, (PathBuf, u64, i64)> = HashMap::new();
+            for agy_root in self.paths.discover_agy_dirs() {
+                let Ok(entries) = fs::read_dir(agy_root.join("brain")) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let conv_id = entry.file_name().to_string_lossy().to_string();
+                    let p = entry
+                        .path()
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl");
+                    if let Ok(meta) = fs::metadata(&p) {
+                        if meta.len() == 0 {
+                            continue;
+                        }
+                        let Ok(mt) = meta.modified() else { continue };
+                        let dt: DateTime<Utc> = mt.into();
+                        if dt < cutoff {
+                            continue;
+                        }
+                        let ticks = system_time_to_dotnet_ticks(mt);
+                        let replace = by_conv
+                            .get(&conv_id)
+                            .is_none_or(|(_, prev_len, prev_ticks)| {
+                                (meta.len(), ticks) > (*prev_len, *prev_ticks)
+                            });
+                        if replace {
+                            by_conv.insert(conv_id, (p, meta.len(), ticks));
+                        }
                     }
-                    let Ok(mt) = meta.modified() else { continue };
-                    let dt: DateTime<Utc> = mt.into();
-                    if dt < cutoff {
-                        continue;
-                    }
-                    let ticks = system_time_to_dotnet_ticks(mt);
-                    total_len = total_len.saturating_add(meta.len());
-                    stamp ^= file_stamp(&p, meta.len(), ticks);
-                    agy_files.push((p, meta.len() as i64, ticks));
                 }
+            }
+            let mut deduped: Vec<(PathBuf, u64, i64)> = by_conv.into_values().collect();
+            deduped.sort_by(|a, b| a.0.cmp(&b.0));
+            for (p, len, ticks) in deduped {
+                total_len = total_len.saturating_add(len);
+                stamp ^= file_stamp(&p, len, ticks);
+                agy_files.push((p, len as i64, ticks));
             }
         }
         if enabled[2] {
