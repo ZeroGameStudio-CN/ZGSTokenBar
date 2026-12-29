@@ -1,5 +1,9 @@
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -235,6 +239,40 @@ fn api_err_exit(code: &str) -> i32 {
     }
 }
 
+fn desktop_or_fallback(
+    resp: zgs_core::ipc::ApiResponseEnvelope,
+    command: &str,
+    opts: &CliOpts,
+) -> Option<i32> {
+    if resp.ok {
+        return Some(emit_ok(
+            opts.json,
+            command,
+            resp.result.unwrap_or_else(|| json!({})),
+            None,
+        ));
+    }
+    match resp.error {
+        Some(e) if e.code == "app_not_running" => None,
+        Some(e) => Some(emit_err(
+            opts.json,
+            command,
+            &e.code,
+            &e.message,
+            e.retryable,
+            api_err_exit(&e.code),
+        )),
+        None => Some(emit_err(
+            opts.json,
+            command,
+            "internal",
+            "Command failed.",
+            false,
+            4,
+        )),
+    }
+}
+
 async fn unary(command: &str, method: &str, params: Option<Value>, opts: &CliOpts) -> i32 {
     if opts.profile == "headless" {
         return emit_err(opts.json, command, "command_requires_desktop", "Command requires the desktop profile.", false, 4);
@@ -302,13 +340,15 @@ async fn cmd_app(args: &[String], opts: &CliOpts) -> i32 {
             {
                 if let Ok(exe) = std::env::current_exe() {
                     let app = exe.with_file_name("ZGSTokenBar.exe");
-                    if app.is_file()
-                        && std::process::Command::new(&app)
-                            .arg("--settings")
-                            .stdin(std::process::Stdio::null())
-                            .spawn()
-                            .is_ok()
-                    {
+                    let mut spawn_cmd = std::process::Command::new(&app);
+                    spawn_cmd
+                        .arg("--settings")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    #[cfg(windows)]
+                    spawn_cmd.creation_flags(0x0800_0000);
+                    if app.is_file() && spawn_cmd.spawn().is_ok() {
                         spawned_app = true;
                         for _ in 0..30 {
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -547,53 +587,26 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
                 settings.antigravity_primary_group = g.to_string();
                 mutated = true;
             }
-            "--open-at-login" => {
+            "--open-at-login"
+            | "--alerts"
+            | "--animations"
+            | "--embed-taskbar"
+            | "--taskbar-docked"
+            | "--taskbar-rings"
+            | "--auto-refresh-claude" => {
                 let Some(b) = parse_bool_flag(val) else {
                     return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
                 };
-                settings.open_at_login = b;
-                mutated = true;
-            }
-            "--alerts" => {
-                let Some(b) = parse_bool_flag(val) else {
-                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
-                };
-                settings.enable_alerts = b;
-                mutated = true;
-            }
-            "--animations" => {
-                let Some(b) = parse_bool_flag(val) else {
-                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
-                };
-                settings.enable_animations = b;
-                mutated = true;
-            }
-            "--embed-taskbar" => {
-                let Some(b) = parse_bool_flag(val) else {
-                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
-                };
-                settings.embed_in_taskbar = b;
-                mutated = true;
-            }
-            "--taskbar-docked" => {
-                let Some(b) = parse_bool_flag(val) else {
-                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
-                };
-                settings.taskbar_docked = b;
-                mutated = true;
-            }
-            "--taskbar-rings" => {
-                let Some(b) = parse_bool_flag(val) else {
-                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
-                };
-                settings.use_taskbar_rings = b;
-                mutated = true;
-            }
-            "--auto-refresh-claude" => {
-                let Some(b) = parse_bool_flag(val) else {
-                    return emit_err(opts.json, "config prefs", "invalid_arguments", "Expected true or false.", false, 2);
-                };
-                settings.auto_refresh_claude_oauth = b;
+                match flag {
+                    "--open-at-login" => settings.open_at_login = b,
+                    "--alerts" => settings.enable_alerts = b,
+                    "--animations" => settings.enable_animations = b,
+                    "--embed-taskbar" => settings.embed_in_taskbar = b,
+                    "--taskbar-docked" => settings.taskbar_docked = b,
+                    "--taskbar-rings" => settings.use_taskbar_rings = b,
+                    "--auto-refresh-claude" => settings.auto_refresh_claude_oauth = b,
+                    _ => {}
+                }
                 mutated = true;
             }
             "--max-rings" => {
@@ -887,17 +900,9 @@ async fn cmd_mini(args: &[String], opts: &CliOpts) -> i32 {
             unary("mini status", "ui.mini.get", None, opts).await
         }
         "preview" => {
-            let parts: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
-            let params = match parts.as_slice() {
-                [] => json!({"action":"status"}),
-                [action @ ("status" | "clear" | "unpin" | "hide")] => json!({"action":action}),
-                ["pin", view @ ("rate" | "system" | "router" | "quota")] => json!({"action":"pin","view":view}),
-                ["pin","quota",n] if n.parse::<usize>().is_ok() =>
-                    json!({"action":"pin","view":"quota","account":n.parse::<usize>().unwrap()}),
-                [action @ ("hover" | "click"),x,y] => json!({"action":action,"x":x.parse::<i32>().ok(),"y":y.parse::<i32>().ok()}),
-                ["scroll",n] => json!({"action":"scroll","rows":n.parse::<i32>().ok()}),
-                _ => return emit_err(opts.json, "mini preview", "invalid_arguments",
-                    "Use mini preview status|pin <rate|system|router|quota> [account]|hover <x> <y>|click <x> <y>|scroll <rows>|clear|unpin|hide.", false, 2),
+            let Some(params) = parse_mini_preview_args(&args[1..]) else {
+                return emit_err(opts.json, "mini preview", "invalid_arguments",
+                    "Use mini preview status|pin <rate|system|router|quota> [account]|hover <x> <y>|click <x> <y>|scroll <rows>|clear|unpin|hide.", false, 2);
             };
             unary("mini preview", "ui.mini.preview", Some(params), opts).await
         }
@@ -940,6 +945,26 @@ async fn cmd_mini(args: &[String], opts: &CliOpts) -> i32 {
             unary("mini move", "ui.mini.moveArea", Some(json!({"areaId": area, "beforeAreaId": before, "expectedUiRevision": expected_rev})), opts).await
         }
         _ => emit_err(opts.json, &format!("mini {sub}"), "unknown_command", "Unknown mini subcommand.", false, 2),
+    }
+}
+
+fn parse_mini_preview_args(args: &[String]) -> Option<Value> {
+    let parts: Vec<&str> = args.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        [] => Some(json!({"action":"status"})),
+        [action @ ("status" | "clear" | "unpin" | "hide")] => Some(json!({"action":action})),
+        ["pin", view @ ("rate" | "system" | "router" | "quota")] => {
+            Some(json!({"action":"pin","view":view}))
+        }
+        ["pin", "quota", n] => {
+            let account = n.parse::<usize>().ok()?;
+            Some(json!({"action":"pin","view":"quota","account":account}))
+        }
+        [action @ ("hover" | "click"), x, y] => {
+            Some(json!({"action":action,"x":x.parse::<i32>().ok(),"y":y.parse::<i32>().ok()}))
+        }
+        ["scroll", n] => Some(json!({"action":"scroll","rows":n.parse::<i32>().ok()})),
+        _ => None,
     }
 }
 
@@ -1204,12 +1229,8 @@ async fn cmd_accounts(args: &[String], opts: &CliOpts) -> i32 {
             ipc_timeout,
         )
         .await;
-        if resp.ok {
-            return emit_ok(opts.json, &format!("accounts {sub}"), resp.result.unwrap_or_else(|| json!({})), None);
-        }
-        if resp.error.as_ref().map(|e| e.code.as_str()) != Some("app_not_running") {
-            let e = resp.error.unwrap();
-            return emit_err(opts.json, &format!("accounts {sub}"), &e.code, &e.message, e.retryable, api_err_exit(&e.code));
+        if let Some(code) = desktop_or_fallback(resp, &format!("accounts {sub}"), opts) {
+            return code;
         }
     }
 
@@ -1327,12 +1348,8 @@ async fn cmd_codex_accounts(args: &[String], opts: &CliOpts) -> i32 {
             opts,
         )
         .await;
-        if resp.ok {
-            return emit_ok(opts.json, &format!("codex-accounts {sub}"), resp.result.unwrap_or_else(|| json!({})), None);
-        }
-        if resp.error.as_ref().map(|e| e.code.as_str()) != Some("app_not_running") {
-            let e = resp.error.unwrap();
-            return emit_err(opts.json, &format!("codex-accounts {sub}"), &e.code, &e.message, e.retryable, api_err_exit(&e.code));
+        if let Some(code) = desktop_or_fallback(resp, &format!("codex-accounts {sub}"), opts) {
+            return code;
         }
     }
 
@@ -1398,12 +1415,8 @@ async fn cmd_cockpit_accounts(args: &[String], opts: &CliOpts) -> i32 {
             ipc_timeout,
         )
         .await;
-        if resp.ok {
-            return emit_ok(opts.json, "cockpit-accounts sync", resp.result.unwrap_or_else(|| json!({})), None);
-        }
-        if resp.error.as_ref().map(|e| e.code.as_str()) != Some("app_not_running") {
-            let e = resp.error.unwrap();
-            return emit_err(opts.json, "cockpit-accounts sync", &e.code, &e.message, e.retryable, api_err_exit(&e.code));
+        if let Some(code) = desktop_or_fallback(resp, "cockpit-accounts sync", opts) {
+            return code;
         }
     }
     match sync_cockpit_accounts(&paths).await {
@@ -1571,7 +1584,18 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
 }
 
 fn file_sha256(path: &str) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    const MAX_EXE_BYTES: u64 = 256 * 1024 * 1024;
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().is_ok_and(|m| m.len() > MAX_EXE_BYTES) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_EXE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > MAX_EXE_BYTES {
+        return None;
+    }
     Some(sha256_hex(&bytes))
 }
 
@@ -1589,7 +1613,8 @@ fn process_executable(pid: u32) -> Option<String> {
         let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
         let _ = CloseHandle(handle);
         if ok {
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
+            let n = (len as usize).min(buf.len());
+            Some(String::from_utf16_lossy(&buf[..n]))
         } else {
             None
         }
@@ -1636,5 +1661,59 @@ mod tests {
         assert!(parse_mini_move_args(&["move".into(), "rate".into(), "--expected-ui-revision".into(), "0".into()]).is_err());
         assert!(parse_mini_move_args(&["move".into(), "rate".into(), "--unknown".into()]).is_err());
         assert!(parse_mini_move_args(&["move".into(), "rate".into(), "a".into(), "b".into()]).is_err());
+    }
+
+    #[test]
+    fn parse_mini_preview_args_handles_valid_and_invalid_inputs_without_panicking() {
+        assert_eq!(parse_mini_preview_args(&[]), Some(json!({"action": "status"})));
+        assert_eq!(
+            parse_mini_preview_args(&["pin".into(), "quota".into(), "2".into()]),
+            Some(json!({"action": "pin", "view": "quota", "account": 2}))
+        );
+        assert_eq!(
+            parse_mini_preview_args(&["pin".into(), "quota".into(), "not-a-num".into()]),
+            None
+        );
+        assert_eq!(
+            parse_mini_preview_args(&["pin".into(), "quota".into(), "-1".into()]),
+            None
+        );
+        assert_eq!(
+            parse_mini_preview_args(&["pin".into(), "quota".into(), "99999999999999999999999999".into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn desktop_or_fallback_handles_missing_error_without_panicking() {
+        let opts = CliOpts {
+            json: true,
+            profile: "desktop".into(),
+            timeout: Duration::from_secs(5),
+            timeout_explicit: false,
+            args: Vec::new(),
+        };
+        let app_missing = zgs_core::ipc::ApiResponseEnvelope {
+            schema_version: 1,
+            request_id: "r1".into(),
+            ok: false,
+            result: None,
+            error: Some(zgs_core::ipc::PluginError {
+                code: "app_not_running".into(),
+                message: "not running".into(),
+                retryable: true,
+                details: None,
+            }),
+        };
+        assert_eq!(desktop_or_fallback(app_missing, "accounts list", &opts), None);
+
+        let malformed = zgs_core::ipc::ApiResponseEnvelope {
+            schema_version: 1,
+            request_id: "r2".into(),
+            ok: false,
+            result: None,
+            error: None,
+        };
+        assert_eq!(desktop_or_fallback(malformed, "accounts list", &opts), Some(4));
     }
 }

@@ -152,8 +152,8 @@ impl FileWindowCycle {
         if tokens <= 0 || pct > 100 {
             return;
         }
-        let slot = match self.buckets.iter_mut().find(|b| b.pct == pct) {
-            Some(b) => b,
+        let idx = match self.buckets.iter().position(|b| b.pct == pct) {
+            Some(i) => i,
             None => {
                 self.buckets.push(PctBucket {
                     pct,
@@ -161,9 +161,10 @@ impl FileWindowCycle {
                     priced_usd: 0.0,
                     unpriced_tokens: 0,
                 });
-                self.buckets.last_mut().unwrap()
+                self.buckets.len() - 1
             }
         };
+        let slot = &mut self.buckets[idx];
         slot.tokens = slot.tokens.saturating_add(tokens);
         match priced_usd.filter(|v| v.is_finite() && *v >= 0.0) {
             Some(usd) => slot.priced_usd += usd,
@@ -296,22 +297,30 @@ pub fn evaluate_closed_buckets(seen_mask: u128, buckets: &[PctBucket]) -> Closed
             let s2 = &closed[cut1..cut2];
             let s3 = &closed[cut2..];
             let t_ok = sum_tokens > 0
-                && passes_three_segment(s1, s2, s3, |k| by_pct[k as usize].unwrap().tokens as f64);
+                && passes_three_segment(s1, s2, s3, |k| {
+                    by_pct[k as usize].map_or(0.0, |b| b.tokens as f64)
+                });
             let u_ok = sum_unpriced == 0
                 && sum_usd.is_finite()
                 && sum_usd > 0.0
-                && passes_three_segment(s1, s2, s3, |k| by_pct[k as usize].unwrap().priced_usd);
+                && passes_three_segment(s1, s2, s3, |k| {
+                    by_pct[k as usize].map_or(0.0, |b| b.priced_usd)
+                });
             (t_ok, u_ok, false, t_ok || u_ok)
         } else if d >= PRELIMINARY_MIN_BUCKETS && eff >= PRELIMINARY_MIN_EFFECTIVE_SPAN {
             let mid = d / 2;
             let h1 = &closed[..mid];
             let h2 = &closed[mid..];
             let t_ok = sum_tokens > 0
-                && passes_two_half(h1, h2, |k| by_pct[k as usize].unwrap().tokens as f64);
+                && passes_two_half(h1, h2, |k| {
+                    by_pct[k as usize].map_or(0.0, |b| b.tokens as f64)
+                });
             let u_ok = sum_unpriced == 0
                 && sum_usd.is_finite()
                 && sum_usd > 0.0
-                && passes_two_half(h1, h2, |k| by_pct[k as usize].unwrap().priced_usd);
+                && passes_two_half(h1, h2, |k| {
+                    by_pct[k as usize].map_or(0.0, |b| b.priced_usd)
+                });
             (t_ok, u_ok, true, false)
         } else {
             (false, false, false, false)
@@ -416,7 +425,7 @@ fn home_hash(home: &Path) -> String {
 }
 
 fn read_codex_home_selector(home: &Path) -> Option<String> {
-    let raw = fs::read_to_string(home.join("auth.json")).ok()?;
+    let raw = super::read_file_to_string_bounded(&home.join("auth.json"), super::MAX_SMALL_JSON_BYTES).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let tokens = v.get("tokens").unwrap_or(&v);
     let access = tokens
@@ -611,6 +620,9 @@ pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> Cal
             st.cache_path_key != path_key || (!cache_path.exists() && !st.doc.files.is_empty())
         });
         if needs_reload {
+            *guard = None;
+        }
+        let st = guard.get_or_insert_with(|| {
             let (doc, force_flush) = load_calibration_cache(&cache_path);
             let throttle = std::time::Duration::from_secs(CACHE_FLUSH_THROTTLE_SECS);
             let last_saved_at = if force_flush {
@@ -628,16 +640,15 @@ pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> Cal
                         }
                     })
             };
-            *guard = Some(InMemoryCalibrationState {
+            InMemoryCalibrationState {
                 cache_path_key: path_key.clone(),
                 doc,
                 generation: 0,
                 saved_generation: 0,
                 force_flush,
                 last_saved_at,
-            });
-        }
-        let st = guard.as_mut().unwrap();
+            }
+        });
         let dirty_now = update_doc(&mut st.doc);
         if dirty_now {
             st.generation = st.generation.saturating_add(1);
@@ -996,8 +1007,11 @@ pub fn apply_calibration_snapshot(
                     ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
                 }
                 cluster_attr[ci] = (Attribution::HomeConflict(conflict_cards), false);
-            } else if any_non_mixed && !non_mixed_missing_owner && non_mixed_owners.len() == 1 {
-                let owner_sel = *non_mixed_owners.iter().next().unwrap();
+            } else if any_non_mixed
+                && !non_mixed_missing_owner
+                && non_mixed_owners.len() == 1
+                && let Some(&owner_sel) = non_mixed_owners.iter().next()
+            {
                 let mixed_consistent = mixed_list.iter().all(|mh| {
                     home_owner.get(*mh).is_some_and(|s| s == owner_sel)
                         || home_seen_selectors
@@ -1005,8 +1019,11 @@ pub fn apply_calibration_snapshot(
                             .is_some_and(|seen| seen.contains(owner_sel))
                 });
                 let mut owner_cards = matching_owner_cards(&non_mixed_owners);
-                if mixed_consistent && owner_cards.len() == 1 {
-                    cluster_attr[ci] = (Attribution::Card(owner_cards.pop().unwrap()), false);
+                if mixed_consistent
+                    && owner_cards.len() == 1
+                    && let Some(card_mi) = owner_cards.pop()
+                {
+                    cluster_attr[ci] = (Attribution::Card(card_mi), false);
                 } else if !mixed_consistent || owner_cards.len() >= 2 {
                     for &mi in &owner_cards {
                         ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
@@ -1443,25 +1460,24 @@ fn window_label_from_secs(secs: i64) -> String {
 }
 
 fn load_calibration_cache(path: &Path) -> (CalibrationCacheDoc, bool) {
-    let Ok(file) = File::open(path) else {
-        return (
-            CalibrationCacheDoc {
-                schema_version: CALIBRATION_CACHE_SCHEMA,
-                files: BTreeMap::new(),
-            },
-            true,
-        );
+    const MAX_CAL_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+    let empty = || CalibrationCacheDoc {
+        schema_version: CALIBRATION_CACHE_SCHEMA,
+        files: BTreeMap::new(),
     };
-    let reader = BufReader::with_capacity(64 * 1024, file);
+    let Ok(file) = File::open(path) else {
+        return (empty(), true);
+    };
+    if file
+        .metadata()
+        .is_ok_and(|m| m.len() > MAX_CAL_CACHE_BYTES)
+    {
+        return (empty(), true);
+    }
+    let reader = BufReader::with_capacity(64 * 1024, file.take(MAX_CAL_CACHE_BYTES));
     match serde_json::from_reader::<_, CalibrationCacheDoc>(reader) {
         Ok(doc) if doc.schema_version == CALIBRATION_CACHE_SCHEMA => (doc, false),
-        _ => (
-            CalibrationCacheDoc {
-                schema_version: CALIBRATION_CACHE_SCHEMA,
-                files: BTreeMap::new(),
-            },
-            true,
-        ),
+        _ => (empty(), true),
     }
 }
 
@@ -1517,6 +1533,9 @@ fn scan_codex_calibration_file(
     now: DateTime<Utc>,
     event_cutoff: DateTime<Utc>,
 ) -> Option<CalibrationFileEntry> {
+    if length < 0 {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let prior = previous.filter(|p| {
         p.home_hash == home_hash
@@ -1540,7 +1559,8 @@ fn scan_codex_calibration_file(
     }
     let prior = prior.filter(|_| start != 0);
     file.seek(SeekFrom::Start(start as u64)).ok()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file.take((length - start) as u64));
+    let budget = length.saturating_sub(start).max(0) as u64;
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(budget));
 
     let fork_meta = if prior.is_none() {
         read_codex_fork_meta(path)
@@ -1620,7 +1640,9 @@ fn scan_codex_calibration_file(
             let take = nl.map_or(chunk.len(), |i| i + 1);
             total_read += take;
             if !discarding {
-                if raw_buf.len() + take > MAX_CAL_LINE_BYTES {
+                if raw_buf.len().saturating_add(take) > MAX_CAL_LINE_BYTES
+                    || raw_buf.try_reserve(take).is_err()
+                {
                     raw_buf.clear();
                     raw_buf.shrink_to(4096);
                     discarding = true;
@@ -1846,6 +1868,7 @@ fn scan_codex_calibration_file(
                                 &mut window_cycles[pos]
                             }
                             None => {
+                                let pos = window_cycles.len();
                                 window_cycles.push(FileWindowCycle {
                                     window_secs: wsec,
                                     resets_at_epoch,
@@ -1855,7 +1878,7 @@ fn scan_codex_calibration_file(
                                     max_seen_pct: 0,
                                     buckets: Vec::new(),
                                 });
-                                window_cycles.last_mut().unwrap()
+                                &mut window_cycles[pos]
                             }
                         };
                         cyc.mark_seen(pct);

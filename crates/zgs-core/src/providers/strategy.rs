@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -68,11 +67,16 @@ fn compact_rate_pass(
     recent_min_dt: i64,
     allow_jump_substep: bool,
 ) -> Vec<QuotaRateSample> {
+    if vec.len() <= 2 {
+        return vec.to_vec();
+    }
     let mut kept = Vec::with_capacity(vec.len().min(420));
     kept.push(vec[0].clone());
     for i in 1..vec.len() - 1 {
         let s = &vec[i];
-        let prev = kept.last().unwrap();
+        let Some(prev) = kept.last() else {
+            continue;
+        };
         let next = &vec[i + 1];
         if s.captured_at <= prev.captured_at {
             continue;
@@ -96,11 +100,12 @@ fn compact_rate_pass(
             kept.push(s.clone());
         }
     }
-    let last = vec.last().unwrap();
-    if kept.last().is_none_or(|p| last.captured_at > p.captured_at) {
-        kept.push(last.clone());
-    } else if let Some(tail) = kept.last_mut() {
-        *tail = last.clone();
+    if let Some(last) = vec.last() {
+        if kept.last().is_none_or(|p| last.captured_at > p.captured_at) {
+            kept.push(last.clone());
+        } else if let Some(tail) = kept.last_mut() {
+            *tail = last.clone();
+        }
     }
     kept
 }
@@ -137,7 +142,7 @@ impl QuotaRateHistory {
         if !p.exists() {
             return Self::default();
         }
-        match fs::read_to_string(&p)
+        match super::read_file_to_string_bounded(&p, super::MAX_STORE_FILE_BYTES)
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
         {
@@ -650,7 +655,9 @@ pub fn compute_pace_info_observed(
         let mut cleaned = Vec::with_capacity(pts.len());
         cleaned.push(pts[0]);
         for i in 1..pts.len() - 1 {
-            let prev_u = cleaned.last().unwrap().1;
+            let Some(&(_, prev_u)) = cleaned.last() else {
+                continue;
+            };
             let cur_u = pts[i].1;
             let next_u = pts[i + 1].1;
             if cur_u > prev_u + 5.0 && next_u <= prev_u + 5.0 {
@@ -658,7 +665,9 @@ pub fn compute_pace_info_observed(
             }
             cleaned.push(pts[i]);
         }
-        cleaned.push(*pts.last().unwrap());
+        if let Some(&tail) = pts.last() {
+            cleaned.push(tail);
+        }
         pts = cleaned;
     }
 
@@ -686,7 +695,10 @@ pub fn compute_pace_info_observed(
     if pts.len() < 2 {
         return None;
     }
-    let span_secs = pts.last().unwrap().0 - pts[0].0;
+    let (Some(first), Some(last)) = (pts.first(), pts.last()) else {
+        return None;
+    };
+    let span_secs = last.0 - first.0;
     if span_secs < 300.0 {
         return None;
     }
@@ -957,7 +969,9 @@ pub fn update_codex_reset_history(
         })
         .collect();
     for (key, before) in matches {
-        history[&key]["previousReset"] = before;
+        if let Some(Value::Object(obj)) = history.get_mut(&key) {
+            obj.insert("previousReset".into(), before);
+        }
     }
 }
 

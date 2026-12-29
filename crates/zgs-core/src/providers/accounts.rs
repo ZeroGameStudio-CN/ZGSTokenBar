@@ -113,7 +113,7 @@ pub fn read_imported_codex(paths: &AppPaths) -> Result<BTreeMap<String, Imported
     if !vault.exists() {
         return Ok(BTreeMap::new());
     }
-    let encrypted = fs::read(&vault).map_err(|e| AccountsError {
+    let encrypted = super::read_file_bytes_bounded(&vault, super::MAX_STORE_FILE_BYTES).map_err(|e| AccountsError {
         code: "store_unavailable",
         message: e.to_string(),
     })?;
@@ -121,9 +121,9 @@ pub fn read_imported_codex(paths: &AppPaths) -> Result<BTreeMap<String, Imported
         code: "store_unavailable",
         message: e.to_string(),
     })?;
-    let rows: Vec<ImportedCodexLogin> = serde_json::from_slice(&plaintext).map_err(|e| AccountsError {
+    let rows: Vec<ImportedCodexLogin> = serde_json::from_slice(&plaintext).map_err(|_| AccountsError {
         code: "store_unavailable",
-        message: e.to_string(),
+        message: "Corrupted Codex account vault.".into(),
     })?;
     Ok(rows.into_iter().map(|r| (r.account_id.clone(), r)).collect())
 }
@@ -218,10 +218,11 @@ fn parse_backup_files(files: &[String]) -> Result<(Vec<ImportedCodexLogin>, usiz
     let mut seen = HashSet::new();
     let mut skipped = 0usize;
     for f in files {
-        let raw = fs::read_to_string(f).map_err(|_| AccountsError {
-            code: "invalid_file",
-            message: format!("Cannot read import file: {f}"),
-        })?;
+        let raw = super::read_file_to_string_bounded(Path::new(f), super::MAX_STORE_FILE_BYTES)
+            .map_err(|_| AccountsError {
+                code: "invalid_file",
+                message: format!("Cannot read import file: {f}"),
+            })?;
         let val: Value = serde_json::from_str(&raw).map_err(|_| AccountsError {
             code: "invalid_file",
             message: format!("Invalid JSON in import file: {f}"),
@@ -371,9 +372,14 @@ fn is_safe_cockpit_account_id(id: &str) -> bool {
         && !id.chars().any(|c| matches!(c, '/' | '\\' | ':' | '\0'))
 }
 
-fn read_cockpit_codex_index_ids(cockpit_dir: &Path) -> Vec<String> {
+fn read_cockpit_index_ids(
+    cockpit_dir: &Path,
+    sqlite_file: &str,
+    json_file: &str,
+    fallback_dir: Option<&str>,
+) -> Vec<String> {
     if let Some(rows) = crate::agy_db::query_readonly_text_rows(
-        &cockpit_dir.join("codex_accounts.sqlite"),
+        &cockpit_dir.join(sqlite_file),
         "SELECT account_id FROM summaries WHERE source = 0 ORDER BY position ASC",
         1,
     ) {
@@ -387,35 +393,58 @@ fn read_cockpit_codex_index_ids(cockpit_dir: &Path) -> Vec<String> {
             return ids;
         }
     }
-    let index_path = cockpit_dir.join("codex_accounts.json");
-    let Ok(raw) = fs::read_to_string(&index_path) else {
+    if let Ok(raw) =
+        super::read_file_to_string_bounded(&cockpit_dir.join(json_file), super::MAX_SMALL_JSON_BYTES)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(arr) = val.get("accounts").and_then(|v| v.as_array())
+    {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(|v| v.as_str()))
+            .filter(|id| is_safe_cockpit_account_id(id))
+            .map(String::from)
+            .collect();
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    let Some(dir_name) = fallback_dir else {
         return Vec::new();
     };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let Some(arr) = val.get("accounts").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|entry| entry.get("id").and_then(|v| v.as_str()))
-        .filter(|id| is_safe_cockpit_account_id(id))
-        .map(String::from)
-        .collect()
+    let mut ids = Vec::new();
+    if let Ok(entries) = fs::read_dir(cockpit_dir.join(dir_name)) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("json")
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && is_safe_cockpit_account_id(stem)
+            {
+                ids.push(stem.to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids
 }
 
-/// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes),
-/// including cached `quota.raw_data` snapshots for offline/401 fallback.
-pub fn read_cockpit_codex_snapshots(paths: &AppPaths) -> HashMap<String, CockpitCodexSnapshot> {
+fn read_cockpit_codex_records(
+    paths: &AppPaths,
+) -> BTreeMap<String, (ImportedCodexLogin, CockpitCodexSnapshot)> {
     let accounts_dir = paths.cockpit_dir.join("codex_accounts");
     let Some(key_bytes) = read_cockpit_storage_key(&paths.cockpit_dir) else {
-        return HashMap::new();
+        return BTreeMap::new();
     };
-    let ids = read_cockpit_codex_index_ids(&paths.cockpit_dir);
-    let mut out: HashMap<String, CockpitCodexSnapshot> = HashMap::new();
+    let ids = read_cockpit_index_ids(
+        &paths.cockpit_dir,
+        "codex_accounts.sqlite",
+        "codex_accounts.json",
+        None,
+    );
+    let mut best: BTreeMap<String, (ImportedCodexLogin, CockpitCodexSnapshot)> = BTreeMap::new();
     for id in ids {
         let file = accounts_dir.join(format!("{id}.json"));
-        let Ok(enc_raw) = fs::read_to_string(&file) else {
+        let Ok(enc_raw) = super::read_file_to_string_bounded(&file, super::MAX_SMALL_JSON_BYTES)
+        else {
             continue;
         };
         let Ok(env) = serde_json::from_str::<Value>(&enc_raw) else {
@@ -447,64 +476,42 @@ pub fn read_cockpit_codex_snapshots(paths: &AppPaths) -> HashMap<String, Cockpit
             parse_ts(quota_obj.and_then(|q| q.get("reset_credits_next_expires_at")));
         let snap = CockpitCodexSnapshot {
             account_id: login.account_id.clone(),
-            email: login.email,
-            plan: login.plan,
-            access_token: login.access_token,
-            refresh_token: login.refresh_token,
+            email: login.email.clone(),
+            plan: login.plan.clone(),
+            access_token: login.access_token.clone(),
+            refresh_token: login.refresh_token.clone(),
             raw_quota_data,
             usage_updated_at,
             reset_credits_available,
             reset_credits_next_expiry,
         };
-        let replace = match out.get(&login.account_id) {
+        let replace = match best.get(&login.account_id) {
             None => true,
-            Some(prev) => snap.usage_updated_at > prev.usage_updated_at,
+            Some((_, prev)) => snap.usage_updated_at > prev.usage_updated_at,
         };
         if replace {
-            out.insert(login.account_id, snap);
+            best.insert(login.account_id.clone(), (login, snap));
         }
     }
-    out
+    best
+}
+
+/// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes),
+/// including cached `quota.raw_data` snapshots for offline/401 fallback.
+pub fn read_cockpit_codex_snapshots(paths: &AppPaths) -> HashMap<String, CockpitCodexSnapshot> {
+    read_cockpit_codex_records(paths)
+        .into_iter()
+        .map(|(id, (_, snap))| (id, snap))
+        .collect()
 }
 
 /// Read local Cockpit Tools Codex account directory (decrypting AES-256-GCM envelopes),
 /// filtering out disabled/revoked logins and preferring the freshest snapshot per account_id.
 pub fn read_cockpit_codex_library(paths: &AppPaths) -> Vec<ImportedCodexLogin> {
-    let mut best: BTreeMap<String, (Option<DateTime<Utc>>, ImportedCodexLogin)> = BTreeMap::new();
-    let accounts_dir = paths.cockpit_dir.join("codex_accounts");
-    let Some(key_bytes) = read_cockpit_storage_key(&paths.cockpit_dir) else {
-        return Vec::new();
-    };
-    let ids = read_cockpit_codex_index_ids(&paths.cockpit_dir);
-    for id in ids {
-        let file = accounts_dir.join(format!("{id}.json"));
-        let Ok(enc_raw) = fs::read_to_string(&file) else {
-            continue;
-        };
-        let Ok(env) = serde_json::from_str::<Value>(&enc_raw) else {
-            continue;
-        };
-        let Some(dec) = decrypt_cockpit_envelope(&key_bytes, &env) else {
-            continue;
-        };
-        if dec.get("disabled").and_then(|v| v.as_bool()) == Some(true)
-            || dec.get("revoked").and_then(|v| v.as_bool()) == Some(true)
-        {
-            continue;
-        }
-        let Some(login) = parse_codex_login_obj(&dec, true) else {
-            continue;
-        };
-        let updated_at = parse_ts(dec.get("usage_updated_at"));
-        let replace = match best.get(&login.account_id) {
-            None => true,
-            Some((prev_ts, _)) => updated_at > *prev_ts,
-        };
-        if replace {
-            best.insert(login.account_id.clone(), (updated_at, login));
-        }
-    }
-    best.into_values().map(|(_, login)| login).collect()
+    read_cockpit_codex_records(paths)
+        .into_values()
+        .map(|(login, _)| login)
+        .collect()
 }
 
 fn masked_label(login: &ImportedCodexLogin) -> String {
@@ -522,6 +529,37 @@ fn paginate<T: Clone>(items: &[T], offset: usize) -> (Vec<T>, usize, Option<usiz
     (slice, total, next)
 }
 
+fn codex_summary_rows_page<'a>(
+    logins: impl Iterator<Item = &'a ImportedCodexLogin>,
+    is_imported: impl Fn(&ImportedCodexLogin) -> bool,
+    source_override: Option<&str>,
+    offset: usize,
+) -> (Vec<CodexAccountRow>, usize, Option<usize>) {
+    let mut rows: Vec<CodexAccountRow> = logins
+        .map(|l| CodexAccountRow {
+            id: codex_account_selector(&l.account_id),
+            label: masked_label(l),
+            imported: is_imported(l),
+            active: None,
+            plan: l.plan.clone(),
+            status: None,
+            captured_at: None,
+            windows: None,
+            source: Some(
+                source_override
+                    .unwrap_or(if l.cockpit_linked { "cockpit" } else { "file" })
+                    .into(),
+            ),
+            account_today_tokens: None,
+            account_today_date: None,
+            account_today_source: None,
+            account_lifetime_tokens: None,
+        })
+        .collect();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    paginate(&rows, offset)
+}
+
 /// Unified Codex accounts operation handler (used by both headless CLI and desktop IPC).
 pub fn manage_codex_accounts(
     paths: &AppPaths,
@@ -535,26 +573,8 @@ pub fn manage_codex_accounts(
     match action {
         "list" => {
             let saved = read_imported_codex(paths)?;
-            let mut rows: Vec<CodexAccountRow> = saved
-                .values()
-                .map(|l| CodexAccountRow {
-                    id: codex_account_selector(&l.account_id),
-                    label: masked_label(l),
-                    imported: true,
-                    active: None,
-                    plan: l.plan.clone(),
-                    status: None,
-                    captured_at: None,
-                    windows: None,
-                    source: Some(if l.cockpit_linked { "cockpit" } else { "file" }.into()),
-                    account_today_tokens: None,
-                    account_today_date: None,
-                    account_today_source: None,
-                    account_lifetime_tokens: None,
-                })
-                .collect();
-            rows.sort_by(|a, b| a.id.cmp(&b.id));
-            let (page, total, next_offset) = paginate(&rows, offset);
+            let (page, total, next_offset) =
+                codex_summary_rows_page(saved.values(), |_| true, None, offset);
             Ok(CodexAccountsResult {
                 accounts: page,
                 total,
@@ -572,26 +592,12 @@ pub fn manage_codex_accounts(
             } else {
                 (read_cockpit_codex_library(paths), 0, "cockpit")
             };
-            let mut rows: Vec<CodexAccountRow> = candidates
-                .iter()
-                .map(|l| CodexAccountRow {
-                    id: codex_account_selector(&l.account_id),
-                    label: masked_label(l),
-                    imported: saved.contains_key(&l.account_id),
-                    active: None,
-                    plan: l.plan.clone(),
-                    status: None,
-                    captured_at: None,
-                    windows: None,
-                    source: Some(src_tag.into()),
-                    account_today_tokens: None,
-                    account_today_date: None,
-                    account_today_source: None,
-                    account_lifetime_tokens: None,
-                })
-                .collect();
-            rows.sort_by(|a, b| a.id.cmp(&b.id));
-            let (page, total, next_offset) = paginate(&rows, offset);
+            let (page, total, next_offset) = codex_summary_rows_page(
+                candidates.iter(),
+                |l| saved.contains_key(&l.account_id),
+                Some(src_tag),
+                offset,
+            );
             Ok(CodexAccountsResult {
                 accounts: page,
                 total,
@@ -646,26 +652,8 @@ pub fn manage_codex_accounts(
                 vec
             };
             let (changed, saved) = save_codex_selection(paths, &[], &selected, is_sync)?;
-            let mut rows: Vec<CodexAccountRow> = saved
-                .values()
-                .map(|l| CodexAccountRow {
-                    id: codex_account_selector(&l.account_id),
-                    label: masked_label(l),
-                    imported: true,
-                    active: None,
-                    plan: l.plan.clone(),
-                    status: None,
-                    captured_at: None,
-                    windows: None,
-                    source: Some(if l.cockpit_linked { "cockpit" } else { "file" }.into()),
-                    account_today_tokens: None,
-                    account_today_date: None,
-                    account_today_source: None,
-                    account_lifetime_tokens: None,
-                })
-                .collect();
-            rows.sort_by(|a, b| a.id.cmp(&b.id));
-            let (page, total, next_offset) = paginate(&rows, offset);
+            let (page, total, next_offset) =
+                codex_summary_rows_page(saved.values(), |_| true, None, offset);
             Ok(CodexAccountsResult {
                 accounts: page,
                 total,
@@ -692,26 +680,8 @@ pub fn manage_codex_accounts(
                 .cloned()
                 .collect();
             let (changed, saved_after) = save_codex_selection(paths, &target_ids, &[], false)?;
-            let mut rows: Vec<CodexAccountRow> = saved_after
-                .values()
-                .map(|l| CodexAccountRow {
-                    id: codex_account_selector(&l.account_id),
-                    label: masked_label(l),
-                    imported: true,
-                    active: None,
-                    plan: l.plan.clone(),
-                    status: None,
-                    captured_at: None,
-                    windows: None,
-                    source: Some(if l.cockpit_linked { "cockpit" } else { "file" }.into()),
-                    account_today_tokens: None,
-                    account_today_date: None,
-                    account_today_source: None,
-                    account_lifetime_tokens: None,
-                })
-                .collect();
-            rows.sort_by(|a, b| a.id.cmp(&b.id));
-            let (page, total, next_offset) = paginate(&rows, offset);
+            let (page, total, next_offset) =
+                codex_summary_rows_page(saved_after.values(), |_| true, None, offset);
             Ok(CodexAccountsResult {
                 accounts: page,
                 total,
@@ -723,9 +693,10 @@ pub fn manage_codex_accounts(
         }
         "quota" => {
             let saved = read_imported_codex(paths)?;
-            let cache_val = fs::read_to_string(paths.quota_cache_path())
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            let cache_val =
+                super::read_file_to_string_bounded(&paths.quota_cache_path(), super::MAX_STORE_FILE_BYTES)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
             let reset_history = cache_val
                 .as_ref()
                 .and_then(|v| v.get("codexResetHistory"))
@@ -968,7 +939,9 @@ pub struct CockpitSavedAccounts {
 }
 
 pub fn load_cockpit_saved(paths: &AppPaths) -> Option<CockpitSavedAccounts> {
-    let raw = fs::read_to_string(paths.cockpit_accounts_path()).ok()?;
+    let raw =
+        super::read_file_to_string_bounded(&paths.cockpit_accounts_path(), super::MAX_STORE_FILE_BYTES)
+            .ok()?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -1216,19 +1189,23 @@ pub fn read_imported_provider_accounts(
     if !vault.exists() {
         return Ok(BTreeMap::new());
     }
-    let encrypted = fs::read(&vault).map_err(|e| AccountsError {
-        code: "store_unavailable",
-        message: e.to_string(),
-    })?;
+    let encrypted =
+        super::read_file_bytes_bounded(&vault, super::MAX_STORE_FILE_BYTES).map_err(|e| {
+            AccountsError {
+                code: "store_unavailable",
+                message: e.to_string(),
+            }
+        })?;
     let plaintext = dpapi_unprotect(&encrypted).map_err(|e| AccountsError {
         code: "store_unavailable",
         message: e.to_string(),
     })?;
-    let rows: Vec<ImportedProviderAccount> =
-        serde_json::from_slice(&plaintext).map_err(|e| AccountsError {
+    let rows: Vec<ImportedProviderAccount> = serde_json::from_slice(&plaintext).map_err(|_| {
+        AccountsError {
             code: "store_unavailable",
-            message: e.to_string(),
-        })?;
+            message: "Corrupted provider account vault.".into(),
+        }
+    })?;
     Ok(rows
         .into_iter()
         .map(|r| (r.account_id.clone(), r))
@@ -1287,24 +1264,50 @@ pub fn save_provider_account_selection(
     }
     for acc in added {
         if let Some(prev) = rows.get(&acc.account_id) {
-            if prev.email == acc.email
-                && prev.login == acc.login
-                && prev.plan == acc.plan
-                && prev.access_token == acc.access_token
-                && prev.refresh_token == acc.refresh_token
-                && prev.oauth_client_key == acc.oauth_client_key
-                && prev.token_endpoint == acc.token_endpoint
-                && prev.client_id == acc.client_id
-                && prev.subscription_active_until == acc.subscription_active_until
-            {
-                continue;
-            }
             let mut merged = acc.clone();
             if merged.verified_at.is_none() {
                 merged.verified_at = prev.verified_at;
             }
-            if merged.plan.is_none() {
+            if merged.plan.is_none()
+                || (acc.import_source == "cockpit"
+                    && prev.verified_at.is_some()
+                    && prev.plan.is_some())
+            {
                 merged.plan = prev.plan.clone();
+            }
+            if merged.subscription_active_until.is_none() {
+                merged.subscription_active_until = prev.subscription_active_until;
+            }
+            if prev.imported_at.is_some() {
+                merged.imported_at = prev.imported_at;
+            }
+            // Do not let an older Cockpit snapshot regress freshly rotated tokens already in the vault.
+            let prev_tokens_fresher = acc.import_source == "cockpit"
+                && (prev
+                    .expires_at
+                    .zip(acc.expires_at)
+                    .is_some_and(|(p_exp, a_exp)| p_exp > a_exp)
+                    || super::is_token_fresher(&prev.access_token, &acc.access_token));
+            if prev_tokens_fresher {
+                merged.access_token = prev.access_token.clone();
+                merged.refresh_token = prev.refresh_token.clone();
+                merged.token_type = prev.token_type.clone();
+                merged.expires_at = prev.expires_at;
+            }
+            let same_material = prev.email == merged.email
+                && prev.login == merged.login
+                && prev.plan == merged.plan
+                && prev.access_token == merged.access_token
+                && prev.refresh_token == merged.refresh_token
+                && prev.token_type == merged.token_type
+                && prev.expires_at == merged.expires_at
+                && prev.oauth_client_key == merged.oauth_client_key
+                && prev.token_endpoint == merged.token_endpoint
+                && prev.client_id == merged.client_id
+                && prev.subscription_active_until == merged.subscription_active_until
+                && prev.verified_at == merged.verified_at;
+            if same_material {
+                continue;
             }
             rows.insert(merged.account_id.clone(), merged);
             changed += 1;
@@ -1391,50 +1394,14 @@ pub fn mark_provider_account_verified(
     write_imported_provider_accounts(paths, &rows).is_ok()
 }
 
-fn read_cockpit_table_ids(cockpit_dir: &Path, sqlite_file: &str, json_file: &str, dir_name: &str) -> Vec<String> {
-    if let Some(rows) = crate::agy_db::query_readonly_text_rows(
-        &cockpit_dir.join(sqlite_file),
-        "SELECT account_id FROM summaries WHERE source = 0 ORDER BY position ASC",
-        1,
-    ) {
-        let ids: Vec<String> = rows
-            .into_iter()
-            .filter_map(|r| r.into_iter().next().flatten())
-            .map(|s| s.trim().to_string())
-            .filter(|id| is_safe_cockpit_account_id(id))
-            .collect();
-        if !ids.is_empty() {
-            return ids;
-        }
-    }
-    if let Ok(raw) = fs::read_to_string(cockpit_dir.join(json_file))
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && let Some(arr) = val.get("accounts").and_then(|v| v.as_array())
-    {
-        let ids: Vec<String> = arr
-            .iter()
-            .filter_map(|e| e.get("id").and_then(|v| v.as_str()))
-            .filter(|id| is_safe_cockpit_account_id(id))
+fn first_str(obj: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        obj.get(*k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(String::from)
-            .collect();
-        if !ids.is_empty() {
-            return ids;
-        }
-    }
-    let mut ids = Vec::new();
-    if let Ok(entries) = fs::read_dir(cockpit_dir.join(dir_name)) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) == Some("json")
-                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
-                && is_safe_cockpit_account_id(stem)
-            {
-                ids.push(stem.to_string());
-            }
-        }
-    }
-    ids.sort();
-    ids
+    })
 }
 
 fn parse_imported_provider_obj(
@@ -1454,312 +1421,120 @@ fn parse_imported_provider_obj(
         return None;
     }
     let canonical = canonical_vault_provider(provider)?;
-    match canonical {
+    let raw_id = first_str(obj, &["id"]);
+    let mut acc = ImportedProviderAccount {
+        provider: canonical.into(),
+        account_id: String::new(),
+        email: None,
+        login: None,
+        label: String::new(),
+        plan: None,
+        access_token: String::new(),
+        refresh_token: String::new(),
+        token_type: Some("Bearer".into()),
+        expires_at: None,
+        oauth_client_key: None,
+        token_endpoint: None,
+        client_id: None,
+        subscription_active_until: sub_until,
+        import_source: import_source.into(),
+        imported_at: Some(now),
+        verified_at: None,
+        updated_at: Some(now),
+    };
+    let seed: String = match canonical {
         "antigravity" => {
             let tok = obj.get("token").unwrap_or(obj);
-            let access_token = tok
-                .get("access_token")
-                .or_else(|| tok.get("accessToken"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
-            let refresh_token = tok
-                .get("refresh_token")
-                .or_else(|| tok.get("refreshToken"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            let email = obj
-                .get("email")
-                .or_else(|| tok.get("email"))
-                .or_else(|| obj.get("id_token_email"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let raw_id = obj
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let seed = email.as_deref().or(raw_id)?;
-            let plan = obj
+            acc.access_token = first_str(tok, &["access_token", "accessToken"])?;
+            acc.refresh_token = first_str(tok, &["refresh_token", "refreshToken"]).unwrap_or_default();
+            acc.email = first_str(obj, &["email"])
+                .or_else(|| first_str(tok, &["email"]))
+                .or_else(|| first_str(obj, &["id_token_email"]));
+            acc.plan = obj
                 .get("quota")
-                .and_then(|q| q.get("subscription_tier").or_else(|| q.get("tier_id")))
-                .or_else(|| obj.get("plan").or_else(|| obj.get("subscription_tier")))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let expires_at = parse_ts(
+                .and_then(|q| first_str(q, &["subscription_tier", "tier_id"]))
+                .or_else(|| first_str(obj, &["plan", "subscription_tier"]));
+            acc.expires_at = parse_ts(
                 tok.get("expiry_timestamp")
                     .or_else(|| tok.get("expiry"))
                     .or_else(|| tok.get("expires_at")),
             );
-            let oauth_client_key = tok
-                .get("oauth_client_key")
-                .or_else(|| obj.get("oauth_client_key"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
+            acc.oauth_client_key = first_str(tok, &["oauth_client_key"])
+                .or_else(|| first_str(obj, &["oauth_client_key"]))
                 .or_else(|| {
                     (obj.get("unified").and_then(|v| v.as_bool()) == Some(true))
                         .then(|| "antigravity_unified".to_string())
                 });
-            let label = email
+            acc.token_type = first_str(tok, &["token_type"]).or_else(|| Some("Bearer".into()));
+            acc.label = acc
+                .email
                 .as_deref()
                 .filter(|e| e.contains('@'))
                 .map(mask_email)
-                .or_else(|| {
-                    obj.get("name")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                })
+                .or_else(|| first_str(obj, &["name"]))
                 .unwrap_or_else(|| "Antigravity".into());
-            Some(ImportedProviderAccount {
-                provider: "antigravity".into(),
-                account_id: provider_account_selector("antigravity", seed),
-                email,
-                login: None,
-                label,
-                plan,
-                access_token,
-                refresh_token,
-                token_type: tok
-                    .get("token_type")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| Some("Bearer".into())),
-                expires_at,
-                oauth_client_key,
-                token_endpoint: None,
-                client_id: None,
-                subscription_active_until: sub_until,
-                import_source: import_source.into(),
-                imported_at: Some(now),
-                verified_at: None,
-                updated_at: Some(now),
-            })
+            acc.email.clone().or(raw_id)?
         }
         "copilot" => {
-            let access_token = obj
-                .get("github_access_token")
-                .or_else(|| obj.get("access_token"))
-                .or_else(|| obj.get("oauth_token"))
-                .or_else(|| obj.get("token"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
-            let login = obj
-                .get("github_login")
-                .or_else(|| obj.get("login"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let email = obj
-                .get("github_email")
-                .or_else(|| obj.get("email"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let raw_id = obj
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let seed = login.as_deref().or(email.as_deref()).or(raw_id)?;
-            let plan = obj
-                .get("copilot_plan")
-                .or_else(|| obj.get("plan"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let label = login
+            acc.access_token = first_str(obj, &["github_access_token", "access_token", "oauth_token", "token"])?;
+            acc.login = first_str(obj, &["github_login", "login"]);
+            acc.email = first_str(obj, &["github_email", "email"]);
+            acc.plan = first_str(obj, &["copilot_plan", "plan"]);
+            acc.token_type = Some("token".into());
+            acc.label = acc
+                .login
                 .as_deref()
                 .map(mask_handle)
-                .or_else(|| email.as_deref().map(mask_email))
+                .or_else(|| acc.email.as_deref().map(mask_email))
                 .unwrap_or_else(|| "Copilot".into());
-            Some(ImportedProviderAccount {
-                provider: "copilot".into(),
-                account_id: provider_account_selector("copilot", seed),
-                email,
-                login,
-                label,
-                plan,
-                access_token,
-                refresh_token: String::new(),
-                token_type: Some("token".into()),
-                expires_at: None,
-                oauth_client_key: None,
-                token_endpoint: None,
-                client_id: None,
-                subscription_active_until: sub_until,
-                import_source: import_source.into(),
-                imported_at: Some(now),
-                verified_at: None,
-                updated_at: Some(now),
-            })
+            acc.login.clone().or_else(|| acc.email.clone()).or(raw_id)?
         }
         "grok" => {
             let auth_raw = obj.get("auth_raw").unwrap_or(obj);
-            let access_token = obj
-                .get("access_token")
-                .or_else(|| obj.get("accessToken"))
-                .or_else(|| auth_raw.get("key"))
-                .or_else(|| auth_raw.get("access_token"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
-            let refresh_token = obj
-                .get("refresh_token")
-                .or_else(|| obj.get("refreshToken"))
-                .or_else(|| auth_raw.get("refresh_token"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            let email = obj
-                .get("email")
-                .or_else(|| auth_raw.get("email"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let raw_id = obj
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let seed = email.as_deref().or(raw_id)?;
-            let plan = obj
-                .get("plan")
-                .or_else(|| obj.get("plan_tier"))
-                .or_else(|| obj.get("user_raw").and_then(|u| u.get("subscriptionTier")))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let token_endpoint = obj
-                .get("token_endpoint")
-                .or_else(|| auth_raw.get("token_endpoint"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let client_id = obj
-                .get("oidc_client_id")
-                .or_else(|| auth_raw.get("oidc_client_id"))
-                .or_else(|| obj.get("client_id"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let expires_at = parse_ts(
+            acc.access_token = first_str(obj, &["access_token", "accessToken"])
+                .or_else(|| first_str(auth_raw, &["key", "access_token"]))?;
+            acc.refresh_token = first_str(obj, &["refresh_token", "refreshToken"])
+                .or_else(|| first_str(auth_raw, &["refresh_token"]))
+                .unwrap_or_default();
+            acc.email = first_str(obj, &["email"]).or_else(|| first_str(auth_raw, &["email"]));
+            acc.plan = first_str(obj, &["plan", "plan_tier"])
+                .or_else(|| obj.get("user_raw").and_then(|u| first_str(u, &["subscriptionTier"])));
+            acc.token_endpoint = first_str(obj, &["token_endpoint"])
+                .or_else(|| first_str(auth_raw, &["token_endpoint"]));
+            acc.client_id = first_str(obj, &["oidc_client_id"])
+                .or_else(|| first_str(auth_raw, &["oidc_client_id"]))
+                .or_else(|| first_str(obj, &["client_id"]));
+            acc.expires_at = parse_ts(
                 obj.get("expires_at")
                     .or_else(|| obj.get("expires_at_raw"))
                     .or_else(|| auth_raw.get("expires_at")),
             );
-            let label = email
+            acc.label = acc
+                .email
                 .as_deref()
                 .filter(|e| e.contains('@'))
                 .map(mask_email)
                 .unwrap_or_else(|| "Grok".into());
-            Some(ImportedProviderAccount {
-                provider: "grok".into(),
-                account_id: provider_account_selector("grok", seed),
-                email,
-                login: None,
-                label,
-                plan,
-                access_token,
-                refresh_token,
-                token_type: Some("Bearer".into()),
-                expires_at,
-                oauth_client_key: None,
-                token_endpoint,
-                client_id,
-                subscription_active_until: sub_until,
-                import_source: import_source.into(),
-                imported_at: Some(now),
-                verified_at: None,
-                updated_at: Some(now),
-            })
+            acc.email.clone().or(raw_id)?
         }
         "cursor" => {
-            let access_token = obj
-                .get("access_token")
-                .or_else(|| obj.get("accessToken"))
-                .or_else(|| obj.get("cursor_auth_token"))
-                .or_else(|| obj.get("token"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
-            let refresh_token = obj
-                .get("refresh_token")
-                .or_else(|| obj.get("refreshToken"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            let email = obj
-                .get("email")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let raw_id = obj
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let seed = email.as_deref().or(raw_id)?;
-            let plan = obj
-                .get("membershipType")
-                .or_else(|| obj.get("membership_type"))
-                .or_else(|| obj.get("plan"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let label = email
+            acc.access_token = first_str(obj, &["access_token", "accessToken", "cursor_auth_token", "token"])?;
+            acc.refresh_token = first_str(obj, &["refresh_token", "refreshToken"]).unwrap_or_default();
+            acc.email = first_str(obj, &["email"]);
+            acc.plan = first_str(obj, &["membershipType", "membership_type", "plan"]);
+            acc.expires_at = parse_ts(obj.get("expires_at").or_else(|| obj.get("expiresAt")));
+            acc.label = acc
+                .email
                 .as_deref()
                 .filter(|e| e.contains('@'))
                 .map(mask_email)
                 .unwrap_or_else(|| "Cursor".into());
-            Some(ImportedProviderAccount {
-                provider: "cursor".into(),
-                account_id: provider_account_selector("cursor", seed),
-                email,
-                login: None,
-                label,
-                plan,
-                access_token,
-                refresh_token,
-                token_type: Some("Bearer".into()),
-                expires_at: parse_ts(obj.get("expires_at").or_else(|| obj.get("expiresAt"))),
-                oauth_client_key: None,
-                token_endpoint: None,
-                client_id: None,
-                subscription_active_until: sub_until,
-                import_source: import_source.into(),
-                imported_at: Some(now),
-                verified_at: None,
-                updated_at: Some(now),
-            })
+            acc.email.clone().or(raw_id)?
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    acc.account_id = provider_account_selector(canonical, &seed);
+    Some(acc)
 }
 
 /// Read local Cockpit Tools encrypted account envelopes directly from disk (zero Cockpit CLI needed)
@@ -1787,11 +1562,12 @@ pub fn read_cockpit_provider_library(
         {
             continue;
         }
-        let ids = read_cockpit_table_ids(&paths.cockpit_dir, sqlite_f, json_f, dir_name);
+        let ids = read_cockpit_index_ids(&paths.cockpit_dir, sqlite_f, json_f, Some(dir_name));
         let accounts_dir = paths.cockpit_dir.join(dir_name);
         for id in ids {
             let file = accounts_dir.join(format!("{id}.json"));
-            let Ok(raw) = fs::read_to_string(&file) else {
+            let Ok(raw) = super::read_file_to_string_bounded(&file, super::MAX_SMALL_JSON_BYTES)
+            else {
                 continue;
             };
             let Ok(env) = serde_json::from_str::<Value>(&raw) else {
@@ -1826,10 +1602,11 @@ pub fn parse_provider_backup_files(
     let mut seen = HashSet::new();
     let mut skipped = 0usize;
     for f in files {
-        let raw = fs::read_to_string(f).map_err(|_| AccountsError {
-            code: "invalid_file",
-            message: format!("Cannot read import file: {f}"),
-        })?;
+        let raw = super::read_file_to_string_bounded(Path::new(f), super::MAX_STORE_FILE_BYTES)
+            .map_err(|_| AccountsError {
+                code: "invalid_file",
+                message: format!("Cannot read import file: {f}"),
+            })?;
         let val: Value = serde_json::from_str(&raw).map_err(|_| AccountsError {
             code: "invalid_file",
             message: format!("Invalid JSON in import file: {f}"),
@@ -1904,6 +1681,14 @@ fn provider_account_row(
     }
 }
 
+fn provider_rows_page(
+    mut rows: Vec<ProviderAccountRow>,
+    offset: usize,
+) -> (Vec<ProviderAccountRow>, usize, Option<usize>) {
+    rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
+    paginate(&rows, offset)
+}
+
 /// Unified handler for ZGSTokenBar's independent multi-provider DPAPI vault (`accounts` CLI & IPC).
 #[allow(clippy::too_many_arguments)]
 pub async fn manage_provider_accounts(
@@ -1934,13 +1719,12 @@ pub async fn manage_provider_accounts(
     match action {
         "list" => {
             let saved = read_imported_provider_accounts(paths)?;
-            let mut rows: Vec<ProviderAccountRow> = saved
+            let rows: Vec<ProviderAccountRow> = saved
                 .values()
                 .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
                 .map(|a| provider_account_row(a, true, None))
                 .collect();
-            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
-            let (page, total, next_offset) = paginate(&rows, offset);
+            let (page, total, next_offset) = provider_rows_page(rows, offset);
             Ok(ProviderAccountsResult {
                 accounts: page,
                 total,
@@ -1959,13 +1743,12 @@ pub async fn manage_provider_accounts(
             } else {
                 (read_cockpit_provider_library(paths, prov_filter), 0)
             };
-            let mut rows: Vec<ProviderAccountRow> = candidates
+            let rows: Vec<ProviderAccountRow> = candidates
                 .iter()
                 .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
                 .map(|a| provider_account_row(a, saved.contains_key(&a.account_id), None))
                 .collect();
-            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
-            let (page, total, next_offset) = paginate(&rows, offset);
+            let (page, total, next_offset) = provider_rows_page(rows, offset);
             Ok(ProviderAccountsResult {
                 accounts: page,
                 total,
@@ -2025,9 +1808,13 @@ pub async fn manage_provider_accounts(
             let mut verify_map: HashMap<String, super::QuotaCard> = HashMap::new();
             let mut verified = 0usize;
             let mut failed = 0usize;
-            if verify && !selected.is_empty() {
+            let refreshed_saved = if verify && !selected.is_empty() {
+                let verify_targets: Vec<ImportedProviderAccount> = selected
+                    .iter()
+                    .map(|a| saved.get(&a.account_id).cloned().unwrap_or_else(|| a.clone()))
+                    .collect();
                 let engine = super::QuotaEngine::new(paths.clone());
-                for (aid, card) in engine.verify_imported_accounts(&selected).await {
+                for (aid, card) in engine.verify_imported_accounts(&verify_targets).await {
                     if card.error.is_none() && !card.windows.is_empty() {
                         verified += 1;
                     } else {
@@ -2035,15 +1822,16 @@ pub async fn manage_provider_accounts(
                     }
                     verify_map.insert(aid, card);
                 }
-            }
-            let refreshed_saved = read_imported_provider_accounts(paths).unwrap_or(saved);
-            let mut rows: Vec<ProviderAccountRow> = refreshed_saved
+                read_imported_provider_accounts(paths).unwrap_or(saved)
+            } else {
+                saved
+            };
+            let rows: Vec<ProviderAccountRow> = refreshed_saved
                 .values()
                 .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
                 .map(|a| provider_account_row(a, true, verify_map.get(&a.account_id)))
                 .collect();
-            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
-            let (page, total, next_offset) = paginate(&rows, offset);
+            let (page, total, next_offset) = provider_rows_page(rows, offset);
             Ok(ProviderAccountsResult {
                 accounts: page,
                 total,
@@ -2060,7 +1848,10 @@ pub async fn manage_provider_accounts(
             let targets: Vec<ImportedProviderAccount> = if !ids.is_empty() {
                 let mut vec = Vec::new();
                 for sel in ids {
-                    let Some(found) = saved.get(sel) else {
+                    let Some(found) = saved
+                        .get(sel)
+                        .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
+                    else {
                         return Err(AccountsError {
                             code: "account_not_found",
                             message: format!("Account selector not found: {sel}"),
@@ -2079,7 +1870,7 @@ pub async fn manage_provider_accounts(
             let mut verify_map: HashMap<String, super::QuotaCard> = HashMap::new();
             let mut verified = 0usize;
             let mut failed = 0usize;
-            if !targets.is_empty() {
+            let refreshed_saved = if !targets.is_empty() {
                 let engine = super::QuotaEngine::new(paths.clone());
                 for (aid, card) in engine.verify_imported_accounts(&targets).await {
                     if card.error.is_none() && !card.windows.is_empty() {
@@ -2089,17 +1880,18 @@ pub async fn manage_provider_accounts(
                     }
                     verify_map.insert(aid, card);
                 }
-            }
-            let refreshed_saved = read_imported_provider_accounts(paths).unwrap_or(saved);
-            let mut rows: Vec<ProviderAccountRow> = targets
+                read_imported_provider_accounts(paths).unwrap_or(saved)
+            } else {
+                saved
+            };
+            let rows: Vec<ProviderAccountRow> = targets
                 .iter()
                 .map(|t| {
                     let cur = refreshed_saved.get(&t.account_id).unwrap_or(t);
                     provider_account_row(cur, true, verify_map.get(&t.account_id))
                 })
                 .collect();
-            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
-            let (page, total, next_offset) = paginate(&rows, offset);
+            let (page, total, next_offset) = provider_rows_page(rows, offset);
             Ok(ProviderAccountsResult {
                 accounts: page,
                 total,
@@ -2118,14 +1910,22 @@ pub async fn manage_provider_accounts(
                     message: "remove requires one or more --id selectors (not --all).".into(),
                 });
             }
-            let (changed, saved_after) = save_provider_account_selection(paths, ids, &[])?;
-            let mut rows: Vec<ProviderAccountRow> = saved_after
+            let scoped_ids: Vec<String> = if let Some(pf) = prov_filter {
+                let saved_before = read_imported_provider_accounts(paths)?;
+                ids.iter()
+                    .filter(|id| saved_before.get(*id).is_some_and(|a| a.provider == pf))
+                    .cloned()
+                    .collect()
+            } else {
+                ids.to_vec()
+            };
+            let (changed, saved_after) = save_provider_account_selection(paths, &scoped_ids, &[])?;
+            let rows: Vec<ProviderAccountRow> = saved_after
                 .values()
                 .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
                 .map(|a| provider_account_row(a, true, None))
                 .collect();
-            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
-            let (page, total, next_offset) = paginate(&rows, offset);
+            let (page, total, next_offset) = provider_rows_page(rows, offset);
             Ok(ProviderAccountsResult {
                 accounts: page,
                 total,
@@ -2157,15 +1957,24 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
     let now = Utc::now();
     let prev_saved = load_cockpit_saved(paths);
     let imported_candidates = read_cockpit_provider_library(paths, None);
-    let (vault_changed, _vault_after) =
+    let (vault_changed, vault_after) =
         save_provider_account_selection(paths, &[], &imported_candidates)?;
+    let merged_candidates: Vec<ImportedProviderAccount> = imported_candidates
+        .iter()
+        .map(|a| {
+            vault_after
+                .get(&a.account_id)
+                .cloned()
+                .unwrap_or_else(|| a.clone())
+        })
+        .collect();
 
     let mut verify_map: HashMap<String, super::QuotaCard> = HashMap::new();
     let mut verified_count = 0usize;
     let mut failed_count = 0usize;
-    if !paths.isolated_data_root && !imported_candidates.is_empty() {
+    if !paths.isolated_data_root && !merged_candidates.is_empty() {
         let engine = super::QuotaEngine::new(paths.clone());
-        for (aid, card) in engine.verify_imported_accounts(&imported_candidates).await {
+        for (aid, card) in engine.verify_imported_accounts(&merged_candidates).await {
             if card.error.is_none() && !card.windows.is_empty() {
                 verified_count += 1;
             } else {
@@ -2179,7 +1988,7 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
     for prov in VAULT_PROVIDERS {
         by_plat.insert(cockpit_platform_id_for(prov).to_string(), Vec::new());
     }
-    for acc in &imported_candidates {
+    for acc in &merged_candidates {
         let plat_id = cockpit_platform_id_for(&acc.provider).to_string();
         let card = verify_map.get(&acc.account_id);
         let (quota_status, sampled_at, windows, plan, sub_until) = if let Some(c) = card {
@@ -2467,6 +2276,7 @@ mod tests {
         assert_eq!(agy_u1.provider, "antigravity");
 
         // CAS token rotation succeeds on matching prev tokens and rejects stale prev tokens.
+        let newer_exp = DateTime::from_timestamp(1_900_000_000, 0).unwrap();
         assert!(save_provider_token_rotation(
             &paths,
             &agy_u1.account_id,
@@ -2474,7 +2284,7 @@ mod tests {
             "ref-agy-u1",
             "tok-agy-u1-rotated",
             Some("ref-agy-u1-rotated"),
-            None,
+            Some(newer_exp),
         ));
         assert!(!save_provider_token_rotation(
             &paths,
@@ -2491,24 +2301,75 @@ mod tests {
         assert_eq!(rotated.refresh_token, "ref-agy-u1-rotated");
 
         let ver_at = Utc::now();
+        let sub_until = ver_at + chrono::Duration::days(20);
         assert!(mark_provider_account_verified(
             &paths,
             &agy_u1.account_id,
             Some("ULTRA"),
-            None,
+            Some(sub_until),
             ver_at,
         ));
         let after_ver = read_imported_provider_accounts(&paths).unwrap();
         assert_eq!(after_ver.get(&agy_u1.account_id).unwrap().plan.as_deref(), Some("ULTRA"));
         assert_eq!(after_ver.get(&agy_u1.account_id).unwrap().verified_at, Some(ver_at));
+        assert_eq!(
+            after_ver.get(&agy_u1.account_id).unwrap().subscription_active_until,
+            Some(sub_until)
+        );
 
-        // Backward-compatible `sync_cockpit_accounts` runs cleanly with zero Cockpit CLI executable.
+        // Re-importing older Cockpit envelopes must preserve fresher rotated tokens & verified metadata!
         let sync_res = sync_cockpit_accounts(&paths).await.unwrap();
         assert_eq!(sync_res.get("importedToVault").and_then(|v| v.as_u64()), Some(5));
         assert!(paths.cockpit_accounts_path().exists());
+        let after_sync = read_imported_provider_accounts(&paths).unwrap();
+        let synced_u1 = after_sync.get(&agy_u1.account_id).unwrap();
+        assert_eq!(synced_u1.access_token, "tok-agy-u1-rotated", "older Cockpit snapshot must not overwrite newer rotated access token");
+        assert_eq!(synced_u1.refresh_token, "ref-agy-u1-rotated");
+        assert_eq!(synced_u1.plan.as_deref(), Some("ULTRA"), "older Cockpit snapshot must not downgrade verified plan");
+        assert_eq!(synced_u1.verified_at, Some(ver_at));
+        assert_eq!(synced_u1.subscription_active_until, Some(sub_until));
+        assert_eq!(
+            sync_res.get("vaultChanged").and_then(|v| v.as_u64()),
+            Some(0),
+            "re-importing unchanged/older Cockpit snapshots after rotation & verify must not rewrite vault"
+        );
+
+        // `--provider` filter must scope `remove` and `verify` cleanly.
+        let wrong_prov_rem = manage_provider_accounts(
+            &paths,
+            "remove",
+            Some("copilot"),
+            false,
+            &[],
+            std::slice::from_ref(&agy_u1.account_id),
+            false,
+            false,
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrong_prov_rem.changed, 0, "provider-scoped remove must not delete other providers");
+        assert!(
+            manage_provider_accounts(
+                &paths,
+                "verify",
+                Some("copilot"),
+                false,
+                &[],
+                std::slice::from_ref(&agy_u1.account_id),
+                false,
+                false,
+                0,
+                false,
+            )
+            .await
+            .is_err(),
+            "provider-scoped verify must reject IDs from other providers"
+        );
 
         // Remove all accounts deletes the vault file cleanly.
-        let all_ids: Vec<String> = after_ver.keys().cloned().collect();
+        let all_ids: Vec<String> = after_sync.keys().cloned().collect();
         let rem = manage_provider_accounts(&paths, "remove", None, false, &[], &all_ids, false, false, 0, false)
             .await
             .unwrap();

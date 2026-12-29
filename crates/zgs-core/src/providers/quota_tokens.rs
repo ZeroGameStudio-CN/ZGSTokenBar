@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -987,7 +986,7 @@ impl CodexQuotaTokenTracker {
         if !p.exists() {
             return Self::default();
         }
-        let Ok(raw) = fs::read_to_string(&p) else {
+        let Ok(raw) = super::read_file_to_string_bounded(&p, super::MAX_STORE_FILE_BYTES) else {
             return Self {
                 states: HashMap::new(),
                 write_protected: true,
@@ -1546,6 +1545,7 @@ pub fn calculate_capacity(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use crate::providers::QuotaWindow;
 
     fn sample_card(

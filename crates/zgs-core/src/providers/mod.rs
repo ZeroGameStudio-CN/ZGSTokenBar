@@ -204,6 +204,37 @@ fn resolve_env_proxy() -> (ParsedProxyConfig, Option<String>) {
 }
 
 const MAX_PROVIDER_JSON_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_SMALL_JSON_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_STORE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn read_file_bytes_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max_bytes
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_file_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 pub(crate) fn build_http_client_with_timeout(timeout: Duration) -> Client {
     let mut builder = Client::builder()
@@ -336,6 +367,25 @@ pub struct QuotaWindow {
 }
 
 impl QuotaWindow {
+    fn new(
+        label: impl Into<String>,
+        used_percent: Option<f64>,
+        resets_at: Option<DateTime<Utc>>,
+        duration_seconds: i64,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            used_percent,
+            resets_at,
+            duration_seconds,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        }
+    }
+
     pub fn remaining_percent(&self) -> Option<f64> {
         if self.unlimited {
             return Some(100.0);
@@ -438,6 +488,40 @@ pub struct QuotaCard {
 }
 
 impl QuotaCard {
+    fn new_base(
+        key: impl Into<String>,
+        provider: impl Into<String>,
+        label: impl Into<String>,
+        accent: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            key: key.into(),
+            provider: provider.into(),
+            label: label.into(),
+            badge: None,
+            accent: accent.into(),
+            active: false,
+            account_hint: None,
+            selector: None,
+            identity_hash: None,
+            source: source.into(),
+            windows: Vec::new(),
+            balance_text: None,
+            credits_balance: None,
+            subscription_active_until: None,
+            benefits: Default::default(),
+            reset_cards: None,
+            account_today_tokens: None,
+            account_today_date: None,
+            account_today_source: None,
+            account_lifetime_tokens: None,
+            captured_at: None,
+            attempted_at: None,
+            error: None,
+        }
+    }
+
     /// Returns per-account today tokens for the current LOCAL calendar date
     /// when sourced from local JSONL attribution (`local-jsonl`).
     pub fn account_today_tokens_for(&self, now: DateTime<Utc>) -> Option<i64> {
@@ -603,11 +687,24 @@ impl QuotaEngine {
     pub fn load_cached(&self) -> QuotaSnapshot {
         let now = Utc::now();
         let creds = collect_codex_credentials(&self.paths);
-        let mut cards = load_cached_cards_with_creds(&self.paths, &creds, now);
-        let vault_providers = vault_managed_providers(&self.paths);
-        let cockpit = accounts::load_cockpit_saved(&self.paths);
-        merge_cockpit_cards(&mut cards, cockpit.as_ref(), &vault_providers, now);
-        enrich_cards_with_history_and_pace(&self.paths, &mut cards, now);
+        let (mut cards, reset_history) = load_cached_cards_with_creds(&self.paths, &creds, now);
+        let vault_accounts: Vec<accounts::ImportedProviderAccount> =
+            accounts::read_imported_provider_accounts(&self.paths)
+                .map(|m| m.into_values().collect())
+                .unwrap_or_default();
+        reconcile_cached_cards_with_vault(&mut cards, &vault_accounts, now);
+        let vault_providers: HashSet<String> =
+            vault_accounts.iter().map(|a| a.provider.clone()).collect();
+        merge_or_strip_cockpit_cards(&self.paths, &mut cards, &vault_providers, now);
+        let rate_hist = QuotaRateHistory::load(&self.paths);
+        let token_tracker = CodexQuotaTokenTracker::load(&self.paths);
+        enrich_cards_with_map(
+            &mut cards,
+            &reset_history,
+            Some(&rate_hist),
+            Some(&token_tracker),
+            now,
+        );
         QuotaSnapshot {
             cards,
             captured_at: now,
@@ -645,13 +742,15 @@ impl QuotaEngine {
             HashSet<String>,
         ) = tokio::task::spawn_blocking(move || {
             let creds = collect_codex_credentials(&paths_pre);
-            let vault_map = accounts::read_imported_provider_accounts(&paths_pre).unwrap_or_default();
+            let vault_accounts: Vec<accounts::ImportedProviderAccount> =
+                accounts::read_imported_provider_accounts(&paths_pre)
+                    .map(|m| m.into_values().collect())
+                    .unwrap_or_default();
             let vault_provs: HashSet<String> =
-                vault_map.values().map(|a| a.provider.clone()).collect();
-            let mut cached_cards = load_cached_cards_with_creds(&paths_pre, &creds, now);
-            let cockpit = accounts::load_cockpit_saved(&paths_pre);
-            merge_cockpit_cards(&mut cached_cards, cockpit.as_ref(), &vault_provs, now);
-            enrich_cards_with_history_and_pace(&paths_pre, &mut cached_cards, now);
+                vault_accounts.iter().map(|a| a.provider.clone()).collect();
+            let (mut cached_cards, _) = load_cached_cards_with_creds(&paths_pre, &creds, now);
+            reconcile_cached_cards_with_vault(&mut cached_cards, &vault_accounts, now);
+            merge_or_strip_cockpit_cards(&paths_pre, &mut cached_cards, &vault_provs, now);
             let prev = cached_cards
                 .into_iter()
                 .map(|c| (c.key.clone(), c))
@@ -666,7 +765,7 @@ impl QuotaEngine {
             (
                 prev,
                 if need_codex { creds } else { Vec::new() },
-                vault_map.into_values().collect(),
+                vault_accounts,
                 active_agy,
             )
         })
@@ -851,8 +950,7 @@ impl QuotaEngine {
         let paths_bg = self.paths.clone();
         let codex_local_usage = settings.usage_sources()[0];
         let cards = tokio::task::spawn_blocking(move || {
-            let cockpit = accounts::load_cockpit_saved(&paths_bg);
-            merge_cockpit_cards(&mut cards, cockpit.as_ref(), &vault_providers, now);
+            merge_or_strip_cockpit_cards(&paths_bg, &mut cards, &vault_providers, now);
             // Stabilize transient >=10% upward glitches BEFORE recording rate history,
             // computing pace forecasts, or persisting quota-cache.json so glitches never
             // contradict UI pace or poison multi-day history.
@@ -978,7 +1076,7 @@ impl QuotaEngine {
         settings: &AppSettings,
         now: DateTime<Utc>,
     ) -> Option<QuotaCard> {
-        let raw = fs::read_to_string(cred_path).ok()?;
+        let raw = read_file_to_string_bounded(cred_path, MAX_SMALL_JSON_BYTES).ok()?;
         let val: Value = serde_json::from_str(&raw).ok()?;
         let oauth = val.get("claudeAiOauth").unwrap_or(&val);
         let mut token = oauth
@@ -1007,39 +1105,30 @@ impl QuotaEngine {
             .and_then(|v| v.as_str())
             .map(clean_claude_plan);
 
+        let make_claude_card = |plan: Option<String>, email: Option<String>, id_hash: Option<String>| {
+            let mut c = QuotaCard::new_base(card_key, "claude", "Claude", "#e29578", "oauth");
+            c.badge = plan;
+            c.active = is_primary;
+            c.account_hint = email;
+            c.identity_hash = id_hash;
+            c.attempted_at = Some(now);
+            c
+        };
+
         // Respect 429 Retry-After backoff window per account
-        if let Ok(map) = claude_backoff_map().lock() {
-            if let Some(&until) = map.get(card_key) {
-                if until > now {
-                    return Some(QuotaCard {
-                        key: card_key.into(),
-                        provider: "claude".into(),
-                        label: "Claude".into(),
-                        badge: plan,
-                        accent: "#e29578".into(),
-                        active: is_primary,
-                        account_hint: email,
-                        selector: None,
-                        identity_hash: id_hash,
-                        source: "oauth".into(),
-                        windows: Vec::new(),
-                        balance_text: None,
-                        credits_balance: None,
-                        subscription_active_until: None,
-                        benefits: Default::default(),
-                        reset_cards: None,
-                        account_today_tokens: None,
-                        account_today_date: None,
-                        account_today_source: None,
-                        account_lifetime_tokens: None,
-                        captured_at: None,
-                        attempted_at: Some(now),
-                        error: Some(format!(
-                            "HTTP 429 (backoff {}s)",
-                            (until - now).num_seconds().max(1)
-                        )),
-                    });
-                }
+        {
+            let map = claude_backoff_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&until) = map.get(card_key)
+                && until > now
+            {
+                let mut c = make_claude_card(plan, email, id_hash);
+                c.error = Some(format!(
+                    "HTTP 429 (backoff {}s)",
+                    (until - now).num_seconds().max(1)
+                ));
+                return Some(c);
             }
         }
 
@@ -1095,39 +1184,18 @@ impl QuotaEngine {
                 .and_then(|s| s.trim().parse::<i64>().ok())
                 .unwrap_or(120)
                 .clamp(30, 900);
-            if let Ok(mut map) = claude_backoff_map().lock() {
-                map.insert(
-                    card_key.into(),
-                    now + chrono::Duration::seconds(retry_secs),
-                );
-            }
+            let mut map = claude_backoff_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(
+                card_key.into(),
+                now + chrono::Duration::seconds(retry_secs),
+            );
         }
         if !resp.status().is_success() {
-            return Some(QuotaCard {
-                key: card_key.into(),
-                provider: "claude".into(),
-                label: "Claude".into(),
-                badge: plan,
-                accent: "#e29578".into(),
-                active: is_primary,
-                account_hint: email,
-                selector: None,
-                identity_hash: id_hash,
-                source: "oauth".into(),
-                windows: Vec::new(),
-                balance_text: None,
-                credits_balance: None,
-                subscription_active_until: None,
-                benefits: Default::default(),
-                reset_cards: None,
-                account_today_tokens: None,
-                account_today_date: None,
-                account_today_source: None,
-                account_lifetime_tokens: None,
-                captured_at: None,
-                attempted_at: Some(now),
-                error: Some(format!("HTTP {}", resp.status().as_u16())),
-            });
+            let mut c = make_claude_card(plan, email, id_hash);
+            c.error = Some(format!("HTTP {}", resp.status().as_u16()));
+            return Some(c);
         }
         let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
         let mut windows = Vec::new();
@@ -1138,17 +1206,7 @@ impl QuotaEngine {
                     .and_then(|v| v.as_f64())
                     .map(|x| x.clamp(0.0, 100.0));
                 if used.is_some() {
-                    wins.push(QuotaWindow {
-                        label: label.into(),
-                        used_percent: used,
-                        resets_at: parse_ts(obj.get("resets_at")),
-                        duration_seconds: dur,
-                        unlimited: false,
-                        previous_reset: None,
-                        pace_hint: None,
-                        pace: None,
-                        token_estimate: None,
-                    });
+                    wins.push(QuotaWindow::new(label, used, parse_ts(obj.get("resets_at")), dur));
                 }
             }
         };
@@ -1163,31 +1221,12 @@ impl QuotaEngine {
             7 * 86400,
         );
 
-        Some(QuotaCard {
-            key: card_key.into(),
-            provider: "claude".into(),
-            label: "Claude".into(),
-            badge: plan,
-            accent: "#e29578".into(),
-            active: is_primary,
-            account_hint: email,
-            selector: None,
-            identity_hash: id_hash,
-            source: "oauth".into(),
-            windows,
-            balance_text: None,
-            credits_balance: None,
-            subscription_active_until: subscription_until(&body),
-            benefits: QuotaBenefits::from_usage(&body),
-            reset_cards: None,
-            account_today_tokens: None,
-            account_today_date: None,
-            account_today_source: None,
-            account_lifetime_tokens: None,
-            captured_at: Some(now),
-            attempted_at: Some(now),
-            error: None,
-        })
+        let mut c = make_claude_card(plan, email, id_hash);
+        c.windows = windows;
+        c.subscription_active_until = subscription_until(&body);
+        c.benefits = QuotaBenefits::from_usage(&body);
+        c.captured_at = Some(now);
+        Some(c)
     }
 
     // ─────────────────────────── ANTIGRAVITY (LOCAL + VAULT) ───────────────────────────
@@ -1200,163 +1239,53 @@ impl QuotaEngine {
         force: bool,
         now: DateTime<Utc>,
     ) -> Vec<QuotaCard> {
-        const ACTIVE_COOLDOWN_SECS: i64 = 5 * 60;
-        const IDLE_COOLDOWN_SECS: i64 = 15 * 60;
-
-        let can_reuse = |key: &str, id_hash: Option<&str>| -> Option<QuotaCard> {
-            if force {
-                return None;
-            }
-            let prev = prev_cards.get(key)?;
-            if prev.error.is_some() || prev.windows.is_empty() {
-                return None;
-            }
-            let cap = prev.captured_at?;
-            let is_active = id_hash
-                .and_then(crate::paths::normalize_identity_hash)
-                .is_some_and(|h| active_agy_ids.contains(&h));
-            let ttl = if is_active {
-                ACTIVE_COOLDOWN_SECS
-            } else {
-                IDLE_COOLDOWN_SECS
-            };
-            ((now - cap).num_seconds() < ttl).then(|| prev.clone())
-        };
-
-        let mut out = Vec::new();
-        let mut seen_hashes: HashSet<String> = HashSet::new();
-
         let local_email = if self.paths.isolated_data_root {
             None
         } else {
             crate::activity::antigravity_signed_in_account(&self.paths)
         };
-        let local_hash_full = hash_usage_identity(local_email.as_deref());
-        let recent_local_miss = !force
-            && !self.paths.isolated_data_root
-            && agy_local_miss_at()
-                .lock()
-                .ok()
-                .and_then(|g| *g)
-                .is_some_and(|t| (now - t).num_seconds() < IDLE_COOLDOWN_SECS);
-        let local_card = if let Some(reused) =
-            can_reuse("antigravity.local", local_hash_full.as_deref())
-        {
-            Some(reused)
-        } else if recent_local_miss {
+        let miss_at = if self.paths.isolated_data_root {
             None
         } else {
-            let fetched = self.fetch_antigravity_local(now).await;
-            if !self.paths.isolated_data_root
-                && let Ok(mut g) = agy_local_miss_at().lock()
-            {
-                *g = if fetched.is_none() { Some(now) } else { None };
-            }
-            fetched
+            *agy_local_miss_at().lock().unwrap_or_else(|e| e.into_inner())
         };
-        if let Some(mut card) = local_card {
-            if let Some(norm_h) = card
-                .identity_hash
-                .as_deref()
-                .and_then(crate::paths::normalize_identity_hash)
-            {
-                if let Some(vault_match) = vault_accounts.iter().find(|a| {
-                    a.identity_hash()
-                        .as_deref()
-                        .and_then(crate::paths::normalize_identity_hash)
-                        .as_deref()
-                        == Some(norm_h.as_str())
-                }) {
-                    if card.badge.is_none() && vault_match.plan.is_some() {
-                        card.badge = vault_match.plan.clone();
-                    }
-                    if card.account_hint.is_none() {
-                        card.account_hint = Some(vault_match.masked_label());
-                    }
-                    if card.subscription_active_until.is_none()
-                        && vault_match
-                            .subscription_active_until
-                            .is_some_and(|t| t > now)
-                    {
-                        card.subscription_active_until = vault_match.subscription_active_until;
-                    }
-                }
-                seen_hashes.insert(norm_h);
-            }
-            out.push(card);
+        let paths_for_vault = self.paths.clone();
+        let (cards, next_miss) = fetch_antigravity_accounts_with(
+            vault_accounts,
+            prev_cards,
+            active_agy_ids,
+            local_email.as_deref(),
+            miss_at,
+            self.paths.isolated_data_root,
+            force,
+            now,
+            || self.fetch_antigravity_local(now),
+            move |acc| {
+                let paths_c = paths_for_vault.clone();
+                async move { fetch_single_imported_antigravity(&paths_c, &acc, now).await }
+            },
+        )
+        .await;
+        if !self.paths.isolated_data_root
+            && let Some(updated_miss) = next_miss
+        {
+            *agy_local_miss_at().lock().unwrap_or_else(|e| e.into_inner()) = updated_miss;
         }
-
-        if vault_accounts.is_empty() {
-            return out;
-        }
-
-        let mut to_fetch = Vec::new();
-        for acc in vault_accounts {
-            let norm_h = acc
-                .identity_hash()
-                .as_deref()
-                .and_then(crate::paths::normalize_identity_hash);
-            if let Some(ref h) = norm_h
-                && !seen_hashes.insert(h.clone())
-            {
-                continue;
-            }
-            if let Some(reused) = can_reuse(&acc.account_id, acc.identity_hash().as_deref()) {
-                out.push(reused);
-            } else {
-                to_fetch.push(acc.clone());
-            }
-        }
-
-        let sem = Arc::new(tokio::sync::Semaphore::new(3));
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, acc) in to_fetch.into_iter().enumerate() {
-            let sem_c = sem.clone();
-            let paths_c = self.paths.clone();
-            set.spawn(async move {
-                let _permit = sem_c.acquire().await.ok();
-                let card = fetch_single_imported_antigravity(&paths_c, &acc, now).await;
-                (idx, card)
-            });
-        }
-        let mut fetched: Vec<(usize, QuotaCard)> = Vec::new();
-        while let Some(Ok((idx, card))) = set.join_next().await {
-            fetched.push((idx, card));
-        }
-        fetched.sort_by_key(|(idx, _)| *idx);
-        for (_, card) in fetched {
-            out.push(card);
-        }
-        out
+        cards
     }
 
     async fn fetch_antigravity_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
         let exe = find_agy_executable()?;
         let mut cmd = tokio::process::Command::new(exe);
         crate::env_hygiene::configure_agy_cli_command(&mut cmd);
-        let output = tokio::time::timeout(
-            Duration::from_secs(20),
-            cmd
-                .args(["usage", "--json"])
-                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .output(),
-        )
-        .await
-        .ok()?
-        .ok()?;
+        cmd.args(["usage", "--json"])
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        let output = run_command_output_bounded(&mut cmd, Duration::from_secs(20)).await?;
         if !output.status.success() {
             return None;
         }
         let stdout_str = String::from_utf8_lossy(&output.stdout);
-        let val_opt: Option<Value> = serde_json::from_str(&stdout_str).ok().or_else(|| {
-            // Handle leading/trailing CLI status lines around JSON payload
-            let start = stdout_str.find('{')?;
-            let end = stdout_str.rfind('}')?;
-            serde_json::from_str(&stdout_str[start..=end]).ok()
-        });
+        let val_opt = parse_agy_cli_json(&stdout_str);
         let (windows, mut raw_email, badge) = match &val_opt {
             Some(val) => {
                 let wins = parse_agy_usage_windows_at(val, now);
@@ -1372,32 +1301,29 @@ impl QuotaEngine {
         if raw_email.as_deref().is_none_or(|e| !e.contains('@')) && !self.paths.isolated_data_root {
             raw_email = crate::activity::antigravity_signed_in_account(&self.paths);
         }
-        Some(QuotaCard {
-            key: "antigravity.local".into(),
-            provider: "antigravity".into(),
-            label: "Antigravity".into(),
-            badge,
-            accent: "#739df5".into(),
-            active: true,
-            account_hint: raw_email.as_deref().map(mask_email),
-            selector: None,
-            identity_hash: hash_usage_identity(raw_email.as_deref()),
-            source: "agy-cli".into(),
-            windows,
-            balance_text: None,
-            credits_balance: None,
-            subscription_active_until: val_opt.as_ref().and_then(|v| subscription_until(v)
-                .or_else(|| v.pointer("/command/data").and_then(subscription_until))),
-            benefits: val_opt.as_ref().map(|v|QuotaBenefits::from_usage(v.pointer("/command/data").unwrap_or(v))).unwrap_or_default(),
-            reset_cards: None,
-            account_today_tokens: None,
-            account_today_date: None,
-            account_today_source: None,
-            account_lifetime_tokens: None,
-            captured_at: Some(now),
-            attempted_at: Some(now),
-            error: None,
-        })
+        let mut c = QuotaCard::new_base(
+            "antigravity.local",
+            "antigravity",
+            "Antigravity",
+            "#739df5",
+            "agy-cli",
+        );
+        c.badge = badge;
+        c.active = true;
+        c.account_hint = raw_email.as_deref().map(mask_email);
+        c.identity_hash = hash_usage_identity(raw_email.as_deref());
+        c.windows = windows;
+        c.subscription_active_until = val_opt.as_ref().and_then(|v| {
+            subscription_until(v)
+                .or_else(|| v.pointer("/command/data").and_then(subscription_until))
+        });
+        c.benefits = val_opt
+            .as_ref()
+            .map(|v| QuotaBenefits::from_usage(v.pointer("/command/data").unwrap_or(v)))
+            .unwrap_or_default();
+        c.captured_at = Some(now);
+        c.attempted_at = Some(now);
+        Some(c)
     }
 
     // ─────────────────────────── GROK (LOCAL + VAULT) ───────────────────────────
@@ -1407,48 +1333,15 @@ impl QuotaEngine {
         vault_accounts: &[accounts::ImportedProviderAccount],
         now: DateTime<Utc>,
     ) -> Vec<QuotaCard> {
-        let mut out = Vec::new();
-        let mut seen_hashes: HashSet<String> = HashSet::new();
-        if let Some(card) = self.fetch_grok(now).await {
-            if let Some(h) = card
-                .identity_hash
-                .as_deref()
-                .and_then(crate::paths::normalize_identity_hash)
-            {
-                seen_hashes.insert(h);
-            }
-            out.push(card);
-        }
-        if vault_accounts.is_empty() {
-            return out;
-        }
-        let sem = Arc::new(tokio::sync::Semaphore::new(3));
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, acc) in vault_accounts.iter().cloned().enumerate() {
-            if let Some(h) = acc
-                .identity_hash()
-                .as_deref()
-                .and_then(crate::paths::normalize_identity_hash)
-                && !seen_hashes.insert(h)
-            {
-                continue;
-            }
-            let sem_c = sem.clone();
-            let client_c = self.client.clone();
-            let paths_c = self.paths.clone();
-            set.spawn(async move {
-                let _permit = sem_c.acquire().await.ok();
-                let card = fetch_single_imported_grok(&client_c, &paths_c, &acc, now).await;
-                (idx, card)
-            });
-        }
-        let mut fetched = Vec::new();
-        while let Some(Ok((idx, card))) = set.join_next().await {
-            fetched.push((idx, card));
-        }
-        fetched.sort_by_key(|(idx, _)| *idx);
-        out.extend(fetched.into_iter().map(|(_, c)| c));
-        out
+        let local = self.fetch_grok(now).await;
+        let client_c = self.client.clone();
+        let paths_c = self.paths.clone();
+        fetch_local_and_vault_accounts(local, vault_accounts, now, move |acc| {
+            let client = client_c.clone();
+            let paths = paths_c.clone();
+            async move { fetch_single_imported_grok(&client, &paths, &acc, now).await }
+        })
+        .await
     }
 
     async fn fetch_grok(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
@@ -1502,30 +1395,20 @@ impl QuotaEngine {
 
         // CLI fallback: `~/.grok/bin/grok.exe usage --json` or `grok.exe` on PATH
         if let Some(exe) = find_grok_executable(&self.paths.grok_dir) {
-            if let Ok(Ok(output)) = tokio::time::timeout(
-                Duration::from_secs(15),
-                tokio::process::Command::new(exe)
-                    .args(["usage", "--json"])
-                    .stdin(std::process::Stdio::null())
-                    .kill_on_drop(true)
-                    .creation_flags(0x0800_0000)
-                    .output(),
-            )
-            .await
+            let mut cmd = tokio::process::Command::new(exe);
+            cmd.args(["usage", "--json"]);
+            if let Some(output) = run_command_output_bounded(&mut cmd, Duration::from_secs(15)).await
+                && output.status.success()
+                && let Ok(body) = serde_json::from_slice::<Value>(&output.stdout)
+                && let Some(mut card) = parse_grok_billing_card(
+                    &body,
+                    local_selector.clone(),
+                    plan_badge.clone(),
+                    now,
+                )
             {
-                if output.status.success() {
-                    if let Ok(body) = serde_json::from_slice::<Value>(&output.stdout) {
-                        if let Some(mut card) = parse_grok_billing_card(
-                            &body,
-                            local_selector.clone(),
-                            plan_badge.clone(),
-                            now,
-                        ) {
-                            card.source = "grok-cli".into();
-                            return Some(card);
-                        }
-                    }
-                }
+                card.source = "grok-cli".into();
+                return Some(card);
             }
         }
         None
@@ -1538,47 +1421,13 @@ impl QuotaEngine {
         vault_accounts: &[accounts::ImportedProviderAccount],
         now: DateTime<Utc>,
     ) -> Vec<QuotaCard> {
-        let mut out = Vec::new();
-        let mut seen_hashes: HashSet<String> = HashSet::new();
-        if let Some(card) = self.fetch_copilot_local(now).await {
-            if let Some(h) = card
-                .identity_hash
-                .as_deref()
-                .and_then(crate::paths::normalize_identity_hash)
-            {
-                seen_hashes.insert(h);
-            }
-            out.push(card);
-        }
-        if vault_accounts.is_empty() {
-            return out;
-        }
-        let sem = Arc::new(tokio::sync::Semaphore::new(3));
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, acc) in vault_accounts.iter().cloned().enumerate() {
-            if let Some(h) = acc
-                .identity_hash()
-                .as_deref()
-                .and_then(crate::paths::normalize_identity_hash)
-                && !seen_hashes.insert(h)
-            {
-                continue;
-            }
-            let sem_c = sem.clone();
-            let client_c = self.client.clone();
-            set.spawn(async move {
-                let _permit = sem_c.acquire().await.ok();
-                let card = fetch_single_imported_copilot(&client_c, &acc, now).await;
-                (idx, card)
-            });
-        }
-        let mut fetched = Vec::new();
-        while let Some(Ok((idx, card))) = set.join_next().await {
-            fetched.push((idx, card));
-        }
-        fetched.sort_by_key(|(idx, _)| *idx);
-        out.extend(fetched.into_iter().map(|(_, c)| c));
-        out
+        let local = self.fetch_copilot_local(now).await;
+        let client_c = self.client.clone();
+        fetch_local_and_vault_accounts(local, vault_accounts, now, move |acc| {
+            let client = client_c.clone();
+            async move { fetch_single_imported_copilot(&client, &acc, now).await }
+        })
+        .await
     }
 
     async fn fetch_copilot_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
@@ -1595,52 +1444,18 @@ impl QuotaEngine {
         vault_accounts: &[accounts::ImportedProviderAccount],
         now: DateTime<Utc>,
     ) -> Vec<QuotaCard> {
-        let mut out = Vec::new();
-        let mut seen_hashes: HashSet<String> = HashSet::new();
-        if let Some(card) = self.fetch_cursor_local(now).await {
-            if let Some(h) = card
-                .identity_hash
-                .as_deref()
-                .and_then(crate::paths::normalize_identity_hash)
-            {
-                seen_hashes.insert(h);
-            }
-            out.push(card);
-        }
-        if vault_accounts.is_empty() {
-            return out;
-        }
-        let sem = Arc::new(tokio::sync::Semaphore::new(3));
-        let mut set = tokio::task::JoinSet::new();
-        for (idx, acc) in vault_accounts.iter().cloned().enumerate() {
-            if let Some(h) = acc
-                .identity_hash()
-                .as_deref()
-                .and_then(crate::paths::normalize_identity_hash)
-                && !seen_hashes.insert(h)
-            {
-                continue;
-            }
-            let sem_c = sem.clone();
-            let client_c = self.client.clone();
-            set.spawn(async move {
-                let _permit = sem_c.acquire().await.ok();
-                let card = fetch_single_imported_cursor(&client_c, &acc, now).await;
-                (idx, card)
-            });
-        }
-        let mut fetched = Vec::new();
-        while let Some(Ok((idx, card))) = set.join_next().await {
-            fetched.push((idx, card));
-        }
-        fetched.sort_by_key(|(idx, _)| *idx);
-        out.extend(fetched.into_iter().map(|(_, c)| c));
-        out
+        let local = self.fetch_cursor_local(now).await;
+        let client_c = self.client.clone();
+        fetch_local_and_vault_accounts(local, vault_accounts, now, move |acc| {
+            let client = client_c.clone();
+            async move { fetch_single_imported_cursor(&client, &acc, now).await }
+        })
+        .await
     }
 
     async fn fetch_cursor_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
         let auth_p = user_home().join(".cursor").join("auth.json");
-        let raw = fs::read_to_string(auth_p).ok()?;
+        let raw = read_file_to_string_bounded(&auth_p, MAX_SMALL_JSON_BYTES).ok()?;
         let val: Value = serde_json::from_str(&raw).ok()?;
         let token = find_string_recursive(&val, &["accessToken", "access_token", "token"])?;
         let email = find_string_recursive(&val, &["email"]);
@@ -1727,17 +1542,12 @@ impl QuotaEngine {
                     .and_then(|v| v.as_f64())
                     .map(|x| x.clamp(0.0, 100.0));
                 if used.is_some() {
-                    windows.push(QuotaWindow {
-                        label: lbl.into(),
-                        used_percent: used,
-                        resets_at: parse_ts(w.get("resetsAt").or_else(|| w.get("resetAt"))),
-                        duration_seconds: dur,
-                        unlimited: false,
-                        previous_reset: None,
-                        pace_hint: None,
-                        pace: None,
-                        token_estimate: None,
-                    });
+                    windows.push(QuotaWindow::new(
+                        lbl,
+                        used,
+                        parse_ts(w.get("resetsAt").or_else(|| w.get("resetAt"))),
+                        dur,
+                    ));
                 }
             }
         }
@@ -1748,31 +1558,14 @@ impl QuotaEngine {
         if windows.is_empty() && bal.is_none() {
             return None;
         }
-        Some(QuotaCard {
-            key: "opencode.account".into(),
-            provider: "opencode".into(),
-            label: "OpenCode".into(),
-            badge: Some("Zen".into()),
-            accent: "#818cf8".into(),
-            active: true,
-            account_hint: None,
-            selector: None,
-            identity_hash: None,
-            source: "api".into(),
-            windows,
-            balance_text: bal,
-            credits_balance: None,
-            subscription_active_until: None,
-            benefits: Default::default(),
-            reset_cards: None,
-            account_today_tokens: None,
-            account_today_date: None,
-            account_today_source: None,
-            account_lifetime_tokens: None,
-            captured_at: Some(now),
-            attempted_at: Some(now),
-            error: None,
-        })
+        let mut c = QuotaCard::new_base("opencode.account", "opencode", "OpenCode", "#818cf8", "api");
+        c.badge = Some("Zen".into());
+        c.active = true;
+        c.windows = windows;
+        c.balance_text = bal;
+        c.captured_at = Some(now);
+        c.attempted_at = Some(now);
+        Some(c)
     }
 
     // ─────────────────────────── XAI PREPAID BALANCE ───────────────────────────
@@ -1802,31 +1595,15 @@ impl QuotaEngine {
         } else {
             cents.max(0.0)
         };
-        Some(QuotaCard {
-            key: "xai.balance".into(),
-            provider: "xai".into(),
-            label: "xAI".into(),
-            badge: Some("API".into()),
-            accent: "#cbd5e1".into(),
-            active: true,
-            account_hint: Some(format!("Team {}", team_id.chars().take(8).collect::<String>())),
-            selector: None,
-            identity_hash: None,
-            source: "api".into(),
-            windows: Vec::new(),
-            balance_text: Some(format!("${usd:.2}")),
-            credits_balance: Some(usd),
-            subscription_active_until: None,
-            benefits: Default::default(),
-            reset_cards: None,
-            account_today_tokens: None,
-            account_today_date: None,
-            account_today_source: None,
-            account_lifetime_tokens: None,
-            captured_at: Some(now),
-            attempted_at: Some(now),
-            error: None,
-        })
+        let mut c = QuotaCard::new_base("xai.balance", "xai", "xAI", "#cbd5e1", "api");
+        c.badge = Some("API".into());
+        c.active = true;
+        c.account_hint = Some(format!("Team {}", team_id.chars().take(8).collect::<String>()));
+        c.balance_text = Some(format!("${usd:.2}"));
+        c.credits_balance = Some(usd);
+        c.captured_at = Some(now);
+        c.attempted_at = Some(now);
+        Some(c)
     }
 
     // ─────────────────────────── OPENROUTER CREDITS ───────────────────────────
@@ -1849,31 +1626,15 @@ impl QuotaEngine {
         let total = data.get("total_credits").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let used = data.get("total_usage").and_then(|v| v.as_f64()).unwrap_or(0.0);
         let rem = (total - used).max(0.0);
-        Some(QuotaCard {
-            key: "openrouter.balance".into(),
-            provider: "openrouter".into(),
-            label: "OpenRouter".into(),
-            badge: Some("Credits".into()),
-            accent: "#c084fc".into(),
-            active: true,
-            account_hint: Some(format!("Used ${used:.2} / ${total:.2}")),
-            selector: None,
-            identity_hash: None,
-            source: "api".into(),
-            windows: Vec::new(),
-            balance_text: Some(format!("${rem:.2}")),
-            credits_balance: Some(rem),
-            subscription_active_until: None,
-            benefits: Default::default(),
-            reset_cards: None,
-            account_today_tokens: None,
-            account_today_date: None,
-            account_today_source: None,
-            account_lifetime_tokens: None,
-            captured_at: Some(now),
-            attempted_at: Some(now),
-            error: None,
-        })
+        let mut c = QuotaCard::new_base("openrouter.balance", "openrouter", "OpenRouter", "#c084fc", "api");
+        c.badge = Some("Credits".into());
+        c.active = true;
+        c.account_hint = Some(format!("Used ${used:.2} / ${total:.2}"));
+        c.balance_text = Some(format!("${rem:.2}"));
+        c.credits_balance = Some(rem);
+        c.captured_at = Some(now);
+        c.attempted_at = Some(now);
+        Some(c)
     }
 
     // ─────────────────────────── DEEPSEEK (~/.dsh Harness + CNY priority + Cache) ───────────────────────────
@@ -1947,7 +1708,7 @@ impl QuotaEngine {
             Some(ok) => ok,
             None => {
                 // Credential-fingerprinted fallback cache on transient offline failure
-                let cached = fs::read_to_string(&cache_path)
+                let cached = read_file_to_string_bounded(&cache_path, MAX_SMALL_JSON_BYTES)
                     .ok()
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                     .filter(|v| v.get("fingerprint").and_then(|x| x.as_str()) == Some(fp.as_str()))?;
@@ -1958,32 +1719,319 @@ impl QuotaEngine {
             }
         };
 
-        Some(QuotaCard {
-            key: "deepseek.balance".into(),
-            provider: "deepseek".into(),
-            label: "DeepSeek".into(),
-            badge: Some("API".into()),
-            accent: "#60a5fa".into(),
-            active: true,
-            account_hint: hint,
-            selector: None,
-            identity_hash: None,
-            source: if err.is_some() { "cache" } else { "api" }.into(),
-            windows: Vec::new(),
-            balance_text: Some(bal_txt),
-            credits_balance: None,
-            subscription_active_until: None,
-            benefits: Default::default(),
-            reset_cards: None,
-            account_today_tokens: None,
-            account_today_date: None,
-            account_today_source: None,
-            account_lifetime_tokens: None,
-            captured_at: Some(cap_at),
-            attempted_at: Some(now),
-            error: err,
-        })
+        let mut c = QuotaCard::new_base(
+            "deepseek.balance",
+            "deepseek",
+            "DeepSeek",
+            "#60a5fa",
+            if err.is_some() { "cache" } else { "api" },
+        );
+        c.badge = Some("API".into());
+        c.active = true;
+        c.account_hint = hint;
+        c.balance_text = Some(bal_txt);
+        c.captured_at = Some(cap_at);
+        c.attempted_at = Some(now);
+        c.error = err;
+        Some(c)
     }
+}
+
+fn reconcile_local_card_with_vault(
+    card: &mut QuotaCard,
+    vault_accounts: &[accounts::ImportedProviderAccount],
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let norm_h = card
+        .identity_hash
+        .as_deref()
+        .and_then(crate::paths::normalize_identity_hash)?;
+    if let Some(vault_match) = vault_accounts.iter().find(|a| {
+        a.provider == card.provider
+            && a.identity_hash()
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash)
+                .as_deref()
+                == Some(norm_h.as_str())
+    }) {
+        // Keep card key & selector pinned to the deterministic vault `account_id`
+        // (`<provider>.<hash>`) so transient local CLI/auth failures never flip card keys
+        // between `<provider>.local` and `<provider>.<hash>`.
+        card.key = vault_match.account_id.clone();
+        card.selector = Some(vault_match.account_id.clone());
+        if card.badge.is_none() && vault_match.plan.is_some() {
+            card.badge = vault_match.plan.clone();
+        }
+        if card.account_hint.is_none() {
+            card.account_hint = Some(vault_match.masked_label());
+        }
+        if card.subscription_active_until.is_none()
+            && vault_match
+                .subscription_active_until
+                .is_some_and(|t| t > now)
+        {
+            card.subscription_active_until = vault_match.subscription_active_until;
+        }
+    }
+    Some(norm_h)
+}
+
+fn reconcile_cached_cards_with_vault(
+    cards: &mut Vec<QuotaCard>,
+    vault_accounts: &[accounts::ImportedProviderAccount],
+    now: DateTime<Utc>,
+) {
+    if vault_accounts.is_empty() {
+        return;
+    }
+    let mut out: Vec<QuotaCard> = Vec::with_capacity(cards.len());
+    for mut card in std::mem::take(cards) {
+        if card.key.ends_with(".local") {
+            let _ = reconcile_local_card_with_vault(&mut card, vault_accounts, now);
+        }
+        if let Some(existing) = out.iter_mut().find(|c| c.key == card.key) {
+            let replace = (existing.windows.is_empty() && !card.windows.is_empty())
+                || (card.captured_at > existing.captured_at
+                    && (!card.windows.is_empty() || existing.windows.is_empty()));
+            if replace {
+                *existing = card;
+            }
+        } else {
+            out.push(card);
+        }
+    }
+    *cards = out;
+}
+
+fn merge_or_strip_cockpit_cards(
+    paths: &AppPaths,
+    cards: &mut Vec<QuotaCard>,
+    vault_providers: &HashSet<String>,
+    now: DateTime<Utc>,
+) {
+    let all_vault_managed = accounts::VAULT_PROVIDERS
+        .iter()
+        .all(|p| vault_providers.contains(*p));
+    if all_vault_managed {
+        cards.retain(|c| c.source != "cockpit-cache");
+        return;
+    }
+    let cockpit = accounts::load_cockpit_saved(paths);
+    merge_cockpit_cards(cards, cockpit.as_ref(), vault_providers, now);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_antigravity_accounts_with<FLocal, FutLocal, FVault, FutVault>(
+    vault_accounts: &[accounts::ImportedProviderAccount],
+    prev_cards: &HashMap<String, QuotaCard>,
+    active_agy_ids: &HashSet<String>,
+    local_email: Option<&str>,
+    local_miss_at: Option<DateTime<Utc>>,
+    isolated_data_root: bool,
+    force: bool,
+    now: DateTime<Utc>,
+    fetch_local: FLocal,
+    fetch_vault: FVault,
+) -> (Vec<QuotaCard>, Option<Option<DateTime<Utc>>>)
+where
+    FLocal: FnOnce() -> FutLocal,
+    FutLocal: std::future::Future<Output = Option<QuotaCard>>,
+    FVault: Fn(accounts::ImportedProviderAccount) -> FutVault + Send + Sync + 'static,
+    FutVault: std::future::Future<Output = QuotaCard> + Send + 'static,
+{
+    const ACTIVE_COOLDOWN_SECS: i64 = 5 * 60;
+    const IDLE_COOLDOWN_SECS: i64 = 15 * 60;
+
+    let can_reuse = |key: &str, expected_hash: Option<&str>| -> Option<QuotaCard> {
+        if force {
+            return None;
+        }
+        let prev = prev_cards.get(key)?;
+        if prev.error.is_some() || prev.windows.is_empty() {
+            return None;
+        }
+        if let (Some(exp_h), Some(prev_h)) = (
+            expected_hash.and_then(crate::paths::normalize_identity_hash),
+            prev.identity_hash
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash),
+        ) && exp_h != prev_h
+        {
+            return None;
+        }
+        let cap = prev.captured_at?;
+        let is_active = expected_hash
+            .or(prev.identity_hash.as_deref())
+            .and_then(crate::paths::normalize_identity_hash)
+            .is_some_and(|h| active_agy_ids.contains(&h));
+        let ttl = if is_active {
+            ACTIVE_COOLDOWN_SECS
+        } else {
+            IDLE_COOLDOWN_SECS
+        };
+        ((now - cap).num_seconds() < ttl).then(|| prev.clone())
+    };
+
+    let mut out = Vec::new();
+    let mut seen_hashes: HashSet<String> = HashSet::new();
+    let mut next_miss: Option<Option<DateTime<Utc>>> = None;
+
+    let local_hash_full = hash_usage_identity(local_email);
+    let local_norm_h = local_hash_full
+        .as_deref()
+        .and_then(crate::paths::normalize_identity_hash);
+    let local_vault_key = local_norm_h.as_deref().and_then(|lh| {
+        vault_accounts
+            .iter()
+            .find(|a| {
+                a.provider == "antigravity"
+                    && a.identity_hash()
+                        .as_deref()
+                        .and_then(crate::paths::normalize_identity_hash)
+                        .as_deref()
+                        == Some(lh)
+            })
+            .map(|a| a.account_id.as_str())
+    });
+    let recent_local_miss = !force
+        && !isolated_data_root
+        && local_miss_at.is_some_and(|t| (now - t).num_seconds() < IDLE_COOLDOWN_SECS);
+    let reused_local = local_vault_key
+        .and_then(|vk| can_reuse(vk, local_hash_full.as_deref()))
+        .or_else(|| can_reuse("antigravity.local", local_hash_full.as_deref()))
+        .or_else(|| {
+            if local_vault_key.is_none() && local_hash_full.is_none() {
+                prev_cards
+                    .values()
+                    .find(|c| c.provider == "antigravity" && c.source == "agy-cli")
+                    .and_then(|c| can_reuse(&c.key, c.identity_hash.as_deref()))
+            } else {
+                None
+            }
+        });
+
+    let local_card = if let Some(reused) = reused_local {
+        Some(reused)
+    } else if recent_local_miss {
+        None
+    } else {
+        let fetched = fetch_local().await;
+        if !isolated_data_root {
+            next_miss = Some(if fetched.is_none() { Some(now) } else { None });
+        }
+        fetched
+    };
+    if let Some(mut card) = local_card {
+        if let Some(norm_h) = reconcile_local_card_with_vault(&mut card, vault_accounts, now) {
+            seen_hashes.insert(norm_h);
+        }
+        out.push(card);
+    }
+
+    if vault_accounts.is_empty() {
+        return (out, next_miss);
+    }
+
+    let mut to_fetch = Vec::new();
+    for acc in vault_accounts {
+        let norm_h = acc
+            .identity_hash()
+            .as_deref()
+            .and_then(crate::paths::normalize_identity_hash);
+        if let Some(ref h) = norm_h
+            && !seen_hashes.insert(h.clone())
+        {
+            continue;
+        }
+        if let Some(reused) = can_reuse(&acc.account_id, acc.identity_hash().as_deref()) {
+            out.push(reused);
+        } else {
+            to_fetch.push(acc.clone());
+        }
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(3));
+    let fetch_vault = Arc::new(fetch_vault);
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, acc) in to_fetch.into_iter().enumerate() {
+        let sem_c = sem.clone();
+        let fv = fetch_vault.clone();
+        set.spawn(async move {
+            let _permit = sem_c.acquire().await.ok();
+            let card = fv(acc).await;
+            (idx, card)
+        });
+    }
+    let mut fetched: Vec<(usize, QuotaCard)> = Vec::new();
+    while let Some(Ok((idx, card))) = set.join_next().await {
+        fetched.push((idx, card));
+    }
+    fetched.sort_by_key(|(idx, _)| *idx);
+    for (_, card) in fetched {
+        out.push(card);
+    }
+    (out, next_miss)
+}
+
+async fn fetch_local_and_vault_accounts<F, Fut>(
+    local_card: Option<QuotaCard>,
+    vault_accounts: &[accounts::ImportedProviderAccount],
+    now: DateTime<Utc>,
+    fetch_vault: F,
+) -> Vec<QuotaCard>
+where
+    F: Fn(accounts::ImportedProviderAccount) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = QuotaCard> + Send + 'static,
+{
+    let mut out = Vec::new();
+    let mut seen_hashes: HashSet<String> = HashSet::new();
+    if let Some(mut card) = local_card {
+        if let Some(h) = reconcile_local_card_with_vault(&mut card, vault_accounts, now) {
+            seen_hashes.insert(h);
+        }
+        out.push(card);
+    }
+    if vault_accounts.is_empty() {
+        return out;
+    }
+    let sem = Arc::new(tokio::sync::Semaphore::new(3));
+    let fetch_vault = Arc::new(fetch_vault);
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, acc) in vault_accounts.iter().cloned().enumerate() {
+        if let Some(h) = acc
+            .identity_hash()
+            .as_deref()
+            .and_then(crate::paths::normalize_identity_hash)
+            && !seen_hashes.insert(h)
+        {
+            continue;
+        }
+        let sem_c = sem.clone();
+        let fv = fetch_vault.clone();
+        set.spawn(async move {
+            let _permit = sem_c.acquire().await.ok();
+            let card = fv(acc).await;
+            (idx, card)
+        });
+    }
+    let mut fetched = Vec::new();
+    while let Some(Ok((idx, card))) = set.join_next().await {
+        fetched.push((idx, card));
+    }
+    fetched.sort_by_key(|(idx, _)| *idx);
+    out.extend(fetched.into_iter().map(|(_, c)| c));
+    out
+}
+
+fn parse_agy_cli_json(stdout_str: &str) -> Option<Value> {
+    serde_json::from_str(stdout_str).ok().or_else(|| {
+        // Handle leading/trailing CLI status lines around JSON payload safely (guard `start <= end`).
+        let start = stdout_str.find('{')?;
+        let end = stdout_str.rfind('}')?;
+        (start <= end)
+            .then(|| serde_json::from_str(&stdout_str[start..=end]).ok())
+            .flatten()
+    })
 }
 
 fn save_and_enrich_quota_cache(
@@ -2008,7 +2056,7 @@ fn save_and_enrich_quota_cache(
     let (mut reset_hist, cache_write_protected): (Map<String, Value>, bool) = if !path.exists() {
         (Map::new(), false)
     } else {
-        match fs::read_to_string(&path)
+        match read_file_to_string_bounded(&path, MAX_STORE_FILE_BYTES)
             .ok()
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         {
@@ -2097,7 +2145,7 @@ pub fn refresh_codex_local_telemetry(
     let Ok(_lock) = FileLock::acquire(&path, Duration::from_secs(2)) else {
         return false;
     };
-    let mut cached_root = fs::read_to_string(&path)
+    let mut cached_root = read_file_to_string_bounded(&path, MAX_STORE_FILE_BYTES)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let reset_hist: Map<String, Value> = cached_root
@@ -2406,7 +2454,7 @@ fn collect_codex_credentials(paths: &AppPaths) -> Vec<CodexCred> {
 }
 
 fn read_codex_auth_file(path: &PathBuf, active: bool) -> Option<CodexCred> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = read_file_to_string_bounded(path, MAX_SMALL_JSON_BYTES).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let tokens = v.get("tokens").unwrap_or(&v);
     let access = tokens
@@ -2473,9 +2521,10 @@ fn load_cached_cards_with_creds(
     paths: &AppPaths,
     creds: &[CodexCred],
     _now: DateTime<Utc>,
-) -> Vec<QuotaCard> {
+) -> (Vec<QuotaCard>, Map<String, Value>) {
     let mut cards = Vec::new();
-    if let Ok(raw) = fs::read_to_string(paths.quota_cache_path()) {
+    let mut reset_history = Map::new();
+    if let Ok(raw) = read_file_to_string_bounded(&paths.quota_cache_path(), MAX_STORE_FILE_BYTES) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if let Some(arr) = v.get("cards").and_then(|c| c.as_array()) {
                 for item in arr {
@@ -2483,6 +2532,9 @@ fn load_cached_cards_with_creds(
                         cards.push(card);
                     }
                 }
+            }
+            if let Some(rh) = v.get("codexResetHistory").and_then(|h| h.as_object()) {
+                reset_history = rh.clone();
             }
         }
     }
@@ -2515,7 +2567,7 @@ fn load_cached_cards_with_creds(
             }
         }
     }
-    cards
+    (cards, reset_history)
 }
 
 async fn fetch_single_codex(
@@ -2568,31 +2620,15 @@ async fn fetch_single_codex(
             if let Some(card) = build_codex_card_from_cockpit_snapshot(&cred, now) {
                 return Some(card);
             }
-            return Some(QuotaCard {
-                key: cred.key,
-                provider: "codex".into(),
-                label: "Codex".into(),
-                badge: cred.plan,
-                accent: "#45bfa3".into(),
-                active: cred.active,
-                account_hint: cred.email.as_deref().map(mask_email),
-                selector: Some(cred.selector),
-                identity_hash: hash_usage_identity(cred.email.as_deref()),
-                source: cred.source,
-                windows: Vec::new(),
-                balance_text: None,
-                credits_balance: None,
-                subscription_active_until: None,
-                benefits: Default::default(),
-                reset_cards: None,
-                account_today_tokens: None,
-                account_today_date: None,
-                account_today_source: None,
-                account_lifetime_tokens: None,
-                captured_at: None,
-                attempted_at: Some(now),
-                error: Some(err_msg),
-            });
+            let mut c = QuotaCard::new_base(cred.key, "codex", "Codex", "#45bfa3", cred.source);
+            c.badge = cred.plan;
+            c.active = cred.active;
+            c.account_hint = cred.email.as_deref().map(mask_email);
+            c.selector = Some(cred.selector);
+            c.identity_hash = hash_usage_identity(cred.email.as_deref());
+            c.attempted_at = Some(now);
+            c.error = Some(err_msg);
+            return Some(c);
         }
     };
     let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
@@ -2605,31 +2641,21 @@ async fn fetch_single_codex(
     }
     let profile_stats = fetch_codex_profile_stats(client, &cred).await;
 
-    Some(QuotaCard {
-        key: cred.key,
-        provider: "codex".into(),
-        label: "Codex".into(),
-        badge: plan,
-        accent: "#45bfa3".into(),
-        active: cred.active,
-        account_hint: cred.email.as_deref().map(mask_email),
-        selector: Some(cred.selector),
-        identity_hash: hash_usage_identity(cred.email.as_deref()),
-        source: cred.source,
-        windows,
-        balance_text: None,
-        credits_balance,
-        subscription_active_until: sub_until,
-        benefits: QuotaBenefits::from_usage(&body),
-        reset_cards,
-        account_today_tokens: None,
-        account_today_date: None,
-        account_today_source: None,
-        account_lifetime_tokens: profile_stats.as_ref().map(|s| s.lifetime_tokens),
-        captured_at: Some(now),
-        attempted_at: Some(now),
-        error: None,
-    })
+    let mut c = QuotaCard::new_base(cred.key, "codex", "Codex", "#45bfa3", cred.source);
+    c.badge = plan;
+    c.active = cred.active;
+    c.account_hint = cred.email.as_deref().map(mask_email);
+    c.selector = Some(cred.selector);
+    c.identity_hash = hash_usage_identity(cred.email.as_deref());
+    c.windows = windows;
+    c.credits_balance = credits_balance;
+    c.subscription_active_until = sub_until;
+    c.benefits = QuotaBenefits::from_usage(&body);
+    c.reset_cards = reset_cards;
+    c.account_lifetime_tokens = profile_stats.as_ref().map(|s| s.lifetime_tokens);
+    c.captured_at = Some(now);
+    c.attempted_at = Some(now);
+    Some(c)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2744,31 +2770,20 @@ fn build_codex_card_from_cockpit_snapshot(
             });
         }
     }
-    Some(QuotaCard {
-        key: cred.key.clone(),
-        provider: "codex".into(),
-        label: "Codex".into(),
-        badge: plan,
-        accent: "#45bfa3".into(),
-        active: cred.active,
-        account_hint: cred.email.as_deref().map(mask_email),
-        selector: Some(cred.selector.clone()),
-        identity_hash: hash_usage_identity(cred.email.as_deref()),
-        source: "cockpit-snapshot".into(),
-        windows,
-        balance_text: None,
-        credits_balance,
-        subscription_active_until: sub_until,
-        benefits: QuotaBenefits::from_usage(raw),
-        reset_cards,
-        account_today_tokens: None,
-        account_today_date: None,
-        account_today_source: None,
-        account_lifetime_tokens: None,
-        captured_at: Some(captured_at),
-        attempted_at: Some(now),
-        error: None,
-    })
+    let mut c = QuotaCard::new_base(cred.key.clone(), "codex", "Codex", "#45bfa3", "cockpit-snapshot");
+    c.badge = plan;
+    c.active = cred.active;
+    c.account_hint = cred.email.as_deref().map(mask_email);
+    c.selector = Some(cred.selector.clone());
+    c.identity_hash = hash_usage_identity(cred.email.as_deref());
+    c.windows = windows;
+    c.credits_balance = credits_balance;
+    c.subscription_active_until = sub_until;
+    c.benefits = QuotaBenefits::from_usage(raw);
+    c.reset_cards = reset_cards;
+    c.captured_at = Some(captured_at);
+    c.attempted_at = Some(now);
+    Some(c)
 }
 
 fn jwt_expiry(token: &str) -> Option<DateTime<Utc>> {
@@ -2989,7 +3004,7 @@ fn persist_local_codex_auth_rotation_unlocked(
     new_refresh: Option<&str>,
     new_id: Option<&str>,
 ) -> bool {
-    let Ok(raw) = fs::read_to_string(auth_path) else {
+    let Ok(raw) = read_file_to_string_bounded(auth_path, MAX_SMALL_JSON_BYTES) else {
         return false;
     };
     let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
@@ -3083,7 +3098,7 @@ async fn refresh_claude_oauth(
             return None;
         };
         let mut adopted = None;
-        if let Ok(raw) = fs::read_to_string(&path_bg) {
+        if let Ok(raw) = read_file_to_string_bounded(&path_bg, MAX_SMALL_JSON_BYTES) {
             if let Ok(root) = serde_json::from_str::<Value>(&raw) {
                 let oauth = root.get("claudeAiOauth").unwrap_or(&root);
                 let cur_acc = oauth
@@ -3147,7 +3162,7 @@ async fn refresh_claude_oauth(
     let new_acc_s = new_access.clone();
     let new_ref_s = new_refresh.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(raw) = fs::read_to_string(&path_save) {
+        if let Ok(raw) = read_file_to_string_bounded(&path_save, MAX_SMALL_JSON_BYTES) {
             if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
                 let target = if root.get("claudeAiOauth").is_some_and(|v| v.is_object()) {
                     root.get_mut("claudeAiOauth").and_then(|v| v.as_object_mut())
@@ -3199,15 +3214,19 @@ fn parse_reset_cards_from_usage(root: &Value) -> Option<CodexResetCards> {
     let avail = rc
         .get("available_count")
         .or_else(|| rc.get("availableCount"))
-        .and_then(|v| v.as_i64())? as i32;
+        .and_then(|v| v.as_i64())?
+        .clamp(0, i32::MAX as i64) as i32;
     let next_expiry = parse_ts(
         rc.get("next_expiry")
             .or_else(|| rc.get("nextExpiry"))
             .or_else(|| rc.get("expires_at")),
     );
     Some(CodexResetCards {
-        available_count: avail.max(0),
-        applicable_count: rc.get("applicable_count").and_then(|v| v.as_i64()).map(|n| n as i32),
+        available_count: avail,
+        applicable_count: rc
+            .get("applicable_count")
+            .and_then(|v| v.as_i64())
+            .map(|n| n.clamp(0, i32::MAX as i64) as i32),
         next_expiry,
     })
 }
@@ -3233,7 +3252,7 @@ async fn fetch_codex_reset_credits_detail(client: &Client, cred: &CodexCred) -> 
         .get("available_count")
         .or_else(|| body.get("availableCount"))
         .and_then(|v| v.as_i64())
-        .map(|n| n as i32)?;
+        .map(|n| n.clamp(0, i32::MAX as i64) as i32)?;
     let mut next_expiry: Option<DateTime<Utc>> = None;
     let mut applicable = 0i32;
     if let Some(batches) = body
@@ -3255,7 +3274,8 @@ async fn fetch_codex_reset_credits_detail(client: &Client, cred: &CodexCred) -> 
                 .or_else(|| b.get("available_count"))
                 .or_else(|| b.get("count"))
                 .and_then(|v| v.as_i64())
-                .unwrap_or(1) as i32;
+                .unwrap_or(1)
+                .clamp(0, i32::MAX as i64) as i32;
             if rem <= 0 {
                 continue;
             }
@@ -3276,12 +3296,12 @@ async fn fetch_codex_reset_credits_detail(client: &Client, cred: &CodexCred) -> 
                         || reset_type.contains("codex_rate_limits")
                 });
             if covers_main {
-                applicable += rem;
+                applicable = applicable.saturating_add(rem);
             }
         }
     }
     Some(CodexResetCards {
-        available_count: avail.max(0),
+        available_count: avail,
         applicable_count: (applicable > 0).then_some(applicable),
         next_expiry,
     })
@@ -3323,17 +3343,7 @@ fn parse_codex_window(w: &Value) -> Option<QuotaWindow> {
         s if s > 0 && s % 60 == 0 => format!("{}m", s / 60),
         _ => "other".into(),
     };
-    Some(QuotaWindow {
-        label,
-        used_percent: used,
-        resets_at,
-        duration_seconds: secs,
-        unlimited: false,
-        previous_reset: None,
-        pace_hint: None,
-        pace: None,
-        token_estimate: None,
-    })
+    Some(QuotaWindow::new(label, used, resets_at, secs))
 }
 
 fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
@@ -3458,17 +3468,14 @@ fn build_cockpit_cache_card(
                 } else {
                     infer_window_duration_for(provider, &w.label, w.resets_at, sample_ref)
                 };
-                QuotaWindow {
-                    label: w.label.clone(),
-                    used_percent: if expired { Some(0.0) } else { w.used_percent },
-                    resets_at: if expired { None } else { w.resets_at },
+                let mut qw = QuotaWindow::new(
+                    w.label.clone(),
+                    if expired { Some(0.0) } else { w.used_percent },
+                    if expired { None } else { w.resets_at },
                     duration_seconds,
-                    unlimited: w.unlimited,
-                    previous_reset: None,
-                    pace_hint: None,
-                    pace: None,
-                    token_estimate: None,
-                }
+                );
+                qw.unlimited = w.unlimited;
+                qw
             })
             .collect()
     } else {
@@ -3491,37 +3498,16 @@ fn build_cockpit_cache_card(
             other => Some(other.to_string()),
         }
     };
-    QuotaCard {
-        key,
-        provider: provider.into(),
-        label: acc.label.clone(),
-        badge: acc.plan.clone(),
-        accent: accent.into(),
-        active: false,
-        account_hint: Some(acc.label.clone()),
-        selector: None,
-        identity_hash: acc.identity_hash.clone(),
-        source: "cockpit-cache".into(),
-        windows,
-        balance_text: None,
-        credits_balance: None,
-        subscription_active_until: acc.subscription_active_until,
-        benefits: Default::default(),
-        reset_cards: None,
-        account_today_tokens: None,
-        account_today_date: None,
-        account_today_source: None,
-        account_lifetime_tokens: None,
-        captured_at: acc.sampled_at,
-        attempted_at: acc.sampled_at,
-        error,
-    }
-}
-
-fn vault_managed_providers(paths: &AppPaths) -> HashSet<String> {
-    accounts::read_imported_provider_accounts(paths)
-        .map(|m| m.values().map(|a| a.provider.clone()).collect())
-        .unwrap_or_default()
+    let mut c = QuotaCard::new_base(key, provider, acc.label.clone(), accent, "cockpit-cache");
+    c.badge = acc.plan.clone();
+    c.account_hint = Some(acc.label.clone());
+    c.identity_hash = acc.identity_hash.clone();
+    c.windows = windows;
+    c.subscription_active_until = acc.subscription_active_until;
+    c.captured_at = acc.sampled_at;
+    c.attempted_at = acc.sampled_at;
+    c.error = error;
+    c
 }
 
 fn provider_accent(provider: &str) -> &'static str {
@@ -3539,43 +3525,51 @@ fn error_vault_card(
     err: &str,
     now: DateTime<Utc>,
 ) -> QuotaCard {
-    QuotaCard {
-        key: acc.account_id.clone(),
-        provider: acc.provider.clone(),
-        label: acc.masked_label(),
-        badge: acc.plan.clone(),
-        accent: provider_accent(&acc.provider).into(),
-        active: false,
-        account_hint: Some(acc.masked_label()),
-        selector: Some(acc.account_id.clone()),
-        identity_hash: acc.identity_hash(),
-        source: if acc.provider == "antigravity" {
-            "agy-vault".into()
+    let label = acc.masked_label();
+    let mut c = QuotaCard::new_base(
+        acc.account_id.clone(),
+        acc.provider.clone(),
+        label.clone(),
+        provider_accent(&acc.provider),
+        if acc.provider == "antigravity" {
+            "agy-vault"
         } else {
-            "vault".into()
+            "vault"
         },
-        windows: Vec::new(),
-        balance_text: None,
-        credits_balance: None,
-        subscription_active_until: acc.subscription_active_until,
-        benefits: Default::default(),
-        reset_cards: None,
-        account_today_tokens: None,
-        account_today_date: None,
-        account_today_source: None,
-        account_lifetime_tokens: None,
-        captured_at: None,
-        attempted_at: Some(now),
-        error: Some(err.to_string()),
-    }
+    );
+    c.badge = acc.plan.clone();
+    c.account_hint = Some(label);
+    c.selector = Some(acc.account_id.clone());
+    c.identity_hash = acc.identity_hash();
+    c.subscription_active_until = acc.subscription_active_until;
+    c.attempted_at = Some(now);
+    c.error = Some(err.to_string());
+    c
 }
 
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        for attempt in 0..4 {
+            if fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                break;
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(25 * (attempt + 1)));
+            }
+        }
     }
+}
+
+fn scrub_and_remove_file(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let len = (meta.len() as usize).min(64 * 1024);
+        if len > 0 {
+            let _ = fs::write(path, vec![0u8; len]);
+        }
+    }
+    let _ = fs::remove_file(path);
 }
 
 fn build_agy_isolated_token_files(
@@ -3584,6 +3578,8 @@ fn build_agy_isolated_token_files(
 ) -> std::io::Result<PathBuf> {
     let cli_dir = root.join(".gemini").join("antigravity-cli");
     fs::create_dir_all(&cli_dir)?;
+    fs::create_dir_all(root.join("AppData").join("Roaming"))?;
+    fs::create_dir_all(root.join("AppData").join("Local"))?;
     let is_unified = acc
         .oauth_client_key
         .as_deref()
@@ -3612,9 +3608,62 @@ fn build_agy_isolated_token_files(
     } else {
         cli_dir.join("antigravity-oauth-token")
     };
-    let bytes = serde_json::to_vec(&tok_obj).map_err(std::io::Error::other)?;
-    fs::write(&token_path, bytes)?;
+    let bytes = crate::dpapi::ZeroizingBytes::new(
+        serde_json::to_vec(&tok_obj).map_err(std::io::Error::other)?,
+    );
+    fs::write(&token_path, &*bytes)?;
     Ok(token_path)
+}
+
+async fn run_command_output_bounded(
+    cmd: &mut tokio::process::Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+    const MAX_CLI_PIPE_BYTES: u64 = 2 * 1024 * 1024;
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .ok()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let read_capped = |pipe: Option<tokio::process::ChildStdout>| async move {
+        let mut buf = Vec::new();
+        if let Some(s) = pipe {
+            let _ = s.take(MAX_CLI_PIPE_BYTES).read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let read_err_capped = |pipe: Option<tokio::process::ChildStderr>| async move {
+        let mut buf = Vec::new();
+        if let Some(s) = pipe {
+            let _ = s.take(MAX_CLI_PIPE_BYTES).read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    match tokio::time::timeout(timeout, async {
+        let (status, stdout, stderr) =
+            tokio::join!(child.wait(), read_capped(stdout_pipe), read_err_capped(stderr_pipe));
+        status.ok().map(|s| std::process::Output {
+            status: s,
+            stdout,
+            stderr,
+        })
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            // Explicitly kill and await termination so Windows releases `current_dir` handles
+            // before temporary credential directories are cleaned up.
+            let _ = child.kill().await;
+            None
+        }
+    }
 }
 
 async fn fetch_single_imported_antigravity(
@@ -3625,80 +3674,99 @@ async fn fetch_single_imported_antigravity(
     let Some(exe) = find_agy_executable() else {
         return error_vault_card(acc, "agy_cli_unavailable", now);
     };
+    let _async_guard = oauth_refresh_lock(&format!("vault-agy:{}", acc.account_id))
+        .lock_owned()
+        .await;
+
+    // Reload freshest stored token inside the per-account lock so concurrent refreshes never
+    // re-stage a stale pre-rotation refresh token.
+    let paths_reload = paths.clone();
+    let aid_reload = acc.account_id.clone();
+    let live_acc = tokio::task::spawn_blocking(move || {
+        accounts::read_imported_provider_accounts(&paths_reload)
+            .ok()
+            .and_then(|mut m| m.remove(&aid_reload))
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| acc.clone());
+
     let tmp_dir = std::env::temp_dir()
         .join(format!("ztb-agy-quota-{}", uuid::Uuid::new_v4().simple()));
     let _guard = TempDirGuard(tmp_dir.clone());
-    let Ok(token_path) = build_agy_isolated_token_files(&tmp_dir, acc) else {
-        return error_vault_card(acc, "token_stage_failed", now);
+    let tmp_stage = tmp_dir.clone();
+    let acc_stage = live_acc.clone();
+    let Ok(Ok(token_path)) =
+        tokio::task::spawn_blocking(move || build_agy_isolated_token_files(&tmp_stage, &acc_stage))
+            .await
+    else {
+        return error_vault_card(&live_acc, "token_stage_failed", now);
     };
 
     let mut cmd = tokio::process::Command::new(exe);
     crate::env_hygiene::configure_agy_cli_command(&mut cmd);
     for (k, _) in std::env::vars() {
-        let ku = k.to_ascii_uppercase();
-        if ku.starts_with("GEMINI_") {
+        if k.to_ascii_uppercase().starts_with("GEMINI_") {
             cmd.env_remove(&k);
         }
     }
-    let output = tokio::time::timeout(
-        Duration::from_secs(20),
-        cmd.args(["usage", "--json"])
-            .current_dir(&tmp_dir)
-            .env("USERPROFILE", &tmp_dir)
-            .env("HOME", &tmp_dir)
-            .env("APPDATA", tmp_dir.join("AppData").join("Roaming"))
-            .env("LOCALAPPDATA", tmp_dir.join("AppData").join("Local"))
-            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .creation_flags(0x0800_0000)
-            .output(),
-    )
-    .await;
+    cmd.args(["usage", "--json"])
+        .current_dir(&tmp_dir)
+        .env("USERPROFILE", &tmp_dir)
+        .env("HOME", &tmp_dir)
+        .env("APPDATA", tmp_dir.join("AppData").join("Roaming"))
+        .env("LOCALAPPDATA", tmp_dir.join("AppData").join("Local"))
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
 
-    // Persist any access/refresh token rotated by `agy.exe` back into our own DPAPI vault.
-    if let Ok(raw_after) = fs::read_to_string(&token_path)
-        && let Ok(val_after) = serde_json::from_str::<Value>(&raw_after)
-    {
-        let inner = val_after.get("token").unwrap_or(&val_after);
-        let next_at = inner
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let next_rt = inner
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let next_exp = parse_ts(inner.get("expiry"));
-        if let Some(nat) = next_at
-            && (nat != acc.access_token || next_rt.is_some_and(|r| r != acc.refresh_token))
+    let output = run_command_output_bounded(&mut cmd, Duration::from_secs(20)).await;
+
+    // Persist any access/refresh token rotated by `agy.exe` back into our own DPAPI vault,
+    // and immediately scrub the staged plaintext token file from `%TEMP%`.
+    let tok_after = token_path.clone();
+    let paths_rot = paths.clone();
+    let aid_rot = live_acc.account_id.clone();
+    let prev_at = live_acc.access_token.clone();
+    let prev_rt = live_acc.refresh_token.clone();
+    let allow_persist = !oauth_refresh_disabled();
+    let _ = tokio::task::spawn_blocking(move || {
+        if allow_persist
+            && let Ok(raw_after) = read_file_to_string_bounded(&tok_after, MAX_SMALL_JSON_BYTES)
+            && let Ok(val_after) = serde_json::from_str::<Value>(&raw_after)
         {
-            let paths_c = paths.clone();
-            let aid = acc.account_id.clone();
-            let prev_at = acc.access_token.clone();
-            let prev_rt = acc.refresh_token.clone();
-            let nat_s = nat.to_string();
-            let nrt_s = next_rt.map(String::from);
-            let _ = tokio::task::spawn_blocking(move || {
+            let inner = val_after.get("token").unwrap_or(&val_after);
+            let next_at = inner
+                .get("access_token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let next_rt = inner
+                .get("refresh_token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let next_exp = parse_ts(inner.get("expiry"));
+            if let Some(nat) = next_at
+                && (nat != prev_at || next_rt.is_some_and(|r| r != prev_rt))
+            {
                 accounts::save_provider_token_rotation(
-                    &paths_c,
-                    &aid,
+                    &paths_rot,
+                    &aid_rot,
                     &prev_at,
                     &prev_rt,
-                    &nat_s,
-                    nrt_s.as_deref(),
+                    nat,
+                    next_rt,
                     next_exp,
                 );
-            })
-            .await;
+            }
         }
-    }
+        scrub_and_remove_file(&tok_after);
+    })
+    .await;
 
-    let Ok(Ok(out)) = output else {
-        return error_vault_card(acc, "timeout", now);
+    let Some(out) = output else {
+        return error_vault_card(&live_acc, "timeout", now);
     };
     if !out.status.success() {
         let stderr_l = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
@@ -3709,59 +3777,48 @@ async fn fetch_single_imported_antigravity(
         } else {
             "unavailable"
         };
-        return error_vault_card(acc, err_tag, now);
+        return error_vault_card(&live_acc, err_tag, now);
     }
     let stdout_str = String::from_utf8_lossy(&out.stdout);
-    let val_opt: Option<Value> = serde_json::from_str(&stdout_str).ok().or_else(|| {
-        let start = stdout_str.find('{')?;
-        let end = stdout_str.rfind('}')?;
-        serde_json::from_str(&stdout_str[start..=end]).ok()
-    });
+    let val_opt = parse_agy_cli_json(&stdout_str);
     let windows = match &val_opt {
         Some(v) => parse_agy_usage_windows_at(v, now),
         None => parse_agy_usage_text_fallback(&stdout_str),
     };
     if windows.is_empty() {
-        return error_vault_card(acc, "unavailable", now);
+        return error_vault_card(&live_acc, "unavailable", now);
     }
-    let badge = acc.plan.clone().or_else(|| {
+    let badge = live_acc.plan.clone().or_else(|| {
         val_opt.as_ref().and_then(|v| {
             find_string_recursive(v, &["tier", "plan", "planName", "subscription_tier"])
         })
     });
-    QuotaCard {
-        key: acc.account_id.clone(),
-        provider: "antigravity".into(),
-        label: acc.masked_label(),
-        badge,
-        accent: "#739df5".into(),
-        active: false,
-        account_hint: Some(acc.masked_label()),
-        selector: Some(acc.account_id.clone()),
-        identity_hash: acc.identity_hash(),
-        source: "agy-vault".into(),
-        windows,
-        balance_text: None,
-        credits_balance: None,
-        subscription_active_until: acc.subscription_active_until.or_else(|| {
-            val_opt.as_ref().and_then(|v| {
-                subscription_until(v)
-                    .or_else(|| v.pointer("/command/data").and_then(subscription_until))
-            })
-        }),
-        benefits: val_opt
-            .as_ref()
-            .map(|v| QuotaBenefits::from_usage(v.pointer("/command/data").unwrap_or(v)))
-            .unwrap_or_default(),
-        reset_cards: None,
-        account_today_tokens: None,
-        account_today_date: None,
-        account_today_source: None,
-        account_lifetime_tokens: None,
-        captured_at: Some(now),
-        attempted_at: Some(now),
-        error: None,
-    }
+    let label = live_acc.masked_label();
+    let mut c = QuotaCard::new_base(
+        live_acc.account_id.clone(),
+        "antigravity",
+        label.clone(),
+        "#739df5",
+        "agy-vault",
+    );
+    c.badge = badge;
+    c.account_hint = Some(label);
+    c.selector = Some(live_acc.account_id.clone());
+    c.identity_hash = live_acc.identity_hash();
+    c.windows = windows;
+    c.subscription_active_until = live_acc.subscription_active_until.or_else(|| {
+        val_opt.as_ref().and_then(|v| {
+            subscription_until(v)
+                .or_else(|| v.pointer("/command/data").and_then(subscription_until))
+        })
+    });
+    c.benefits = val_opt
+        .as_ref()
+        .map(|v| QuotaBenefits::from_usage(v.pointer("/command/data").unwrap_or(v)))
+        .unwrap_or_default();
+    c.captured_at = Some(now);
+    c.attempted_at = Some(now);
+    c
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3817,21 +3874,18 @@ async fn fetch_copilot_with_token(
                     .get("percent_remaining")
                     .or_else(|| q.get("remainingPercent"))
                     .and_then(|v| v.as_f64());
-                windows.push(QuotaWindow {
-                    label: lbl.into(),
-                    used_percent: if unlimited {
+                let mut qw = QuotaWindow::new(
+                    lbl,
+                    if unlimited {
                         None
                     } else {
                         rem.map(|r| (100.0 - r).clamp(0.0, 100.0))
                     },
-                    resets_at: reset,
-                    duration_seconds: 30 * 86_400,
-                    unlimited,
-                    previous_reset: None,
-                    pace_hint: None,
-                    pace: None,
-                    token_estimate: None,
-                });
+                    reset,
+                    30 * 86_400,
+                );
+                qw.unlimited = unlimited;
+                windows.push(qw);
             }
         }
     }
@@ -3841,33 +3895,33 @@ async fn fetch_copilot_with_token(
     let login = body
         .get("login")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| fallback_login.map(String::from));
-    Ok(QuotaCard {
-        key: card_key.into(),
-        provider: "copilot".into(),
-        label: login.clone().unwrap_or_else(|| "Copilot".into()),
-        badge: plan,
-        accent: "#a78bfa".into(),
-        active,
-        account_hint: login.clone(),
-        selector: Some(card_key.into()),
-        identity_hash: hash_usage_identity(login.as_deref()),
-        source: source.into(),
-        windows,
-        balance_text: None,
-        credits_balance: None,
-        subscription_active_until: None,
-        benefits: Default::default(),
-        reset_cards: None,
-        account_today_tokens: None,
-        account_today_date: None,
-        account_today_source: None,
-        account_lifetime_tokens: None,
-        captured_at: Some(now),
-        attempted_at: Some(now),
-        error: None,
-    })
+    let display_hint = login.as_deref().map(|s| {
+        if s.contains('@') {
+            mask_email(s)
+        } else {
+            s.to_string()
+        }
+    });
+    let mut c = QuotaCard::new_base(
+        card_key,
+        "copilot",
+        display_hint.clone().unwrap_or_else(|| "Copilot".into()),
+        "#a78bfa",
+        source,
+    );
+    c.badge = plan;
+    c.active = active;
+    c.account_hint = display_hint;
+    c.selector = Some(card_key.into());
+    c.identity_hash = hash_usage_identity(login.as_deref());
+    c.windows = windows;
+    c.captured_at = Some(now);
+    c.attempted_at = Some(now);
+    Ok(c)
 }
 
 async fn fetch_single_imported_copilot(
@@ -3897,6 +3951,22 @@ async fn fetch_single_imported_copilot(
     }
 }
 
+fn is_allowed_grok_token_endpoint(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "x.ai"
+        || host.ends_with(".x.ai")
+        || host == "grok.com"
+        || host.ends_with(".grok.com")
+}
+
 async fn fetch_single_imported_grok(
     client: &Client,
     paths: &AppPaths,
@@ -3919,63 +3989,91 @@ async fn fetch_single_imported_grok(
         && !paths.isolated_data_root
         && !oauth_refresh_disabled()
     {
-        let endpoint = acc
-            .token_endpoint
-            .as_deref()
-            .filter(|s| s.starts_with("https://"))
-            .unwrap_or("https://auth.x.ai/oauth2/token");
-        let mut form: Vec<(&str, &str)> = vec![
-            ("grant_type", "refresh_token"),
-            ("refresh_token", acc.refresh_token.as_str()),
-        ];
-        if let Some(cid) = acc.client_id.as_deref().filter(|s| !s.is_empty()) {
-            form.push(("client_id", cid));
-        }
-        if let Ok(rr) = client
-            .post(endpoint)
-            .header("Accept", "application/json")
-            .form(&form)
-            .send()
-            .await
-            && rr.status().is_success()
-            && let Some(body) = read_json_bounded(rr, MAX_PROVIDER_JSON_BYTES).await
-            && let Some(new_at) = body
-                .get("access_token")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            let new_rt = body
-                .get("refresh_token")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let new_exp = body
-                .get("expires_in")
-                .and_then(|v| v.as_i64())
-                .filter(|&s| s > 0)
-                .map(|s| now + chrono::Duration::seconds(s));
-            let paths_c = paths.clone();
-            let aid = acc.account_id.clone();
-            let prev_at = acc.access_token.clone();
-            let prev_rt = acc.refresh_token.clone();
-            let nat_s = new_at.to_string();
-            let nrt_s = new_rt.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                accounts::save_provider_token_rotation(
-                    &paths_c,
-                    &aid,
-                    &prev_at,
-                    &prev_rt,
-                    &nat_s,
-                    nrt_s.as_deref(),
-                    new_exp,
-                );
-            })
+        let _async_guard = oauth_refresh_lock(&format!("vault-grok:{}", acc.account_id))
+            .lock_owned()
             .await;
-            token = new_at.to_string();
+        // Adopt already-rotated token from disk if a peer task/process refreshed first.
+        let paths_chk = paths.clone();
+        let aid_chk = acc.account_id.clone();
+        let prev_at = acc.access_token.clone();
+        let prev_rt = acc.refresh_token.clone();
+        let adopted = tokio::task::spawn_blocking(move || {
+            let disk = accounts::read_imported_provider_accounts(&paths_chk)
+                .ok()?
+                .remove(&aid_chk)?;
+            if !disk.access_token.is_empty()
+                && (disk.access_token != prev_at || disk.refresh_token != prev_rt)
+            {
+                Some(disk.access_token)
+            } else {
+                None
+            }
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(new_at) = adopted {
+            token = new_at;
             resp_res = send_billing(&token).await;
+        } else {
+            let endpoint = acc
+                .token_endpoint
+                .as_deref()
+                .filter(|s| is_allowed_grok_token_endpoint(s))
+                .unwrap_or("https://auth.x.ai/oauth2/token");
+            let mut form: Vec<(&str, &str)> = vec![
+                ("grant_type", "refresh_token"),
+                ("refresh_token", acc.refresh_token.as_str()),
+            ];
+            if let Some(cid) = acc.client_id.as_deref().filter(|s| !s.is_empty()) {
+                form.push(("client_id", cid));
+            }
+            if let Ok(rr) = client
+                .post(endpoint)
+                .header("Accept", "application/json")
+                .form(&form)
+                .send()
+                .await
+                && rr.status().is_success()
+                && let Some(body) = read_json_bounded(rr, MAX_PROVIDER_JSON_BYTES).await
+                && let Some(new_at) = body
+                    .get("access_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let new_rt = body
+                    .get("refresh_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let new_exp = body
+                    .get("expires_in")
+                    .and_then(|v| v.as_i64())
+                    .filter(|&s| s > 0)
+                    .map(|s| now + chrono::Duration::seconds(s));
+                let paths_c = paths.clone();
+                let aid = acc.account_id.clone();
+                let prev_at = acc.access_token.clone();
+                let prev_rt = acc.refresh_token.clone();
+                let nat_s = new_at.to_string();
+                let nrt_s = new_rt.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    accounts::save_provider_token_rotation(
+                        &paths_c,
+                        &aid,
+                        &prev_at,
+                        &prev_rt,
+                        &nat_s,
+                        nrt_s.as_deref(),
+                        new_exp,
+                    );
+                })
+                .await;
+                token = new_at.to_string();
+                resp_res = send_billing(&token).await;
+            }
         }
     }
     match resp_res {
@@ -4048,41 +4146,24 @@ async fn fetch_cursor_with_token(
         .map(String::from)
         .or_else(|| fallback_plan.map(String::from));
     let hint = email.map(mask_email);
-    Ok(QuotaCard {
-        key: card_key.into(),
-        provider: "cursor".into(),
-        label: hint.clone().unwrap_or_else(|| "Cursor".into()),
-        badge: plan,
-        accent: "#5eead4".into(),
-        active,
-        account_hint: hint,
-        selector: Some(card_key.into()),
-        identity_hash: hash_usage_identity(email),
-        source: source.into(),
-        windows: vec![QuotaWindow {
-            label: "Plan".into(),
-            used_percent: used_pct,
-            resets_at: reset,
-            duration_seconds: 30 * 86_400,
-            unlimited: false,
-            previous_reset: None,
-            pace_hint: None,
-            pace: None,
-            token_estimate: None,
-        }],
-        balance_text: None,
-        credits_balance: None,
-        subscription_active_until: subscription_until(&body),
-        benefits: QuotaBenefits::from_usage(&body),
-        reset_cards: None,
-        account_today_tokens: None,
-        account_today_date: None,
-        account_today_source: None,
-        account_lifetime_tokens: None,
-        captured_at: Some(now),
-        attempted_at: Some(now),
-        error: None,
-    })
+    let mut c = QuotaCard::new_base(
+        card_key,
+        "cursor",
+        hint.clone().unwrap_or_else(|| "Cursor".into()),
+        "#5eead4",
+        source,
+    );
+    c.badge = plan;
+    c.active = active;
+    c.account_hint = hint;
+    c.selector = Some(card_key.into());
+    c.identity_hash = hash_usage_identity(email);
+    c.windows = vec![QuotaWindow::new("Plan", used_pct, reset, 30 * 86_400)];
+    c.subscription_active_until = subscription_until(&body);
+    c.benefits = QuotaBenefits::from_usage(&body);
+    c.captured_at = Some(now);
+    c.attempted_at = Some(now);
+    Ok(c)
 }
 
 async fn fetch_single_imported_cursor(
@@ -4256,17 +4337,7 @@ fn parse_agy_usage_windows_at(val: &Value, now: DateTime<Utc>) -> Vec<QuotaWindo
                         let duration_seconds = explicit_dur.unwrap_or_else(|| {
                             infer_window_duration_for("antigravity", &label, resets_at, now)
                         });
-                        out.push(QuotaWindow {
-                            duration_seconds,
-                            label,
-                            used_percent: used,
-                            resets_at,
-                            unlimited: false,
-                            previous_reset: None,
-                            pace_hint: None,
-                            pace: None,
-                            token_estimate: None,
-                        });
+                        out.push(QuotaWindow::new(label, used, resets_at, duration_seconds));
                     }
                 }
             }
@@ -4322,29 +4393,14 @@ fn parse_agy_usage_windows_at(val: &Value, now: DateTime<Utc>) -> Vec<QuotaWindo
                     _ => None,
                 };
                 if let Some((idx, label, dur)) = canonical_slot {
-                    canonical[idx] = Some(QuotaWindow {
-                        label: label.to_string(),
-                        used_percent: used,
-                        resets_at,
-                        duration_seconds: dur,
-                        unlimited: false,
-                        previous_reset: None,
-                        pace_hint: None,
-                        pace: None,
-                        token_estimate: None,
-                    });
+                    canonical[idx] = Some(QuotaWindow::new(label, used, resets_at, dur));
                 } else {
-                    fallback.push(QuotaWindow {
-                        label: name.to_string(),
-                        used_percent: used,
+                    fallback.push(QuotaWindow::new(
+                        name,
+                        used,
                         resets_at,
-                        duration_seconds: infer_window_duration_for("antigravity", name, resets_at, now),
-                        unlimited: false,
-                        previous_reset: None,
-                        pace_hint: None,
-                        pace: None,
-                        token_estimate: None,
-                    });
+                        infer_window_duration_for("antigravity", name, resets_at, now),
+                    ));
                 }
             }
         }
@@ -4387,17 +4443,7 @@ fn parse_agy_usage_text_fallback(text: &str) -> Vec<QuotaWindow> {
                     .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ':' || c == ' ')
                     .trim();
                 if !label.is_empty() && label.len() <= 48 {
-                    out.push(QuotaWindow {
-                        duration_seconds: infer_window_duration_secs(label),
-                        label: label.to_string(),
-                        used_percent: Some(used),
-                        resets_at: None,
-                        unlimited: false,
-                        previous_reset: None,
-                        pace_hint: None,
-                        pace: None,
-                        token_estimate: None,
-                    });
+                    out.push(QuotaWindow::new(label, Some(used), None, infer_window_duration_secs(label)));
                 }
             }
         }
@@ -4425,7 +4471,7 @@ fn clean_claude_plan(raw: &str) -> String {
 
 fn read_claude_config_email() -> Option<String> {
     let p = user_home().join(".claude.json");
-    let raw = fs::read_to_string(p).ok()?;
+    let raw = read_file_to_string_bounded(&p, MAX_SMALL_JSON_BYTES).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     v.get("oauthAccount")
         .and_then(|a| a.get("emailAddress").or_else(|| a.get("email")))
@@ -4457,7 +4503,7 @@ fn find_grok_executable(grok_dir: &Path) -> Option<PathBuf> {
 
 fn read_grok_cached_plan(grok_dir: &Path) -> Option<String> {
     for name in ["settings_cache.json", "settings.json"] {
-        if let Ok(raw) = fs::read_to_string(grok_dir.join(name)) {
+        if let Ok(raw) = read_file_to_string_bounded(&grok_dir.join(name), MAX_SMALL_JSON_BYTES) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 if let Some(p) = find_string_recursive(&v, &["plan", "planName", "tier", "subscriptionTier"]) {
                     return Some(p);
@@ -4469,7 +4515,7 @@ fn read_grok_cached_plan(grok_dir: &Path) -> Option<String> {
 }
 
 fn read_grok_auth_token(auth_path: &Path) -> (Option<String>, Option<String>, Option<String>) {
-    if let Ok(raw) = fs::read_to_string(auth_path) {
+    if let Ok(raw) = read_file_to_string_bounded(auth_path, MAX_SMALL_JSON_BYTES) {
         if let Ok(val) = serde_json::from_str::<Value>(&raw) {
             let tok = find_string_recursive(&val, &["key", "access_token", "accessToken", "token"]);
             let rt = find_string_recursive(&val, &["refresh_token", "refreshToken"]);
@@ -4580,7 +4626,7 @@ async fn refresh_grok_token(
     let prev_tok_s = prev_tok.to_string();
     let new_tok_s = new_tok.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(raw) = fs::read_to_string(&path_save) {
+        if let Ok(raw) = read_file_to_string_bounded(&path_save, MAX_SMALL_JSON_BYTES) {
             if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
                 fn patch_obj(v: &mut Value, prev: &str, next: &str, next_rt: Option<&str>) -> bool {
                     if let Some(map) = v.as_object_mut() {
@@ -4672,45 +4718,24 @@ fn parse_grok_billing_card(
     }
     let mut windows = Vec::new();
     if used_pct.is_some() {
-        windows.push(QuotaWindow {
-            label: "7d".into(),
-            used_percent: used_pct,
-            resets_at,
-            duration_seconds: 7 * 86_400,
-            unlimited: false,
-            previous_reset: None,
-            pace_hint: None,
-            pace: None,
-            token_estimate: None,
-        });
+        windows.push(QuotaWindow::new("7d", used_pct, resets_at, 7 * 86_400));
     }
-    Some(QuotaCard {
-        key: "grok.local".into(),
-        provider: "grok".into(),
-        label: "Grok".into(),
-        badge: plan,
-        accent: "#94c5ff".into(),
-        active: true,
-        account_hint: local_selector.as_deref().map(mask_email).or(local_selector.clone()),
-        selector: local_selector
-            .as_deref()
-            .map(|s| format!("grok.{}", &sha256_hex(s.to_ascii_lowercase().as_bytes())[..10])),
-        identity_hash: hash_usage_identity(local_selector.as_deref()),
-        source: "api".into(),
-        windows,
-        balance_text: prepaid.map(|p| format!("${p:.2}")),
-        credits_balance: prepaid,
-        subscription_active_until: subscription_until(root),
-        benefits: QuotaBenefits::from_usage(root),
-        reset_cards: None,
-        account_today_tokens: None,
-        account_today_date: None,
-        account_today_source: None,
-        account_lifetime_tokens: None,
-        captured_at: Some(now),
-        attempted_at: Some(now),
-        error: None,
-    })
+    let mut c = QuotaCard::new_base("grok.local", "grok", "Grok", "#94c5ff", "api");
+    c.badge = plan;
+    c.active = true;
+    c.account_hint = local_selector.as_deref().map(mask_email).or(local_selector.clone());
+    c.selector = local_selector
+        .as_deref()
+        .map(|s| format!("grok.{}", &sha256_hex(s.to_ascii_lowercase().as_bytes())[..10]));
+    c.identity_hash = hash_usage_identity(local_selector.as_deref());
+    c.windows = windows;
+    c.balance_text = prepaid.map(|p| format!("${p:.2}"));
+    c.credits_balance = prepaid;
+    c.subscription_active_until = subscription_until(root);
+    c.benefits = QuotaBenefits::from_usage(root);
+    c.captured_at = Some(now);
+    c.attempted_at = Some(now);
+    Some(c)
 }
 
 fn read_copilot_oauth_token() -> Option<String> {
@@ -4721,7 +4746,7 @@ fn read_copilot_oauth_token() -> Option<String> {
         user_home().join(".config").join("github-copilot").join("apps.json"),
     ];
     for p in candidates {
-        if let Ok(raw) = fs::read_to_string(p) {
+        if let Ok(raw) = read_file_to_string_bounded(&p, MAX_SMALL_JSON_BYTES) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 if let Some(tok) = find_string_recursive(&v, &["oauth_token", "token"]) {
                     return Some(tok);
@@ -4743,7 +4768,7 @@ fn read_provider_api_key(paths: &AppPaths, provider: &str, env_var: &str) -> Opt
         .join("providers")
         .join(provider)
         .join("accounts.json");
-    if let Ok(raw) = fs::read_to_string(acc_p) {
+    if let Ok(raw) = read_file_to_string_bounded(&acc_p, MAX_SMALL_JSON_BYTES) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if let Some(k) = find_string_recursive(&v, &["apiKey", "api_key", "key", "token"]) {
                 return Some(k);
@@ -4756,7 +4781,7 @@ fn read_provider_api_key(paths: &AppPaths, provider: &str, env_var: &str) -> Opt
             .join("share")
             .join("opencode")
             .join("auth.json");
-        if let Ok(raw) = fs::read_to_string(oc_p) {
+        if let Ok(raw) = read_file_to_string_bounded(&oc_p, MAX_SMALL_JSON_BYTES) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 if let Some(k) = find_string_recursive(&v, &["key", "apiKey", "access_token"]) {
                     return Some(k);
@@ -4788,7 +4813,7 @@ fn read_xai_credentials(paths: &AppPaths) -> Option<(String, String)> {
         return Some((k, t));
     }
     let acc_p = paths.data_dir.join("providers").join("xai").join("accounts.json");
-    let raw = fs::read_to_string(acc_p).ok()?;
+    let raw = read_file_to_string_bounded(&acc_p, MAX_SMALL_JSON_BYTES).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let k = find_string_recursive(&v, &["managementApiKey", "apiKey", "api_key", "key"])?;
     let t = find_string_recursive(&v, &["teamId", "team_id"])
@@ -4804,7 +4829,9 @@ fn resolve_deepseek_api_key(paths: &AppPaths) -> Option<String> {
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| user_home().join(".dsh"));
     let mut env_name = "DEEPSEEK_API_KEY".to_string();
-    if let Ok(settings_yaml) = fs::read_to_string(dsh_home.join("settings.yaml")) {
+    if let Ok(settings_yaml) =
+        read_file_to_string_bounded(&dsh_home.join("settings.yaml"), MAX_SMALL_JSON_BYTES)
+    {
         for line in settings_yaml.lines() {
             if let Some(rest) = line.trim().strip_prefix("apiKeyEnv:") {
                 let no_comment = rest.split('#').next().unwrap_or(rest);
@@ -4830,7 +4857,7 @@ fn resolve_deepseek_api_key(paths: &AppPaths) -> Option<String> {
         }
     }
     for fname in [".credentials.yaml", ".env"] {
-        if let Ok(raw) = fs::read_to_string(dsh_home.join(fname)) {
+        if let Ok(raw) = read_file_to_string_bounded(&dsh_home.join(fname), MAX_SMALL_JSON_BYTES) {
             for line in raw.lines() {
                 let t = line.trim();
                 if t.is_empty() || t.starts_with('#') {
@@ -4888,11 +4915,12 @@ fn find_string_recursive(val: &Value, keys: &[&str]) -> Option<String> {
 /// Enrich quota windows with recorded `previousReset` from `quota-cache.json` and structured pace forecasts,
 /// and sort Codex accounts Pro -> Plus -> Free -> remaining descending.
 fn enrich_cards_with_history_and_pace(paths: &AppPaths, cards: &mut [QuotaCard], now: DateTime<Utc>) {
-    let reset_history: Map<String, Value> = fs::read_to_string(paths.quota_cache_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
-        .unwrap_or_default();
+    let reset_history: Map<String, Value> =
+        read_file_to_string_bounded(&paths.quota_cache_path(), MAX_STORE_FILE_BYTES)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
+            .unwrap_or_default();
     let rate_hist = QuotaRateHistory::load(paths);
     let token_tracker = CodexQuotaTokenTracker::load(paths);
     enrich_cards_with_map(cards, &reset_history, Some(&rate_hist), Some(&token_tracker), now);
@@ -5902,5 +5930,212 @@ mod tests {
             assert_eq!(parsed.pointer("/token/refresh_token").and_then(|v| v.as_str()), Some("1//test-refresh"));
         }
         assert!(!ent_dir.exists(), "TempDirGuard must clean up enterprise temp dir on drop");
+    }
+
+    #[tokio::test]
+    async fn agy_accounts_keep_stable_vault_key_across_transient_local_failure_and_recovery() {
+        let now = Utc::now();
+        let email1 = "ultra1@example.test";
+        let email2 = "ultra2@example.test";
+        let id1 = crate::paths::provider_account_selector("antigravity", email1);
+        let id2 = crate::paths::provider_account_selector("antigravity", email2);
+        let sub_until = now + ChronoDuration::days(15);
+
+        let mk_vault = |id: &str, email: &str, plan: &str| accounts::ImportedProviderAccount {
+            account_id: id.into(),
+            provider: "antigravity".into(),
+            label: mask_email(email),
+            email: Some(email.into()),
+            login: None,
+            plan: Some(plan.into()),
+            access_token: "ya29.test".into(),
+            refresh_token: "1//test".into(),
+            token_type: Some("Bearer".into()),
+            expires_at: Some(now + ChronoDuration::hours(1)),
+            oauth_client_key: Some("antigravity_unified".into()),
+            token_endpoint: None,
+            client_id: None,
+            subscription_active_until: Some(sub_until),
+            import_source: "cockpit".into(),
+            imported_at: Some(now),
+            verified_at: None,
+            updated_at: Some(now),
+        };
+        let vault_accounts = vec![
+            mk_vault(&id1, email1, "g1-ultra-tier"),
+            mk_vault(&id2, email2, "g1-pro-tier"),
+        ];
+        let mk_win = move |used: f64| {
+            vec![QuotaWindow {
+                label: "Gemini · 7d".into(),
+                used_percent: Some(used),
+                resets_at: Some(now + ChronoDuration::days(3)),
+                duration_seconds: 604_800,
+                unlimited: false,
+                previous_reset: None,
+                pace_hint: None,
+                pace: None,
+                token_estimate: None,
+            }]
+        };
+        let mk_vault_card = move |acc: accounts::ImportedProviderAccount, used: f64, at: DateTime<Utc>| {
+            let mut c = QuotaCard::new_base(
+                acc.account_id.clone(),
+                "antigravity",
+                acc.masked_label(),
+                "#739df5",
+                "agy-vault",
+            );
+            c.badge = acc.plan.clone();
+            c.account_hint = Some(acc.masked_label());
+            c.selector = Some(acc.account_id.clone());
+            c.identity_hash = acc.identity_hash();
+            c.windows = mk_win(used);
+            c.captured_at = Some(at);
+            c.attempted_at = Some(at);
+            c
+        };
+
+        // Tick 1: `fetch_antigravity_local` fails transiently -> vault emits `id1` and `id2`.
+        let (cards_t1, miss_t1) = fetch_antigravity_accounts_with(
+            &vault_accounts,
+            &HashMap::new(),
+            &HashSet::new(),
+            Some(email1),
+            None,
+            false,
+            false,
+            now,
+            || async { None },
+            move |acc| async move { mk_vault_card(acc, 18.0, now) },
+        )
+        .await;
+        assert_eq!(miss_t1, Some(Some(now)));
+        assert_eq!(cards_t1.len(), 2);
+        assert!(cards_t1.iter().any(|c| c.key == id1 && c.source == "agy-vault"));
+        assert!(cards_t1.iter().any(|c| c.key == id2 && c.source == "agy-vault"));
+
+        // Tick 2 (16m later): `fetch_antigravity_local` recovers for `email1`.
+        // The SAME account MUST keep key `id1` (never flip to `"antigravity.local"`),
+        // retain `source = "agy-cli"` & `active = true`, supplement missing vault metadata,
+        // and not emit a duplicate card for `email1`.
+        let t2 = now + ChronoDuration::minutes(16);
+        let prev_t2: HashMap<String, QuotaCard> =
+            cards_t1.into_iter().map(|c| (c.key.clone(), c)).collect();
+        let (cards_t2, miss_t2) = fetch_antigravity_accounts_with(
+            &vault_accounts,
+            &prev_t2,
+            &HashSet::new(),
+            Some(email1),
+            miss_t1.flatten(),
+            false,
+            false,
+            t2,
+            || async move {
+                let mut c = QuotaCard::new_base(
+                    "antigravity.local",
+                    "antigravity",
+                    "Antigravity",
+                    "#739df5",
+                    "agy-cli",
+                );
+                c.active = true;
+                c.identity_hash = hash_usage_identity(Some(email1));
+                c.windows = mk_win(24.0);
+                c.captured_at = Some(t2);
+                c.attempted_at = Some(t2);
+                Some(c)
+            },
+            move |acc| async move { mk_vault_card(acc, 31.0, t2) },
+        )
+        .await;
+        assert_eq!(miss_t2, Some(None), "local recovery clears miss cooldown");
+        assert_eq!(cards_t2.len(), 2, "must not duplicate local+vault account");
+        let recovered = cards_t2.iter().find(|c| c.key == id1).expect("key stays id1");
+        assert_eq!(recovered.selector.as_deref(), Some(id1.as_str()));
+        assert_eq!(recovered.source, "agy-cli");
+        assert!(recovered.active);
+        assert_eq!(recovered.badge.as_deref(), Some("g1-ultra-tier"));
+        assert_eq!(recovered.subscription_active_until, Some(sub_until));
+        assert_eq!(recovered.windows[0].used_percent, Some(24.0));
+        assert!(
+            cards_t2.iter().all(|c| c.key != "antigravity.local"),
+            "vault-matched local account must never flip to antigravity.local"
+        );
+
+        // Tick 3 (2m later, non-forced): cooldown reuse finds `id1` directly without re-running local CLI!
+        let t3 = t2 + ChronoDuration::minutes(2);
+        let prev_t3: HashMap<String, QuotaCard> =
+            cards_t2.into_iter().map(|c| (c.key.clone(), c)).collect();
+        let local_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local_called_c = local_called.clone();
+        let (cards_t3, _) = fetch_antigravity_accounts_with(
+            &vault_accounts,
+            &prev_t3,
+            &HashSet::new(),
+            Some(email1),
+            None,
+            false,
+            false,
+            t3,
+            move || async move {
+                local_called_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                None
+            },
+            move |acc| async move { mk_vault_card(acc, 99.0, t3) },
+        )
+        .await;
+        assert!(!local_called.load(std::sync::atomic::Ordering::SeqCst), "cooldown should reuse cached id1");
+        assert_eq!(cards_t3.len(), 2);
+        assert_eq!(cards_t3.iter().find(|c| c.key == id1).unwrap().windows[0].used_percent, Some(24.0));
+
+        // Standalone non-vault local account keeps `"antigravity.local"` for 100% compatibility.
+        let (solo_cards, _) = fetch_antigravity_accounts_with(
+            &[],
+            &HashMap::new(),
+            &HashSet::new(),
+            Some(email1),
+            None,
+            false,
+            false,
+            t3,
+            || async move {
+                let mut c = QuotaCard::new_base(
+                    "antigravity.local",
+                    "antigravity",
+                    "Antigravity",
+                    "#739df5",
+                    "agy-cli",
+                );
+                c.active = true;
+                c.identity_hash = hash_usage_identity(Some(email1));
+                c.windows = mk_win(10.0);
+                c.captured_at = Some(t3);
+                Some(c)
+            },
+            move |acc| async move { mk_vault_card(acc, 0.0, t3) },
+        )
+        .await;
+        assert_eq!(solo_cards.len(), 1);
+        assert_eq!(solo_cards[0].key, "antigravity.local");
+    }
+
+    #[test]
+    fn parse_agy_cli_json_and_grok_token_endpoint_guards_reject_malformed_inputs() {
+        // Inverted braces must never panic!
+        assert!(parse_agy_cli_json("} noisy output {").is_none());
+        assert_eq!(
+            parse_agy_cli_json("warning line\n{\"ok\":true}\ntrailer")
+                .and_then(|v| v.get("ok").and_then(|x| x.as_bool())),
+            Some(true)
+        );
+
+        assert!(is_allowed_grok_token_endpoint("https://auth.x.ai/oauth2/token"));
+        assert!(is_allowed_grok_token_endpoint("https://x.ai/oauth2/token"));
+        assert!(is_allowed_grok_token_endpoint("https://accounts.grok.com/oauth2/token"));
+        assert!(!is_allowed_grok_token_endpoint("http://auth.x.ai/oauth2/token"));
+        assert!(!is_allowed_grok_token_endpoint("https://evil.example/oauth2/token"));
+        assert!(!is_allowed_grok_token_endpoint("https://notx.ai/oauth2/token"));
+        assert!(!is_allowed_grok_token_endpoint("https://user:pass@auth.x.ai/oauth2/token"));
     }
 }
