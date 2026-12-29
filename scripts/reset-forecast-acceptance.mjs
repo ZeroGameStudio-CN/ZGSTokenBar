@@ -50,7 +50,8 @@ function invoke(args, expectedStatus = 0) {
 
 const nowIso = new Date().toISOString();
 const futureIso = new Date(Date.now() + 8 * 3600 * 1000).toISOString();
-const recentIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+const recentIso = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+const agedIso = new Date(Date.now() - 18 * 3600 * 1000).toISOString();
 
 const mockPayload = {
   schemaVersion: 1,
@@ -92,7 +93,7 @@ const mockPayload = {
       latestReset: {
         eventId: '2137657618319728735',
         signal: 'rolling_out',
-        announcedAt: recentIso,
+        announcedAt: agedIso,
         summaryZh: 'AGY 宣布重置 Gemini 额度。',
         originalText: 'Resetting Gemini quota again for all Antigravity users!',
         url: 'https://x.com/_mohansolo/status/2137657618319728735',
@@ -164,7 +165,8 @@ try {
   assert.equal(ref.result.snapshot.stale, false);
   assert.equal(ref.result.snapshot.providers.codex.status, 'imminent');
   assert.equal(ref.result.snapshot.providers.codex.activeForecast.eventId, '2137714741552595054');
-  assert.equal(ref.result.snapshot.providers.antigravity.status, 'rolling_out');
+  assert.equal(ref.result.snapshot.providers.antigravity.status, 'quiet');
+  assert.equal(ref.result.snapshot.providers.antigravity.latestReset.signal, 'completed');
   assert.deepEqual(ref.result.snapshot.providers.antigravity.latestReset.modelScope, ['Gemini']);
 
   // Read back cached status without hitting network again

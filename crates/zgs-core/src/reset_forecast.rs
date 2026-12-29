@@ -115,17 +115,19 @@ impl ProviderResetForecast {
         None
     }
 
-    /// Dock badge classification: `Some("imminent" | "banked" | "completed")` when attention-worthy.
+    /// Dock badge classification: only surface pending/actionable forecasts
+    /// (`imminent` / `precursor` -> amber, `banked` -> cyan).
+    /// Already rolling-out or completed resets do not leave a lingering dot on the taskbar.
     pub fn dock_badge(&self) -> Option<&'static str> {
         match self.status.as_str() {
             "imminent" | "precursor" => Some("imminent"),
             "banked" => Some("banked"),
-            "rolling_out" | "completed" => Some("completed"),
             _ => None,
         }
     }
 
     pub fn recompute_status(&mut self, now: DateTime<Utc>) {
+        const FRESH_RESET_WINDOW_SECS: i64 = 2 * 3600;
         let mut all: Vec<ResetForecastEvent> = Vec::new();
         if let Some(ev) = &self.active_forecast {
             all.push(ev.clone());
@@ -138,6 +140,15 @@ impl ProviderResetForecast {
         for ev in &self.recent_events {
             if !all.iter().any(|x| x.event_id == ev.event_id) {
                 all.push(ev.clone());
+            }
+        }
+        for ev in &mut all {
+            if ev.signal == "rolling_out"
+                && ev
+                    .announced_at
+                    .is_some_and(|t| (now - t).num_seconds() > FRESH_RESET_WINDOW_SECS)
+            {
+                ev.signal = "completed".to_string();
             }
         }
         all.sort_by(|a, b| {
@@ -185,14 +196,14 @@ impl ProviderResetForecast {
         self.status = if let Some(f) = &active_forecast {
             f.signal.clone()
         } else if let Some(rst) = &latest_reset {
-            let age_hours = rst
+            let age_secs = rst
                 .announced_at
                 .map(|t| (now - t).num_seconds())
                 .unwrap_or(i64::MAX);
-            if rst.signal == "rolling_out" && age_hours <= 24 * 3600 {
-                "rolling_out".to_string()
-            } else if rst.signal == "completed" && age_hours <= 12 * 3600 {
-                "completed".to_string()
+            if matches!(rst.signal.as_str(), "rolling_out" | "completed")
+                && age_secs <= FRESH_RESET_WINDOW_SECS
+            {
+                rst.signal.clone()
             } else {
                 "quiet".to_string()
             }
@@ -1089,7 +1100,7 @@ pub fn evaluate_alert(
         if matches!(ev.signal.as_str(), "completed" | "rolling_out")
             && ev
                 .announced_at
-                .is_some_and(|t| (now - t).num_seconds() > 12 * 3600)
+                .is_some_and(|t| (now - t).num_seconds() > 2 * 3600)
         {
             continue;
         }
@@ -1308,8 +1319,18 @@ mod tests {
         assert!(!snap.stale);
         assert_eq!(snap.providers["codex"].status, "imminent");
         assert_eq!(snap.providers["codex"].dock_badge(), Some("imminent"));
-        assert_eq!(snap.providers["antigravity"].status, "rolling_out");
-        assert_eq!(snap.providers["antigravity"].dock_badge(), Some("completed"));
+        // 18h-old upstream `rolling_out` ages out to quiet/completed with no lingering dock badge
+        assert_eq!(snap.providers["antigravity"].status, "quiet");
+        assert_eq!(
+            snap.providers["antigravity"]
+                .latest_reset
+                .as_ref()
+                .unwrap()
+                .signal,
+            "completed"
+        );
+        assert_eq!(snap.providers["antigravity"].dock_badge(), None);
+        assert_eq!(snap.active_count(), 1);
 
         // 8 hours past expectedAt -> expires to quiet
         let later = DateTime::parse_from_rfc3339("2026-12-30T16:00:00Z")
@@ -1360,19 +1381,21 @@ mod tests {
             "events": [{
                 "eventId": "antigravity-2137657618319728735",
                 "lifecycle": "rolling_out",
-                "announcementAt": "2026-12-28T21:11:06Z",
+                "announcementAt": "2026-12-29T13:30:00Z",
                 "modelScope": {"models": ["Gemini"]},
                 "evidence": [{
                     "postId": "2137657618319728735",
                     "author": "_mohansolo",
                     "sourceUrl": "https://x.com/_mohansolo/status/2137657618319728735",
-                    "publishedAt": "2026-12-28T21:11:06Z",
+                    "publishedAt": "2026-12-29T13:30:00Z",
                     "text": "Resetting Gemini quota again for all Antigravity users!"
                 }]
             }]
         });
         let agy = parse_nextreset_agy_v1(&agy_json, now).expect("agy parsed");
         assert_eq!(agy.status, "rolling_out");
+        // Even fresh rolling_out must not leave a lingering green dot on the taskbar ring.
+        assert_eq!(agy.dock_badge(), None);
         assert_eq!(
             agy.latest_reset.as_ref().unwrap().model_scope,
             vec!["Gemini".to_string()]

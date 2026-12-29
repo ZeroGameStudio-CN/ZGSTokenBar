@@ -1338,7 +1338,9 @@
             : t('近期未收到官方全站重置通知', 'No recent official reset notice');
           const timeLine = ev?.expectedAt
             ? `${t('预计', 'ETA')} <b class="tnum">${esc(fmtLocalShort(ev.expectedAt))}</b> · <span class="amber tnum">${esc(fmtReset(ev.expectedAt))}</span>`
-            : (ev?.announcedAt ? `${t('公告于', 'Posted')} <span class="tnum">${esc(fmtLocalShort(ev.announcedAt))}</span>` : '');
+            : (ev?.announcedAt
+              ? `${(!p.activeForecast && p.status === 'quiet') ? t('上次重置', 'Last reset') : t('公告于', 'Posted')} <span class="tnum">${esc(fmtLocalShort(ev.announcedAt))}</span>`
+              : '');
           const scopeChips = (ev?.modelScope || []).map(m => `<span class="badge">${esc(m)}</span>`).join('');
           const linkBtn = ev?.url
             ? `<button class="tiny-btn" data-notice-url="${esc(ev.url)}">${t('原帖 ↗', 'Source ↗')}</button>`
