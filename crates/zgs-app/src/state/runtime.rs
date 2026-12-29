@@ -364,6 +364,9 @@ pub(super) fn apply_router_poll(current: &mut RouterOverview, mut next: RouterOv
         if next.verify_overview.is_none() {
             next.verify_overview = current.verify_overview.take();
             next.verify_queued_count = current.verify_queued_count;
+            next.verify_blocked_count = current.verify_blocked_count;
+            next.verify_source = current.verify_source.take();
+            next.compute_admission = current.compute_admission.take();
             next.queued_count += next.verify_queued_count;
             next.running_count += next.verify_overview.as_ref().map_or(0, zgs_core::router::verify_running_count);
         }

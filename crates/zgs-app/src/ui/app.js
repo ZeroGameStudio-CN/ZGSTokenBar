@@ -1672,7 +1672,68 @@
     const histMeta = rd.historyMeta || {};
     const vCounts = v.counts || {};
     const adm = v.admission || null;
+    const compAdm = r.computeAdmission || v.computeAdmission || null;
     const branchLocks = v.branchLocks || [];
+    const blockedCount = v.blockedSummary?.count ?? r.verifyBlockedCount
+      ?? vActive.filter(a => a && a.phase === 'blocked_needs_operator').length;
+
+    const isGenericSlotLabel = lbl => {
+      const s = String(lbl || '').trim().toLowerCase();
+      return !s || ['pob 无头', 'pob headless', '无头', 'headless', '验证槽位', 'verify slot'].includes(s);
+    };
+    const fmtHostLabel = (hostId, slotId) => {
+      const h = String(hostId || '').trim();
+      if (h) {
+        const low = h.toLowerCase();
+        if (low === 'local' || low === 'localhost') return '9950';
+        if (low === 'zgs-dev-macos-01' || low.includes('macos') || low.includes('m5')) return 'M5';
+        const base = h.split('.')[0].replace(/^zgs-(?:dev-)?/i, '') || h.split('.')[0];
+        return base.slice(0, 14);
+      }
+      const sid = String(slotId || '').trim().toLowerCase();
+      if (sid.includes('_m5_') || sid.includes('-m5-') || sid.endsWith('_m5') || sid.startsWith('m5_')) return 'M5';
+      if (sid.startsWith('pob_gui') || sid.startsWith('pob_headless') || sid.startsWith('ze_host')) return '9950';
+      return '';
+    };
+    const fmtSlotRev = s => {
+      if (s?.revisionLabel) return String(s.revisionLabel);
+      if (s?.loadedChangeset != null && Number(s.loadedChangeset) > 0) return `cs${s.loadedChangeset}`;
+      const raw = String(s?.loadedRev || '').trim();
+      if (!raw) return '';
+      if (/^cs:/i.test(raw)) return `cs${raw.slice(3).trim()}`;
+      if (/^[0-9a-f]{10,}$/i.test(raw)) return raw.slice(0, 7);
+      return raw.slice(0, 12);
+    };
+    const slotHostMap = new Map();
+    const labelDupCounts = new Map();
+    for (const s of slots) {
+      const dl = String(s?.displayLabel || '').trim();
+      if (dl) labelDupCounts.set(dl, (labelDupCounts.get(dl) || 0) + 1);
+      if (s?.slotId) {
+        const hl = s.hostLabel || fmtHostLabel(s.hostId, s.slotId);
+        if (hl) slotHostMap.set(s.slotId, hl);
+      }
+    }
+    const cleanSlotName = s => {
+      if (s?.slotDisplayName) return String(s.slotDisplayName);
+      const sid = String(s?.slotId || '').trim();
+      const dl = String(s?.displayLabel || '').trim();
+      if (!dl) return sid;
+      if (sid && (isGenericSlotLabel(dl) || (labelDupCounts.get(dl) || 0) > 1)) return sid;
+      return dl;
+    };
+    const slotCanCheckin = s => {
+      if (typeof s?.canCheckin === 'boolean') return s.canCheckin;
+      if (Array.isArray(s?.capabilities)) return s.capabilities.includes('checkin');
+      return null;
+    };
+    const cleanTaskText = (it) => {
+      if (it?.displayName) return String(it.displayName);
+      const raw = String(it?.task || it?.sourceTaskId || it?.id || '');
+      const idx = raw.indexOf(' · ');
+      if (idx > 0 && isGenericSlotLabel(raw.slice(0, idx))) return raw.slice(idx + 3).trim();
+      return raw;
+    };
 
     const scrollEl = $('r-scroll');
     const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
@@ -1711,20 +1772,34 @@
       if (r.stale) {
         parts.push(uiBanner('danger', `⚠ ${t('Router 服务暂时断连，以下为最后有效只读状态（控制已禁用）', 'Router offline — showing last-good read-only state')}`));
       }
-      if (adm || (vCounts.blockedSlots > 0) || (vCounts.gateWaiting > 0) || (branchLocks.length > 0)) {
+      if (compAdm || adm || (vCounts.blockedSlots > 0) || (vCounts.gateWaiting > 0) || (branchLocks.length > 0) || blockedCount > 0) {
         const chips = [];
-        if (adm) {
-          if (adm.limit != null) chips.push(`${t('并发上限', 'Limit')} ${esc(adm.limit)}${adm.testLimit != null ? ` / Test ${esc(adm.testLimit)}` : ''}`);
-          if (adm.pressure) chips.push(`${t('负载', 'Pressure')} ${esc(adm.pressure)}`);
-          if (adm.cpuPercent != null) chips.push(`CPU ${Number(adm.cpuPercent).toFixed(0)}%`);
-          if (adm.availableMb != null) chips.push(`${t('可用内存', 'Avail RAM')} ${(Number(adm.availableMb) / 1024).toFixed(1)}G`);
+        if (compAdm) {
+          const engParts = [compAdm.engine || 'v6'];
+          if (compAdm.targetSeq != null) engParts.push(`#${compAdm.targetSeq}`);
+          if (compAdm.revision) engParts.push(String(compAdm.revision).slice(0, 7));
+          if (compAdm.source === 'direct-core-fallback') engParts.push(t('回退18761', 'fallback 18761'));
+          chips.push(`<span class="badge">${esc(engParts.join(' · '))}</span>`);
+          for (const node of (compAdm.nodes || [])) {
+            const reason = zh() ? (node.reasonZh || node.reasonCode || '') : (node.reasonEn || node.reasonCode || '');
+            const cls = node.reasonCode === 'dispatchable' ? 'gen'
+              : ['offline', 'draining', 'rollout_paused', 'plan_stale'].includes(node.reasonCode) ? 'danger' : 'amber';
+            chips.push(`<span class="badge ${cls}">${esc(`${node.hostLabel} ${node.limit}/${node.capacity} ${reason}`.trim())}</span>`);
+          }
         }
-        if (vCounts.blockedSlots > 0) chips.push(`<span class="danger">${t('阻塞槽位', 'Blocked')} ${vCounts.blockedSlots}</span>`);
-        if (vCounts.gateWaiting > 0) chips.push(`<span class="amber">${t('门禁等待', 'Gate Wait')} ${vCounts.gateWaiting}</span>`);
-        if (vCounts.cleanupWaiting > 0) chips.push(`<span class="amber">${t('待清理', 'Clean Wait')} ${vCounts.cleanupWaiting}</span>`);
-        if (branchLocks.length > 0) chips.push(`${t('分支锁', 'Branch Locks')} ${branchLocks.length}`);
+        if (adm) {
+          if (adm.limit != null && !compAdm) chips.push(`<span class="badge">${t('并发上限', 'Limit')} ${esc(adm.limit)}${adm.testLimit != null ? ` / Test ${esc(adm.testLimit)}` : ''}</span>`);
+          if (adm.pressure && adm.pressure !== 'normal') chips.push(`<span class="badge amber">${t('负载', 'Pressure')} ${esc(adm.pressure)}</span>`);
+          if (adm.cpuPercent != null) chips.push(`<span class="badge">CPU ${Number(adm.cpuPercent).toFixed(0)}%</span>`);
+          if (adm.availableMb != null) chips.push(`<span class="badge">${t('可用内存', 'Avail RAM')} ${(Number(adm.availableMb) / 1024).toFixed(1)}G</span>`);
+        }
+        if (vCounts.blockedSlots > 0) chips.push(`<span class="badge danger">${t('阻塞槽位', 'Blocked Slots')} ${vCounts.blockedSlots}</span>`);
+        if (blockedCount > 0) chips.push(`<span class="badge amber" title="${esc(t('历史 blocked_needs_operator 记录，与当前运行任务分离', 'Historical blocked_needs_operator records separated from live runs'))}">${t('历史阻塞', 'Hist Blocked')} ${blockedCount}</span>`);
+        if (vCounts.gateWaiting > 0) chips.push(`<span class="badge amber">${t('门禁等待', 'Gate Wait')} ${vCounts.gateWaiting}</span>`);
+        if (vCounts.cleanupWaiting > 0) chips.push(`<span class="badge amber">${t('待清理', 'Clean Wait')} ${vCounts.cleanupWaiting}</span>`);
+        if (branchLocks.length > 0) chips.push(`<span class="badge">${t('分支锁', 'Branch Locks')} ${branchLocks.length}</span>`);
         if (chips.length) {
-          parts.push(`<div class="chip-bar">${chips.map(c => `<span class="badge">${c}</span>`).join('')}</div>`);
+          parts.push(`<div class="chip-bar">${chips.join('')}</div>`);
         }
       }
       setHtml(bannerEl, parts.join(''));
@@ -1815,7 +1890,8 @@
       }
       if (S.routerSlot && (item.slotId || item.slotLabel) !== S.routerSlot) return false;
       if (q) {
-        const hay = `${item.displayName || ''} ${item.task || ''} ${item.sourceTaskId || ''} ${item.slotLabel || ''} ${item.slotId || ''} ${item.repoBranchKey || ''} ${item.phase || ''} ${item.verifyKind || ''}`.toLowerCase();
+        const hl = item.hostLabel || fmtHostLabel(item.hostId, item.slotId);
+        const hay = `${item.displayName || ''} ${item.task || ''} ${item.sourceTaskId || ''} ${item.slotLabel || ''} ${item.slotId || ''} ${hl} ${item.hostId || ''} ${item.repoBranchKey || ''} ${item.phase || ''} ${item.verifyKind || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1846,8 +1922,10 @@
         const taskLbl = act?.displayName || act?.sourceTaskId || (alert ? s.dirtySummary?.error || s.lastError : '') || '';
         const ramStr = s.editorRamMb ? ` · ${(s.editorRamMb / 1024).toFixed(1)}G` : '';
         const mode = s.editorModeActive || s.editorMode || '';
-        const cs = s.loadedChangeset ?? '—';
-        return { sid, lbl: s.displayLabel || s.slotId, selected, st, busy, reclaiming, alert, act, startedTs, hbTs: busy ? s.heartbeatAt : null, taskLbl, ramStr, mode, cs };
+        const rev = fmtSlotRev(s) || '—';
+        const hostLbl = s.hostLabel || fmtHostLabel(s.hostId, s.slotId);
+        const canCheckin = slotCanCheckin(s);
+        return { sid, lbl: cleanSlotName(s), hostLbl, canCheckin, selected, st, busy, reclaiming, alert, act, startedTs, hbTs: busy ? s.heartbeatAt : null, taskLbl, ramStr, mode, rev };
       });
       const slotsHtml = slotItems.length === 0
         ? `<div class="muted">${t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`
@@ -1863,13 +1941,17 @@
               : x.reclaiming ? t('清理中', 'Cleanup')
               : x.busy ? t('占用中', 'Busy')
               : ['clean', 'idle'].includes(x.st) ? t('空闲', 'Idle') : t('未知', 'Unknown');
+            const hostChip = x.hostLbl ? `<span class="badge">${esc(x.hostLbl)}</span>` : '';
+            const capChip = x.canCheckin === true
+              ? `<span class="badge gen">${t('签入', 'Checkin')}</span>`
+              : (x.canCheckin === false ? `<span class="badge">${t('仅验', 'Verify')}</span>` : '');
             return `<div class="card slot-card ${x.selected ? 'slot-active' : ''} ${x.alert ? 'slot-alert' : ''}" data-rslot="${esc(x.sid)}">
               <div class="card-head">
-                <b class="trunc">${esc(x.lbl)}</b>
+                <span class="row-sm trunc">${hostChip}<b class="trunc">${esc(x.lbl)}</b>${capChip}</span>
                 <span class="badge ${badgeCls}"${badgeAttr}>${esc(stText)}</span>
               </div>
               ${x.taskLbl ? `<div class="trunc text-body ${x.alert ? 'danger' : ''}">${esc(x.taskLbl)}${x.act?.phase ? ` <span class="muted">· ${esc(x.act.phase)}</span>` : ''}</div>` : ''}
-              <div class="card-sub trunc">${esc(x.mode)} · cs:${esc(x.cs)}${esc(x.ramStr)}${hbSpan}</div>
+              <div class="card-sub trunc">${esc(x.mode)} · ${esc(x.rev)}${esc(x.ramStr)}${hbSpan}</div>
             </div>`;
           }).join('');
       setHtml(slotsGrid, slotsHtml);
@@ -1881,12 +1963,16 @@
       if (!lease) continue;
       const a = leaseJob(s) || s;
       if (!matchFilter(a)) continue;
+      const hostLbl = s.hostLabel || fmtHostLabel(s.hostId, s.slotId);
+      const canCheckin = slotCanCheckin(s);
       allActive.push({
         raw: { ...a, queueSeconds: lease.queueSeconds, occupiedSeconds: lease.occupiedSeconds },
         direct: false,
         projectKey: a.projectKey || '',
         requestId: lease.submissionId,
-        slot: s.slotId,
+        slot: cleanSlotName(s),
+        hostLbl,
+        canCheckin,
         task: a.displayName || a.sourceTaskId || lease.submissionId,
         phase: a.phase || a.verifyKind || s.state,
         startedAt: lease.occupiedSince,
@@ -1953,7 +2039,7 @@
         <tbody>${allActive.map((item, idx) => {
           const startedMs = toEpochMs(item.startedAt);
           return `<tr class="clickable" data-rjson="${idx}">
-            <td><b>${esc(item.slot)}</b></td>
+            <td>${item.hostLbl ? `<span class="badge">${esc(item.hostLbl)}</span> ` : ''}<b>${esc(item.slot)}</b>${item.canCheckin === true ? ` <span class="badge gen">${t('签入', 'Checkin')}</span>` : (item.canCheckin === false ? ` <span class="badge">${t('仅验', 'Verify')}</span>` : '')}</td>
             <td class="trunc">${esc(item.task)}</td>
             <td class="muted">${esc(item.phase)}</td>
             <td class="muted tnum">${fmtClockTs(item.startedAt)}</td>
@@ -2033,10 +2119,20 @@
                 : (it.executionSeconds != null ? Number(it.executionSeconds) : null);
               const qSec = it.queueSeconds != null ? Number(it.queueSeconds) : null;
               const ts = it.createdLocal || it.createdAt || it.finishedAt;
+              const slotName = (it.slotId && String(it.slotId).trim())
+                ? String(it.slotId).trim()
+                : (!isGenericSlotLabel(it.slotLabel) ? String(it.slotLabel || '') : String(it.projectName || ''));
+              const hostLbl = it.hostLabel || (it.slotId && slotHostMap.get(it.slotId)) || fmtHostLabel(it.hostId, it.slotId);
+              const isCheckin = typeof it.isCheckin === 'boolean'
+                ? it.isCheckin
+                : (it.landedChangeset != null ? true : (typeof it.verifyOnly === 'boolean' ? !it.verifyOnly : null));
+              const modeBadge = isCheckin === true
+                ? `<span class="badge gen">${it.landedChangeset != null ? esc(`${t('签入', 'Land')} cs${it.landedChangeset}`) : t('签入', 'Checkin')}</span>`
+                : (isCheckin === false ? `<span class="badge">${t('仅验', 'Verify')}</span>` : '');
               return `<tr class="clickable" data-rjson="${idx}">
                 <td><span class="badge ${outCls}">${esc(out)}</span></td>
-                <td class="muted">${esc(it.slotId || it.slotLabel || it.projectName || '')}</td>
-                <td class="trunc">${esc(it.displayName || it.task || it.sourceTaskId || it.id || '')}</td>
+                <td class="muted">${hostLbl ? `<span class="badge">${esc(hostLbl)}</span> ` : ''}${esc(slotName)} ${modeBadge}</td>
+                <td class="trunc">${esc(cleanTaskText(it))}</td>
                 <td class="num muted">${qSec != null ? fmtSlotDur(qSec) : '—'}</td>
                 <td class="num accent val">${occ != null ? fmtSlotDur(occ) : '—'}</td>
                 <td class="num muted">${fmtClockTs(ts)}</td>

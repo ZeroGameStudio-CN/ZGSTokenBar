@@ -194,7 +194,7 @@ fn cmd_help(as_json: bool) -> i32 {
         "mini tiers <codex|antigravity|agy> [--set <tiers|all|none>]",
         "mini move <dock-block-id> [before-dock-block-id] [--expected-ui-revision <n>]",
         "window inspect",
-        "router show|hide|verify|history|details|projects|project <key|all>",
+        "router show|hide|verify|history|details|projects|project <key|all> (v6 18762 primary + 18761 fallback)",
         "reset-forecast status|refresh|config [--mode auto|custom|public|off] [--url <https-url|none>] [--poll-minutes <1-60>] [--alerts on|off] [--enable|--disable]",
         "accounts list|preview|import|verify|remove (see accounts help)",
         "codex-accounts list|preview|sync|import|remove|quota|strategy|tiers|open (see codex-accounts help)",
@@ -1061,7 +1061,7 @@ async fn cmd_router(args: &[String], opts: &CliOpts) -> i32 {
     let action = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "show".into());
     if matches!(action.as_str(), "help" | "--help" | "-h" | "h" | "?") {
         let usage = "router show|hide|verify|history|details|projects|project <key|all>";
-        let clocks = "router verify  slots[].currentLease reports occupiedSeconds and prior queueSeconds. queued[].queueSeconds is current wait.";
+        let clocks = "router verify  Prefers v6 Verify Pool (127.0.0.1:18762, fallback 18761): slots[].currentLease reports occupiedSeconds and prior queueSeconds, plus hostLabel/canCheckin/revisionLabel, liveActive vs blockedSummary, and computeAdmission.";
         let clear = "router project all  Clear the project filter and keep the date range and detail mode.";
         return emit_ok(
             opts.json,
@@ -1080,7 +1080,10 @@ async fn cmd_router(args: &[String], opts: &CliOpts) -> i32 {
             }
             let client = RouterClient::default();
             match client.read_verify_overview().await {
-                Ok(payload) => emit_ok(opts.json, "router verify", payload, None),
+                Ok(payload) => {
+                    let text = format_verify_overview_text(&payload);
+                    emit_ok(opts.json, "router verify", payload, Some(&text))
+                }
                 Err(e) => emit_err(opts.json, "router verify", "router_monitor_unavailable", &e, true, 3),
             }
         }
@@ -1126,6 +1129,67 @@ async fn cmd_router(args: &[String], opts: &CliOpts) -> i32 {
         }
         _ => emit_err(opts.json, &format!("router {action}"), "unknown_command", "Unknown router subcommand.", false, 2),
     }
+}
+
+fn format_verify_overview_text(payload: &Value) -> String {
+    let mut lines = Vec::new();
+    let src = payload["verifySource"].as_str().unwrap_or("verify");
+    let running = zgs_core::router::verify_running_count(payload);
+    let queued = payload["queued"].as_array().map_or(0, Vec::len);
+    let blocked = zgs_core::router::verify_blocked_count(payload);
+    lines.push(format!(
+        "Verify Pool ({src})  running={running}  queued={queued}  historical_blocked={blocked}"
+    ));
+    if let Some(adm) = payload.get("computeAdmission").filter(|v| v.is_object()) {
+        let engine = adm["engine"].as_str().unwrap_or("v6");
+        let seq = adm["targetSeq"]
+            .as_i64()
+            .map(|n| format!(" #{n}"))
+            .unwrap_or_default();
+        let rev = adm["revision"]
+            .as_str()
+            .map(|s| format!(" {}", s.chars().take(7).collect::<String>()))
+            .unwrap_or_default();
+        let summary = adm["summaryEn"].as_str().unwrap_or("");
+        if !summary.is_empty() {
+            lines.push(format!("Compute ({engine}{seq}{rev}): {summary}"));
+        }
+    }
+    if let Some(slots) = payload["slots"].as_array() {
+        let active = payload["active"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for s in slots {
+            let sid = s["slotDisplayName"]
+                .as_str()
+                .or_else(|| s["slotId"].as_str())
+                .unwrap_or("?");
+            let host = s["hostLabel"]
+                .as_str()
+                .filter(|x| !x.is_empty())
+                .map(|h| format!("[{h}] "))
+                .unwrap_or_default();
+            let cap = match s["canCheckin"].as_bool() {
+                Some(true) => " checkin",
+                Some(false) => " verify-only",
+                None => "",
+            };
+            let rev = s["revisionLabel"]
+                .as_str()
+                .map(|r| format!(" {r}"))
+                .unwrap_or_default();
+            let state = s["state"].as_str().unwrap_or("unknown");
+            let task = s["currentLease"]["activeIndex"]
+                .as_u64()
+                .and_then(|i| active.get(i as usize))
+                .and_then(|a| a["displayName"].as_str().or_else(|| a["sourceTaskId"].as_str()))
+                .map(|t| format!(" -> {t}"))
+                .unwrap_or_default();
+            lines.push(format!("  {host}{sid}{cap}{rev}  [{state}]{task}"));
+        }
+    }
+    lines.join("\n")
 }
 
 async fn cmd_accounts(args: &[String], opts: &CliOpts) -> i32 {

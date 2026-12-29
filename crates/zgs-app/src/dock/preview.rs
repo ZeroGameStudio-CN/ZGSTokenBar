@@ -1923,6 +1923,27 @@ impl PreviewCard {
             (_, _, "idle", true) => "空闲",
             (_, _, state, _) => state,
         };
+        let compute_adm: Option<zgs_core::router::ComputeAdmissionSummary> = r
+            .compute_admission
+            .clone()
+            .or_else(|| {
+                r.verify_overview
+                    .as_ref()
+                    .and_then(|v| v.get("computeAdmission"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+            });
+        let footer = if let Some(adm) = compute_adm.as_ref().filter(|a| !a.summary(zh).is_empty()) {
+            let text = adm.summary(zh);
+            if r.attention {
+                if zh { format!("⚠ {text}") } else { format!("! {text}") }
+            } else {
+                text.to_string()
+            }
+        } else if r.attention {
+            if zh { "有任务需要处理".into() } else { "Attention required".into() }
+        } else {
+            format!("{}   {}", if zh { "项目" } else { "Projects" }, r.projects.len())
+        };
         let mut c = Self::shell(
             ui,
             zh,
@@ -1940,11 +1961,7 @@ impl PreviewCard {
             },
             status,
             if !r.available || r.stale || r.attention { GOLD } else { MINT },
-            &if r.attention {
-                if zh { "有任务需要处理".into() } else { "Attention required".into() }
-            } else {
-                format!("{}   {}", if zh { "项目" } else { "Projects" }, r.projects.len())
-            },
+            &footer,
         );
         if !r.available {
             c.text(
@@ -1955,7 +1972,7 @@ impl PreviewCard {
                 565,
                 if zh { "未连接本地 Router 服务" } else { "Local Router service unavailable" },
             );
-            c.text(Body, DIM, 28, 211, 565, r.error.as_deref().unwrap_or("127.0.0.1:18761"));
+            c.text(Body, DIM, 28, 211, 565, r.error.as_deref().unwrap_or("127.0.0.1:18762 / 18761"));
             return c;
         }
         c.split();
@@ -2042,17 +2059,67 @@ impl PreviewCard {
             c.text(Detail, DIM, 229, y, 48, format!("{:.0}%", ratio * 100.));
         }
         c.line(22, 322, 253);
-        for (i, (label, value, col)) in [
-            (if zh { "成功" } else { "Done" }, summary.completed, MINT),
-            (if zh { "失败" } else { "Failed" }, summary.failed, ROSE),
-            (if zh { "取消" } else { "Cancelled" }, summary.cancelled, DIM),
-        ]
-        .into_iter()
-        .enumerate()
+        let blocked_cnt = r
+            .verify_blocked_count
+            .max(r.verify_overview.as_ref().map_or(0, zgs_core::router::verify_blocked_count));
+        if blocked_cnt > 0 {
+            for (i, (label, value, col)) in [
+                (if zh { "成功" } else { "Done" }, summary.completed, MINT),
+                (if zh { "失败" } else { "Failed" }, summary.failed, ROSE),
+                (if zh { "取消" } else { "Cancel" }, summary.cancelled, DIM),
+                (if zh { "历史阻塞" } else { "Hist blk" }, blocked_cnt, GOLD),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 22 + i as i32 * 64;
+                c.text(Number, col, x, 347, 60, value.to_string());
+                c.text(Small, DIM, x, 369, 60, label);
+            }
+            if ui.hit(210, 330, 68, 48) {
+                c.highlight(210, 330, 68, 48, GOLD);
+                c.inspect(
+                    "blocked",
+                    GOLD,
+                    if zh {
+                        format!("历史 blocked_needs_operator {blocked_cnt} 条 · 与当前运行任务隔离")
+                    } else {
+                        format!("{blocked_cnt} historical blocked_needs_operator · isolated from live runs")
+                    },
+                );
+            }
+        } else {
+            for (i, (label, value, col)) in [
+                (if zh { "成功" } else { "Done" }, summary.completed, MINT),
+                (if zh { "失败" } else { "Failed" }, summary.failed, ROSE),
+                (if zh { "取消" } else { "Cancelled" }, summary.cancelled, DIM),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let x = 22 + i as i32 * 89;
+                c.text(Number, col, x, 347, 75, value.to_string());
+                c.text(Small, DIM, x, 369, 75, label);
+            }
+        }
+        if let Some(adm) = compute_adm.as_ref().filter(|a| !a.summary(zh).is_empty())
+            && ui.hit(14, 392, 390, 32)
         {
-            let x = 22 + i as i32 * 89;
-            c.text(Number, col, x, 347, 75, value.to_string());
-            c.text(Small, DIM, x, 369, 75, label);
+            let mut parts = vec![adm.engine.clone()];
+            if let Some(seq) = adm.target_seq {
+                parts.push(format!("#{seq}"));
+            }
+            if let Some(rev) = adm.revision.as_deref() {
+                parts.push(rev.chars().take(7).collect());
+            }
+            if let Some(mb) = adm.available_mb {
+                parts.push(format!("RAM {:.1}G", mb / 1024.0));
+            }
+            if let Some(cpu) = adm.cpu_percent {
+                parts.push(format!("CPU {:.0}%", cpu));
+            }
+            parts.push(adm.summary(zh).to_string());
+            c.inspect("admission", if r.attention { GOLD } else { BLUE }, parts.join(" · "));
         }
         let list = |field: &str| {
             r.verify_overview
@@ -2062,7 +2129,8 @@ impl PreviewCard {
                 .map(Vec::as_slice)
                 .unwrap_or_default()
         };
-        let mut slots: Vec<_> = list("slots").iter().collect();
+        let all_slots = list("slots");
+        let mut slots: Vec<_> = all_slots.iter().collect();
         slots.sort_by_key(|v| match v["state"].as_str() {
             Some("offline") => 3,
             Some("idle" | "clean") => 2,
@@ -2073,9 +2141,9 @@ impl PreviewCard {
         let queue = list("queued");
         let jobs = r.active_views.iter().filter_map(|v| direct_view_active_request(v).map(|a| (v, a)));
         // All groups share the viewport. Headers consume a line, never a separate item cap.
-        let mut rows = Vec::new();
-        let mut row = |left: String, right: String, col: u32, header: bool, wait: Option<f64>| {
-            rows.push((left, right, col, header, wait))
+        let mut rows: Vec<(String, String, u32, bool, Option<String>)> = Vec::new();
+        let mut row = |left: String, right: String, col: u32, header: bool, detail: Option<String>| {
+            rows.push((left, right, col, header, detail))
         };
         let mut jobs = jobs.peekable();
         let has_runs = jobs.peek().is_some();
@@ -2096,7 +2164,7 @@ impl PreviewCard {
             for v in &slots {
                 let lease = &v["currentLease"];
                 let job = lease["activeIndex"].as_u64().and_then(|i| active.get(i as usize));
-                let label = field(v, &["displayLabel", "slotId"]);
+                let slot_name = zgs_core::router::resolve_slot_display_name(v, all_slots);
                 let hint = job.map(|a| field(a, &["displayName", "sourceTaskId", "phase"])).unwrap_or("");
                 let (text, col) = match v["state"].as_str() {
                     Some("clean" | "idle") => (if zh { "空闲" } else { "Idle" }.into(), DIM),
@@ -2109,7 +2177,101 @@ impl PreviewCard {
                             .unwrap_or_else(|| if zh { "占用中" } else { "Busy" }.into()), MINT),
                     _ => (if zh { "未知" } else { "Unknown" }.into(), DIM),
                 };
-                row(join_label(label, hint), text, col, false, lease["queueSeconds"].as_f64());
+                let host = v["hostLabel"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        v["hostId"]
+                            .as_str()
+                            .map(zgs_core::router::format_host_label)
+                            .filter(|s| !s.is_empty())
+                    });
+                let checkin = v["canCheckin"]
+                    .as_bool()
+                    .or_else(|| zgs_core::router::slot_has_checkin(v));
+                let rev = v["revisionLabel"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| zgs_core::router::format_slot_revision(v));
+                let has_v6_meta = host.is_some() || checkin.is_some() || rev.is_some();
+                let wait = lease["queueSeconds"].as_f64();
+                let (left, detail) = if !has_v6_meta {
+                    let left = join_label(&slot_name, hint);
+                    let detail = wait.map(|w| {
+                        let queued = fmt_elapsed_short(w);
+                        if zh {
+                            format!("占槽 {text}  ·  排队 {queued}  ·  {left}")
+                        } else {
+                            format!("Occupied {text}  ·  Waited {queued}  ·  {left}")
+                        }
+                    });
+                    (left, detail)
+                } else {
+                    let cap_lbl = match checkin {
+                        Some(true) => if zh { "签入" } else { "Checkin" },
+                        Some(false) => if zh { "仅验" } else { "Verify" },
+                        None => "",
+                    };
+                    let prefix = match host.as_deref() {
+                        Some(h) => format!("[{h}] {slot_name}"),
+                        None => slot_name.clone(),
+                    };
+                    let mut meta_bits: Vec<&str> = Vec::new();
+                    if !cap_lbl.is_empty() {
+                        meta_bits.push(cap_lbl);
+                    }
+                    if let Some(r_str) = rev.as_deref() {
+                        meta_bits.push(r_str);
+                    }
+                    let left = if !hint.is_empty() {
+                        if !cap_lbl.is_empty() {
+                            format!("{prefix} · {cap_lbl} · {hint}")
+                        } else {
+                            format!("{prefix} · {hint}")
+                        }
+                    } else if !meta_bits.is_empty() {
+                        format!("{prefix} · {}", meta_bits.join(" "))
+                    } else {
+                        prefix.clone()
+                    };
+                    let mut full_bits: Vec<&str> = Vec::new();
+                    if let Some(h) = host.as_deref() {
+                        full_bits.push(h);
+                    }
+                    if !cap_lbl.is_empty() {
+                        full_bits.push(cap_lbl);
+                    }
+                    if let Some(r_str) = rev.as_deref() {
+                        full_bits.push(r_str);
+                    }
+                    let tag = format!("[{}]", full_bits.join(" · "));
+                    let detail = if let Some(w) = wait {
+                        let queued = fmt_elapsed_short(w);
+                        if zh {
+                            format!("占槽 {text} · 排队 {queued} · {tag} {slot_name} · {hint}")
+                        } else {
+                            format!("Occupied {text} · Waited {queued} · {tag} {slot_name} · {hint}")
+                        }
+                    } else if !hint.is_empty() {
+                        if zh {
+                            format!("占槽 {text} · {tag} {slot_name} · {hint}")
+                        } else {
+                            format!("Occupied {text} · {tag} {slot_name} · {hint}")
+                        }
+                    } else {
+                        let err = v["lastError"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!(" · {s}"))
+                            .unwrap_or_default();
+                        format!("{tag} {slot_name} · {text}{err}")
+                    };
+                    (left, Some(detail))
+                };
+                row(left, text, col, false, detail);
             }
         }
         if has_queue {
@@ -2141,20 +2303,14 @@ impl PreviewCard {
         if c.2.max() > 0 {
             c.inspect("range", DIM, format!("{}    {}", c.2.range(), if zh { "滚轮浏览" } else { "Scroll" }));
         }
-        for (i, (left, right, col, header, wait)) in rows.into_iter().skip(start).take(c.2.capacity).enumerate() {
+        for (i, (left, right, col, header, detail_override)) in rows.into_iter().skip(start).take(c.2.capacity).enumerate() {
             let y = 82 + i as i32 * 26;
             if header && i > 0 {
                 c.line(320, y - 14, 295);
             }
             if !header && ui.hit(310, y - 12, 308, 26) {
                 c.highlight(310, y - 12, 308, 25, col);
-                let detail = if let Some(wait) = wait {
-                    let queued = fmt_elapsed_short(wait);
-                    if zh { format!("占槽 {right}  ·  排队 {queued}  ·  {left}") }
-                    else { format!("Occupied {right}  ·  Waited {queued}  ·  {left}") }
-                } else {
-                    join_label(&left, &right)
-                };
+                let detail = detail_override.unwrap_or_else(|| join_label(&left, &right));
                 c.inspect("task", col, detail);
             }
             c.text(Body, if header { WHITE } else { TEXT }, 320, y, 218, left);

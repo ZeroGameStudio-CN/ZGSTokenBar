@@ -198,6 +198,66 @@ test('router slots, live table and details follow the same lease and never time 
   assert.equal(S._lastRouterRecords[0].id,'next');
 });
 
+test('router v6 panel surfaces M5/9950 hosts, checkin badges, compute admission, and separated blocked count', () => {
+  const {S, patchRouter, elements} = panelHarness('r-banner', 'r-slots-grid', 'r-active-section', 'r-history-card');
+  S.mountedView = 'router';
+  const active = [
+    ...Array.from({length: 40}, (_, i) => ({id:`blk-${i}`, slotId:'POB_Headless_03', phase:'blocked_needs_operator', displayName:`old-blocked-${i}`})),
+    {id:'live-m5', slotId:'POB_M5_Verify_03', phase:'staging_candidate', displayName:'land:pob-m5-live'},
+  ];
+  const slots = [
+    {slotId:'POB_M5_Verify_03', displayLabel:'POB 无头', hostId:'zgs-dev-macos-01', hostLabel:'M5', canCheckin:true, revisionLabel:'cs21188', state:'leased', currentLease:{submissionId:'live-m5', activeIndex:40, occupiedSince:1700000000, queueSeconds:25}},
+    {slotId:'ZE_M5_Verify_01', hostId:'zgs-dev-macos-01', capabilities:['compile','headless'], loadedRev:'73e83d5ae0d10fced122db573b4fd65734a681b1', state:'clean', currentLease:null},
+    {slotId:'POB_Headless', displayLabel:'POB 无头', hostId:'local', capabilities:['checkin','headless'], loadedChangeset:21187, state:'clean', currentLease:null},
+  ];
+  const computeAdmission = {
+    source:'v6-direct', engine:'v6-rust', mode:'managed', fresh:true, targetSeq:1441, revision:'f962c1661470edae',
+    nodes:[
+      {hostId:'local', hostLabel:'9950', limit:0, capacity:4, reasonCode:'memory_limited', reasonZh:'内存受限', reasonEn:'mem limited'},
+      {hostId:'zgs-dev-macos-01', hostLabel:'M5', limit:3, capacity:3, reasonCode:'dispatchable', reasonZh:'可派单', reasonEn:'ready'},
+    ],
+  };
+  S.parts.router = {
+    router: {
+      available:true, runningCount:1, verifyBlockedCount:40, computeAdmission,
+      verifyOverview:{slots, active, queued:[], blockedSummary:{count:40}, computeAdmission},
+    },
+    historyItems: [
+      {id:'h1', slotId:'POB_M5_Verify_03', slotLabel:'POB 无头', task:'POB 无头 · land:pob-mp-p1', verifyOnly:false, landedChangeset:21189, outcome:'completed', occupiedSeconds:54.7},
+      {id:'h2', slotId:'ZE_M5_Verify_01', slotLabel:'POB 无头', displayName:'verify:ze-unit', verifyOnly:true, outcome:'completed', occupiedSeconds:30.0},
+    ],
+  };
+  patchRouter();
+  const banner = elements.get('r-banner').innerHTML;
+  const grid = elements.get('r-slots-grid').innerHTML;
+  const running = elements.get('r-active-section').innerHTML;
+  assert.match(banner, /v6-rust · #1441 · f962c16/);
+  assert.match(banner, /9950 0\/4 内存受限/);
+  assert.match(banner, /M5 3\/3 可派单/);
+  assert.match(banner, /历史阻塞 40/);
+  assert.match(grid, /POB_M5_Verify_03/);
+  assert.match(grid, /ZE_M5_Verify_01/);
+  assert.match(grid, /POB_Headless/);
+  assert.match(grid, /签入/);
+  assert.match(grid, /仅验/);
+  assert.match(grid, /cs21188/);
+  assert.match(grid, /73e83d5/);
+  assert.doesNotMatch(grid, /POB 无头|old-blocked-0/);
+  assert.match(running, /M5/);
+  assert.match(running, /POB_M5_Verify_03/);
+  assert.match(running, /land:pob-m5-live/);
+  assert.doesNotMatch(running, /old-blocked-0/);
+
+  S.routerHistoryMode = true;
+  patchRouter();
+  const hist = elements.get('r-history-card').innerHTML;
+  assert.match(hist, /M5/);
+  assert.match(hist, /POB_M5_Verify_03/);
+  assert.match(hist, /签入 cs21189/);
+  assert.match(hist, /仅验/);
+  assert.doesNotMatch(hist, /POB 无头/);
+});
+
 test('thirty day weekly and daily activity cover the same dates', () => {
   const {S, patchUsageLedger, elements} = panelHarness('u-activity-viz');
   S.mountedView='usage';

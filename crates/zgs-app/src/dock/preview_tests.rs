@@ -73,6 +73,121 @@ fn router_card_separates_live_lease_wait_and_idle_after_reuse() {
 }
 
 #[test]
+fn router_card_shows_v6_m5_9950_checkin_compute_admission_and_separates_blocked() {
+    let mut active: Vec<serde_json::Value> = (0..40)
+        .map(|i| {
+            json!({
+                "id": format!("blk-{i}"),
+                "slotId": "POB_Headless_03",
+                "displayName": format!("verify:old-blocked-{i}"),
+                "phase": "blocked_needs_operator",
+                "outcome": "unknown",
+                "createdAt": 9000 + i
+            })
+        })
+        .collect();
+    active.push(json!({
+        "id": "live-m5",
+        "slotId": "POB_M5_Verify_03",
+        "displayName": "land:pob-m5-equal-checkin",
+        "phase": "verifying",
+        "outcome": null,
+        "finishedAt": null,
+        "createdAt": 9900,
+        "startedAt": 9940
+    }));
+    let mut view = json!({
+        "slots": [
+            {"slotId":"POB_GUI","hostId":"local","state":"clean","capabilities":["checkin","gui"],"loadedChangeset":21188},
+            {"slotId":"POB_Headless","hostId":"local","displayLabel":"POB 无头","state":"clean","capabilities":["checkin","headless"],"loadedChangeset":21187},
+            {"slotId":"POB_Headless_02","hostId":"local","displayLabel":"POB 无头","state":"clean","capabilities":["checkin","headless"],"loadedChangeset":21187},
+            {"slotId":"POB_Headless_03","hostId":"local","displayLabel":"POB 无头","state":"recovering","capabilities":["checkin","headless"],"loadedChangeset":21187},
+            {"slotId":"POB_M5_Verify_01","hostId":"zgs-dev-macos-01","displayLabel":"POB 无头","state":"clean","capabilities":["checkin","headless"],"loadedChangeset":21188},
+            {"slotId":"POB_M5_Verify_02","hostId":"zgs-dev-macos-01","displayLabel":"POB 无头","state":"clean","capabilities":["checkin","headless"],"loadedChangeset":21189},
+            {"slotId":"POB_M5_Verify_03","hostId":"zgs-dev-macos-01","displayLabel":"POB 无头","state":"leased","leaseSubmissionId":"live-m5","leasedAt":9940,"capabilities":["checkin","headless"],"loadedChangeset":21188},
+            {"slotId":"ZE_M5_Verify_01","hostId":"zgs-dev-macos-01","state":"clean","capabilities":["compile","headless"],"loadedChangeset":null,"loadedRev":"73e83d5ae0d10fced122db573b4fd65734a681b1"}
+        ],
+        "active": active,
+        "queued": []
+    });
+    let health = json!({
+        "ok": true,
+        "engine": "v6-rust",
+        "draining": false,
+        "rolloutPaused": false,
+        "inFlight": 1,
+        "admission": {
+            "availableMb": 11800.0,
+            "commitHeadroomMb": 18000.0,
+            "cpuPercent": 74.0,
+            "limit": 3,
+            "pressure": "normal",
+            "startBudgetMb": 5400
+        },
+        "compute": {
+            "fresh": true,
+            "mode": "managed",
+            "warmOnly": false,
+            "revision": "f962c1661470edae81c88aae37029ec75611535d",
+            "target": {"release_seq": 1441},
+            "nodes": {
+                "local": {"limit": 0, "capacity": 4, "reason": "memory_constrained"},
+                "zgs-dev-macos-01": {"limit": 3, "capacity": 3, "reason": "dispatchable"}
+            }
+        }
+    });
+    let ca = zgs_core::router::enrich_verify_overview(&mut view, Some(&health), "v6-direct", 10000.);
+    let r = RouterOverview {
+        available: true,
+        stale: true,
+        state: "running".into(),
+        running_count: 1,
+        verify_blocked_count: 40,
+        verify_source: Some("v6-direct".into()),
+        compute_admission: ca,
+        verify_overview: Some(view),
+        observed_at: chrono::DateTime::from_timestamp(10000, 0),
+        ..Default::default()
+    };
+
+    // Unhovered card shows Compute Admission footer, 40 historical blocked separated from 1 live run,
+    // M5/9950 labels, checkin vs verify-only badges, cs21188 vs 73e83d5, and never "POB 无头".
+    let zh = PreviewCard::router(&r, "today", &PreviewState::default(), true);
+    assert!(zh.contains_label("9950 0/4 内存受限 · M5 3/3 可派单"));
+    assert!(zh.contains_label("历史阻塞") && zh.contains_label("40"));
+    assert!(zh.contains_text("[M5] POB_M5_Verify_03 · 签入 · land:pob-m5-equal-checkin"));
+    assert!(zh.contains_text("[M5] ZE_M5_Verify_01 · 仅验 73e83d5"));
+    assert!(zh.contains_text("[9950] POB_Headless_03 · 签入 cs21187"));
+    assert!(!zh.contains_text("POB 无头"));
+    assert!(!zh.contains_text("old-blocked-0"));
+
+    let en = PreviewCard::router(&r, "today", &PreviewState::default(), false);
+    assert!(en.contains_label("9950 0/4 mem limited · M5 3/3 ready"));
+    assert!(en.contains_label("Hist blk"));
+    assert!(en.contains_text("[M5] ZE_M5_Verify_01 · Verify 73e83d5"));
+
+    // Hovering row 1 (live leased M5 slot) surfaces full occupied + queue + host/checkin/cs21188 detail.
+    let hovered_slot = PreviewCard::router(
+        &r,
+        "today",
+        &PreviewState { pointer: Some((377, 108)), pinned: true, ..Default::default() },
+        true,
+    );
+    assert_eq!(hovered_slot.detail(), "task");
+    assert!(hovered_slot.contains_text("占槽 1m 00s · 排队 40s · [M5 · 签入 · cs21188] POB_M5_Verify_03"));
+
+    // Hovering compute admission footer inspects engine + seq + rev + RAM + CPU.
+    let hovered_adm = PreviewCard::router(
+        &r,
+        "today",
+        &PreviewState { pointer: Some((120, 408)), pinned: true, ..Default::default() },
+        true,
+    );
+    assert_eq!(hovered_adm.detail(), "admission");
+    assert!(hovered_adm.contains_text("v6-rust · #1441 · f962c16"));
+}
+
+#[test]
 fn native_hover_frames() {
     let now = Utc::now();
     let mut ring: QuotaCard = serde_json::from_value(json!({

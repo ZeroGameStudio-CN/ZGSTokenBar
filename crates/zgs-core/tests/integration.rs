@@ -576,3 +576,230 @@ async fn all_sources_merge_before_paging_and_never_report_failed_verify_as_idle(
     assert!(down.stale && down.attention && down.error.is_some());
     assert_ne!(down.state, "idle");
 }
+
+#[tokio::test]
+async fn dual_source_v6_primary_merges_direct_projects_days_and_falls_back_cleanly() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use zgs_core::router::RouterClient;
+
+    let dc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dc_base = format!("http://{}", dc_listener.local_addr().unwrap());
+    let dc_down = Arc::new(AtomicBool::new(false));
+    let dc_down_flag = dc_down.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = dc_listener.accept().await {
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let target = req.split_whitespace().nth(1).unwrap_or("/");
+            let (path, _) = target.split_once('?').unwrap_or((target, ""));
+            let (status, val) = if dc_down_flag.load(Ordering::SeqCst) {
+                ("503 Service Unavailable", json!({"error": "dc down"}))
+            } else {
+                match path {
+                    "/health" => ("200 OK", json!({"instanceId": "dc-18761", "capabilities": ["verify-overview", "verify-history"]})),
+                    "/api/projects" => ("200 OK", json!([
+                        {"key": "k_zgs5", "name": "ZGSProject_5", "recorded": 5, "pending": 0, "running": false},
+                        {"key": "k_ze", "name": "ZE_DevHost", "recorded": 0, "pending": 0, "running": false}
+                    ])),
+                    "/api/verify/overview" => ("200 OK", json!({
+                        "slots": [
+                            {"slotId": "POB_Headless", "hostId": "local", "state": "clean", "capabilities": ["checkin", "headless"], "loadedChangeset": 21180}
+                        ],
+                        "active": [],
+                        "queued": [],
+                        "counts": {"queued": 0}
+                    })),
+                    "/api/verify/history" => ("200 OK", json!({
+                        "items": [{
+                            "id": "verify:fb-1",
+                            "slotId": "POB_M5_Verify_03",
+                            "slotLabel": "POB 无头",
+                            "displayName": "verify:pob-from-18761",
+                            "verifyOnly": true,
+                            "createdLocal": "2026-12-30T02:15:00+08:00",
+                            "outcome": "completed",
+                            "occupiedSeconds": 60.0
+                        }],
+                        "total": 1,
+                        "days": [{
+                            "date": "2026-12-30",
+                            "total": 10,
+                            "counts": {"completed": 8, "failed": 2, "cancelled": 0},
+                            "durations": {
+                                "dispatchedCount": 10,
+                                "measuredCount": 10,
+                                "occupiedSeconds": 1200.0,
+                                "executionSeconds": 1200.0,
+                                "cleanupSeconds": 100.0,
+                                "editorActiveSeconds": 700.0,
+                                "routerOverheadSeconds": 500.0,
+                                "nonEditorScriptSeconds": 0.0,
+                                "unmeasuredSeconds": 0.0,
+                                "zeroEditorScriptCount": 0
+                            }
+                        }]
+                    })),
+                    "/api/history" => ("200 OK", json!({
+                        "items": [],
+                        "total": 1,
+                        "days": [{
+                            "date": "2026-12-30",
+                            "total": 2,
+                            "counts": {"completed": 2, "failed": 0, "cancelled": 0},
+                            "durations": {
+                                "dispatchedCount": 2,
+                                "measuredCount": 2,
+                                "occupiedSeconds": 300.0,
+                                "executionSeconds": 300.0,
+                                "cleanupSeconds": 0.0,
+                                "editorActiveSeconds": 200.0,
+                                "routerOverheadSeconds": 100.0,
+                                "nonEditorScriptSeconds": 0.0,
+                                "unmeasuredSeconds": 0.0,
+                                "zeroEditorScriptCount": 0
+                            }
+                        }]
+                    })),
+                    _ => ("404 Not Found", json!({"error": "not found"})),
+                }
+            };
+            let body = val.to_string();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let v6_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let v6_base = format!("http://{}", v6_listener.local_addr().unwrap());
+    let v6_down = Arc::new(AtomicBool::new(false));
+    let v6_down_flag = v6_down.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = v6_listener.accept().await {
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let target = req.split_whitespace().nth(1).unwrap_or("/");
+            let (path, _) = target.split_once('?').unwrap_or((target, ""));
+            let (status, val) = if v6_down_flag.load(Ordering::SeqCst) {
+                ("503 Service Unavailable", json!({"error": "v6 down"}))
+            } else {
+                match path {
+                    "/api/health" => ("200 OK", json!({
+                        "ok": true,
+                        "engine": "v6-rust",
+                        "draining": false,
+                        "rolloutPaused": false,
+                        "inFlight": 1,
+                        "portableStateKey": "abcdef0123456789",
+                        "admission": {
+                            "availableMb": 12000.0,
+                            "commitHeadroomMb": 19000.0,
+                            "cpuPercent": 70.0,
+                            "limit": 3,
+                            "pressure": "normal",
+                            "startBudgetMb": 5500
+                        },
+                        "compute": {
+                            "fresh": true,
+                            "mode": "managed",
+                            "warmOnly": false,
+                            "revision": "f962c1661470edae81c88aae37029ec75611535d",
+                            "target": {"release_seq": 1441},
+                            "limits": {"local": 0, "zgs-dev-macos-01": 3}
+                        }
+                    })),
+                    "/api/verify/overview" => ("200 OK", json!({
+                        "slots": [
+                            {"slotId": "POB_Headless", "hostId": "local", "state": "clean", "capabilities": ["checkin", "headless"], "loadedChangeset": 21188},
+                            {"slotId": "POB_M5_Verify_03", "hostId": "zgs-dev-macos-01", "state": "leased", "leaseSubmissionId": "m5-live", "leasedAt": 1700000100, "capabilities": ["checkin", "headless"], "loadedChangeset": 21189}
+                        ],
+                        "active": [
+                            {"id": "old-blk", "slotId": "POB_Headless", "phase": "blocked_needs_operator", "outcome": "unknown"},
+                            {"id": "m5-live", "slotId": "POB_M5_Verify_03", "displayName": "land:m5-equal-checkin", "phase": "verifying", "createdAt": 1700000080, "startedAt": 1700000100}
+                        ],
+                        "queued": [],
+                        "counts": {"queued": 0, "blocked": 1, "running": 1}
+                    })),
+                    "/api/verify/history" => ("200 OK", json!({
+                        "available": true,
+                        "items": [{
+                            "id": "verify:v6-1",
+                            "slotId": "POB_M5_Verify_03",
+                            "slotLabel": "POB_M5_Verify_03",
+                            "displayName": "land:m5-equal-checkin",
+                            "verifyOnly": false,
+                            "landedChangeset": 21189,
+                            "createdLocal": "2026-12-30T02:15:43+08:00",
+                            "outcome": "completed",
+                            "occupiedSeconds": 55.0,
+                            "executionSeconds": 55.0
+                        }],
+                        "total": 1,
+                        "limit": 1,
+                        "offset": 0
+                    })),
+                    _ => ("404 Not Found", json!({"error": "not found"})),
+                }
+            };
+            let body = val.to_string();
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let c = RouterClient::with_urls(&dc_base, &v6_base);
+
+    // 1) Both up: v6 primary verify + compute admission + Direct Core unmanaged projects intact + merged days!
+    let ov = c.poll_overview().await;
+    assert!(ov.available && !ov.stale);
+    assert_eq!(ov.instance_id, "dc-18761");
+    assert_eq!(ov.verify_source.as_deref(), Some("v6-direct"));
+    assert_eq!(ov.running_count, 1);
+    assert_eq!(ov.verify_blocked_count, 1);
+    assert_eq!(ov.projects.len(), 2);
+    assert!(ov.projects.iter().any(|p| p["name"] == "ZGSProject_5"));
+    assert!(ov.projects.iter().any(|p| p["name"] == "ZE_DevHost"));
+    let ca = ov.compute_admission.as_ref().unwrap();
+    assert_eq!(ca.target_seq, Some(1441));
+    assert_eq!(ca.summary_zh, "9950 0/1 内存受限 · M5 3/3 可派单");
+
+    // 18762 history omits `days` -> merged cleanly from 18761 verify + Direct Core project days!
+    let days = c.fetch_all_history_days(&ov.projects, true).await;
+    assert_eq!(days.len(), 1);
+    assert_eq!(days[0].total, 12); // 10 verify + 2 direct
+    assert!((days[0].occupied_seconds - 1500.0).abs() < 0.01);
+    assert!((days[0].editor_active_seconds - 900.0).abs() < 0.01);
+
+    // 2) v6 down -> transparent fallback to Direct Core 18761!
+    v6_down.store(true, Ordering::SeqCst);
+    let fb = c.poll_overview().await;
+    assert!(fb.available && !fb.stale);
+    assert_eq!(fb.verify_source.as_deref(), Some("direct-core-fallback"));
+    assert_eq!(fb.verify_overview.as_ref().unwrap()["slots"][0]["slotId"], "POB_Headless");
+    let hist_fb = c.read_verify_history("all", "all", "", 0, 5).await.unwrap();
+    assert_eq!(hist_fb["items"][0]["slotLabel"], "POB_M5_Verify_03");
+    assert_eq!(hist_fb["items"][0]["hostLabel"], "M5");
+
+    // 3) Direct Core down, v6 up -> stays available and derives non-zero days from v6 items!
+    v6_down.store(false, Ordering::SeqCst);
+    dc_down.store(true, Ordering::SeqCst);
+    let v6_only = c.poll_overview().await;
+    assert!(v6_only.available && !v6_only.stale);
+    assert_eq!(v6_only.verify_source.as_deref(), Some("v6-direct"));
+    assert!(v6_only.projects.is_empty());
+    let derived_days = c.fetch_all_history_days(&[], true).await;
+    assert_eq!(derived_days.len(), 1);
+    assert_eq!(derived_days[0].date, "2026-12-30");
+    assert!((derived_days[0].occupied_seconds - 55.0).abs() < 0.01);
+}
