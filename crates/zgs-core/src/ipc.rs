@@ -187,7 +187,11 @@ async fn read_frame<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result<Optio
     if len == 0 || len > MAX_FRAME_BYTES {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid frame length"));
     }
-    let mut payload = vec![0u8; len];
+    let mut payload = Vec::new();
+    payload
+        .try_reserve_exact(len)
+        .map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "IPC frame allocation failed"))?;
+    payload.resize(len, 0);
     reader.read_exact(&mut payload).await?;
     Ok(Some(payload))
 }

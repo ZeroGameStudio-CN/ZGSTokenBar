@@ -17,8 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::BOOL;
 
 use crate::paths::{
-    AppPaths, appdata_roaming, codex_account_selector, hash_usage_identity,
-    normalize_identity_hash, user_home,
+    AppPaths, appdata_roaming, codex_account_selector, hash_usage_identity, normalize_cmp,
+    normalize_identity_hash, read_to_string_bounded, user_home,
 };
 use crate::providers::QuotaCard;
 
@@ -400,12 +400,55 @@ where
         }
     }
 
-    // 1) Map Cockpit codex_accounts.sqlite / codex_accounts.json id -> email hash.
-    let cockpit_email_by_id = read_cockpit_codex_email_map(&paths.cockpit_dir);
+    // 1) Load Cockpit codex_accounts.sqlite / codex_accounts.json lazily ONLY if an active
+    //    instance fails to resolve directly from its live auth.json.
+    let mut cockpit_email_by_id: Option<HashMap<String, String>> = None;
+    let mut lookup_cockpit_email = |bind_id: &str| -> Option<String> {
+        let map = cockpit_email_by_id
+            .get_or_insert_with(|| read_cockpit_codex_email_map(&paths.cockpit_dir));
+        map.get(bind_id).cloned()
+    };
 
-    // 2) Inspect Cockpit instance_registry.sqlite (fallback codex_instances.json):
-    //    bound lastPid + unmanaged root fallback + userDataDir.
-    if let Some((instances, default_settings)) = read_cockpit_codex_instances(&paths.cockpit_dir) {
+    // Memoize per-home recent session scans and auth.json reads within this snapshot so no home
+    // is stat-walked or JSON-parsed more than once per tick.
+    let mut recent_activity_cache: HashMap<String, bool> = HashMap::new();
+    let mut check_recent_activity = |home: &Path, norm: &str| -> bool {
+        if let Some(&cached) = recent_activity_cache.get(norm) {
+            return cached;
+        }
+        let active = has_recent_session_activity(home, now, RECENT_SESSION_WINDOW);
+        recent_activity_cache.insert(norm.to_string(), active);
+        active
+    };
+
+    let mut auth_cache: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut resolve_home_auth = |home: &Path,
+                                 selectors: &mut HashSet<String>,
+                                 identities: &mut HashSet<String>|
+     -> bool {
+        let key = normalize_cmp(home);
+        let (sel, id) = auth_cache
+            .entry(key)
+            .or_insert_with(|| read_auth_identity_pair(&home.join("auth.json")));
+        let mut found = false;
+        if let Some(s) = sel {
+            selectors.insert(s.clone());
+            found = true;
+        }
+        if let Some(h) = id {
+            identities.insert(h.clone());
+            found = true;
+        }
+        found
+    };
+
+    // 2) Inspect Cockpit instance_registry.sqlite (single open!) + codex_instances.json once,
+    //    collecting both instance bindings and discovered Cockpit home paths for step 3.
+    let mut cockpit_home_dirs: Vec<PathBuf> = Vec::new();
+    if let Some((instances, default_settings, extra_dirs)) =
+        read_cockpit_codex_instances(&paths.cockpit_dir)
+    {
+        cockpit_home_dirs = extra_dirs;
         let mut active_managed_pids: HashSet<u32> = HashSet::new();
 
         for inst in &instances {
@@ -414,31 +457,28 @@ where
             let user_dir = inst.user_data_dir.as_deref();
 
             let pid_alive = last_pid.is_some_and(|p| codex_procs.contains_key(&p));
-            let dir_active = user_dir.is_some_and(|d| {
-                let norm = normalize_dir_str(d);
-                cmdlines.iter().any(|c| contains_path_boundary(c, &norm))
-                    || has_recent_session_activity(Path::new(&norm), now, RECENT_SESSION_WINDOW)
-            });
-
             if pid_alive {
                 if let Some(p) = last_pid {
                     active_managed_pids.insert(p);
                 }
             }
+            let dir_active = !pid_alive
+                && user_dir.is_some_and(|d| {
+                    let norm = normalize_dir_str(d);
+                    cmdlines.iter().any(|c| contains_path_boundary(c, &norm))
+                        || check_recent_activity(Path::new(&norm), &norm)
+                });
+
             if pid_alive || dir_active {
                 // Prefer the instance's actual auth.json over Cockpit's bindAccountId
                 // because bindAccountId goes stale when accounts are switched in place.
                 let resolved_from_auth = user_dir.is_some_and(|d| {
-                    record_auth_identity(
-                        &Path::new(d).join("auth.json"),
-                        &mut active_selectors,
-                        &mut active_identities,
-                    )
+                    resolve_home_auth(Path::new(d), &mut active_selectors, &mut active_identities)
                 });
                 if !resolved_from_auth {
                     if let Some(bid) = bind_id {
-                        if let Some(h) = cockpit_email_by_id.get(bid) {
-                            active_identities.insert(h.clone());
+                        if let Some(h) = lookup_cockpit_email(bid) {
+                            active_identities.insert(h);
                         }
                     }
                 }
@@ -460,15 +500,15 @@ where
                     .as_deref()
                     .is_some_and(|b| b.to_ascii_lowercase().starts_with("codex_apikey_"));
                 if !is_api_key {
-                    let resolved_from_auth = record_auth_identity(
-                        &paths.codex_home.join("auth.json"),
+                    let resolved_from_auth = resolve_home_auth(
+                        &paths.codex_home,
                         &mut active_selectors,
                         &mut active_identities,
                     );
                     if !resolved_from_auth {
                         if let Some(bid) = default_bind.as_deref() {
-                            if let Some(h) = cockpit_email_by_id.get(bid) {
-                                active_identities.insert(h.clone());
+                            if let Some(h) = lookup_cockpit_email(bid) {
+                                active_identities.insert(h);
                             }
                         }
                     }
@@ -477,19 +517,35 @@ where
         }
     }
 
+    // 3) Inspect all discovered Codex homes (default + bridge + already-read Cockpit instances)
+    //    for live cmdline or recent rollout writes within 5 minutes — without re-opening SQLite!
+    let mut discovered_homes = Vec::new();
+    let mut seen_homes = HashSet::new();
+    let mut push_home = |p: PathBuf| {
+        let key = normalize_cmp(&p);
+        if !key.is_empty() && seen_homes.insert(key) {
+            discovered_homes.push(p);
+        }
+    };
+    push_home(paths.codex_home.clone());
+    for h in paths.discover_bridge_codex_homes() {
+        push_home(h);
+    }
+    for h in cockpit_home_dirs {
+        push_home(h);
+    }
+
     let mut homes = HashMap::new();
-    // 3) Inspect all discovered Codex homes (default + bridge + Cockpit instances) for live cmdline
-    //    or recent rollout writes within 5 minutes (matching InteractiveCodexHomes.ActiveHomes).
-    for home in paths.discover_codex_homes() {
+    for home in discovered_homes {
         let norm = normalize_dir_str(&home.to_string_lossy());
         if norm.is_empty() {
             continue;
         }
         let matched = cmdlines.iter().any(|c| contains_path_boundary(c, &norm))
-            || has_recent_session_activity(&home, now, RECENT_SESSION_WINDOW);
+            || check_recent_activity(&home, &norm);
         if matched {
             let mut local = HashSet::new();
-            record_auth_identity(&home.join("auth.json"), &mut local, &mut active_identities);
+            resolve_home_auth(&home, &mut local, &mut active_identities);
             if let Some(sel) = local.into_iter().next() {
                 homes.insert(home.to_string_lossy().into_owned(), sel.clone());
                 active_selectors.insert(sel);
@@ -500,8 +556,8 @@ where
     // 4) If Codex/ChatGPT is running but neither Cockpit instances nor recent rollouts
     //    matched yet (e.g. freshly launched default CLI), treat default ~/.codex as active.
     if !codex_procs.is_empty() && active_selectors.is_empty() && active_identities.is_empty() {
-        record_auth_identity(
-            &paths.codex_home.join("auth.json"),
+        resolve_home_auth(
+            &paths.codex_home,
             &mut active_selectors,
             &mut active_identities,
         );
@@ -523,21 +579,39 @@ struct CockpitDefaultBinding {
 
 fn read_cockpit_codex_instances(
     cockpit_dir: &Path,
-) -> Option<(Vec<CockpitInstanceBinding>, Option<CockpitDefaultBinding>)> {
+) -> Option<(
+    Vec<CockpitInstanceBinding>,
+    Option<CockpitDefaultBinding>,
+    Vec<PathBuf>,
+)> {
     let registry_db = cockpit_dir.join("instance_registry.sqlite");
-    let prof_rows = crate::agy_db::query_readonly_text_rows(
+    let multi = crate::agy_db::query_readonly_multi_text_rows(
         &registry_db,
-        "SELECT user_data_dir, account_id, profile FROM instance_profiles WHERE registry = 'codex_instances.json' ORDER BY position ASC",
-        3,
+        &[
+            (
+                "SELECT user_data_dir, account_id, profile FROM instance_profiles WHERE registry = 'codex_instances.json' ORDER BY position ASC",
+                3,
+            ),
+            (
+                "SELECT state FROM instance_registry WHERE registry = 'codex_instances.json' LIMIT 1",
+                1,
+            ),
+        ],
     );
-    let state_rows = crate::agy_db::query_readonly_text_rows(
-        &registry_db,
-        "SELECT state FROM instance_registry WHERE registry = 'codex_instances.json' LIMIT 1",
-        1,
-    );
+    let (prof_rows, state_rows) = match multi {
+        Some(mut res) if res.len() == 2 => {
+            let state = res.pop().flatten();
+            let prof = res.pop().flatten();
+            (prof, state)
+        }
+        _ => (None, None),
+    };
 
     let has_sqlite_data = prof_rows.as_ref().is_some_and(|r| !r.is_empty())
         || state_rows.as_ref().is_some_and(|r| !r.is_empty());
+
+    let json_root = read_bounded_json(&cockpit_dir.join("codex_instances.json"));
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
 
     if has_sqlite_data {
         let mut instances = Vec::new();
@@ -548,6 +622,9 @@ fn read_cockpit_codex_instances(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from);
+            if let Some(ref d) = col_dir {
+                extra_dirs.push(PathBuf::from(d));
+            }
             let col_aid = row
                 .get(1)
                 .and_then(|v| v.as_deref())
@@ -558,6 +635,15 @@ fn read_cockpit_codex_instances(
                 .get(2)
                 .and_then(|v| v.as_deref())
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+            if let Some(ref item) = prof_json {
+                for key in ["user_data_dir", "userDataDir", "codexHome", "codex_home"] {
+                    if let Some(h) = item.get(key).and_then(|v| v.as_str())
+                        && !h.trim().is_empty()
+                    {
+                        extra_dirs.push(PathBuf::from(h.trim()));
+                    }
+                }
+            }
             let bind_account_id = col_aid.or_else(|| {
                 prof_json
                     .as_ref()
@@ -606,9 +692,9 @@ fn read_cockpit_codex_instances(
                     last_pid: parse_pid_field(def.get("lastPid")),
                 })
             });
-        if default_binding.is_none() {
-            if let Some(json_root) = read_bounded_json(&cockpit_dir.join("codex_instances.json"))
-                && let Some(def) = json_root.get("defaultSettings").and_then(|v| v.as_object())
+        if let Some(ref root) = json_root {
+            if default_binding.is_none()
+                && let Some(def) = root.get("defaultSettings").and_then(|v| v.as_object())
             {
                 default_binding = Some(CockpitDefaultBinding {
                     bind_account_id: def
@@ -620,14 +706,32 @@ fn read_cockpit_codex_instances(
                     last_pid: parse_pid_field(def.get("lastPid")),
                 });
             }
+            if let Some(arr) = root.get("instances").and_then(|v| v.as_array()) {
+                for item in arr {
+                    for key in ["user_data_dir", "userDataDir", "codexHome", "codex_home"] {
+                        if let Some(h) = item.get(key).and_then(|v| v.as_str())
+                            && !h.trim().is_empty()
+                        {
+                            extra_dirs.push(PathBuf::from(h.trim()));
+                        }
+                    }
+                }
+            }
         }
-        return Some((instances, default_binding));
+        return Some((instances, default_binding, extra_dirs));
     }
 
-    let root = read_bounded_json(&cockpit_dir.join("codex_instances.json"))?;
+    let root = json_root?;
     let mut instances = Vec::new();
     if let Some(arr) = root.get("instances").and_then(|v| v.as_array()) {
         for inst in arr {
+            for key in ["user_data_dir", "userDataDir", "codexHome", "codex_home"] {
+                if let Some(h) = inst.get(key).and_then(|v| v.as_str())
+                    && !h.trim().is_empty()
+                {
+                    extra_dirs.push(PathBuf::from(h.trim()));
+                }
+            }
             instances.push(CockpitInstanceBinding {
                 bind_account_id: inst
                     .get("bindAccountId")
@@ -658,7 +762,7 @@ fn read_cockpit_codex_instances(
                 .map(String::from),
             last_pid: parse_pid_field(def.get("lastPid")),
         });
-    Some((instances, default_binding))
+    Some((instances, default_binding, extra_dirs))
 }
 
 fn read_cockpit_codex_email_map(cockpit_dir: &Path) -> HashMap<String, String> {
@@ -701,13 +805,9 @@ fn read_cockpit_codex_email_map(cockpit_dir: &Path) -> HashMap<String, String> {
     map
 }
 
-fn record_auth_identity(
-    auth_path: &Path,
-    selectors: &mut HashSet<String>,
-    identities: &mut HashSet<String>,
-) -> bool {
+fn read_auth_identity_pair(auth_path: &Path) -> (Option<String>, Option<String>) {
     let Some(root) = read_bounded_json(auth_path) else {
-        return false;
+        return (None, None);
     };
     let tokens = root.get("tokens").unwrap_or(&root);
     let access_token = tokens
@@ -719,7 +819,6 @@ fn record_auth_identity(
         .or_else(|| root.get("id_token"))
         .and_then(|v| v.as_str());
 
-    let mut found = false;
     let account_id = tokens
         .get("account_id")
         .or_else(|| root.get("account_id"))
@@ -727,10 +826,9 @@ fn record_auth_identity(
         .map(String::from)
         .or_else(|| jwt_openai_account_id(id_token))
         .or_else(|| jwt_openai_account_id(access_token));
-    if let Some(aid) = account_id.filter(|s| !s.trim().is_empty()) {
-        selectors.insert(codex_account_selector(aid.trim()));
-        found = true;
-    }
+    let selector = account_id
+        .filter(|s| !s.trim().is_empty())
+        .map(|aid| codex_account_selector(aid.trim()));
 
     let email = tokens
         .get("email")
@@ -739,14 +837,10 @@ fn record_auth_identity(
         .map(String::from)
         .or_else(|| jwt_claim_string(id_token, "email"))
         .or_else(|| jwt_claim_string(access_token, "email"));
-    if let Some(h) = hash_usage_identity(email.as_deref())
+    let identity = hash_usage_identity(email.as_deref())
         .as_deref()
-        .and_then(normalize_identity_hash)
-    {
-        identities.insert(h);
-        found = true;
-    }
-    found
+        .and_then(normalize_identity_hash);
+    (selector, identity)
 }
 
 fn read_local_grok_identity_hash(paths: &AppPaths) -> Option<String> {
@@ -861,8 +955,8 @@ pub fn extract_user_data_dir(cmdline: &str) -> Option<String> {
     while let Some(rel) = lower[search_from..].find(FLAG) {
         let idx = search_from + rel;
         if idx > 0 {
-            let prev = bytes[idx - 1] as char;
-            if !prev.is_whitespace() && prev != '"' {
+            let prev = bytes[idx - 1];
+            if !prev.is_ascii_whitespace() && prev != b'"' {
                 search_from = idx + FLAG.len();
                 continue;
             }
@@ -871,11 +965,11 @@ pub fn extract_user_data_dir(cmdline: &str) -> Option<String> {
         if after >= bytes.len() {
             return None;
         }
-        let sep = bytes[after] as char;
-        if sep == '=' {
+        let sep = bytes[after];
+        if sep == b'=' {
             after += 1;
-        } else if sep.is_whitespace() {
-            while after < bytes.len() && (bytes[after] as char).is_whitespace() {
+        } else if sep.is_ascii_whitespace() {
+            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
                 after += 1;
             }
         } else {
@@ -913,13 +1007,13 @@ pub fn contains_path_boundary(cmdline: &str, normalized_home: &str) -> bool {
     while let Some(rel) = cmd_l[from..].find(&home_l) {
         let found = from + rel;
         let valid_before = found == 0 || {
-            let b = bytes[found - 1] as char;
-            b.is_whitespace() || matches!(b, '"' | '\'' | '=')
+            let b = bytes[found - 1];
+            b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'=')
         };
         let after = found + home_l.len();
         let valid_after = after == bytes.len() || {
-            let a = bytes[after] as char;
-            a.is_whitespace() || matches!(a, '"' | '\'' | '\\' | '/' | ';' | ',')
+            let a = bytes[after];
+            a.is_ascii_whitespace() || matches!(a, b'"' | b'\'' | b'\\' | b'/' | b';' | b',')
         };
         if valid_before && valid_after {
             return true;
@@ -964,8 +1058,11 @@ fn newest_subdirs(dir: &Path, take: usize) -> Vec<PathBuf> {
     let mut dirs: Vec<(String, PathBuf)> = rd
         .flatten()
         .filter_map(|e| {
-            let p = e.path();
-            p.is_dir().then(|| (e.file_name().to_string_lossy().to_string(), p))
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() || !ft.is_dir() {
+                return None;
+            }
+            Some((e.file_name().to_string_lossy().into_owned(), e.path()))
         })
         .collect();
     dirs.sort_by(|a, b| b.0.cmp(&a.0));
@@ -977,14 +1074,21 @@ fn has_fresh_jsonl(dir: &Path, cutoff: SystemTime) -> bool {
         return false;
     };
     for e in rd.flatten() {
-        let p = e.path();
-        if p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl")) {
-            if e.metadata()
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let name = e.file_name();
+        if Path::new(&name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+            && e.metadata()
                 .and_then(|m| m.modified())
                 .is_ok_and(|mt| mt >= cutoff)
-            {
-                return true;
-            }
+        {
+            return true;
         }
     }
     false
@@ -1073,11 +1177,10 @@ fn decode_jwt_payload(token: &str) -> Option<Value> {
 }
 
 fn read_bounded_json(path: &Path) -> Option<Value> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_JSON_BYTES {
+    let raw = read_to_string_bounded(path, MAX_JSON_BYTES as usize).ok()?;
+    if raw.is_empty() {
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
 
@@ -1217,7 +1320,12 @@ pub fn try_read_process_command_line(pid: u32) -> Option<String> {
             return None;
         }
         let words = (needed as usize).div_ceil(8);
-        let mut buf: Vec<u64> = vec![0u64; words];
+        let mut buf: Vec<u64> = Vec::new();
+        if buf.try_reserve_exact(words).is_err() {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        buf.resize(words, 0);
         let mut written = 0u32;
         let status = NtQueryInformationProcess(
             handle.0 as isize,
@@ -1237,8 +1345,11 @@ pub fn try_read_process_command_line(pid: u32) -> Option<String> {
         let buf_start = buf.as_ptr() as usize;
         let buf_end = buf_start + buf.len() * 8;
         let str_start = us.buffer as usize;
-        let byte_len = us.length as usize;
-        if str_start < buf_start || str_start.saturating_add(byte_len) > buf_end {
+        let byte_len = (us.length as usize) & !1;
+        if str_start < buf_start
+            || !str_start.is_multiple_of(2)
+            || str_start.checked_add(byte_len).is_none_or(|e| e > buf_end)
+        {
             return None;
         }
         let slice = std::slice::from_raw_parts(us.buffer, byte_len / 2);
@@ -1293,6 +1404,9 @@ mod tests {
             Some(r#"C:\x"#.into())
         );
         assert_eq!(extract_user_data_dir(r#"Antigravity.exe --other"#), None);
+        // UTF-8 multibyte chars ending in 0xA0 / 0x85 must not falsely act as whitespace boundaries
+        assert!(!contains_path_boundary("前缀\u{4E20}c:\\codex", r"c:\codex"));
+        assert!(contains_path_boundary(r#"codex.exe "c:\codex""#, r"c:\codex"));
     }
 
     #[test]

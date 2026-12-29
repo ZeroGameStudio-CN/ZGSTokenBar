@@ -182,7 +182,7 @@ pub fn decrypt_cockpit_envelope(key_bytes: &[u8], envelope: &serde_json::Value) 
 /// Read Cockpit's 32-byte key (supports raw base64 or DPAPI-wrapped key file).
 pub fn read_cockpit_storage_key(cockpit_dir: &Path) -> Option<ZeroizingBytes> {
     let key_path = cockpit_dir.join("secure-account-storage.key");
-    let raw = ZeroizingBytes::new(std::fs::read(&key_path).ok()?);
+    let raw = ZeroizingBytes::new(crate::paths::read_bytes_bounded(&key_path, 64 * 1024).ok()?);
     if raw.len() == 32 {
         return Some(raw);
     }

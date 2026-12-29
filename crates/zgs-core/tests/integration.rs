@@ -91,11 +91,16 @@ fn codex_ledger_uses_case_sensitive_key_and_deduplicates_lowercase_entries() {
     paths.grok_dir = dir.join("grok-empty");
     paths.bridge_registry = dir.join("missing.json");
 
-    let sess_dir = paths.codex_home.join("sessions").join("2026").join("12").join("25");
+    let now = Utc::now();
+    let sess_dir = paths
+        .codex_home
+        .join("sessions")
+        .join(now.format("%Y").to_string())
+        .join(now.format("%m").to_string())
+        .join(now.format("%d").to_string());
     fs::create_dir_all(&sess_dir).unwrap();
     let filename = "rollout-2026-12-25T06-00-00-01a2abe8-0000-0000-0000-000000000001.jsonl";
     let file_path = sess_dir.join(filename);
-    let now = Utc::now();
     let ts = now.format("%Y-%m-%dT%H:%M:%SZ");
     let line = format!(
         "{{\"timestamp\":\"{ts}\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{{\"total_tokens\":50000,\"input_tokens\":45000,\"cached_input_tokens\":30000,\"output_tokens\":5000}},\"last_token_usage\":{{\"total_tokens\":50000,\"input_tokens\":45000,\"cached_input_tokens\":30000,\"output_tokens\":5000}}}}}}}}\n"

@@ -180,7 +180,11 @@ pub fn retained_chunk(
 ) -> Result<Value, &'static str> {
     let text = |k: &str| params[k].as_str().filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
     let index = params["sortColumn"].as_i64().unwrap_or(-1);
-    let sort = SORTS.get((index.checked_add(1).ok_or("invalid_request")?) as usize).ok_or("invalid_request")?;
+    let sort_idx = index
+        .checked_add(1)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("invalid_request")?;
+    let sort = SORTS.get(sort_idx).ok_or("invalid_request")?;
     let q = Query::new(
         params["period"].as_str().unwrap_or("retained"),
         sort,

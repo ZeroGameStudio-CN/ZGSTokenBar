@@ -265,6 +265,28 @@ pub(crate) fn query_readonly_text_rows(
     col_count: usize,
 ) -> Option<Vec<Vec<Option<String>>>> {
     let db = ReadonlyDb::open(db_path)?;
+    query_stmt_text_rows(&db, sql, col_count)
+}
+
+/// Execute multiple read-only SQLite queries over a single database handle, avoiding
+/// redundant file opens and WAL/SHM checks per poll tick.
+pub(crate) fn query_readonly_multi_text_rows(
+    db_path: &Path,
+    queries: &[(&str, usize)],
+) -> Option<Vec<Option<Vec<Vec<Option<String>>>>>> {
+    let db = ReadonlyDb::open(db_path)?;
+    let mut results = Vec::with_capacity(queries.len());
+    for &(sql, col_count) in queries {
+        results.push(query_stmt_text_rows(&db, sql, col_count));
+    }
+    Some(results)
+}
+
+fn query_stmt_text_rows(
+    db: &ReadonlyDb,
+    sql: &str,
+    col_count: usize,
+) -> Option<Vec<Vec<Option<String>>>> {
     let stmt = db.prepare(sql)?;
     let mut rows = Vec::new();
     while stmt.step_row() {

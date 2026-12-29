@@ -514,8 +514,10 @@ impl FoldedWindow {
         let mut carry = 0.0;
         let mut popped = false;
         while self.changes.first_key_value().is_some_and(|(&t, _)| t < cutoff) {
-            carry += self.changes.pop_first().unwrap().1;
-            popped = true;
+            if let Some((_, delta)) = self.changes.pop_first() {
+                carry += delta;
+                popped = true;
+            }
         }
         if !popped {
             return;
@@ -643,7 +645,7 @@ pub(crate) fn compute_rate_with_history(
     }
     drop(winners);
     let mut flags = keep.into_iter();
-    samples.retain(|_| flags.next().unwrap());
+    samples.retain(|_| flags.next().unwrap_or(false));
     // Only confirmed pure-LLM duration samples feed reference speed estimation.
     let mut samples_desc: Vec<&ResponseSample> =
         samples.iter().filter(|s| s.output_tokens > 0 && s.is_pure_llm_duration).collect();

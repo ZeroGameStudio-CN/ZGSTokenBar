@@ -5,7 +5,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::paths::{AppPaths, FileLock, atomic_write_unlocked};
+use crate::paths::{
+    AppPaths, FileLock, atomic_write_unlocked, read_bytes_bounded, read_to_string_bounded,
+};
+
+const MAX_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
@@ -247,7 +251,10 @@ impl AppSettings {
             s.base = Some(serde_json::to_value(&s).map_err(|e| SettingsError::Invalid(e.to_string()))?);
             return Ok(s);
         }
-        let raw = fs::read_to_string(&p).map_err(|e| SettingsError::Io(e.to_string()))?;
+        let raw = read_to_string_bounded(&p, MAX_SETTINGS_BYTES).map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => SettingsError::Invalid(e.to_string()),
+            _ => SettingsError::Io(e.to_string()),
+        })?;
         let raw_val: Value =
             serde_json::from_str(&raw).map_err(|e| SettingsError::Invalid(e.to_string()))?;
         if let Some(ver) = raw_val.get("schemaVersion").and_then(|v| v.as_i64()) {
@@ -304,7 +311,8 @@ impl AppSettings {
         if current.schema_version == 3 {
             let bak = p.with_extension("json.v3.bak");
             if !bak.try_exists().map_err(io)? {
-                atomic_write_unlocked(&bak, &fs::read(&p).map_err(io)?).map_err(io)?;
+                atomic_write_unlocked(&bak, &read_bytes_bounded(&p, MAX_SETTINGS_BYTES).map_err(io)?)
+                    .map_err(io)?;
             }
         }
         // Merge only fields modified since this client read the settings. A stale

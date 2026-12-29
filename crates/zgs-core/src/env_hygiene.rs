@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Sanitization plan for spawning an external `agy.exe` CLI subprocess.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +25,12 @@ pub fn os_user_profile_dir() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn win32_user_profile_dir() -> Option<PathBuf> {
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED.get_or_init(query_win32_user_profile_dir).clone()
+}
+
+#[cfg(windows)]
+fn query_win32_user_profile_dir() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::TOKEN_QUERY;

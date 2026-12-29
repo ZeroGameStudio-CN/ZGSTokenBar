@@ -309,14 +309,21 @@ fn codex_turn_with_over_64_calls_and_mid_turn_model_switch_stays_exact() {
     assert!((beta.duration_secs - 60.0).abs() < 0.2);
 }
 
+fn dynamic_sessions_dir(codex_home: &Path, now: DateTime<Utc>) -> PathBuf {
+    codex_home
+        .join("sessions")
+        .join(now.format("%Y").to_string())
+        .join(now.format("%m").to_string())
+        .join(now.format("%d").to_string())
+}
+
 #[test]
 fn codex_rotating_sweep_discovers_frozen_file_beyond_88_and_evicts_idle_extra() {
     let tmp = std::env::temp_dir().join(format!("zgs-scanner-sweep-{}", uuid::Uuid::new_v4().simple()));
     let paths = isolated_paths(&tmp);
-    let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
-    fs::create_dir_all(&sessions_dir).unwrap();
-
     let now = Utc::now();
+    let sessions_dir = dynamic_sessions_dir(&paths.codex_home, now);
+    fs::create_dir_all(&sessions_dir).unwrap();
     // Create 110 rollout files (> 24 top + 64 first-sweep budget = 88).
     // Make file #105 the oldest mtime so it sits past index 88 in candidates, yet write a live event inside it!
     let mut file_paths = Vec::new();
@@ -617,11 +624,10 @@ fn refresh_does_not_borrow_prior_turn_last_response_speed_for_new_turn() {
         let tmp = std::env::temp_dir()
             .join(format!("zgs-scanner-noborrow-{gap_ms}-{}", uuid::Uuid::new_v4().simple()));
         let paths = isolated_paths(&tmp);
-        let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
+        let now = Utc::now();
+        let sessions_dir = dynamic_sessions_dir(&paths.codex_home, now);
         fs::create_dir_all(&sessions_dir).unwrap();
         let rollout = sessions_dir.join("rollout-2026-12-26T09-00-00-sid_nb.jsonl");
-
-        let now = Utc::now();
         let t1_start = now - Duration::seconds(15);
         let t1_done = now - Duration::seconds(10);
         let t2_start = t1_done + Duration::milliseconds(gap_ms);
@@ -673,7 +679,7 @@ fn scanner_refresh_preserves_in_flight_sparkline_history_between_180s_and_240s()
         let gen_start = now - Duration::seconds(silence_secs);
 
         // 1) Codex
-        let cdir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
+        let cdir = dynamic_sessions_dir(&paths.codex_home, now);
         fs::create_dir_all(&cdir).unwrap();
         let cfile = cdir.join("rollout-2026-12-26T00-00-00-c_hist.jsonl");
         fs::write(
@@ -884,10 +890,10 @@ fn codex_parallel_tool_calls_survive_interleaved_reasoning_and_reverse_return() 
 fn codex_cold_start_24_plus_16_completed_plus_1_active_recovers_on_next_sweep() {
     let tmp = std::env::temp_dir().join(format!("zgs-scanner-sat-{}", uuid::Uuid::new_v4().simple()));
     let paths = isolated_paths(&tmp);
-    let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
+    let now = Utc::now();
+    let sessions_dir = dynamic_sessions_dir(&paths.codex_home, now);
     fs::create_dir_all(&sessions_dir).unwrap();
 
-    let now = Utc::now();
     // 41 files: 0..23 top-24, 24..39 recent completed (<30m ago), #40 actively generating (5s ago), ALL stable length!
     for i in 0..41usize {
         let p = sessions_dir.join(format!("rollout-2026-12-26T00-00-{i:03}-sat{i:03}.jsonl"));
@@ -1234,11 +1240,11 @@ fn codex_bootstrap_exact_start_updates_phase_started_and_big_bom_head_parses() {
 fn refresh_keeps_recorded_response_monotonic_across_empty_window_tick() {
     let tmp = std::env::temp_dir().join(format!("zgs-scanner-mono-gap-{}", uuid::Uuid::new_v4().simple()));
     let paths = isolated_paths(&tmp);
-    let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
+    let now = Utc::now();
+    let sessions_dir = dynamic_sessions_dir(&paths.codex_home, now);
     fs::create_dir_all(&sessions_dir).unwrap();
     let rollout = sessions_dir.join("rollout-2026-12-26T09-00-00-sid_mg.jsonl");
 
-    let now = Utc::now();
     let t0 = now - Duration::seconds(20);
     // Simulate prior high-water mark at `t0` still inside [now-30s, now].
     let mut scanner = UnifiedConversationScanner::new();
@@ -1671,9 +1677,9 @@ fn claude_evicted_messages_stay_idempotent_while_receipts_are_retained() {
 fn codex_tail_probe_handles_over_64kib_trailing_line() {
     let tmp = std::env::temp_dir().join(format!("zgs-r308-{}", uuid::Uuid::new_v4().simple()));
     let paths = isolated_paths(&tmp);
-    let sessions_dir = paths.codex_home.join("sessions").join("2026").join("12").join("26");
-    fs::create_dir_all(&sessions_dir).unwrap();
     let now = Utc::now();
+    let sessions_dir = dynamic_sessions_dir(&paths.codex_home, now);
+    fs::create_dir_all(&sessions_dir).unwrap();
 
     // 26 files: #0..#23 top-24, #25 sits beyond top-24 and ends with a 90 KiB function_call_output line!
     for i in 0..26usize {
@@ -2393,6 +2399,264 @@ fn multi_instance_cockpit_agy_roots_scan_turns_db_enums_and_ledger_without_doubl
         "external ledger must aggregate isolated instance tokens without double counting"
     );
     assert_eq!(summary.all_time_total, 1250);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn codex_giant_base64_tool_output_early_skips_without_buffering_and_preserves_call_id_tracking() {
+    use std::io::Write;
+    let tmp = std::env::temp_dir().join(format!("zgs-giant-b64-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&tmp).unwrap();
+    let path = tmp.join("rollout-giant.jsonl");
+    let now = DateTime::parse_from_rfc3339("2026-12-29T10:00:30Z").unwrap().with_timezone(&Utc);
+
+    let giant_b64 = "A".repeat(3_500_000); // 3.5 MiB single-line base64 output (like the real crash!)
+    let mut f = File::create(&path).unwrap();
+    writeln!(f, r#"{{"timestamp":"2026-12-29T10:00:00.000Z","type":"event_msg","payload":{{"type":"task_started","turn_id":"t_giant"}}}}"#).unwrap();
+    writeln!(f, r#"{{"timestamp":"2026-12-29T10:00:04.000Z","type":"response_item","payload":{{"type":"custom_tool_call","call_id":"call_img_1"}}}}"#).unwrap();
+    writeln!(f, r#"{{"timestamp":"2026-12-29T10:00:04.001Z","type":"response_item","payload":{{"type":"custom_tool_call","call_id":"call_img_2"}}}}"#).unwrap();
+    writeln!(f, r#"{{"timestamp":"2026-12-29T10:00:04.010Z","type":"token_usage_record","payload":{{"response_id":"r1","model":"gpt-6.3-astra","usage":{{"output_tokens":400}}}}}}"#).unwrap();
+    // Output 1 has call_id BEFORE the 3.5 MiB base64 payload -> must early-skip at 64 KiB and keep call_img_2 pending!
+    writeln!(f, r#"{{"timestamp":"2026-12-29T10:00:08.000Z","type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"call_img_1","output":"data:image/png;base64,{giant_b64}"}}}}"#).unwrap();
+    drop(f);
+
+    let mut st = CodexFileState::new("giant-1".into(), tmp.clone(), "Codex".into());
+    st.cursor.full_history = true;
+    st.poll_file(&path, now);
+    assert_eq!(st.phase, "tools", "call_img_2 is still pending after call_img_1 returned");
+    assert_eq!(st.pending_tool_calls.len(), 1);
+    assert!(st.pending_tool_calls.contains("call_img_2"));
+    assert!(st.cursor.partial.capacity() <= IDLE_LINE_CAPACITY);
+
+    // Output 2 puts a 100 KiB output field BEFORE call_id -> must fall back safely and still match call_img_2!
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let pad = "B".repeat(100 * 1024);
+    writeln!(f, r#"{{"timestamp":"2026-12-29T10:00:12.000Z","type":"response_item","payload":{{"type":"custom_tool_call_output","output":"{pad}","call_id":"call_img_2"}}}}"#).unwrap();
+    writeln!(f, r#"{{"timestamp":"2026-12-29T10:00:17.000Z","type":"token_usage_record","payload":{{"response_id":"r2","model":"gpt-6.3-astra","usage":{{"output_tokens":500}}}}}}"#).unwrap();
+    drop(f);
+
+    st.poll_file(&path, now);
+    assert!(st.pending_tool_calls.is_empty());
+    assert_eq!(st.samples.len(), 2);
+    assert!((st.samples[1].duration_secs() - 5.0).abs() < 0.05);
+    assert_eq!(st.turn_output, 900);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn jsonl_cursor_fallible_limit_discards_overlong_without_corrupting_next_line() {
+    use std::io::Write;
+    let tmp = std::env::temp_dir().join(format!("zgs-cursor-oom-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&tmp).unwrap();
+    let path = tmp.join("oom.jsonl");
+    let mut f = File::create(&path).unwrap();
+    writeln!(f, "ok1").unwrap();
+    writeln!(f, "{}", "Z".repeat(200_000)).unwrap();
+    writeln!(f, "ok2").unwrap();
+    drop(f);
+
+    let mut cursor = JsonlCursor::default();
+    let (fd, len) = JsonlCursor::open(&path).unwrap();
+    let mut lines = Vec::new();
+    cursor.read_events(fd, len, 1024, |ev| match ev {
+        CursorInput::Line(b) => {
+            lines.push(String::from_utf8_lossy(b).into_owned());
+            false
+        }
+        CursorInput::GiantPrefix(_) => false,
+    });
+    assert_eq!(lines, vec!["ok1", "ok2"]);
+    assert!(!cursor.discarding);
+    assert!(cursor.partial.is_empty());
+    assert!(cursor.partial.capacity() <= IDLE_LINE_CAPACITY);
+
+    // Direct fallible try_extend_bounded rejection check (max_bytes & overflow)
+    let mut scratch = Vec::new();
+    assert!(!try_extend_bounded(&mut scratch, b"abcd", 3));
+    assert!(scratch.is_empty());
+
+    // Non-skippable large line (>512 KiB) must invoke GiantPrefix EXACTLY ONCE (never O(N^2))!
+    let big_path = tmp.join("non-skippable.jsonl");
+    let big_line = "N".repeat(512 * 1024);
+    fs::write(&big_path, format!("{big_line}\nnext\n")).unwrap();
+    let mut big_cursor = JsonlCursor::default();
+    let (bfd, blen) = JsonlCursor::open(&big_path).unwrap();
+    let mut giant_probes = 0usize;
+    let mut seen_lens = Vec::new();
+    big_cursor.read_events(bfd, blen, MAX_LINE_BYTES, |ev| match ev {
+        CursorInput::Line(b) => {
+            seen_lens.push(b.len());
+            false
+        }
+        CursorInput::GiantPrefix(_) => {
+            giant_probes += 1;
+            false
+        }
+    });
+    assert_eq!(giant_probes, 1, "GiantPrefix must be probed at most once per line");
+    assert_eq!(seen_lens, vec![512 * 1024, 4]);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn collect_recent_jsonl_prunes_old_date_dirs_with_margin_and_descends_non_date_dirs() {
+    let tmp = std::env::temp_dir().join(format!("zgs-date-prune-{}", uuid::Uuid::new_v4().simple()));
+    let sessions = tmp.join("sessions");
+
+    let now = Utc::now();
+    let cutoff = now - Duration::days(7);
+    let inside_margin = cutoff - Duration::days(1); // within 2-day margin -> visited!
+    let old_day = cutoff - Duration::days(5);       // strictly outside 2-day margin -> pruned!
+
+    let mk = |p: &Path| {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"{\"ok\":true}\n").unwrap();
+    };
+
+    let p_today = sessions
+        .join(now.format("%Y").to_string())
+        .join(now.format("%m").to_string())
+        .join(now.format("%d").to_string())
+        .join("today.jsonl");
+    let p_margin = sessions
+        .join(inside_margin.format("%Y").to_string())
+        .join(inside_margin.format("%m").to_string())
+        .join(inside_margin.format("%d").to_string())
+        .join("margin.jsonl");
+    let p_old_day = sessions
+        .join(old_day.format("%Y").to_string())
+        .join(old_day.format("%m").to_string())
+        .join(old_day.format("%d").to_string())
+        .join("old-day-fresh-mtime.jsonl");
+    let p_old_year = sessions
+        .join("2020")
+        .join("01")
+        .join("01")
+        .join("old-year-fresh-mtime.jsonl");
+    let p_non_date = sessions
+        .join("custom-project")
+        .join("subagents")
+        .join("agent-1.jsonl");
+    let p_non_date_numeric_sub = sessions
+        .join("custom-project")
+        .join("2020")
+        .join("agent-2020.jsonl");
+    let p_zst = sessions
+        .join(now.format("%Y").to_string())
+        .join(now.format("%m").to_string())
+        .join(now.format("%d").to_string())
+        .join("archive.jsonl.zst");
+
+    for p in [&p_today, &p_margin, &p_old_day, &p_old_year, &p_non_date, &p_non_date_numeric_sub, &p_zst] {
+        mk(p);
+    }
+
+    let mut found = HashSet::new();
+    collect_recent_jsonl(&sessions, cutoff, None, 4, &mut |p, _, _| {
+        found.insert(p);
+    });
+
+    assert!(found.contains(&p_today), "today dir must be scanned");
+    assert!(found.contains(&p_margin), "date dir within 2-day margin must be scanned");
+    assert!(found.contains(&p_non_date), "non-date dirs must always be descended");
+    assert!(
+        found.contains(&p_non_date_numeric_sub),
+        "numeric subdir inside a non-date tree must never be date-pruned"
+    );
+    assert!(!found.contains(&p_old_day), "YYYY/MM/DD older than cutoff-2d must be pruned");
+    assert!(!found.contains(&p_old_year), "YYYY older than cutoff-2d must be pruned");
+    assert!(!found.contains(&p_zst), ".zst archives must be skipped");
+
+    // MIN_UTC (full codex_history export) disables pruning completely
+    let mut all_found = HashSet::new();
+    collect_recent_jsonl(&sessions, DateTime::<Utc>::MIN_UTC, None, 4, &mut |p, _, _| {
+        all_found.insert(p);
+    });
+    assert!(all_found.contains(&p_old_year));
+    assert!(all_found.contains(&p_old_day));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn scanner_decoupled_agy_discovery_polls_active_sessions_and_caches_cold_dirs() {
+    use std::io::Write;
+    let tmp = std::env::temp_dir().join(format!("zgs-agy-cache-{}", uuid::Uuid::new_v4().simple()));
+    let paths = isolated_paths(&tmp);
+    let now = Utc::now();
+
+    // 1 hot conversation + 5 old cold conversations (>30d mtime)
+    let hot_tr = paths
+        .agy_dir
+        .join("brain")
+        .join("conv-hot")
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    fs::create_dir_all(hot_tr.parent().unwrap()).unwrap();
+    let t0 = (now - Duration::seconds(10)).to_rfc3339();
+    fs::write(
+        &hot_tr,
+        format!("{}\n", json!({"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":t0,"content":"hot"})),
+    )
+    .unwrap();
+
+    let old_sys = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+    for i in 0..5 {
+        let tr = paths
+            .agy_dir
+            .join("brain")
+            .join(format!("conv-cold-{i}"))
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        fs::write(&tr, b"{\"step_index\":0,\"type\":\"USER_INPUT\"}\n").unwrap();
+        fs::OpenOptions::new().write(true).open(&tr).unwrap().set_modified(old_sys).unwrap();
+    }
+
+    let mut scanner = UnifiedConversationScanner::new();
+    let snap1 = scanner.refresh_enabled(&paths, now, [false, true, false, false]);
+    assert_eq!(snap1.turns.len(), 1);
+    assert_eq!(scanner.agy_cold_dirs.len(), 5, "historical AGY dirs should be classified cold");
+
+    // 2s later (within 20s discovery cache): appending to hot transcript is picked up immediately!
+    let mut f = fs::OpenOptions::new().append(true).open(&hot_tr).unwrap();
+    writeln!(
+        f,
+        "{}",
+        json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":(now - Duration::seconds(2)).to_rfc3339(),"model":"gemini-4-neon","output_tokens":300,"tool_calls":[]})
+    )
+    .unwrap();
+    drop(f);
+
+    let snap2 = scanner.refresh_enabled(&paths, now + Duration::seconds(2), [false, true, false, false]);
+    assert_eq!(snap2.turns.len(), 1);
+    assert_eq!(snap2.turns[0].output_tokens, 300);
+
+    // Newborn brain/<id> dir created empty before transcript.jsonl appears must surface on the next 2s tick!
+    let newborn_dir = paths.agy_dir.join("brain").join("conv-newborn");
+    fs::create_dir_all(newborn_dir.join(".system_generated").join("logs")).unwrap();
+    // Tick 3 (at +21s, triggering periodic discovery deterministically) sees empty newborn dir -> tracked in agy_pending_newborn!
+    let snap3 = scanner.refresh_enabled(&paths, now + Duration::seconds(21), [false, true, false, false]);
+    assert_eq!(snap3.turns.len(), 1);
+    assert_eq!(scanner.agy_pending_newborn.len(), 1);
+    // Transcript appears 2s later without changing brain/ dir mtime -> Tick 4 (+23s, well inside 20s cache) discovers immediately!
+    fs::write(
+        newborn_dir.join(".system_generated").join("logs").join("transcript.jsonl"),
+        format!(
+            "{}\n",
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":(now + Duration::seconds(22)).to_rfc3339(),"content":"newborn"})
+        ),
+    )
+    .unwrap();
+    let snap4 = scanner.refresh_enabled(&paths, now + Duration::seconds(23), [false, true, false, false]);
+    assert!(
+        snap4.turns.iter().any(|t| t.session_id == "conv-newborn"),
+        "newborn AGY dir whose transcript appears 2s later must be discovered on the very next tick"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -3,11 +3,11 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::paths::{AppPaths, sha256_hex};
+use crate::paths::{AppPaths, read_to_string_bounded, sha256_hex};
 use crate::rate::{
     FoldedContribution, FoldedWindow, LIVE_HISTORY_RETENTION_SECONDS, LiveOutputRate, LiveSessionState,
     RATE_WINDOW_SECONDS, ResponseSample, SAMPLE_HORIZON_SECS, compute_rate_with_history,
@@ -20,7 +20,15 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 // Reuse scratch across lines in a poll, but don't let a single tool result set
 // the lifetime allocation of every session. Incomplete lines keep their bytes.
 const IDLE_LINE_CAPACITY: usize = 8 * 1024;
+const EARLY_SKIP_THRESHOLD: usize = 64 * 1024;
 const BOOTSTRAP_TAIL_BYTES: u64 = 1024 * 1024; // 1 MiB bootstrap tail for cold files
+const CODEX_HOMES_CACHE_SECS: i64 = 30;
+const CODEX_DISCOVERY_INTERVAL_SECS: i64 = 10;
+const AGY_DISCOVERY_INTERVAL_SECS: i64 = 20;
+const AGY_COLD_PROBE_BUDGET: usize = 64;
+const AGY_MAX_PENDING_NEWBORN: usize = 8;
+const CLAUDE_DISCOVERY_INTERVAL_SECS: i64 = 15;
+const GROK_DISCOVERY_INTERVAL_SECS: i64 = 15;
 const REFERENCE_SAMPLES: usize = 64;
 const MAX_TURN_ACTIVE_CALL_KEYS: usize = 256;
 const MAX_TURN_FOLDED_RECEIPTS: usize = 4096;
@@ -30,8 +38,19 @@ const MAX_USAGE_TRACK_ENTRIES: usize = MAX_TURN_FOLDED_RECEIPTS;
 const MAX_PENDING_ACTIVE_PATHS: usize = 256;
 const RUNNING_STALE_SECONDS: i64 = crate::rate::ACTIVE_PHASE_GRACE_SECONDS;
 
-/// Shared byte cursor for all append-only logs. An overlong or truncated first
-/// line stays discarded until its newline, including across polling ticks.
+fn try_extend_bounded(buf: &mut Vec<u8>, bytes: &[u8], max_bytes: usize) -> bool {
+    if buf.len().checked_add(bytes.len()).is_none_or(|n| n > max_bytes) {
+        return false;
+    }
+    if buf.try_reserve(bytes.len()).is_err() {
+        return false;
+    }
+    buf.extend_from_slice(bytes);
+    true
+}
+
+/// Shared byte cursor for all append-only logs. An overlong, allocation-failed,
+/// or truncated first line stays discarded until its newline, including across polling ticks.
 #[derive(Default)]
 struct JsonlCursor {
     modified: Option<std::time::SystemTime>,
@@ -39,6 +58,12 @@ struct JsonlCursor {
     offset: u64,
     partial: Vec<u8>,
     discarding: bool,
+    giant_probed: bool,
+}
+
+enum CursorInput<'a> {
+    Line(&'a [u8]),
+    GiantPrefix(&'a [u8]),
 }
 
 impl JsonlCursor {
@@ -49,7 +74,23 @@ impl JsonlCursor {
         Some((file, len))
     }
 
-    fn read(&mut self, mut file: File, len: u64, mut line: impl FnMut(&[u8])) -> u64 {
+    fn read(&mut self, file: File, len: u64, mut line: impl FnMut(&[u8])) -> u64 {
+        self.read_events(file, len, MAX_LINE_BYTES, |ev| match ev {
+            CursorInput::Line(bytes) => {
+                line(bytes);
+                false
+            }
+            CursorInput::GiantPrefix(_) => false,
+        })
+    }
+
+    fn read_events(
+        &mut self,
+        mut file: File,
+        len: u64,
+        max_line_bytes: usize,
+        mut on_event: impl FnMut(CursorInput<'_>) -> bool,
+    ) -> u64 {
         if !self.full_history && self.offset == 0 && len > BOOTSTRAP_TAIL_BYTES {
             let start = len - BOOTSTRAP_TAIL_BYTES;
             let mut prev = [0u8];
@@ -58,6 +99,7 @@ impl JsonlCursor {
             }
             self.offset = start;
             self.discarding = prev[0] != b'\n';
+            self.giant_probed = false;
         }
         if len <= self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() {
             return 0;
@@ -73,20 +115,33 @@ impl JsonlCursor {
             for chunk in buf[..n].split_inclusive(|&b| b == b'\n') {
                 let body = chunk.strip_suffix(b"\n");
                 let bytes = body.unwrap_or(chunk);
-                self.discarding |= self.partial.len() + bytes.len() > MAX_LINE_BYTES;
                 if !self.discarding {
                     if body.is_some() && self.partial.is_empty() {
-                        line(bytes);
-                    } else {
-                        self.partial.extend_from_slice(bytes);
-                        if body.is_some() {
-                            line(&self.partial);
+                        if bytes.len() <= max_line_bytes {
+                            on_event(CursorInput::Line(bytes));
+                        }
+                    } else if !try_extend_bounded(&mut self.partial, bytes, max_line_bytes) {
+                        self.discarding = true;
+                        self.giant_probed = false;
+                        self.partial = Vec::new();
+                    } else if body.is_some() {
+                        on_event(CursorInput::Line(&self.partial));
+                    } else if !self.giant_probed && self.partial.len() >= EARLY_SKIP_THRESHOLD {
+                        self.giant_probed = true;
+                        if on_event(CursorInput::GiantPrefix(&self.partial)) {
+                            self.discarding = true;
+                            self.partial = Vec::new();
                         }
                     }
                 }
                 if body.is_some() {
                     self.discarding = false;
-                    self.partial.clear();
+                    self.giant_probed = false;
+                    if self.partial.capacity() > IDLE_LINE_CAPACITY {
+                        self.partial = Vec::new();
+                    } else {
+                        self.partial.clear();
+                    }
                 }
             }
         }
@@ -421,13 +476,18 @@ fn record_sample(
 }
 
 /// Unified, bounded, incremental session log scanner for Codex, AGY, Claude Code, and Grok.
-/// Reads each active log incrementally from its byte offset (zero full-file rescans, tiny memory).
+/// Reads each active log incrementally from its byte offset (zero full-file rescans, tiny memory),
+/// and decouples full directory tree discovery from 2-second hot active-file polling.
 pub struct UnifiedConversationScanner {
     enabled: [bool; 4],
     codex: HashMap<PathBuf, CodexFileState>,
     agy: HashMap<PathBuf, AgyFileState>,
     claude: HashMap<PathBuf, ClaudeFileState>,
     grok: HashMap<PathBuf, GrokSessionCache>,
+    codex_homes_cache: Option<(PathBuf, DateTime<Utc>, Vec<PathBuf>)>,
+    codex_discovery_at: Option<DateTime<Utc>>,
+    codex_watch_stamps: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    codex_selected: Vec<(PathBuf, PathBuf)>,
     codex_last_sweep: Option<DateTime<Utc>>,
     codex_sweep_cursor: usize,
     codex_len_probe: HashMap<PathBuf, u64>,
@@ -435,6 +495,20 @@ pub struct UnifiedConversationScanner {
     /// retried on subsequent sweeps as soon as an idle extra slot becomes available.
     codex_pending_active: HashSet<PathBuf>,
     codex_pending_order: VecDeque<PathBuf>,
+    agy_root_key: Option<(PathBuf, PathBuf)>,
+    agy_roots_cache: Vec<PathBuf>,
+    agy_cockpit_root_mtime: Option<std::time::SystemTime>,
+    agy_brain_mtimes: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    agy_discovery_at: Option<DateTime<Utc>>,
+    agy_cached_candidates: Vec<(String, PathBuf, PathBuf)>,
+    agy_cached_overflow: Vec<(String, PathBuf, PathBuf)>,
+    /// Historical `brain/<conv_id>` dirs confirmed outside `cutoff` (or missing transcript),
+    /// paired with their directory mtime so untouched historical dirs are probed on a bounded rotation.
+    agy_cold_dirs: HashMap<PathBuf, Option<std::time::SystemTime>>,
+    agy_cold_cursor: usize,
+    /// Fresh (<2h) `brain/<conv_id>` dirs created before their `transcript.jsonl` appeared;
+    /// re-checked cheaply on fast ticks so newborn AGY sessions surface within 2s.
+    agy_pending_newborn: Vec<PathBuf>,
     /// Learned mapping from Antigravity per-conversation SQLite model enum IDs to raw model strings.
     agy_enum_models: HashMap<u64, String>,
     /// Model names already mapped into `agy_enum_models`, to prioritize unseen models first.
@@ -443,6 +517,14 @@ pub struct UnifiedConversationScanner {
     agy_db_learned_counts: HashMap<String, usize>,
     /// Overflow AGY conversation IDs (beyond the 24 active window) already inspected on cold-start misses.
     agy_overflow_donor_checked: HashSet<String>,
+    claude_root_key: Option<PathBuf>,
+    claude_discovery_at: Option<DateTime<Utc>>,
+    claude_watch_stamps: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    claude_cached_candidates: Vec<PathBuf>,
+    grok_root_key: Option<PathBuf>,
+    grok_discovery_at: Option<DateTime<Utc>>,
+    grok_watch_stamps: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    grok_cached_candidates: Vec<(String, PathBuf, DateTime<Utc>, Option<(u64, u64, u64)>)>,
     last_recorded_response_at: Option<DateTime<Utc>>,
     pub total_scanned_bytes: u64,
 }
@@ -461,15 +543,37 @@ impl UnifiedConversationScanner {
             agy: HashMap::new(),
             claude: HashMap::new(),
             grok: HashMap::new(),
+            codex_homes_cache: None,
+            codex_discovery_at: None,
+            codex_watch_stamps: Vec::new(),
+            codex_selected: Vec::new(),
             codex_last_sweep: None,
             codex_sweep_cursor: 0,
             codex_len_probe: HashMap::new(),
             codex_pending_active: HashSet::new(),
             codex_pending_order: VecDeque::new(),
+            agy_root_key: None,
+            agy_roots_cache: Vec::new(),
+            agy_cockpit_root_mtime: None,
+            agy_brain_mtimes: Vec::new(),
+            agy_discovery_at: None,
+            agy_cached_candidates: Vec::new(),
+            agy_cached_overflow: Vec::new(),
+            agy_cold_dirs: HashMap::new(),
+            agy_cold_cursor: 0,
+            agy_pending_newborn: Vec::new(),
             agy_enum_models: HashMap::new(),
             agy_learned_model_names: HashSet::new(),
             agy_db_learned_counts: HashMap::new(),
             agy_overflow_donor_checked: HashSet::new(),
+            claude_root_key: None,
+            claude_discovery_at: None,
+            claude_watch_stamps: Vec::new(),
+            claude_cached_candidates: Vec::new(),
+            grok_root_key: None,
+            grok_discovery_at: None,
+            grok_watch_stamps: Vec::new(),
+            grok_cached_candidates: Vec::new(),
             last_recorded_response_at: None,
             total_scanned_bytes: 0,
         }
@@ -594,6 +698,20 @@ impl UnifiedConversationScanner {
 
     // ─────────────────────────── CODEX ───────────────────────────
 
+    fn cached_codex_homes(&mut self, paths: &AppPaths, now: DateTime<Utc>) -> Vec<PathBuf> {
+        let reuse = self.codex_homes_cache.as_ref().is_some_and(|(root, ts, _)| {
+            root == &paths.codex_home
+                && now >= *ts
+                && (now - *ts).num_seconds() < CODEX_HOMES_CACHE_SECS
+        });
+        if reuse {
+            return self.codex_homes_cache.as_ref().map(|(_, _, h)| h.clone()).unwrap_or_default();
+        }
+        let homes = paths.discover_codex_homes();
+        self.codex_homes_cache = Some((paths.codex_home.clone(), now, homes.clone()));
+        homes
+    }
+
     fn scan_codex(
         &mut self,
         paths: &AppPaths,
@@ -602,167 +720,208 @@ impl UnifiedConversationScanner {
         samples: &mut RateInputs,
         live_sessions: &mut Vec<LiveSessionState>,
     ) {
-        let homes = paths.discover_codex_homes();
-        let cutoff = now - Duration::days(7);
-        let recent_48h = now - Duration::hours(48);
-        let mut candidates: Vec<(PathBuf, PathBuf, std::time::SystemTime, u64)> = Vec::new();
+        let root_changed = self
+            .codex_homes_cache
+            .as_ref()
+            .is_some_and(|(root, _, _)| root != &paths.codex_home);
+        if root_changed {
+            self.codex_discovery_at = None;
+            self.codex_selected.clear();
+            self.codex_watch_stamps.clear();
+        }
+        let homes = self.cached_codex_homes(paths, now);
 
-        for home in &homes {
-            let sessions_dir = home.join("sessions");
-            collect_recent_jsonl(&sessions_dir, cutoff, Some(recent_48h), 4, &mut |p, mtime, len| {
-                candidates.push((home.clone(), p, mtime, len));
-            });
-        }
-        // Sort newest first; prioritize active tracked sessions so idle completed files never starve them!
-        candidates.sort_by(|a, b| b.2.cmp(&a.2));
-        let mut selected: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut seen = HashSet::new();
-        for (home, path, _, _) in &candidates {
-            if selected.len() >= MAX_SESSIONS_PER_PROVIDER {
-                break;
-            }
-            if seen.insert(path.clone()) {
-                selected.push((home.clone(), path.clone()));
-            }
-        }
-        let max_selected = MAX_SESSIONS_PER_PROVIDER + 16;
-        let base_selected = selected.len();
-        let active_cutoff = now - Duration::minutes(30);
-        let mut tracked_list: Vec<(bool, DateTime<Utc>, PathBuf, PathBuf)> = self
-            .codex
-            .iter()
-            .filter(|(p, st)| !seen.contains(*p) && st.last_activity >= active_cutoff && p.exists())
-            .map(|(p, st)| {
-                let is_active = st.ended_at.is_none()
-                    && matches!(st.phase.as_str(), "generating" | "tools")
-                    && (now - st.last_activity).num_seconds() <= RUNNING_STALE_SECONDS;
-                (is_active, st.last_activity, st.codex_home.clone(), p.clone())
-            })
-            .collect();
-        tracked_list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        let mut tracked_extra_is_active: Vec<bool> = Vec::new();
-        for (is_active, _, home, path) in tracked_list {
-            if selected.len() >= max_selected {
-                break;
-            }
-            if seen.insert(path.clone()) {
-                selected.push((home, path));
-                tracked_extra_is_active.push(is_active);
-            }
-        }
-
-        // Rotating bounded sweep (cold start + every 10s, <=64 probes/sweep) across ALL candidates beyond
-        // top-24 so long-lived open rollouts with frozen NTFS directory mtimes are always discovered fairly.
+        let watch_changed = !self.codex_watch_stamps.is_empty()
+            && self
+                .codex_watch_stamps
+                .iter()
+                .any(|(dir, prev)| dir_mtime(dir) != *prev);
         let do_sweep = self.codex_last_sweep.is_none()
-            || self.codex_last_sweep.is_some_and(|prev| (now - prev).num_seconds() >= 10);
-        let tail_candidates = if candidates.len() > MAX_SESSIONS_PER_PROVIDER {
-            &candidates[MAX_SESSIONS_PER_PROVIDER..]
-        } else {
-            &[]
-        };
-        if do_sweep {
-            self.codex_last_sweep = Some(now);
-            let total_tail = tail_candidates.len();
-            if total_tail == 0 {
-                self.codex_sweep_cursor = 0;
-                self.codex_len_probe.clear();
-                self.codex_pending_active.clear();
-                self.codex_pending_order.clear();
-            } else {
-                let tail_home_by_path: HashMap<&PathBuf, &PathBuf> =
-                    tail_candidates.iter().map(|(home, path, _, _)| (path, home)).collect();
+            || self.codex_last_sweep.is_some_and(|prev| {
+                now < prev || (now - prev).num_seconds() >= CODEX_DISCOVERY_INTERVAL_SECS
+            });
+        let need_discovery = self.codex_discovery_at.is_none()
+            || self.codex_discovery_at.is_some_and(|prev| {
+                now < prev || (now - prev).num_seconds() >= CODEX_DISCOVERY_INTERVAL_SECS
+            })
+            || self.codex_selected.is_empty()
+            || watch_changed
+            || do_sweep;
 
-                // Completed files may fill spare slots but never consume an active
-                // reservation or enter the deferred queue.
-                let mut admit = |home: &PathBuf, path: &PathBuf, active: bool, seen: &mut HashSet<PathBuf>| {
-                    if selected.len() < max_selected {
-                        selected.push((home.clone(), path.clone()));
-                        tracked_extra_is_active.push(active);
-                    } else if let Some(slot) =
-                        tracked_extra_is_active.iter().rposition(|&busy| !busy).filter(|_| active)
-                    {
-                        let entry = &mut selected[base_selected + slot];
-                        seen.remove(&entry.1);
-                        *entry = (home.clone(), path.clone());
-                        tracked_extra_is_active[slot] = true;
-                    } else {
-                        return false;
-                    }
-                    seen.insert(path.clone());
-                    true
-                };
-                self.codex_pending_order.retain(|path| {
-                    let deferred = !seen.contains(path)
-                        && tail_home_by_path.get(path).is_some_and(|home| !admit(home, path, true, &mut seen));
-                    if !deferred {
-                        self.codex_pending_active.remove(path);
-                    }
-                    deferred
+        if need_discovery {
+            let cutoff = now - Duration::days(7);
+            let recent_48h = now - Duration::hours(48);
+            let mut candidates: Vec<(PathBuf, PathBuf, std::time::SystemTime, u64)> = Vec::new();
+            let mut watch_dirs: Vec<PathBuf> = Vec::new();
+            let utc_date = now.date_naive();
+            let local_date = now.with_timezone(&Local).date_naive();
+
+            for home in &homes {
+                let sessions_dir = home.join("sessions");
+                push_codex_watch_dirs(&sessions_dir, utc_date, local_date, &mut watch_dirs);
+                collect_recent_jsonl(&sessions_dir, cutoff, Some(recent_48h), 4, &mut |p, mtime, len| {
+                    candidates.push((home.clone(), p, mtime, len));
                 });
+            }
+            // Sort newest first; prioritize active tracked sessions so idle completed files never starve them!
+            candidates.sort_by(|a, b| b.2.cmp(&a.2));
+            let mut selected: Vec<(PathBuf, PathBuf)> = Vec::new();
+            let mut seen = HashSet::new();
+            for (home, path, _, _) in &candidates {
+                if selected.len() >= MAX_SESSIONS_PER_PROVIDER {
+                    break;
+                }
+                if seen.insert(path.clone()) {
+                    selected.push((home.clone(), path.clone()));
+                }
+            }
+            let max_selected = MAX_SESSIONS_PER_PROVIDER + 16;
+            let base_selected = selected.len();
+            let active_cutoff = now - Duration::minutes(30);
+            let mut tracked_list: Vec<(bool, DateTime<Utc>, PathBuf, PathBuf)> = self
+                .codex
+                .iter()
+                .filter(|(p, st)| !seen.contains(*p) && st.last_activity >= active_cutoff && p.exists())
+                .map(|(p, st)| {
+                    let is_active = st.ended_at.is_none()
+                        && matches!(st.phase.as_str(), "generating" | "tools")
+                        && (now - st.last_activity).num_seconds() <= RUNNING_STALE_SECONDS;
+                    (is_active, st.last_activity, st.codex_home.clone(), p.clone())
+                })
+                .collect();
+            tracked_list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            let mut tracked_extra_is_active: Vec<bool> = Vec::new();
+            for (is_active, _, home, path) in tracked_list {
+                if selected.len() >= max_selected {
+                    break;
+                }
+                if seen.insert(path.clone()) {
+                    selected.push((home, path));
+                    tracked_extra_is_active.push(is_active);
+                }
+            }
 
-                let start_idx = self.codex_sweep_cursor % total_tail;
-                let probe_budget = total_tail.min(64);
-                let mut probed = 0usize;
-                let mut steps_walked = 0usize;
-                for step in 0..total_tail {
-                    if probed >= probe_budget {
-                        break;
-                    }
-                    steps_walked = step + 1;
-                    let idx = (start_idx + step) % total_tail;
-                    let (home, path, _mtime, dir_len) = &tail_candidates[idx];
-                    if seen.contains(path) {
-                        continue;
-                    }
-                    probed += 1;
-                    let Ok(mut f) = File::open(path) else {
-                        continue;
-                    };
-                    let Ok(live_len) = f.seek(SeekFrom::End(0)) else {
-                        continue;
-                    };
-                    let prev_len = self.codex_len_probe.insert(path.clone(), live_len);
-                    let grew = prev_len.is_some_and(|p| live_len > p);
-                    let ntfs_lagged = live_len > *dir_len;
-                    let probe = if live_len > 0 && (prev_len.is_none() || grew || ntfs_lagged) {
-                        let (event, bytes) = codex_tail_event(&mut f, live_len);
-                        self.total_scanned_bytes += bytes;
-                        if event.is_none() {
-                            self.codex_len_probe.remove(path);
+            // Rotating bounded sweep (cold start + every 10s, <=64 probes/sweep) across ALL candidates beyond
+            // top-24 so long-lived open rollouts with frozen NTFS directory mtimes are always discovered fairly.
+            let tail_candidates = if candidates.len() > MAX_SESSIONS_PER_PROVIDER {
+                &candidates[MAX_SESSIONS_PER_PROVIDER..]
+            } else {
+                &[]
+            };
+            if do_sweep {
+                self.codex_last_sweep = Some(now);
+                let total_tail = tail_candidates.len();
+                if total_tail == 0 {
+                    self.codex_sweep_cursor = 0;
+                    self.codex_len_probe.clear();
+                    self.codex_pending_active.clear();
+                    self.codex_pending_order.clear();
+                } else {
+                    let tail_home_by_path: HashMap<&PathBuf, &PathBuf> =
+                        tail_candidates.iter().map(|(home, path, _, _)| (path, home)).collect();
+
+                    // Completed files may fill spare slots but never consume an active
+                    // reservation or enter the deferred queue.
+                    let mut admit = |home: &PathBuf, path: &PathBuf, active: bool, seen: &mut HashSet<PathBuf>| {
+                        if selected.len() < max_selected {
+                            selected.push((home.clone(), path.clone()));
+                            tracked_extra_is_active.push(active);
+                        } else if let Some(slot) =
+                            tracked_extra_is_active.iter().rposition(|&busy| !busy).filter(|_| active)
+                        {
+                            let entry = &mut selected[base_selected + slot];
+                            seen.remove(&entry.1);
+                            *entry = (home.clone(), path.clone());
+                            tracked_extra_is_active[slot] = true;
+                        } else {
+                            return false;
                         }
-                        event
-                    } else {
-                        None
+                        seen.insert(path.clone());
+                        true
                     };
-                    if grew || ntfs_lagged || probe.is_some_and(|(ts, _)| ts >= active_cutoff) {
-                        let active = !probe.is_some_and(|(_, finished)| finished);
-                        if admit(home, path, active, &mut seen) {
+                    self.codex_pending_order.retain(|path| {
+                        let deferred = !seen.contains(path)
+                            && tail_home_by_path.get(path).is_some_and(|home| !admit(home, path, true, &mut seen));
+                        if !deferred {
                             self.codex_pending_active.remove(path);
-                        } else if active && self.codex_pending_active.insert(path.clone()) {
-                            self.codex_pending_order.push_back(path.clone());
-                            while self.codex_pending_active.len() > MAX_PENDING_ACTIVE_PATHS {
-                                if let Some(stale_p) = self.codex_pending_order.pop_front() {
-                                    self.codex_pending_active.remove(&stale_p);
-                                    // Restore future re-probe eligibility when rotating sweep revisits evicted path!
-                                    self.codex_len_probe.remove(&stale_p);
-                                } else {
-                                    break;
+                        }
+                        deferred
+                    });
+
+                    let start_idx = self.codex_sweep_cursor % total_tail;
+                    let probe_budget = total_tail.min(64);
+                    let mut probed = 0usize;
+                    let mut steps_walked = 0usize;
+                    for step in 0..total_tail {
+                        if probed >= probe_budget {
+                            break;
+                        }
+                        steps_walked = step + 1;
+                        let idx = (start_idx + step) % total_tail;
+                        let (home, path, _mtime, dir_len) = &tail_candidates[idx];
+                        if seen.contains(path) {
+                            continue;
+                        }
+                        probed += 1;
+                        let Ok(mut f) = File::open(path) else {
+                            continue;
+                        };
+                        let Ok(live_len) = f.seek(SeekFrom::End(0)) else {
+                            continue;
+                        };
+                        let prev_len = self.codex_len_probe.insert(path.clone(), live_len);
+                        let grew = prev_len.is_some_and(|p| live_len > p);
+                        let ntfs_lagged = live_len > *dir_len;
+                        let probe = if live_len > 0 && (prev_len.is_none() || grew || ntfs_lagged) {
+                            let (event, bytes) = codex_tail_event(&mut f, live_len);
+                            self.total_scanned_bytes += bytes;
+                            if event.is_none() {
+                                self.codex_len_probe.remove(path);
+                            }
+                            event
+                        } else {
+                            None
+                        };
+                        if grew || ntfs_lagged || probe.is_some_and(|(ts, _)| ts >= active_cutoff) {
+                            let active = !probe.is_some_and(|(_, finished)| finished);
+                            if admit(home, path, active, &mut seen) {
+                                self.codex_pending_active.remove(path);
+                            } else if active && self.codex_pending_active.insert(path.clone()) {
+                                self.codex_pending_order.push_back(path.clone());
+                                while self.codex_pending_active.len() > MAX_PENDING_ACTIVE_PATHS {
+                                    if let Some(stale_p) = self.codex_pending_order.pop_front() {
+                                        self.codex_pending_active.remove(&stale_p);
+                                        // Restore future re-probe eligibility when rotating sweep revisits evicted path!
+                                        self.codex_len_probe.remove(&stale_p);
+                                    } else {
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+                    self.codex_sweep_cursor = (start_idx + steps_walked.max(1)) % total_tail;
+                    let tail_set: HashSet<&PathBuf> = tail_candidates.iter().map(|(_, p, _, _)| p).collect();
+                    self.codex_len_probe.retain(|k, _| tail_set.contains(k));
+                    self.codex_pending_active.retain(|k| tail_set.contains(k));
+                    self.codex_pending_order.retain(|k| self.codex_pending_active.contains(k));
                 }
-                self.codex_sweep_cursor = (start_idx + steps_walked.max(1)) % total_tail;
-                let tail_set: HashSet<&PathBuf> = tail_candidates.iter().map(|(_, p, _, _)| p).collect();
-                self.codex_len_probe.retain(|k, _| tail_set.contains(k));
-                self.codex_pending_active.retain(|k| tail_set.contains(k));
-                self.codex_pending_order.retain(|k| self.codex_pending_active.contains(k));
             }
+
+            let active_paths: HashSet<PathBuf> = selected.iter().map(|(_, p)| p.clone()).collect();
+            self.codex.retain(|k, _| active_paths.contains(k));
+            self.codex_selected = selected;
+            self.codex_discovery_at = Some(now);
+            self.codex_watch_stamps = watch_dirs
+                .into_iter()
+                .map(|d| {
+                    let mt = dir_mtime(&d);
+                    (d, mt)
+                })
+                .collect();
         }
 
-        let active_paths: HashSet<PathBuf> = selected.iter().map(|(_, p)| p.clone()).collect();
-        self.codex.retain(|k, _| active_paths.contains(k));
-
+        let selected = self.codex_selected.clone();
         for (idx_home, (home, path)) in selected.into_iter().enumerate() {
             let instance_num = homes.iter().position(|h| h == &home).map(|i| i + 1).unwrap_or(idx_home + 1);
             let label = if homes.len() > 1 { format!("Codex · {instance_num}") } else { "Codex".to_string() };
@@ -792,65 +951,195 @@ impl UnifiedConversationScanner {
         samples: &mut RateInputs,
         live_sessions: &mut Vec<LiveSessionState>,
     ) {
-        let cutoff = now - Duration::days(7);
-        let mut by_conv: HashMap<String, (PathBuf, PathBuf, u64, std::time::SystemTime)> =
-            HashMap::new();
-        for agy_root in paths.discover_agy_dirs() {
-            let brain = agy_root.join("brain");
-            let convs_dir = agy_root.join("conversations");
-            let Ok(entries) = fs::read_dir(&brain) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                let conv_id = entry.file_name().to_string_lossy().to_string();
-                let transcript = p.join(".system_generated").join("logs").join("transcript.jsonl");
+        let root_key = (paths.agy_dir.clone(), paths.cockpit_agy_root.clone());
+        let root_changed = self.agy_root_key.as_ref() != Some(&root_key);
+        if root_changed {
+            self.agy_root_key = Some(root_key);
+            self.agy_roots_cache.clear();
+            self.agy_brain_mtimes.clear();
+            self.agy_discovery_at = None;
+            self.agy_cached_candidates.clear();
+            self.agy_cached_overflow.clear();
+            self.agy_cold_dirs.clear();
+            self.agy_cold_cursor = 0;
+            self.agy_pending_newborn.clear();
+        }
+        let cockpit_root_mt = dir_mtime(&paths.cockpit_agy_root);
+        let cockpit_root_changed = cockpit_root_mt != self.agy_cockpit_root_mtime;
+        let brain_changed = !self.agy_brain_mtimes.is_empty()
+            && self
+                .agy_brain_mtimes
+                .iter()
+                .any(|(dir, prev)| dir_mtime(dir) != *prev);
+        let periodic_due = self.agy_discovery_at.is_none()
+            || self.agy_discovery_at.is_some_and(|prev| {
+                now < prev || (now - prev).num_seconds() >= AGY_DISCOVERY_INTERVAL_SECS
+            });
+        let newborn_ready = !periodic_due
+            && !brain_changed
+            && !cockpit_root_changed
+            && self
+                .agy_pending_newborn
+                .iter()
+                .any(|tr| fs::metadata(tr).is_ok_and(|m| m.len() > 0));
+        let need_discovery = periodic_due
+            || self.agy_cached_candidates.is_empty()
+            || cockpit_root_changed
+            || brain_changed
+            || newborn_ready;
+
+        if need_discovery {
+            if self.agy_roots_cache.is_empty() || cockpit_root_changed || periodic_due {
+                self.agy_roots_cache = paths.discover_agy_dirs();
+                self.agy_cockpit_root_mtime = cockpit_root_mt;
+            }
+            let cutoff = now - Duration::days(7);
+            let mut by_conv: HashMap<String, (PathBuf, PathBuf, u64, std::time::SystemTime)> =
+                HashMap::new();
+            let mut seen_brain_dirs: HashSet<PathBuf> = HashSet::new();
+            let mut deferred_cold: Vec<(String, PathBuf, PathBuf, Option<std::time::SystemTime>)> =
+                Vec::new();
+            let mut next_brain_mtimes: Vec<(PathBuf, Option<std::time::SystemTime>)> = Vec::new();
+            let mut next_pending_newborn: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+
+            let fresh_dir_cutoff = now - Duration::hours(2);
+            let mut check_transcript = |conv_id: String,
+                                        convs_dir: &Path,
+                                        dir_path: PathBuf,
+                                        dir_mt: Option<std::time::SystemTime>,
+                                        cold_map: &mut HashMap<PathBuf, Option<std::time::SystemTime>>| {
+                let transcript = dir_path
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
                 if let Ok(meta) = fs::metadata(&transcript)
                     && meta.len() > 0
                     && let Ok(mt) = meta.modified()
                 {
                     let dt: DateTime<Utc> = mt.into();
                     if dt >= cutoff {
+                        cold_map.remove(&dir_path);
                         let replace = by_conv
                             .get(&conv_id)
                             .is_none_or(|(_, _, prev_len, prev_mt)| {
                                 (meta.len(), mt) > (*prev_len, *prev_mt)
                             });
                         if replace {
-                            by_conv.insert(conv_id, (convs_dir.clone(), transcript, meta.len(), mt));
+                            by_conv.insert(conv_id, (convs_dir.to_path_buf(), transcript, meta.len(), mt));
                         }
+                        return;
+                    }
+                    // Confirmed historical transcript outside cutoff: safe to mark cold.
+                    cold_map.insert(dir_path, dir_mt);
+                    return;
+                }
+                // Missing or 0-byte transcript: only mark cold once the conversation directory
+                // itself is older than 2 hours so brand-new conversations mid-init are never skipped.
+                if let Some(mt) = dir_mt.filter(|&mt| DateTime::<Utc>::from(mt) >= fresh_dir_cutoff) {
+                    cold_map.remove(&dir_path);
+                    next_pending_newborn.push((mt, transcript));
+                } else {
+                    cold_map.insert(dir_path, dir_mt);
+                }
+            };
+
+            let agy_roots = self.agy_roots_cache.clone();
+            for agy_root in &agy_roots {
+                let brain = agy_root.join("brain");
+                let convs_dir = agy_root.join("conversations");
+                next_brain_mtimes.push((brain.clone(), dir_mtime(&brain)));
+                let Ok(entries) = fs::read_dir(&brain) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() || !ft.is_dir() {
+                        continue;
+                    }
+                    let p = entry.path();
+                    seen_brain_dirs.insert(p.clone());
+                    let entry_mt = entry.metadata().and_then(|m| m.modified()).ok();
+                    let conv_id = entry.file_name().to_string_lossy().into_owned();
+                    if self
+                        .agy_cold_dirs
+                        .get(&p)
+                        .is_some_and(|cached_mt| *cached_mt == entry_mt)
+                    {
+                        deferred_cold.push((conv_id, convs_dir.clone(), p, entry_mt));
+                    } else {
+                        check_transcript(conv_id, &convs_dir, p, entry_mt, &mut self.agy_cold_dirs);
                     }
                 }
             }
+
+            // Bounded rotating re-probe across untouched historical `brain/<id>` dirs so a resumed
+            // old conversation whose `brain/<id>` dir mtime stayed unchanged is still discovered.
+            if !deferred_cold.is_empty() {
+                deferred_cold.sort_by(|a, b| a.2.cmp(&b.2));
+                let total_cold = deferred_cold.len();
+                let start_idx = self.agy_cold_cursor % total_cold;
+                let probe_n = total_cold.min(AGY_COLD_PROBE_BUDGET);
+                for step in 0..probe_n {
+                    let (conv_id, convs_dir, dir_path, dir_mt) =
+                        deferred_cold[(start_idx + step) % total_cold].clone();
+                    check_transcript(conv_id, &convs_dir, dir_path, dir_mt, &mut self.agy_cold_dirs);
+                }
+                self.agy_cold_cursor = (start_idx + probe_n) % total_cold;
+            } else {
+                self.agy_cold_cursor = 0;
+            }
+            self.agy_cold_dirs.retain(|k, _| seen_brain_dirs.contains(k));
+            next_pending_newborn.sort_by(|a, b| b.0.cmp(&a.0));
+            self.agy_pending_newborn = next_pending_newborn
+                .into_iter()
+                .take(AGY_MAX_PENDING_NEWBORN)
+                .map(|(_, tr)| tr)
+                .collect();
+            self.agy_brain_mtimes = next_brain_mtimes;
+            self.agy_discovery_at = Some(now);
+
+            if by_conv.is_empty() {
+                self.agy.clear();
+                self.agy_db_learned_counts.clear();
+                self.agy_cached_candidates.clear();
+                self.agy_cached_overflow.clear();
+                return;
+            }
+            let mut candidates: Vec<(String, PathBuf, PathBuf, std::time::SystemTime)> = by_conv
+                .into_iter()
+                .map(|(cid, (cdir, tr, _, mt))| (cid, cdir, tr, mt))
+                .collect();
+            candidates.sort_by(|a, b| b.3.cmp(&a.3));
+            self.agy_cached_overflow = candidates
+                .iter()
+                .skip(MAX_SESSIONS_PER_PROVIDER)
+                .take(16)
+                .map(|(cid, cdir, p, _)| (cid.clone(), cdir.clone(), p.clone()))
+                .collect();
+            candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
+            self.agy_cached_candidates = candidates
+                .into_iter()
+                .map(|(cid, cdir, p, _)| (cid, cdir, p))
+                .collect();
+
+            let keep: HashSet<PathBuf> =
+                self.agy_cached_candidates.iter().map(|(_, _, p)| p.clone()).collect();
+            self.agy.retain(|k, _| keep.contains(k));
+            let keep_cids: HashSet<&str> =
+                self.agy_cached_candidates.iter().map(|(cid, _, _)| cid.as_str()).collect();
+            self.agy_db_learned_counts.retain(|cid, _| keep_cids.contains(cid.as_str()));
         }
-        if by_conv.is_empty() {
-            self.agy.clear();
-            self.agy_db_learned_counts.clear();
+
+        if self.agy_cached_candidates.is_empty() {
             return;
         }
-        let mut candidates: Vec<(String, PathBuf, PathBuf, std::time::SystemTime)> = by_conv
-            .into_iter()
-            .map(|(cid, (cdir, tr, _, mt))| (cid, cdir, tr, mt))
-            .collect();
-        candidates.sort_by(|a, b| b.3.cmp(&a.3));
-        let overflow_candidates: Vec<(String, PathBuf, PathBuf)> = candidates
-            .iter()
-            .skip(MAX_SESSIONS_PER_PROVIDER)
-            .take(16)
-            .map(|(cid, cdir, p, _)| (cid.clone(), cdir.clone(), p.clone()))
-            .collect();
-        candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
-
-        let keep: HashSet<PathBuf> = candidates.iter().map(|(_, _, p, _)| p.clone()).collect();
-        self.agy.retain(|k, _| keep.contains(k));
-        let keep_cids: HashSet<&str> = candidates.iter().map(|(cid, _, _, _)| cid.as_str()).collect();
-        self.agy_db_learned_counts.retain(|cid, _| keep_cids.contains(cid.as_str()));
+        let candidates = self.agy_cached_candidates.clone();
+        let overflow_candidates = self.agy_cached_overflow.clone();
 
         // Phase A: poll all transcripts so every known `(step_index, model)` is up-to-date.
-        for (conv_id, convs_dir, path, _) in &candidates {
+        for (conv_id, convs_dir, path) in &candidates {
             let state = self
                 .agy
                 .entry(path.clone())
@@ -865,7 +1154,7 @@ impl UnifiedConversationScanner {
         let phase_cutoff = now - Duration::seconds(crate::rate::ACTIVE_PHASE_GRACE_SECONDS);
         let default_convs_dir = paths.agy_dir.join("conversations");
         let mut unresolved_paths: Vec<PathBuf> = Vec::new();
-        for (_, _, path, _) in &candidates {
+        for (_, _, path) in &candidates {
             if let Some(state) = self.agy.get(path)
                 && state.model.is_none()
                 && (state.phase == "generating" || state.phase == "tools")
@@ -907,7 +1196,7 @@ impl UnifiedConversationScanner {
         }
 
         // Phase C: emit turns, live sessions, and rate samples with resolved early models.
-        for (_, _, path, _) in candidates {
+        for (_, _, path) in candidates {
             if let Some(state) = self.agy.get_mut(&path) {
                 if let Some(turn) = state.to_turn(now) {
                     turns.push(turn);
@@ -1039,19 +1328,61 @@ impl UnifiedConversationScanner {
         live_sessions: &mut Vec<LiveSessionState>,
     ) {
         let projects = paths.claude_dir.join("projects");
-        let cutoff = now - Duration::days(14);
-        let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
-        // Depth 3 traverses `<projects>/<project-slug>/<session-uuid>/subagents/agent-*.jsonl`.
-        collect_recent_jsonl(&projects, cutoff, None, 3, &mut |p, mt, _| {
-            candidates.push((p, mt));
-        });
-        candidates.sort_by(|a, b| b.1.cmp(&a.1));
-        candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
+        if self.claude_root_key.as_ref() != Some(&projects) {
+            self.claude_root_key = Some(projects.clone());
+            self.claude_discovery_at = None;
+            self.claude_watch_stamps.clear();
+            self.claude_cached_candidates.clear();
+        }
+        let watch_changed = !self.claude_watch_stamps.is_empty()
+            && self
+                .claude_watch_stamps
+                .iter()
+                .any(|(dir, prev)| dir_mtime(dir) != *prev);
+        let need_discovery = self.claude_discovery_at.is_none()
+            || self.claude_discovery_at.is_some_and(|prev| {
+                now < prev || (now - prev).num_seconds() >= CLAUDE_DISCOVERY_INTERVAL_SECS
+            })
+            || self.claude_cached_candidates.is_empty()
+            || watch_changed;
 
-        let keep: HashSet<PathBuf> = candidates.iter().map(|(p, _)| p.clone()).collect();
-        self.claude.retain(|k, _| keep.contains(k));
+        if need_discovery {
+            let cutoff = now - Duration::days(14);
+            let mut candidates: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+            // Depth 3 traverses `<projects>/<project-slug>/<session-uuid>/subagents/agent-*.jsonl`.
+            collect_recent_jsonl(&projects, cutoff, None, 3, &mut |p, mt, _| {
+                candidates.push((p, mt));
+            });
+            candidates.sort_by(|a, b| b.1.cmp(&a.1));
+            candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
 
-        for (path, _) in candidates {
+            let paths_only: Vec<PathBuf> = candidates.into_iter().map(|(p, _)| p).collect();
+            let keep: HashSet<PathBuf> = paths_only.iter().cloned().collect();
+            self.claude.retain(|k, _| keep.contains(k));
+
+            let mut watch_dirs = vec![projects.clone()];
+            let mut seen_watch: HashSet<PathBuf> = [projects].into_iter().collect();
+            for p in &paths_only {
+                if let Some(parent) = p.parent()
+                    && seen_watch.insert(parent.to_path_buf())
+                    && watch_dirs.len() < 16
+                {
+                    watch_dirs.push(parent.to_path_buf());
+                }
+            }
+            self.claude_watch_stamps = watch_dirs
+                .into_iter()
+                .map(|d| {
+                    let mt = dir_mtime(&d);
+                    (d, mt)
+                })
+                .collect();
+            self.claude_cached_candidates = paths_only;
+            self.claude_discovery_at = Some(now);
+        }
+
+        let candidates = self.claude_cached_candidates.clone();
+        for path in candidates {
             let sid = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             if sid.is_empty() {
                 continue;
@@ -1079,65 +1410,106 @@ impl UnifiedConversationScanner {
         live_sessions: &mut Vec<LiveSessionState>,
     ) {
         let sessions_dir = paths.grok_dir.join("sessions");
-        let cutoff = now - Duration::days(14);
-        let mut candidates: Vec<(String, PathBuf, DateTime<Utc>)> = Vec::new();
-        fn collect_grok_dirs(
-            dir: &Path,
-            cutoff: DateTime<Utc>,
-            depth: usize,
-            out: &mut Vec<(String, PathBuf, DateTime<Utc>)>,
-        ) {
-            let Ok(entries) = fs::read_dir(dir) else { return };
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else { continue };
-                if ft.is_symlink() || !ft.is_dir() {
-                    continue;
-                }
-                let sub = entry.path();
-                let mut latest: Option<DateTime<Utc>> = None;
-                for name in ["summary.json", "usage.json", "updates.jsonl"] {
-                    if let Ok(meta) = fs::metadata(sub.join(name)) {
-                        if let Ok(mt) = meta.modified() {
-                            let dt: DateTime<Utc> = mt.into();
-                            if latest.is_none_or(|p| dt > p) {
-                                latest = Some(dt);
-                            }
+        if self.grok_root_key.as_ref() != Some(&sessions_dir) {
+            self.grok_root_key = Some(sessions_dir.clone());
+            self.grok_discovery_at = None;
+            self.grok_watch_stamps.clear();
+            self.grok_cached_candidates.clear();
+        }
+        let watch_changed = !self.grok_watch_stamps.is_empty()
+            && self
+                .grok_watch_stamps
+                .iter()
+                .any(|(dir, prev)| dir_mtime(dir) != *prev);
+        let need_discovery = self.grok_discovery_at.is_none()
+            || self.grok_discovery_at.is_some_and(|prev| {
+                now < prev || (now - prev).num_seconds() >= GROK_DISCOVERY_INTERVAL_SECS
+            })
+            || self.grok_cached_candidates.is_empty()
+            || watch_changed;
+
+        if need_discovery {
+            let cutoff = now - Duration::days(14);
+            let mut candidates: Vec<(String, PathBuf, DateTime<Utc>, (u64, u64, u64))> = Vec::new();
+            fn collect_grok_dirs(
+                dir: &Path,
+                cutoff: DateTime<Utc>,
+                depth: usize,
+                out: &mut Vec<(String, PathBuf, DateTime<Utc>, (u64, u64, u64))>,
+            ) {
+                let Ok(entries) = fs::read_dir(dir) else { return };
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() || !ft.is_dir() {
+                        continue;
+                    }
+                    let sub = entry.path();
+                    let (stamp, latest) = grok_dir_stamp_and_latest(&sub);
+                    if let Some(dt) = latest {
+                        if dt >= cutoff {
+                            let sid = entry.file_name().to_string_lossy().into_owned();
+                            out.push((sid, sub, dt, stamp));
                         }
+                    } else if depth > 1 {
+                        collect_grok_dirs(&sub, cutoff, depth - 1, out);
                     }
-                }
-                if let Some(dt) = latest {
-                    if dt >= cutoff {
-                        let sid = entry.file_name().to_string_lossy().to_string();
-                        out.push((sid, sub, dt));
-                    }
-                } else if depth > 1 {
-                    collect_grok_dirs(&sub, cutoff, depth - 1, out);
                 }
             }
+            collect_grok_dirs(&sessions_dir, cutoff, 3, &mut candidates);
+            candidates.sort_by(|a, b| b.2.cmp(&a.2));
+            candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
+
+            let keep: HashSet<PathBuf> = candidates.iter().map(|(_, p, _, _)| p.clone()).collect();
+            self.grok.retain(|k, _| keep.contains(k));
+
+            let mut watch_dirs = vec![sessions_dir.clone()];
+            let mut seen_watch: HashSet<PathBuf> = [sessions_dir].into_iter().collect();
+            for (_, dir, _, _) in &candidates {
+                if let Some(parent) = dir.parent()
+                    && seen_watch.insert(parent.to_path_buf())
+                    && watch_dirs.len() < 16
+                {
+                    watch_dirs.push(parent.to_path_buf());
+                }
+            }
+            self.grok_watch_stamps = watch_dirs
+                .into_iter()
+                .map(|d| {
+                    let mt = dir_mtime(&d);
+                    (d, mt)
+                })
+                .collect();
+            self.grok_cached_candidates = candidates
+                .into_iter()
+                .map(|(sid, dir, dt, stamp)| (sid, dir, dt, Some(stamp)))
+                .collect();
+            self.grok_discovery_at = Some(now);
         }
-        collect_grok_dirs(&sessions_dir, cutoff, 3, &mut candidates);
-        candidates.sort_by(|a, b| b.2.cmp(&a.2));
-        candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
 
-        let keep: HashSet<PathBuf> = candidates.iter().map(|(_, p, _)| p.clone()).collect();
-        self.grok.retain(|k, _| keep.contains(k));
-
-        for (sid, dir, latest_dt) in candidates {
-            let stamp = grok_dir_stamp(&dir);
-            let prev_phase_hint = self.grok.get(&dir).and_then(|c| {
+        for (sid, dir, latest_dt, precomputed_stamp) in &mut self.grok_cached_candidates {
+            let (stamp, eff_latest) = match precomputed_stamp.take() {
+                Some(st) => (st, *latest_dt),
+                None => {
+                    let (st, dt_opt) = grok_dir_stamp_and_latest(dir);
+                    let dt = dt_opt.unwrap_or(*latest_dt);
+                    *latest_dt = dt;
+                    (st, dt)
+                }
+            };
+            let prev_phase_hint = self.grok.get(dir).and_then(|c| {
                 c.live
                     .as_ref()
                     .and_then(|ls| ls.phase_started_at.map(|ps| (ls.phase.clone(), ps, ls.last_activity)))
             });
-            let cached = self.grok.get(&dir);
+            let cached = self.grok.get(dir);
             if cached.is_none_or(|c| c.stamp != stamp) {
-                let parsed = parse_grok_dir(&sid, &dir, latest_dt, now, prev_phase_hint);
+                let parsed = parse_grok_dir(sid, dir, eff_latest, now, prev_phase_hint);
                 self.grok.insert(
                     dir.clone(),
                     GrokSessionCache { stamp, turn: parsed.0, samples: parsed.1, live: parsed.2 },
                 );
             }
-            if let Some(c) = self.grok.get(&dir) {
+            if let Some(c) = self.grok.get(dir) {
                 if let Some(mut t) = c.turn.clone() {
                     if !t.completed && (now - t.observed_at).num_seconds() > RUNNING_STALE_SECONDS {
                         t.stale = true;
@@ -1314,7 +1686,7 @@ impl CodexFileState {
         if !self.cursor.full_history && self.cursor.offset == 0 && len > BOOTSTRAP_TAIL_BYTES {
             // Read head 16 KiB for session_meta cwd/title before jumping to tail.
             let _ = file.seek(SeekFrom::Start(0));
-            let mut head = vec![0u8; 16384];
+            let mut head = [0u8; 16384];
             if let Ok(n) = file.read(&mut head) {
                 for line in head[..n].split(|&b| b == b'\n') {
                     self.process_meta_only(line);
@@ -1322,9 +1694,84 @@ impl CodexFileState {
             }
         }
         let mut cursor = std::mem::take(&mut self.cursor);
-        let scanned = cursor.read(file, len, |line| self.process_line(line, now));
+        let scanned = cursor.read_events(file, len, MAX_LINE_BYTES, |ev| match ev {
+            CursorInput::Line(line) => {
+                self.process_line(line, now);
+                false
+            }
+            CursorInput::GiantPrefix(prefix) => self.try_handle_giant_prefix(prefix, now),
+        });
         self.cursor = cursor;
         scanned
+    }
+
+    fn apply_response_item_output(&mut self, at: DateTime<Utc>, call_id: Option<&str>) {
+        let removed_pending = call_id.is_some_and(|cid| self.pending_tool_calls.remove(cid));
+        self.last_activity = self.last_activity.max(at);
+        // Only transition to `generating` once ALL parallel blocking tool calls have returned,
+        // and never overwrite an already-started next LLM call on a late/untracked async output.
+        let waiting_for_tools = self.phase == "tools"
+            || removed_pending
+            || (self.llm_call_start.is_none()
+                && self.phase != "completed"
+                && self.phase != "interrupted");
+        if waiting_for_tools && self.pending_tool_calls.is_empty() && self.first_item_start.is_none() {
+            self.awaiting_tool_outputs = false;
+            self.llm_call_start = Some(at);
+            self.llm_call_start_inferred = false;
+            self.phase_started_inferred = false;
+            self.phase = "generating".into();
+            self.phase_started_at = Some(at);
+        }
+    }
+
+    fn apply_response_item_assistant(&mut self, at: DateTime<Utc>) {
+        if self.awaiting_tool_outputs {
+            // Only clear stale pending tool calls when we were already waiting on tools from
+            // a PRIOR response — sibling reasoning/message items inside the SAME response must
+            // preserve registered parallel tool calls!
+            self.pending_tool_calls.clear();
+            self.awaiting_tool_outputs = false;
+        }
+        if self.llm_call_start.is_none() {
+            if let Some(fis) = self.first_item_start {
+                self.llm_call_start = Some(fis);
+                self.llm_call_start_inferred = false;
+            } else {
+                self.llm_call_start = Some(at);
+                self.llm_call_start_inferred = true;
+            }
+        }
+        if self.phase != "generating" {
+            self.phase = "generating".into();
+            self.phase_started_at = self.llm_call_start.or(Some(at));
+            self.phase_started_inferred = self.llm_call_start_inferred;
+        }
+        self.last_activity = self.last_activity.max(at);
+    }
+
+    /// Inspect the first >=64 KiB of an oversized Codex JSONL line (e.g., 3.2 MiB base64
+    /// `custom_tool_call_output` screenshot) so its header/type/call_id can be applied and
+    /// the remaining megabytes discarded without allocating a multi-MiB buffer.
+    fn try_handle_giant_prefix(&mut self, prefix: &[u8], now: DateTime<Utc>) -> bool {
+        let Some(parsed) = parse_codex_giant_prefix(prefix, !self.pending_tool_calls.is_empty()) else {
+            return false;
+        };
+        match parsed {
+            CodexGiantPrefix::Irrelevant => true,
+            CodexGiantPrefix::ResponseOutput { at, call_id } => {
+                if at <= now + Duration::minutes(5) {
+                    self.apply_response_item_output(at, call_id.as_deref());
+                }
+                true
+            }
+            CodexGiantPrefix::ResponseAssistant { at } => {
+                if at <= now + Duration::minutes(5) {
+                    self.apply_response_item_assistant(at);
+                }
+                true
+            }
+        }
     }
 
     fn process_meta_only(&mut self, line: &[u8]) {
@@ -1391,7 +1838,9 @@ impl CodexFileState {
                             && self.phase != "tools"
                             && self.pending_tool_calls.is_empty();
                         let (d_out, d_in, d_cached, d_cw, update_sample_info) = {
-                            let prev = self.applied_response_usage.get_mut(rid).unwrap();
+                            let Some(prev) = self.applied_response_usage.get_mut(rid) else {
+                                return;
+                            };
                             let new_out = prev.out.max(out);
                             let new_in = prev.inp.max(inp);
                             let new_cached = prev.cached.max(cached);
@@ -1608,23 +2057,7 @@ impl CodexFileState {
             let call_id =
                 payload.get("call_id").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
             if kind.ends_with("_output") {
-                let removed_pending = call_id.is_some_and(|cid| self.pending_tool_calls.remove(cid));
-                self.last_activity = self.last_activity.max(at);
-                // Only transition to `generating` once ALL parallel blocking tool calls have returned,
-                // and never overwrite an already-started next LLM call on a late/untracked async output.
-                let waiting_for_tools = self.phase == "tools"
-                    || removed_pending
-                    || (self.llm_call_start.is_none()
-                        && self.phase != "completed"
-                        && self.phase != "interrupted");
-                if waiting_for_tools && self.pending_tool_calls.is_empty() && self.first_item_start.is_none() {
-                    self.awaiting_tool_outputs = false;
-                    self.llm_call_start = Some(at);
-                    self.llm_call_start_inferred = false;
-                    self.phase_started_inferred = false;
-                    self.phase = "generating".into();
-                    self.phase_started_at = Some(at);
-                }
+                self.apply_response_item_output(at, call_id);
             } else if kind == "message" && matches!(role, "user" | "developer") {
                 if self.title.is_none() && role == "user" {
                     self.title = extract_codex_user_text(payload);
@@ -1638,25 +2071,14 @@ impl CodexFileState {
                 self.phase = "generating".into();
                 self.phase_started_at = Some(at);
                 self.last_activity = self.last_activity.max(at);
-            } else if kind == "reasoning"
-                || kind.ends_with("_call")
-                || (kind == "message" && role == "assistant")
-            {
-                if kind.ends_with("_call") {
-                    if self.awaiting_tool_outputs {
-                        // A brand-new LLM response started emitting calls before an old output arrived.
-                        self.pending_tool_calls.clear();
-                        self.awaiting_tool_outputs = false;
-                    }
-                    if let Some(cid) = call_id {
-                        self.pending_tool_calls.insert(cid.to_string());
-                    }
-                } else if self.awaiting_tool_outputs {
-                    // Only clear stale pending tool calls when we were already waiting on tools from
-                    // a PRIOR response — sibling reasoning/message items inside the SAME response must
-                    // preserve registered parallel tool calls!
+            } else if kind.ends_with("_call") {
+                if self.awaiting_tool_outputs {
+                    // A brand-new LLM response started emitting calls before an old output arrived.
                     self.pending_tool_calls.clear();
                     self.awaiting_tool_outputs = false;
+                }
+                if let Some(cid) = call_id {
+                    self.pending_tool_calls.insert(cid.to_string());
                 }
                 if self.llm_call_start.is_none() {
                     if let Some(fis) = self.first_item_start {
@@ -1673,6 +2095,8 @@ impl CodexFileState {
                     self.phase_started_inferred = self.llm_call_start_inferred;
                 }
                 self.last_activity = self.last_activity.max(at);
+            } else if kind == "reasoning" || (kind == "message" && role == "assistant") {
+                self.apply_response_item_assistant(at);
             }
             return;
         }
@@ -2048,8 +2472,12 @@ fn extract_agy_transcript_step_models(path: &Path) -> Vec<(i64, String)> {
     if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
         return Vec::new();
     }
-    let mut buf = Vec::with_capacity((len - start) as usize);
-    if file.read_to_end(&mut buf).is_err() {
+    let to_read = (len - start).min(MAX_TAIL_READ);
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(to_read as usize).is_err() {
+        return Vec::new();
+    }
+    if file.take(to_read).read_to_end(&mut buf).is_err() {
         return Vec::new();
     }
     let mut out: Vec<(i64, String)> = Vec::new();
@@ -2230,7 +2658,7 @@ impl AgyFileState {
         if !self.cursor.full_history && self.cursor.offset == 0 && len > BOOTSTRAP_TAIL_BYTES {
             let _ = file.seek(SeekFrom::Start(0));
             // Read head 16 KiB for initial USER_INPUT title (stripping any UTF-8 BOM).
-            let mut head = vec![0u8; 16384];
+            let mut head = [0u8; 16384];
             if let Ok(n) = file.read(&mut head) {
                 for raw_line in head[..n].split(|&b| b == b'\n') {
                     let line = strip_utf8_bom(raw_line);
@@ -3107,21 +3535,30 @@ struct GrokSessionCache {
     live: Option<LiveSessionState>,
 }
 
-fn grok_dir_stamp(dir: &Path) -> (u64, u64, u64) {
-    let f = |n: &str| {
+fn grok_dir_stamp_and_latest(dir: &Path) -> ((u64, u64, u64), Option<DateTime<Utc>>) {
+    let mut latest: Option<DateTime<Utc>> = None;
+    let mut stat_one = |n: &str| -> u64 {
         fs::metadata(dir.join(n))
             .map(|m| {
-                let mt = m
-                    .modified()
-                    .ok()
+                let mt = m.modified().ok();
+                if let Some(t) = mt {
+                    let dt: DateTime<Utc> = t.into();
+                    if latest.is_none_or(|p| dt > p) {
+                        latest = Some(dt);
+                    }
+                }
+                let nanos = mt
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
-                m.len() ^ mt.rotate_left(17)
+                m.len() ^ nanos.rotate_left(17)
             })
             .unwrap_or(0)
     };
-    (f("summary.json"), f("usage.json"), f("updates.jsonl"))
+    let s1 = stat_one("summary.json");
+    let s2 = stat_one("usage.json");
+    let s3 = stat_one("updates.jsonl");
+    ((s1, s2, s3), latest)
 }
 
 fn parse_grok_dir(
@@ -3147,7 +3584,7 @@ fn parse_grok_dir(
     let mut samples: Vec<ResponseSample> = Vec::new();
     let mut sample_idx_by_key: HashMap<String, usize> = HashMap::new();
 
-    if let Ok(raw) = fs::read_to_string(dir.join("summary.json")) {
+    if let Ok(raw) = read_to_string_bounded(&dir.join("summary.json"), 4 * 1024 * 1024) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             title = v.get("generated_title").and_then(|x| x.as_str()).and_then(sanitize_title);
             project = v.get("info").and_then(|i| i.get("cwd")).and_then(|x| x.as_str()).and_then(dir_basename);
@@ -3155,7 +3592,7 @@ fn parse_grok_dir(
             effort = non_empty_str(&v, "reasoning_effort").map(str::to_string);
         }
     }
-    if let Ok(raw) = fs::read_to_string(dir.join("usage.json")) {
+    if let Ok(raw) = read_to_string_bounded(&dir.join("usage.json"), 16 * 1024 * 1024) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             let target =
                 v.get("turns").and_then(|t| t.as_array()).and_then(|a| a.last()).or_else(|| v.get("session"));
@@ -3189,14 +3626,18 @@ fn parse_grok_dir(
     let mut completed_seq = 0u64;
     if let Ok(mut f) = File::open(dir.join("updates.jsonl")) {
         if let Ok(len) = f.seek(SeekFrom::End(0)) {
-            let start_off = len.saturating_sub(256 * 1024);
+            const GROK_TAIL_BYTES: u64 = 256 * 1024;
+            let start_off = len.saturating_sub(GROK_TAIL_BYTES);
             // When `start_off > 0`, read 1 byte before `start_off` so an exact line boundary (`prev == '\n'`)
             // preserves the complete first line instead of discarding it, while still aligning byte-safely
             // across multi-byte UTF-8 cuts!
             let read_from = start_off.saturating_sub(1);
+            let max_read = (len - read_from).min(GROK_TAIL_BYTES + 1);
             if f.seek(SeekFrom::Start(read_from)).is_ok() {
                 let mut raw_bytes = Vec::new();
-                if f.read_to_end(&mut raw_bytes).is_ok() {
+                if raw_bytes.try_reserve_exact(max_read as usize).is_ok()
+                    && f.take(max_read).read_to_end(&mut raw_bytes).is_ok()
+                {
                     let slice = if start_off > 0 {
                         if raw_bytes.first() == Some(&b'\n') {
                             &raw_bytes[1..]
@@ -3462,6 +3903,320 @@ fn strip_utf8_bom(line: &[u8]) -> &[u8] {
     line.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(line)
 }
 
+fn dir_mtime(path: &Path) -> Option<std::time::SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn push_codex_watch_dirs(
+    sessions_dir: &Path,
+    utc_date: NaiveDate,
+    local_date: NaiveDate,
+    out: &mut Vec<PathBuf>,
+) {
+    let mut push_unique = |p: PathBuf| {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    push_unique(sessions_dir.to_path_buf());
+    for d in [utc_date, local_date] {
+        let y = sessions_dir.join(d.format("%Y").to_string());
+        let ym = y.join(d.format("%m").to_string());
+        let ymd = ym.join(d.format("%d").to_string());
+        push_unique(y);
+        push_unique(ym);
+        push_unique(ymd);
+    }
+}
+
+enum CodexGiantPrefix {
+    Irrelevant,
+    ResponseOutput { at: DateTime<Utc>, call_id: Option<String> },
+    ResponseAssistant { at: DateTime<Utc> },
+}
+
+struct JsonPrefixCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonPrefixCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.buf.len() && matches!(self.buf[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.buf.get(self.pos).copied()
+    }
+
+    fn consume_byte(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Read a complete JSON string starting at `self.pos`.
+    /// Returns `Ok(Some(s))` if complete, `Ok(None)` if truncated before closing quote,
+    /// `Err(())` if malformed.
+    fn read_string(&mut self) -> Result<Option<String>, ()> {
+        self.skip_ws();
+        if !self.consume_byte(b'"') {
+            return Err(());
+        }
+        let start = self.pos - 1;
+        let mut escaped = false;
+        while self.pos < self.buf.len() {
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let s = serde_json::from_slice::<String>(&self.buf[start..self.pos]).map_err(|_| ())?;
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read a scalar timestamp value (JSON string or number).
+    fn read_timestamp(&mut self) -> Result<Option<DateTime<Utc>>, ()> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => match self.read_string()? {
+                Some(s) => Ok(parse_ts(Some(&Value::String(s)))),
+                None => Ok(None),
+            },
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.pos;
+                while self.pos < self.buf.len()
+                    && !matches!(self.buf[self.pos], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    self.pos += 1;
+                }
+                if self.pos >= self.buf.len() {
+                    return Ok(None);
+                }
+                let val = serde_json::from_slice::<Value>(&self.buf[start..self.pos]).map_err(|_| ())?;
+                Ok(parse_ts(Some(&val)))
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// Skip one JSON value. Returns `Ok(true)` if the entire value ended within `buf`,
+    /// `Ok(false)` if the value was truncated at end-of-prefix (e.g. a giant base64 string),
+    /// or `Err(())` on invalid JSON syntax.
+    fn skip_value(&mut self) -> Result<bool, ()> {
+        self.skip_ws();
+        let Some(first) = self.peek() else {
+            return Ok(false);
+        };
+        match first {
+            b'"' => {
+                self.pos += 1;
+                let mut escaped = false;
+                while self.pos < self.buf.len() {
+                    let b = self.buf[self.pos];
+                    self.pos += 1;
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut escaped = false;
+                while self.pos < self.buf.len() {
+                    let b = self.buf[self.pos];
+                    self.pos += 1;
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth = depth.checked_sub(1).ok_or(())?;
+                                if depth == 0 {
+                                    return Ok(true);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            _ => {
+                while self.pos < self.buf.len()
+                    && !matches!(self.buf[self.pos], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    self.pos += 1;
+                }
+                Ok(self.pos < self.buf.len())
+            }
+        }
+    }
+}
+
+fn parse_codex_giant_prefix(raw: &[u8], has_pending_calls: bool) -> Option<CodexGiantPrefix> {
+    let mut cur = JsonPrefixCursor::new(strip_utf8_bom(raw));
+    cur.skip_ws();
+    if !cur.consume_byte(b'{') {
+        return None;
+    }
+    let mut ts: Option<DateTime<Utc>> = None;
+    let mut rtype: Option<String> = None;
+    let mut payload_type: Option<String> = None;
+    let mut call_id: Option<String> = None;
+    let mut role: Option<String> = None;
+    let mut truncated_payload = false;
+
+    loop {
+        cur.skip_ws();
+        if cur.peek() == Some(b'}') {
+            break;
+        }
+        let Some(key) = cur.read_string().ok()? else {
+            break;
+        };
+        cur.skip_ws();
+        if !cur.consume_byte(b':') {
+            return None;
+        }
+        cur.skip_ws();
+        match key.as_str() {
+            "timestamp" => {
+                ts = cur.read_timestamp().ok()?;
+            }
+            "type" => {
+                let Some(t) = cur.read_string().ok()? else {
+                    break;
+                };
+                if !matches!(
+                    t.as_str(),
+                    "token_usage_record" | "event_msg" | "turn_context" | "session_meta" | "response_item"
+                ) {
+                    return Some(CodexGiantPrefix::Irrelevant);
+                }
+                rtype = Some(t);
+            }
+            "payload" if cur.peek() == Some(b'{') => {
+                cur.pos += 1;
+                loop {
+                    cur.skip_ws();
+                    if cur.peek() == Some(b'}') {
+                        cur.pos += 1;
+                        break;
+                    }
+                    let Some(pk) = cur.read_string().ok()? else {
+                        truncated_payload = true;
+                        break;
+                    };
+                    cur.skip_ws();
+                    if !cur.consume_byte(b':') {
+                        return None;
+                    }
+                    cur.skip_ws();
+                    match pk.as_str() {
+                        "type" => {
+                            let Some(v) = cur.read_string().ok()? else {
+                                truncated_payload = true;
+                                break;
+                            };
+                            payload_type = Some(v);
+                        }
+                        "call_id" => {
+                            let Some(v) = cur.read_string().ok()? else {
+                                truncated_payload = true;
+                                break;
+                            };
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                call_id = Some(trimmed.to_string());
+                            }
+                        }
+                        "role" => {
+                            let Some(v) = cur.read_string().ok()? else {
+                                truncated_payload = true;
+                                break;
+                            };
+                            role = Some(v);
+                        }
+                        _ => {
+                            if !cur.skip_value().ok()? {
+                                truncated_payload = true;
+                                break;
+                            }
+                        }
+                    }
+                    cur.skip_ws();
+                    if cur.consume_byte(b',') {
+                        continue;
+                    }
+                    if cur.consume_byte(b'}') {
+                        break;
+                    }
+                    truncated_payload = true;
+                    break;
+                }
+                if truncated_payload {
+                    break;
+                }
+            }
+            _ => {
+                if !cur.skip_value().ok()? {
+                    break;
+                }
+            }
+        }
+        cur.skip_ws();
+        if cur.consume_byte(b',') {
+            continue;
+        }
+        break;
+    }
+
+    if rtype.as_deref() != Some("response_item") || !truncated_payload {
+        return None;
+    }
+    let at = ts?;
+    let kind = payload_type.as_deref()?;
+    if kind.ends_with("_output") {
+        if call_id.is_some() || !has_pending_calls {
+            return Some(CodexGiantPrefix::ResponseOutput { at, call_id });
+        }
+        return None;
+    }
+    if kind == "reasoning" || (kind == "message" && role.as_deref() == Some("assistant")) {
+        return Some(CodexGiantPrefix::ResponseAssistant { at });
+    }
+    None
+}
+
 /// Peek the tail of an open Codex JSONL file to extract its freshest RFC3339 timestamp without
 /// reading the entire file (starts at 64 KiB and escalates up to `BOOTSTRAP_TAIL_BYTES` = 1 MiB
 /// only when a large trailing tool-output line spans more than 64 KiB).
@@ -3476,7 +4231,11 @@ fn codex_tail_event(file: &mut File, live_len: u64) -> (Option<(DateTime<Utc>, b
         if file.seek(SeekFrom::Start(live_len - tail_len as u64)).is_err() {
             return (None, total_read);
         }
-        let mut buf = vec![0u8; tail_len];
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(tail_len).is_err() {
+            return (None, total_read);
+        }
+        buf.resize(tail_len, 0);
         let Ok(n) = file.read(&mut buf) else {
             return (None, total_read);
         };
@@ -3504,6 +4263,67 @@ fn codex_tail_event(file: &mut File, live_len: u64) -> (Option<(DateTime<Utc>, b
     (None, total_read)
 }
 
+#[derive(Clone, Copy)]
+enum DateDirState {
+    Root,
+    Year(i32),
+    YearMonth(i32, u32),
+    Done,
+}
+
+fn parse_ascii_digits(s: &str, expected_len: usize) -> Option<u32> {
+    if s.len() != expected_len || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+fn next_date_dir_state(state: DateDirState, name: Option<&str>, min_date: Option<NaiveDate>) -> Option<DateDirState> {
+    let Some(min_d) = min_date else {
+        return Some(DateDirState::Done);
+    };
+    match (state, name) {
+        (DateDirState::Root, Some(s)) => {
+            if let Some(y) = parse_ascii_digits(s, 4).filter(|&y| (1970..=2100).contains(&y)) {
+                let year = y as i32;
+                if NaiveDate::from_ymd_opt(year, 12, 31).is_some_and(|e| e < min_d) {
+                    return None;
+                }
+                Some(DateDirState::Year(year))
+            } else {
+                Some(DateDirState::Done)
+            }
+        }
+        (DateDirState::Root, None) => Some(DateDirState::Done),
+        (DateDirState::Year(year), Some(s)) => {
+            if let Some(m) = parse_ascii_digits(s, 2).filter(|&m| (1..=12).contains(&m)) {
+                let end_of_month = if m == 12 {
+                    NaiveDate::from_ymd_opt(year, 12, 31)
+                } else {
+                    NaiveDate::from_ymd_opt(year, m + 1, 1).and_then(|d| d.pred_opt())
+                };
+                if end_of_month.is_some_and(|e| e < min_d) {
+                    return None;
+                }
+                Some(DateDirState::YearMonth(year, m))
+            } else {
+                Some(DateDirState::Done)
+            }
+        }
+        (DateDirState::Year(_), None) => Some(DateDirState::Done),
+        (DateDirState::YearMonth(year, month), Some(s)) => {
+            if let Some(d) = parse_ascii_digits(s, 2).filter(|&d| (1..=31).contains(&d))
+                && NaiveDate::from_ymd_opt(year, month, d).is_some_and(|day| day < min_d)
+            {
+                return None;
+            }
+            Some(DateDirState::Done)
+        }
+        (DateDirState::YearMonth(_, _), None) => Some(DateDirState::Done),
+        (DateDirState::Done, _) => Some(DateDirState::Done),
+    }
+}
+
 pub(crate) fn collect_recent_jsonl<F: FnMut(PathBuf, std::time::SystemTime, u64)>(
     dir: &Path,
     cutoff: DateTime<Utc>,
@@ -3511,25 +4331,54 @@ pub(crate) fn collect_recent_jsonl<F: FnMut(PathBuf, std::time::SystemTime, u64)
     max_depth: usize,
     cb: &mut F,
 ) {
+    // Prune `YYYY`, `YYYY/MM`, `YYYY/MM/DD` date directories strictly outside `cutoff` with a
+    // 2-day timezone/NTFS margin while always descending into non-date directories.
+    let min_date = (cutoff > DateTime::<Utc>::UNIX_EPOCH)
+        .then(|| (cutoff - Duration::days(2)).date_naive());
+    collect_recent_jsonl_inner(dir, cutoff, allow_zero_len_after, max_depth, DateDirState::Root, min_date, cb);
+}
+
+fn collect_recent_jsonl_inner<F: FnMut(PathBuf, std::time::SystemTime, u64)>(
+    dir: &Path,
+    cutoff: DateTime<Utc>,
+    allow_zero_len_after: Option<DateTime<Utc>>,
+    max_depth: usize,
+    date_state: DateDirState,
+    min_date: Option<NaiveDate>,
+    cb: &mut F,
+) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        let p = entry.path();
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_symlink() {
             continue;
         }
+        let name = entry.file_name();
         if ft.is_dir() && max_depth > 0 {
-            collect_recent_jsonl(&p, cutoff, allow_zero_len_after, max_depth - 1, cb);
-        } else if ft.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl")) {
-            if let Ok(meta) = entry.metadata() {
-                if let Ok(mt) = meta.modified() {
-                    let dt: DateTime<Utc> = mt.into();
-                    let len = meta.len();
-                    let ok_len = len > 0 || allow_zero_len_after.is_some_and(|zero_cut| dt >= zero_cut);
-                    if ok_len && dt >= cutoff {
-                        cb(p, mt, len);
-                    }
-                }
+            let Some(next_state) = next_date_dir_state(date_state, name.to_str(), min_date) else {
+                continue;
+            };
+            collect_recent_jsonl_inner(
+                &entry.path(),
+                cutoff,
+                allow_zero_len_after,
+                max_depth - 1,
+                next_state,
+                min_date,
+                cb,
+            );
+        } else if ft.is_file()
+            && Path::new(&name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+            && let Ok(meta) = entry.metadata()
+            && let Ok(mt) = meta.modified()
+        {
+            let dt: DateTime<Utc> = mt.into();
+            let len = meta.len();
+            let ok_len = len > 0 || allow_zero_len_after.is_some_and(|zero_cut| dt >= zero_cut);
+            if ok_len && dt >= cutoff {
+                cb(entry.path(), mt, len);
             }
         }
     }
@@ -3583,16 +4432,19 @@ pub(crate) fn json_i64(obj: &Value, key: &str) -> Option<i64> {
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn codex_session_id(path: &Path) -> String {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    if stem
-        .get(stem.len().saturating_sub(36)..)
-        .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+    if let Some(id) = stem.get(stem.len().saturating_sub(36)..)
+        && id.len() == 36
+        && uuid::Uuid::parse_str(id).is_ok()
     {
-        return stem[stem.len() - 36..].to_string();
+        return id.to_string();
     }
     sha256_hex(path.to_string_lossy().as_bytes())[..16].to_string()
 }

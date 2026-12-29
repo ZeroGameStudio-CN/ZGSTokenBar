@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::paths::{AppPaths, FileLock, atomic_write_unlocked};
+use crate::paths::{AppPaths, FileLock, atomic_write_unlocked, read_to_string_bounded};
+
+const MAX_NET_HISTORY_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,10 +74,13 @@ struct NicReading {
 pub struct SystemMetricsSampler {
     prev_cpu: Option<(u64, u64, u64)>,
     prev_proc_times: Option<(Instant, HashMap<u32, u64>)>,
+    proc_info_buf: Vec<u64>,
+    logical_cpus: usize,
     prev_net: Option<(Instant, HashMap<u64, (u64, u64, u64)>)>,
     net_history: NetworkHistoryState,
     net_history_path: PathBuf,
     net_history_write_protected: bool,
+    net_dirty: bool,
     last_saved: Option<DateTime<Utc>>,
     net_save_failed: bool,
     writer_id: String,
@@ -91,7 +95,7 @@ impl SystemMetricsSampler {
         let writer_id = uuid::Uuid::new_v4().simple().to_string();
         let now = Utc::now();
         let (net_history, write_protected) = if hist_path.exists() {
-            match fs::read_to_string(&hist_path)
+            match read_to_string_bounded(&hist_path, MAX_NET_HISTORY_BYTES)
                 .ok()
                 .and_then(|s| serde_json::from_str::<NetworkHistoryState>(&s).ok())
             {
@@ -133,12 +137,18 @@ impl SystemMetricsSampler {
                 .collect();
             (Instant::now(), map)
         });
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         Self {
             prev_cpu: read_cpu_times(),
             prev_proc_times: None,
+            proc_info_buf: Vec::new(),
+            logical_cpus,
             prev_net,
             last_saved: (!write_protected && hist_path.is_file()).then_some(net_history.saved_at),
             net_save_failed: write_protected,
+            net_dirty: false,
             net_history,
             net_history_path: hist_path,
             net_history_write_protected: write_protected,
@@ -188,10 +198,9 @@ impl SystemMetricsSampler {
             Some(gs) => (Some(gs.total_percent), gs.top_engine, gs.active_pids, gs.by_pid),
             None => (None, None, 0, HashMap::new()),
         };
-        let logical_cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
+        let logical_cpus = self.logical_cpus;
         let top_processes = sample_top_grouped_processes(
+            &mut self.proc_info_buf,
             &mut self.prev_proc_times,
             logical_cpus,
             &gpu_by_pid,
@@ -237,24 +246,29 @@ impl SystemMetricsSampler {
                     net_util = max_iface_util;
 
                     if !self.net_history_write_protected {
-                        self.net_history.received_bytes = self
-                            .net_history
-                            .received_bytes
-                            .saturating_add(total_drx as i64);
-                        self.net_history.sent_bytes =
-                            self.net_history.sent_bytes.saturating_add(total_dtx as i64);
-                        self.net_history.writer_received_bytes = self
-                            .net_history
-                            .writer_received_bytes
-                            .saturating_add(total_drx as i64);
-                        self.net_history.writer_sent_bytes = self
-                            .net_history
-                            .writer_sent_bytes
-                            .saturating_add(total_dtx as i64);
-                        self.net_history.saved_at = now;
-                        self.net_history.writer = self.writer_id.clone();
+                        if total_drx > 0 || total_dtx > 0 {
+                            self.net_history.received_bytes = self
+                                .net_history
+                                .received_bytes
+                                .saturating_add(total_drx as i64);
+                            self.net_history.sent_bytes =
+                                self.net_history.sent_bytes.saturating_add(total_dtx as i64);
+                            self.net_history.writer_received_bytes = self
+                                .net_history
+                                .writer_received_bytes
+                                .saturating_add(total_drx as i64);
+                            self.net_history.writer_sent_bytes = self
+                                .net_history
+                                .writer_sent_bytes
+                                .saturating_add(total_dtx as i64);
+                            self.net_history.saved_at = now;
+                            self.net_history.writer = self.writer_id.clone();
+                            self.net_dirty = true;
+                        }
 
-                        if self.last_net_save.elapsed().as_secs() >= 30 {
+                        if (self.net_dirty || self.last_saved.is_none())
+                            && self.last_net_save.elapsed().as_secs() >= 30
+                        {
                             self.flush();
                         }
                     }
@@ -291,13 +305,13 @@ impl SystemMetricsSampler {
 
     /// Lock-protected read-modify-write flush preventing concurrent regression of cumulative totals.
     pub fn flush(&mut self) {
-        if self.net_history_write_protected {
+        if self.net_history_write_protected || (!self.net_dirty && self.last_saved.is_some()) {
             return;
         }
         self.last_net_save = Instant::now();
         self.net_save_failed = true;
         let Ok(_lock) = FileLock::acquire(&self.net_history_path, Duration::from_secs(2)) else { return };
-        match fs::read_to_string(&self.net_history_path) {
+        match read_to_string_bounded(&self.net_history_path, MAX_NET_HISTORY_BYTES) {
             Ok(raw) => {
                 let Ok(disk) = serde_json::from_str::<NetworkHistoryState>(&raw) else { return };
                 if disk.schema_version != 1 || disk.received_bytes < 0 || disk.sent_bytes < 0 {
@@ -321,6 +335,7 @@ impl SystemMetricsSampler {
             if atomic_write_unlocked(&self.net_history_path, &bytes).is_ok() {
                 self.last_saved = Some(self.net_history.saved_at);
                 self.net_save_failed = false;
+                self.net_dirty = false;
             }
         }
     }
@@ -439,34 +454,52 @@ unsafe extern "system" {
 const SYSTEM_PROCESS_INFORMATION: u32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
 
+fn grow_u64_buffer(buf: &mut Vec<u64>, target_words: usize) -> bool {
+    if buf.len() >= target_words {
+        return true;
+    }
+    let additional = target_words - buf.len();
+    if buf.try_reserve(additional).is_err() {
+        return false;
+    }
+    buf.resize(target_words, 0);
+    true
+}
+
 fn sample_top_grouped_processes(
+    buf: &mut Vec<u64>,
     prev_times: &mut Option<(Instant, HashMap<u32, u64>)>,
     logical_cpus: usize,
     gpu_by_pid: &HashMap<u32, f64>,
 ) -> Vec<ProcessGroupMetric> {
-    let mut cap = 512 * 1024usize;
-    let mut buf: Vec<u64> = vec![0u64; cap.div_ceil(8)];
+    const INITIAL_CAP_BYTES: usize = 512 * 1024;
+    const MAX_CAP_BYTES: usize = 32 * 1024 * 1024;
+
+    if buf.is_empty() && !grow_u64_buffer(buf, INITIAL_CAP_BYTES.div_ceil(8)) {
+        return Vec::new();
+    }
     let mut ret_len = 0u32;
-    let status = unsafe {
-        let mut st = NtQuerySystemInformation(
-            SYSTEM_PROCESS_INFORMATION,
-            buf.as_mut_ptr().cast(),
-            (buf.len() * 8) as u32,
-            &mut ret_len,
-        );
-        if st == STATUS_INFO_LENGTH_MISMATCH && ret_len > 0 && (ret_len as usize) <= 32 * 1024 * 1024
-        {
-            cap = (ret_len as usize) + 64 * 1024;
-            buf.resize(cap.div_ceil(8), 0);
-            st = NtQuerySystemInformation(
+    let mut status = -1i32;
+    for attempt in 0..3 {
+        status = unsafe {
+            NtQuerySystemInformation(
                 SYSTEM_PROCESS_INFORMATION,
                 buf.as_mut_ptr().cast(),
                 (buf.len() * 8) as u32,
                 &mut ret_len,
-            );
+            )
+        };
+        if status != STATUS_INFO_LENGTH_MISMATCH || attempt == 2 {
+            break;
         }
-        st
-    };
+        let needed = (ret_len as usize).saturating_add(64 * 1024);
+        if ret_len == 0 || needed > MAX_CAP_BYTES {
+            return Vec::new();
+        }
+        if !grow_u64_buffer(buf, needed.div_ceil(8)) {
+            return Vec::new();
+        }
+    }
     if status < 0 {
         return Vec::new();
     }
@@ -767,7 +800,9 @@ impl PdhGpuSampler {
                 },
             );
             if status == PDH_MORE_DATA && buf_size > 0 && buf_size <= 4 * 1024 * 1024 {
-                self.buf.resize((buf_size as usize).div_ceil(8), 0);
+                if !grow_u64_buffer(&mut self.buf, (buf_size as usize).div_ceil(8)) {
+                    return None;
+                }
                 buf_size = (self.buf.len() * 8) as u32;
                 status = PdhGetFormattedCounterArrayW(
                     self.counter,
@@ -894,5 +929,23 @@ mod tests {
         assert_eq!(pid2, Some(100));
         assert_eq!(key2, "luid_0x0_0x9_phys_0_eng_2_engtype_VideoDecode");
         assert_eq!(etype2, "VideoDecode");
+    }
+
+    #[test]
+    fn sample_top_grouped_processes_reuses_persistent_buffer() {
+        let mut buf = Vec::new();
+        let mut prev = None;
+        let gpu = HashMap::new();
+        let rows1 = sample_top_grouped_processes(&mut buf, &mut prev, 4, &gpu);
+        assert!(!rows1.is_empty(), "live Windows host should report running process groups");
+        let cap_after_first = buf.capacity();
+        assert!(cap_after_first >= (512 * 1024usize).div_ceil(8));
+        let ptr_after_first = buf.as_ptr();
+
+        let rows2 = sample_top_grouped_processes(&mut buf, &mut prev, 4, &gpu);
+        assert!(!rows2.is_empty());
+        if buf.capacity() == cap_after_first {
+            assert_eq!(buf.as_ptr(), ptr_after_first, "steady-state sampling must reuse buffer without reallocating");
+        }
     }
 }

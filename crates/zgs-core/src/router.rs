@@ -382,6 +382,33 @@ impl RouterClient {
         }
     }
 
+    async fn read_body_bounded(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+        too_large_msg: &str,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(len) = resp.content_length()
+            && len > max_bytes as u64
+        {
+            return Err(too_large_msg.to_string());
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Router read failed: {e}"))?
+        {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(too_large_msg.to_string());
+            }
+            if out.try_reserve(chunk.len()).is_err() {
+                return Err("Router allocation failed".into());
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
     pub async fn get_json(&self, route: &str) -> Result<Value, String> {
         let url = format!("{}/{}", self.base_url, route.trim_start_matches('/'));
         let resp = self
@@ -391,13 +418,7 @@ impl RouterClient {
             .await
             .map_err(|e| format!("Router unavailable: {e}"))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Router read failed: {e}"))?;
-        if bytes.len() > 4 * 1024 * 1024 {
-            return Err("Router response too large".into());
-        }
+        let bytes = Self::read_body_bounded(resp, 4 * 1024 * 1024, "Router response too large").await?;
         if !status.is_success() {
             let msg = serde_json::from_slice::<Value>(&bytes)
                 .ok()
@@ -716,7 +737,9 @@ impl RouterClient {
             else {
                 break;
             };
-            let row = cursors[idx].rows.pop_front().unwrap();
+            let Some(row) = cursors[idx].rows.pop_front() else {
+                break;
+            };
             if let Some(id) = row["id"].as_str().or_else(|| row["requestId"].as_str()).filter(|x| !x.is_empty()) {
                 if !seen.insert((idx, id.to_owned())) {
                     total = total.saturating_sub(1);
@@ -771,7 +794,8 @@ impl RouterClient {
         if !resp.status().is_success() {
             return Err(format!("Export returned HTTP {}", resp.status().as_u16()));
         }
-        resp.text().await.map_err(|e| e.to_string())
+        let bytes = Self::read_body_bounded(resp, 16 * 1024 * 1024, "Router export too large").await?;
+        String::from_utf8(bytes).map_err(|e| e.to_string())
     }
 
     pub async fn send_control(

@@ -1,8 +1,8 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
@@ -178,18 +178,8 @@ impl AppPaths {
             }
         };
         push(self.codex_home.clone());
-        if let Ok(raw) = fs::read_to_string(&self.bridge_registry) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(arr) = val.get("instances").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(h) = item.get("codexHome").and_then(|v| v.as_str()) {
-                            if !h.trim().is_empty() {
-                                push(PathBuf::from(h.trim()));
-                            }
-                        }
-                    }
-                }
-            }
+        for h in self.discover_bridge_codex_homes() {
+            push(h);
         }
         let registry_db = self.cockpit_dir.join("instance_registry.sqlite");
         if let Some(rows) = crate::agy_db::query_readonly_text_rows(
@@ -216,23 +206,27 @@ impl AppPaths {
                 }
             }
         }
-        let cockpit_instances = self.cockpit_dir.join("codex_instances.json");
-        if let Ok(raw) = fs::read_to_string(&cockpit_instances) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(arr) = val.get("instances").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        for key in ["user_data_dir", "userDataDir", "codexHome", "codex_home"] {
-                            if let Some(h) = item.get(key).and_then(|v| v.as_str()) {
-                                if !h.trim().is_empty() {
-                                    push(PathBuf::from(h.trim()));
-                                }
-                            }
-                        }
-                    }
+        for h in read_codex_homes_from_instances_json(&self.cockpit_dir.join("codex_instances.json")) {
+            push(h);
+        }
+        homes
+    }
+
+    pub(crate) fn discover_bridge_codex_homes(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(raw) = read_to_string_bounded(&self.bridge_registry, 4 * 1024 * 1024)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(arr) = val.get("instances").and_then(|v| v.as_array())
+        {
+            for item in arr {
+                if let Some(h) = item.get("codexHome").and_then(|v| v.as_str())
+                    && !h.trim().is_empty()
+                {
+                    out.push(PathBuf::from(h.trim()));
                 }
             }
         }
-        homes
+        out
     }
 
     /// Discover all Antigravity data roots (`~/.gemini/antigravity` plus isolated
@@ -250,8 +244,8 @@ impl AppPaths {
         if let Ok(entries) = fs::read_dir(&self.cockpit_agy_root) {
             let mut subdirs: Vec<PathBuf> = entries
                 .flatten()
+                .filter(|e| e.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()))
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
                 .collect();
             subdirs.sort();
             for sub in subdirs {
@@ -262,6 +256,137 @@ impl AppPaths {
             }
         }
         dirs
+    }
+}
+
+pub(crate) fn read_codex_homes_from_instances_json(path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(raw) = read_to_string_bounded(path, 4 * 1024 * 1024)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(arr) = val.get("instances").and_then(|v| v.as_array())
+    {
+        for item in arr {
+            for key in ["user_data_dir", "userDataDir", "codexHome", "codex_home"] {
+                if let Some(h) = item.get(key).and_then(|v| v.as_str())
+                    && !h.trim().is_empty()
+                {
+                    out.push(PathBuf::from(h.trim()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Read up to `max_bytes` from `path` using fallible allocation so oversized or
+/// concurrently growing files never abort the process under memory pressure.
+pub(crate) fn read_bytes_bounded(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let hint = file.metadata().ok().map(|m| m.len());
+    if let Some(len) = hint
+        && len > max_bytes as u64
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    let mut out = Vec::new();
+    if let Some(len) = hint {
+        let cap = (len as usize).min(max_bytes).min(256 * 1024);
+        if out.try_reserve_exact(cap).is_err() {
+            return Err(io::Error::new(io::ErrorKind::OutOfMemory, "allocation failed"));
+        }
+    }
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = match limited.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file exceeds {max_bytes}-byte limit"),
+            ));
+        }
+        if out.try_reserve(n).is_err() {
+            return Err(io::Error::new(io::ErrorKind::OutOfMemory, "allocation failed"));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_to_string_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
+    let bytes = read_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Outcome of reading a single `\n`-delimited line with a hard byte ceiling and
+/// fallible (`try_reserve`) growth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoundedLine {
+    Eof,
+    /// Line stored in `buf` (`bytes_read == buf.len()`).
+    Line { bytes_read: usize, ended_nl: bool },
+    /// Line exceeded `max_bytes` or allocation failed; all bytes through `\n`
+    /// (or EOF) were consumed so byte offsets stay exact without aborting.
+    Skipped { bytes_read: usize, ended_nl: bool },
+}
+
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    idle_cap: usize,
+) -> io::Result<BoundedLine> {
+    buf.clear();
+    if buf.capacity() > idle_cap {
+        if idle_cap == 0 {
+            *buf = Vec::new();
+        } else {
+            buf.shrink_to(idle_cap);
+        }
+    }
+    let mut discarding = false;
+    let mut bytes_read = 0usize;
+    let mut ended_nl = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let nl = chunk.iter().position(|&b| b == b'\n');
+        let take = nl.map_or(chunk.len(), |i| i + 1);
+        bytes_read = bytes_read.saturating_add(take);
+        if !discarding {
+            if buf.len().checked_add(take).is_none_or(|n| n > max_bytes)
+                || buf.try_reserve(take).is_err()
+            {
+                discarding = true;
+                *buf = Vec::new();
+            } else {
+                buf.extend_from_slice(&chunk[..take]);
+            }
+        }
+        reader.consume(take);
+        if nl.is_some() {
+            ended_nl = true;
+            break;
+        }
+    }
+    if bytes_read == 0 {
+        Ok(BoundedLine::Eof)
+    } else if discarding {
+        Ok(BoundedLine::Skipped { bytes_read, ended_nl })
+    } else {
+        Ok(BoundedLine::Line { bytes_read, ended_nl })
     }
 }
 
@@ -349,6 +474,58 @@ pub fn atomic_write_unlocked(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_with(path, |file| file.write_all(bytes))
 }
 
+const ORPHAN_TMP_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Remove stale orphan temporary files matching `.<target>.<32-lower-hex>.tmp`
+/// older than `max_age` in `target`'s parent directory. Never touches active locks,
+/// symlinks, directories, or user files.
+pub(crate) fn cleanup_stale_atomic_tmps(target: &Path, max_age: Duration) -> usize {
+    let Some(parent) = target.parent() else {
+        return 0;
+    };
+    let Some(target_name) = target.file_name().and_then(|n| n.to_str()) else {
+        return 0;
+    };
+    if target_name.is_empty() {
+        return 0;
+    }
+    let Some(cutoff) = SystemTime::now().checked_sub(max_age) else {
+        return 0;
+    };
+    let prefix = format!(".{target_name}.");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix(&prefix).and_then(|s| s.strip_suffix(".tmp")) else {
+            continue;
+        };
+        if rest.len() != 32 || !rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            continue;
+        }
+        if entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|mt| mt < cutoff)
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// The caller owns the lock. Stream large ledgers straight to the temporary
 /// file, and publish only after the writer and disk sync have both succeeded.
 pub(crate) fn atomic_write_with(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
@@ -367,6 +544,8 @@ pub(crate) fn atomic_write_with(path: &Path, write: impl FnOnce(&mut File) -> io
     let result = written.and_then(|()| replace_file(&tmp_path, path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp_path);
+    } else {
+        let _ = cleanup_stale_atomic_tmps(path, ORPHAN_TMP_MAX_AGE);
     }
     result
 }
@@ -468,5 +647,83 @@ mod tests {
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
         fs::remove_file(path).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_stale_atomic_tmps_removes_only_aged_matching_hex_files() {
+        let root = std::env::temp_dir().join(format!("zgs-orphan-tmp-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("codex-token-usage-index.json");
+        fs::write(&target, b"{}").unwrap();
+
+        let old_time = SystemTime::now() - Duration::from_secs(20 * 60);
+        let stale_match = root.join(".codex-token-usage-index.json.0123456789abcdef0123456789abcdef.tmp");
+        let fresh_match = root.join(".codex-token-usage-index.json.fedcba9876543210fedcba9876543210.tmp");
+        let lock_file = root.join(".codex-token-usage-index.json.wmt.lock");
+        let bad_hex = root.join(".codex-token-usage-index.json.1111111111111111ABCDEF1111111111.tmp");
+        let non_hex = root.join(".codex-token-usage-index.json.zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz.tmp");
+        let short_hex = root.join(".codex-token-usage-index.json.01234567.tmp");
+        let other_target = root.join(".other.json.0123456789abcdef0123456789abcdef.tmp");
+        let dir_match = root.join(".codex-token-usage-index.json.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp");
+
+        for p in [&stale_match, &fresh_match, &lock_file, &bad_hex, &non_hex, &short_hex, &other_target] {
+            fs::write(p, b"x").unwrap();
+        }
+        fs::create_dir(&dir_match).unwrap();
+        for p in [&stale_match, &lock_file, &bad_hex, &non_hex, &short_hex, &other_target] {
+            OpenOptions::new().write(true).open(p).unwrap().set_modified(old_time).unwrap();
+        }
+
+        // Trigger via atomic_write_unlocked (which runs cleanup_stale_atomic_tmps automatically)
+        atomic_write_unlocked(&target, b"{\"ok\":true}").unwrap();
+
+        assert!(!stale_match.exists(), "aged matching .tmp must be cleaned up");
+        assert!(fresh_match.exists(), "fresh matching .tmp must not be removed");
+        assert!(lock_file.exists(), "lock file must never be removed");
+        assert!(bad_hex.exists(), "non-lowercase-hex file must not be removed");
+        assert!(non_hex.exists(), "non-hex file must not be removed");
+        assert!(short_hex.exists(), "non-32-hex file must not be removed");
+        assert!(other_target.exists(), "other target's .tmp must not be removed");
+        assert!(dir_match.is_dir(), "directory must never be removed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_bounded_line_skips_overlong_lines_preserving_exact_byte_offsets() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"first\n");
+        input.extend_from_slice(&vec![b'A'; 500]);
+        input.push(b'\n');
+        input.extend_from_slice(b"third\n");
+        input.extend_from_slice(&vec![b'B'; 300]); // trailing overlong without newline
+
+        let mut reader = io::BufReader::with_capacity(64, input.as_slice());
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 128, 64).unwrap(),
+            BoundedLine::Line { bytes_read: 6, ended_nl: true }
+        );
+        assert_eq!(buf, b"first\n");
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 128, 64).unwrap(),
+            BoundedLine::Skipped { bytes_read: 501, ended_nl: true }
+        );
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), 0);
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 128, 64).unwrap(),
+            BoundedLine::Line { bytes_read: 6, ended_nl: true }
+        );
+        assert_eq!(buf, b"third\n");
+
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut buf, 128, 64).unwrap(),
+            BoundedLine::Skipped { bytes_read: 300, ended_nl: false }
+        );
+        assert_eq!(read_bounded_line(&mut reader, &mut buf, 128, 64).unwrap(), BoundedLine::Eof);
     }
 }
