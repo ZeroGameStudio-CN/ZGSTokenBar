@@ -23,7 +23,9 @@ const MAX_LEDGER_LINE_BYTES: usize = 4 * 1024 * 1024;
 const IDLE_LEDGER_LINE_CAP: usize = 8 * 1024;
 const LEDGER_ACTIVE_FLUSH_INTERVAL_SECS: i64 = 300;
 const LEDGER_IDLE_FLUSH_DELAY_SECS: i64 = 60;
-const MAX_HOT_LEDGER_FILES: usize = 64;
+const MAX_HOT_LEDGER_FILES: usize = 128;
+const HOT_LEDGER_SEED_LIMIT: usize = 96;
+const MAX_CACHED_JOURNALS: usize = 64;
 
 // Most files have one model row. Boxed slices discard the spare capacity
 // from incremental JSON decoding before thousands of these lists accumulate.
@@ -1125,6 +1127,7 @@ impl UnifiedTokenLedger {
         }
 
         let mut changed = false;
+        let mut active_keys: Vec<String> = Vec::new();
         let baseline_cutoff = index.historical_baseline_at;
         let has_historical_baseline = index.historical_baseline_tokens.is_some();
 
@@ -1138,6 +1141,9 @@ impl UnifiedTokenLedger {
                 let Some(dirty_entry) = ov.hot_files.get(dirty_key) else {
                     continue;
                 };
+                if discovered.contains_key(dirty_key) {
+                    active_keys.push(dirty_key.clone());
+                }
                 if let Some(&pos) = by_key.get(dirty_key) {
                     if should_replace_codex_entry(&files[pos], dirty_entry) {
                         files[pos] = dirty_entry.clone();
@@ -1205,21 +1211,33 @@ impl UnifiedTokenLedger {
                     by_key.insert(key.clone(), files.len());
                     files.push(updated);
                 }
+                active_keys.push(key.clone());
                 changed = true;
             }
         }
 
-        // Choose up to MAX_HOT_LEDGER_FILES most recently modified discovered files to keep hot.
+        // Pin actively growing/dirty files hot first (handles long-lived sessions whose Windows
+        // NTFS directory mtime stays frozen while bytes keep appending), then fill remaining seed
+        // slots by newest mtime while reserving headroom up to MAX_HOT_LEDGER_FILES.
+        let mut hot_keys: HashSet<String> = HashSet::with_capacity(HOT_LEDGER_SEED_LIMIT);
+        for k in active_keys {
+            if hot_keys.len() >= HOT_LEDGER_SEED_LIMIT {
+                break;
+            }
+            hot_keys.insert(k);
+        }
         let mut recent_keys: Vec<(std::time::SystemTime, &String)> = discovered
             .iter()
+            .filter(|(k, _)| !hot_keys.contains(*k))
             .map(|(k, (_, _, mt, _))| (*mt, k))
             .collect();
         recent_keys.sort_by(|a, b| b.0.cmp(&a.0));
-        let hot_keys: HashSet<String> = recent_keys
-            .into_iter()
-            .take(MAX_HOT_LEDGER_FILES / 2)
-            .map(|(_, k)| k.clone())
-            .collect();
+        for (_, k) in recent_keys {
+            if hot_keys.len() >= HOT_LEDGER_SEED_LIMIT {
+                break;
+            }
+            hot_keys.insert(k.clone());
+        }
 
         drop(by_key);
         drop(session_paths);
@@ -1233,7 +1251,7 @@ impl UnifiedTokenLedger {
         if save_ok {
             self.last_codex_sig = Some(sig);
             let prev_flushed = self.codex_overlay.as_ref().and_then(|ov| ov.last_flush_at);
-            let flushed_at = if changed { Some(now) } else { prev_flushed };
+            let flushed_at = if changed { Some(now) } else { prev_flushed.or(Some(now)) };
             let overlay = CodexLedgerOverlay::from_disk(index, today, new_stamp, &hot_keys, flushed_at);
             let summary = overlay.to_summary(today);
             self.cached_codex_summary = Some((summary.clone(), new_stamp, today));
@@ -1290,7 +1308,29 @@ impl UnifiedTokenLedger {
             let hot_keys: HashSet<String> = self
                 .codex_overlay
                 .as_ref()
-                .map(|o| o.hot_files.keys().take(MAX_HOT_LEDGER_FILES / 2).cloned().collect())
+                .map(|o| {
+                    let mut keys = HashSet::with_capacity(HOT_LEDGER_SEED_LIMIT);
+                    for k in &o.dirty_keys {
+                        if keys.len() >= HOT_LEDGER_SEED_LIMIT {
+                            break;
+                        }
+                        keys.insert(k.clone());
+                    }
+                    let mut rest: Vec<(i64, &String)> = o
+                        .hot_files
+                        .iter()
+                        .filter(|(k, _)| !keys.contains(*k))
+                        .map(|(k, v)| (v.last_write_time_utc_ticks, k))
+                        .collect();
+                    rest.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, k) in rest {
+                        if keys.len() >= HOT_LEDGER_SEED_LIMIT {
+                            break;
+                        }
+                        keys.insert(k.clone());
+                    }
+                    keys
+                })
                 .unwrap_or_default();
             let overlay = CodexLedgerOverlay::from_disk(index, today, new_stamp, &hot_keys, Some(now));
             let summary = overlay.to_summary(today);
@@ -1400,6 +1440,11 @@ impl UnifiedTokenLedger {
 
         // Fast in-memory incremental path: coalesce active AGY/Claude/Grok ledger writes in RAM
         // for up to 5 minutes after the initial persisted flush.
+        let grok_usage_dirs: HashSet<&Path> = grok_files
+            .iter()
+            .filter(|(_, _, _, _, is_updates)| !*is_updates)
+            .map(|(p, _, _, _, _)| p.parent().unwrap_or(p.as_path()))
+            .collect();
         let can_fast_update = self.ext_overlay.as_ref().is_some_and(|ov| {
             ov.last_flush_at.is_some_and(|t| {
                 now >= t && (now - t).num_seconds() < LEDGER_ACTIVE_FLUSH_INTERVAL_SECS
@@ -1417,21 +1462,39 @@ impl UnifiedTokenLedger {
                 && grok_files.iter().all(|(p, len, ticks, _, is_updates)| {
                     let key = p.to_string_lossy();
                     let dir = p.parent().unwrap_or(p);
-                    let alternate = dir
-                        .join(if *is_updates { "usage.json" } else { "updates.jsonl" })
-                        .to_string_lossy()
-                        .into_owned();
-                    if ov.cold_meta.contains_key(&alternate) {
-                        return false;
-                    }
-                    match ov.cold_meta.get(key.as_ref()) {
-                        Some(m) => {
-                            m.length == *len && m.ticks == *ticks && m.has_by_day && m.has_by_day_model
+                    if !*is_updates {
+                        let updates_key = dir.join("updates.jsonl").to_string_lossy().into_owned();
+                        let self_empty_unchanged = ov.cold_meta.get(key.as_ref()).is_some_and(|m| {
+                            m.length == *len && m.ticks == *ticks && m.has_by_day_model && !m.has_by_day
+                        });
+                        if !self_empty_unchanged && ov.cold_meta.contains_key(&updates_key) {
+                            return false;
                         }
-                        None => true,
+                        match ov.cold_meta.get(key.as_ref()) {
+                            Some(m) => m.length == *len && m.ticks == *ticks && m.has_by_day_model,
+                            None => true,
+                        }
+                    } else {
+                        let usage_key = dir.join("usage.json").to_string_lossy().into_owned();
+                        let usage_present = grok_usage_dirs.contains(dir);
+                        let usage_cold_auth = ov.cold_meta.get(&usage_key).is_some_and(|u| u.has_by_day);
+                        let usage_hot_auth = ov.hot_files.get(&usage_key).is_some_and(|u| !u.by_day.is_empty());
+                        if usage_present && (usage_cold_auth || usage_hot_auth) {
+                            // Authoritative usage.json shadows updates.jsonl; only take the slow
+                            // path if a stale updates.jsonl entry still sits in cold_meta.
+                            return !ov.cold_meta.contains_key(key.as_ref());
+                        }
+                        if !usage_present && ov.cold_meta.contains_key(&usage_key) {
+                            return false;
+                        }
+                        match ov.cold_meta.get(key.as_ref()) {
+                            Some(m) => m.length == *len && m.ticks == *ticks && m.has_by_day_model,
+                            None => true,
+                        }
                     }
                 })
         });
+        drop(grok_usage_dirs);
 
         if can_fast_update && let Some(mut ov) = self.ext_overlay.take() {
             let mut changed = false;
@@ -1455,10 +1518,15 @@ impl UnifiedTokenLedger {
                     journal.read(&p, provider == PROVIDER_AGY, len as u64)
                 {
                     let scanned_len = journal.length as i64;
-                    if self.journals.len() < 24 && journal.entries.len() <= 4096 && journal.aliases.len() <= 4096 {
+                    if self.journals.len() < MAX_CACHED_JOURNALS
+                        && journal.entries.len() <= 4096
+                        && journal.aliases.len() <= 4096
+                    {
                         self.journals.insert(p, journal);
                     }
-                    if by_day.is_empty() && ov.hot_files.contains_key(&key) {
+                    if by_day.is_empty()
+                        && ov.hot_files.get(&key).is_some_and(|e| !e.by_day.is_empty())
+                    {
                         continue;
                     }
                     ov.pending_removals.remove(&key);
@@ -1475,15 +1543,15 @@ impl UnifiedTokenLedger {
                     );
                     ov.dirty_keys.insert(key);
                     changed = true;
-                } else if journal.length > 0 && self.journals.len() < 24 {
+                } else if journal.length > 0 && self.journals.len() < MAX_CACHED_JOURNALS {
                     self.journals.insert(p, journal);
                 }
             }
             let mut authoritative = HashSet::new();
             for (p, len, ticks, dt, is_updates) in grok_files {
                 let key = p.to_string_lossy().to_string();
-                if ov.cold_meta.contains_key(&key) {
-                    if !is_updates {
+                if let Some(m) = ov.cold_meta.get(&key) {
+                    if !is_updates && m.has_by_day {
                         authoritative.insert(p.parent().unwrap_or(&p).to_path_buf());
                     }
                     continue;
@@ -1496,19 +1564,21 @@ impl UnifiedTokenLedger {
                     .join(if is_updates { "usage.json" } else { "updates.jsonl" })
                     .to_string_lossy()
                     .into_owned();
-                if ov.hot_files.get(&key).is_some_and(|e| {
-                    e.length == len
-                        && e.last_write_utc_ticks == ticks
-                        && !e.by_day.is_empty()
-                        && e.by_day_model.is_some()
-                }) {
-                    if !is_updates {
-                        authoritative.insert(dir.to_path_buf());
-                    }
-                    if ov.hot_files.remove(&alternate).is_some() {
-                        ov.dirty_keys.remove(&alternate);
-                        ov.pending_removals.insert(alternate);
-                        changed = true;
+                if let Some(e) = ov.hot_files.get(&key)
+                    && e.length == len
+                    && e.last_write_utc_ticks == ticks
+                    && e.by_day_model.is_some()
+                {
+                    let has_days = !e.by_day.is_empty();
+                    if has_days {
+                        if !is_updates {
+                            authoritative.insert(dir.to_path_buf());
+                        }
+                        if ov.hot_files.remove(&alternate).is_some() {
+                            ov.dirty_keys.remove(&alternate);
+                            ov.pending_removals.insert(alternate);
+                            changed = true;
+                        }
                     }
                     continue;
                 }
@@ -1560,10 +1630,12 @@ impl UnifiedTokenLedger {
         };
         let mut state = self.read_ext_state()?;
         let mut changed = false;
+        let mut active_keys: Vec<String> = Vec::new();
 
         // Merge any deferred in-memory external updates before scanning fresh disk changes.
         if let Some(ov) = self.ext_overlay.as_ref() {
             for dirty_key in &ov.dirty_keys {
+                active_keys.push(dirty_key.clone());
                 if let Some(dirty_entry) = ov.hot_files.get(dirty_key)
                     && state
                         .files
@@ -1598,12 +1670,18 @@ impl UnifiedTokenLedger {
             if let Some((by_day, by_cache, by_model)) = journal.read(&p, provider == PROVIDER_AGY, len as u64) {
                 let scanned_len = journal.length as i64;
                 // Only cache recently written, bounded journals; cold files need no resident map.
-                if self.journals.len() < 24 && journal.entries.len() <= 4096 && journal.aliases.len() <= 4096 {
+                if self.journals.len() < MAX_CACHED_JOURNALS
+                    && journal.entries.len() <= 4096
+                    && journal.aliases.len() <= 4096
+                {
                     self.journals.insert(p, journal);
                 }
-                if by_day.is_empty() && state.files.contains_key(&key) {
+                if by_day.is_empty()
+                    && state.files.get(&key).is_some_and(|e| !e.by_day.is_empty())
+                {
                     continue;
                 }
+                active_keys.push(key.clone());
                 state.files.insert(
                     key,
                     ExternalFileEntry {
@@ -1616,7 +1694,7 @@ impl UnifiedTokenLedger {
                     },
                 );
                 changed = true;
-            } else if journal.length > 0 && self.journals.len() < 24 {
+            } else if journal.length > 0 && self.journals.len() < MAX_CACHED_JOURNALS {
                 self.journals.insert(p, journal);
             }
         }
@@ -1630,16 +1708,17 @@ impl UnifiedTokenLedger {
             }
             let alternate =
                 dir.join(if is_updates { "usage.json" } else { "updates.jsonl" }).to_string_lossy().into_owned();
-            if state.files.get(&key).is_some_and(|e| {
-                e.length == len
-                    && e.last_write_utc_ticks == ticks
-                    && !e.by_day.is_empty()
-                    && e.by_day_model.is_some()
-            }) {
-                if !is_updates {
-                    authoritative.insert(dir.to_path_buf());
+            if let Some(e) = state.files.get(&key)
+                && e.length == len
+                && e.last_write_utc_ticks == ticks
+                && e.by_day_model.is_some()
+            {
+                if !e.by_day.is_empty() {
+                    if !is_updates {
+                        authoritative.insert(dir.to_path_buf());
+                    }
+                    changed |= state.files.remove(&alternate).is_some();
                 }
-                changed |= state.files.remove(&alternate).is_some();
                 continue;
             }
             let parsed =
@@ -1652,6 +1731,7 @@ impl UnifiedTokenLedger {
             }
             state.files.remove(&alternate);
             if let Some((by_day, by_cache, by_model)) = parsed {
+                active_keys.push(key.clone());
                 state.files.insert(
                     key,
                     ExternalFileEntry {
@@ -1676,14 +1756,24 @@ impl UnifiedTokenLedger {
         drop(_lock);
         if save_ok {
             self.last_ext_sig = Some(sig);
+            let mut hot_keys: HashSet<String> = HashSet::with_capacity(HOT_LEDGER_SEED_LIMIT);
+            for k in active_keys {
+                if hot_keys.len() >= HOT_LEDGER_SEED_LIMIT {
+                    break;
+                }
+                if state.files.contains_key(&k) {
+                    hot_keys.insert(k);
+                }
+            }
             hot_candidates.sort_by(|a, b| b.0.cmp(&a.0));
-            let hot_keys: HashSet<String> = hot_candidates
-                .into_iter()
-                .take(MAX_HOT_LEDGER_FILES / 2)
-                .map(|(_, k)| k)
-                .collect();
+            for (_, k) in hot_candidates {
+                if hot_keys.len() >= HOT_LEDGER_SEED_LIMIT {
+                    break;
+                }
+                hot_keys.insert(k);
+            }
             let prev_flushed = self.ext_overlay.as_ref().and_then(|ov| ov.last_flush_at);
-            let flushed_at = if changed { Some(now) } else { prev_flushed };
+            let flushed_at = if changed { Some(now) } else { prev_flushed.or(Some(now)) };
             let overlay = ExtLedgerOverlay::from_state(state, new_stamp, &hot_keys, flushed_at);
             let rollup = overlay.to_rollup();
             self.cached_ext_rollup = Some((rollup.clone(), new_stamp));
@@ -1742,7 +1832,29 @@ impl UnifiedTokenLedger {
             let hot_keys: HashSet<String> = self
                 .ext_overlay
                 .as_ref()
-                .map(|o| o.hot_files.keys().take(MAX_HOT_LEDGER_FILES / 2).cloned().collect())
+                .map(|o| {
+                    let mut keys = HashSet::with_capacity(HOT_LEDGER_SEED_LIMIT);
+                    for k in &o.dirty_keys {
+                        if keys.len() >= HOT_LEDGER_SEED_LIMIT {
+                            break;
+                        }
+                        keys.insert(k.clone());
+                    }
+                    let mut rest: Vec<(i64, &String)> = o
+                        .hot_files
+                        .iter()
+                        .filter(|(k, _)| !keys.contains(*k))
+                        .map(|(k, v)| (v.last_write_utc_ticks, k))
+                        .collect();
+                    rest.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, k) in rest {
+                        if keys.len() >= HOT_LEDGER_SEED_LIMIT {
+                            break;
+                        }
+                        keys.insert(k.clone());
+                    }
+                    keys
+                })
                 .unwrap_or_default();
             let overlay = ExtLedgerOverlay::from_state(state, new_stamp, &hot_keys, Some(now));
             self.cached_ext_rollup = Some((overlay.to_rollup(), new_stamp));
@@ -3772,6 +3884,232 @@ mod tests {
         let populated = format!("{empty_line}{}\n", mk_tc(600));
         fs::write(&empty_rollout, &populated).unwrap();
         assert_eq!(ledger.refresh(now + Duration::seconds(60)).codex_total, 2350);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_ledger_coalesces_with_cold_grok_shadowed_and_empty_entries() {
+        let root = std::env::temp_dir().join(format!("zgs-ledger-ext-grok-{}", uuid::Uuid::new_v4().simple()));
+        let mut paths = AppPaths::for_data_dir(root.join("data"));
+        paths.cockpit_dir = root.join("cockpit");
+        paths.codex_home = root.join("codex");
+        paths.agy_dir = root.join("agy");
+        paths.claude_dir = root.join("claude");
+        paths.grok_dir = root.join("grok");
+        paths.bridge_registry = root.join("missing.json");
+
+        let now = Utc::now();
+        // 1) Grok dir with BOTH authoritative usage.json and shadowed updates.jsonl
+        let grok_both_dir = paths.grok_dir.join("sessions").join("both");
+        fs::create_dir_all(&grok_both_dir).unwrap();
+        let usage_p = grok_both_dir.join("usage.json");
+        let updates_shadowed_p = grok_both_dir.join("updates.jsonl");
+        fs::write(
+            &usage_p,
+            serde_json::json!({
+                "totalTokens": 500,
+                "promptTokens": 400,
+                "completionTokens": 100
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &updates_shadowed_p,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "timestamp": now.to_rfc3339(),
+                    "params": {"update": {"responseId": "r1", "usage": {"inputTokens": 400, "outputTokens": 100, "totalTokens": 500}}}
+                })
+            ),
+        )
+        .unwrap();
+
+        // 2) Grok dir with an empty updates.jsonl (pre-existing empty ledger entry with has_by_day=false)
+        let grok_empty_dir = paths.grok_dir.join("sessions").join("empty");
+        fs::create_dir_all(&grok_empty_dir).unwrap();
+        let empty_updates_p = grok_empty_dir.join("updates.jsonl");
+        fs::write(&empty_updates_p, "{\"event\":\"noop\"}\n").unwrap();
+        let empty_meta = fs::metadata(&empty_updates_p).unwrap();
+        let empty_ticks = system_time_to_dotnet_ticks(empty_meta.modified().unwrap());
+
+        // 3) Active AGY transcript
+        let agy_p = paths
+            .agy_dir
+            .join("brain")
+            .join("conv-1")
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(agy_p.parent().unwrap()).unwrap();
+        let agy1 = serde_json::json!({
+            "created_at": now.to_rfc3339(),
+            "type": "PLANNER_RESPONSE",
+            "step_index": 1,
+            "input_tokens": 200,
+            "output_tokens": 50
+        })
+        .to_string();
+        fs::write(&agy_p, format!("{agy1}\n")).unwrap();
+
+        // Seed external ledger with the empty updates.jsonl entry (mimicking legacy empty rows)
+        fs::create_dir_all(paths.external_ledger_path().parent().unwrap()).unwrap();
+        let mut seed = ExternalProviderLedgerState::default();
+        seed.files.insert(
+            empty_updates_p.to_string_lossy().to_string(),
+            ExternalFileEntry {
+                provider: PROVIDER_GROK.into(),
+                length: empty_meta.len() as i64,
+                last_write_utc_ticks: empty_ticks,
+                by_day: BTreeMap::new(),
+                by_day_cache: None,
+                by_day_model: Some(Vec::new()),
+            },
+        );
+        write_ledger(&paths.external_ledger_path(), &seed).unwrap();
+
+        let mut ledger = UnifiedTokenLedger::new(paths.clone());
+        let s1 = ledger.refresh(now);
+        assert_eq!(s1.all_time_total, 500 + 250);
+
+        // Move both Grok entries into `cold_meta` (simulating >HOT_LEDGER_SEED_LIMIT newer files).
+        let usage_key = usage_p.to_string_lossy().to_string();
+        let empty_key = empty_updates_p.to_string_lossy().to_string();
+        if let Some(ov) = ledger.ext_overlay.as_mut() {
+            for k in [&usage_key, &empty_key] {
+                if let Some(entry) = ov.hot_files.remove(k) {
+                    ov.cold_meta.insert(
+                        k.clone(),
+                        ExtColdMeta {
+                            length: entry.length,
+                            ticks: entry.last_write_utc_ticks,
+                            has_by_day: !entry.by_day.is_empty(),
+                            has_by_day_model: entry.by_day_model.is_some(),
+                        },
+                    );
+                    ov.cold_rollup.record_entry(&entry);
+                }
+            }
+        }
+
+        // Tick 2 (+30s): AGY grows -> must update live summary WITHOUT rewriting external ledger JSON!
+        let disk_before = fs::read(&paths.external_ledger_path()).unwrap();
+        let agy2 = serde_json::json!({
+            "created_at": now.to_rfc3339(),
+            "type": "PLANNER_RESPONSE",
+            "step_index": 2,
+            "input_tokens": 300,
+            "output_tokens": 100
+        })
+        .to_string();
+        fs::write(&agy_p, format!("{agy1}\n{agy2}\n")).unwrap();
+        let s2 = ledger.refresh(now + Duration::seconds(30));
+        assert_eq!(s2.all_time_total, 500 + 250 + 400);
+        let disk_after = fs::read(&paths.external_ledger_path()).unwrap();
+        assert_eq!(
+            disk_before, disk_after,
+            "cold shadowed Grok updates.jsonl and unchanged empty Grok rows must not bust 5m coalescing"
+        );
+
+        // Tick 3 (+60s): when the cold empty Grok updates.jsonl later gets real tokens, it wakes up!
+        fs::write(
+            &empty_updates_p,
+            format!(
+                "{{\"event\":\"noop\"}}\n{}\n",
+                serde_json::json!({
+                    "timestamp": now.to_rfc3339(),
+                    "params": {"update": {"responseId": "g2", "usage": {"inputTokens": 70, "outputTokens": 30, "totalTokens": 100}}}
+                })
+            ),
+        )
+        .unwrap();
+        let s3 = ledger.refresh(now + Duration::seconds(60));
+        assert_eq!(s3.all_time_total, 500 + 250 + 400 + 100);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frozen_mtime_active_codex_file_stays_pinned_hot_after_promotion() {
+        let root = std::env::temp_dir().join(format!("zgs-ledger-frozen-mt-{}", uuid::Uuid::new_v4().simple()));
+        let mut paths = AppPaths::for_data_dir(root.join("data"));
+        paths.cockpit_dir = root.join("cockpit");
+        paths.codex_home = root.join("codex");
+        paths.agy_dir = root.join("agy");
+        paths.claude_dir = root.join("claude");
+        paths.grok_dir = root.join("grok");
+        paths.bridge_registry = root.join("missing.json");
+
+        let now = Utc::now();
+        let sessions = paths.codex_home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let mk_tc = |n: i64| {
+            serde_json::json!({
+                "timestamp": now.to_rfc3339(),
+                "type": "event_msg",
+                "payload": { "type": "token_count", "info": { "total_token_usage": { "total_tokens": n, "input_tokens": n - 50, "output_tokens": 50 } } }
+            })
+            .to_string()
+        };
+
+        // Create HOT_LEDGER_SEED_LIMIT + 8 idle files with current mtime, plus 1 older active file
+        // whose mtime stays frozen in the past (simulating NTFS open-handle mtime freeze).
+        let frozen_path = sessions.join("rollout-frozen-old.jsonl");
+        let frozen_1 = format!("{}\n", mk_tc(1000));
+        fs::write(&frozen_path, &frozen_1).unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86400);
+        File::options().write(true).open(&frozen_path).unwrap().set_modified(old_time).unwrap();
+
+        for i in 0..(HOT_LEDGER_SEED_LIMIT + 8) {
+            let p = sessions.join(format!("rollout-idle-{i:03}.jsonl"));
+            fs::write(&p, format!("{}\n", mk_tc(100))).unwrap();
+        }
+        let idle_total = (HOT_LEDGER_SEED_LIMIT as i64 + 8) * 100;
+
+        let mut ledger = UnifiedTokenLedger::new(paths.clone());
+        // Initial scan: all files updated -> seed picks newest; move frozen into cold_meta
+        assert_eq!(ledger.refresh(now).codex_total, idle_total + 1000);
+        let frozen_key = sha256_hex(b"rollout-frozen-old.jsonl");
+        if let Some(ov) = ledger.codex_overlay.as_mut()
+            && let Some(row) = ov.hot_files.remove(&frozen_key)
+        {
+            ov.cold_meta.insert(
+                frozen_key.clone(),
+                CodexColdMeta {
+                    length: row.length,
+                    ticks: row.last_write_time_utc_ticks,
+                    schema_current: true,
+                    has_token_data: row.has_token_data,
+                },
+            );
+            ov.cold_rollup.record_index(&row, Local::now().date_naive());
+        }
+
+        // Tick 2 (+30s): frozen-mtime file grows while keeping its old mtime -> wakes up once
+        // and MUST be pinned into hot_files!
+        let frozen_2 = format!("{frozen_1}{}\n", mk_tc(1600));
+        fs::write(&frozen_path, &frozen_2).unwrap();
+        File::options().write(true).open(&frozen_path).unwrap().set_modified(old_time).unwrap();
+        assert_eq!(ledger.refresh(now + Duration::seconds(30)).codex_total, idle_total + 1600);
+        assert!(
+            ledger.codex_overlay.as_ref().is_some_and(|ov| ov.hot_files.contains_key(&frozen_key)),
+            "promoted frozen-mtime active file must stay pinned in hot_files"
+        );
+
+        // Tick 3 (+60s): frozen-mtime file grows again with frozen mtime -> MUST coalesce in RAM
+        // with ZERO disk rewrite!
+        let disk_before = fs::read(&paths.codex_ledger_path()).unwrap();
+        let frozen_3 = format!("{frozen_2}{}\n", mk_tc(2400));
+        fs::write(&frozen_path, &frozen_3).unwrap();
+        File::options().write(true).open(&frozen_path).unwrap().set_modified(old_time).unwrap();
+        assert_eq!(ledger.refresh(now + Duration::seconds(60)).codex_total, idle_total + 2400);
+        let disk_after = fs::read(&paths.codex_ledger_path()).unwrap();
+        assert_eq!(
+            disk_before, disk_after,
+            "subsequent writes to promoted frozen-mtime Codex file must coalesce in RAM"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
