@@ -95,8 +95,9 @@ Production state lives in `%APPDATA%\ZGSTokenBar` (overridable via `ZGSTOKENBAR_
 - `settings.json` (schema v2): Preserves unknown/legacy fields via serde flatten; backs up transitional schema 3 before saving, and rejects unreadable or newer files.
 - `codex-token-usage-index.json` (schema 9): Preserves `historicalBaselineTokens`, `historicalBaselineAt`, per-file `baselineTokens`, and daily model usage under cross-process `.wmt.lock` + atomic `MoveFileExW` writes. Newly discovered post-cutoff sessions compute pre-cutoff `baselineTokens` accurately without double-counting historical totals.
 - `provider-token-ledger-v1.json` (schema 2): Tracks AGY, Claude, and Grok daily totals and cache counters.
-- `codex-imports.v1.dpapi`: Current-user Win32 DPAPI encrypted vault (`CryptProtectData` / `CryptUnprotectData`), byte-compatible with existing vaults.
-- `cockpit-accounts.json` & Cockpit AES-256-GCM account envelopes (`secure-account-storage.key`).
+- `codex-imports.v1.dpapi`: Current-user Win32 DPAPI encrypted Codex vault (`CryptProtectData` / `CryptUnprotectData`), byte-compatible with existing vaults.
+- `provider-accounts.v1.dpapi`: Current-user Win32 DPAPI encrypted multi-provider vault (`antigravity`, `copilot`, `grok`, `cursor`) for direct native quota checks and OAuth token rotation without any runtime dependency on Cockpit Tools.
+- `cockpit-accounts.json`: Non-secret compatibility summary written on explicit one-shot Cockpit import (`accounts import --from-cockpit` / `cockpit-accounts sync`); Cockpit AES-256-GCM account envelopes (`secure-account-storage.key`) are read only as an optional one-shot import source and are never polled at runtime.
 - `quota-cache.json` (including `codexResetHistory` / `previousReset`) & `network-traffic-history.json` (schema 1).
 
 Tests MUST always run against an isolated temporary `ZGSTOKENBAR_DATA_DIRECTORY` and NEVER mutate production data, settings, credentials, or caches.

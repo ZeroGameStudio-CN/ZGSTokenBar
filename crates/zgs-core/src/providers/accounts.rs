@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::dpapi::{decrypt_cockpit_envelope, dpapi_protect, dpapi_unprotect, read_cockpit_storage_key};
 use crate::paths::{
     AppPaths, FileLock, atomic_write_locked, atomic_write_unlocked, codex_account_selector,
-    hash_usage_identity, mask_email, sha256_hex,
+    hash_usage_identity, mask_email, provider_account_selector, sha256_hex,
 };
 use crate::providers::quota_calibration::ACCOUNT_TODAY_SOURCE_LOCAL_JSONL;
 use crate::providers::quota_tokens::{CodexQuotaTokenTracker, QuotaTokenEstimate};
@@ -996,22 +996,6 @@ pub(crate) fn has_usable_cockpit_windows(acc: &CockpitSavedAccount, now: DateTim
     age <= chrono::Duration::days(7) && age >= chrono::Duration::minutes(-5)
 }
 
-fn deduplicate_cockpit_platforms(raw_ids: Vec<String>) -> Vec<(String, String)> {
-    let raw_set: HashSet<&str> = raw_ids.iter().map(String::as_str).collect();
-    let mut seen_canon = HashSet::new();
-    let mut out = Vec::new();
-    for raw in &raw_ids {
-        let canon = canon_cockpit_platform(raw.as_str());
-        if raw != canon && raw_set.contains(canon) {
-            continue;
-        }
-        if seen_canon.insert(canon.to_string()) {
-            out.push((raw.clone(), canon.to_string()));
-        }
-    }
-    out
-}
-
 pub fn list_cockpit_accounts(
     paths: &AppPaths,
     platform: Option<&str>,
@@ -1088,173 +1072,1168 @@ pub fn list_cockpit_accounts(
     })
 }
 
-fn apply_cockpit_quota_json(canon_pid: &str, saved_acc: &mut CockpitSavedAccount, q: &Value) {
-    if let Some(quota) = q.get("quota") {
-        saved_acc.quota_status = quota
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unavailable")
-            .to_string();
-        saved_acc.sampled_at = parse_ts(quota.get("updatedAt"));
-        if let Some(data) = quota.get("data") {
-            saved_acc.windows = parse_cockpit_quota_windows(canon_pid, data);
-            saved_acc.subscription_active_until = saved_acc
-                .subscription_active_until
-                .or_else(|| super::subscription_until(data));
-        }
+// ═══════════════════════════════════════════════════════════════════════
+// INDEPENDENT MULTI-PROVIDER DPAPI VAULT (provider-accounts.v1.dpapi)
+// ═══════════════════════════════════════════════════════════════════════
+
+/// Supported providers stored in ZGSTokenBar's own DPAPI vault (Codex uses `codex-imports.v1.dpapi`).
+pub const VAULT_PROVIDERS: &[&str] = &["antigravity", "copilot", "grok", "cursor"];
+
+pub fn canonical_vault_provider(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "antigravity_ide" | "agy" => Some("antigravity"),
+        "copilot" | "github-copilot" | "github_copilot" => Some("copilot"),
+        "grok" => Some("grok"),
+        "cursor" => Some("cursor"),
+        _ => None,
     }
 }
 
-pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsError> {
-    const COCKPIT_QUOTA_REFRESH_MAX_AGE_SECS: i64 = 25 * 60;
-    const COCKPIT_REFRESH_CONCURRENCY: usize = 3;
+fn cockpit_platform_id_for(provider: &str) -> &str {
+    match provider {
+        "copilot" => "github-copilot",
+        other => other,
+    }
+}
 
-    let exe = find_cockpit_cli().ok_or_else(|| AccountsError {
-        code: "cockpit_cli_unavailable",
-        message: "Cockpit's account CLI is unavailable.".into(),
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedProviderAccount {
+    pub provider: String,
+    pub account_id: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub login: Option<String>,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub plan: Option<String>,
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub token_type: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub oauth_client_key: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub subscription_active_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub import_source: String,
+    #[serde(default)]
+    pub imported_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub verified_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+fn mask_handle(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains('@') {
+        return mask_email(trimmed);
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    match chars.len() {
+        0 => "***".to_string(),
+        1 | 2 => format!("{}***", chars[0]),
+        _ => format!("{}***{}", chars[0], chars[chars.len() - 1]),
+    }
+}
+
+impl ImportedProviderAccount {
+    pub fn identity_seed(&self) -> Option<&str> {
+        self.email
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.login.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+
+    pub fn identity_hash(&self) -> Option<String> {
+        hash_usage_identity(self.identity_seed())
+    }
+
+    pub fn masked_label(&self) -> String {
+        if let Some(em) = self.email.as_deref().filter(|e| e.contains('@')) {
+            return mask_email(em);
+        }
+        if let Some(lg) = self.login.as_deref().filter(|s| !s.trim().is_empty()) {
+            return mask_handle(lg);
+        }
+        if !self.label.trim().is_empty() {
+            return mask_handle(&self.label);
+        }
+        self.account_id.clone()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountRow {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub imported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub has_refresh_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verify_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountsResult {
+    pub accounts: Vec<ProviderAccountRow>,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    pub skipped: usize,
+    pub changed: usize,
+    pub verified: usize,
+    pub failed: usize,
+    pub refresh_requested: bool,
+}
+
+pub fn read_imported_provider_accounts(
+    paths: &AppPaths,
+) -> Result<BTreeMap<String, ImportedProviderAccount>, AccountsError> {
+    let vault = paths.provider_accounts_path();
+    if !vault.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let encrypted = fs::read(&vault).map_err(|e| AccountsError {
+        code: "store_unavailable",
+        message: e.to_string(),
     })?;
-    let plats_val = run_cockpit_json(&exe, &["account", "platforms", "--json"])
-        .await
-        .ok_or_else(|| AccountsError {
-            code: "cockpit_cli_unavailable",
-            message: "Cockpit's account CLI failed.".into(),
+    let plaintext = dpapi_unprotect(&encrypted).map_err(|e| AccountsError {
+        code: "store_unavailable",
+        message: e.to_string(),
+    })?;
+    let rows: Vec<ImportedProviderAccount> =
+        serde_json::from_slice(&plaintext).map_err(|e| AccountsError {
+            code: "store_unavailable",
+            message: e.to_string(),
         })?;
-    let raw_plat_ids: Vec<String> = plats_val
-        .as_array()
-        .ok_or_else(|| AccountsError {
-            code: "cockpit_invalid_response",
-            message: "Invalid platforms response.".into(),
-        })?
-        .iter()
-        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-        .collect();
-    let plat_pairs = deduplicate_cockpit_platforms(raw_plat_ids);
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.account_id.clone(), r))
+        .collect())
+}
 
-    let prev_saved = load_cockpit_saved(paths);
-    let mut prev_by_plat: HashMap<String, CockpitSavedPlatform> = HashMap::new();
-    if let Some(s) = &prev_saved {
-        for p in &s.platforms {
-            let cid = canon_cockpit_platform(&p.id).to_string();
-            prev_by_plat.entry(cid.clone()).or_insert_with(|| CockpitSavedPlatform {
-                id: cid,
-                accounts: p.accounts.clone(),
-            });
+fn write_imported_provider_accounts(
+    paths: &AppPaths,
+    rows: &BTreeMap<String, ImportedProviderAccount>,
+) -> Result<(), AccountsError> {
+    let vault = paths.provider_accounts_path();
+    if rows.is_empty() {
+        if vault.exists() {
+            fs::remove_file(&vault).map_err(|e| AccountsError {
+                code: "store_failed",
+                message: e.to_string(),
+            })?;
+        }
+        return Ok(());
+    }
+    let list: Vec<&ImportedProviderAccount> = rows.values().collect();
+    let bytes = crate::dpapi::ZeroizingBytes::new(serde_json::to_vec(&list).map_err(|e| {
+        AccountsError {
+            code: "store_failed",
+            message: e.to_string(),
+        }
+    })?);
+    let encrypted = dpapi_protect(&bytes).map_err(|e| AccountsError {
+        code: "store_failed",
+        message: e.to_string(),
+    })?;
+    atomic_write_unlocked(&vault, &encrypted).map_err(|e| AccountsError {
+        code: "store_failed",
+        message: e.to_string(),
+    })
+}
+
+pub fn save_provider_account_selection(
+    paths: &AppPaths,
+    removed_ids: &[String],
+    added: &[ImportedProviderAccount],
+) -> Result<(usize, BTreeMap<String, ImportedProviderAccount>), AccountsError> {
+    let vault = paths.provider_accounts_path();
+    let _lock = FileLock::acquire(&vault, std::time::Duration::from_secs(5)).map_err(|e| {
+        AccountsError {
+            code: "store_busy",
+            message: e.to_string(),
+        }
+    })?;
+    let mut rows = read_imported_provider_accounts(paths)?;
+    let mut changed = 0usize;
+    for rem in removed_ids {
+        if rows.remove(rem).is_some() {
+            changed += 1;
         }
     }
-    let now = Utc::now();
-
-    let mut groups = Vec::new();
-    for (cli_pid, canon_pid) in plat_pairs {
-        let Some(list_val) = run_cockpit_json(&exe, &["account", "list", &cli_pid, "--json"]).await
-        else {
-            // Preserve previously saved accounts for this platform on transient CLI failure/timeout.
-            if let Some(prev_group) = prev_by_plat.get(&canon_pid) {
-                groups.push(prev_group.clone());
+    for acc in added {
+        if let Some(prev) = rows.get(&acc.account_id) {
+            if prev.email == acc.email
+                && prev.login == acc.login
+                && prev.plan == acc.plan
+                && prev.access_token == acc.access_token
+                && prev.refresh_token == acc.refresh_token
+                && prev.oauth_client_key == acc.oauth_client_key
+                && prev.token_endpoint == acc.token_endpoint
+                && prev.client_id == acc.client_id
+                && prev.subscription_active_until == acc.subscription_active_until
+            {
+                continue;
             }
+            let mut merged = acc.clone();
+            if merged.verified_at.is_none() {
+                merged.verified_at = prev.verified_at;
+            }
+            if merged.plan.is_none() {
+                merged.plan = prev.plan.clone();
+            }
+            rows.insert(merged.account_id.clone(), merged);
+            changed += 1;
             continue;
-        };
-        let prev_accs: HashMap<&str, &CockpitSavedAccount> = prev_by_plat
-            .get(&canon_pid)
-            .map(|p| p.accounts.iter().map(|a| (a.id.as_str(), a)).collect())
-            .unwrap_or_default();
-        let mut accs = Vec::new();
-        let mut refresh_indices: Vec<usize> = Vec::new();
-        let supports_quota_refresh =
-            matches!(canon_pid.as_str(), "antigravity" | "github-copilot" | "grok" | "cursor");
-
-        if let Some(arr) = list_val.as_array() {
-            for item in arr {
-                let Some(id) = item.get("id").and_then(|v| v.as_str()) else { continue };
-                if item.get("disabled").and_then(|v| v.as_bool()) == Some(true)
-                    || item.get("revoked").and_then(|v| v.as_bool()) == Some(true)
-                    || item.get("active").and_then(|v| v.as_bool()) == Some(false)
-                {
-                    continue;
-                }
-                if let Some(sub_end) = parse_ts(
-                    item.get("subscription_active_until")
-                        .or_else(|| item.get("subscriptionActiveUntil")),
-                ) {
-                    if sub_end <= now {
-                        continue;
-                    }
-                }
-                let email = item.get("email").and_then(|v| v.as_str());
-                let name = item.get("name").and_then(|v| v.as_str());
-                let label = email
-                    .filter(|e| e.contains('@'))
-                    .map(mask_email)
-                    .or_else(|| name.map(|s| s.to_string()))
-                    .unwrap_or_else(|| canon_pid.clone());
-                let mut saved_acc = CockpitSavedAccount {
-                    id: id.to_string(),
-                    label,
-                    identity_hash: hash_usage_identity(email),
-                    name_hash: hash_usage_identity(name),
-                    plan: item.get("plan").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    subscription_active_until: super::subscription_until(item),
-                    quota_status: "unavailable".into(),
-                    sampled_at: None,
-                    windows: Vec::new(),
-                };
-                if let Some(q) =
-                    run_cockpit_json(&exe, &["account", "quota", &cli_pid, id, "--json"]).await
-                {
-                    apply_cockpit_quota_json(&canon_pid, &mut saved_acc, &q);
-                } else if let Some(prev) = prev_accs.get(id) {
-                    if has_usable_cockpit_windows(prev, now) {
-                        saved_acc.quota_status = prev.quota_status.clone();
-                        saved_acc.sampled_at = prev.sampled_at;
-                        saved_acc.windows = prev.windows.clone();
-                        saved_acc.subscription_active_until = saved_acc
-                            .subscription_active_until
-                            .or(prev.subscription_active_until);
-                    }
-                }
-                let needs_live_refresh = supports_quota_refresh
-                    && (saved_acc.quota_status != "available"
-                        || saved_acc.windows.is_empty()
-                        || saved_acc.sampled_at.is_none_or(|t| {
-                            (now - t).num_seconds() > COCKPIT_QUOTA_REFRESH_MAX_AGE_SECS
-                        }));
-                let idx = accs.len();
-                accs.push(saved_acc);
-                if needs_live_refresh {
-                    refresh_indices.push(idx);
-                }
-            }
         }
-
-        for chunk in refresh_indices.chunks(COCKPIT_REFRESH_CONCURRENCY) {
-            let mut join_set = tokio::task::JoinSet::new();
-            for &idx in chunk {
-                let exe_c = exe.clone();
-                let cli_pid_c = cli_pid.clone();
-                let acc_id = accs[idx].id.clone();
-                join_set.spawn(async move {
-                    let res = run_cockpit_json_timeout(
-                        &exe_c,
-                        &["account", "quota", &cli_pid_c, &acc_id, "--refresh", "--json"],
-                        15,
-                    )
-                    .await;
-                    (idx, res)
-                });
-            }
-            while let Some(Ok((idx, Some(q)))) = join_set.join_next().await {
-                let mut candidate = accs[idx].clone();
-                apply_cockpit_quota_json(&canon_pid, &mut candidate, &q);
-                if !candidate.windows.is_empty() || accs[idx].windows.is_empty() {
-                    accs[idx] = candidate;
-                }
-            }
-        }
-
-        groups.push(CockpitSavedPlatform {
-            id: canon_pid,
-            accounts: accs,
+        rows.insert(acc.account_id.clone(), acc.clone());
+        changed += 1;
+    }
+    if rows.len() > IMPORT_CAPACITY {
+        return Err(AccountsError {
+            code: "capacity_exceeded",
+            message: "Too many imported accounts.".into(),
         });
     }
+    if changed > 0 {
+        write_imported_provider_accounts(paths, &rows)?;
+    }
+    Ok((changed, rows))
+}
+
+/// CAS-guarded OAuth token rotation into `provider-accounts.v1.dpapi`.
+pub fn save_provider_token_rotation(
+    paths: &AppPaths,
+    account_id: &str,
+    prev_access: &str,
+    prev_refresh: &str,
+    new_access: &str,
+    new_refresh: Option<&str>,
+    new_expires_at: Option<DateTime<Utc>>,
+) -> bool {
+    if account_id.trim().is_empty() || new_access.trim().is_empty() {
+        return false;
+    }
+    let vault = paths.provider_accounts_path();
+    let Ok(_lock) = FileLock::acquire(&vault, std::time::Duration::from_secs(3)) else {
+        return false;
+    };
+    let Ok(mut rows) = read_imported_provider_accounts(paths) else {
+        return false;
+    };
+    let Some(entry) = rows.get_mut(account_id) else {
+        return false;
+    };
+    if entry.access_token != prev_access || entry.refresh_token != prev_refresh {
+        return false;
+    }
+    entry.access_token = new_access.trim().to_string();
+    if let Some(nr) = new_refresh.map(str::trim).filter(|s| !s.is_empty()) {
+        entry.refresh_token = nr.to_string();
+    }
+    if new_expires_at.is_some() {
+        entry.expires_at = new_expires_at;
+    }
+    entry.updated_at = Some(Utc::now());
+    write_imported_provider_accounts(paths, &rows).is_ok()
+}
+
+/// Record verification timestamp & refreshed plan metadata in `provider-accounts.v1.dpapi`.
+pub fn mark_provider_account_verified(
+    paths: &AppPaths,
+    account_id: &str,
+    plan: Option<&str>,
+    subscription_active_until: Option<DateTime<Utc>>,
+    verified_at: DateTime<Utc>,
+) -> bool {
+    let vault = paths.provider_accounts_path();
+    let Ok(_lock) = FileLock::acquire(&vault, std::time::Duration::from_secs(3)) else {
+        return false;
+    };
+    let Ok(mut rows) = read_imported_provider_accounts(paths) else {
+        return false;
+    };
+    let Some(entry) = rows.get_mut(account_id) else {
+        return false;
+    };
+    entry.verified_at = Some(verified_at);
+    entry.updated_at = Some(verified_at);
+    if let Some(p) = plan.map(str::trim).filter(|s| !s.is_empty()) {
+        entry.plan = Some(p.to_string());
+    }
+    if subscription_active_until.is_some() {
+        entry.subscription_active_until = subscription_active_until;
+    }
+    write_imported_provider_accounts(paths, &rows).is_ok()
+}
+
+fn read_cockpit_table_ids(cockpit_dir: &Path, sqlite_file: &str, json_file: &str, dir_name: &str) -> Vec<String> {
+    if let Some(rows) = crate::agy_db::query_readonly_text_rows(
+        &cockpit_dir.join(sqlite_file),
+        "SELECT account_id FROM summaries WHERE source = 0 ORDER BY position ASC",
+        1,
+    ) {
+        let ids: Vec<String> = rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .map(|s| s.trim().to_string())
+            .filter(|id| is_safe_cockpit_account_id(id))
+            .collect();
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(cockpit_dir.join(json_file))
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(arr) = val.get("accounts").and_then(|v| v.as_array())
+    {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(|e| e.get("id").and_then(|v| v.as_str()))
+            .filter(|id| is_safe_cockpit_account_id(id))
+            .map(String::from)
+            .collect();
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    let mut ids = Vec::new();
+    if let Ok(entries) = fs::read_dir(cockpit_dir.join(dir_name)) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("json")
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                && is_safe_cockpit_account_id(stem)
+            {
+                ids.push(stem.to_string());
+            }
+        }
+    }
+    ids.sort();
+    ids
+}
+
+fn parse_imported_provider_obj(
+    provider: &str,
+    obj: &Value,
+    import_source: &str,
+    now: DateTime<Utc>,
+) -> Option<ImportedProviderAccount> {
+    if obj.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("revoked").and_then(|v| v.as_bool()) == Some(true)
+        || obj.get("active").and_then(|v| v.as_bool()) == Some(false)
+    {
+        return None;
+    }
+    let sub_until = super::subscription_until(obj);
+    if sub_until.is_some_and(|t| t <= now) {
+        return None;
+    }
+    let canonical = canonical_vault_provider(provider)?;
+    match canonical {
+        "antigravity" => {
+            let tok = obj.get("token").unwrap_or(obj);
+            let access_token = tok
+                .get("access_token")
+                .or_else(|| tok.get("accessToken"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let refresh_token = tok
+                .get("refresh_token")
+                .or_else(|| tok.get("refreshToken"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let email = obj
+                .get("email")
+                .or_else(|| tok.get("email"))
+                .or_else(|| obj.get("id_token_email"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let raw_id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let seed = email.as_deref().or(raw_id)?;
+            let plan = obj
+                .get("quota")
+                .and_then(|q| q.get("subscription_tier").or_else(|| q.get("tier_id")))
+                .or_else(|| obj.get("plan").or_else(|| obj.get("subscription_tier")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let expires_at = parse_ts(
+                tok.get("expiry_timestamp")
+                    .or_else(|| tok.get("expiry"))
+                    .or_else(|| tok.get("expires_at")),
+            );
+            let oauth_client_key = tok
+                .get("oauth_client_key")
+                .or_else(|| obj.get("oauth_client_key"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    (obj.get("unified").and_then(|v| v.as_bool()) == Some(true))
+                        .then(|| "antigravity_unified".to_string())
+                });
+            let label = email
+                .as_deref()
+                .filter(|e| e.contains('@'))
+                .map(mask_email)
+                .or_else(|| {
+                    obj.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "Antigravity".into());
+            Some(ImportedProviderAccount {
+                provider: "antigravity".into(),
+                account_id: provider_account_selector("antigravity", seed),
+                email,
+                login: None,
+                label,
+                plan,
+                access_token,
+                refresh_token,
+                token_type: tok
+                    .get("token_type")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .or_else(|| Some("Bearer".into())),
+                expires_at,
+                oauth_client_key,
+                token_endpoint: None,
+                client_id: None,
+                subscription_active_until: sub_until,
+                import_source: import_source.into(),
+                imported_at: Some(now),
+                verified_at: None,
+                updated_at: Some(now),
+            })
+        }
+        "copilot" => {
+            let access_token = obj
+                .get("github_access_token")
+                .or_else(|| obj.get("access_token"))
+                .or_else(|| obj.get("oauth_token"))
+                .or_else(|| obj.get("token"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let login = obj
+                .get("github_login")
+                .or_else(|| obj.get("login"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let email = obj
+                .get("github_email")
+                .or_else(|| obj.get("email"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let raw_id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let seed = login.as_deref().or(email.as_deref()).or(raw_id)?;
+            let plan = obj
+                .get("copilot_plan")
+                .or_else(|| obj.get("plan"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let label = login
+                .as_deref()
+                .map(mask_handle)
+                .or_else(|| email.as_deref().map(mask_email))
+                .unwrap_or_else(|| "Copilot".into());
+            Some(ImportedProviderAccount {
+                provider: "copilot".into(),
+                account_id: provider_account_selector("copilot", seed),
+                email,
+                login,
+                label,
+                plan,
+                access_token,
+                refresh_token: String::new(),
+                token_type: Some("token".into()),
+                expires_at: None,
+                oauth_client_key: None,
+                token_endpoint: None,
+                client_id: None,
+                subscription_active_until: sub_until,
+                import_source: import_source.into(),
+                imported_at: Some(now),
+                verified_at: None,
+                updated_at: Some(now),
+            })
+        }
+        "grok" => {
+            let auth_raw = obj.get("auth_raw").unwrap_or(obj);
+            let access_token = obj
+                .get("access_token")
+                .or_else(|| obj.get("accessToken"))
+                .or_else(|| auth_raw.get("key"))
+                .or_else(|| auth_raw.get("access_token"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let refresh_token = obj
+                .get("refresh_token")
+                .or_else(|| obj.get("refreshToken"))
+                .or_else(|| auth_raw.get("refresh_token"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let email = obj
+                .get("email")
+                .or_else(|| auth_raw.get("email"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let raw_id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let seed = email.as_deref().or(raw_id)?;
+            let plan = obj
+                .get("plan")
+                .or_else(|| obj.get("plan_tier"))
+                .or_else(|| obj.get("user_raw").and_then(|u| u.get("subscriptionTier")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let token_endpoint = obj
+                .get("token_endpoint")
+                .or_else(|| auth_raw.get("token_endpoint"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let client_id = obj
+                .get("oidc_client_id")
+                .or_else(|| auth_raw.get("oidc_client_id"))
+                .or_else(|| obj.get("client_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let expires_at = parse_ts(
+                obj.get("expires_at")
+                    .or_else(|| obj.get("expires_at_raw"))
+                    .or_else(|| auth_raw.get("expires_at")),
+            );
+            let label = email
+                .as_deref()
+                .filter(|e| e.contains('@'))
+                .map(mask_email)
+                .unwrap_or_else(|| "Grok".into());
+            Some(ImportedProviderAccount {
+                provider: "grok".into(),
+                account_id: provider_account_selector("grok", seed),
+                email,
+                login: None,
+                label,
+                plan,
+                access_token,
+                refresh_token,
+                token_type: Some("Bearer".into()),
+                expires_at,
+                oauth_client_key: None,
+                token_endpoint,
+                client_id,
+                subscription_active_until: sub_until,
+                import_source: import_source.into(),
+                imported_at: Some(now),
+                verified_at: None,
+                updated_at: Some(now),
+            })
+        }
+        "cursor" => {
+            let access_token = obj
+                .get("access_token")
+                .or_else(|| obj.get("accessToken"))
+                .or_else(|| obj.get("cursor_auth_token"))
+                .or_else(|| obj.get("token"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let refresh_token = obj
+                .get("refresh_token")
+                .or_else(|| obj.get("refreshToken"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let email = obj
+                .get("email")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let raw_id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let seed = email.as_deref().or(raw_id)?;
+            let plan = obj
+                .get("membershipType")
+                .or_else(|| obj.get("membership_type"))
+                .or_else(|| obj.get("plan"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let label = email
+                .as_deref()
+                .filter(|e| e.contains('@'))
+                .map(mask_email)
+                .unwrap_or_else(|| "Cursor".into());
+            Some(ImportedProviderAccount {
+                provider: "cursor".into(),
+                account_id: provider_account_selector("cursor", seed),
+                email,
+                login: None,
+                label,
+                plan,
+                access_token,
+                refresh_token,
+                token_type: Some("Bearer".into()),
+                expires_at: parse_ts(obj.get("expires_at").or_else(|| obj.get("expiresAt"))),
+                oauth_client_key: None,
+                token_endpoint: None,
+                client_id: None,
+                subscription_active_until: sub_until,
+                import_source: import_source.into(),
+                imported_at: Some(now),
+                verified_at: None,
+                updated_at: Some(now),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Read local Cockpit Tools encrypted account envelopes directly from disk (zero Cockpit CLI needed)
+/// for Antigravity, Copilot, Grok, and Cursor so credentials can be imported into ZGSTokenBar's own vault.
+pub fn read_cockpit_provider_library(
+    paths: &AppPaths,
+    provider_filter: Option<&str>,
+) -> Vec<ImportedProviderAccount> {
+    let Some(key_bytes) = read_cockpit_storage_key(&paths.cockpit_dir) else {
+        return Vec::new();
+    };
+    let filter_canon = provider_filter.and_then(canonical_vault_provider);
+    let now = Utc::now();
+    let specs: &[(&str, &str, &str, &str)] = &[
+        ("antigravity", "antigravity_accounts.sqlite", "accounts.json", "accounts"),
+        ("copilot", "github_copilot_accounts.sqlite", "github_copilot_accounts.json", "github_copilot_accounts"),
+        ("grok", "grok_accounts.sqlite", "grok_accounts.json", "grok_accounts"),
+        ("cursor", "cursor_accounts.sqlite", "cursor_accounts.json", "cursor_accounts"),
+    ];
+    let mut best: BTreeMap<String, (Option<DateTime<Utc>>, ImportedProviderAccount)> =
+        BTreeMap::new();
+    for &(prov, sqlite_f, json_f, dir_name) in specs {
+        if let Some(fc) = filter_canon
+            && fc != prov
+        {
+            continue;
+        }
+        let ids = read_cockpit_table_ids(&paths.cockpit_dir, sqlite_f, json_f, dir_name);
+        let accounts_dir = paths.cockpit_dir.join(dir_name);
+        for id in ids {
+            let file = accounts_dir.join(format!("{id}.json"));
+            let Ok(raw) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let Ok(env) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let Some(dec) = decrypt_cockpit_envelope(&key_bytes, &env) else {
+                continue;
+            };
+            let Some(acc) = parse_imported_provider_obj(prov, &dec, "cockpit", now) else {
+                continue;
+            };
+            let ts = parse_ts(dec.get("usage_updated_at").or_else(|| dec.get("last_used")));
+            let replace = match best.get(&acc.account_id) {
+                None => true,
+                Some((prev_ts, _)) => ts > *prev_ts,
+            };
+            if replace {
+                best.insert(acc.account_id.clone(), (ts, acc));
+            }
+        }
+    }
+    best.into_values().map(|(_, a)| a).collect()
+}
+
+pub fn parse_provider_backup_files(
+    files: &[String],
+    default_provider: Option<&str>,
+) -> Result<(Vec<ImportedProviderAccount>, usize), AccountsError> {
+    let default_canon = default_provider.and_then(canonical_vault_provider);
+    let now = Utc::now();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut skipped = 0usize;
+    for f in files {
+        let raw = fs::read_to_string(f).map_err(|_| AccountsError {
+            code: "invalid_file",
+            message: format!("Cannot read import file: {f}"),
+        })?;
+        let val: Value = serde_json::from_str(&raw).map_err(|_| AccountsError {
+            code: "invalid_file",
+            message: format!("Invalid JSON in import file: {f}"),
+        })?;
+        let items: Vec<&Value> = match &val {
+            Value::Array(arr) => arr.iter().collect(),
+            Value::Object(obj) => {
+                if let Some(arr) = obj.get("accounts").and_then(|v| v.as_array()) {
+                    arr.iter().collect()
+                } else {
+                    vec![&val]
+                }
+            }
+            _ => {
+                skipped += 1;
+                continue;
+            }
+        };
+        for item in items {
+            let item_prov = item
+                .get("provider")
+                .or_else(|| item.get("platform"))
+                .and_then(|v| v.as_str())
+                .and_then(canonical_vault_provider)
+                .or(default_canon);
+            let Some(prov) = item_prov else {
+                skipped += 1;
+                continue;
+            };
+            if let Some(acc) = parse_imported_provider_obj(prov, item, "file", now) {
+                if seen.insert(acc.account_id.clone()) {
+                    out.push(acc);
+                }
+            } else {
+                skipped += 1;
+            }
+        }
+    }
+    Ok((out, skipped))
+}
+
+fn provider_account_row(
+    acc: &ImportedProviderAccount,
+    imported: bool,
+    verify_card: Option<&super::QuotaCard>,
+) -> ProviderAccountRow {
+    let (verify_status, verify_error, window_count) = match verify_card {
+        Some(card) if card.error.is_none() && !card.windows.is_empty() => {
+            (Some("verified".into()), None, Some(card.windows.len()))
+        }
+        Some(card) => (
+            Some("failed".into()),
+            card.error.clone().or_else(|| Some("no_windows".into())),
+            Some(card.windows.len()),
+        ),
+        None => (None, None, None),
+    };
+    ProviderAccountRow {
+        id: acc.account_id.clone(),
+        provider: acc.provider.clone(),
+        label: acc.masked_label(),
+        imported,
+        plan: verify_card
+            .and_then(|c| c.badge.clone())
+            .or_else(|| acc.plan.clone()),
+        source: (!acc.import_source.is_empty()).then(|| acc.import_source.clone()),
+        has_refresh_token: !acc.refresh_token.is_empty(),
+        verified_at: acc.verified_at,
+        verify_status,
+        verify_error,
+        window_count,
+    }
+}
+
+/// Unified handler for ZGSTokenBar's independent multi-provider DPAPI vault (`accounts` CLI & IPC).
+#[allow(clippy::too_many_arguments)]
+pub async fn manage_provider_accounts(
+    paths: &AppPaths,
+    action: &str,
+    provider: Option<&str>,
+    from_cockpit: bool,
+    files: &[String],
+    ids: &[String],
+    all: bool,
+    verify: bool,
+    offset: usize,
+    is_desktop: bool,
+) -> Result<ProviderAccountsResult, AccountsError> {
+    let prov_filter = match provider {
+        Some(raw) if !raw.eq_ignore_ascii_case("all") => {
+            let Some(c) = canonical_vault_provider(raw) else {
+                return Err(AccountsError {
+                    code: "invalid_arguments",
+                    message: format!("Unsupported provider: {raw}. Use antigravity, copilot, grok, cursor, or all."),
+                });
+            };
+            Some(c)
+        }
+        _ => None,
+    };
+
+    match action {
+        "list" => {
+            let saved = read_imported_provider_accounts(paths)?;
+            let mut rows: Vec<ProviderAccountRow> = saved
+                .values()
+                .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
+                .map(|a| provider_account_row(a, true, None))
+                .collect();
+            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(ProviderAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped: 0,
+                changed: 0,
+                verified: 0,
+                failed: 0,
+                refresh_requested: false,
+            })
+        }
+        "preview" => {
+            let saved = read_imported_provider_accounts(paths).unwrap_or_default();
+            let (candidates, skipped) = if !files.is_empty() {
+                parse_provider_backup_files(files, prov_filter)?
+            } else {
+                (read_cockpit_provider_library(paths, prov_filter), 0)
+            };
+            let mut rows: Vec<ProviderAccountRow> = candidates
+                .iter()
+                .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
+                .map(|a| provider_account_row(a, saved.contains_key(&a.account_id), None))
+                .collect();
+            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(ProviderAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped,
+                changed: 0,
+                verified: 0,
+                failed: 0,
+                refresh_requested: false,
+            })
+        }
+        "import" => {
+            if (!all && ids.is_empty()) || (all && !ids.is_empty()) {
+                return Err(AccountsError {
+                    code: "invalid_arguments",
+                    message: "Specify either --all or one or more --id selectors.".into(),
+                });
+            }
+            if from_cockpit && !files.is_empty() {
+                return Err(AccountsError {
+                    code: "invalid_arguments",
+                    message: "Use either --from-cockpit or --file, not both.".into(),
+                });
+            }
+            if !from_cockpit && files.is_empty() {
+                return Err(AccountsError {
+                    code: "invalid_arguments",
+                    message: "import requires --from-cockpit or at least one --file.".into(),
+                });
+            }
+            let (candidates, skipped) = if from_cockpit {
+                (read_cockpit_provider_library(paths, prov_filter), 0)
+            } else {
+                parse_provider_backup_files(files, prov_filter)?
+            };
+            let by_id: HashMap<String, ImportedProviderAccount> = candidates
+                .into_iter()
+                .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
+                .map(|a| (a.account_id.clone(), a))
+                .collect();
+            let selected: Vec<ImportedProviderAccount> = if all {
+                by_id.into_values().collect()
+            } else {
+                let mut vec = Vec::new();
+                for sel in ids {
+                    let Some(found) = by_id.get(sel) else {
+                        return Err(AccountsError {
+                            code: "account_not_found",
+                            message: format!("Account selector not found: {sel}"),
+                        });
+                    };
+                    vec.push(found.clone());
+                }
+                vec
+            };
+            let (changed, saved) = save_provider_account_selection(paths, &[], &selected)?;
+            let mut verify_map: HashMap<String, super::QuotaCard> = HashMap::new();
+            let mut verified = 0usize;
+            let mut failed = 0usize;
+            if verify && !selected.is_empty() {
+                let engine = super::QuotaEngine::new(paths.clone());
+                for (aid, card) in engine.verify_imported_accounts(&selected).await {
+                    if card.error.is_none() && !card.windows.is_empty() {
+                        verified += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    verify_map.insert(aid, card);
+                }
+            }
+            let refreshed_saved = read_imported_provider_accounts(paths).unwrap_or(saved);
+            let mut rows: Vec<ProviderAccountRow> = refreshed_saved
+                .values()
+                .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
+                .map(|a| provider_account_row(a, true, verify_map.get(&a.account_id)))
+                .collect();
+            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(ProviderAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped,
+                changed,
+                verified,
+                failed,
+                refresh_requested: is_desktop && (changed > 0 || verified > 0),
+            })
+        }
+        "verify" => {
+            let saved = read_imported_provider_accounts(paths)?;
+            let targets: Vec<ImportedProviderAccount> = if !ids.is_empty() {
+                let mut vec = Vec::new();
+                for sel in ids {
+                    let Some(found) = saved.get(sel) else {
+                        return Err(AccountsError {
+                            code: "account_not_found",
+                            message: format!("Account selector not found: {sel}"),
+                        });
+                    };
+                    vec.push(found.clone());
+                }
+                vec
+            } else {
+                saved
+                    .values()
+                    .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
+                    .cloned()
+                    .collect()
+            };
+            let mut verify_map: HashMap<String, super::QuotaCard> = HashMap::new();
+            let mut verified = 0usize;
+            let mut failed = 0usize;
+            if !targets.is_empty() {
+                let engine = super::QuotaEngine::new(paths.clone());
+                for (aid, card) in engine.verify_imported_accounts(&targets).await {
+                    if card.error.is_none() && !card.windows.is_empty() {
+                        verified += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    verify_map.insert(aid, card);
+                }
+            }
+            let refreshed_saved = read_imported_provider_accounts(paths).unwrap_or(saved);
+            let mut rows: Vec<ProviderAccountRow> = targets
+                .iter()
+                .map(|t| {
+                    let cur = refreshed_saved.get(&t.account_id).unwrap_or(t);
+                    provider_account_row(cur, true, verify_map.get(&t.account_id))
+                })
+                .collect();
+            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(ProviderAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped: 0,
+                changed: 0,
+                verified,
+                failed,
+                refresh_requested: is_desktop && verified > 0,
+            })
+        }
+        "remove" => {
+            if all || ids.is_empty() {
+                return Err(AccountsError {
+                    code: "invalid_arguments",
+                    message: "remove requires one or more --id selectors (not --all).".into(),
+                });
+            }
+            let (changed, saved_after) = save_provider_account_selection(paths, ids, &[])?;
+            let mut rows: Vec<ProviderAccountRow> = saved_after
+                .values()
+                .filter(|a| prov_filter.is_none_or(|pf| a.provider == pf))
+                .map(|a| provider_account_row(a, true, None))
+                .collect();
+            rows.sort_by(|a, b| a.provider.cmp(&b.provider).then(a.id.cmp(&b.id)));
+            let (page, total, next_offset) = paginate(&rows, offset);
+            Ok(ProviderAccountsResult {
+                accounts: page,
+                total,
+                next_offset,
+                skipped: 0,
+                changed,
+                verified: 0,
+                failed: 0,
+                refresh_requested: is_desktop && changed > 0,
+            })
+        }
+        _ => Err(AccountsError {
+            code: "invalid_arguments",
+            message: format!("Unknown accounts action: {action}"),
+        }),
+    }
+}
+
+/// One-shot import & verification from local Cockpit Tools encrypted envelopes into ZGSTokenBar's
+/// own DPAPI vault (`provider-accounts.v1.dpapi`) without spawning `cockpit-cli-bundled.exe`.
+/// Also writes a non-secret `cockpit-accounts.json` summary for backward-compatible `cockpit-accounts list`.
+pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsError> {
+    if read_cockpit_storage_key(&paths.cockpit_dir).is_none() {
+        return Err(AccountsError {
+            code: "cockpit_unavailable",
+            message: "Local Cockpit Tools account storage was not found.".into(),
+        });
+    }
+    let now = Utc::now();
+    let prev_saved = load_cockpit_saved(paths);
+    let imported_candidates = read_cockpit_provider_library(paths, None);
+    let (vault_changed, _vault_after) =
+        save_provider_account_selection(paths, &[], &imported_candidates)?;
+
+    let mut verify_map: HashMap<String, super::QuotaCard> = HashMap::new();
+    let mut verified_count = 0usize;
+    let mut failed_count = 0usize;
+    if !paths.isolated_data_root && !imported_candidates.is_empty() {
+        let engine = super::QuotaEngine::new(paths.clone());
+        for (aid, card) in engine.verify_imported_accounts(&imported_candidates).await {
+            if card.error.is_none() && !card.windows.is_empty() {
+                verified_count += 1;
+            } else {
+                failed_count += 1;
+            }
+            verify_map.insert(aid, card);
+        }
+    }
+
+    let mut by_plat: BTreeMap<String, Vec<CockpitSavedAccount>> = BTreeMap::new();
+    for prov in VAULT_PROVIDERS {
+        by_plat.insert(cockpit_platform_id_for(prov).to_string(), Vec::new());
+    }
+    for acc in &imported_candidates {
+        let plat_id = cockpit_platform_id_for(&acc.provider).to_string();
+        let card = verify_map.get(&acc.account_id);
+        let (quota_status, sampled_at, windows, plan, sub_until) = if let Some(c) = card {
+            let ok = c.error.is_none() && !c.windows.is_empty();
+            let wins = c
+                .windows
+                .iter()
+                .map(|w| CockpitSavedWindow {
+                    id: w.label.clone(),
+                    label: w.label.clone(),
+                    used_percent: w.used_percent,
+                    resets_at: w.resets_at,
+                    unlimited: w.unlimited,
+                    duration_seconds: w.duration_seconds,
+                })
+                .collect();
+            (
+                if ok {
+                    "available".to_string()
+                } else {
+                    c.error.clone().unwrap_or_else(|| "unavailable".into())
+                },
+                c.captured_at.or(Some(now)),
+                wins,
+                c.badge.clone().or_else(|| acc.plan.clone()),
+                c.subscription_active_until.or(acc.subscription_active_until),
+            )
+        } else {
+            (
+                "imported".to_string(),
+                acc.verified_at,
+                Vec::new(),
+                acc.plan.clone(),
+                acc.subscription_active_until,
+            )
+        };
+        by_plat.entry(plat_id).or_default().push(CockpitSavedAccount {
+            id: acc.account_id.clone(),
+            label: acc.masked_label(),
+            identity_hash: acc.identity_hash(),
+            name_hash: None,
+            plan,
+            subscription_active_until: sub_until,
+            quota_status,
+            sampled_at,
+            windows,
+        });
+    }
+
+    let groups: Vec<CockpitSavedPlatform> = by_plat
+        .into_iter()
+        .map(|(id, accounts)| CockpitSavedPlatform { id, accounts })
+        .collect();
+
     let prev_ids: HashSet<String> = prev_saved
         .map(|s| {
             s.platforms
@@ -1289,247 +2268,254 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
     if let Some(obj) = out.as_object_mut() {
         obj.insert("added".into(), serde_json::json!(added));
         obj.insert("removed".into(), serde_json::json!(removed));
+        obj.insert("importedToVault".into(), serde_json::json!(imported_candidates.len()));
+        obj.insert("vaultChanged".into(), serde_json::json!(vault_changed));
+        obj.insert("verified".into(), serde_json::json!(verified_count));
+        obj.insert("failed".into(), serde_json::json!(failed_count));
     }
     Ok(out)
-}
-
-fn find_cockpit_cli() -> Option<PathBuf> {
-    let local = crate::paths::appdata_local();
-    let pf = std::env::var_os("ProgramFiles").map(PathBuf::from);
-    let mut roots = vec![local.clone(), local.join("Programs")];
-    if let Some(p) = pf {
-        roots.push(p);
-    }
-    for root in roots {
-        let p = root.join("Cockpit Tools").join("cockpit-cli-bundled.exe");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-async fn run_cockpit_json(exe: &Path, args: &[&str]) -> Option<Value> {
-    run_cockpit_json_timeout(exe, args, 8).await
-}
-
-async fn run_cockpit_json_timeout(exe: &Path, args: &[&str], timeout_secs: u64) -> Option<Value> {
-    let mut cmd = tokio::process::Command::new(exe);
-    crate::env_hygiene::configure_agy_cli_command(&mut cmd);
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout_secs),
-        cmd.args(args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .creation_flags(0x0800_0000)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&out.stdout).ok()
-}
-
-fn parse_cockpit_quota_windows(platform: &str, data: &Value) -> Vec<CockpitSavedWindow> {
-    let mut out = Vec::new();
-    match platform {
-        "antigravity" | "antigravity_ide" => {
-            if let Some(models) = data.get("models").and_then(|v| v.as_array()) {
-                // Prioritize the 4 canonical pool summary buckets so accounts that also list
-                // 20+ per-model 5h mirrors ahead of them never lose their 7d/5h summary windows
-                // to the 8-window truncation limit.
-                let mut canonical: [Option<CockpitSavedWindow>; 4] = [None, None, None, None];
-                let mut fallback = Vec::new();
-                for m in models {
-                    let Some(name) = m.get("name").and_then(|v| v.as_str()) else { continue };
-                    let Some(rem) = m.get("percentage").and_then(|v| v.as_f64()) else { continue };
-                    let used_percent = Some((100.0 - rem).clamp(0.0, 100.0));
-                    let resets_at = parse_ts(m.get("reset_time"));
-                    let canonical_slot = match name {
-                        "gemini-weekly" => Some((0, "Gemini · 7d", 7 * 86_400)),
-                        "gemini-5h" => Some((1, "Gemini · 5h", 5 * 3600)),
-                        "3p-weekly" => Some((2, "Claude/GPT · 7d", 7 * 86_400)),
-                        "3p-5h" => Some((3, "Claude/GPT · 5h", 5 * 3600)),
-                        _ => None,
-                    };
-                    if let Some((idx, label, dur)) = canonical_slot {
-                        canonical[idx] = Some(CockpitSavedWindow {
-                            id: label.to_string(),
-                            label: label.to_string(),
-                            used_percent,
-                            resets_at,
-                            unlimited: false,
-                            duration_seconds: dur,
-                        });
-                    } else {
-                        let label = m
-                            .get("display_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(name)
-                            .to_string();
-                        fallback.push(CockpitSavedWindow {
-                            id: label.clone(),
-                            label,
-                            used_percent,
-                            resets_at,
-                            unlimited: false,
-                            duration_seconds: 0,
-                        });
-                    }
-                }
-                let canonical_list: Vec<CockpitSavedWindow> =
-                    canonical.into_iter().flatten().collect();
-                if !canonical_list.is_empty() {
-                    out = canonical_list;
-                } else {
-                    out = fallback;
-                }
-            }
-        }
-        "github-copilot" => {
-            if let Some(wins) = data.get("windows").and_then(|v| v.as_object()) {
-                let reset = parse_ts(data.get("resetDate"))
-                    .or_else(|| parse_ts(data.get("limitedResetAt")));
-                for key in ["premium_interactions", "chat", "completions"] {
-                    if let Some(q) = wins.get(key) {
-                        let unlimited = q.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false);
-                        if !unlimited && q.get("hasQuota").and_then(|v| v.as_bool()) == Some(false) {
-                            continue;
-                        }
-                        let rem = q.get("remainingPercent").and_then(|v| v.as_f64());
-                        out.push(CockpitSavedWindow {
-                            id: key.into(),
-                            label: key.into(),
-                            used_percent: if unlimited { None } else { rem.map(|r| (100.0 - r).clamp(0.0, 100.0)) },
-                            resets_at: reset,
-                            unlimited,
-                            duration_seconds: 30 * 86_400,
-                        });
-                    }
-                }
-            }
-        }
-        "grok" => {
-            if let Some(used) = data.get("weeklyLimitPercent").and_then(|v| v.as_f64()) {
-                out.push(CockpitSavedWindow {
-                    id: "credits".into(),
-                    label: "7d".into(),
-                    used_percent: Some(used.clamp(0.0, 100.0)),
-                    resets_at: parse_ts(data.get("periodEnd")),
-                    unlimited: false,
-                    duration_seconds: 7 * 86_400,
-                });
-            }
-        }
-        "cursor" => {
-            if let Some(used) = data
-                .get("plan")
-                .and_then(|p| p.get("usedPercent"))
-                .and_then(|v| v.as_f64())
-            {
-                out.push(CockpitSavedWindow {
-                    id: "plan".into(),
-                    label: "Plan".into(),
-                    used_percent: Some(used.clamp(0.0, 100.0)),
-                    resets_at: parse_ts(data.get("plan").and_then(|p| p.get("resetDate"))),
-                    unlimited: false,
-                    duration_seconds: 30 * 86_400,
-                });
-            }
-        }
-        _ => {}
-    }
-    out.truncate(8);
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use base64::Engine as _;
     use serde_json::json;
 
-    #[test]
-    fn cockpit_antigravity_preserves_canonical_windows_ahead_of_per_model_entries() {
-        let mut models = Vec::new();
-        for i in 0..15 {
-            models.push(json!({
-                "display_name": format!("Gemini Model {i}"),
-                "name": format!("gemini-model-{i}"),
-                "percentage": 6,
-                "reset_time": "2026-12-27T12:08:53Z"
-            }));
-        }
-        models.push(json!({
-            "display_name": "Weekly Limit Remaining",
-            "name": "gemini-weekly",
-            "percentage": 75,
-            "reset_time": "2026-12-30T11:11:46Z"
-        }));
-        models.push(json!({
-            "display_name": "Five Hour Limit Remaining",
-            "name": "gemini-5h",
-            "percentage": 6,
-            "reset_time": "2026-12-27T12:08:53Z"
-        }));
-        models.push(json!({
-            "display_name": "Weekly Limit Remaining",
-            "name": "3p-weekly",
-            "percentage": 18,
-            "reset_time": "2026-12-30T14:22:11Z"
-        }));
-        models.push(json!({
-            "display_name": "Five Hour Limit Remaining",
-            "name": "3p-5h",
-            "percentage": 100,
-            "reset_time": ""
-        }));
-
-        let wins = parse_cockpit_quota_windows("antigravity", &json!({ "models": models }));
-        let labels: Vec<&str> = wins.iter().map(|w| w.label.as_str()).collect();
-        assert_eq!(labels, vec!["Gemini · 7d", "Gemini · 5h", "Claude/GPT · 7d", "Claude/GPT · 5h"]);
-        assert_eq!(wins[0].duration_seconds, 604_800);
-        assert_eq!(wins[0].used_percent, Some(25.0));
-        assert_eq!(wins[1].duration_seconds, 18_000);
-        assert_eq!(wins[1].used_percent, Some(94.0));
-        assert_eq!(wins[2].duration_seconds, 604_800);
-        assert_eq!(wins[2].used_percent, Some(82.0));
-        assert_eq!(wins[3].duration_seconds, 18_000);
-        assert_eq!(wins[3].resets_at, None);
+    fn encrypt_envelope(key: &[u8; 32], kind: &str, body: &Value) -> Value {
+        let cipher = Aes256Gcm::new_from_slice(key).unwrap();
+        let nonce_bytes = [7u8; 12];
+        let pt = serde_json::to_vec(body).unwrap();
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), pt.as_slice())
+            .unwrap();
+        json!({
+            "version": 1,
+            "kind": kind,
+            "algorithm": "AES-256-GCM",
+            "nonce": base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+            "ciphertext": base64::engine::general_purpose::STANDARD.encode(ct),
+        })
     }
 
-    #[test]
-    fn cockpit_copilot_parses_date_only_reset_skips_unentitled_and_sets_monthly_duration() {
-        let data = json!({
-            "limitedResetAt": 1_799_020_800_i64,
-            "resetDate": "2027-01-01",
-            "windows": {
-                "chat": { "entitlement": 200.0, "hasQuota": true, "remaining": 150.0, "remainingPercent": 75.0, "unlimited": false },
-                "completions": { "entitlement": 2000.0, "hasQuota": true, "remaining": 2000.0, "remainingPercent": 100.0, "unlimited": false },
-                "premium_interactions": { "entitlement": 0.0, "hasQuota": false, "remaining": 0.0, "remainingPercent": 0.0, "unlimited": false }
-            }
-        });
-        let wins = parse_cockpit_quota_windows("github-copilot", &data);
-        let labels: Vec<&str> = wins.iter().map(|w| w.label.as_str()).collect();
-        assert_eq!(labels, vec!["chat", "completions"]);
-        assert_eq!(wins[0].duration_seconds, 30 * 86_400);
-        assert_eq!(wins[0].used_percent, Some(25.0));
-        assert_eq!(
-            wins[0].resets_at.map(|t| t.format("%Y-%m-%d").to_string()),
-            Some("2027-01-01".into())
-        );
+    fn write_cockpit_fixture(cockpit: &Path, key: &[u8; 32]) {
+        fs::create_dir_all(cockpit.join("accounts")).unwrap();
+        fs::create_dir_all(cockpit.join("github_copilot_accounts")).unwrap();
+        fs::create_dir_all(cockpit.join("grok_accounts")).unwrap();
+        fs::create_dir_all(cockpit.join("cursor_accounts")).unwrap();
+        fs::write(
+            cockpit.join("secure-account-storage.key"),
+            base64::engine::general_purpose::STANDARD.encode(key),
+        )
+        .unwrap();
 
-        let cursor = parse_cockpit_quota_windows(
-            "cursor",
-            &json!({ "plan": { "usedPercent": 42.0, "resetDate": "2027-01-15" } }),
-        );
-        assert_eq!(cursor.len(), 1);
-        assert_eq!(cursor[0].duration_seconds, 30 * 86_400);
-        assert_eq!(
-            cursor[0].resets_at.map(|t| t.format("%Y-%m-%d").to_string()),
-            Some("2027-01-15".into())
-        );
+        fs::write(
+            cockpit.join("accounts.json"),
+            serde_json::to_vec(&json!({
+                "accounts": [{ "id": "agy_u1" }, { "id": "agy_e1" }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            cockpit.join("accounts/agy_u1.json"),
+            serde_json::to_vec(&encrypt_envelope(
+                key,
+                "antigravity",
+                &json!({
+                    "id": "agy_u1",
+                    "email": "alpha.user@example.test",
+                    "token": {
+                        "access_token": "tok-agy-u1",
+                        "refresh_token": "ref-agy-u1",
+                        "expiry_timestamp": 1_800_000_000_i64,
+                        "oauth_client_key": "antigravity_unified"
+                    },
+                    "quota": { "subscription_tier": "g1-ultra-tier" }
+                }),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            cockpit.join("accounts/agy_e1.json"),
+            serde_json::to_vec(&encrypt_envelope(
+                key,
+                "antigravity",
+                &json!({
+                    "id": "agy_e1",
+                    "email": "beta.user@example.test",
+                    "token": {
+                        "access_token": "tok-agy-e1",
+                        "refresh_token": "ref-agy-e1",
+                        "expiry_timestamp": 1_800_000_000_i64,
+                        "oauth_client_key": "antigravity_enterprise"
+                    },
+                    "quota": { "subscription_tier": "g1-pro-tier" }
+                }),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            cockpit.join("github_copilot_accounts.json"),
+            serde_json::to_vec(&json!({ "accounts": [{ "id": "gh_1" }] })).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            cockpit.join("github_copilot_accounts/gh_1.json"),
+            serde_json::to_vec(&encrypt_envelope(
+                key,
+                "github_copilot",
+                &json!({
+                    "id": "gh_1",
+                    "github_login": "octo-dev",
+                    "github_access_token": "ghu_synthetic_token",
+                    "copilot_plan": "individual"
+                }),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            cockpit.join("grok_accounts.json"),
+            serde_json::to_vec(&json!({ "accounts": [{ "id": "grk_1" }] })).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            cockpit.join("grok_accounts/grk_1.json"),
+            serde_json::to_vec(&encrypt_envelope(
+                key,
+                "grok",
+                &json!({
+                    "id": "grk_1",
+                    "email": "grok.user@example.test",
+                    "access_token": "tok-grok-1",
+                    "refresh_token": "ref-grok-1",
+                    "token_endpoint": "https://auth.x.ai/oauth2/token",
+                    "client_id": "grok-cli-test",
+                    "plan_tier": "SUPERGROK"
+                }),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            cockpit.join("cursor_accounts.json"),
+            serde_json::to_vec(&json!({ "accounts": [{ "id": "cur_1" }] })).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            cockpit.join("cursor_accounts/cur_1.json"),
+            serde_json::to_vec(&encrypt_envelope(
+                key,
+                "cursor",
+                &json!({
+                    "id": "cur_1",
+                    "email": "cursor.user@example.test",
+                    "cursor_auth_token": "tok-cursor-1",
+                    "membership_type": "pro"
+                }),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_accounts_vault_imports_cockpit_envelopes_rotates_tokens_and_removes() {
+        let root = std::env::temp_dir().join(format!(
+            "zgs-provider-vault-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data_dir = root.join("data");
+        let cockpit_dir = root.join("cockpit");
+        fs::create_dir_all(&data_dir).unwrap();
+        let key = [0x42u8; 32];
+        write_cockpit_fixture(&cockpit_dir, &key);
+
+        let mut paths = AppPaths::for_data_dir(data_dir.clone());
+        paths.isolated_data_root = true;
+        paths.cockpit_dir = cockpit_dir;
+
+        let preview = manage_provider_accounts(&paths, "preview", None, false, &[], &[], false, false, 0, false)
+            .await
+            .unwrap();
+        assert_eq!(preview.total, 5);
+        assert!(preview.accounts.iter().all(|a| !a.imported));
+        assert!(!paths.provider_accounts_path().exists());
+
+        let imported = manage_provider_accounts(&paths, "import", None, true, &[], &[], true, false, 0, false)
+            .await
+            .unwrap();
+        assert_eq!(imported.changed, 5);
+        assert_eq!(imported.total, 5);
+        assert!(paths.provider_accounts_path().exists());
+
+        let vault = read_imported_provider_accounts(&paths).unwrap();
+        assert_eq!(vault.len(), 5);
+        let agy_u1 = vault
+            .values()
+            .find(|a| a.email.as_deref() == Some("alpha.user@example.test"))
+            .unwrap();
+        assert_eq!(agy_u1.oauth_client_key.as_deref(), Some("antigravity_unified"));
+        assert_eq!(agy_u1.provider, "antigravity");
+
+        // CAS token rotation succeeds on matching prev tokens and rejects stale prev tokens.
+        assert!(save_provider_token_rotation(
+            &paths,
+            &agy_u1.account_id,
+            "tok-agy-u1",
+            "ref-agy-u1",
+            "tok-agy-u1-rotated",
+            Some("ref-agy-u1-rotated"),
+            None,
+        ));
+        assert!(!save_provider_token_rotation(
+            &paths,
+            &agy_u1.account_id,
+            "tok-agy-u1",
+            "ref-agy-u1",
+            "tok-stale",
+            None,
+            None,
+        ));
+        let after_rot = read_imported_provider_accounts(&paths).unwrap();
+        let rotated = after_rot.get(&agy_u1.account_id).unwrap();
+        assert_eq!(rotated.access_token, "tok-agy-u1-rotated");
+        assert_eq!(rotated.refresh_token, "ref-agy-u1-rotated");
+
+        let ver_at = Utc::now();
+        assert!(mark_provider_account_verified(
+            &paths,
+            &agy_u1.account_id,
+            Some("ULTRA"),
+            None,
+            ver_at,
+        ));
+        let after_ver = read_imported_provider_accounts(&paths).unwrap();
+        assert_eq!(after_ver.get(&agy_u1.account_id).unwrap().plan.as_deref(), Some("ULTRA"));
+        assert_eq!(after_ver.get(&agy_u1.account_id).unwrap().verified_at, Some(ver_at));
+
+        // Backward-compatible `sync_cockpit_accounts` runs cleanly with zero Cockpit CLI executable.
+        let sync_res = sync_cockpit_accounts(&paths).await.unwrap();
+        assert_eq!(sync_res.get("importedToVault").and_then(|v| v.as_u64()), Some(5));
+        assert!(paths.cockpit_accounts_path().exists());
+
+        // Remove all accounts deletes the vault file cleanly.
+        let all_ids: Vec<String> = after_ver.keys().cloned().collect();
+        let rem = manage_provider_accounts(&paths, "remove", None, false, &[], &all_ids, false, false, 0, false)
+            .await
+            .unwrap();
+        assert_eq!(rem.total, 0);
+        assert_eq!(rem.changed, 5);
+        assert!(!paths.provider_accounts_path().exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

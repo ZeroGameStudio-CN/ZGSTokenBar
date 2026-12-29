@@ -20,6 +20,7 @@ const help = spawnSync(cli, ['help', '--json'], { encoding: 'utf8', env, windows
 assert.ifError(help.error);
 assert.equal(help.status, 0);
 const commands = JSON.parse(help.stdout).result.commands;
+assert.ok(commands.some(command => command.startsWith('accounts ')));
 assert.ok(commands.some(command => command.startsWith('codex-accounts ')));
 assert.ok(commands.some(command => command.startsWith('mini overflow ')));
 const selector = id => 'codex.' + createHash('sha256').update('interactive:' + id).digest('hex').slice(0, 10);
@@ -239,4 +240,100 @@ const rawCli = (args, code) => {
 rawCli(['cockpit-accounts', '--bogus'], 2);
 rawCli(['router', '--help'], 0);
 rawCli(['router', 'verify', 'unexpected'], 2);
-console.log('PASS shipped Codex account commands, local Cockpit sync, JSON import, quota and masked output');
+
+// Multi-provider independent DPAPI vault (`accounts`) & Cockpit-CLI-free import acceptance
+const callAccounts = (args, code = 0) => {
+  const result = spawnSync(cli, ['--profile', 'headless', 'accounts', ...args, '--json'],
+    { encoding: 'utf8', env, windowsHide: true, timeout: 20000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, code, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stdout + result.stderr, /synthetic-.*secret|ghu_synthetic_|tok-agy-|tok-grok-|tok-cursor-|private-vault-identity/);
+  const envelope = JSON.parse(result.stdout);
+  assert.equal(envelope.ok, code === 0);
+  return envelope;
+};
+assert.ok(callAccounts(['help']).result.some(line => line.includes('--from-cockpit')));
+assert.equal(callAccounts(['list']).result.total, 0);
+
+const writeEnc = (relDir, id, kind, body) => {
+  const dir = path.join(cockpit, relDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', cockpitKey, nonce);
+  const ct = Buffer.concat([cipher.update(JSON.stringify(body)), cipher.final(), cipher.getAuthTag()]);
+  fs.writeFileSync(path.join(dir, id + '.json'), JSON.stringify({
+    version: 1, kind, algorithm: 'AES-256-GCM', nonce: nonce.toString('base64'), ciphertext: ct.toString('base64'),
+  }));
+};
+fs.writeFileSync(path.join(cockpit, 'accounts.json'), JSON.stringify({ accounts: [{ id: 'agy_u1' }, { id: 'agy_e1' }] }));
+writeEnc('accounts', 'agy_u1', 'antigravity', {
+  id: 'agy_u1', email: 'private-vault-identity-u1@example.test',
+  token: { access_token: 'tok-agy-u1-secret', refresh_token: 'synthetic-agy-u1-secret', oauth_client_key: 'antigravity_unified' },
+  quota: { subscription_tier: 'g1-ultra-tier' },
+});
+writeEnc('accounts', 'agy_e1', 'antigravity', {
+  id: 'agy_e1', email: 'private-vault-identity-e1@example.test',
+  token: { access_token: 'tok-agy-e1-secret', refresh_token: 'synthetic-agy-e1-secret', oauth_client_key: 'antigravity_enterprise' },
+  quota: { subscription_tier: 'g1-pro-tier' },
+});
+fs.writeFileSync(path.join(cockpit, 'github_copilot_accounts.json'), JSON.stringify({ accounts: [{ id: 'gh_1' }] }));
+writeEnc('github_copilot_accounts', 'gh_1', 'github_copilot', {
+  id: 'gh_1', github_login: 'private-vault-identity-gh', github_access_token: 'ghu_synthetic_copilot', copilot_plan: 'individual',
+});
+fs.writeFileSync(path.join(cockpit, 'grok_accounts.json'), JSON.stringify({ accounts: [{ id: 'grk_1' }] }));
+writeEnc('grok_accounts', 'grk_1', 'grok', {
+  id: 'grk_1', email: 'private-vault-identity-grk@example.test', access_token: 'tok-grok-secret', refresh_token: 'synthetic-grok-secret',
+});
+fs.writeFileSync(path.join(cockpit, 'cursor_accounts.json'), JSON.stringify({ accounts: [{ id: 'cur_1' }] }));
+writeEnc('cursor_accounts', 'cur_1', 'cursor', {
+  id: 'cur_1', email: 'private-vault-identity-cur@example.test', cursor_auth_token: 'tok-cursor-secret', membership_type: 'pro',
+});
+
+const provVault = path.join(data, 'provider-accounts.v1.dpapi');
+const accPreview = callAccounts(['preview']).result;
+assert.equal(accPreview.total, 5);
+assert.ok(accPreview.accounts.every(r => !r.imported && r.source === 'cockpit'));
+assert.equal(fs.existsSync(provVault), false);
+assert.equal(callAccounts(['preview', '--provider', 'antigravity']).result.total, 2);
+callAccounts(['import', '--all'], 2);
+callAccounts(['import', '--from-cockpit'], 2);
+callAccounts(['list', '--provider', 'bogus'], 2);
+callAccounts(['list', '--all'], 2);
+callAccounts(['remove', '--all'], 2);
+
+const accImported = callAccounts(['import', '--from-cockpit', '--all']).result;
+assert.equal(accImported.changed, 5);
+assert.equal(accImported.total, 5);
+assert.equal(fs.existsSync(provVault), true);
+const provVaultBytes = fs.readFileSync(provVault);
+assert.equal(callAccounts(['import', '--from-cockpit', '--all']).result.changed, 0);
+assert.deepEqual(provVaultBytes, fs.readFileSync(provVault));
+
+const standaloneFile = path.join(fixture, 'standalone-copilot.json');
+fs.writeFileSync(standaloneFile, JSON.stringify({
+  github_login: 'private-vault-identity-file',
+  github_access_token: 'ghu_synthetic_standalone',
+  copilot_plan: 'pro',
+}));
+const fileImp = callAccounts(['import', '--file', standaloneFile, '--provider', 'copilot', '--all']).result;
+assert.equal(fileImp.changed, 1);
+assert.equal(callAccounts(['list', '--provider', 'copilot']).result.total, 2);
+
+// Legacy `cockpit-accounts sync` works natively with zero `cockpit-cli-bundled.exe` installed.
+const cockpitSyncRes = spawnSync(cli, ['--profile', 'headless', 'cockpit-accounts', 'sync', '--json'],
+  { encoding: 'utf8', env, windowsHide: true, timeout: 20000 });
+assert.ifError(cockpitSyncRes.error);
+assert.equal(cockpitSyncRes.status, 0, cockpitSyncRes.stdout + cockpitSyncRes.stderr);
+const cockpitSyncEnv = JSON.parse(cockpitSyncRes.stdout);
+assert.equal(cockpitSyncEnv.ok, true);
+assert.equal(cockpitSyncEnv.result.importedToVault, 5);
+
+const allSavedIds = callAccounts(['list']).result.accounts.map(r => r.id);
+assert.equal(allSavedIds.length, 6);
+const removeArgs = allSavedIds.flatMap(id => ['--id', id]);
+const accRemoved = callAccounts(['remove', ...removeArgs]).result;
+assert.equal(accRemoved.total, 0);
+assert.equal(accRemoved.changed, 6);
+assert.equal(fs.existsSync(provVault), false);
+
+console.log('PASS shipped Codex & multi-provider vault commands, Cockpit-free sync, JSON import, quota and masked output');

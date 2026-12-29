@@ -16,7 +16,8 @@ use zgs_core::ipc::{
 use zgs_core::ledger::{UnifiedTokenLedger, UnifiedTokenSummary};
 use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::{
-    CodexAccountRow, list_cockpit_accounts, manage_codex_accounts, sync_cockpit_accounts,
+    CodexAccountRow, list_cockpit_accounts, manage_codex_accounts, manage_provider_accounts,
+    sync_cockpit_accounts,
 };
 use zgs_core::providers::strategy::{
     CodexAccountAdvice, QuotaAlertEvent, QuotaMilestoneTracker,
@@ -155,6 +156,7 @@ pub struct RuntimeCoords {
     pub quota_in_flight: AtomicBool,
     pub quota_pending_rerun: AtomicBool,
     pub quota_user_initiated: AtomicBool,
+    pub quota_force_refresh: AtomicBool,
     pub sync_in_flight: AtomicBool,
     pub router_hist_seq: AtomicU64,
     pub op_seq: AtomicU64,
@@ -173,6 +175,7 @@ impl Default for RuntimeCoords {
             quota_in_flight: AtomicBool::new(false),
             quota_pending_rerun: AtomicBool::new(false),
             quota_user_initiated: AtomicBool::new(false),
+            quota_force_refresh: AtomicBool::new(false),
             sync_in_flight: AtomicBool::new(false),
             router_hist_seq: AtomicU64::new(0),
             op_seq: AtomicU64::new(0),
@@ -1680,9 +1683,22 @@ pub fn trigger_quota_refresh(
     rt: &tokio::runtime::Handle,
     user_initiated: bool,
 ) {
+    trigger_quota_refresh_with_options(state, main_hwnd, rt, user_initiated, user_initiated);
+}
+
+pub fn trigger_quota_refresh_with_options(
+    state: Arc<RwLock<SharedAppState>>,
+    main_hwnd: isize,
+    rt: &tokio::runtime::Handle,
+    user_initiated: bool,
+    force: bool,
+) {
     let coords = state.read().unwrap().coords.clone();
     if user_initiated {
         coords.quota_user_initiated.store(true, Ordering::Release);
+    }
+    if force {
+        coords.quota_force_refresh.store(true, Ordering::Release);
     }
     if coords.quota_in_flight.swap(true, Ordering::AcqRel) {
         coords.quota_pending_rerun.store(true, Ordering::Release);
@@ -1702,7 +1718,9 @@ pub fn trigger_quota_refresh(
 
     rt.spawn(async move {
         // Prime persistent milestone baseline & stabilizer once from cached cards.
+        let mut first_run = false;
         if !coords.milestone_primed.swap(true, Ordering::AcqRel) {
+            first_run = true;
             let (cached_cards, zh) = {
                 let s = state.read().unwrap();
                 (s.quota.cards.clone(), s.settings.locale.starts_with("zh"))
@@ -1720,13 +1738,16 @@ pub fn trigger_quota_refresh(
         loop {
             coords.quota_pending_rerun.store(false, Ordering::Release);
             notify_user |= coords.quota_user_initiated.swap(false, Ordering::AcqRel);
+            let force_now =
+                notify_user || first_run || coords.quota_force_refresh.swap(false, Ordering::AcqRel);
+            first_run = false;
             let (paths, settings) = {
                 let s = state.read().unwrap();
                 (s.paths.clone(), s.settings.clone())
             };
             let engine = QuotaEngine::new(paths);
             let mut snap = engine
-                .refresh_all_with_stabilizer(&settings, Some(coords.stabilizer.clone()))
+                .refresh_all_with_options(&settings, Some(coords.stabilizer.clone()), force_now)
                 .await;
             let now = Utc::now();
             let advice = recommend_codex_accounts(&snap.cards, now);
@@ -2232,41 +2253,22 @@ pub fn spawn_background_runtime(
         }
     });
 
-    // 5) Scheduled Quota & Cockpit auto-refresh loop (respects refreshMinutes, 1m interactive Codex refresh while generating!)
+    // 5) Scheduled direct Quota auto-refresh loop (respects refreshMinutes, 1m interactive Codex refresh while generating;
+    // never polls Cockpit Tools in background — Cockpit is strictly an optional one-shot import source!)
     let quota_state = state.clone();
     let rt_q = rt.handle().clone();
     rt.spawn(async move {
         let coords = quota_state.read().unwrap().coords.clone();
-        let mut last_cockpit_sync: Option<Instant> = None;
         loop {
-            let (paths, isolated, mins, codex_generating) = {
+            let (mins, codex_generating) = {
                 let s = quota_state.read().unwrap();
                 let is_gen = s
                     .live_rate
                     .providers
                     .iter()
                     .any(|p| p.provider_id == "codex" && p.generating > 0);
-                (
-                    s.paths.clone(),
-                    s.paths.isolated_data_root,
-                    s.settings.refresh_minutes.clamp(1, 60) as u64,
-                    is_gen,
-                )
+                (s.settings.refresh_minutes.clamp(1, 60) as u64, is_gen)
             };
-            // Periodically auto-refresh Cockpit roster & quotas in background (never in isolated tests)
-            let cockpit_due = !isolated
-                && last_cockpit_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(mins * 60));
-            if cockpit_due && !coords.sync_in_flight.swap(true, Ordering::AcqRel) {
-                last_cockpit_sync = Some(Instant::now());
-                let _ = sync_cockpit_accounts(&paths).await;
-                let paths_bg = paths.clone();
-                let _ = rt_q
-                    .spawn_blocking(move || {
-                        manage_codex_accounts(&paths_bg, "sync", &[], &[], true, 0, true)
-                    })
-                    .await;
-                coords.sync_in_flight.store(false, Ordering::Release);
-            }
             trigger_quota_refresh(quota_state.clone(), main_hwnd_raw, &rt_q, false);
             let wait_secs = if codex_generating {
                 60.min(mins * 60)
@@ -2835,10 +2837,70 @@ async fn handle_ipc_request(
                     }
                 }
             }
-            trigger_quota_refresh(state.clone(), main_hwnd, &rt, false);
+            trigger_quota_refresh_with_options(state.clone(), main_hwnd, &rt, false, true);
             push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
             notify_state_dirty(&state, main_hwnd);
             ApiResponseEnvelope::ok(rid, json!({}))
+        }
+        "accounts.manage" => {
+            let paths = state.read().unwrap().paths.clone();
+            let action = params
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .to_string();
+            let provider = params
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let from_cockpit = params
+                .get("fromCockpit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let files: Vec<String> = params
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let ids: Vec<String> = params
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let verify = params
+                .get("verify")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            match manage_provider_accounts(
+                &paths,
+                &action,
+                provider.as_deref(),
+                from_cockpit,
+                &files,
+                &ids,
+                all,
+                verify,
+                offset,
+                true,
+            )
+            .await
+            {
+                Ok(res) => {
+                    if res.refresh_requested {
+                        trigger_quota_refresh_with_options(
+                            state.clone(),
+                            main_hwnd,
+                            &rt,
+                            false,
+                            true,
+                        );
+                    }
+                    ApiResponseEnvelope::ok(rid, json!(res))
+                }
+                Err(e) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
+            }
         }
         "codex.accounts.manage" => {
             let paths = state.read().unwrap().paths.clone();
@@ -2875,7 +2937,7 @@ async fn handle_ipc_request(
             if action == "sync" {
                 match sync_cockpit_accounts(&paths).await {
                     Ok(v) => {
-                        trigger_quota_refresh(state.clone(), main_hwnd, &rt, false);
+                        trigger_quota_refresh_with_options(state.clone(), main_hwnd, &rt, false, true);
                         ApiResponseEnvelope::ok(rid, v)
                     }
                     Err(e) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
@@ -2945,7 +3007,11 @@ pub fn handle_webview_message(
                 s.set_operation(
                     "syncCockpit",
                     "pending",
-                    if zh { "正在同步本机 Cockpit 账号..." } else { "Syncing Cockpit accounts..." },
+                    if zh {
+                        "正在从 Cockpit 导入并直连验证账号..."
+                    } else {
+                        "Importing & verifying accounts from Cockpit..."
+                    },
                 );
                 (s.paths.clone(), zh)
             };
@@ -2966,44 +3032,57 @@ pub fn handle_webview_message(
                     .unwrap_or_else(|e| {
                         Err(zgs_core::providers::accounts::AccountsError {
                             code: "internal_error",
-                            message: format!("Codex sync task failed: {e}"),
+                            message: format!("Codex import task failed: {e}"),
                         })
                     });
                 coords.sync_in_flight.store(false, Ordering::Release);
 
                 let (status, msg) = match (&cockpit_res, &codex_res) {
                     (Ok(cv), Ok(cx)) => {
-                        let tot = cv.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let tot = cv.get("importedToVault").and_then(|x| x.as_u64())
+                            .or_else(|| cv.get("total").and_then(|x| x.as_u64()))
+                            .unwrap_or(0);
+                        let ver = cv.get("verified").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let fail = cv.get("failed").and_then(|x| x.as_u64()).unwrap_or(0);
                         let m = if zh {
-                            format!("同步完成：Cockpit {tot} 账号 · Codex 新增/更新 {}", cx.changed)
+                            if fail > 0 {
+                                format!("导入验证完成：{ver}/{tot} 验证通过（{fail} 异常）· Codex 更新 {}", cx.changed)
+                            } else {
+                                format!("导入验证完成：{ver}/{tot} 验证通过 · Codex 更新 {}", cx.changed)
+                            }
+                        } else if fail > 0 {
+                            format!("Imported & verified {ver}/{tot} ({fail} failed) · {} Codex updated", cx.changed)
                         } else {
-                            format!("Synced: {tot} Cockpit · {} Codex updated", cx.changed)
+                            format!("Imported & verified {ver}/{tot} · {} Codex updated", cx.changed)
                         };
                         ("success", m)
                     }
                     (Err(e), Ok(cx)) => {
                         let m = if zh {
-                            format!("Codex 已同步（{} 变更）；Cockpit CLI 不可用（{}）", cx.changed, e.message)
+                            format!("Codex 已导入（{} 变更）；未找到本机 Cockpit 凭证库（{}）", cx.changed, e.message)
                         } else {
-                            format!("Codex synced ({} changed); Cockpit unavailable ({})", cx.changed, e.message)
+                            format!("Codex imported ({} changed); Cockpit store unavailable ({})", cx.changed, e.message)
                         };
                         ("error", m)
                     }
                     (Ok(cv), Err(e)) => {
-                        let tot = cv.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let ver = cv.get("verified").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let tot = cv.get("importedToVault").and_then(|x| x.as_u64())
+                            .or_else(|| cv.get("total").and_then(|x| x.as_u64()))
+                            .unwrap_or(0);
                         let m = if zh {
-                            format!("Cockpit 已同步 {tot} 账号；Codex 同步失败（{}）", e.message)
+                            format!("已导入验证 {ver}/{tot} 个账号；Codex 导入失败（{}）", e.message)
                         } else {
-                            format!("Cockpit synced ({tot}); Codex sync error ({})", e.message)
+                            format!("Imported & verified {ver}/{tot}; Codex import error ({})", e.message)
                         };
                         ("error", m)
                     }
                     (Err(e), Err(_)) => (
                         "error",
                         if zh {
-                            format!("同步失败：{}", e.message)
+                            format!("导入验证失败：{}", e.message)
                         } else {
-                            format!("Sync failed: {}", e.message)
+                            format!("Import & verify failed: {}", e.message)
                         },
                     ),
                 };
@@ -3011,7 +3090,7 @@ pub fn handle_webview_message(
                     s.set_operation("syncCockpit", status, msg);
                 }
                 notify_state_dirty(&st2, main_hwnd);
-                trigger_quota_refresh(st2, main_hwnd, &rt2, false);
+                trigger_quota_refresh_with_options(st2, main_hwnd, &rt2, false, true);
             });
         }
         "pickCodexImportFiles" => {

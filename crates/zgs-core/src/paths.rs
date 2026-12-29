@@ -159,6 +159,10 @@ impl AppPaths {
         self.data_dir.join("codex-imports.v1.dpapi")
     }
 
+    pub fn provider_accounts_path(&self) -> PathBuf {
+        self.data_dir.join("provider-accounts.v1.dpapi")
+    }
+
     pub fn cockpit_accounts_path(&self) -> PathBuf {
         self.data_dir.join("cockpit-accounts.json")
     }
@@ -432,6 +436,12 @@ pub fn normalize_identity_hash(raw: &str) -> Option<String> {
 pub fn codex_account_selector(account_id: &str) -> String {
     let h = sha256_hex(format!("interactive:{account_id}").as_bytes());
     format!("codex.{}", &h[..10])
+}
+
+pub fn provider_account_selector(provider: &str, seed: &str) -> String {
+    let p = provider.trim().to_ascii_lowercase();
+    let h = sha256_hex(format!("{p}:{}", seed.trim().to_ascii_lowercase()).as_bytes());
+    format!("{p}.{}", &h[..10])
 }
 
 pub fn stable_card_key(seed: &str) -> String {

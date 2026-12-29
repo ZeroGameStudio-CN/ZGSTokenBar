@@ -480,7 +480,7 @@
           `<div class="pills" id="q-filters"></div>`,
           `<span class="card-sub shrink-0" id="q-updated"></span>
           <button class="btn" id="btn-refresh-quota" data-act="refreshQuota">${t('刷新', 'Refresh')}</button>
-          <button class="btn" id="btn-sync-cockpit" data-act="syncCockpit">${t('同步', 'Sync')}</button>`
+          <button class="btn" id="btn-sync-cockpit" data-act="syncCockpit">${t('导入验证', 'Import & Verify')}</button>`
         )}
         <div class="body-scroll" id="q-scroll">
           <div id="q-focus-bar"></div>
@@ -1249,7 +1249,7 @@
     const btnSync = $('btn-sync-cockpit');
     if (btnSync) {
       btnSync.disabled = !!op.syncBusy;
-      setText(btnSync, op.syncBusy ? t('同步中...', 'Syncing...') : t('同步', 'Sync'));
+      setText(btnSync, op.syncBusy ? t('导入验证中...', 'Importing...') : t('导入验证', 'Import & Verify'));
     }
 
     const hiddenCount = cards.filter(c => meta[c.key]?.hidden).length;
@@ -2045,7 +2045,7 @@
       setHtml(modCard, `
         <div class="card-head">
           <span class="card-title">${t('数据模块与提供商开关', 'Modules & Providers')} (${mods.length})</span>
-          <button class="btn primary" data-act="syncCockpit" ${op.syncBusy ? 'disabled' : ''}>${op.syncBusy ? t('同步中...', 'Syncing...') : t('同步本机 Cockpit 账号', 'Sync Cockpit accounts')}</button>
+          <button class="btn primary" data-act="syncCockpit" ${op.syncBusy ? 'disabled' : ''}>${op.syncBusy ? t('导入验证中...', 'Importing...') : t('从 Cockpit 导入并验证', 'Import & Verify from Cockpit')}</button>
         </div>
         ${mods.map(m => `<div class="setting-row">
           <div><b>${esc(m.displayName)}</b> <span class="muted text-xs">${esc(m.id)}</span></div>

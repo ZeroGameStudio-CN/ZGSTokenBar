@@ -7,7 +7,7 @@ use zgs_core::PRODUCT_VERSION;
 use zgs_core::ipc::{ApiRequestEnvelope, current_session_pipe_name, invoke_pipe};
 use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::{
-    list_cockpit_accounts, manage_codex_accounts, sync_cockpit_accounts,
+    list_cockpit_accounts, manage_codex_accounts, manage_provider_accounts, sync_cockpit_accounts,
 };
 use zgs_core::router::{RouterClient, is_hex};
 use zgs_core::settings::{
@@ -20,6 +20,7 @@ struct CliOpts {
     json: bool,
     profile: String,
     timeout: Duration,
+    timeout_explicit: bool,
     args: Vec<String>,
 }
 
@@ -31,6 +32,7 @@ fn parse_global(raw: Vec<String>) -> Result<CliOpts, (String, bool)> {
         .any(|a| a == "--json");
     let mut profile = "desktop".to_string();
     let mut timeout_secs = 10u64;
+    let mut timeout_explicit = false;
     let mut rest = Vec::new();
     let mut i = 0;
     while i < raw.len() {
@@ -59,6 +61,7 @@ fn parse_global(raw: Vec<String>) -> Result<CliOpts, (String, bool)> {
                     return Err(("--timeout must be between 1 and 120 seconds.".into(), json));
                 }
                 timeout_secs = val;
+                timeout_explicit = true;
             }
             other => rest.push(other.to_string()),
         }
@@ -68,6 +71,7 @@ fn parse_global(raw: Vec<String>) -> Result<CliOpts, (String, bool)> {
         json,
         profile,
         timeout: Duration::from_secs(timeout_secs),
+        timeout_explicit,
         args: rest,
     })
 }
@@ -154,6 +158,7 @@ async fn dispatch(opts: &CliOpts) -> i32 {
         "mini" => cmd_mini(rest, opts).await,
         "window" => cmd_window(rest, opts).await,
         "router" => cmd_router(rest, opts).await,
+        "accounts" => cmd_accounts(rest, opts).await,
         "codex-accounts" => cmd_codex_accounts(rest, opts).await,
         "cockpit-accounts" => cmd_cockpit_accounts(rest, opts).await,
         "codex-usage" => cmd_codex_usage(rest, opts).await,
@@ -183,6 +188,7 @@ fn cmd_help(as_json: bool) -> i32 {
         "mini move <dock-block-id> [before-dock-block-id] [--expected-ui-revision <n>]",
         "window inspect",
         "router show|hide|verify|history|details|projects|project <key|all>",
+        "accounts list|preview|import|verify|remove (see accounts help)",
         "codex-accounts list|preview|sync|import|remove|quota|strategy|tiers|open (see codex-accounts help)",
         "cockpit-accounts sync|list [--platform <id>] [--offset <n>]",
         "codex-usage export --output <new.csv> [--range retained|today|1d|7d|30d|all] [--sort recent|date|tokens|name|state|started|input|output|cache|cache-hit|cost|speed|first] [--ascending] [--model <model>] [--project <name>] [--search <text>] | summary",
@@ -201,14 +207,22 @@ fn cmd_help(as_json: bool) -> i32 {
     )
 }
 
-async fn invoke_desktop(method: &str, params: Option<Value>, opts: &CliOpts) -> zgs_core::ipc::ApiResponseEnvelope {
+async fn invoke_desktop_with_timeout(
+    method: &str,
+    params: Option<Value>,
+    timeout: Duration,
+) -> zgs_core::ipc::ApiResponseEnvelope {
     let req = ApiRequestEnvelope {
         schema_version: 1,
         request_id: uuid::Uuid::new_v4().simple().to_string(),
         method: method.to_string(),
         params,
     };
-    invoke_pipe(&current_session_pipe_name(), &req, opts.timeout).await
+    invoke_pipe(&current_session_pipe_name(), &req, timeout).await
+}
+
+async fn invoke_desktop(method: &str, params: Option<Value>, opts: &CliOpts) -> zgs_core::ipc::ApiResponseEnvelope {
+    invoke_desktop_with_timeout(method, params, opts.timeout).await
 }
 
 fn api_err_exit(code: &str) -> i32 {
@@ -1085,6 +1099,140 @@ async fn cmd_router(args: &[String], opts: &CliOpts) -> i32 {
     }
 }
 
+async fn cmd_accounts(args: &[String], opts: &CliOpts) -> i32 {
+    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "list".into());
+    if matches!(sub.as_str(), "help" | "--help" | "-h") {
+        let lines = vec![
+            "accounts list [--provider <antigravity|copilot|grok|cursor|all>] [--offset <n>]",
+            "accounts preview [--provider <id>] [--file <path>...] [--offset <n>]",
+            "accounts import (--from-cockpit | --file <path>...) [--provider <id>] (--id <sel>... | --all) [--verify] [--offset <n>]",
+            "accounts verify [--provider <id>] [--id <sel>...] [--offset <n>]",
+            "accounts remove --id <sel>... [--provider <id>] [--offset <n>]",
+        ];
+        return emit_ok(opts.json, "accounts help", json!(lines), Some(&lines.join("\n")));
+    }
+    if !matches!(sub.as_str(), "list" | "preview" | "import" | "verify" | "remove") {
+        return emit_err(
+            opts.json,
+            &format!("accounts {sub}"),
+            "invalid_arguments",
+            "Use accounts list|preview|import|verify|remove.",
+            false,
+            2,
+        );
+    }
+
+    let mut provider: Option<String> = None;
+    let mut from_cockpit = false;
+    let mut files = Vec::new();
+    let mut ids = Vec::new();
+    let mut all = false;
+    let mut verify = false;
+    let mut offset = 0usize;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--provider" | "--platform" => {
+                i += 1;
+                let Some(p) = args.get(i) else {
+                    return emit_err(opts.json, &format!("accounts {sub}"), "invalid_arguments", "Missing --provider value.", false, 2);
+                };
+                provider = Some(p.clone());
+            }
+            "--from-cockpit" => from_cockpit = true,
+            "--file" => {
+                i += 1;
+                let Some(f) = args.get(i) else {
+                    return emit_err(opts.json, &format!("accounts {sub}"), "invalid_arguments", "Missing --file value.", false, 2);
+                };
+                files.push(f.clone());
+            }
+            "--id" => {
+                i += 1;
+                let Some(id) = args.get(i) else {
+                    return emit_err(opts.json, &format!("accounts {sub}"), "invalid_arguments", "Missing --id value.", false, 2);
+                };
+                ids.push(id.clone());
+            }
+            "--all" => all = true,
+            "--verify" => verify = true,
+            "--offset" => {
+                i += 1;
+                let Some(o) = args.get(i).and_then(|v| v.parse::<usize>().ok()) else {
+                    return emit_err(opts.json, &format!("accounts {sub}"), "invalid_arguments", "Invalid --offset.", false, 2);
+                };
+                offset = o;
+            }
+            other => {
+                return emit_err(opts.json, &format!("accounts {sub}"), "invalid_arguments", &format!("Unknown option: {other}"), false, 2);
+            }
+        }
+        i += 1;
+    }
+
+    if sub == "list" && (from_cockpit || !files.is_empty() || !ids.is_empty() || all || verify) {
+        return emit_err(opts.json, "accounts list", "invalid_arguments", "Unexpected option for accounts list.", false, 2);
+    }
+    if sub == "preview" && (!ids.is_empty() || all || verify) {
+        return emit_err(opts.json, "accounts preview", "invalid_arguments", "Unexpected option for accounts preview.", false, 2);
+    }
+    if sub == "verify" && (from_cockpit || !files.is_empty() || all || verify) {
+        return emit_err(opts.json, "accounts verify", "invalid_arguments", "Unexpected option for accounts verify.", false, 2);
+    }
+    if sub == "remove" && (from_cockpit || !files.is_empty() || verify) {
+        return emit_err(opts.json, "accounts remove", "invalid_arguments", "Unexpected option for accounts remove.", false, 2);
+    }
+
+    if opts.profile == "desktop" {
+        let ipc_timeout = if !opts.timeout_explicit && (sub == "verify" || (sub == "import" && verify)) {
+            Duration::from_secs(90)
+        } else {
+            opts.timeout
+        };
+        let resp = invoke_desktop_with_timeout(
+            "accounts.manage",
+            Some(json!({
+                "action": sub,
+                "provider": provider,
+                "fromCockpit": from_cockpit,
+                "files": files,
+                "ids": ids,
+                "all": all,
+                "verify": verify,
+                "offset": offset,
+            })),
+            ipc_timeout,
+        )
+        .await;
+        if resp.ok {
+            return emit_ok(opts.json, &format!("accounts {sub}"), resp.result.unwrap_or_else(|| json!({})), None);
+        }
+        if resp.error.as_ref().map(|e| e.code.as_str()) != Some("app_not_running") {
+            let e = resp.error.unwrap();
+            return emit_err(opts.json, &format!("accounts {sub}"), &e.code, &e.message, e.retryable, api_err_exit(&e.code));
+        }
+    }
+
+    let paths = AppPaths::resolve();
+    match manage_provider_accounts(
+        &paths,
+        &sub,
+        provider.as_deref(),
+        from_cockpit,
+        &files,
+        &ids,
+        all,
+        verify,
+        offset,
+        false,
+    )
+    .await
+    {
+        Ok(res) => emit_ok(opts.json, &format!("accounts {sub}"), json!(res), None),
+        Err(e) => emit_err(opts.json, &format!("accounts {sub}"), e.code, &e.message, false, api_err_exit(e.code)),
+    }
+}
+
 async fn cmd_codex_accounts(args: &[String], opts: &CliOpts) -> i32 {
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "list".into());
     if matches!(sub.as_str(), "help" | "--help" | "-h") {
@@ -1239,10 +1387,15 @@ async fn cmd_cockpit_accounts(args: &[String], opts: &CliOpts) -> i32 {
         return emit_ok(opts.json, "cockpit-accounts list", list_cockpit_accounts(&paths, platform.as_deref(), offset), None);
     }
     if opts.profile == "desktop" {
-        let resp = invoke_desktop(
+        let ipc_timeout = if !opts.timeout_explicit {
+            Duration::from_secs(90)
+        } else {
+            opts.timeout
+        };
+        let resp = invoke_desktop_with_timeout(
             "cockpit.accounts.manage",
             Some(json!({"action": "sync"})),
-            opts,
+            ipc_timeout,
         )
         .await;
         if resp.ok {

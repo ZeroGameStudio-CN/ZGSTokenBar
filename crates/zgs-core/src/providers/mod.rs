@@ -41,6 +41,11 @@ fn oauth_refresh_disabled() -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+fn agy_local_miss_at() -> &'static Mutex<Option<DateTime<Utc>>> {
+    static MISS: OnceLock<Mutex<Option<DateTime<Utc>>>> = OnceLock::new();
+    MISS.get_or_init(|| Mutex::new(None))
+}
+
 fn normalize_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -599,8 +604,9 @@ impl QuotaEngine {
         let now = Utc::now();
         let creds = collect_codex_credentials(&self.paths);
         let mut cards = load_cached_cards_with_creds(&self.paths, &creds, now);
+        let vault_providers = vault_managed_providers(&self.paths);
         let cockpit = accounts::load_cockpit_saved(&self.paths);
-        merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
+        merge_cockpit_cards(&mut cards, cockpit.as_ref(), &vault_providers, now);
         enrich_cards_with_history_and_pace(&self.paths, &mut cards, now);
         QuotaSnapshot {
             cards,
@@ -610,7 +616,7 @@ impl QuotaEngine {
     }
 
     pub async fn refresh_all(&self, settings: &AppSettings) -> QuotaSnapshot {
-        self.refresh_all_with_stabilizer(settings, None).await
+        self.refresh_all_with_options(settings, None, true).await
     }
 
     pub async fn refresh_all_with_stabilizer(
@@ -618,34 +624,87 @@ impl QuotaEngine {
         settings: &AppSettings,
         stabilizer: Option<Arc<Mutex<QuotaSnapshotStabilizer>>>,
     ) -> QuotaSnapshot {
+        self.refresh_all_with_options(settings, stabilizer, true).await
+    }
+
+    pub async fn refresh_all_with_options(
+        &self,
+        settings: &AppSettings,
+        stabilizer: Option<Arc<Mutex<QuotaSnapshotStabilizer>>>,
+        force: bool,
+    ) -> QuotaSnapshot {
         let now = Utc::now();
         let mut cards = Vec::new();
 
         let paths_pre = self.paths.clone();
         let need_codex = settings.is_module_enabled(MODULE_CODEX, true);
-        let (prev_cards, codex_creds): (HashMap<String, QuotaCard>, Vec<CodexCred>) =
-            tokio::task::spawn_blocking(move || {
-                let creds = collect_codex_credentials(&paths_pre);
-                let mut cached_cards = load_cached_cards_with_creds(&paths_pre, &creds, now);
-                let cockpit = accounts::load_cockpit_saved(&paths_pre);
-                merge_cockpit_cards(&mut cached_cards, cockpit.as_ref(), now);
-                enrich_cards_with_history_and_pace(&paths_pre, &mut cached_cards, now);
-                let prev = cached_cards
-                    .into_iter()
-                    .map(|c| (c.key.clone(), c))
-                    .collect();
-                (prev, if need_codex { creds } else { Vec::new() })
-            })
-            .await
-            .unwrap_or_default();
+        let (prev_cards, codex_creds, vault_accounts, active_agy_ids): (
+            HashMap<String, QuotaCard>,
+            Vec<CodexCred>,
+            Vec<accounts::ImportedProviderAccount>,
+            HashSet<String>,
+        ) = tokio::task::spawn_blocking(move || {
+            let creds = collect_codex_credentials(&paths_pre);
+            let vault_map = accounts::read_imported_provider_accounts(&paths_pre).unwrap_or_default();
+            let vault_provs: HashSet<String> =
+                vault_map.values().map(|a| a.provider.clone()).collect();
+            let mut cached_cards = load_cached_cards_with_creds(&paths_pre, &creds, now);
+            let cockpit = accounts::load_cockpit_saved(&paths_pre);
+            merge_cockpit_cards(&mut cached_cards, cockpit.as_ref(), &vault_provs, now);
+            enrich_cards_with_history_and_pace(&paths_pre, &mut cached_cards, now);
+            let prev = cached_cards
+                .into_iter()
+                .map(|c| (c.key.clone(), c))
+                .collect();
+            let active_agy = if paths_pre.isolated_data_root {
+                HashSet::new()
+            } else {
+                crate::activity::detect_usage_activity(&paths_pre)
+                    .active_antigravity_identities
+                    .unwrap_or_default()
+            };
+            (
+                prev,
+                if need_codex { creds } else { Vec::new() },
+                vault_map.into_values().collect(),
+                active_agy,
+            )
+        })
+        .await
+        .unwrap_or_default();
+
+        let agy_vault: Vec<accounts::ImportedProviderAccount> = vault_accounts
+            .iter()
+            .filter(|a| a.provider == "antigravity")
+            .cloned()
+            .collect();
+        let grok_vault: Vec<accounts::ImportedProviderAccount> = vault_accounts
+            .iter()
+            .filter(|a| a.provider == "grok")
+            .cloned()
+            .collect();
+        let copilot_vault: Vec<accounts::ImportedProviderAccount> = vault_accounts
+            .iter()
+            .filter(|a| a.provider == "copilot")
+            .cloned()
+            .collect();
+        let cursor_vault: Vec<accounts::ImportedProviderAccount> = vault_accounts
+            .iter()
+            .filter(|a| a.provider == "cursor")
+            .cloned()
+            .collect();
+        let vault_providers: HashSet<String> = vault_accounts
+            .iter()
+            .map(|a| a.provider.clone())
+            .collect();
 
         let (
             codex_cards,
             claude_cards,
-            agy_card,
-            grok_card,
-            copilot_card,
-            cursor_card,
+            agy_cards,
+            grok_cards,
+            copilot_cards,
+            cursor_cards,
             opencode_card,
             xai_card,
             openrouter_card,
@@ -667,30 +726,31 @@ impl QuotaEngine {
             },
             async {
                 if settings.is_module_enabled(MODULE_ANTIGRAVITY, true) {
-                    self.fetch_antigravity_local(now).await
+                    self.fetch_antigravity_accounts(&agy_vault, &prev_cards, &active_agy_ids, force, now)
+                        .await
                 } else {
-                    None
+                    Vec::new()
                 }
             },
             async {
                 if settings.is_module_enabled(MODULE_GROK, true) {
-                    self.fetch_grok(now).await
+                    self.fetch_grok_accounts(&grok_vault, now).await
                 } else {
-                    None
+                    Vec::new()
                 }
             },
             async {
                 if settings.is_module_enabled(MODULE_COPILOT, false) {
-                    self.fetch_copilot_local(now).await
+                    self.fetch_copilot_accounts(&copilot_vault, now).await
                 } else {
-                    None
+                    Vec::new()
                 }
             },
             async {
                 if settings.is_module_enabled(MODULE_CURSOR, false) {
-                    self.fetch_cursor_local(now).await
+                    self.fetch_cursor_accounts(&cursor_vault, now).await
                 } else {
-                    None
+                    Vec::new()
                 }
             },
             async {
@@ -727,15 +787,11 @@ impl QuotaEngine {
 
         cards.extend(codex_cards);
         cards.extend(claude_cards);
-        for opt in [
-            agy_card,
-            grok_card,
-            copilot_card,
-            cursor_card,
-            opencode_card,
-            xai_card,
-            openrouter_card,
-        ] {
+        cards.extend(agy_cards);
+        cards.extend(grok_cards);
+        cards.extend(copilot_cards);
+        cards.extend(cursor_cards);
+        for opt in [opencode_card, xai_card, openrouter_card] {
             if let Some(c) = opt {
                 cards.push(c);
             }
@@ -796,7 +852,7 @@ impl QuotaEngine {
         let codex_local_usage = settings.usage_sources()[0];
         let cards = tokio::task::spawn_blocking(move || {
             let cockpit = accounts::load_cockpit_saved(&paths_bg);
-            merge_cockpit_cards(&mut cards, cockpit.as_ref(), now);
+            merge_cockpit_cards(&mut cards, cockpit.as_ref(), &vault_providers, now);
             // Stabilize transient >=10% upward glitches BEFORE recording rate history,
             // computing pace forecasts, or persisting quota-cache.json so glitches never
             // contradict UI pace or poison multi-day history.
@@ -1134,16 +1190,154 @@ impl QuotaEngine {
         })
     }
 
-    // ─────────────────────────── ANTIGRAVITY LOCAL CLI ───────────────────────────
+    // ─────────────────────────── ANTIGRAVITY (LOCAL + VAULT) ───────────────────────────
+
+    async fn fetch_antigravity_accounts(
+        &self,
+        vault_accounts: &[accounts::ImportedProviderAccount],
+        prev_cards: &HashMap<String, QuotaCard>,
+        active_agy_ids: &HashSet<String>,
+        force: bool,
+        now: DateTime<Utc>,
+    ) -> Vec<QuotaCard> {
+        const ACTIVE_COOLDOWN_SECS: i64 = 5 * 60;
+        const IDLE_COOLDOWN_SECS: i64 = 15 * 60;
+
+        let can_reuse = |key: &str, id_hash: Option<&str>| -> Option<QuotaCard> {
+            if force {
+                return None;
+            }
+            let prev = prev_cards.get(key)?;
+            if prev.error.is_some() || prev.windows.is_empty() {
+                return None;
+            }
+            let cap = prev.captured_at?;
+            let is_active = id_hash
+                .and_then(crate::paths::normalize_identity_hash)
+                .is_some_and(|h| active_agy_ids.contains(&h));
+            let ttl = if is_active {
+                ACTIVE_COOLDOWN_SECS
+            } else {
+                IDLE_COOLDOWN_SECS
+            };
+            ((now - cap).num_seconds() < ttl).then(|| prev.clone())
+        };
+
+        let mut out = Vec::new();
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+
+        let local_email = if self.paths.isolated_data_root {
+            None
+        } else {
+            crate::activity::antigravity_signed_in_account(&self.paths)
+        };
+        let local_hash_full = hash_usage_identity(local_email.as_deref());
+        let recent_local_miss = !force
+            && !self.paths.isolated_data_root
+            && agy_local_miss_at()
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|t| (now - t).num_seconds() < IDLE_COOLDOWN_SECS);
+        let local_card = if let Some(reused) =
+            can_reuse("antigravity.local", local_hash_full.as_deref())
+        {
+            Some(reused)
+        } else if recent_local_miss {
+            None
+        } else {
+            let fetched = self.fetch_antigravity_local(now).await;
+            if !self.paths.isolated_data_root
+                && let Ok(mut g) = agy_local_miss_at().lock()
+            {
+                *g = if fetched.is_none() { Some(now) } else { None };
+            }
+            fetched
+        };
+        if let Some(mut card) = local_card {
+            if let Some(norm_h) = card
+                .identity_hash
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash)
+            {
+                if let Some(vault_match) = vault_accounts.iter().find(|a| {
+                    a.identity_hash()
+                        .as_deref()
+                        .and_then(crate::paths::normalize_identity_hash)
+                        .as_deref()
+                        == Some(norm_h.as_str())
+                }) {
+                    if card.badge.is_none() && vault_match.plan.is_some() {
+                        card.badge = vault_match.plan.clone();
+                    }
+                    if card.account_hint.is_none() {
+                        card.account_hint = Some(vault_match.masked_label());
+                    }
+                    if card.subscription_active_until.is_none()
+                        && vault_match
+                            .subscription_active_until
+                            .is_some_and(|t| t > now)
+                    {
+                        card.subscription_active_until = vault_match.subscription_active_until;
+                    }
+                }
+                seen_hashes.insert(norm_h);
+            }
+            out.push(card);
+        }
+
+        if vault_accounts.is_empty() {
+            return out;
+        }
+
+        let mut to_fetch = Vec::new();
+        for acc in vault_accounts {
+            let norm_h = acc
+                .identity_hash()
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash);
+            if let Some(ref h) = norm_h
+                && !seen_hashes.insert(h.clone())
+            {
+                continue;
+            }
+            if let Some(reused) = can_reuse(&acc.account_id, acc.identity_hash().as_deref()) {
+                out.push(reused);
+            } else {
+                to_fetch.push(acc.clone());
+            }
+        }
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, acc) in to_fetch.into_iter().enumerate() {
+            let sem_c = sem.clone();
+            let paths_c = self.paths.clone();
+            set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let card = fetch_single_imported_antigravity(&paths_c, &acc, now).await;
+                (idx, card)
+            });
+        }
+        let mut fetched: Vec<(usize, QuotaCard)> = Vec::new();
+        while let Some(Ok((idx, card))) = set.join_next().await {
+            fetched.push((idx, card));
+        }
+        fetched.sort_by_key(|(idx, _)| *idx);
+        for (_, card) in fetched {
+            out.push(card);
+        }
+        out
+    }
 
     async fn fetch_antigravity_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
         let exe = find_agy_executable()?;
         let mut cmd = tokio::process::Command::new(exe);
         crate::env_hygiene::configure_agy_cli_command(&mut cmd);
         let output = tokio::time::timeout(
-            Duration::from_secs(25),
+            Duration::from_secs(20),
             cmd
-                .args(["-p", "/usage", "--output-format", "json", "--print-timeout", "18s"])
+                .args(["usage", "--json"])
                 .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
                 .stdin(std::process::Stdio::null())
                 .kill_on_drop(true)
@@ -1206,7 +1400,56 @@ impl QuotaEngine {
         })
     }
 
-    // ─────────────────────────── GROK (HTTP + Refresh + CLI fallback) ───────────────────────────
+    // ─────────────────────────── GROK (LOCAL + VAULT) ───────────────────────────
+
+    async fn fetch_grok_accounts(
+        &self,
+        vault_accounts: &[accounts::ImportedProviderAccount],
+        now: DateTime<Utc>,
+    ) -> Vec<QuotaCard> {
+        let mut out = Vec::new();
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+        if let Some(card) = self.fetch_grok(now).await {
+            if let Some(h) = card
+                .identity_hash
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash)
+            {
+                seen_hashes.insert(h);
+            }
+            out.push(card);
+        }
+        if vault_accounts.is_empty() {
+            return out;
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, acc) in vault_accounts.iter().cloned().enumerate() {
+            if let Some(h) = acc
+                .identity_hash()
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash)
+                && !seen_hashes.insert(h)
+            {
+                continue;
+            }
+            let sem_c = sem.clone();
+            let client_c = self.client.clone();
+            let paths_c = self.paths.clone();
+            set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let card = fetch_single_imported_grok(&client_c, &paths_c, &acc, now).await;
+                (idx, card)
+            });
+        }
+        let mut fetched = Vec::new();
+        while let Some(Ok((idx, card))) = set.join_next().await {
+            fetched.push((idx, card));
+        }
+        fetched.sort_by_key(|(idx, _)| *idx);
+        out.extend(fetched.into_iter().map(|(_, c)| c));
+        out
+    }
 
     async fn fetch_grok(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
         let auth_path = self.paths.grok_dir.join("auth.json");
@@ -1288,96 +1531,112 @@ impl QuotaEngine {
         None
     }
 
-    // ─────────────────────────── COPILOT LOCAL ───────────────────────────
+    // ─────────────────────────── COPILOT (LOCAL + VAULT) ───────────────────────────
+
+    async fn fetch_copilot_accounts(
+        &self,
+        vault_accounts: &[accounts::ImportedProviderAccount],
+        now: DateTime<Utc>,
+    ) -> Vec<QuotaCard> {
+        let mut out = Vec::new();
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+        if let Some(card) = self.fetch_copilot_local(now).await {
+            if let Some(h) = card
+                .identity_hash
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash)
+            {
+                seen_hashes.insert(h);
+            }
+            out.push(card);
+        }
+        if vault_accounts.is_empty() {
+            return out;
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, acc) in vault_accounts.iter().cloned().enumerate() {
+            if let Some(h) = acc
+                .identity_hash()
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash)
+                && !seen_hashes.insert(h)
+            {
+                continue;
+            }
+            let sem_c = sem.clone();
+            let client_c = self.client.clone();
+            set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let card = fetch_single_imported_copilot(&client_c, &acc, now).await;
+                (idx, card)
+            });
+        }
+        let mut fetched = Vec::new();
+        while let Some(Ok((idx, card))) = set.join_next().await {
+            fetched.push((idx, card));
+        }
+        fetched.sort_by_key(|(idx, _)| *idx);
+        out.extend(fetched.into_iter().map(|(_, c)| c));
+        out
+    }
 
     async fn fetch_copilot_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
         let token = read_copilot_oauth_token()?;
-        let resp = self
-            .client
-            .get("https://api.github.com/copilot_internal/user")
-            .header("Authorization", format!("token {token}"))
-            .header("Accept", "application/json")
-            .header("Editor-Version", "vscode/1.99.0")
-            .header("User-Agent", "GithubCopilot/1.250.0")
-            .send()
+        fetch_copilot_with_token(&self.client, "copilot.local", &token, None, None, "api", true, now)
             .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
-        let plan = body
-            .get("copilot_plan")
-            .or_else(|| body.get("access_type_sku"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let reset = parse_ts(
-            body.get("quota_reset_date_utc")
-                .or_else(|| body.get("quota_reset_date")),
-        );
-        let mut windows = Vec::new();
-        if let Some(snaps) = body.get("quota_snapshots").and_then(|v| v.as_object()) {
-            for (k, lbl) in [
-                ("premium_interactions", "Premium"),
-                ("chat", "Chat"),
-                ("completions", "Completions"),
-            ] {
-                if let Some(q) = snaps.get(k) {
-                    let unlimited = q.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let rem = q
-                        .get("percent_remaining")
-                        .or_else(|| q.get("remainingPercent"))
-                        .and_then(|v| v.as_f64());
-                    windows.push(QuotaWindow {
-                        label: lbl.into(),
-                        used_percent: if unlimited {
-                            None
-                        } else {
-                            rem.map(|r| (100.0 - r).clamp(0.0, 100.0))
-                        },
-                        resets_at: reset,
-                        duration_seconds: 30 * 86_400,
-                        unlimited,
-                        previous_reset: None,
-                        pace_hint: None,
-                        pace: None,
-                        token_estimate: None,
-                    });
-                }
-            }
-        }
-        if windows.is_empty() {
-            return None;
-        }
-        let login = body.get("login").and_then(|v| v.as_str()).map(String::from);
-        Some(QuotaCard {
-            key: "copilot.local".into(),
-            provider: "copilot".into(),
-            label: "Copilot".into(),
-            badge: plan,
-            accent: "#a78bfa".into(),
-            active: true,
-            account_hint: login.clone(),
-            selector: login.clone(),
-            identity_hash: hash_usage_identity(login.as_deref()),
-            source: "api".into(),
-            windows,
-            balance_text: None,
-            credits_balance: None,
-            subscription_active_until: None,
-            benefits: Default::default(),
-            reset_cards: None,
-            account_today_tokens: None,
-            account_today_date: None,
-            account_today_source: None,
-            account_lifetime_tokens: None,
-            captured_at: Some(now),
-            attempted_at: Some(now),
-            error: None,
-        })
+            .ok()
     }
 
-    // ─────────────────────────── CURSOR LOCAL ───────────────────────────
+    // ─────────────────────────── CURSOR (LOCAL + VAULT) ───────────────────────────
+
+    async fn fetch_cursor_accounts(
+        &self,
+        vault_accounts: &[accounts::ImportedProviderAccount],
+        now: DateTime<Utc>,
+    ) -> Vec<QuotaCard> {
+        let mut out = Vec::new();
+        let mut seen_hashes: HashSet<String> = HashSet::new();
+        if let Some(card) = self.fetch_cursor_local(now).await {
+            if let Some(h) = card
+                .identity_hash
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash)
+            {
+                seen_hashes.insert(h);
+            }
+            out.push(card);
+        }
+        if vault_accounts.is_empty() {
+            return out;
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, acc) in vault_accounts.iter().cloned().enumerate() {
+            if let Some(h) = acc
+                .identity_hash()
+                .as_deref()
+                .and_then(crate::paths::normalize_identity_hash)
+                && !seen_hashes.insert(h)
+            {
+                continue;
+            }
+            let sem_c = sem.clone();
+            let client_c = self.client.clone();
+            set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let card = fetch_single_imported_cursor(&client_c, &acc, now).await;
+                (idx, card)
+            });
+        }
+        let mut fetched = Vec::new();
+        while let Some(Ok((idx, card))) = set.join_next().await {
+            fetched.push((idx, card));
+        }
+        fetched.sort_by_key(|(idx, _)| *idx);
+        out.extend(fetched.into_iter().map(|(_, c)| c));
+        out
+    }
 
     async fn fetch_cursor_local(&self, now: DateTime<Utc>) -> Option<QuotaCard> {
         let auth_p = user_home().join(".cursor").join("auth.json");
@@ -1385,70 +1644,58 @@ impl QuotaEngine {
         let val: Value = serde_json::from_str(&raw).ok()?;
         let token = find_string_recursive(&val, &["accessToken", "access_token", "token"])?;
         let email = find_string_recursive(&val, &["email"]);
-        let resp = self
-            .client
-            .get("https://cursor.com/api/usage-summary")
-            .header("Authorization", format!("Bearer {token}"))
-            .header("Accept", "application/json")
-            .send()
+        fetch_cursor_with_token(&self.client, "cursor.local", &token, email.as_deref(), None, "api", true, now)
             .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
+            .ok()
+    }
+
+    /// Directly verify one or more accounts from `provider-accounts.v1.dpapi` against their native
+    /// provider endpoints (zero Cockpit CLI dependency) and record `verified_at` & refreshed plan.
+    pub async fn verify_imported_accounts(
+        &self,
+        accounts_list: &[accounts::ImportedProviderAccount],
+    ) -> Vec<(String, QuotaCard)> {
+        let now = Utc::now();
+        let sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, acc) in accounts_list.iter().cloned().enumerate() {
+            let sem_c = sem.clone();
+            let client_c = self.client.clone();
+            let paths_c = self.paths.clone();
+            set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let card = match acc.provider.as_str() {
+                    "antigravity" => fetch_single_imported_antigravity(&paths_c, &acc, now).await,
+                    "copilot" => fetch_single_imported_copilot(&client_c, &acc, now).await,
+                    "grok" => fetch_single_imported_grok(&client_c, &paths_c, &acc, now).await,
+                    "cursor" => fetch_single_imported_cursor(&client_c, &acc, now).await,
+                    _ => error_vault_card(&acc, "unsupported_provider", now),
+                };
+                if card.error.is_none() && !card.windows.is_empty() {
+                    let paths_mark = paths_c.clone();
+                    let aid = acc.account_id.clone();
+                    let badge = card.badge.clone();
+                    let sub_u = card.subscription_active_until;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        accounts::mark_provider_account_verified(
+                            &paths_mark,
+                            &aid,
+                            badge.as_deref(),
+                            sub_u,
+                            now,
+                        );
+                    })
+                    .await;
+                }
+                (idx, acc.account_id, card)
+            });
         }
-        let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
-        let used_pct = body
-            .get("individualUsage")
-            .and_then(|u| u.get("plan"))
-            .and_then(|p| p.get("totalPercentUsed"))
-            .or_else(|| body.get("plan").and_then(|p| p.get("usedPercent")))
-            .and_then(|v| v.as_f64())
-            .map(|x| x.clamp(0.0, 100.0));
-        let reset = parse_ts(
-            body.get("billingCycleEnd")
-                .or_else(|| body.get("plan").and_then(|p| p.get("resetDate"))),
-        );
-        let plan = body
-            .get("membershipType")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        Some(QuotaCard {
-            key: "cursor.local".into(),
-            provider: "cursor".into(),
-            label: "Cursor".into(),
-            badge: plan,
-            accent: "#5eead4".into(),
-            active: true,
-            account_hint: email.as_deref().map(mask_email),
-            selector: email
-                .as_deref()
-                .map(|e| format!("cursor.{}", &sha256_hex(e.to_ascii_lowercase().as_bytes())[..10])),
-            identity_hash: hash_usage_identity(email.as_deref()),
-            source: "api".into(),
-            windows: vec![QuotaWindow {
-                label: "Plan".into(),
-                used_percent: used_pct,
-                resets_at: reset,
-                duration_seconds: 30 * 86_400,
-                unlimited: false,
-                previous_reset: None,
-                pace_hint: None,
-                pace: None,
-                token_estimate: None,
-            }],
-            balance_text: None,
-            credits_balance: None,
-            subscription_active_until: subscription_until(&body),
-            benefits: QuotaBenefits::from_usage(&body),
-            reset_cards: None,
-            account_today_tokens: None,
-            account_today_date: None,
-            account_today_source: None,
-            account_lifetime_tokens: None,
-            captured_at: Some(now),
-            attempted_at: Some(now),
-            error: None,
-        })
+        let mut results = Vec::new();
+        while let Some(Ok((idx, aid, card))) = set.join_next().await {
+            results.push((idx, aid, card));
+        }
+        results.sort_by_key(|(idx, _, _)| *idx);
+        results.into_iter().map(|(_, aid, card)| (aid, card)).collect()
     }
 
     // ─────────────────────────── OPENCODE ───────────────────────────
@@ -3271,14 +3518,604 @@ fn build_cockpit_cache_card(
     }
 }
 
+fn vault_managed_providers(paths: &AppPaths) -> HashSet<String> {
+    accounts::read_imported_provider_accounts(paths)
+        .map(|m| m.values().map(|a| a.provider.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn provider_accent(provider: &str) -> &'static str {
+    match provider {
+        "antigravity" => "#739df5",
+        "copilot" => "#a78bfa",
+        "grok" => "#94c5ff",
+        "cursor" => "#5eead4",
+        _ => "#739df5",
+    }
+}
+
+fn error_vault_card(
+    acc: &accounts::ImportedProviderAccount,
+    err: &str,
+    now: DateTime<Utc>,
+) -> QuotaCard {
+    QuotaCard {
+        key: acc.account_id.clone(),
+        provider: acc.provider.clone(),
+        label: acc.masked_label(),
+        badge: acc.plan.clone(),
+        accent: provider_accent(&acc.provider).into(),
+        active: false,
+        account_hint: Some(acc.masked_label()),
+        selector: Some(acc.account_id.clone()),
+        identity_hash: acc.identity_hash(),
+        source: if acc.provider == "antigravity" {
+            "agy-vault".into()
+        } else {
+            "vault".into()
+        },
+        windows: Vec::new(),
+        balance_text: None,
+        credits_balance: None,
+        subscription_active_until: acc.subscription_active_until,
+        benefits: Default::default(),
+        reset_cards: None,
+        account_today_tokens: None,
+        account_today_date: None,
+        account_today_source: None,
+        account_lifetime_tokens: None,
+        captured_at: None,
+        attempted_at: Some(now),
+        error: Some(err.to_string()),
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_agy_isolated_token_files(
+    root: &Path,
+    acc: &accounts::ImportedProviderAccount,
+) -> std::io::Result<PathBuf> {
+    let cli_dir = root.join(".gemini").join("antigravity-cli");
+    fs::create_dir_all(&cli_dir)?;
+    let is_unified = acc
+        .oauth_client_key
+        .as_deref()
+        .is_some_and(|k| k.eq_ignore_ascii_case("antigravity_unified") || k.eq_ignore_ascii_case("unified"));
+    let exp_iso = acc
+        .expires_at
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_default();
+    let mut tok_obj = serde_json::json!({
+        "token": {
+            "access_token": acc.access_token,
+            "token_type": acc.token_type.as_deref().unwrap_or("Bearer"),
+            "refresh_token": acc.refresh_token,
+            "expiry": exp_iso,
+            "expires_in": 3599,
+        },
+        "auth_method": "consumer",
+        "id_token_email": acc.email.as_deref().unwrap_or(""),
+    });
+    let token_path = if is_unified {
+        if let Some(map) = tok_obj.as_object_mut() {
+            map.insert("unified".into(), Value::Bool(true));
+        }
+        fs::write(cli_dir.join("antigravity-oauth-token-unified-session"), "1")?;
+        cli_dir.join("antigravity-oauth-token-unified")
+    } else {
+        cli_dir.join("antigravity-oauth-token")
+    };
+    let bytes = serde_json::to_vec(&tok_obj).map_err(std::io::Error::other)?;
+    fs::write(&token_path, bytes)?;
+    Ok(token_path)
+}
+
+async fn fetch_single_imported_antigravity(
+    paths: &AppPaths,
+    acc: &accounts::ImportedProviderAccount,
+    now: DateTime<Utc>,
+) -> QuotaCard {
+    let Some(exe) = find_agy_executable() else {
+        return error_vault_card(acc, "agy_cli_unavailable", now);
+    };
+    let tmp_dir = std::env::temp_dir()
+        .join(format!("ztb-agy-quota-{}", uuid::Uuid::new_v4().simple()));
+    let _guard = TempDirGuard(tmp_dir.clone());
+    let Ok(token_path) = build_agy_isolated_token_files(&tmp_dir, acc) else {
+        return error_vault_card(acc, "token_stage_failed", now);
+    };
+
+    let mut cmd = tokio::process::Command::new(exe);
+    crate::env_hygiene::configure_agy_cli_command(&mut cmd);
+    for (k, _) in std::env::vars() {
+        let ku = k.to_ascii_uppercase();
+        if ku.starts_with("GEMINI_") {
+            cmd.env_remove(&k);
+        }
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(20),
+        cmd.args(["usage", "--json"])
+            .current_dir(&tmp_dir)
+            .env("USERPROFILE", &tmp_dir)
+            .env("HOME", &tmp_dir)
+            .env("APPDATA", tmp_dir.join("AppData").join("Roaming"))
+            .env("LOCALAPPDATA", tmp_dir.join("AppData").join("Local"))
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(0x0800_0000)
+            .output(),
+    )
+    .await;
+
+    // Persist any access/refresh token rotated by `agy.exe` back into our own DPAPI vault.
+    if let Ok(raw_after) = fs::read_to_string(&token_path)
+        && let Ok(val_after) = serde_json::from_str::<Value>(&raw_after)
+    {
+        let inner = val_after.get("token").unwrap_or(&val_after);
+        let next_at = inner
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let next_rt = inner
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let next_exp = parse_ts(inner.get("expiry"));
+        if let Some(nat) = next_at
+            && (nat != acc.access_token || next_rt.is_some_and(|r| r != acc.refresh_token))
+        {
+            let paths_c = paths.clone();
+            let aid = acc.account_id.clone();
+            let prev_at = acc.access_token.clone();
+            let prev_rt = acc.refresh_token.clone();
+            let nat_s = nat.to_string();
+            let nrt_s = next_rt.map(String::from);
+            let _ = tokio::task::spawn_blocking(move || {
+                accounts::save_provider_token_rotation(
+                    &paths_c,
+                    &aid,
+                    &prev_at,
+                    &prev_rt,
+                    &nat_s,
+                    nrt_s.as_deref(),
+                    next_exp,
+                );
+            })
+            .await;
+        }
+    }
+
+    let Ok(Ok(out)) = output else {
+        return error_vault_card(acc, "timeout", now);
+    };
+    if !out.status.success() {
+        let stderr_l = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+        let err_tag = if stderr_l.contains("sign in") || stderr_l.contains("not logged") {
+            "auth_required"
+        } else if stderr_l.contains("eligibility") {
+            "ineligible"
+        } else {
+            "unavailable"
+        };
+        return error_vault_card(acc, err_tag, now);
+    }
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let val_opt: Option<Value> = serde_json::from_str(&stdout_str).ok().or_else(|| {
+        let start = stdout_str.find('{')?;
+        let end = stdout_str.rfind('}')?;
+        serde_json::from_str(&stdout_str[start..=end]).ok()
+    });
+    let windows = match &val_opt {
+        Some(v) => parse_agy_usage_windows_at(v, now),
+        None => parse_agy_usage_text_fallback(&stdout_str),
+    };
+    if windows.is_empty() {
+        return error_vault_card(acc, "unavailable", now);
+    }
+    let badge = acc.plan.clone().or_else(|| {
+        val_opt.as_ref().and_then(|v| {
+            find_string_recursive(v, &["tier", "plan", "planName", "subscription_tier"])
+        })
+    });
+    QuotaCard {
+        key: acc.account_id.clone(),
+        provider: "antigravity".into(),
+        label: acc.masked_label(),
+        badge,
+        accent: "#739df5".into(),
+        active: false,
+        account_hint: Some(acc.masked_label()),
+        selector: Some(acc.account_id.clone()),
+        identity_hash: acc.identity_hash(),
+        source: "agy-vault".into(),
+        windows,
+        balance_text: None,
+        credits_balance: None,
+        subscription_active_until: acc.subscription_active_until.or_else(|| {
+            val_opt.as_ref().and_then(|v| {
+                subscription_until(v)
+                    .or_else(|| v.pointer("/command/data").and_then(subscription_until))
+            })
+        }),
+        benefits: val_opt
+            .as_ref()
+            .map(|v| QuotaBenefits::from_usage(v.pointer("/command/data").unwrap_or(v)))
+            .unwrap_or_default(),
+        reset_cards: None,
+        account_today_tokens: None,
+        account_today_date: None,
+        account_today_source: None,
+        account_lifetime_tokens: None,
+        captured_at: Some(now),
+        attempted_at: Some(now),
+        error: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_copilot_with_token(
+    client: &Client,
+    card_key: &str,
+    token: &str,
+    fallback_login: Option<&str>,
+    fallback_plan: Option<&str>,
+    source: &str,
+    active: bool,
+    now: DateTime<Utc>,
+) -> Result<QuotaCard, String> {
+    let resp = client
+        .get("https://api.github.com/copilot_internal/user")
+        .header("Authorization", format!("token {token}"))
+        .header("Accept", "application/json")
+        .header("Editor-Version", "vscode/1.99.0")
+        .header("User-Agent", "GithubCopilot/1.250.0")
+        .send()
+        .await
+        .map_err(|_| "network_error".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES)
+        .await
+        .ok_or_else(|| "invalid_response".to_string())?;
+    let plan = body
+        .get("copilot_plan")
+        .or_else(|| body.get("access_type_sku"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| fallback_plan.map(String::from));
+    let reset = parse_ts(
+        body.get("quota_reset_date_utc")
+            .or_else(|| body.get("quota_reset_date"))
+            .or_else(|| body.get("limited_user_reset_date")),
+    );
+    let mut windows = Vec::new();
+    if let Some(snaps) = body.get("quota_snapshots").and_then(|v| v.as_object()) {
+        for (k, lbl) in [
+            ("premium_interactions", "Premium"),
+            ("chat", "Chat"),
+            ("completions", "Completions"),
+        ] {
+            if let Some(q) = snaps.get(k) {
+                let unlimited = q.get("unlimited").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !unlimited && q.get("entitlement").and_then(|v| v.as_f64()) == Some(0.0) {
+                    continue;
+                }
+                let rem = q
+                    .get("percent_remaining")
+                    .or_else(|| q.get("remainingPercent"))
+                    .and_then(|v| v.as_f64());
+                windows.push(QuotaWindow {
+                    label: lbl.into(),
+                    used_percent: if unlimited {
+                        None
+                    } else {
+                        rem.map(|r| (100.0 - r).clamp(0.0, 100.0))
+                    },
+                    resets_at: reset,
+                    duration_seconds: 30 * 86_400,
+                    unlimited,
+                    previous_reset: None,
+                    pace_hint: None,
+                    pace: None,
+                    token_estimate: None,
+                });
+            }
+        }
+    }
+    if windows.is_empty() {
+        return Err("unavailable".into());
+    }
+    let login = body
+        .get("login")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| fallback_login.map(String::from));
+    Ok(QuotaCard {
+        key: card_key.into(),
+        provider: "copilot".into(),
+        label: login.clone().unwrap_or_else(|| "Copilot".into()),
+        badge: plan,
+        accent: "#a78bfa".into(),
+        active,
+        account_hint: login.clone(),
+        selector: Some(card_key.into()),
+        identity_hash: hash_usage_identity(login.as_deref()),
+        source: source.into(),
+        windows,
+        balance_text: None,
+        credits_balance: None,
+        subscription_active_until: None,
+        benefits: Default::default(),
+        reset_cards: None,
+        account_today_tokens: None,
+        account_today_date: None,
+        account_today_source: None,
+        account_lifetime_tokens: None,
+        captured_at: Some(now),
+        attempted_at: Some(now),
+        error: None,
+    })
+}
+
+async fn fetch_single_imported_copilot(
+    client: &Client,
+    acc: &accounts::ImportedProviderAccount,
+    now: DateTime<Utc>,
+) -> QuotaCard {
+    match fetch_copilot_with_token(
+        client,
+        &acc.account_id,
+        &acc.access_token,
+        acc.login.as_deref().or(acc.email.as_deref()),
+        acc.plan.as_deref(),
+        "vault",
+        false,
+        now,
+    )
+    .await
+    {
+        Ok(mut c) => {
+            if c.identity_hash.is_none() {
+                c.identity_hash = acc.identity_hash();
+            }
+            c
+        }
+        Err(e) => error_vault_card(acc, &e, now),
+    }
+}
+
+async fn fetch_single_imported_grok(
+    client: &Client,
+    paths: &AppPaths,
+    acc: &accounts::ImportedProviderAccount,
+    now: DateTime<Utc>,
+) -> QuotaCard {
+    let mut token = acc.access_token.clone();
+    let send_billing = |bearer: &str| {
+        client
+            .get("https://cli-chat-proxy.grok.com/v1/billing?format=credits")
+            .header("Authorization", format!("Bearer {bearer}"))
+            .header("Accept", "application/json")
+            .header("x-xai-token-auth", "xai-grok-cli")
+            .send()
+    };
+    let mut resp_res = send_billing(&token).await;
+    if let Ok(r) = &resp_res
+        && r.status().as_u16() == 401
+        && !acc.refresh_token.is_empty()
+        && !paths.isolated_data_root
+        && !oauth_refresh_disabled()
+    {
+        let endpoint = acc
+            .token_endpoint
+            .as_deref()
+            .filter(|s| s.starts_with("https://"))
+            .unwrap_or("https://auth.x.ai/oauth2/token");
+        let mut form: Vec<(&str, &str)> = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", acc.refresh_token.as_str()),
+        ];
+        if let Some(cid) = acc.client_id.as_deref().filter(|s| !s.is_empty()) {
+            form.push(("client_id", cid));
+        }
+        if let Ok(rr) = client
+            .post(endpoint)
+            .header("Accept", "application/json")
+            .form(&form)
+            .send()
+            .await
+            && rr.status().is_success()
+            && let Some(body) = read_json_bounded(rr, MAX_PROVIDER_JSON_BYTES).await
+            && let Some(new_at) = body
+                .get("access_token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let new_rt = body
+                .get("refresh_token")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let new_exp = body
+                .get("expires_in")
+                .and_then(|v| v.as_i64())
+                .filter(|&s| s > 0)
+                .map(|s| now + chrono::Duration::seconds(s));
+            let paths_c = paths.clone();
+            let aid = acc.account_id.clone();
+            let prev_at = acc.access_token.clone();
+            let prev_rt = acc.refresh_token.clone();
+            let nat_s = new_at.to_string();
+            let nrt_s = new_rt.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                accounts::save_provider_token_rotation(
+                    &paths_c,
+                    &aid,
+                    &prev_at,
+                    &prev_rt,
+                    &nat_s,
+                    nrt_s.as_deref(),
+                    new_exp,
+                );
+            })
+            .await;
+            token = new_at.to_string();
+            resp_res = send_billing(&token).await;
+        }
+    }
+    match resp_res {
+        Ok(resp) if resp.status().is_success() => {
+            if let Some(body) = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await
+                && let Some(mut card) = parse_grok_billing_card(
+                    &body,
+                    acc.email.clone(),
+                    acc.plan.clone(),
+                    now,
+                )
+            {
+                card.key = acc.account_id.clone();
+                card.label = acc.masked_label();
+                card.active = false;
+                card.account_hint = Some(acc.masked_label());
+                card.selector = Some(acc.account_id.clone());
+                card.identity_hash = acc.identity_hash();
+                card.source = "vault".into();
+                if card.subscription_active_until.is_none() {
+                    card.subscription_active_until = acc.subscription_active_until;
+                }
+                return card;
+            }
+            error_vault_card(acc, "unavailable", now)
+        }
+        Ok(resp) => error_vault_card(acc, &format!("HTTP {}", resp.status().as_u16()), now),
+        Err(_) => error_vault_card(acc, "network_error", now),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_cursor_with_token(
+    client: &Client,
+    card_key: &str,
+    token: &str,
+    email: Option<&str>,
+    fallback_plan: Option<&str>,
+    source: &str,
+    active: bool,
+    now: DateTime<Utc>,
+) -> Result<QuotaCard, String> {
+    let resp = client
+        .get("https://cursor.com/api/usage-summary")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|_| "network_error".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES)
+        .await
+        .ok_or_else(|| "invalid_response".to_string())?;
+    let used_pct = body
+        .get("individualUsage")
+        .and_then(|u| u.get("plan"))
+        .and_then(|p| p.get("totalPercentUsed"))
+        .or_else(|| body.get("plan").and_then(|p| p.get("usedPercent")))
+        .and_then(|v| v.as_f64())
+        .map(|x| x.clamp(0.0, 100.0));
+    let reset = parse_ts(
+        body.get("billingCycleEnd")
+            .or_else(|| body.get("plan").and_then(|p| p.get("resetDate"))),
+    );
+    let plan = body
+        .get("membershipType")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| fallback_plan.map(String::from));
+    let hint = email.map(mask_email);
+    Ok(QuotaCard {
+        key: card_key.into(),
+        provider: "cursor".into(),
+        label: hint.clone().unwrap_or_else(|| "Cursor".into()),
+        badge: plan,
+        accent: "#5eead4".into(),
+        active,
+        account_hint: hint,
+        selector: Some(card_key.into()),
+        identity_hash: hash_usage_identity(email),
+        source: source.into(),
+        windows: vec![QuotaWindow {
+            label: "Plan".into(),
+            used_percent: used_pct,
+            resets_at: reset,
+            duration_seconds: 30 * 86_400,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        }],
+        balance_text: None,
+        credits_balance: None,
+        subscription_active_until: subscription_until(&body),
+        benefits: QuotaBenefits::from_usage(&body),
+        reset_cards: None,
+        account_today_tokens: None,
+        account_today_date: None,
+        account_today_source: None,
+        account_lifetime_tokens: None,
+        captured_at: Some(now),
+        attempted_at: Some(now),
+        error: None,
+    })
+}
+
+async fn fetch_single_imported_cursor(
+    client: &Client,
+    acc: &accounts::ImportedProviderAccount,
+    now: DateTime<Utc>,
+) -> QuotaCard {
+    match fetch_cursor_with_token(
+        client,
+        &acc.account_id,
+        &acc.access_token,
+        acc.email.as_deref(),
+        acc.plan.as_deref(),
+        "vault",
+        false,
+        now,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => error_vault_card(acc, &e, now),
+    }
+}
+
 fn merge_cockpit_cards(
     cards: &mut Vec<QuotaCard>,
     saved: Option<&accounts::CockpitSavedAccounts>,
+    vault_providers: &HashSet<String>,
     now: DateTime<Utc>,
 ) {
     let Some(saved) = saved else { return };
-    // `cockpit-accounts.json` is authoritative for `source == "cockpit-cache"` cards; strip any
-    // previously persisted `cockpit-cache` entries loaded from `quota-cache.json` before merging.
+    // `cockpit-accounts.json` is authoritative only for legacy fallback when a provider has not
+    // yet been imported into ZGSTokenBar's own `provider-accounts.v1.dpapi` vault.
     cards.retain(|c| c.source != "cockpit-cache");
 
     for group in &saved.platforms {
@@ -3289,6 +4126,9 @@ fn merge_cockpit_cards(
             "cursor" => ("cursor", "#5eead4"),
             _ => continue,
         };
+        if vault_providers.contains(provider) {
+            continue;
+        }
         for acc in &group.accounts {
             let key = format!("cockpit:{provider}:{}", acc.id);
             let acc_norm_id = acc
@@ -3809,6 +4649,7 @@ fn parse_grok_billing_card(
     let resets_at = parse_ts(
         period
             .and_then(|p| p.get("end").or_else(|| p.get("periodEnd")))
+            .or_else(|| cfg.get("billingPeriodEnd"))
             .or_else(|| root.get("billingPeriodEnd"))
             .or_else(|| root.get("periodEnd"))
             .or_else(|| root.get("resetsAt")),
@@ -4409,7 +5250,7 @@ mod tests {
             }],
         };
         let mut cards = Vec::new();
-        merge_cockpit_cards(&mut cards, Some(&saved), now);
+        merge_cockpit_cards(&mut cards, Some(&saved), &HashSet::new(), now);
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].subscription_active_until,Some(now+ChronoDuration::days(16)));
         let (p, s) = cards[0].select_primary_and_secondary("7d", "Gemini Models");
@@ -4470,7 +5311,7 @@ mod tests {
             ],
         };
         let mut cards = Vec::new();
-        merge_cockpit_cards(&mut cards, Some(&saved), now);
+        merge_cockpit_cards(&mut cards, Some(&saved), &HashSet::new(), now);
         enrich_cards_with_map(&mut cards, &Map::new(), None, None, now);
 
         let agy = cards.iter().find(|c| c.provider == "antigravity").unwrap();
@@ -4963,7 +5804,7 @@ mod tests {
             ],
         };
 
-        merge_cockpit_cards(&mut cards, Some(&saved), now);
+        merge_cockpit_cards(&mut cards, Some(&saved), &HashSet::new(), now);
 
         // Exactly 3 cards: `antigravity.local` (merged with u1), `u2` (40h old -> valid!), `u3` (10d old -> stale).
         assert_eq!(cards.len(), 3);
@@ -4985,5 +5826,81 @@ mod tests {
         let u3 = cards.iter().find(|c| c.key == "cockpit:antigravity:u3").unwrap();
         assert!(u3.windows.is_empty());
         assert_eq!(u3.error.as_deref(), Some("stale"), ">7d snapshot reports 'stale', never 'available'");
+
+        // When a provider is managed directly by ZGSTokenBar's own vault (`vault_providers`),
+        // `merge_cockpit_cards` must NOT inject legacy `cockpit-cache` entries for that provider.
+        let mut vault_cards = Vec::new();
+        let mut vault_provs = HashSet::new();
+        vault_provs.insert("antigravity".to_string());
+        merge_cockpit_cards(&mut vault_cards, Some(&saved), &vault_provs, now);
+        assert!(vault_cards.is_empty(), "vault-managed provider must skip legacy cockpit-cache injection");
+    }
+
+    #[test]
+    fn agy_isolated_token_files_handle_unified_and_enterprise_and_cleanup_temp_dir() {
+        let now = Utc::now();
+        let mk_acc = |oauth_key: Option<&str>| accounts::ImportedProviderAccount {
+            account_id: "antigravity.0123456789".into(),
+            provider: "antigravity".into(),
+            label: "a***@e***.test".into(),
+            email: Some("alice@example.test".into()),
+            login: None,
+            plan: Some("ULTRA".into()),
+            access_token: "ya29.test-access".into(),
+            refresh_token: "1//test-refresh".into(),
+            token_type: Some("Bearer".into()),
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            oauth_client_key: oauth_key.map(String::from),
+            token_endpoint: None,
+            client_id: None,
+            subscription_active_until: None,
+            import_source: "cockpit".into(),
+            imported_at: Some(now),
+            verified_at: None,
+            updated_at: Some(now),
+        };
+
+        let unified_dir = std::env::temp_dir().join(format!(
+            "zgs-agy-tok-u-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            let guard = TempDirGuard(unified_dir.clone());
+            let tok_path = build_agy_isolated_token_files(&guard.0, &mk_acc(Some("antigravity_unified"))).unwrap();
+            assert_eq!(
+                tok_path.file_name().and_then(|n| n.to_str()),
+                Some("antigravity-oauth-token-unified")
+            );
+            assert!(
+                guard.0.join(".gemini/antigravity-cli/antigravity-oauth-token-unified-session").is_file(),
+                "unified account must write unified session flag file"
+            );
+            let parsed: Value = serde_json::from_str(&fs::read_to_string(&tok_path).unwrap()).unwrap();
+            assert_eq!(parsed.get("unified").and_then(|v| v.as_bool()), Some(true));
+            assert_eq!(parsed.get("id_token_email").and_then(|v| v.as_str()), Some("alice@example.test"));
+            assert_eq!(parsed.pointer("/token/access_token").and_then(|v| v.as_str()), Some("ya29.test-access"));
+        }
+        assert!(!unified_dir.exists(), "TempDirGuard must clean up isolated dir on drop");
+
+        let ent_dir = std::env::temp_dir().join(format!(
+            "zgs-agy-tok-e-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            let guard = TempDirGuard(ent_dir.clone());
+            let tok_path = build_agy_isolated_token_files(&guard.0, &mk_acc(Some("antigravity_enterprise"))).unwrap();
+            assert_eq!(
+                tok_path.file_name().and_then(|n| n.to_str()),
+                Some("antigravity-oauth-token")
+            );
+            assert!(
+                !guard.0.join(".gemini/antigravity-cli/antigravity-oauth-token-unified-session").exists(),
+                "enterprise/legacy account must NOT write unified session flag file"
+            );
+            let parsed: Value = serde_json::from_str(&fs::read_to_string(&tok_path).unwrap()).unwrap();
+            assert!(parsed.get("unified").is_none());
+            assert_eq!(parsed.pointer("/token/refresh_token").and_then(|v| v.as_str()), Some("1//test-refresh"));
+        }
+        assert!(!ent_dir.exists(), "TempDirGuard must clean up enterprise temp dir on drop");
     }
 }

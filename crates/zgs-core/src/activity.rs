@@ -132,7 +132,7 @@ impl UsageActivitySnapshot {
                             .is_some_and(|h| active_ids.contains(&h));
                     }
                 }
-                card.source != "cockpit-cache"
+                !matches!(card.source.as_str(), "cockpit-cache" | "agy-vault" | "vault")
             }
             "codex" => {
                 let has_explicit = self
@@ -157,7 +157,7 @@ impl UsageActivitySnapshot {
                 }
             }
             "grok" => {
-                if card.source == "cockpit-cache" {
+                if matches!(card.source.as_str(), "cockpit-cache" | "vault") {
                     card.identity_hash
                         .as_deref()
                         .and_then(normalize_identity_hash)
@@ -166,7 +166,9 @@ impl UsageActivitySnapshot {
                     true
                 }
             }
-            "claude" | "copilot" | "cursor" => card.source != "cockpit-cache",
+            "claude" | "copilot" | "cursor" => {
+                !matches!(card.source.as_str(), "cockpit-cache" | "vault")
+            }
             _ => false,
         }
     }
