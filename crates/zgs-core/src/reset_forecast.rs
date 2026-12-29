@@ -32,6 +32,8 @@ pub struct ResetForecastEvent {
     pub expected_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub deadline: bool,
+    #[serde(default)]
+    pub expected_time_exact: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_text: Option<String>,
     #[serde(default)]
@@ -79,6 +81,227 @@ impl ResetForecastEvent {
         }
         signal_label(&self.signal, zh).to_string()
     }
+
+    /// Whether the notice text or ETA explicitly states a clock hour or concrete countdown
+    /// (as opposed to a day-only or fuzzy phrase like "tomorrow" / "soon").
+    pub fn has_explicit_clock_time(&self) -> bool {
+        if self.deadline {
+            return true;
+        }
+        if self
+            .eta_text
+            .as_deref()
+            .is_some_and(|s| text_has_explicit_clock_time(s, true))
+        {
+            return true;
+        }
+        text_has_explicit_clock_time(&self.original_text, false)
+    }
+
+    /// True when `expected_at` reflects an explicit clock/countdown time rather than a coarse placeholder.
+    pub fn is_expected_time_exact(&self) -> bool {
+        self.expected_at.is_some() && (self.expected_time_exact || self.has_explicit_clock_time())
+    }
+}
+
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn parse_clock_before(bytes: &[u8], mut end: usize, allow_24h: bool) -> bool {
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end == 0 || !bytes[end - 1].is_ascii_digit() {
+        return false;
+    }
+    let num_end = end;
+    let mut i = end;
+    while i > 0 && bytes[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    // Check optional `HH:MM` format
+    if i >= 2 && bytes[i - 1] == b':' && bytes[i - 2].is_ascii_digit() {
+        let min_len = num_end - i;
+        if min_len != 2 {
+            return false;
+        }
+        let Ok(min) = std::str::from_utf8(&bytes[i..num_end])
+            .unwrap_or("")
+            .parse::<u8>()
+        else {
+            return false;
+        };
+        if min > 59 {
+            return false;
+        }
+        let hr_end = i - 1;
+        let mut hr_start = hr_end;
+        while hr_start > 0 && bytes[hr_start - 1].is_ascii_digit() {
+            hr_start -= 1;
+        }
+        if hr_end - hr_start == 0 || hr_end - hr_start > 2 {
+            return false;
+        }
+        if hr_start > 0 && is_ascii_word_byte(bytes[hr_start - 1]) {
+            return false;
+        }
+        let Ok(hr) = std::str::from_utf8(&bytes[hr_start..hr_end])
+            .unwrap_or("")
+            .parse::<u8>()
+        else {
+            return false;
+        };
+        return if allow_24h { hr <= 23 } else { (1..=12).contains(&hr) };
+    }
+    let hr_len = num_end - i;
+    if hr_len == 0 || hr_len > 2 {
+        return false;
+    }
+    if i > 0 && is_ascii_word_byte(bytes[i - 1]) {
+        return false;
+    }
+    let Ok(hr) = std::str::from_utf8(&bytes[i..num_end])
+        .unwrap_or("")
+        .parse::<u8>()
+    else {
+        return false;
+    };
+    if allow_24h { hr <= 23 } else { (1..=12).contains(&hr) }
+}
+
+fn text_has_explicit_clock_time(raw: &str, is_eta_field: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    // 1. AM/PM clock expressions: "4pm", "8:30 pm", "10 a.m."
+    for i in 0..bytes.len() {
+        let mlen = if bytes[i..].starts_with(b"a.m.") || bytes[i..].starts_with(b"p.m.") {
+            4
+        } else if bytes[i..].starts_with(b"am") || bytes[i..].starts_with(b"pm") {
+            2
+        } else {
+            continue;
+        };
+        let after = i + mlen;
+        if after < bytes.len() && is_ascii_word_byte(bytes[after]) {
+            continue;
+        }
+        if parse_clock_before(bytes, i, false) {
+            return true;
+        }
+    }
+
+    // 2. Clock + timezone: "16:00 UTC", "8:30 PT", "20 PST"
+    const TZS: &[&[u8]] = &[
+        b"pst", b"pdt", b"pt", b"utc", b"gmt", b"est", b"edt", b"cst", b"cdt", b"jst", b"cet",
+        b"cest",
+    ];
+    for i in 0..bytes.len() {
+        if i > 0 && is_ascii_word_byte(bytes[i - 1]) {
+            continue;
+        }
+        for tz in TZS {
+            if bytes[i..].starts_with(tz) {
+                let after = i + tz.len();
+                if after < bytes.len() && is_ascii_word_byte(bytes[after]) {
+                    continue;
+                }
+                if parse_clock_before(bytes, i, true) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 3. Relative concrete countdowns: "next hour", "in 2 hours", "next 30 minutes", or etaText "2h"/"30m"
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let is_unit = |w: &str| {
+        matches!(
+            w,
+            "hour" | "hours" | "hr" | "hrs" | "minute" | "minutes" | "min" | "mins"
+        )
+    };
+    let is_small_qty = |w: &str| {
+        w.parse::<u16>().is_ok_and(|n| (1..=180).contains(&n))
+            || matches!(
+                w,
+                "a" | "an" | "one" | "two" | "three" | "four" | "five" | "six" | "half"
+            )
+    };
+    let is_compact_dur = |w: &str| {
+        let Some(pos) = w.find(|c: char| !c.is_ascii_digit()) else {
+            return false;
+        };
+        if pos == 0 {
+            return false;
+        }
+        let num_ok = w[..pos].parse::<u16>().is_ok_and(|n| (1..=180).contains(&n));
+        let suf = &w[pos..];
+        num_ok && matches!(suf, "h" | "hr" | "hrs" | "hour" | "hours" | "m" | "min" | "mins" | "minute" | "minutes")
+    };
+    for idx in 0..words.len() {
+        if words[idx] == "next" && words.get(idx + 1).is_some_and(|w| matches!(*w, "hour" | "hr")) {
+            return true;
+        }
+        if matches!(words[idx], "in" | "next" | "within" | "about" | "around") {
+            let mut j = idx + 1;
+            if words.get(j) == Some(&"the") {
+                j += 1;
+            }
+            if words.get(j) == Some(&"next") {
+                j += 1;
+            }
+            if words.get(j).is_some_and(|w| is_compact_dur(w)) {
+                return true;
+            }
+            if words.get(j).is_some_and(|w| is_small_qty(w)) {
+                let mut k = j + 1;
+                if words.get(k) == Some(&"an") || words.get(k) == Some(&"a") {
+                    k += 1;
+                }
+                if words.get(k).is_some_and(|w| is_unit(w)) {
+                    return true;
+                }
+            }
+        }
+        if is_eta_field {
+            if is_compact_dur(words[idx]) {
+                return true;
+            }
+            if is_small_qty(words[idx]) && words.get(idx + 1).is_some_and(|w| is_unit(w)) {
+                return true;
+            }
+        }
+    }
+
+    // 4. Chinese explicit clock / countdown (e.g. "16点", "8点半", "2小时内", "30分钟后")
+    let mut prev_digit = false;
+    for (byte_idx, ch) in trimmed.char_indices() {
+        if ch.is_ascii_digit() {
+            prev_digit = true;
+            continue;
+        }
+        if prev_digit {
+            let rest = &trimmed[byte_idx..];
+            if rest.starts_with('点')
+                || (is_eta_field && (rest.starts_with("小时") || rest.starts_with("分钟")))
+            {
+                return true;
+            }
+            if !ch.is_whitespace() {
+                prev_digit = false;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -150,6 +373,7 @@ impl ProviderResetForecast {
             {
                 ev.signal = "completed".to_string();
             }
+            ev.expected_time_exact = ev.expected_at.is_some() && ev.has_explicit_clock_time();
         }
         all.sort_by(|a, b| {
             b.announced_at
@@ -463,6 +687,10 @@ fn parse_event_v1(v: &Value) -> Option<ResetForecastEvent> {
         announced_at: parse_ts(obj.get("announcedAt")),
         expected_at: parse_ts(obj.get("expectedAt")),
         deadline: obj.get("deadline").and_then(|x| x.as_bool()).unwrap_or(false),
+        expected_time_exact: obj
+            .get("expectedTimeExact")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
         eta_text: obj
             .get("etaText")
             .and_then(|x| x.as_str())
@@ -620,6 +848,7 @@ pub fn parse_codex_resets_v1(val: &Value, now: DateTime<Utc>) -> Option<Provider
             announced_at: parse_ts(obj.get("announced_at")),
             expected_at,
             deadline: false,
+            expected_time_exact: false,
             eta_text: None,
             summary_zh,
             summary_en,
@@ -753,6 +982,7 @@ pub fn parse_nextreset_agy_v1(val: &Value, now: DateTime<Utc>) -> Option<Provide
                 .or_else(|| first_evidence.and_then(|e| parse_ts(e.get("publishedAt")))),
             expected_at: parse_ts(obj.get("expectedAt")),
             deadline: false,
+            expected_time_exact: false,
             eta_text: None,
             summary_zh,
             summary_en,
@@ -827,6 +1057,7 @@ pub fn parse_codex_radar_v2(val: &Value, now: DateTime<Utc>) -> Option<ProviderR
             announced_at,
             expected_at: None,
             deadline: false,
+            expected_time_exact: false,
             eta_text: None,
             summary_zh,
             summary_en,
@@ -1124,14 +1355,45 @@ pub fn evaluate_alert(
     let (prov, ev) = chosen?;
     let label = signal_label(&ev.signal, zh);
     let title = format!("{} · {}", prov.product, label);
-    let eta_part = ev.expected_at.map(|t| {
-        let local = t.with_timezone(&Local).format("%m/%d %H:%M");
-        if zh {
-            format!("预计 {local}  ·  ")
+    let eta_part = if let Some(t) = ev.expected_at {
+        if ev.is_expected_time_exact() {
+            let local = t.with_timezone(&Local).format("%m/%d %H:%M");
+            if ev.deadline {
+                Some(if zh {
+                    format!("最晚 {local} 前  ·  ")
+                } else {
+                    format!("By {local}  ·  ")
+                })
+            } else {
+                Some(if zh {
+                    format!("预计 {local}  ·  ")
+                } else {
+                    format!("ETA {local}  ·  ")
+                })
+            }
         } else {
-            format!("ETA {local}  ·  ")
+            let day = t.with_timezone(&Local).format("%m/%d");
+            Some(if zh {
+                format!("大致 {day} 左右（时间未定）  ·  ")
+            } else {
+                format!("Approx. {day} (time TBD)  ·  ")
+            })
         }
-    });
+    } else if matches!(ev.signal.as_str(), "imminent" | "precursor") {
+        ev.eta_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|eta| {
+                if zh {
+                    format!("大致 {eta}  ·  ")
+                } else {
+                    format!("Approx. {eta}  ·  ")
+                }
+            })
+    } else {
+        None
+    };
     let body = format!(
         "{}{}",
         eta_part.unwrap_or_default(),
@@ -1319,6 +1581,14 @@ mod tests {
         assert!(!snap.stale);
         assert_eq!(snap.providers["codex"].status, "imminent");
         assert_eq!(snap.providers["codex"].dock_badge(), Some("imminent"));
+        // "We will reset again tomorrow" has no explicit clock hour -> approximate, not exact
+        assert!(
+            !snap.providers["codex"]
+                .active_forecast
+                .as_ref()
+                .unwrap()
+                .expected_time_exact
+        );
         // 18h-old upstream `rolling_out` ages out to quiet/completed with no lingering dock badge
         assert_eq!(snap.providers["antigravity"].status, "quiet");
         assert_eq!(
@@ -1449,6 +1719,23 @@ mod tests {
         assert!(ev.warning);
         // Repeat of same new event does not re-fire
         assert!(evaluate_alert(&mut cache, &snap2, true, true, now).is_none());
+    }
+
+    #[test]
+    fn distinguishes_exact_clock_times_from_fuzzy_day_placeholders() {
+        assert!(!text_has_explicit_clock_time("@mgeorgi We will reset again tomorrow", false));
+        assert!(!text_has_explicit_clock_time("明天", true));
+        assert!(!text_has_explicit_clock_time("Resetting soon for 5 million users", false));
+        assert!(!text_has_explicit_clock_time("How about I reset every single day", false));
+
+        assert!(text_has_explicit_clock_time("Reset lands by 4pm PST.", false));
+        assert!(text_has_explicit_clock_time("Reset lands before 1pm PST today.", false));
+        assert!(text_has_explicit_clock_time("Resetting in the next 2 hours", false));
+        assert!(text_has_explicit_clock_time("Resetting in 30 minutes", false));
+        assert!(text_has_explicit_clock_time("Reset at 16:00 UTC", false));
+        assert!(text_has_explicit_clock_time("by 8pm PST", true));
+        assert!(text_has_explicit_clock_time("2小时内", true));
+        assert!(text_has_explicit_clock_time("明天下午4点", true));
     }
 
     #[test]

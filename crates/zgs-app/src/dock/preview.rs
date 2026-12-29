@@ -1470,12 +1470,39 @@ impl PreviewCard {
                 "Official"
             };
             let f_val = if let Some(exp) = ev.expected_at {
-                let local_str = exp.with_timezone(&Local).format("%m/%d %H:%M").to_string();
-                let rem_s = fmt_reset_short(Some(exp), now, zh);
-                if exp > now {
-                    format!("{rem_s} · {local_str}")
+                if ev.is_expected_time_exact() {
+                    let local_str = exp.with_timezone(&Local).format("%m/%d %H:%M").to_string();
+                    let rem_s = fmt_reset_short(Some(exp), now, zh);
+                    if exp > now {
+                        if ev.deadline {
+                            format!("≤{rem_s} · {local_str}")
+                        } else {
+                            format!("{rem_s} · {local_str}")
+                        }
+                    } else {
+                        format!("{local_str} · {}", if zh { "预计已到" } else { "Due" })
+                    }
                 } else {
-                    format!("{local_str} · {}", if zh { "预计已到" } else { "Due" })
+                    let day_str = exp.with_timezone(&Local).format("%m/%d").to_string();
+                    if exp > now {
+                        if zh {
+                            format!("约 {day_str} · 未定钟点")
+                        } else {
+                            format!("~{day_str} · Time TBD")
+                        }
+                    } else if zh {
+                        format!("约 {day_str} · 待确认")
+                    } else {
+                        format!("~{day_str} · Pending")
+                    }
+                }
+            } else if is_pending {
+                if let Some(eta) = ev.eta_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if zh { format!("约 {eta}") } else { format!("~{eta}") }
+                } else if zh {
+                    "即将重置 · 未定时间".to_string()
+                } else {
+                    "Soon · Time TBD".to_string()
                 }
             } else if let Some(ann) = ev.announced_at {
                 let local_str = ann.with_timezone(&Local).format("%m/%d %H:%M").to_string();
@@ -1590,11 +1617,32 @@ impl PreviewCard {
                     let summary = ev.display_summary(zh);
                     let src = ev.via.as_deref().unwrap_or(ev.source.as_str());
                     if let Some(exp) = ev.expected_at {
-                        let ts = exp.with_timezone(&Local).format("%m/%d %H:%M");
-                        if zh {
-                            format!("{sig} · 预计 {ts} · {summary} ({src})")
+                        if ev.is_expected_time_exact() {
+                            let ts = exp.with_timezone(&Local).format("%m/%d %H:%M");
+                            if ev.deadline {
+                                if zh {
+                                    format!("{sig} · 最晚 {ts} 前 · {summary} ({src})")
+                                } else {
+                                    format!("{sig} · By {ts} · {summary} ({src})")
+                                }
+                            } else if zh {
+                                format!("{sig} · 预计 {ts} · {summary} ({src})")
+                            } else {
+                                format!("{sig} · ETA {ts} · {summary} ({src})")
+                            }
                         } else {
-                            format!("{sig} · ETA {ts} · {summary} ({src})")
+                            let day = exp.with_timezone(&Local).format("%m/%d");
+                            if zh {
+                                format!("{sig} · 大致 {day} 左右（未定具体时间） · {summary} ({src})")
+                            } else {
+                                format!("{sig} · Approx. {day} (exact time TBD) · {summary} ({src})")
+                            }
+                        }
+                    } else if matches!(ev.signal.as_str(), "imminent" | "precursor") {
+                        if zh {
+                            format!("{sig} · 具体时间未定 · {summary} ({src})")
+                        } else {
+                            format!("{sig} · Time TBD · {summary} ({src})")
                         }
                     } else {
                         format!("{sig} · {summary} ({src})")

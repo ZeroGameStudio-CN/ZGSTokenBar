@@ -441,6 +441,7 @@ test('quota panel renders official reset forecast banner when enabled and hides 
           signal: 'imminent',
           announcedAt: recentIso,
           expectedAt: futureIso,
+          expectedTimeExact: false,
           summaryZh: '官方称明天将再次重置额度。',
           url: 'https://x.com/thsottiaux/status/2137714741552595054',
         },
@@ -466,7 +467,17 @@ test('quota panel renders official reset forecast banner when enabled and hides 
   const bannerHtml = elements.get('q-reset-forecast-banner').innerHTML;
   assert.match(bannerHtml, /官方额度重置预告/);
   assert.match(bannerHtml, /自建监控源/);
+  assert.match(bannerHtml, /大致预计/);
+  assert.match(bannerHtml, /未定具体时间/);
   assert.match(bannerHtml, /官方称明天将再次重置额度/);
   assert.match(bannerHtml, /AGY 宣布重置 Gemini 额度/);
   assert.match(bannerHtml, /data-notice-url="https:\/\/x\.com\/thsottiaux\/status\/2137714741552595054"/);
+
+  // Explicit clock-hour forecast renders exact timestamp + countdown instead of fuzzy phrasing
+  S.parts.quota.resetForecast.providers.codex.activeForecast.expectedTimeExact = true;
+  S.parts.quota.resetForecast.providers.codex.activeForecast.deadline = true;
+  patchQuota();
+  const exactHtml = elements.get('q-reset-forecast-banner').innerHTML;
+  assert.match(exactHtml, /最晚/);
+  assert.doesNotMatch(exactHtml, /未定具体时间/);
 });

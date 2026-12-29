@@ -1420,6 +1420,8 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
             signal: "imminent".into(),
             announced_at: Some(now - chrono::Duration::hours(2)),
             expected_at: Some(now + chrono::Duration::hours(14)),
+            eta_text: Some("明天".into()),
+            original_text: "@mgeorgi We will reset again tomorrow".into(),
             summary_zh: "官方称明天将再次重置额度。".into(),
             summary_en: "Official reset scheduled tomorrow.".into(),
             source: "deepseek+reset-archive".into(),
@@ -1443,10 +1445,11 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
         true,
     );
     assert!(zh_card.contains_label("官方预告"), "missing zh forecast label");
+    assert!(zh_card.contains_text("未定钟点"), "fuzzy tomorrow forecast must not masquerade as exact hour");
     assert_eq!(zh_card.detail(), "benefits");
     assert!(
-        zh_card.contains_text("官方称明天将再次重置额度"),
-        "hovering forecast row must inspect Chinese summary"
+        zh_card.contains_text("大致") && zh_card.contains_text("官方称明天将再次重置额度"),
+        "hovering fuzzy forecast row must show approximate phrasing and Chinese summary"
     );
 
     let en_card = PreviewCard::quota_with_forecast(
@@ -1461,9 +1464,32 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
         false,
     );
     assert!(en_card.contains_label("Forecast"), "missing en forecast label");
+    assert!(en_card.contains_text("Time TBD"), "en fuzzy forecast must show Time TBD");
     assert_eq!(en_card.detail(), "benefits");
     assert!(
-        en_card.contains_text("Official reset scheduled tomorrow"),
-        "hovering forecast row must inspect English summary"
+        en_card.contains_text("Approx.") && en_card.contains_text("Official reset scheduled tomorrow"),
+        "hovering en fuzzy forecast row must inspect approximate detail and summary"
     );
+
+    // Explicit clock time forecast renders concrete deadline countdown and clock hour.
+    let mut exact_forecast = forecast.clone();
+    if let Some(ev) = exact_forecast.active_forecast.as_mut() {
+        ev.deadline = true;
+        ev.expected_time_exact = true;
+        ev.eta_text = Some("by 4pm PST".into());
+        ev.original_text = "Reset lands by 4pm PST.".into();
+    }
+    let exact_zh = PreviewCard::quota_with_forecast(
+        &card,
+        card.windows.first(),
+        true,
+        &tokens,
+        None,
+        None,
+        Some(&exact_forecast),
+        &ui_hover,
+        true,
+    );
+    assert!(exact_zh.contains_text("≤") && !exact_zh.contains_text("未定钟点"));
+    assert!(exact_zh.contains_text("最晚"));
 }

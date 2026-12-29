@@ -165,6 +165,7 @@ try {
   assert.equal(ref.result.snapshot.stale, false);
   assert.equal(ref.result.snapshot.providers.codex.status, 'imminent');
   assert.equal(ref.result.snapshot.providers.codex.activeForecast.eventId, '2137714741552595054');
+  assert.equal(ref.result.snapshot.providers.codex.activeForecast.expectedTimeExact, false);
   assert.equal(ref.result.snapshot.providers.antigravity.status, 'quiet');
   assert.equal(ref.result.snapshot.providers.antigravity.latestReset.signal, 'completed');
   assert.deepEqual(ref.result.snapshot.providers.antigravity.latestReset.modelScope, ['Gemini']);

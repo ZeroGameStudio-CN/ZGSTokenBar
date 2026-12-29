@@ -175,6 +175,14 @@
     const mi = String(d.getMinutes()).padStart(2, '0');
     return `${mm}-${dd} ${hh}:${mi}`;
   }
+  function fmtLocalDate(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${mm}-${dd}`;
+  }
   function fmtDur(secs) {
     if (secs == null || !isFinite(secs) || secs < 0) return '—';
     const s = Math.floor(secs);
@@ -1336,11 +1344,20 @@
           const summary = ev
             ? (zh() ? (ev.summaryZh || ev.translationZh || ev.originalText || sigLbl) : (ev.summaryEn || ev.originalText || ev.summaryZh || sigLbl))
             : t('近期未收到官方全站重置通知', 'No recent official reset notice');
+          const postedPart = ev?.announcedAt
+            ? ` · ${t('公告于', 'Posted')} <span class="tnum">${esc(fmtLocalShort(ev.announcedAt))}</span>`
+            : '';
           const timeLine = ev?.expectedAt
-            ? `${t('预计', 'ETA')} <b class="tnum">${esc(fmtLocalShort(ev.expectedAt))}</b> · <span class="amber tnum">${esc(fmtReset(ev.expectedAt))}</span>`
-            : (ev?.announcedAt
-              ? `${(!p.activeForecast && p.status === 'quiet') ? t('上次重置', 'Last reset') : t('公告于', 'Posted')} <span class="tnum">${esc(fmtLocalShort(ev.announcedAt))}</span>`
-              : '');
+            ? (ev.expectedTimeExact
+              ? `${ev.deadline ? t('最晚', 'By') : t('预计', 'ETA')} <b class="tnum">${esc(fmtLocalShort(ev.expectedAt))}</b>${ev.deadline ? t(' 前', '') : ''} · <span class="amber tnum">${esc(fmtReset(ev.expectedAt))}</span>`
+              : `${t('大致预计', 'Approx.')} <b class="tnum">${esc(fmtLocalDate(ev.expectedAt))}${t(' 左右', '')}</b> · <span class="muted">${t('未定具体时间', 'Exact time TBD')}</span>${postedPart}`)
+            : (p.activeForecast
+              ? (ev?.etaText
+                ? `${t('大致预计', 'Approx.')} <b>${esc(ev.etaText)}</b> · <span class="muted">${t('未定具体时间', 'Exact time TBD')}</span>${postedPart}`
+                : `<span class="muted">${t('具体时间未定', 'Time TBD')}</span>${postedPart}`)
+              : (ev?.announcedAt
+                ? `${(!p.activeForecast && p.status === 'quiet') ? t('上次重置', 'Last reset') : t('公告于', 'Posted')} <span class="tnum">${esc(fmtLocalShort(ev.announcedAt))}</span>`
+                : ''));
           const scopeChips = (ev?.modelScope || []).map(m => `<span class="badge">${esc(m)}</span>`).join('');
           const linkBtn = ev?.url
             ? `<button class="tiny-btn" data-notice-url="${esc(ev.url)}">${t('原帖 ↗', 'Source ↗')}</button>`
@@ -1358,9 +1375,12 @@
           ? `<div class="rf-history">${recentAll.slice(0, 8).map(ev => {
               const [sl, sc] = sigMeta(ev.signal);
               const txt = zh() ? (ev.summaryZh || ev.translationZh || ev.originalText || sl) : (ev.summaryEn || ev.originalText || ev.summaryZh || sl);
+              const tsText = ev.expectedAt
+                ? (ev.expectedTimeExact ? fmtLocalShort(ev.expectedAt) : `${t('约 ', '~')}${fmtLocalDate(ev.expectedAt)}`)
+                : fmtLocalShort(ev.announcedAt || '');
               return `<div class="rf-hist-row">
                 <span class="row-sm min-0"><span class="badge">${esc(ev.product)}</span><span class="badge ${sc}">${esc(sl)}</span><span class="trunc">${esc(txt)}</span></span>
-                <span class="row-sm shrink-0 muted tnum">${esc(fmtLocalShort(ev.expectedAt || ev.announcedAt || ''))}${ev.url ? ` <button class="tiny-btn" data-notice-url="${esc(ev.url)}">↗</button>` : ''}</span>
+                <span class="row-sm shrink-0 muted tnum">${esc(tsText)}${ev.url ? ` <button class="tiny-btn" data-notice-url="${esc(ev.url)}">↗</button>` : ''}</span>
               </div>`;
             }).join('')}</div>`
           : '';
