@@ -73,8 +73,21 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_ROUND: u32 = 2;
+
+pub fn disable_dwm_transitions(hwnd: HWND) {
+    let disable: i32 = 1;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd.0 as isize,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&disable as *const i32) as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
 
 pub fn apply_rounded_corners(hwnd: HWND) {
     let pref: u32 = DWMWCP_ROUND;
@@ -147,6 +160,7 @@ pub struct WebPanelHost {
 
 impl WebPanelHost {
     pub fn new(panel_hwnd: HWND, main_hwnd: HWND, paths: &AppPaths) -> Self {
+        disable_dwm_transitions(panel_hwnd);
         apply_rounded_corners(panel_hwnd);
         let user_data = if paths.isolated_data_root {
             paths.data_dir.join("webview2")
@@ -182,6 +196,10 @@ impl WebPanelHost {
         }
     }
 
+    pub fn is_light_theme(&self) -> bool {
+        self.inner.try_borrow().map(|i| i.light_theme).unwrap_or(false)
+    }
+
     pub fn set_light_theme(&self, light: bool) {
         let ctrl = {
             let Ok(mut i) = self.inner.try_borrow_mut() else { return };
@@ -204,7 +222,10 @@ impl WebPanelHost {
     }
 
     pub fn take_messages(&self) -> Vec<String> {
-        std::mem::take(&mut *self.pending_messages.borrow_mut())
+        self.pending_messages
+            .try_borrow_mut()
+            .map(|mut m| std::mem::take(&mut *m))
+            .unwrap_or_default()
     }
 
     pub fn screen_bounds(&self) -> Option<UiBounds> {
@@ -237,7 +258,9 @@ impl WebPanelHost {
     ) {
         let (x, y, w, h) = compute_panel_rect(view, anchor, dpi);
         let (ctrl_opt, wv_opt, was_suspended, ready, was_visible, same_rect) = {
-            let mut inner = self.inner.borrow_mut();
+            let Ok(mut inner) = self.inner.try_borrow_mut() else {
+                return;
+            };
             let prev_vis = inner.visible;
             let same_r = inner.last_rect == Some((x, y, w, h));
             inner.active_view = view.to_string();
@@ -334,19 +357,23 @@ impl WebPanelHost {
     }
 
     pub fn hide(&self) {
-        let (was_visible, ctrl_opt) = {
-            let mut inner = self.inner.borrow_mut();
-            if !inner.visible {
-                (false, None)
-            } else {
-                inner.visible = false;
-                inner.pinned = false;
-                inner.last_rect = None;
-                inner.hidden_since = Some(Instant::now());
-                (true, inner.controller.clone())
-            }
-        };
-        if was_visible {
+        let (was_visible, ctrl_opt) = self
+            .inner
+            .try_borrow_mut()
+            .map(|mut inner| {
+                if !inner.visible {
+                    (false, None)
+                } else {
+                    inner.visible = false;
+                    inner.pinned = false;
+                    inner.last_rect = None;
+                    inner.hidden_since = Some(Instant::now());
+                    (true, inner.controller.clone())
+                }
+            })
+            .unwrap_or((false, None));
+        let os_visible = crate::taskbar::is_window_actually_visible(self.hwnd);
+        if was_visible || os_visible {
             if let Some(ctrl) = ctrl_opt {
                 unsafe {
                     let _ = ctrl.SetIsVisible(false);
@@ -528,33 +555,29 @@ impl WebPanelHost {
 
         let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |res, env_opt: Option<ICoreWebView2Environment>| {
-                if res.is_err() || env_opt.is_none() {
+                let Some(env) = env_opt.filter(|_| res.is_ok()) else {
                     if let Ok(mut i) = inner_rc.try_borrow_mut() {
                         if i.generation == generation {
                             i.lifecycle = Lifecycle::Cold;
                         }
                     }
                     return Ok(());
-                }
-                let env = env_opt.unwrap();
+                };
                 let inner_rc2 = inner_rc.clone();
                 let msgs_rc2 = msgs_rc.clone();
                 let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                     move |res2, ctrl_opt: Option<ICoreWebView2Controller>| {
-                        if res2.is_err() || ctrl_opt.is_none() {
+                        let Some(ctrl) = ctrl_opt.filter(|_| res2.is_ok()) else {
                             if let Ok(mut i) = inner_rc2.try_borrow_mut() {
                                 if i.generation == generation {
                                     i.lifecycle = Lifecycle::Cold;
                                 }
                             }
                             return Ok(());
-                        }
-                        let ctrl = ctrl_opt.unwrap();
-                        let (stale, visible, light) = {
-                            let Ok(i) = inner_rc2.try_borrow() else {
-                                return Ok(());
-                            };
-                            (i.generation != generation, i.visible, i.light_theme)
+                        };
+                        let (stale, visible, light) = match inner_rc2.try_borrow() {
+                            Ok(i) => (i.generation != generation, i.visible, i.light_theme),
+                            Err(_) => (true, false, false),
                         };
                         if stale {
                             unsafe {
@@ -627,13 +650,15 @@ impl WebPanelHost {
                                             let mut raw = windows::core::PWSTR::null();
                                             if a.WebMessageAsJson(&mut raw).is_ok() {
                                                 let s = take_pwstr(raw);
-                                                msgs_rc3.borrow_mut().push(s);
-                                                let _ = PostMessageW(
-                                                    Some(main_hwnd),
-                                                    WM_WEBVIEW_MESSAGE,
-                                                    WPARAM(0),
-                                                    LPARAM(0),
-                                                );
+                                                if let Ok(mut msgs) = msgs_rc3.try_borrow_mut() {
+                                                    msgs.push(s);
+                                                    let _ = PostMessageW(
+                                                        Some(main_hwnd),
+                                                        WM_WEBVIEW_MESSAGE,
+                                                        WPARAM(0),
+                                                        LPARAM(0),
+                                                    );
+                                                }
                                             }
                                         }
                                         Ok(())
@@ -643,18 +668,23 @@ impl WebPanelHost {
                                 let html = HSTRING::from(bundled_html());
                                 let nav_ok = wv.NavigateToString(&html).is_ok();
 
+                                let mut close_ctrl = !nav_ok;
                                 if let Ok(mut inner) = inner_rc2.try_borrow_mut() {
-                                    if inner.generation == generation {
-                                        if nav_ok {
-                                            inner.controller = Some(ctrl);
-                                            inner.webview = Some(wv);
-                                            inner.lifecycle = Lifecycle::Navigating;
-                                        } else {
+                                    if inner.generation == generation && nav_ok {
+                                        inner.controller = Some(ctrl.clone());
+                                        inner.webview = Some(wv);
+                                        inner.lifecycle = Lifecycle::Navigating;
+                                    } else {
+                                        if inner.generation == generation {
                                             inner.lifecycle = Lifecycle::Cold;
                                         }
-                                    } else {
-                                        let _ = ctrl.Close();
+                                        close_ctrl = true;
                                     }
+                                } else {
+                                    close_ctrl = true;
+                                }
+                                if close_ctrl {
+                                    let _ = ctrl.Close();
                                 }
                             } else {
                                 let _ = ctrl.Close();
@@ -736,6 +766,8 @@ fn resume_webview(wv: &ICoreWebView2) {
 impl Drop for WebPanelHost {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.inner.try_borrow_mut() {
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.lifecycle = Lifecycle::Cold;
             inner.webview = None;
             if let Some(ctrl) = inner.controller.take() {
                 unsafe {

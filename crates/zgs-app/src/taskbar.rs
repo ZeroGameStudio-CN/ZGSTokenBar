@@ -579,17 +579,21 @@ pub fn pick_clear_x(
     let pool = if !fitting.is_empty() { &fitting } else { &gaps };
 
     let chosen_gap = match custom_x {
-        Some(cx) => *pool
+        Some(cx) => pool
             .iter()
-            .min_by_key(|&&(l, r)| {
+            .copied()
+            .min_by_key(|&(l, r)| {
                 let max_start = (r - phys_w).max(l);
                 let clamped = cx.clamp(l, max_start);
                 (clamped - cx).abs()
             })
-            .unwrap(),
+            .unwrap_or(gaps[0]),
         None => {
             // Default to the widest clear gap (usually left of centered icons on Win11!).
-            *pool.iter().max_by_key(|&&(l, r)| r - l).unwrap()
+            pool.iter()
+                .copied()
+                .max_by_key(|&(l, r)| r - l)
+                .unwrap_or(gaps[0])
         }
     };
 

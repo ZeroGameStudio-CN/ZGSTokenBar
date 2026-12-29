@@ -46,7 +46,6 @@
     routerSlot: '',
     routerSearch: '',
     routerHistoryMode: false,
-    routerDetailsMode: false,
     routerCategory: 'all',
     routerOutcome: 'all',
     routerOffset: 0,
@@ -1542,7 +1541,7 @@
       dot.style.background = col;
       dot.style.boxShadow = `0 0 8px ${col}`;
     }
-    const stateZh = r.stale ? t('数据过期 · 只读', 'Stale · Read-only') : !r.available ? (r.stale ? t('连接中断 · 只读缓存', 'Stale · Read-only') : t('未连接', 'Offline'))
+    const stateZh = r.stale ? t('数据过期 · 只读', 'Stale · Read-only') : !r.available ? t('未连接', 'Offline')
       : r.state === 'running' ? t('运行中', 'Running')
       : r.state === 'cleanup' ? t('清理中', 'Reclaiming')
       : r.state === 'queued' ? t('排队中', 'Queued')
@@ -1912,11 +1911,11 @@
   }
 
   function patchSettings() {
-    if (S.mountedView !== 'settings') return;
+    if (S.mountedView !== 'settings') return false;
     // Never clobber an active <select> or <input> being edited by the user!
     const active = document.activeElement;
     if (active && (active.tagName === 'SELECT' || (active.tagName === 'INPUT' && active.type === 'number'))) {
-      return;
+      return false;
     }
     const sd = S.parts.settings || {};
     const s = sd.settings || {};
@@ -1939,7 +1938,6 @@
       const detectedAgy = sd.agyDetectedGroups || [];
       const agyOpts = ['auto', 'Gemini Models', 'Claude/GPT', 'Argon', ...detectedAgy, agyGroup, 'All']
         .filter((v, idx, arr) => v && arr.findIndex(x => x.toLowerCase() === v.toLowerCase()) === idx);
-      const isEnLocale = (s.locale || '').toLowerCase().startsWith('en');
       setHtml(dockCard, `
         ${sd.settingsWriteProtected ? uiBanner('danger', `⚠ ${t('检测到原 settings.json 损坏或版本更高，已自动备份并进入只读保护，修改不会被写回磁盘。', 'Original settings.json was unreadable or newer schema; backed up and write-protected.')}`) : ''}
         <div class="card-title">${t('外观与任务栏 Dock', 'Appearance & Taskbar Dock')}</div>
@@ -2017,7 +2015,6 @@
           <button class="btn" data-act="clearHiddenItems">${t('恢复全部隐藏项', 'Restore all hidden')}</button>
         </div>` : ''}
       `);
-      void isEnLocale;
     }
 
     const genCard = $('s-general-card');
@@ -2075,6 +2072,7 @@
 
     patchAccounts();
     if (scrollEl) scrollEl.scrollTop = prevScroll;
+    return true;
   }
 
   function patchAccounts() {
@@ -2112,8 +2110,6 @@
       S.lastOpId = op.id;
       if (op.message) showToast(op.status, op.message);
     }
-    if (S.mountedView === 'quota') patchQuota();
-    if (S.mountedView === 'settings') patchSettings();
   }
 
   function flushDirty() {
@@ -2134,13 +2130,15 @@
       S.dirty.add('accounts');
       S.dirty.add('operation');
     }
+    if (S.dirty.has('operation')) patchOperation();
     if (S.dirty.has('live')) patchUsageLive();
     if (S.dirty.has('ledger')) patchUsageLedger();
-    if (S.dirty.has('quota') || (S.dirty.has('settings') && S.mountedView === 'quota')) patchQuota();
+    if (S.dirty.has('quota') || ((S.dirty.has('settings') || S.dirty.has('operation')) && S.mountedView === 'quota')) patchQuota();
     if (S.dirty.has('router')) patchRouter();
-    if (S.dirty.has('settings')) patchSettings();
-    if (S.dirty.has('accounts')) patchAccounts();
-    if (S.dirty.has('operation')) patchOperation();
+    const patchedSettings = (S.dirty.has('settings') || (S.dirty.has('operation') && S.mountedView === 'settings'))
+      ? patchSettings()
+      : false;
+    if (S.dirty.has('accounts') && !patchedSettings) patchAccounts();
     S.dirty.clear();
   }
 

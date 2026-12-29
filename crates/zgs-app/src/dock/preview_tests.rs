@@ -1259,3 +1259,134 @@ fn rate_card_merges_hovered_day_total_and_providers_into_activity_panel() {
     check_frame(&renderer, "rate-day-0prov-144");
     unsafe { DestroyWindow(hwnd).unwrap() };
 }
+
+#[test]
+fn hover_preview_192dpi_atomic_present_warm_isolation_and_failure_recovery() {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let now = Utc::now();
+    let rate = LiveOutputRate {
+        captured_at: now,
+        total_tok_s: Some(214.6),
+        window_seconds: 30,
+        measured_tok_s: 150.0,
+        estimated_tok_s: 64.6,
+        latest_response_at: Some(now - chrono::Duration::seconds(2)),
+        generating_count: 2,
+        tools_count: 1,
+        active_session_count: 3,
+        sparkline_60s: (0..60).map(|i| 40.0 + (i as f64) * 2.9).collect(),
+        ..Default::default()
+    };
+    let tokens = UnifiedTokenSummary {
+        today_total: 120_000_000,
+        all_time_total: 2_400_000_000,
+        day_average_84d: 85_000_000,
+        week_average_12w: 595_000_000,
+        ..Default::default()
+    };
+    let sys = SystemMetricsSnapshot {
+        captured_at: now,
+        logical_cpus: 32,
+        cpu_percent: Some(22.0),
+        memory_percent: Some(48.0),
+        memory_used_bytes: 30 << 30,
+        memory_total_bytes: 64 << 30,
+        net_rx_bps: Some(1_250_000.0),
+        net_tx_bps: Some(320_000.0),
+        net_interfaces: 2,
+        ..Default::default()
+    };
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    crate::webview::disable_dwm_transitions(hwnd);
+
+    let mut renderer = PreviewRenderer::new().unwrap();
+    // 1) Pre-warming initializes D2D target & icons offscreen WITHOUT committing a layered bitmap
+    //    or mutating the hidden preview window's bounds.
+    renderer.warm(hwnd);
+    assert!(renderer.rt.is_some(), "warm must initialize D2D render target");
+    assert!(!renderer.icons.is_empty(), "warm must preload provider icons");
+    assert_eq!(renderer.last_sig, 0, "warm must not retain a presented frame signature");
+    assert_eq!(renderer.surface.width, 0, "warm must release its scratch DIB");
+    let mut rc_warm = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc_warm).unwrap() };
+    assert_eq!(
+        (rc_warm.left, rc_warm.top, rc_warm.right - rc_warm.left, rc_warm.bottom - rc_warm.top),
+        (0, 0, 1, 1),
+        "warm must not touch preview HWND position/size via UpdateLayeredWindow"
+    );
+
+    // 2) Atomic 192 DPI (200% scaling, 1280x856 = 4.38 MiB DIB) present_at sets both bounds and bitmap.
+    let (lw, lh) = PreviewRenderer::unified_logical_size();
+    let (pw, ph) = (lw * 2, lh * 2);
+    let frame_a = PreviewCard::rate(&rate, &tokens, &[], &PreviewState::default(), &sys, true);
+    assert!(
+        renderer.present_at(hwnd, (120, 80, pw, ph), 192, "midnight", &frame_a),
+        "192 DPI present_at must succeed"
+    );
+    let mut rc_shown = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc_shown).unwrap() };
+    assert_eq!(
+        (rc_shown.left, rc_shown.top, rc_shown.right - rc_shown.left, rc_shown.bottom - rc_shown.top),
+        (120, 80, pw, ph),
+        "UpdateLayeredWindow must atomically apply destination position and 192 DPI size"
+    );
+    check_frame(&renderer, "rate-atomic-192");
+
+    // 3) Moving to a new screen position with identical frame signature atomically updates HWND rect.
+    let sig_before_move = renderer.last_sig;
+    assert!(renderer.present_at(hwnd, (180, 60, pw, ph), 192, "midnight", &frame_a));
+    assert_eq!(renderer.last_sig, sig_before_move);
+    let mut rc_moved = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc_moved).unwrap() };
+    assert_eq!(
+        (rc_moved.left, rc_moved.top, rc_moved.right - rc_moved.left, rc_moved.bottom - rc_moved.top),
+        (180, 60, pw, ph)
+    );
+
+    // 4) Incremental dirty repaint at 192 DPI matches full repaint pixel-for-pixel.
+    let frame_b = PreviewCard::rate(
+        &rate,
+        &tokens,
+        &[],
+        &PreviewState { pointer: Some((156, 191)), pinned: true, ..Default::default() },
+        &sys,
+        true,
+    );
+    assert!(renderer.present_at(hwnd, (180, 60, pw, ph), 192, "midnight", &frame_b));
+    let inc = pixels(&renderer);
+    renderer.reset_render_target();
+    assert!(renderer.rt.is_none());
+    assert_eq!(renderer.surface.width, 0);
+    assert!(renderer.present_at(hwnd, (180, 60, pw, ph), 192, "midnight", &frame_b));
+    let full = pixels(&renderer);
+    assert_eq!(
+        inc.iter().zip(&full).filter(|(a, b)| a.abs_diff(**b) > 2).count(),
+        0,
+        "192 DPI incremental dirty repaint and post-reset recovery must match full repaint"
+    );
+
+    // 5) Presenting to an invalid HWND returns false cleanly and clears stale cache state.
+    assert!(!renderer.present_at(HWND::default(), (0, 0, pw, ph), 192, "midnight", &frame_b));
+    assert_eq!(renderer.last_sig, 0);
+    assert!(renderer.previous.is_none());
+
+    unsafe { DestroyWindow(hwnd).unwrap() };
+}

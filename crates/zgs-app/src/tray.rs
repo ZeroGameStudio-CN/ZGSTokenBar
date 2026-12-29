@@ -189,7 +189,9 @@ impl TrayIcon {
                     .encode_utf16()
                     .chain(Some(0))
                     .collect();
-                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(sub_lbl.as_ptr()));
+                if AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(sub_lbl.as_ptr())).is_err() {
+                    let _ = DestroyMenu(sub);
+                }
             }
 
             add(

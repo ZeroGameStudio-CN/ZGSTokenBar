@@ -1,7 +1,15 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
+
+pub(crate) fn read_state(lock: &RwLock<SharedAppState>) -> RwLockReadGuard<'_, SharedAppState> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn write_state(lock: &RwLock<SharedAppState>) -> RwLockWriteGuard<'_, SharedAppState> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
 
 use chrono::{DateTime, Local, Utc};
 use serde_json::{Value, json};
@@ -153,6 +161,11 @@ pub struct RuntimeCoords {
     pub state_dirty: AtomicBool,
     pub system_preview_active: AtomicBool,
     pub reset_sys_baselines: AtomicBool,
+    pub activity_refresh_needed: AtomicBool,
+    pub shutdown: AtomicBool,
+    pub shutdown_notify: tokio::sync::Notify,
+    pub ledger_active: AtomicBool,
+    pub ledger_done: Arc<(Mutex<bool>, Condvar)>,
     pub quota_in_flight: AtomicBool,
     pub quota_pending_rerun: AtomicBool,
     pub quota_user_initiated: AtomicBool,
@@ -172,6 +185,11 @@ impl Default for RuntimeCoords {
             state_dirty: AtomicBool::new(false),
             system_preview_active: AtomicBool::new(false),
             reset_sys_baselines: AtomicBool::new(false),
+            activity_refresh_needed: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            shutdown_notify: tokio::sync::Notify::new(),
+            ledger_active: AtomicBool::new(false),
+            ledger_done: Arc::new((Mutex::new(false), Condvar::new())),
             quota_in_flight: AtomicBool::new(false),
             quota_pending_rerun: AtomicBool::new(false),
             quota_user_initiated: AtomicBool::new(false),
@@ -568,6 +586,13 @@ impl SharedAppState {
         self.revs.operation += 1;
     }
 
+    pub fn is_zh(&self) -> bool {
+        self.settings
+            .locale
+            .get(..2)
+            .is_some_and(|p| p.eq_ignore_ascii_case("zh"))
+    }
+
     pub fn dock_model(&self) -> DockRenderModel {
         self.dock_model_with_drag(None, None, None, None, false)
     }
@@ -594,6 +619,24 @@ impl SharedAppState {
         )
     }
 
+    fn effective_collapsed_ring_cap(&self, cap_override: Option<usize>) -> usize {
+        let mut max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
+        if self.settings.taskbar_docked && !self.settings.glass_dock_expanded {
+            if let Some(cap) = cap_override {
+                max_rings = max_rings.min(cap);
+            }
+        }
+        if let Some(cap) = self
+            .settings
+            .mini_area("accounts")
+            .1
+            .map(|w| ((w - 24) / 32).max(1) as usize)
+        {
+            max_rings = max_rings.min(cap);
+        }
+        max_rings
+    }
+
     fn build_dock_model(
         &self,
         hovered_zone: Option<DockHitZone>,
@@ -603,20 +646,12 @@ impl SharedAppState {
         dragging_window: bool,
         cap_override: Option<usize>,
     ) -> DockRenderModel {
-        let mut max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
-        if self.settings.taskbar_docked && !self.settings.glass_dock_expanded {
-            if let Some(cap) = cap_override {
-                max_rings = max_rings.min(cap);
-            }
-        }
         let areas: BTreeMap<_, _> = zgs_core::settings::DEFAULT_DOCK_BLOCK_ORDER
             .iter()
             .map(|&id| (id.to_owned(), self.settings.mini_area(id)))
             .collect();
         let limit = areas["accounts"].1.map(|w| ((w - 24) / 32).max(1) as usize);
-        if let Some(cap) = limit {
-            max_rings = max_rings.min(cap);
-        }
+        let max_rings = self.effective_collapsed_ring_cap(cap_override);
         let (in_use_rings, unused_rings) = self.partition_eligible_dock_rings();
         let (collapsed_visible, collapsed_hidden) =
             select_collapsed_rings(&in_use_rings, &unused_rings, max_rings);
@@ -680,35 +715,47 @@ impl SharedAppState {
         }
     }
 
+    fn card_passes_dock_filters(
+        &self,
+        card: &zgs_core::providers::QuotaCard,
+        codex_tiers: &[String],
+        agy_tiers: &[String],
+    ) -> bool {
+        if !self.settings.is_provider_card_enabled(&card.provider) {
+            return false;
+        }
+        let dock_id = card.dock_item_id();
+        if self.settings.is_dock_item_hidden(
+            &card.provider,
+            &card.key,
+            &dock_id,
+            card.selector.as_deref(),
+        ) {
+            return false;
+        }
+        let tier = card
+            .badge
+            .as_deref()
+            .map(normalize_tier_name)
+            .unwrap_or("other");
+        if card.provider == "codex" && !codex_tiers.iter().any(|t| t == tier) {
+            return false;
+        }
+        if card.provider == "antigravity" && !agy_tiers.iter().any(|t| t == tier) {
+            return false;
+        }
+        true
+    }
+
     fn partition_eligible_dock_rings(&self) -> (Vec<(DockRingItem, bool)>, Vec<(DockRingItem, bool)>) {
         let codex_tiers = self.settings.visible_tiers("codex");
         let agy_tiers = self.settings.visible_tiers("antigravity");
         let now = Utc::now();
 
         let mut eligible: Vec<(DockRingItem, bool, bool)> = Vec::new();
-        let mut provider_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut provider_counts: BTreeMap<&str, usize> = BTreeMap::new();
         for card in &self.quota.cards {
-            if !self.settings.is_provider_card_enabled(&card.provider) {
-                continue;
-            }
-            let dock_id = card.dock_item_id();
-            if self.settings.is_dock_item_hidden(
-                &card.provider,
-                &card.key,
-                &dock_id,
-                card.selector.as_deref(),
-            ) {
-                continue;
-            }
-            let tier = card
-                .badge
-                .as_deref()
-                .map(normalize_tier_name)
-                .unwrap_or("other");
-            if card.provider == "codex" && !codex_tiers.iter().any(|t| t == tier) {
-                continue;
-            }
-            if card.provider == "antigravity" && !agy_tiers.iter().any(|t| t == tier) {
+            if !self.card_passes_dock_filters(card, &codex_tiers, &agy_tiers) {
                 continue;
             }
             let mode = self.settings.ring_window_mode_for(&card.provider);
@@ -738,7 +785,7 @@ impl SharedAppState {
             let in_use = self.activity.is_card_in_use(card);
             if rem.is_some() || card.balance_text.is_some() || card.active || in_use {
                 let urgent = rem.is_some_and(|r| r < 20.0) || card.error.is_some();
-                *provider_counts.entry(card.provider.clone()).or_default() += 1;
+                *provider_counts.entry(card.provider.as_str()).or_default() += 1;
                 let item = DockRingItem {
                     card_key: card.key.clone(),
                     provider: card.provider.clone(),
@@ -761,7 +808,7 @@ impl SharedAppState {
         let mut in_use_rings = Vec::new();
         let mut unused_rings = Vec::new();
         for (mut item, urgent, in_use) in eligible {
-            if provider_counts.get(&item.provider).copied().unwrap_or(0) > 1 {
+            if provider_counts.get(item.provider.as_str()).copied().unwrap_or(0) > 1 {
                 let idx = seen_by_provider.entry(item.provider.clone()).or_default();
                 *idx += 1;
                 item.account_index = Some(*idx);
@@ -776,35 +823,40 @@ impl SharedAppState {
     }
 
     pub fn scroll_accounts(&mut self, rows: isize) -> bool {
-        if !self.settings.glass_dock_expanded {
+        if !self.settings.glass_dock_expanded || !self.settings.use_taskbar_rings {
             return false;
         }
+        let (folded, width) = self.settings.mini_area("accounts");
+        if folded {
+            return false;
+        }
+        let cap = width
+            .map(|w| ((w - 24) / 32).max(1) as usize)
+            .unwrap_or(12)
+            .clamp(1, 12);
         let (used, idle) = self.partition_eligible_dock_rings();
-        let max = (used.len() + idle.len()).saturating_sub(self.dock_model().visible_rings.len());
+        let total = used.len() + idle.len();
+        let max = total.saturating_sub(cap.min(total));
         let old = self.ring_offset.min(max);
         self.ring_offset = old.saturating_add_signed(rows).min(max);
         self.ring_offset != old
     }
 
     pub fn eligible_in_use_ring_count(&self) -> usize {
-        self.partition_eligible_dock_rings().0.len()
+        let codex_tiers = self.settings.visible_tiers("codex");
+        let agy_tiers = self.settings.visible_tiers("antigravity");
+        self.quota
+            .cards
+            .iter()
+            .filter(|card| {
+                self.card_passes_dock_filters(card, &codex_tiers, &agy_tiers)
+                    && self.activity.is_card_in_use(card)
+            })
+            .count()
     }
 
     pub fn collapsed_overflow_stats(&self) -> (usize, usize) {
-        let mut max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
-        if self.settings.taskbar_docked && !self.settings.glass_dock_expanded {
-            if let Some(cap) = self.adaptive_ring_cap {
-                max_rings = max_rings.min(cap);
-            }
-        }
-        if let Some(cap) = self
-            .settings
-            .mini_area("accounts")
-            .1
-            .map(|w| ((w - 24) / 32).max(1) as usize)
-        {
-            max_rings = max_rings.min(cap);
-        }
+        let max_rings = self.effective_collapsed_ring_cap(self.adaptive_ring_cap);
         let (in_use_rings, unused_rings) = self.partition_eligible_dock_rings();
         let in_use_count = in_use_rings.len();
         let (_, collapsed_hidden) = select_collapsed_rings(&in_use_rings, &unused_rings, max_rings);
@@ -1055,7 +1107,7 @@ impl SharedAppState {
 
     pub fn preview_frame(&self) -> Option<PreviewCard> {
         let ui = &self.preview;
-        let zh = self.settings.locale.to_ascii_lowercase().starts_with("zh");
+        let zh = self.is_zh();
         Some(match ui.target.as_ref()? {
             PreviewTarget::Rate => PreviewCard::rate(&self.live_rate, &self.tokens, &self.turns, ui, &self.system, zh),
             PreviewTarget::Router => PreviewCard::router(&self.router, &self.settings.router_history_scope, ui, zh),
@@ -1136,7 +1188,9 @@ impl SharedAppState {
             if v.max() == 0 || !self.preview.hit(618, v.y, 19, v.h) {
                 return false;
             }
-            let y = point.unwrap().1;
+            let Some((_, y)) = point else {
+                return false;
+            };
             self.preview.drag = Some(if (v.top..v.top + v.thumb).contains(&y) { y - v.top } else { v.thumb / 2 });
         }
         if let (Some(dy), Some((_, y))) = (self.preview.drag, point) {
@@ -1159,10 +1213,13 @@ impl SharedAppState {
     fn refresh_turns(&mut self, mut turns: Vec<ConversationTurn>, activity: Option<&UsageActivitySnapshot>) {
         let mut increments = BTreeMap::<String, i64>::new();
         let local_usage = self.settings.usage_sources()[0];
-        if let Some(snapshot) = activity {
+        let active_selectors = activity
+            .map(|snap| &snap.home_selectors)
+            .unwrap_or(&self.activity.home_selectors);
+        if !active_selectors.is_empty() {
             for t in &mut turns {
                 let Some(home) = &t.codex_home else { continue };
-                let Some(sel) = snapshot.home_selectors.get(home) else { continue };
+                let Some(sel) = active_selectors.get(home) else { continue };
                 let Some(card) = self
                     .quota
                     .cards
@@ -1655,7 +1712,7 @@ pub fn notify_main_raw(main_hwnd_raw: isize, msg: u32) {
 
 /// Reload masked Codex accounts cache in background (NEVER on UI thread!).
 pub fn refresh_codex_accounts_cache(state: &Arc<RwLock<SharedAppState>>, main_hwnd: isize) {
-    let paths = state.read().unwrap().paths.clone();
+    let paths = read_state(state).paths.clone();
     let mut all_rows = Vec::new();
     let mut offset = 0usize;
     let mut total = 0usize;
@@ -1667,7 +1724,8 @@ pub fn refresh_codex_accounts_cache(state: &Arc<RwLock<SharedAppState>>, main_hw
             _ => break,
         }
     }
-    if let Ok(mut s) = state.write() {
+    {
+        let mut s = write_state(state);
         s.codex_accounts_cache = all_rows;
         s.codex_accounts_total = total;
         s.revs.accounts += 1;
@@ -1693,20 +1751,24 @@ pub fn trigger_quota_refresh_with_options(
     user_initiated: bool,
     force: bool,
 ) {
-    let coords = state.read().unwrap().coords.clone();
+    let coords = read_state(&state).coords.clone();
     if user_initiated {
         coords.quota_user_initiated.store(true, Ordering::Release);
     }
     if force {
         coords.quota_force_refresh.store(true, Ordering::Release);
     }
+    if user_initiated || force {
+        coords.activity_refresh_needed.store(true, Ordering::Release);
+    }
     if coords.quota_in_flight.swap(true, Ordering::AcqRel) {
         coords.quota_pending_rerun.store(true, Ordering::Release);
         return;
     }
     if user_initiated {
-        let zh = state.read().unwrap().settings.locale.starts_with("zh");
-        if let Ok(mut s) = state.write() {
+        let zh = read_state(&state).is_zh();
+        {
+            let mut s = write_state(&state);
             s.set_operation(
                 "refreshQuota",
                 "pending",
@@ -1722,8 +1784,8 @@ pub fn trigger_quota_refresh_with_options(
         if !coords.milestone_primed.swap(true, Ordering::AcqRel) {
             first_run = true;
             let (cached_cards, zh) = {
-                let s = state.read().unwrap();
-                (s.quota.cards.clone(), s.settings.locale.starts_with("zh"))
+                let s = read_state(&state);
+                (s.quota.cards.clone(), s.is_zh())
             };
             if let Ok(mut tr) = coords.milestone_tracker.lock() {
                 let _ = tr.evaluate(&cached_cards, false, zh);
@@ -1741,9 +1803,9 @@ pub fn trigger_quota_refresh_with_options(
             let force_now =
                 notify_user || first_run || coords.quota_force_refresh.swap(false, Ordering::AcqRel);
             first_run = false;
-            let (paths, settings) = {
-                let s = state.read().unwrap();
-                (s.paths.clone(), s.settings.clone())
+            let (paths, settings, zh) = {
+                let s = read_state(&state);
+                (s.paths.clone(), s.settings.clone(), s.is_zh())
             };
             let engine = QuotaEngine::new(paths);
             let mut snap = engine
@@ -1751,7 +1813,6 @@ pub fn trigger_quota_refresh_with_options(
                 .await;
             let now = Utc::now();
             let advice = recommend_codex_accounts(&snap.cards, now);
-            let zh = settings.locale.to_ascii_lowercase().starts_with("zh");
             let alert = coords
                 .milestone_tracker
                 .lock()
@@ -1760,7 +1821,8 @@ pub fn trigger_quota_refresh_with_options(
             let card_cnt = snap.cards.len();
             let err_cnt = snap.cards.iter().filter(|c| c.error.is_some()).count();
 
-            if let Ok(mut s) = state.write() {
+            {
+                let mut s = write_state(&state);
                 if s.preview.target.is_some() || s.window.panel_visible {
                     let rank: BTreeMap<_, _> = s.quota.cards.iter().enumerate().map(|(i, c)| (&c.key, i)).collect();
                     snap.cards.sort_by_key(|c| rank.get(&c.key).copied().unwrap_or(usize::MAX));
@@ -1787,7 +1849,8 @@ pub fn trigger_quota_refresh_with_options(
                 continue;
             }
             notify_user |= coords.quota_user_initiated.swap(false, Ordering::AcqRel);
-            if let Ok(mut s) = state.write() {
+            {
+                let mut s = write_state(&state);
                 if notify_user {
                     let msg = if err_cnt == 0 {
                         if zh {
@@ -1894,7 +1957,7 @@ pub fn trigger_router_history_fetch(
     rt: &tokio::runtime::Handle,
 ) {
     let (coords, seq, scope, project_key, slot_id, projects, supports_verify, category, outcome, query, offset) = {
-        let mut s = state.write().unwrap();
+        let mut s = write_state(&state);
         s.router_history_loading = true;
         s.revs.router += 1;
         (
@@ -1962,6 +2025,86 @@ pub fn trigger_router_history_fetch(
     });
 }
 
+const ACTIVITY_PROBE_INTERVAL: Duration = Duration::from_secs(7);
+
+struct LedgerDoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for LedgerDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
+/// Race-free sleep that returns `true` when shutdown has been signaled.
+/// Registers the `Notify` waiter via `enable()` *before* checking `coords.shutdown`
+/// so a concurrent `shutdown.store(true) + notify_waiters()` can never be lost.
+async fn sleep_or_shutdown(coords: &RuntimeCoords, dur: Duration) -> bool {
+    let notified = coords.shutdown_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if coords.shutdown.load(Ordering::Acquire) {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        _ = notified => true,
+        _ = tokio::time::sleep(dur) => coords.shutdown.load(Ordering::Acquire),
+    }
+}
+
+/// Race-free sleep that also wakes early on `wake` (e.g. `quota_wake`), returning
+/// `true` if shutdown was signaled either before entry or during the wait.
+async fn sleep_or_wake_or_shutdown(
+    coords: &RuntimeCoords,
+    wake: &tokio::sync::Notify,
+    dur: Duration,
+) -> bool {
+    let notified = coords.shutdown_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if coords.shutdown.load(Ordering::Acquire) {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        _ = notified => true,
+        _ = wake.notified() => coords.shutdown.load(Ordering::Acquire),
+        _ = tokio::time::sleep(dur) => coords.shutdown.load(Ordering::Acquire),
+    }
+}
+
+/// Signal background loops to stop, let the ledger task drop/flush `UnifiedTokenLedger`
+/// cleanly on the blocking pool, and shut down the Tokio runtime with a bounded timeout.
+pub fn shutdown_background_runtime(
+    state: &Arc<RwLock<SharedAppState>>,
+    runtime: tokio::runtime::Runtime,
+) {
+    let coords = read_state(state).coords.clone();
+    coords.shutdown.store(true, Ordering::Release);
+    coords.shutdown_notify.notify_waiters();
+    if coords.ledger_active.load(Ordering::Acquire) {
+        let (lock, cvar) = &*coords.ledger_done;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while !*done {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, timeout) = cvar
+                .wait_timeout(done, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            done = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+    runtime.shutdown_timeout(Duration::from_secs(2));
+}
+
 /// Start background Tokio runtime driving live tok/s scanning, system metrics, ledger, quota, Router & NamedPipe IPC.
 pub fn spawn_background_runtime(
     state: Arc<RwLock<SharedAppState>>,
@@ -1973,7 +2116,7 @@ pub fn spawn_background_runtime(
         .build()
         .expect("tokio runtime");
 
-    let inspect_only = main_hwnd_raw == 0 && state.read().unwrap().paths.isolated_data_root;
+    let inspect_only = main_hwnd_raw == 0 && read_state(&state).paths.isolated_data_root;
     if !inspect_only {
         let acc_state = state.clone();
         rt.spawn_blocking(move || refresh_codex_accounts_cache(&acc_state, main_hwnd_raw));
@@ -1996,7 +2139,7 @@ pub fn spawn_background_runtime(
     let rt_fast = rt.handle().clone();
     rt.spawn(async move {
         let (paths, coords) = {
-            let s = fast_state.read().unwrap();
+            let s = read_state(&fast_state);
             (s.paths.clone(), s.coords.clone())
         };
         let mut worker = Some((
@@ -2004,15 +2147,28 @@ pub fn spawn_background_runtime(
             SystemMetricsSampler::new(&paths),
         ));
         let mut first_pass = true;
+        let mut last_activity_at: Option<Instant> = None;
         loop {
+            if coords.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             let Some((mut scanner, mut sys)) = worker.take() else {
                 break;
             };
             let p = paths.clone();
             let reset_sys = coords.reset_sys_baselines.swap(false, Ordering::AcqRel);
-            let sys_enabled =
-                !inspect_only && fast_state.read().unwrap().settings.is_module_enabled(MODULE_SYSTEM_METRICS, true);
-            let sources = fast_state.read().unwrap().settings.usage_sources();
+            let force_activity = coords.activity_refresh_needed.swap(false, Ordering::AcqRel);
+            let probe_activity = !p.isolated_data_root
+                && (first_pass
+                    || force_activity
+                    || last_activity_at.is_none_or(|t| t.elapsed() >= ACTIVITY_PROBE_INTERVAL));
+            let (sys_enabled, sources) = {
+                let s = read_state(&fast_state);
+                (
+                    !inspect_only && s.settings.is_module_enabled(MODULE_SYSTEM_METRICS, true),
+                    s.settings.usage_sources(),
+                )
+            };
             let res = rt_fast
                 .spawn_blocking(move || {
                     if reset_sys {
@@ -2025,10 +2181,10 @@ pub fn spawn_background_runtime(
                     } else {
                         None
                     };
-                    let activity = if p.isolated_data_root {
-                        None
-                    } else {
+                    let activity = if probe_activity {
                         Some(detect_usage_activity(&p))
+                    } else {
+                        None
                     };
                     (scanner, sys, snap, speeds, metrics, activity)
                 })
@@ -2037,8 +2193,11 @@ pub fn spawn_background_runtime(
                 break;
             };
             worker = Some((scanner, sys));
+            if probe_activity {
+                last_activity_at = Some(Instant::now());
+            }
             let fast_tick = {
-                let mut s = fast_state.write().unwrap();
+                let mut s = write_state(&fast_state);
                 s.live_rate = snap.live_rate;
                 s.refresh_turns(snap.turns, activity_opt.as_ref());
                 s.model_speeds = speeds;
@@ -2063,14 +2222,16 @@ pub fn spawn_background_runtime(
                 first_pass = false;
                 crate::webview::trim_process_memory();
             }
-            tokio::time::sleep(Duration::from_millis(if inspect_only {
+            let wait_ms = if inspect_only {
                 200
             } else if fast_tick {
                 1000
             } else {
                 2000
-            }))
-            .await;
+            };
+            if sleep_or_shutdown(&coords, Duration::from_millis(wait_ms)).await {
+                break;
+            }
         }
     });
 
@@ -2082,6 +2243,7 @@ pub fn spawn_background_runtime(
     let router_state = state.clone();
     let rt_router = rt.handle().clone();
     rt.spawn(async move {
+        let coords = read_state(&router_state).coords.clone();
         let client = RouterClient::default();
         let mut was_enabled = false;
         let mut cached_days: Vec<RouterDayBucket> = Vec::new();
@@ -2089,21 +2251,34 @@ pub fn spawn_background_runtime(
         let mut last_days_at: Option<Instant> = None;
         let mut days_task: Option<tokio::task::JoinHandle<(String, Vec<RouterDayBucket>)>> = None;
         loop {
-            let enabled = router_state
-                .read()
-                .unwrap()
+            if coords.shutdown.load(Ordering::Acquire) {
+                if let Some(job) = days_task.take() {
+                    job.abort();
+                }
+                break;
+            }
+            let enabled = read_state(&router_state)
                 .settings
                 .is_module_enabled(MODULE_ROUTER, false);
             if enabled {
                 was_enabled = true;
                 let mut ov = client.poll_overview().await;
-                if !router_state.read().unwrap().settings.is_module_enabled(MODULE_ROUTER, false) {
+                if coords.shutdown.load(Ordering::Acquire) {
+                    if let Some(job) = days_task.take() {
+                        job.abort();
+                    }
+                    break;
+                }
+                if !read_state(&router_state)
+                    .settings
+                    .is_module_enabled(MODULE_ROUTER, false)
+                {
                     continue;
                 }
                 let mut hist_changed = false;
                 if ov.available && !ov.stale {
-                    if days_task.as_ref().is_some_and(|job| job.is_finished()) {
-                        if let Ok((instance, days)) = days_task.take().unwrap().await {
+                    if let Some(job) = days_task.take_if(|j| j.is_finished()) {
+                        if let Ok((instance, days)) = job.await {
                             if instance == ov.instance_id {
                                 cached_days = days;
                             }
@@ -2141,7 +2316,8 @@ pub fn spawn_background_runtime(
                     last_hist_sig.clear();
                     last_days_at = None;
                 }
-                let need_scoped_refresh = if let Ok(mut s) = router_state.write() {
+                let need_scoped_refresh = {
+                    let mut s = write_state(&router_state);
                     apply_router_poll(&mut s.router, ov);
                     s.revs.router += 1;
                     hist_changed
@@ -2150,8 +2326,6 @@ pub fn spawn_background_runtime(
                         && (s.router_history_mode
                             || !s.router_slot_id.is_empty()
                             || s.router_project_key != "all")
-                } else {
-                    false
                 };
                 if need_scoped_refresh {
                     trigger_router_history_fetch(router_state.clone(), main_hwnd_raw, &rt_router);
@@ -2165,7 +2339,8 @@ pub fn spawn_background_runtime(
                 cached_days.clear();
                 last_hist_sig.clear();
                 last_days_at = None;
-                if let Ok(mut s) = router_state.write() {
+                {
+                    let mut s = write_state(&router_state);
                     s.router = RouterOverview::default();
                     s.router_slot_id.clear();
                     s.router_scoped_days.clear();
@@ -2175,15 +2350,24 @@ pub fn spawn_background_runtime(
                 }
                 notify_state_dirty(&router_state, main_hwnd_raw);
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            if sleep_or_shutdown(&coords, Duration::from_secs(2)).await {
+                if let Some(job) = days_task.take() {
+                    job.abort();
+                }
+                break;
+            }
         }
     });
 
     // 4) Token ledger incremental refresh loop offloaded to blocking pool + immediate working-set trim
+    //    and guaranteed blocking-pool Drop on shutdown so any dirty ledger state flushes cleanly.
     let ledger_state = state.clone();
     let rt_ledger = rt.handle().clone();
+    let ledger_coords = read_state(&ledger_state).coords.clone();
+    ledger_coords.ledger_active.store(true, Ordering::Release);
     rt.spawn(async move {
-        let paths = ledger_state.read().unwrap().paths.clone();
+        let _done_guard = LedgerDoneGuard(ledger_coords.ledger_done.clone());
+        let paths = read_state(&ledger_state).paths.clone();
         let init = rt_ledger
             .spawn_blocking(move || {
                 let ledger = UnifiedTokenLedger::new(paths);
@@ -2194,7 +2378,8 @@ pub fn spawn_background_runtime(
         let Ok((ledger, init_summary)) = init else {
             return;
         };
-        if let Ok(mut s) = ledger_state.write() {
+        {
+            let mut s = write_state(&ledger_state);
             s.tokens = init_summary;
             s.revs.ledger += 1;
             s.revs.quota += 1;
@@ -2203,53 +2388,64 @@ pub fn spawn_background_runtime(
         crate::webview::trim_process_memory();
 
         let mut ledger_opt = Some(ledger);
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        loop {
-            let Some(mut ledger) = ledger_opt.take() else {
-                break;
-            };
-            let (sources, paths_clone, codex_cards_snap, quota_rev_before) = {
-                let s = ledger_state.read().unwrap();
-                let src = s.settings.usage_sources();
-                let cards_snap = if src[0] {
-                    s.quota.cards.clone()
-                } else {
-                    Vec::new()
+        if !sleep_or_shutdown(&ledger_coords, Duration::from_secs(5)).await {
+            while !ledger_coords.shutdown.load(Ordering::Acquire) {
+                let Some(mut ledger) = ledger_opt.take() else {
+                    break;
                 };
-                (src, s.paths.clone(), cards_snap, s.revs.quota)
-            };
-            let res = rt_ledger
-                .spawn_blocking(move || {
-                    let now = Utc::now();
-                    let summary = ledger.refresh_enabled(now, sources);
-                    let mut updated_cards = codex_cards_snap;
-                    let local_cal_changed = if sources[0] && !updated_cards.is_empty() {
-                        zgs_core::providers::refresh_codex_local_telemetry(&paths_clone, &mut updated_cards, now)
+                let (sources, paths_clone, codex_cards_snap, quota_rev_before) = {
+                    let s = read_state(&ledger_state);
+                    let src = s.settings.usage_sources();
+                    let cards_snap = if src[0] {
+                        s.quota.cards.clone()
                     } else {
-                        false
+                        Vec::new()
                     };
-                    (ledger, summary, local_cal_changed.then_some(updated_cards))
-                })
-                .await;
-            let Ok((ledger, summary, updated_cards_opt)) = res else {
-                break;
-            };
-            ledger_opt = Some(ledger);
-            if let Ok(mut s) = ledger_state.write() {
-                s.tokens = summary;
-                s.revs.ledger += 1;
-                if let Some(updated_cards) = updated_cards_opt {
-                    let s = &mut *s;
-                    merge_codex_local_telemetry_into_quota(
-                        &mut s.quota,
-                        &mut s.revs.quota,
-                        quota_rev_before,
-                        updated_cards,
-                    );
+                    (src, s.paths.clone(), cards_snap, s.revs.quota)
+                };
+                let res = rt_ledger
+                    .spawn_blocking(move || {
+                        let now = Utc::now();
+                        let summary = ledger.refresh_enabled(now, sources);
+                        let mut updated_cards = codex_cards_snap;
+                        let local_cal_changed = if sources[0] && !updated_cards.is_empty() {
+                            zgs_core::providers::refresh_codex_local_telemetry(
+                                &paths_clone,
+                                &mut updated_cards,
+                                now,
+                            )
+                        } else {
+                            false
+                        };
+                        (ledger, summary, local_cal_changed.then_some(updated_cards))
+                    })
+                    .await;
+                let Ok((ledger, summary, updated_cards_opt)) = res else {
+                    break;
+                };
+                ledger_opt = Some(ledger);
+                {
+                    let mut s = write_state(&ledger_state);
+                    s.tokens = summary;
+                    s.revs.ledger += 1;
+                    if let Some(updated_cards) = updated_cards_opt {
+                        let s = &mut *s;
+                        merge_codex_local_telemetry_into_quota(
+                            &mut s.quota,
+                            &mut s.revs.quota,
+                            quota_rev_before,
+                            updated_cards,
+                        );
+                    }
+                }
+                notify_state_dirty(&ledger_state, main_hwnd_raw);
+                if sleep_or_shutdown(&ledger_coords, Duration::from_secs(30)).await {
+                    break;
                 }
             }
-            notify_state_dirty(&ledger_state, main_hwnd_raw);
-            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+        if let Some(ledger) = ledger_opt.take() {
+            let _ = rt_ledger.spawn_blocking(move || drop(ledger)).await;
         }
     });
 
@@ -2258,10 +2454,13 @@ pub fn spawn_background_runtime(
     let quota_state = state.clone();
     let rt_q = rt.handle().clone();
     rt.spawn(async move {
-        let coords = quota_state.read().unwrap().coords.clone();
+        let coords = read_state(&quota_state).coords.clone();
         loop {
+            if coords.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             let (mins, codex_generating) = {
-                let s = quota_state.read().unwrap();
+                let s = read_state(&quota_state);
                 let is_gen = s
                     .live_rate
                     .providers
@@ -2275,9 +2474,14 @@ pub fn spawn_background_runtime(
             } else {
                 mins * 60
             };
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
-                _ = coords.quota_wake.notified() => {}
+            if sleep_or_wake_or_shutdown(
+                &coords,
+                &coords.quota_wake,
+                Duration::from_secs(wait_secs),
+            )
+            .await
+            {
+                break;
             }
         }
     });
@@ -2285,22 +2489,31 @@ pub fn spawn_background_runtime(
     // 6) Non-blocking GitHub Release update checker (15s after start, then every 12h; skipped in isolated tests)
     let upd_state = state.clone();
     rt.spawn(async move {
-        if upd_state.read().unwrap().paths.isolated_data_root {
+        let (isolated, coords) = {
+            let s = read_state(&upd_state);
+            (s.paths.isolated_data_root, s.coords.clone())
+        };
+        if isolated {
             return;
         }
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        if sleep_or_shutdown(&coords, Duration::from_secs(15)).await {
+            return;
+        }
         let mut notified_tag: Option<String> = None;
         loop {
+            if coords.shutdown.load(Ordering::Acquire) {
+                break;
+            }
             if let Some(info) = check_latest_release().await {
                 let should_notify = notified_tag.as_deref() != Some(info.tag_name.as_str());
                 let (enable_alerts, zh) = {
-                    let mut s = upd_state.write().unwrap();
+                    let mut s = write_state(&upd_state);
                     let changed = s.available_update.as_ref() != Some(&info);
                     s.available_update = Some(info.clone());
                     if changed {
                         s.revs.settings += 1;
                     }
-                    (s.settings.enable_alerts, s.settings.locale.starts_with("zh"))
+                    (s.settings.enable_alerts, s.is_zh())
                 };
                 notify_state_dirty(&upd_state, main_hwnd_raw);
                 if should_notify {
@@ -2323,7 +2536,9 @@ pub fn spawn_background_runtime(
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(12 * 3600)).await;
+            if sleep_or_shutdown(&coords, Duration::from_secs(12 * 3600)).await {
+                break;
+            }
         }
     });
 
@@ -2333,11 +2548,12 @@ pub fn spawn_background_runtime(
 /// Save settings asynchronously on blocking pool so UI thread never blocks on the 5s file lock.
 pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime::Handle, main_hwnd: isize) {
     let (zh, write_protected) = {
-        let s = state.read().unwrap();
-        (s.settings.locale.to_ascii_lowercase().starts_with("zh"), s.settings_write_protected)
+        let s = read_state(state);
+        (s.is_zh(), s.settings_write_protected)
     };
     if write_protected {
-        if let Ok(mut s) = state.write() {
+        {
+            let mut s = write_state(state);
             s.settings = s.settings.committed();
             s.revs.settings += 1;
             s.set_operation(
@@ -2358,7 +2574,7 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
         // Strict lock order: SETTINGS_WRITER -> brief state lock (never held across disk I/O).
         let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
         let (paths, snapshot, rev) = {
-            let s = st2.read().unwrap();
+            let s = read_state(&st2);
             if s.settings_write_protected {
                 return;
             }
@@ -2373,7 +2589,8 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
             apply_startup_registration(merged.open_at_login, &exe);
         }
         if let Ok(merged) = saved {
-            if let Ok(mut s) = st2.write() {
+            {
+                let mut s = write_state(&st2);
                 if s.revs.settings == rev {
                     s.settings = merged;
                     s.revs.settings += 1;
@@ -2381,7 +2598,8 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
             }
             notify_state_dirty(&st2, main_hwnd);
         } else if let Err(e) = saved {
-            if let Ok(mut s) = st2.write() {
+            {
+                let mut s = write_state(&st2);
                 if s.revs.settings == rev {
                     s.settings = s.settings.committed();
                     s.revs.settings += 1;
@@ -2420,7 +2638,7 @@ where
     rt.spawn_blocking(move || {
         let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
         let (paths, should_write, draft, out) = {
-            let s = st.read().unwrap();
+            let s = read_state(&st);
             if s.settings_write_protected {
                 return Err(("settings_unavailable", "Settings are write-protected.".into(), false));
             }
@@ -2434,7 +2652,7 @@ where
         let merged = draft
             .save_merged(&paths)
             .map_err(|e| ("settings_unavailable", e.to_string(), false))?;
-        let mut s = st.write().unwrap();
+        let mut s = write_state(&st);
         s.settings = merged;
         s.revs.settings += 1;
         if bump_config {
@@ -2463,7 +2681,7 @@ async fn handle_ipc_request(
 
     match req.method.as_str() {
         "host.describe" => {
-            let s = state.read().unwrap();
+            let s = read_state(&state);
             ApiResponseEnvelope::ok(
                 rid,
                 json!({
@@ -2483,11 +2701,11 @@ async fn handle_ipc_request(
             )
         }
         "window.inspect" => {
-            let insp = state.read().unwrap().window_inspection();
+            let insp = read_state(&state).window_inspection();
             ApiResponseEnvelope::ok(rid, json!(insp))
         }
         "plugin.list" => {
-            let mods = state.read().unwrap().settings.list_modules();
+            let mods = read_state(&state).settings.list_modules();
             ApiResponseEnvelope::ok(rid, json!(mods))
         }
         "plugin.setEnabled" => {
@@ -2507,9 +2725,7 @@ async fn handle_ipc_request(
             .await
             {
                 Ok(_) => {
-                    let res = state
-                        .read()
-                        .unwrap()
+                    let res = read_state(&state)
                         .settings
                         .list_modules()
                         .into_iter()
@@ -2522,7 +2738,7 @@ async fn handle_ipc_request(
             }
         }
         "ui.mini.preview" => {
-            let outcome = state.write().unwrap().preview_command(&params);
+            let outcome = write_state(&state).preview_command(&params);
             match outcome {
                 Ok(data) => {
                     if params["action"] != "status" && main_hwnd != 0 {
@@ -2535,7 +2751,7 @@ async fn handle_ipc_request(
         }
         "ui.codex.history.export" => {
             let (rows, at) = {
-                let s = state.read().unwrap();
+                let s = read_state(&state);
                 if !s.settings.usage_sources()[0] {
                     return ApiResponseEnvelope::err(rid, "data_unavailable", "Local usage disabled.", false);
                 }
@@ -2549,7 +2765,7 @@ async fn handle_ipc_request(
             }
         }
         "ui.mini.get" => {
-            let s = state.read().unwrap();
+            let s = read_state(&state);
             let dock_blocks: Vec<Value> = if !s.window.block_bounds.is_empty() {
                 s.window
                     .block_bounds
@@ -2609,7 +2825,7 @@ async fn handle_ipc_request(
             .await
             {
                 Ok((mut resp, _)) => {
-                    resp["uiRevision"] = Value::from(state.read().unwrap().ui_revision);
+                    resp["uiRevision"] = Value::from(read_state(&state).ui_revision);
                     push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
                     notify_state_dirty(&state, main_hwnd);
                     ApiResponseEnvelope::ok(rid, resp)
@@ -2661,7 +2877,7 @@ async fn handle_ipc_request(
             {
                 Ok((changed, _)) => {
                     let (order, rev) = {
-                        let s = state.read().unwrap();
+                        let s = read_state(&state);
                         (s.settings.dock_block_order.clone(), s.ui_revision)
                     };
                     if changed {
@@ -2710,7 +2926,7 @@ async fn handle_ipc_request(
                 false
             };
             let resp = {
-                let mut s = state.write().unwrap();
+                let mut s = write_state(&state);
                 if open_opt == Some(false) {
                     s.ring_offset = 0;
                 }
@@ -2751,7 +2967,7 @@ async fn handle_ipc_request(
             let hist_req = params.get("history").and_then(|v| v.as_bool()).unwrap_or(false);
             let details_req = params.get("details").and_then(|v| v.as_bool()).unwrap_or(false);
             {
-                let mut s = state.write().unwrap();
+                let mut s = write_state(&state);
                 if let Some(pk) = params.get("projectKey").and_then(|v| v.as_str()) {
                     s.router_slot_id.clear();
                     s.reset_history_page();
@@ -2814,11 +3030,11 @@ async fn handle_ipc_request(
                 let loaded = rt
                     .spawn_blocking(move || {
                         let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-                        let paths = st_bg.read().unwrap().paths.clone();
+                        let paths = read_state(&st_bg).paths.clone();
                         AppSettings::load_checked(&paths)
                     })
                     .await;
-                let mut s = state.write().unwrap();
+                let mut s = write_state(&state);
                 match loaded {
                     Ok(Ok(next)) => {
                         s.settings = next;
@@ -2837,13 +3053,17 @@ async fn handle_ipc_request(
                     }
                 }
             }
+            read_state(&state)
+                .coords
+                .activity_refresh_needed
+                .store(true, Ordering::Release);
             trigger_quota_refresh_with_options(state.clone(), main_hwnd, &rt, false, true);
             push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
             notify_state_dirty(&state, main_hwnd);
             ApiResponseEnvelope::ok(rid, json!({}))
         }
         "accounts.manage" => {
-            let paths = state.read().unwrap().paths.clone();
+            let paths = read_state(&state).paths.clone();
             let action = params
                 .get("action")
                 .and_then(|v| v.as_str())
@@ -2903,7 +3123,7 @@ async fn handle_ipc_request(
             }
         }
         "codex.accounts.manage" => {
-            let paths = state.read().unwrap().paths.clone();
+            let paths = read_state(&state).paths.clone();
             let action = params
                 .get("action")
                 .and_then(|v| v.as_str())
@@ -2932,7 +3152,7 @@ async fn handle_ipc_request(
             }
         }
         "cockpit.accounts.manage" => {
-            let paths = state.read().unwrap().paths.clone();
+            let paths = read_state(&state).paths.clone();
             let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("list");
             if action == "sync" {
                 match sync_cockpit_accounts(&paths).await {
@@ -2997,13 +3217,13 @@ pub fn handle_webview_message(
             trigger_quota_refresh(state.clone(), main_hwnd, rt, true);
         }
         "syncCockpit" => {
-            let coords = state.read().unwrap().coords.clone();
+            let coords = read_state(state).coords.clone();
             if coords.sync_in_flight.swap(true, Ordering::AcqRel) {
                 return None;
             }
             let (paths, zh) = {
-                let mut s = state.write().unwrap();
-                let zh = s.settings.locale.starts_with("zh");
+                let mut s = write_state(state);
+                let zh = s.is_zh();
                 s.set_operation(
                     "syncCockpit",
                     "pending",
@@ -3111,8 +3331,8 @@ pub fn handle_webview_message(
                 .unwrap_or_default();
             let all = v.get("all").and_then(|x| x.as_bool()).unwrap_or(false);
             let (paths, files, zh) = {
-                let mut s = state.write().unwrap();
-                let zh = s.settings.locale.starts_with("zh");
+                let mut s = write_state(state);
+                let zh = s.is_zh();
                 let files = s.import_preview.files.clone();
                 s.set_operation(
                     "importCodex",
@@ -3154,8 +3374,8 @@ pub fn handle_webview_message(
         "removeCodexAccount" => {
             if let Some(id) = v.get("id").and_then(|x| x.as_str()).map(String::from) {
                 let (paths, zh) = {
-                    let mut s = state.write().unwrap();
-                    let zh = s.settings.locale.starts_with("zh");
+                    let mut s = write_state(state);
+                    let zh = s.is_zh();
                     s.set_operation(
                         "removeCodex",
                         "pending",
@@ -3202,8 +3422,8 @@ pub fn handle_webview_message(
                 let provider = v.get("provider").and_then(|x| x.as_str()).unwrap_or("");
                 let mod_id = provider_module_id(provider);
                 {
-                    let mut s = state.write().unwrap();
-                    let zh = s.settings.locale.starts_with("zh");
+                    let mut s = write_state(state);
+                    let zh = s.is_zh();
                     s.settings
                         .set_dock_item_hidden_with_aliases(dock_id, &[card_key, provider, mod_id], hidden);
                     s.revs.settings += 1;
@@ -3227,8 +3447,8 @@ pub fn handle_webview_message(
         }
         "clearHiddenItems" => {
             {
-                let mut s = state.write().unwrap();
-                let zh = s.settings.locale.starts_with("zh");
+                let mut s = write_state(state);
+                let zh = s.is_zh();
                 s.settings.hidden_dock_items.clear();
                 s.revs.settings += 1;
                 s.revs.quota += 1;
@@ -3249,7 +3469,7 @@ pub fn handle_webview_message(
             ) {
                 let tiers: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(String::from)).collect();
                 {
-                    let mut s = state.write().unwrap();
+                    let mut s = write_state(state);
                     s.settings.set_visible_tiers(prov, tiers);
                     s.revs.settings += 1;
                     s.revs.quota += 1;
@@ -3266,7 +3486,7 @@ pub fn handle_webview_message(
                     .and_then(|x| x.as_str())
                     .filter(|s| !s.is_empty() && *s != "default");
                 {
-                    let mut s = state.write().unwrap();
+                    let mut s = write_state(state);
                     s.settings.set_provider_ring_window_mode(prov, mode);
                     s.revs.settings += 1;
                     s.revs.quota += 1;
@@ -3280,7 +3500,7 @@ pub fn handle_webview_message(
             if let Some(block_id) = v.get("blockId").and_then(|x| x.as_str()) {
                 let before = v.get("beforeBlockId").and_then(|x| x.as_str());
                 let changed = {
-                    let mut s = state.write().unwrap();
+                    let mut s = write_state(state);
                     let ok = s.settings.move_dock_block(block_id, before).unwrap_or(false);
                     if ok {
                         s.ui_revision += 1;
@@ -3299,7 +3519,7 @@ pub fn handle_webview_message(
             if let Some(pk) = v.get("projectKey").and_then(|x| x.as_str()) {
                 let is_all = pk.trim().is_empty() || pk.eq_ignore_ascii_case("all");
                 let need_fetch = {
-                    let mut s = state.write().unwrap();
+                    let mut s = write_state(state);
                     s.reset_history_page();
                     s.router_slot_id.clear();
                     s.router_project_key = if is_all { "all".into() } else { pk.to_string() };
@@ -3322,7 +3542,7 @@ pub fn handle_webview_message(
                 .map(str::trim)
                 .unwrap_or("");
             let need_fetch = {
-                let mut s = state.write().unwrap();
+                let mut s = write_state(state);
                 s.reset_history_page();
                 s.router_slot_id = sid.to_string();
                 if sid.is_empty() && s.router_project_key == "all" {
@@ -3338,7 +3558,7 @@ pub fn handle_webview_message(
         }
         "setRouterViewMode" => {
             {
-                let mut s = state.write().unwrap();
+                let mut s = write_state(state);
                 if let Some(h) = v.get("historyMode").and_then(|x| x.as_bool()) {
                     s.router_history_mode = h;
                 }
@@ -3350,12 +3570,9 @@ pub fn handle_webview_message(
             trigger_router_history_fetch(state.clone(), main_hwnd, rt);
             notify_state_dirty(state, main_hwnd);
         }
-        "loadRouterHistory" => {
-            trigger_router_history_fetch(state.clone(), main_hwnd, rt);
-        }
         "setRouterFilters" => {
             {
-                let mut s = state.write().unwrap();
+                let mut s = write_state(state);
                 if let Some(cat) = v.get("category").and_then(|x| x.as_str()) {
                     s.router_history_category = cat.to_string();
                 }
@@ -3380,7 +3597,7 @@ pub fn handle_webview_message(
                 .get("projectKey")
                 .and_then(|x| x.as_str())
                 .map(String::from)
-                .unwrap_or_else(|| state.read().unwrap().router_project_key.clone());
+                .unwrap_or_else(|| read_state(state).router_project_key.clone());
             return Some(UiCommand::ExportRouterCsv(pk));
         }
         "routerControl" => {
@@ -3406,7 +3623,7 @@ pub fn handle_webview_message(
             let position = v.get("position").and_then(|x| x.as_i64());
             let queued_only = v.get("queuedOnly").and_then(|x| x.as_bool()).unwrap_or(false);
             let (instance_id, stale, zh, action, native_stop) = {
-                let s = state.read().unwrap();
+                let s = read_state(state);
                 let router = &s.router;
                 let mut action = ctrl_action.clone();
                 let mut stop = None;
@@ -3539,7 +3756,7 @@ pub fn handle_webview_message(
                 v.get("enabled").and_then(|x| x.as_bool()),
             ) {
                 {
-                    let mut s = state.write().unwrap();
+                    let mut s = write_state(state);
                     s.settings.set_module_enabled(id, en);
                     s.revs.settings += 1;
                 }
@@ -3555,7 +3772,7 @@ pub fn handle_webview_message(
             let mut wake_quota = false;
             let mut reload_router_hist = false;
             {
-                let mut s = state.write().unwrap();
+                let mut s = write_state(state);
                 match key {
                     "usageBoardCollapsedLedgers" | "usageProviderOrder" => {
                         let values = val
@@ -3687,7 +3904,7 @@ pub fn handle_webview_message(
                 s.revs.settings += 1;
             }
             if wake_quota {
-                state.read().unwrap().coords.quota_wake.notify_one();
+                read_state(state).coords.quota_wake.notify_one();
             }
             if reload_router_hist {
                 trigger_router_history_fetch(state.clone(), main_hwnd, rt);
@@ -4270,5 +4487,139 @@ mod tests {
         assert_eq!(s.adaptive_ring_cap, None);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn refresh_turns_preserves_cached_activity_on_throttled_ticks_and_drag_handles_none_point() {
+        let tmp = std::env::temp_dir().join(format!("zgs-throttle-test-{}", uuid::Uuid::new_v4().simple()));
+        let mut paths = AppPaths::for_data_dir(tmp.clone());
+        paths.cockpit_dir = tmp.join("cockpit");
+        paths.bridge_registry = tmp.join("bridge").join("instances.json");
+        let mut s = SharedAppState::new(paths);
+        let now = Utc::now();
+        let mut card = test_card("codex.main", "codex", 35.0, "local", Some("h1"));
+        card.windows[0].resets_at = Some(now + chrono::Duration::days(4));
+        s.quota.cards = vec![card];
+        s.activity.home_selectors.insert("home-a".into(), "codex.main".into());
+
+        let mk_turn = |out_tok: i64| ConversationTurn {
+            provider_id: "codex".into(),
+            instance_label: "Codex".into(),
+            session_id: "s1".into(),
+            turn_id: "t1".into(),
+            model: Some("gpt-5".into()),
+            effort: None,
+            service_tier: None,
+            project_name: None,
+            title: Some("Task".into()),
+            codex_home: Some("home-a".into()),
+            instance_remaining_percent: None,
+            started_at: now - chrono::Duration::seconds(10),
+            observed_at: now,
+            input_tokens: Some(1000),
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            output_tokens: out_tok,
+            elapsed_seconds: 10.0,
+            completed: false,
+            interrupted: false,
+            stale: false,
+            first_token_seconds: None,
+            turn_avg_tok_s: None,
+            last_response_tok_s: None,
+            window_tok_s: 10.0,
+            confirmed_tok_s: 10.0,
+            estimated_tok_s: 0.0,
+            turn_llm_output_tokens: 0,
+            turn_llm_duration_secs: 0.0,
+            turn_model_buckets: Vec::new(),
+            phase: "generating".into(),
+            cache_hit_percent: None,
+        };
+
+        // Pass 1 with explicit activity snapshot, Pass 2 throttled (activity = None):
+        // ring remaining % and observed token delta MUST stay populated without flickering!
+        let snap = s.activity.clone();
+        s.refresh_turns(vec![mk_turn(200)], Some(&snap));
+        assert_eq!(s.turns[0].instance_remaining_percent, Some(65.0));
+
+        s.refresh_turns(vec![mk_turn(500)], None);
+        assert_eq!(s.turns[0].instance_remaining_percent, Some(65.0));
+        assert_eq!(s.samples["codex.main"]["7d"].observed, 300);
+
+        // Scrollbar drag start with point=None must return false without panicking even when pointer was over bar.
+        s.preview.select(PreviewTarget::Rate, true);
+        s.turns = (0..8).map(|i| {
+            let mut t = mk_turn(100 + i);
+            t.session_id = format!("s{i}");
+            t
+        }).collect();
+        s.preview.pointer = Some((622, 120));
+        assert!(!s.drag_preview(None, true, false));
+
+        // eligible_in_use_ring_count must match partition_eligible_dock_rings().0.len()
+        s.activity.provider_active.insert("codex".into(), Some(true));
+        s.activity.active_codex_selectors = Some(["codex.main".into()].into_iter().collect());
+        assert_eq!(s.eligible_in_use_ring_count(), s.partition_eligible_dock_rings().0.len());
+        assert_eq!(s.eligible_in_use_ring_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sleep_or_shutdown_has_no_lost_wakeup_race() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // 1) Pre-signaled shutdown (notify_waiters already fired before sleep_or_shutdown):
+            //    must return immediately instead of waiting 30s.
+            let coords = Arc::new(RuntimeCoords::default());
+            coords.shutdown.store(true, Ordering::Release);
+            coords.shutdown_notify.notify_waiters();
+            let t0 = Instant::now();
+            assert!(sleep_or_shutdown(&coords, Duration::from_secs(30)).await);
+            assert!(
+                sleep_or_wake_or_shutdown(&coords, &coords.quota_wake, Duration::from_secs(30))
+                    .await
+            );
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "pre-signaled shutdown should wake immediately, took {:?}",
+                t0.elapsed()
+            );
+
+            // 2) Concurrent shutdown while parked in sleep_or_shutdown + sleep_or_wake_or_shutdown.
+            let coords2 = Arc::new(RuntimeCoords::default());
+            let c_a = coords2.clone();
+            let c_b = coords2.clone();
+            let waiter_a = tokio::spawn(async move {
+                sleep_or_shutdown(&c_a, Duration::from_secs(30)).await
+            });
+            let waiter_b = tokio::spawn(async move {
+                sleep_or_wake_or_shutdown(&c_b, &c_b.quota_wake, Duration::from_secs(30)).await
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let t1 = Instant::now();
+            coords2.shutdown.store(true, Ordering::Release);
+            coords2.shutdown_notify.notify_waiters();
+            assert!(waiter_a.await.unwrap());
+            assert!(waiter_b.await.unwrap());
+            assert!(
+                t1.elapsed() < Duration::from_secs(1),
+                "concurrent shutdown should wake promptly, took {:?}",
+                t1.elapsed()
+            );
+
+            // 3) Normal quota_wake and timeout return false while shutdown is unset.
+            let coords3 = Arc::new(RuntimeCoords::default());
+            coords3.quota_wake.notify_one();
+            assert!(
+                !sleep_or_wake_or_shutdown(&coords3, &coords3.quota_wake, Duration::from_secs(30))
+                    .await
+            );
+            assert!(!sleep_or_shutdown(&coords3, Duration::from_millis(5)).await);
+        });
     }
 }

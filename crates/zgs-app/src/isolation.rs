@@ -379,10 +379,23 @@ fn build_cmdline(exe: &str, args: &[String]) -> String {
     parts.join(" ")
 }
 
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE(ptr::null_mut());
+        }
+    }
+}
+
 /// Acquire single-instance mutex; if another instance exists, signal its activation event and return None.
-pub fn acquire_single_instance(isolated_data_root: bool) -> Option<HANDLE> {
+pub fn acquire_single_instance(isolated_data_root: bool) -> Option<SingleInstanceGuard> {
     if isolated_data_root {
-        return Some(HANDLE(ptr::null_mut()));
+        return Some(SingleInstanceGuard(HANDLE(ptr::null_mut())));
     }
     let name = wide(INSTANCE_MUTEX_NAME);
     unsafe {
@@ -398,7 +411,7 @@ pub fn acquire_single_instance(isolated_data_root: bool) -> Option<HANDLE> {
             }
             return None;
         }
-        Some(mutex)
+        Some(SingleInstanceGuard(mutex))
     }
 }
 

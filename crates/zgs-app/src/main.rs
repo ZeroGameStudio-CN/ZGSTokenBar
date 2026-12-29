@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HDC, InvalidateRect,
+    PAINTSTRUCT,
+};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
@@ -24,31 +27,32 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-    VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_MBUTTON,
+    VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, IDC_SIZEALL, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PostQuitMessage,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SM_CXDRAG, SM_CYDRAG, SW_HIDE, SW_SHOWNORMAL,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_INPUT, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SetCursor, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 use zgs_core::ipc::UiBounds;
-use zgs_core::paths::AppPaths;
+use zgs_core::paths::{AppPaths, appdata_local};
 use zgs_core::providers::accounts::manage_codex_accounts;
 
 use crate::dock::{BlockDropTarget, DockHitZone, DockRenderer, PreviewRenderer, PreviewState, PreviewTarget};
 use crate::state::{
     DomainRevs, ImportPreviewState, SharedAppState, UiCommand, WM_STATE_UPDATED, WM_UI_COMMAND,
-    handle_webview_message, notify_state_dirty, save_settings_bg, spawn_background_runtime,
-    trigger_quota_refresh, trigger_router_history_fetch,
+    handle_webview_message, notify_state_dirty, read_state, save_settings_bg,
+    shutdown_background_runtime, spawn_background_runtime, trigger_quota_refresh,
+    trigger_router_history_fetch, write_state,
 };
 use crate::taskbar::{
     TaskbarHostState, detach_child, display_topology_key, find_taskbar_near_rect,
@@ -61,7 +65,9 @@ use crate::tray::{
     CMD_STRATEGY, CMD_TOGGLE_COLLAPSE, CMD_TOGGLE_DOCK, CMD_TOGGLE_OVERFLOW, CMD_USAGE,
     NIN_BALLOONUSERCLICK, TrayIcon, WM_TRAY_CALLBACK, pick_codex_json_files, pick_save_csv_path,
 };
-use crate::webview::{WM_WEBVIEW_MESSAGE, WebPanelHost, place_popup_near_anchor};
+use crate::webview::{
+    WM_WEBVIEW_MESSAGE, WebPanelHost, disable_dwm_transitions, place_popup_near_anchor,
+};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
@@ -287,9 +293,117 @@ fn parse_startup_args() -> bool {
     open_settings
 }
 
+fn panic_log_path(paths: &AppPaths) -> std::path::PathBuf {
+    if paths.isolated_data_root {
+        paths.data_dir.join("diagnostics").join("last-panic.log")
+    } else {
+        appdata_local()
+            .join("ZGSTokenBar")
+            .join("diagnostics")
+            .join("last-panic.log")
+    }
+}
+
+fn sanitize_panic_payload(raw: &str) -> String {
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for tok in raw.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        let clean = tok.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '{' | '}' | '[' | ']'));
+        let clean_lower = clean.to_ascii_lowercase();
+        if redact_next {
+            redact_next = false;
+            out.push("[REDACTED]".to_string());
+            continue;
+        }
+        if matches!(clean_lower.as_str(), "bearer" | "authorization:" | "authorization") {
+            out.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        if clean.starts_with("sk-")
+            || clean.starts_with("eyJ")
+            || clean.starts_with("ya29.")
+            || clean.starts_with("ghp_")
+            || clean.starts_with("gho_")
+            || clean.contains('@')
+        {
+            out.push("[REDACTED]".to_string());
+            continue;
+        }
+        if let Some((k, _)) = tok.split_once('=').or_else(|| tok.split_once(':')) {
+            let kl = k.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-').to_ascii_lowercase();
+            if ["token", "secret", "password", "passwd", "api_key", "apikey", "cookie", "authorization", "credential"]
+                .iter()
+                .any(|s| kl.contains(s))
+            {
+                out.push(format!("{k}=[REDACTED]"));
+                continue;
+            }
+        }
+        if lower.len() > 64 && clean.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')) {
+            out.push("[REDACTED]".to_string());
+            continue;
+        }
+        out.push(tok.to_string());
+    }
+    let joined = out.join(" ");
+    const MAX_CHARS: usize = 512;
+    if joined.chars().count() <= MAX_CHARS {
+        joined
+    } else {
+        let mut s: String = joined.chars().take(MAX_CHARS).collect();
+        s.push_str("...");
+        s
+    }
+}
+
+fn write_panic_report(path: &std::path::Path, location: &str, payload: &str) {
+    let ts = chrono::Utc::now().to_rfc3339();
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    let sanitized = sanitize_panic_payload(payload);
+    let body = format!(
+        "timestamp={ts}\nversion={}\npid={}\nthread={thread}\nlocation={location}\npayload={sanitized}\n",
+        zgs_core::PRODUCT_VERSION,
+        std::process::id(),
+    );
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, body.as_bytes());
+}
+
+fn install_panic_hook(paths: &AppPaths) {
+    let log_path = panic_log_path(paths);
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                *s
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "non-string panic payload"
+            };
+            write_panic_report(&log_path, &loc, payload);
+        }));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prev(info);
+        }));
+    }));
+}
+
 fn main() {
     let open_settings_on_start = parse_startup_args();
     let paths = AppPaths::resolve();
+    install_panic_hook(&paths);
 
     // Short-lived packaged acceptance host: same scanner, IPC handler and
     // inspection payload, no tray, taskbar, network or ledger workers.
@@ -298,14 +412,19 @@ fn main() {
             return;
         }
         let state = Arc::new(RwLock::new(SharedAppState::new(paths)));
-        let _runtime = spawn_background_runtime(state.clone(), 0);
+        let runtime = spawn_background_runtime(state.clone(), 0);
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            if state.read().unwrap().pending_commands.iter().any(|c| matches!(c, UiCommand::Quit)) {
-                return;
+            if read_state(&state)
+                .pending_commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::Quit))
+            {
+                break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        shutdown_background_runtime(&state, runtime);
         return;
     }
 
@@ -329,7 +448,10 @@ fn main() {
     let state = Arc::new(RwLock::new(SharedAppState::new(paths)));
 
     unsafe {
-        let hinst = GetModuleHandleW(None).unwrap();
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            CoUninitialize();
+            return;
+        };
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
 
         let broadcast_cls = WNDCLASSW {
@@ -351,7 +473,6 @@ fn main() {
         RegisterClassW(&dock_cls);
 
         let preview_cls = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(preview_wnd_proc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_HAND).unwrap_or(cursor),
@@ -393,16 +514,17 @@ fn main() {
             w!("ZGSTokenBarPreviewClass"),
             w!("ZGSTokenBar Preview"),
             WS_POPUP,
-            100,
-            100,
-            PreviewRenderer::UNIFIED_LOGICAL_WIDTH,
-            PreviewRenderer::UNIFIED_LOGICAL_HEIGHT,
+            0,
+            0,
+            1,
+            1,
             None,
             None,
             Some(hinst.into()),
             None,
         )
         .expect("create preview window");
+        disable_dwm_transitions(preview_hwnd);
 
         let panel_hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -447,7 +569,7 @@ fn main() {
         });
         sync_placement(&ctx, false);
 
-        let isolated_root = ctx.state.read().unwrap().paths.isolated_data_root;
+        let isolated_root = read_state(&ctx.state).paths.isolated_data_root;
         UI_CTX.with(|cell| *cell.borrow_mut() = Some(ctx.clone()));
         isolation::start_activate_listener(
             broadcast_hwnd.0 as isize,
@@ -493,17 +615,17 @@ fn main() {
         if let Some(ctx) = ctx {
             ctx.explicit_quit.store(true, Ordering::Release);
             let dh = ctx.dock();
-            let mut tb = ctx.taskbar.borrow_mut();
-            if tb.embedded {
-                detach_child(dh, &mut tb);
+            if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
+                if tb.embedded {
+                    detach_child(dh, &mut tb);
+                }
             }
-            drop(tb);
             let _ = DestroyWindow(dh);
             let _ = DestroyWindow(ctx.preview_hwnd);
             let _ = DestroyWindow(ctx.panel.hwnd);
             let _ = DestroyWindow(ctx.broadcast_hwnd);
         }
-        drop(runtime);
+        shutdown_background_runtime(&state, runtime);
         CoUninitialize();
     }
 }
@@ -533,76 +655,18 @@ fn adapt_taskbar_ring_cap(
     expanded: bool,
     is_dragging: bool,
 ) -> bool {
-    let mut s = ctx.state.write().unwrap();
+    let mut s = write_state(&ctx.state);
     state::apply_adaptive_taskbar_ring_cap(&mut s, clear_lw, docked, expanded, is_dragging, |st, c| {
         DockRenderer::logical_width(&st.dock_model_for_cap(Some(c)))
     })
 }
 
-fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
-    let dock_hwnd = ctx.dock();
-    let (hovered, pressed, drag_blk, guide_x, drag_win, is_dragging) = ctx
-        .interaction
-        .try_borrow()
-        .map(|i| {
-            let (h, p, b, g, w) = i.drag_render_params();
-            (h, p, b, g, w, i.is_dragging())
-        })
-        .unwrap_or((None, None, None, None, false, false));
-
-    // Track multi-monitor + session-class topology changes and restore saved profile per topology.
-    if !is_dragging {
-        let topo = display_topology_key(is_remote_session());
-        if !topo.is_empty() {
-            if let Ok(mut s) = ctx.state.write() {
-                if s.last_topology_key != topo {
-                    if !s.last_topology_key.is_empty() {
-                        let prev = s.last_topology_key.clone();
-                        s.save_topology_placement(&prev);
-                    }
-                    if !s.restore_topology_placement(&topo) {
-                        let dpi = s.window.dpi.max(96) as i32;
-                        let w = DockRenderer::logical_width(&s.dock_model()) * dpi / 96;
-                        taskbar::legacy::restore(
-                            &mut s.settings,
-                            is_remote_session(),
-                            w,
-                            DOCK_LOGICAL_HEIGHT * dpi / 96,
-                        );
-                    }
-                    s.last_topology_key = topo;
-                }
-            }
-        }
-    }
-
-    let (mut model, docked, expanded, embed, monitor_key, dock_x, win_x, win_y, enable_anim) = {
-        let s = ctx.state.read().unwrap();
-        let custom_x = s
-            .settings
-            .extra
-            .get("dockTaskbarX")
-            .and_then(|v| v.as_i64())
-            .map(|x| x as i32);
-        let mon_key = s
-            .settings
-            .extra
-            .get("dockTaskbarMonitor")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        (
-            s.dock_model_with_drag(hovered, pressed, drag_blk.clone(), guide_x, drag_win),
-            s.settings.taskbar_docked,
-            s.settings.glass_dock_expanded,
-            s.settings.embed_in_taskbar,
-            mon_key,
-            custom_x,
-            s.settings.window_x,
-            s.settings.window_y,
-            s.settings.enable_animations,
-        )
-    };
-    let mut target_lw = DockRenderer::logical_width(&model);
+fn update_width_animation(
+    ctx: &UiThreadContext,
+    target_lw: i32,
+    enable_anim: bool,
+    is_dragging: bool,
+) -> i32 {
     let mut effective_lw = target_lw;
     if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
         if !enable_anim || is_dragging {
@@ -630,6 +694,73 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
             inter.anim_target = target_lw;
         }
     }
+    effective_lw
+}
+
+fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
+    let dock_hwnd = ctx.dock();
+    let (hovered, pressed, drag_blk, guide_x, drag_win, is_dragging) = ctx
+        .interaction
+        .try_borrow()
+        .map(|i| {
+            let (h, p, b, g, w) = i.drag_render_params();
+            (h, p, b, g, w, i.is_dragging())
+        })
+        .unwrap_or((None, None, None, None, false, false));
+
+    // Track multi-monitor + session-class topology changes and restore saved profile per topology.
+    if !is_dragging {
+        let topo = display_topology_key(is_remote_session());
+        if !topo.is_empty() {
+            let mut s = write_state(&ctx.state);
+            if s.last_topology_key != topo {
+                if !s.last_topology_key.is_empty() {
+                    let prev = s.last_topology_key.clone();
+                    s.save_topology_placement(&prev);
+                }
+                if !s.restore_topology_placement(&topo) {
+                    let dpi = s.window.dpi.max(96) as i32;
+                    let w = DockRenderer::logical_width(&s.dock_model()) * dpi / 96;
+                    taskbar::legacy::restore(
+                        &mut s.settings,
+                        is_remote_session(),
+                        w,
+                        DOCK_LOGICAL_HEIGHT * dpi / 96,
+                    );
+                }
+                s.last_topology_key = topo;
+            }
+        }
+    }
+
+    let (mut model, docked, expanded, embed, monitor_key, dock_x, win_x, win_y, enable_anim) = {
+        let s = read_state(&ctx.state);
+        let custom_x = s
+            .settings
+            .extra
+            .get("dockTaskbarX")
+            .and_then(|v| v.as_i64())
+            .map(|x| x as i32);
+        let mon_key = s
+            .settings
+            .extra
+            .get("dockTaskbarMonitor")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        (
+            s.dock_model_with_drag(hovered, pressed, drag_blk.clone(), guide_x, drag_win),
+            s.settings.taskbar_docked,
+            s.settings.glass_dock_expanded,
+            s.settings.embed_in_taskbar,
+            mon_key,
+            custom_x,
+            s.settings.window_x,
+            s.settings.window_y,
+            s.settings.enable_animations,
+        )
+    };
+    let target_lw = DockRenderer::logical_width(&model);
+    let mut effective_lw = update_width_animation(ctx, target_lw, enable_anim, is_dragging);
 
     let (mut tb_snap, max_clear_lw) = {
         let Ok(mut tb) = ctx.taskbar.try_borrow_mut() else {
@@ -662,28 +793,10 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
 
     // Adapt collapsed ring count to remaining taskbar clear span (with 16 DIP expand hysteresis)
     if adapt_taskbar_ring_cap(ctx, max_clear_lw, docked, expanded, is_dragging) {
-        model = ctx
-            .state
-            .read()
-            .unwrap()
+        model = read_state(&ctx.state)
             .dock_model_with_drag(hovered, pressed, drag_blk, guide_x, drag_win);
-        target_lw = DockRenderer::logical_width(&model);
-        if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
-            inter.anim_target = target_lw;
-            if !enable_anim || is_dragging {
-                inter.anim_width = Some(target_lw as f32);
-                effective_lw = target_lw;
-            } else if let Some(cur) = inter.anim_width {
-                if (target_lw as f32 - cur).abs() >= 1.5 {
-                    unsafe {
-                        let _ = SetTimer(Some(ctx.broadcast_hwnd), TIMER_ANIMATION, 16, None);
-                    }
-                } else {
-                    inter.anim_width = Some(target_lw as f32);
-                    effective_lw = target_lw;
-                }
-            }
-        }
+        let adapted_lw = DockRenderer::logical_width(&model);
+        effective_lw = update_width_animation(ctx, adapted_lw, enable_anim, is_dragging);
         if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
             sync_dock_window(
                 dock_hwnd,
@@ -736,7 +849,8 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
                 .collect()
         })
         .unwrap_or_default();
-    if let Ok(mut s) = ctx.state.write() {
+    {
+        let mut s = write_state(&ctx.state);
         s.window.hwnd = dock_hwnd.0 as isize;
         s.window.visible = actually_visible;
         s.window.bounds = bounds;
@@ -761,10 +875,7 @@ fn push_dock_frame(ctx: &UiThreadContext) {
         .try_borrow()
         .map(|i| i.drag_render_params())
         .unwrap_or((None, None, None, None, false));
-    let model = ctx
-        .state
-        .read()
-        .unwrap()
+    let model = read_state(&ctx.state)
         .dock_model_with_drag(hovered, pressed, drag_blk, guide_x, drag_win);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
@@ -779,7 +890,7 @@ fn is_preview_zone(zone: DockHitZone) -> bool {
 fn select_preview(ctx: &UiThreadContext, zone: DockHitZone, click: bool) {
     if !is_preview_zone(zone) || (!click && ctx.panel.is_pinned()) { return; }
     {
-        let mut state = ctx.state.write().unwrap();
+        let mut state = write_state(&ctx.state);
         let Some(target) = state.preview_target(zone) else { return };
         if !state.preview.select(target, click) { return; }
     }
@@ -789,7 +900,7 @@ fn select_preview(ctx: &UiThreadContext, zone: DockHitZone, click: bool) {
 // No state lock is held while changing HWND visibility or drawing.
 fn refresh_preview(ctx: &UiThreadContext) {
     let (frame, palette) = {
-        let state = ctx.state.read().unwrap();
+        let state = read_state(&ctx.state);
         let Some(frame) = state.preview_frame() else {
             drop(state);
             hide_preview(ctx);
@@ -809,10 +920,26 @@ fn refresh_preview(ctx: &UiThreadContext) {
     let (mut x, mut y, mut w, mut h) = place_popup_near_anchor(anchor, pw, ph, gap);
     if w < pw || h < ph {
         let fit = (w as f32 / lw as f32).min(h as f32 / lh as f32);
-        (x,y,w,h) = place_popup_near_anchor(anchor, (lw as f32 * fit) as i32, (lh as f32 * fit) as i32, gap);
+        (x, y, w, h) = place_popup_near_anchor(anchor, (lw as f32 * fit) as i32, (lh as f32 * fit) as i32, gap);
     }
-    let (need_move, need_show) = {
-        let Ok(mut inter) = ctx.interaction.try_borrow_mut() else { return };
+
+    // Atomically render & commit position + size + alpha bitmap BEFORE showing the layered window.
+    // If D2D/GDI surface creation, EndDraw, or UpdateLayeredWindow fails, cleanly hide instead of
+    // revealing an empty/black layered box.
+    let presented = ctx
+        .preview_renderer
+        .try_borrow_mut()
+        .is_ok_and(|mut pr| pr.present_at(ctx.preview_hwnd, (x, y, w, h), dpi, &palette, &frame));
+    if !presented {
+        hide_preview(ctx);
+        return;
+    }
+
+    let (need_zorder, need_show) = {
+        let Ok(mut inter) = ctx.interaction.try_borrow_mut() else {
+            hide_preview(ctx);
+            return;
+        };
         let was_vis = inter.preview_visible;
         let same_rect = inter.preview_rect == Some((x, y, w, h));
         inter.preview_visible = true;
@@ -827,55 +954,68 @@ fn refresh_preview(ctx: &UiThreadContext) {
         inter.preview_painted_at = Some(Instant::now());
         (!was_vis || !same_rect, !was_vis)
     };
-    if need_move {
-        unsafe { let _ = SetWindowPos(ctx.preview_hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE); }
+    if need_zorder {
+        unsafe {
+            let _ = SetWindowPos(
+                ctx.preview_hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+            );
+        }
     }
-    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
-        pr.present(ctx.preview_hwnd, dpi, &palette, &frame);
-    }
-    if need_show {
+    if need_show || !is_window_actually_visible(ctx.preview_hwnd) {
         unsafe { let _ = ShowWindow(ctx.preview_hwnd, SW_SHOWNOACTIVATE); }
-        let visible = is_window_actually_visible(ctx.preview_hwnd);
-        ctx.state.write().unwrap().window.preview_visible = visible;
     }
+    let visible = is_window_actually_visible(ctx.preview_hwnd);
+    write_state(&ctx.state).window.preview_visible = visible;
 }
 
 // Coalesce pointer motion, not clicks. A single trailing frame uses the most
 // recent logical position. The popup doesn't need a new monitor lookup on move.
 fn paint_pointer_frame(ctx: &UiThreadContext, immediate: bool) {
-    {
+    let rect = {
         let Ok(mut i) = ctx.interaction.try_borrow_mut() else { return };
         if !i.preview_visible { return; }
+        let Some(rect) = i.preview_rect else { return };
         if !immediate && i.preview_painted_at.is_some_and(|at| at.elapsed() < Duration::from_millis(10)) {
             if !i.preview_pending {
-                i.preview_pending = unsafe {SetTimer(Some(ctx.preview_hwnd), TIMER_PREVIEW_FRAME, 10, None)} != 0;
+                i.preview_pending = unsafe { SetTimer(Some(ctx.preview_hwnd), TIMER_PREVIEW_FRAME, 10, None) } != 0;
             }
             if i.preview_pending { return; }
         }
         if i.preview_pending {
-            unsafe {let _ = KillTimer(Some(ctx.preview_hwnd),TIMER_PREVIEW_FRAME);}
-            i.preview_pending=false;
+            unsafe { let _ = KillTimer(Some(ctx.preview_hwnd), TIMER_PREVIEW_FRAME); }
+            i.preview_pending = false;
         }
-        i.preview_painted_at=Some(Instant::now());
-    }
-    let (frame,palette) = {
-        let state = ctx.state.read().unwrap();
-        (state.preview_frame(),state.settings.background_palette.clone())
+        i.preview_painted_at = Some(Instant::now());
+        rect
     };
-    if let Some(frame)=frame {
-        let dpi=ctx.taskbar.try_borrow().map(|t|t.dpi).unwrap_or(96);
-        if let Ok(mut painter)=ctx.preview_renderer.try_borrow_mut() {
-            painter.present(ctx.preview_hwnd,dpi,&palette,&frame);
+    let (frame, palette) = {
+        let state = read_state(&ctx.state);
+        (state.preview_frame(), state.settings.background_palette.clone())
+    };
+    if let Some(frame) = frame {
+        let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+        let ok = ctx
+            .preview_renderer
+            .try_borrow_mut()
+            .is_ok_and(|mut painter| painter.present_at(ctx.preview_hwnd, rect, dpi, &palette, &frame));
+        if !ok {
+            hide_preview(ctx);
         }
     } else {
         hide_preview(ctx);
     }
 }
 
-fn dismiss_on_press(ctx:&UiThreadContext, point:POINT) {
-    let close=ctx.interaction.try_borrow().is_ok_and(|i| {
-        i.preview_visible && !i.is_mouse_down() && i.preview_rect.is_some_and(|(x,y,width,height)| {
-            dismiss::outside(point,UiBounds{x,y,width,height},i.preview_anchor)
+fn dismiss_on_press(ctx: &UiThreadContext, point: POINT) {
+    let close = ctx.interaction.try_borrow().is_ok_and(|i| {
+        i.preview_visible && !i.is_mouse_down() && i.preview_rect.is_some_and(|(x, y, width, height)| {
+            dismiss::outside(point, UiBounds { x, y, width, height }, i.preview_anchor)
         })
     });
     if close { hide_preview(ctx); }
@@ -883,7 +1023,7 @@ fn dismiss_on_press(ctx:&UiThreadContext, point:POINT) {
 
 fn hide_preview(ctx: &UiThreadContext) {
     {
-        let mut s = ctx.state.write().unwrap();
+        let mut s = write_state(&ctx.state);
         s.preview = PreviewState::default();
         s.window.preview_visible = false;
         s.coords.system_preview_active.store(false, Ordering::Relaxed);
@@ -906,13 +1046,19 @@ fn hide_preview(ctx: &UiThreadContext) {
             v
         })
         .unwrap_or(false);
-    if was {
+    let os_visible = is_window_actually_visible(ctx.preview_hwnd);
+    if was || os_visible {
         if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
             pr.invalidate();
         }
         unsafe {
             let _ = KillTimer(Some(ctx.preview_hwnd), TIMER_PREVIEW_FRAME);
             let _ = ShowWindow(ctx.preview_hwnd, SW_HIDE);
+        }
+        if !was {
+            if let Ok(mut i) = ctx.interaction.try_borrow_mut() {
+                i.preview_hidden_since = Some(Instant::now());
+            }
         }
     }
 }
@@ -936,7 +1082,7 @@ fn open_panel(
         DomainRevs::default()
     };
     let (payload, light, need_router_hist) = {
-        let mut s = ctx.state.write().unwrap();
+        let mut s = write_state(&ctx.state);
         if focus_card_key.is_some() || view != "quota" {
             s.focus_card_key = focus_card_key;
             s.revs.quota += 1;
@@ -965,7 +1111,8 @@ fn open_panel(
     let anchor = get_window_screen_bounds(ctx.dock());
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     ctx.panel.show(view, anchor, dpi, payload, pin, activate, light);
-    if let Ok(mut s) = ctx.state.write() {
+    {
+        let mut s = write_state(&ctx.state);
         s.window.panel_visible = ctx.panel.is_visible();
         s.window.panel_view = ctx.panel.active_view();
     }
@@ -973,9 +1120,7 @@ fn open_panel(
 
 fn hide_panel(ctx: &UiThreadContext) {
     ctx.panel.hide();
-    if let Ok(mut s) = ctx.state.write() {
-        s.window.panel_visible = false;
-    }
+    write_state(&ctx.state).window.panel_visible = false;
 }
 
 fn push_panel_incremental_patch(ctx: &UiThreadContext) {
@@ -990,7 +1135,7 @@ fn push_panel_incremental_patch(ctx: &UiThreadContext) {
         .map(|i| i.sent_revs)
         .unwrap_or_default();
     let (patch_opt, light) = {
-        let s = ctx.state.read().unwrap();
+        let s = read_state(&ctx.state);
         (
             s.build_webview_patch(&view, pinned, &mut sent, false),
             s.settings.usage_board_light_theme,
@@ -1103,10 +1248,10 @@ fn on_leave_check_tick(ctx: &UiThreadContext) {
             edge
         });
         if press {
-            let mut pt=POINT::default();
-            if unsafe {GetCursorPos(&mut pt)}.is_ok() { dismiss_on_press(ctx,pt); }
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt) }.is_ok() { dismiss_on_press(ctx, pt); }
         }
-        if ctx.state.read().unwrap().preview.pinned {return;}
+        if read_state(&ctx.state).preview.pinned { return; }
     }
     if !preview_vis && !unpinned_panel {
         return;
@@ -1156,14 +1301,14 @@ fn spawn_codex_import_picker(ctx: &UiThreadContext) {
     let state = ctx.state.clone();
     let main_hwnd_raw = ctx.broadcast_hwnd.0 as isize;
     let owner_raw = ctx.panel.hwnd.0 as isize;
-    let zh = state.read().unwrap().settings.locale.starts_with("zh");
+    let zh = read_state(&state).is_zh();
     std::thread::spawn(move || {
         let _guard = AtomicFlagReset(flag);
         let files = pick_codex_json_files(HWND(owner_raw as *mut _), zh);
         if files.is_empty() {
             return;
         }
-        let paths = state.read().unwrap().paths.clone();
+        let paths = read_state(&state).paths.clone();
         match manage_codex_accounts(&paths, "preview", &files, &[], false, 0, true) {
             Ok(res) => {
                 if let Ok(mut s) = state.write() {
@@ -1204,7 +1349,7 @@ fn reset_drag_state(ctx: &UiThreadContext) {
 
 fn commit_dock_block_move(ctx: &UiThreadContext, block_id: &str, before_id: Option<&str>) {
     let changed = {
-        let mut s = ctx.state.write().unwrap();
+        let mut s = write_state(&ctx.state);
         let ch = s.settings.move_dock_block(block_id, before_id).unwrap_or(false);
         if ch {
             s.ui_revision += 1;
@@ -1233,26 +1378,31 @@ fn recover_destroyed_dock(ctx: &UiThreadContext) {
     if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
         r.reset_render_target();
     }
-    let hinst = unsafe { GetModuleHandleW(None).unwrap() };
+    let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
     let new_dock = create_dock_window(hinst.into());
     ctx.dock_hwnd.set(new_dock);
     sync_placement(ctx, false);
 }
 
 fn handle_state_updated(ctx: &UiThreadContext) {
-    ctx.state
-        .read()
-        .unwrap()
+    read_state(&ctx.state)
         .coords
         .state_dirty
         .store(false, Ordering::Release);
     let ((hovered, pressed, drag_blk, guide_x, drag_win), preview_vis) = ctx
-        .interaction.try_borrow()
+        .interaction
+        .try_borrow()
         .map(|i| (i.drag_render_params(), i.preview_visible))
         .unwrap_or(((None, None, None, None, false), false));
-    let model = ctx.state.read().unwrap().dock_model_with_drag(
-        hovered, pressed, drag_blk, guide_x, drag_win,
-    );
+    let (model, has_preview_target) = {
+        let s = read_state(&ctx.state);
+        (
+            s.dock_model_with_drag(hovered, pressed, drag_blk, guide_x, drag_win),
+            s.preview.target.is_some(),
+        )
+    };
     let target_w = DockRenderer::logical_width(&model);
     let cur_lw = ctx
         .taskbar
@@ -1271,37 +1421,47 @@ fn handle_state_updated(ctx: &UiThreadContext) {
     } else {
         push_dock_frame(ctx);
     }
-    if preview_vis || ctx.state.read().unwrap().preview.target.is_some() {
+    if preview_vis || has_preview_target {
         refresh_preview(ctx);
     }
     push_panel_incremental_patch(ctx);
 }
 
+fn dispatch_ui_command(ctx: &UiThreadContext, cmd: UiCommand, from_webview: bool) {
+    match cmd {
+        UiCommand::OpenPanel {
+            view,
+            pin,
+            focus_card_key,
+        } => open_panel(ctx, &view, pin, true, focus_card_key),
+        UiCommand::HidePanel => {
+            if from_webview {
+                if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+                    inter.dismissed_zone = inter.hovered_zone;
+                }
+            } else {
+                hide_preview(ctx);
+            }
+            hide_panel(ctx);
+        }
+        UiCommand::SyncPlacement => sync_placement(ctx, true),
+        UiCommand::ShowBalloon(ev) => {
+            TrayIcon::show_balloon(ctx.broadcast_hwnd, &ev.title, &ev.body, ev.warning);
+        }
+        UiCommand::PickCodexImportFiles => spawn_codex_import_picker(ctx),
+        UiCommand::ExportRouterCsv(pk) => spawn_router_csv_export(ctx, pk),
+        UiCommand::OpenUrl(url) => open_trusted_release_url(&url),
+        UiCommand::Quit => request_clean_quit(ctx),
+    }
+}
+
 fn handle_ui_commands(ctx: &UiThreadContext) {
     let cmds: Vec<UiCommand> = {
-        let mut s = ctx.state.write().unwrap();
+        let mut s = write_state(&ctx.state);
         std::mem::take(&mut s.pending_commands)
     };
     for cmd in cmds {
-        match cmd {
-            UiCommand::OpenPanel {
-                view,
-                pin,
-                focus_card_key,
-            } => open_panel(ctx, &view, pin, true, focus_card_key),
-            UiCommand::HidePanel => {
-                hide_preview(ctx);
-                hide_panel(ctx);
-            }
-            UiCommand::SyncPlacement => sync_placement(ctx, true),
-            UiCommand::ShowBalloon(ev) => {
-                TrayIcon::show_balloon(ctx.broadcast_hwnd, &ev.title, &ev.body, ev.warning);
-            }
-            UiCommand::PickCodexImportFiles => spawn_codex_import_picker(ctx),
-            UiCommand::ExportRouterCsv(pk) => spawn_router_csv_export(ctx, pk),
-            UiCommand::OpenUrl(url) => open_trusted_release_url(&url),
-            UiCommand::Quit => request_clean_quit(ctx),
-        }
+        dispatch_ui_command(ctx, cmd, false);
     }
 }
 
@@ -1316,8 +1476,8 @@ fn spawn_router_csv_export(ctx: &UiThreadContext, project_key: String) {
     let main_hwnd_raw = ctx.broadcast_hwnd.0 as isize;
     let owner_raw = ctx.panel.hwnd.0 as isize;
     let (zh, resolved_key) = {
-        let s = state.read().unwrap();
-        let zh = s.settings.locale.to_ascii_lowercase().starts_with("zh");
+        let s = read_state(&state);
+        let zh = s.is_zh();
         let pk = if project_key.is_empty() || project_key.eq_ignore_ascii_case("all") {
             s.router
                 .projects
@@ -1431,25 +1591,16 @@ fn handle_webview_messages(ctx: &UiThreadContext) {
                     }
                 }
                 Some("routerControl") if !ctx.panel.is_pinned() => {
-                    let zh = ctx
-                        .state
-                        .read()
-                        .unwrap()
-                        .settings
-                        .locale
-                        .to_ascii_lowercase()
-                        .starts_with("zh");
-                    if let Ok(mut s) = ctx.state.write() {
-                        s.set_operation(
-                            "routerControl",
-                            "error",
-                            if zh {
-                                "请先固定面板（点击右上角「固定」）后再执行 Router 控制操作"
-                            } else {
-                                "Pin the panel before issuing Router control actions"
-                            },
-                        );
-                    }
+                    let zh = read_state(&ctx.state).is_zh();
+                    write_state(&ctx.state).set_operation(
+                        "routerControl",
+                        "error",
+                        if zh {
+                            "请先固定面板（点击右上角「固定」）后再执行 Router 控制操作"
+                        } else {
+                            "Pin the panel before issuing Router control actions"
+                        },
+                    );
                     notify_state_dirty(&ctx.state, ctx.broadcast_hwnd.0 as isize);
                 }
                 _ => {
@@ -1459,32 +1610,7 @@ fn handle_webview_messages(ctx: &UiThreadContext) {
                         &ctx.rt_handle,
                         &raw,
                     ) {
-                        match cmd {
-                            UiCommand::HidePanel => {
-                                if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
-                                    inter.dismissed_zone = inter.hovered_zone;
-                                }
-                                hide_panel(ctx);
-                            }
-                            UiCommand::SyncPlacement => sync_placement(ctx, true),
-                            UiCommand::PickCodexImportFiles => spawn_codex_import_picker(ctx),
-                            UiCommand::ExportRouterCsv(pk) => spawn_router_csv_export(ctx, pk),
-                            UiCommand::OpenUrl(url) => open_trusted_release_url(&url),
-                            UiCommand::ShowBalloon(ev) => {
-                                TrayIcon::show_balloon(
-                                    ctx.broadcast_hwnd,
-                                    &ev.title,
-                                    &ev.body,
-                                    ev.warning,
-                                );
-                            }
-                            UiCommand::Quit => request_clean_quit(ctx),
-                            UiCommand::OpenPanel {
-                                view,
-                                pin,
-                                focus_card_key,
-                            } => open_panel(ctx, &view, pin, true, focus_card_key),
-                        }
+                        dispatch_ui_command(ctx, cmd, true);
                     }
                 }
             }
@@ -1621,12 +1747,23 @@ unsafe extern "system" fn broadcast_wnd_proc(
         }
         WM_TIMER if wparam.0 == TIMER_WATCHDOG => {
             if let Some(ctx) = current_ctx() {
-                if !ctx.state.read().unwrap().paths.isolated_data_root {
+                let (isolated_root, preview_target_none) = {
+                    let s = read_state(&ctx.state);
+                    (s.paths.isolated_data_root, s.preview.target.is_none())
+                };
+                if !isolated_root {
                     if let Ok(mut tray) = ctx.tray.try_borrow_mut() {
                         if !tray.is_added() {
                             tray.ensure_installed();
                         }
                     }
+                }
+                // Watchdog safety net: never allow a stranded visible preview window when no target is active.
+                if is_window_actually_visible(ctx.preview_hwnd)
+                    && (preview_target_none
+                        || ctx.interaction.try_borrow().is_ok_and(|i| !i.preview_visible))
+                {
+                    hide_preview(&ctx);
                 }
                 let (dragging, release_preview_buf) = ctx
                     .interaction
@@ -1694,9 +1831,7 @@ unsafe extern "system" fn broadcast_wnd_proc(
         WM_POWERBROADCAST => {
             if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
                 if let Some(ctx) = current_ctx() {
-                    ctx.state
-                        .read()
-                        .unwrap()
+                    read_state(&ctx.state)
                         .coords
                         .reset_sys_baselines
                         .store(true, Ordering::Release);
@@ -1720,7 +1855,7 @@ unsafe extern "system" fn broadcast_wnd_proc(
                     r.reset_render_target();
                 }
                 if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
-                    pr.release_surface();
+                    pr.reset_render_target();
                 }
                 sync_placement(&ctx, false);
                 unsafe {
@@ -1737,6 +1872,9 @@ unsafe extern "system" fn broadcast_wnd_proc(
                 }
                 if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
                     r.reset_render_target();
+                }
+                if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+                    pr.reset_render_target();
                 }
                 sync_placement(&ctx, false);
                 let anchor = get_window_screen_bounds(ctx.dock());
@@ -1821,6 +1959,7 @@ unsafe extern "system" fn dock_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => LRESULT(0),
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             unsafe {
@@ -1885,7 +2024,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 if matches!(hovered, Some(DockHitZone::Ring(_) | DockHitZone::Overflow)) {
                     let delta = (wparam.0 >> 16) as i16 as i32;
                     let moved = {
-                        let mut s = ctx.state.write().unwrap();
+                        let mut s = write_state(&ctx.state);
                         if delta * s.ring_wheel < 0 {
                             s.ring_wheel = 0;
                         }
@@ -1908,7 +2047,11 @@ unsafe extern "system" fn dock_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             if let Some(ctx) = current_ctx() {
-                let drag_snapshot = ctx.interaction.borrow().active_drag.clone();
+                let drag_snapshot = ctx
+                    .interaction
+                    .try_borrow()
+                    .ok()
+                    .and_then(|i| i.active_drag.clone());
                 if let Some(drag) = drag_snapshot {
                     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
                     let scale = (dpi.max(96) as f32) / 96.0;
@@ -1952,8 +2095,7 @@ unsafe extern "system" fn dock_wnd_proc(
                                     )
                                 });
                             let changed = !started || drop != prev_drop;
-                            {
-                                let mut inter = ctx.interaction.borrow_mut();
+                            if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
                                 inter.pressed_zone = None;
                                 inter.hovered_zone = None;
                                 inter.active_drag = Some(ActiveDrag::Block {
@@ -1983,8 +2125,7 @@ unsafe extern "system" fn dock_wnd_proc(
                                 return LRESULT(0);
                             }
                             if !started {
-                                {
-                                    let mut inter = ctx.interaction.borrow_mut();
+                                if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
                                     inter.pressed_zone = None;
                                     inter.active_drag = Some(ActiveDrag::Window {
                                         started: true,
@@ -2012,7 +2153,7 @@ unsafe extern "system" fn dock_wnd_proc(
                                 snap_dist,
                             );
                             {
-                                let mut s = ctx.state.write().unwrap();
+                                let mut s = write_state(&ctx.state);
                                 if let Some(tb) = near_tb {
                                     s.settings.taskbar_docked = true;
                                     s.settings
@@ -2046,19 +2187,25 @@ unsafe extern "system" fn dock_wnd_proc(
                     .unwrap_or(DockHitZone::Background);
                 let opt_zone = (zone != DockHitZone::Background).then_some(zone);
 
-                let (zone_changed, need_track, preview_vis, dismissed) = {
-                    let mut inter = ctx.interaction.borrow_mut();
-                    let changed = inter.hovered_zone != opt_zone;
-                    if changed {
-                        inter.hovered_zone = opt_zone;
-                        if inter.dismissed_zone != opt_zone {
-                            inter.dismissed_zone = None;
+                let Some((zone_changed, need_track, preview_vis, dismissed)) = ctx
+                    .interaction
+                    .try_borrow_mut()
+                    .ok()
+                    .map(|mut inter| {
+                        let changed = inter.hovered_zone != opt_zone;
+                        if changed {
+                            inter.hovered_zone = opt_zone;
+                            if inter.dismissed_zone != opt_zone {
+                                inter.dismissed_zone = None;
+                            }
                         }
-                    }
-                    inter.leave_started = None;
-                    let nt = !inter.tracking_mouse;
-                    inter.tracking_mouse = true;
-                    (changed, nt, inter.preview_visible, inter.dismissed_zone)
+                        inter.leave_started = None;
+                        let nt = !inter.tracking_mouse;
+                        inter.tracking_mouse = true;
+                        (changed, nt, inter.preview_visible, inter.dismissed_zone)
+                    })
+                else {
+                    return LRESULT(0);
                 };
 
                 if need_track {
@@ -2079,7 +2226,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
                     }
                     if let Some(z) = opt_zone.filter(|&z| is_preview_zone(z) && Some(z) != dismissed) {
-                        if !ctx.panel.is_pinned() && !ctx.state.read().unwrap().preview.pinned {
+                        if !ctx.panel.is_pinned() && !read_state(&ctx.state).preview.pinned {
                             if preview_vis || ctx.panel.is_visible() {
                                 select_preview(&ctx, z, false);
                             } else {
@@ -2096,8 +2243,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
             }
             if let Some(ctx) = current_ctx() {
-                {
-                    let mut inter = ctx.interaction.borrow_mut();
+                if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
                     inter.tracking_mouse = false;
                     inter.hovered_zone = None;
                     inter.dismissed_zone = None;
@@ -2165,8 +2311,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     },
                 };
 
-                {
-                    let mut inter = ctx.interaction.borrow_mut();
+                if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
                     inter.active_drag = Some(drag);
                     inter.pressed_zone = pressed.is_interactive().then_some(pressed);
                 }
@@ -2180,12 +2325,11 @@ unsafe extern "system" fn dock_wnd_proc(
             // CRITICAL: Extract (active_drag, pressed_zone) BEFORE calling ReleaseCapture(),
             // because Win32 ReleaseCapture() synchronously dispatches WM_CAPTURECHANGED which resets drag state!
             let state_opt = current_ctx().map(|ctx| {
-                let (active_drag, pressed_zone) = {
-                    let mut inter = ctx.interaction.borrow_mut();
-                    let d = inter.active_drag.take();
-                    let pz = inter.pressed_zone.take();
-                    (d, pz)
-                };
+                let (active_drag, pressed_zone) = ctx
+                    .interaction
+                    .try_borrow_mut()
+                    .map(|mut inter| (inter.active_drag.take(), inter.pressed_zone.take()))
+                    .unwrap_or((None, None));
                 (ctx, active_drag, pressed_zone)
             });
             unsafe {
@@ -2221,10 +2365,9 @@ unsafe extern "system" fn dock_wnd_proc(
                             push_dock_frame(&ctx);
                             {
                                 let topo = display_topology_key(is_remote_session());
-                                if let Ok(mut s) = ctx.state.write() {
-                                    s.last_topology_key = topo.clone();
-                                    s.save_topology_placement(&topo);
-                                }
+                                let mut s = write_state(&ctx.state);
+                                s.last_topology_key = topo.clone();
+                                s.save_topology_placement(&topo);
                             }
                             save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
                             return LRESULT(0);
@@ -2249,7 +2392,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     DockHitZone::CollapseToggle => {
                         hide_preview(&ctx);
                         {
-                            let mut s = ctx.state.write().unwrap();
+                            let mut s = write_state(&ctx.state);
                             s.settings.mini_provider_area_collapsed =
                                 !s.settings.mini_provider_area_collapsed;
                             s.revs.settings += 1;
@@ -2260,7 +2403,7 @@ unsafe extern "system" fn dock_wnd_proc(
                     DockHitZone::Overflow => {
                         hide_preview(&ctx);
                         {
-                            let mut s = ctx.state.write().unwrap();
+                            let mut s = write_state(&ctx.state);
                             s.settings.glass_dock_expanded = !s.settings.glass_dock_expanded;
                             s.ring_offset = 0;
                             s.revs.settings += 1;
@@ -2276,7 +2419,11 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 if let Some(ctx) = current_ctx() {
-                    if ctx.interaction.borrow().active_drag.is_some() {
+                    if ctx
+                        .interaction
+                        .try_borrow()
+                        .is_ok_and(|i| i.active_drag.is_some())
+                    {
                         unsafe {
                             let _ = ReleaseCapture();
                         }
@@ -2347,6 +2494,9 @@ unsafe extern "system" fn dock_wnd_proc(
                 if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
                     r.reset_render_target();
                 }
+                if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+                    pr.reset_render_target();
+                }
                 sync_placement(&ctx, false);
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2386,7 +2536,7 @@ fn preview_wheel(ctx: &UiThreadContext, screen: POINT, delta: i16) {
     };
     let Some(point) = PreviewState::logical_point(screen.x - x, screen.y - y, w, h) else { return };
     let redraw = {
-        let mut s = ctx.state.write().unwrap();
+        let mut s = write_state(&ctx.state);
         let changed = s.point_preview(Some(point));
         let rows = s.preview.wheel(delta);
         s.scroll_preview(rows) || changed
@@ -2398,6 +2548,15 @@ fn preview_wheel(ctx: &UiThreadContext, screen: POINT, delta: i16) {
 
 unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut ps);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
         WM_INPUT => {
             if let Some(input) = dismiss::preview_input(lparam) {
                 if let Some(ctx) = current_ctx() {
@@ -2407,13 +2566,13 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                     }
                 }
             }
-            unsafe { DefWindowProcW(hwnd,msg,wparam,lparam) }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
-        WM_TIMER if wparam.0==TIMER_PREVIEW_FRAME => {
-            unsafe { let _=KillTimer(Some(hwnd), TIMER_PREVIEW_FRAME); }
-            if let Some(ctx)=current_ctx() {
-                if ctx.interaction.try_borrow().is_ok_and(|i|i.preview_pending) {
-                    paint_pointer_frame(&ctx,true);
+        WM_TIMER if wparam.0 == TIMER_PREVIEW_FRAME => {
+            unsafe { let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_FRAME); }
+            if let Some(ctx) = current_ctx() {
+                if ctx.interaction.try_borrow().is_ok_and(|i| i.preview_pending) {
+                    paint_pointer_frame(&ctx, true);
                 }
             }
             LRESULT(0)
@@ -2441,7 +2600,7 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                 let point =
                     rect.filter(|_| !leaving).and_then(|(_, _, w, h)| PreviewState::logical_point(x, y, w, h));
                 let (redraw, drag) = {
-                    let mut s = ctx.state.write().unwrap();
+                    let mut s = write_state(&ctx.state);
                     let changed = s.point_preview(point);
                     let dragging = s.drag_preview(point, msg == WM_LBUTTONDOWN, click);
                     // Require both halves of the click in the same region. The
@@ -2450,7 +2609,7 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
                         if leaving || dragging {
                             i.preview_press = None;
                         } else if msg == WM_LBUTTONDOWN {
-                            i.preview_press = point.map(|_|s.preview.over_close());
+                            i.preview_press = point.map(|_| s.preview.over_close());
                         }
                         click && i.preview_press.take() == Some(s.preview.over_close()) && point.is_some()
                     });
@@ -2477,7 +2636,7 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             if let Some(ctx) = current_ctx() {
-                ctx.state.write().unwrap().preview.drag = None;
+                write_state(&ctx.state).preview.drag = None;
             }
             LRESULT(0)
         }
@@ -2504,9 +2663,9 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
     let Some(ctx) = current_ctx() else { return };
     hide_preview(&ctx);
     let (zh, collapsed, docked, overflow_expanded, ring_mode, has_overrides, update_tag, update_url) = {
-        let s = ctx.state.read().unwrap();
+        let s = read_state(&ctx.state);
         (
-            s.settings.locale.to_ascii_lowercase().starts_with("zh"),
+            s.is_zh(),
             s.settings.mini_provider_area_collapsed,
             s.settings.taskbar_docked,
             s.settings.glass_dock_expanded,
@@ -2571,7 +2730,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
                 _ => "smart",
             };
             {
-                let mut s = ctx.state.write().unwrap();
+                let mut s = write_state(&ctx.state);
                 s.settings.dock_ring_window_mode = mode.into();
                 s.revs.settings += 1;
             }
@@ -2581,7 +2740,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
         }
         CMD_RING_CLEAR_OVERRIDES => {
             {
-                let mut s = ctx.state.write().unwrap();
+                let mut s = write_state(&ctx.state);
                 s.settings.dock_ring_provider_window_modes.clear();
                 s.revs.settings += 1;
             }
@@ -2609,7 +2768,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
         }
         CMD_TOGGLE_OVERFLOW => {
             {
-                let mut s = ctx.state.write().unwrap();
+                let mut s = write_state(&ctx.state);
                 s.settings.glass_dock_expanded = !s.settings.glass_dock_expanded;
                 s.ring_offset = 0;
                 s.revs.settings += 1;
@@ -2620,7 +2779,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
         }
         CMD_TOGGLE_COLLAPSE => {
             {
-                let mut s = ctx.state.write().unwrap();
+                let mut s = write_state(&ctx.state);
                 s.settings.mini_provider_area_collapsed = !s.settings.mini_provider_area_collapsed;
                 s.revs.settings += 1;
             }
@@ -2629,7 +2788,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
         }
         CMD_TOGGLE_DOCK => {
             {
-                let mut s = ctx.state.write().unwrap();
+                let mut s = write_state(&ctx.state);
                 s.settings.taskbar_docked = !s.settings.taskbar_docked;
                 s.revs.settings += 1;
             }
@@ -2648,6 +2807,23 @@ unsafe extern "system" fn panel_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => {
+            let light = current_ctx().is_some_and(|ctx| ctx.panel.is_light_theme());
+            let hdc = HDC(wparam.0 as *mut _);
+            let mut rc = RECT::default();
+            unsafe {
+                if !hdc.is_invalid() && GetClientRect(hwnd, &mut rc).is_ok() {
+                    // COLORREF is 0x00BBGGRR matching style.css `--bg` (#0b0d12 dark / #f6f7fa light).
+                    let bg = if light { COLORREF(0x00FA_F7F6) } else { COLORREF(0x0012_0D0B) };
+                    let brush = CreateSolidBrush(bg);
+                    if !brush.is_invalid() {
+                        let _ = FillRect(hdc, &rc, brush);
+                        let _ = DeleteObject(brush.into());
+                    }
+                }
+            }
+            LRESULT(1)
+        }
         WM_SIZE => {
             if let Some(ctx) = current_ctx() {
                 ctx.panel.resize_controller();
@@ -2685,5 +2861,38 @@ unsafe extern "system" fn panel_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod panic_diag_tests {
+    use super::*;
+
+    #[test]
+    fn panic_diagnostics_redacts_secrets_and_writes_under_isolated_root() {
+        let tmp = std::env::temp_dir().join(format!("zgs-panic-test-{}", uuid::Uuid::new_v4().simple()));
+        let paths = AppPaths::for_data_dir(tmp.clone());
+        let log_path = panic_log_path(&paths);
+        assert!(log_path.starts_with(&tmp), "isolated mode must log inside isolated data dir");
+
+        let raw = "auth failed for alice@example.com Bearer eyJhbGciOiJIUzI1NiJ9.abc.def \
+                   refresh_token=secret123 sk-proj-1234567890 api_key:topsecret";
+        write_panic_report(&log_path, "src/main.rs:42:5", raw);
+        let text = std::fs::read_to_string(&log_path).expect("panic log written");
+        assert!(text.contains("location=src/main.rs:42:5"));
+        assert!(!text.contains("alice@example.com"));
+        assert!(!text.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!text.contains("secret123"));
+        assert!(!text.contains("sk-proj-1234567890"));
+        assert!(!text.contains("topsecret"));
+        assert!(text.contains("[REDACTED]"));
+
+        // Long payloads are bounded and valid UTF-8.
+        let long = "中文测试".repeat(300);
+        let sanitized = sanitize_panic_payload(&long);
+        assert!(sanitized.ends_with("..."));
+        assert!(sanitized.chars().count() <= 515);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
