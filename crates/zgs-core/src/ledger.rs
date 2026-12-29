@@ -388,7 +388,27 @@ fn file_disk_stamp(path: &Path) -> Option<(u64, i64)> {
 struct CodexColdMeta {
     length: i64,
     ticks: i64,
-    up_to_date: bool,
+    schema_current: bool,
+    has_token_data: bool,
+}
+
+fn codex_entry_is_current(
+    schema_current: bool,
+    has_token_data: bool,
+    recorded_len: i64,
+    recorded_ticks: i64,
+    file_len: i64,
+    file_ticks: i64,
+) -> bool {
+    if !schema_current {
+        return false;
+    }
+    // Unchanged bytes on disk with current accounting version need no rescan even when
+    // `has_token_data == false` (empty/no-token or pre-token fork sessions); once the file
+    // grows or its mtime changes, `has_token_data == false` triggers a full rescan from byte 0.
+    // A shorter restored copy never overwrites an established `has_token_data == true` entry.
+    (recorded_len == file_len && recorded_ticks == file_ticks)
+        || (has_token_data && recorded_len > file_len)
 }
 
 struct CodexLedgerOverlay {
@@ -422,15 +442,15 @@ impl CodexLedgerOverlay {
             if hot_candidate_keys.contains(&row.key) && hot_files.len() < MAX_HOT_LEDGER_FILES {
                 hot_files.insert(row.key.clone(), row);
             } else {
-                let up_to_date = row.accounting_version == CODEX_ACCOUNTING_VERSION
-                    && row.has_token_data
+                let schema_current = row.accounting_version == CODEX_ACCOUNTING_VERSION
                     && (baseline_cutoff.is_none() || row.baseline_tokens.is_some());
                 cold_meta.insert(
                     row.key.clone(),
                     CodexColdMeta {
                         length: row.length,
                         ticks: row.last_write_time_utc_ticks,
-                        up_to_date,
+                        schema_current,
+                        has_token_data: row.has_token_data,
                     },
                 );
                 cold_rollup.record_index(&row, today);
@@ -1019,9 +1039,14 @@ impl UnifiedTokenLedger {
                     }
                     if let Some(meta) = ov.cold_meta.get(key) {
                         let ticks = system_time_to_dotnet_ticks(*mtime);
-                        meta.up_to_date
-                            && (meta.length > *len as i64
-                                || (meta.length == *len as i64 && meta.ticks == ticks))
+                        codex_entry_is_current(
+                            meta.schema_current,
+                            meta.has_token_data,
+                            meta.length,
+                            meta.ticks,
+                            *len as i64,
+                            ticks,
+                        )
                     } else {
                         true
                     }
@@ -1039,13 +1064,16 @@ impl UnifiedTokenLedger {
                 let ticks = system_time_to_dotnet_ticks(*mtime);
                 let previous = ov.hot_files.get(key);
                 if let Some(prev) = previous {
-                    if prev.accounting_version == CODEX_ACCOUNTING_VERSION
-                        && prev.has_token_data
-                        && (prev.length > *len as i64
-                            || (prev.length == *len as i64
-                                && prev.last_write_time_utc_ticks == ticks))
-                        && (baseline_cutoff.is_none() || prev.baseline_tokens.is_some())
-                    {
+                    let schema_current = prev.accounting_version == CODEX_ACCOUNTING_VERSION
+                        && (baseline_cutoff.is_none() || prev.baseline_tokens.is_some());
+                    if codex_entry_is_current(
+                        schema_current,
+                        prev.has_token_data,
+                        prev.length,
+                        prev.last_write_time_utc_ticks,
+                        *len as i64,
+                        ticks,
+                    ) {
                         continue;
                     }
                 }
@@ -1148,12 +1176,16 @@ impl UnifiedTokenLedger {
             let slot = by_key.get(key).copied();
             let previous = slot.map(|i| &files[i]);
             if let Some(prev) = previous {
-                if prev.accounting_version == CODEX_ACCOUNTING_VERSION
-                    && prev.has_token_data
-                    && (prev.length > *len as i64
-                        || (prev.length == *len as i64 && prev.last_write_time_utc_ticks == ticks))
-                    && (baseline_cutoff.is_none() || prev.baseline_tokens.is_some())
-                {
+                let schema_current = prev.accounting_version == CODEX_ACCOUNTING_VERSION
+                    && (baseline_cutoff.is_none() || prev.baseline_tokens.is_some());
+                if codex_entry_is_current(
+                    schema_current,
+                    prev.has_token_data,
+                    prev.length,
+                    prev.last_write_time_utc_ticks,
+                    *len as i64,
+                    ticks,
+                ) {
                     continue;
                 }
             }
@@ -1727,7 +1759,7 @@ impl Drop for UnifiedTokenLedger {
 
 fn should_replace_codex_entry(disk: &CodexFileIndex, candidate: &CodexFileIndex) -> bool {
     disk.accounting_version != CODEX_ACCOUNTING_VERSION
-        || !disk.has_token_data
+        || (!disk.has_token_data && candidate.has_token_data)
         || candidate.length > disk.length
         || candidate.total_tokens > disk.total_tokens
         || (candidate.length == disk.length
@@ -3667,6 +3699,79 @@ mod tests {
         );
         let cold = UnifiedTokenLedger::new(paths.clone());
         assert_eq!(cold.summary().codex_total, 2200);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unchanged_no_token_cold_codex_file_does_not_bypass_coalescing_and_rescans_on_append() {
+        let root = std::env::temp_dir().join(format!("zgs-ledger-notok-{}", uuid::Uuid::new_v4().simple()));
+        let mut paths = AppPaths::for_data_dir(root.join("data"));
+        paths.cockpit_dir = root.join("cockpit");
+        paths.codex_home = root.join("codex");
+        paths.agy_dir = root.join("agy");
+        paths.claude_dir = root.join("claude");
+        paths.grok_dir = root.join("grok");
+        paths.bridge_registry = root.join("missing.json");
+
+        let now = Utc::now();
+        let sessions = paths.codex_home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+
+        let mk_tc = |n: i64| {
+            serde_json::json!({
+                "timestamp": now.to_rfc3339(),
+                "type": "event_msg",
+                "payload": { "type": "token_count", "info": { "total_token_usage": { "total_tokens": n, "input_tokens": n - 50, "output_tokens": 50 } } }
+            })
+            .to_string()
+        };
+
+        // 1) A no-token Codex rollout (`has_token_data == false`) plus an active rollout.
+        let empty_rollout = sessions.join("rollout-2026-12-25T00-00-00-notok.jsonl");
+        let empty_line = "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-5\"}}\n";
+        fs::write(&empty_rollout, empty_line).unwrap();
+        let active_rollout = sessions.join("rollout-2026-12-29T00-00-00-active.jsonl");
+        let active_1 = format!("{}\n", mk_tc(1000));
+        fs::write(&active_rollout, &active_1).unwrap();
+
+        let mut ledger = UnifiedTokenLedger::new(paths.clone());
+        assert_eq!(ledger.refresh(now).codex_total, 1000);
+
+        // Move the no-token entry into `cold_meta` (simulating >32 newer active sessions).
+        let empty_key = sha256_hex(b"rollout-2026-12-25T00-00-00-notok.jsonl");
+        if let Some(ov) = ledger.codex_overlay.as_mut()
+            && let Some(row) = ov.hot_files.remove(&empty_key)
+        {
+            assert!(!row.has_token_data);
+            ov.cold_meta.insert(
+                empty_key.clone(),
+                CodexColdMeta {
+                    length: row.length,
+                    ticks: row.last_write_time_utc_ticks,
+                    schema_current: true,
+                    has_token_data: false,
+                },
+            );
+        }
+
+        // 2) Active session grows within 5m: unchanged cold `has_token_data == false` file MUST NOT
+        //    bust `can_fast_update` or trigger a disk rewrite!
+        let disk_before = fs::read(&paths.codex_ledger_path()).unwrap();
+        let active_2 = format!("{active_1}{}\n", mk_tc(1750));
+        fs::write(&active_rollout, &active_2).unwrap();
+        assert_eq!(ledger.refresh(now + Duration::seconds(30)).codex_total, 1750);
+        let disk_after = fs::read(&paths.codex_ledger_path()).unwrap();
+        assert_eq!(
+            disk_before, disk_after,
+            "unchanged cold has_token_data=false file must not bypass 5m disk write coalescing"
+        );
+
+        // 3) When the cold no-token file later appends a real token_count event, it MUST wake up,
+        //    rescan from byte 0, and count its tokens accurately.
+        let populated = format!("{empty_line}{}\n", mk_tc(600));
+        fs::write(&empty_rollout, &populated).unwrap();
+        assert_eq!(ledger.refresh(now + Duration::seconds(60)).codex_total, 2350);
 
         let _ = fs::remove_dir_all(&root);
     }
