@@ -209,6 +209,78 @@ pub(crate) fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> std::i
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+pub(crate) fn host_matches_no_proxy(host: &str, no_proxy_csv: &str) -> bool {
+    let target = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    for raw in no_proxy_csv.split(|c| c == ',' || c == ';') {
+        let pat = raw.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "<local>" {
+            if !target.contains('.') {
+                return true;
+            }
+            continue;
+        }
+        if pat == "*" || target == pat {
+            return true;
+        }
+        if let Some(rest) = pat.strip_prefix("*.") {
+            if target == rest || target.ends_with(&format!(".{rest}")) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(rest) = pat.strip_prefix('.') {
+            if target == rest || target.ends_with(&pat) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(prefix) = pat.strip_suffix('*') {
+            if target.starts_with(prefix) {
+                return true;
+            }
+            continue;
+        }
+        if let Some((net, bits)) = pat.split_once('/') {
+            if bits == "8" && net.starts_with("127.") && target.starts_with("127.") {
+                return true;
+            }
+            if net == "::1" && target == "::1" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolve the active HTTP/HTTPS proxy URL for a target host using the same env + Windows
+/// Registry precedence as `build_http_client_with_timeout`, honoring NO_PROXY/ProxyOverride.
+pub(crate) fn resolve_system_http_proxy_for_host(target_host: &str) -> Option<String> {
+    let disabled = std::env::var("ZTB_DISABLE_PROXY")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if disabled {
+        return None;
+    }
+    let (env_cfg, env_no) = resolve_env_proxy();
+    let (cfg, win_no) = if env_cfg.all.is_some() || env_cfg.http.is_some() || env_cfg.https.is_some()
+    {
+        (env_cfg, None)
+    } else {
+        read_windows_system_proxy()
+    };
+    let no_proxy_csv = merge_no_proxy_csv(&[env_no, win_no]);
+    if host_matches_no_proxy(target_host, &no_proxy_csv) {
+        return None;
+    }
+    cfg.https.or(cfg.all).or(cfg.http)
+}
+
 pub(crate) fn build_http_client_with_timeout(timeout: Duration) -> Client {
     let mut builder = Client::builder()
         .timeout(timeout)

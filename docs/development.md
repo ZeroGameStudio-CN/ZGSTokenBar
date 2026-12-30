@@ -47,6 +47,7 @@ npm run review:packet -- --range origin/main..HEAD --out <packet.md> --json
    - `scripts/codex-accounts-acceptance.mjs`
    - `scripts/config-prefs-acceptance.mjs`
    - `scripts/reset-forecast-acceptance.mjs`
+   - `scripts/mail-sync-acceptance.mjs`
    - `scripts/throughput-acceptance.mjs` verifies `window inspect --json` with a short-lived isolated monitor, including PID, executable, SHA-256, data directory, the recorded and estimated split, completion, and idle output.
 4. Phase 5: `git diff --check` and `git diff --cached --check`.
 5. Optional `--export-release <empty-dir>`: only after all phases pass, exports the exact verified portable directory, ZIP, SHA-256 manifest, and `verified-export.json` (commit + SHA-256 binding) so local deployment reuses the verified artifact with zero redundant release compilation.
@@ -98,6 +99,7 @@ Production state lives in `%APPDATA%\ZGSTokenBar` (overridable via `ZGSTOKENBAR_
 - `provider-token-ledger-v1.json` (schema 2): Tracks AGY, Claude, and Grok daily totals and cache counters.
 - `codex-imports.v1.dpapi`: Current-user Win32 DPAPI encrypted Codex vault (`CryptProtectData` / `CryptUnprotectData`), byte-compatible with existing vaults.
 - `provider-accounts.v1.dpapi`: Current-user Win32 DPAPI encrypted multi-provider vault (`antigravity`, `copilot`, `grok`, `cursor`) for direct native quota checks and OAuth token rotation without any runtime dependency on Cockpit Tools.
+- `mail-sync.v1.dpapi` & `mail-sync-state.json`: Optional default-off read-only IMAP (`EXAMINE`) vault (DPAPI encrypted) and non-secret sync watermark state for automatic Google AI/Google One billing email date synchronization over direct TLS or Windows system HTTP proxy (`CONNECT`).
 - `cockpit-accounts.json`: Non-secret compatibility summary written on explicit one-shot Cockpit import (`accounts import --from-cockpit` / `cockpit-accounts sync`); Cockpit AES-256-GCM account envelopes (`secure-account-storage.key`) are read only as an optional one-shot import source and are never polled at runtime.
 - `quota-cache.json` (including `codexResetHistory` / `previousReset`), `reset-forecast-cache.json` (optional reset-forecast cache + deduplicated `notifiedEventIds`), & `network-traffic-history.json` (schema 1).
 

@@ -10,9 +10,12 @@ mod vault_fetch;
 mod tests;
 
 pub use self::codex::refresh_codex_local_telemetry;
+#[cfg(test)]
+pub(crate) use self::http::host_matches_no_proxy;
 pub(crate) use self::http::{
     MAX_SMALL_JSON_BYTES, MAX_STORE_FILE_BYTES, build_http_client_with_timeout,
     read_bytes_bounded, read_file_bytes_bounded, read_file_to_string_bounded,
+    resolve_system_http_proxy_for_host,
 };
 pub use quota_tokens::QuotaTokenEstimate;
 
@@ -238,7 +241,13 @@ impl QuotaCard {
     pub fn with_manual_subscription(&self, settings: &AppSettings, now: DateTime<Utc>) -> Self {
         let mut card = self.clone();
         if card.subscription_active_until.is_some()
-            && card.benefits.subscription_source.as_deref() != Some("manual")
+            && !matches!(
+                card.benefits.subscription_source.as_deref(),
+                Some(
+                    crate::settings::SUBSCRIPTION_SOURCE_MANUAL
+                        | crate::settings::SUBSCRIPTION_SOURCE_MAIL_SYNC
+                )
+            )
         {
             if card.benefits.subscription_source.is_none() {
                 card.benefits.subscription_source = Some("provider".into());
@@ -256,8 +265,14 @@ impl QuotaCard {
             if let Some(until) =
                 crate::settings::resolve_manual_subscription_until(entry, now, allow_rollover)
             {
+                let src = match entry.source.as_deref() {
+                    Some(crate::settings::SUBSCRIPTION_SOURCE_MAIL_SYNC) => {
+                        crate::settings::SUBSCRIPTION_SOURCE_MAIL_SYNC
+                    }
+                    _ => crate::settings::SUBSCRIPTION_SOURCE_MANUAL,
+                };
                 card.subscription_active_until = Some(until);
-                card.benefits.subscription_source = Some("manual".into());
+                card.benefits.subscription_source = Some(src.into());
                 card.benefits.subscription_renew_cycle = Some(entry.renew_cycle.clone());
                 card.benefits.subscription_will_renew =
                     Some(entry.renew_cycle != crate::settings::SUBSCRIPTION_CYCLE_NONE);

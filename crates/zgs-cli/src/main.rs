@@ -197,7 +197,7 @@ fn cmd_help(as_json: bool) -> i32 {
         "window inspect",
         "router show|hide|verify|history|details|projects|project <key|all> (v6 18762 primary + 18761 fallback)",
         "reset-forecast status|refresh|config [--mode auto|custom|public|off] [--url <https-url|none>] [--poll-minutes <1-60>] [--alerts on|off] [--enable|--disable]",
-        "accounts list|preview|import|verify|remove|subscription (see accounts help)",
+        "accounts list|preview|import|verify|remove|subscription|mail-sync (see accounts help)",
         "codex-accounts list|preview|sync|import|remove|quota|strategy|tiers|open (see codex-accounts help)",
         "cockpit-accounts sync|list [--platform <id>] [--offset <n>]",
         "codex-usage export --output <new.csv> [--range retained|today|1d|7d|30d|all] [--sort recent|date|tokens|name|state|started|input|output|cache|cache-hit|cost|speed|first] [--ascending] [--model <model>] [--project <name>] [--search <text>] | summary",
@@ -1205,18 +1205,22 @@ async fn cmd_accounts(args: &[String], opts: &CliOpts) -> i32 {
             "accounts subscription list [--provider <id>]",
             "accounts subscription set --id <account-id> --until <YYYY-MM-DD|RFC3339> [--cycle none|monthly|yearly]",
             "accounts subscription clear (--id <account-id> | --all)",
+            "accounts mail-sync status|configure|remove|run (see accounts mail-sync help)",
         ];
         return emit_ok(opts.json, "accounts help", json!(lines), Some(&lines.join("\n")));
     }
     if sub == "subscription" {
         return cmd_accounts_subscription(&args[1..], opts).await;
     }
+    if sub == "mail-sync" || sub == "mailsync" {
+        return cmd_accounts_mail_sync(&args[1..], opts).await;
+    }
     if !matches!(sub.as_str(), "list" | "preview" | "import" | "verify" | "remove") {
         return emit_err(
             opts.json,
             &format!("accounts {sub}"),
             "invalid_arguments",
-            "Use accounts list|preview|import|verify|remove|subscription.",
+            "Use accounts list|preview|import|verify|remove|subscription|mail-sync.",
             false,
             2,
         );
@@ -1457,6 +1461,339 @@ async fn cmd_accounts_subscription(args: &[String], opts: &CliOpts) -> i32 {
             emit_ok(opts.json, &cmd_name, result, None)
         }
         Err(e) => emit_err(opts.json, &cmd_name, e.code, &e.message, false, api_err_exit(e.code)),
+    }
+}
+
+async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
+    use std::io::Read;
+    use zgs_core::mail_sync::{
+        DEFAULT_LOOKBACK_DAYS, MailSyncConfigureInput, configure_mail_sync_account,
+        mail_sync_status_json, remove_mail_sync_accounts, run_mail_sync,
+        run_mail_sync_from_fixture,
+    };
+
+    let sub = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "status".into());
+    if matches!(sub.as_str(), "help" | "--help" | "-h") {
+        let lines = vec![
+            "accounts mail-sync status",
+            "accounts mail-sync configure [--id <imap-id>] [--email <addr>] [--password-stdin | --password-env <VAR>] [--host <imap-host>] [--port <993>] [--mailbox <auto|INBOX|...>] [--proxy <auto|direct|http://host:port>] [--interval-minutes <15-1440>] [--enable | --disable]",
+            "accounts mail-sync remove (--id <imap-id> | --all)",
+            "accounts mail-sync run [--dry-run] [--force] [--lookback-days <1-365>] [--fixture <dir>] [--fixture-email <addr>]",
+        ];
+        return emit_ok(
+            opts.json,
+            "accounts mail-sync help",
+            json!(lines),
+            Some(&lines.join("\n")),
+        );
+    }
+    let cmd_name = format!("accounts mail-sync {sub}");
+    if !matches!(sub.as_str(), "status" | "configure" | "remove" | "run") {
+        return emit_err(
+            opts.json,
+            &cmd_name,
+            "invalid_arguments",
+            "Use accounts mail-sync status|configure|remove|run.",
+            false,
+            2,
+        );
+    }
+
+    let mut id: Option<String> = None;
+    let mut email: Option<String> = None;
+    let mut password: Option<String> = None;
+    let mut host: Option<String> = None;
+    let mut port: Option<u16> = None;
+    let mut mailbox: Option<String> = None;
+    let mut proxy: Option<String> = None;
+    let mut enabled: Option<bool> = None;
+    let mut poll_minutes: Option<i64> = None;
+    let mut all = false;
+    let mut dry_run = false;
+    let mut force = false;
+    let mut lookback_days = DEFAULT_LOOKBACK_DAYS;
+    let mut fixture: Option<String> = None;
+    let mut fixture_email: Option<String> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--id" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --id value.", false, 2);
+                };
+                id = Some(v.clone());
+            }
+            "--email" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --email value.", false, 2);
+                };
+                email = Some(v.clone());
+            }
+            "--password-stdin" => {
+                let mut buf = String::new();
+                if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", &format!("Failed reading password from stdin: {e}"), false, 2);
+                }
+                password = Some(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
+            }
+            "--password-env" => {
+                i += 1;
+                let Some(var) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --password-env value.", false, 2);
+                };
+                let Ok(val) = std::env::var(var) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", &format!("Environment variable '{var}' is not set."), false, 2);
+                };
+                password = Some(val);
+            }
+            "--host" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --host value.", false, 2);
+                };
+                host = Some(v.clone());
+            }
+            "--port" => {
+                i += 1;
+                let Some(p) = args.get(i).and_then(|v| v.parse::<u16>().ok()).filter(|&p| p > 0) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Invalid --port (expected 1..65535).", false, 2);
+                };
+                port = Some(p);
+            }
+            "--mailbox" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --mailbox value.", false, 2);
+                };
+                mailbox = Some(v.clone());
+            }
+            "--proxy" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --proxy value.", false, 2);
+                };
+                proxy = Some(v.clone());
+            }
+            "--interval-minutes" | "--poll-minutes" => {
+                i += 1;
+                let Some(m) = args.get(i).and_then(|v| v.parse::<i64>().ok()).filter(|m| (15..=1440).contains(m)) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "--interval-minutes must be 15..1440.", false, 2);
+                };
+                poll_minutes = Some(m);
+            }
+            "--enable" => enabled = Some(true),
+            "--disable" => enabled = Some(false),
+            "--all" => all = true,
+            "--dry-run" => dry_run = true,
+            "--force" => force = true,
+            "--lookback-days" => {
+                i += 1;
+                let Some(d) = args.get(i).and_then(|v| v.parse::<i64>().ok()).filter(|d| (1..=365).contains(d)) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "--lookback-days must be 1..365.", false, 2);
+                };
+                lookback_days = d;
+            }
+            "--fixture" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --fixture directory.", false, 2);
+                };
+                fixture = Some(v.clone());
+            }
+            "--fixture-email" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --fixture-email value.", false, 2);
+                };
+                fixture_email = Some(v.clone());
+            }
+            other => {
+                return emit_err(opts.json, &cmd_name, "invalid_arguments", &format!("Unknown option: {other}"), false, 2);
+            }
+        }
+        i += 1;
+    }
+
+    if sub == "status"
+        && (id.is_some()
+            || email.is_some()
+            || password.is_some()
+            || host.is_some()
+            || port.is_some()
+            || mailbox.is_some()
+            || proxy.is_some()
+            || enabled.is_some()
+            || poll_minutes.is_some()
+            || all
+            || dry_run
+            || force
+            || fixture.is_some())
+    {
+        return emit_err(opts.json, &cmd_name, "invalid_arguments", "Unexpected option for accounts mail-sync status.", false, 2);
+    }
+    if sub == "remove" && ((id.is_none() && !all) || (id.is_some() && all)) {
+        return emit_err(opts.json, &cmd_name, "invalid_arguments", "accounts mail-sync remove requires either --id or --all.", false, 2);
+    }
+
+    if opts.profile == "desktop" {
+        let ipc_timeout = if !opts.timeout_explicit && sub == "run" {
+            Duration::from_secs(90)
+        } else {
+            opts.timeout
+        };
+        let resp = invoke_desktop_with_timeout(
+            "accounts.mailSync",
+            Some(json!({
+                "action": sub,
+                "id": id,
+                "email": email,
+                "password": password,
+                "host": host,
+                "port": port,
+                "mailbox": mailbox,
+                "proxy": proxy,
+                "enabled": enabled,
+                "pollMinutes": poll_minutes,
+                "all": all,
+                "dryRun": dry_run,
+                "force": force,
+                "lookbackDays": lookback_days,
+                "fixture": fixture,
+                "fixtureEmail": fixture_email,
+            })),
+            ipc_timeout,
+        )
+        .await;
+        if let Some(code) = desktop_or_fallback(resp, &cmd_name, opts) {
+            return code;
+        }
+    }
+
+    let paths = AppPaths::resolve();
+    let mut settings = match AppSettings::load_checked(&paths) {
+        Ok(s) => s,
+        Err(e) => {
+            return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
+        }
+    };
+    let now = chrono::Utc::now();
+
+    match sub.as_str() {
+        "status" => emit_ok(opts.json, &cmd_name, mail_sync_status_json(&paths, &settings), None),
+        "configure" => {
+            let touch_vault = id.is_some()
+                || email.is_some()
+                || password.is_some()
+                || host.is_some()
+                || port.is_some()
+                || mailbox.is_some()
+                || proxy.is_some();
+            let account_summary = if touch_vault {
+                match configure_mail_sync_account(
+                    &paths,
+                    MailSyncConfigureInput {
+                        id,
+                        email,
+                        password,
+                        host,
+                        port,
+                        mailbox,
+                        proxy,
+                        account_enabled: None,
+                    },
+                    now,
+                ) {
+                    Ok(sum) => Some(sum),
+                    Err(e) => {
+                        return emit_err(opts.json, &cmd_name, e.code, &e.message, false, api_err_exit(e.code));
+                    }
+                }
+            } else {
+                None
+            };
+            let mut settings_mutated = false;
+            if let Some(en) = enabled.or_else(|| account_summary.as_ref().map(|_| true)) {
+                if settings.mail_sync_enabled != en {
+                    settings.mail_sync_enabled = en;
+                    settings_mutated = true;
+                }
+            }
+            if let Some(mins) = poll_minutes {
+                let m = mins as i32;
+                if settings.mail_sync_poll_minutes != m {
+                    settings.mail_sync_poll_minutes = m;
+                    settings_mutated = true;
+                }
+            }
+            if settings_mutated {
+                if let Err(e) = settings.save(&paths) {
+                    return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
+                }
+            }
+            let status = mail_sync_status_json(&paths, &settings);
+            emit_ok(
+                opts.json,
+                &cmd_name,
+                json!({
+                    "action": "configure",
+                    "account": account_summary,
+                    "status": status,
+                }),
+                None,
+            )
+        }
+        "remove" => match remove_mail_sync_accounts(&paths, id.as_deref(), all) {
+            Ok((removed, remaining)) => {
+                if remaining == 0 && settings.mail_sync_enabled {
+                    settings.mail_sync_enabled = false;
+                    let _ = settings.save(&paths);
+                }
+                emit_ok(
+                    opts.json,
+                    &cmd_name,
+                    json!({
+                        "action": "remove",
+                        "removed": removed,
+                        "remaining": remaining,
+                    }),
+                    None,
+                )
+            }
+            Err(e) => emit_err(opts.json, &cmd_name, e.code, &e.message, false, api_err_exit(e.code)),
+        },
+        "run" => {
+            let outcome = if let Some(ref fdir) = fixture {
+                run_mail_sync_from_fixture(
+                    &paths,
+                    &mut settings,
+                    std::path::Path::new(fdir),
+                    fixture_email.as_deref(),
+                    dry_run,
+                    force,
+                    now,
+                )
+            } else {
+                run_mail_sync(&paths, &mut settings, dry_run, force, lookback_days, now).await
+            };
+            match outcome {
+                Ok((mutated, report)) => {
+                    if mutated && !dry_run {
+                        if let Err(e) = settings.save(&paths) {
+                            return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
+                        }
+                    }
+                    emit_ok(opts.json, &cmd_name, json!(report), None)
+                }
+                Err(e) => emit_err(opts.json, &cmd_name, e.code, &e.message, false, api_err_exit(e.code)),
+            }
+        }
+        _ => unreachable!(),
     }
 }
 

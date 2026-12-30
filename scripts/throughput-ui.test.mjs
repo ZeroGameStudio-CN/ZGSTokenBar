@@ -98,6 +98,18 @@ test('subscription badges retain reported zeroes, expiry and billing semantics',
     benefits: { subscriptionSource: 'manual', subscriptionRenewCycle: 'monthly', subscriptionWillRenew: true },
   }).join(' ');
   assert.match(manualMonthly, /续费 2099\/01\/15 · 手动按月/);
+  const mailMonthly = page.window.badges({
+    provider: 'antigravity',
+    subscriptionActiveUntil: '2099-01-22T15:59:59Z',
+    benefits: { subscriptionSource: 'mail-sync', subscriptionRenewCycle: 'monthly', subscriptionWillRenew: true },
+  }).join(' ');
+  assert.match(mailMonthly, /续费 2099\/01\/22 · 邮件按月/);
+  const mailCanceled = page.window.badges({
+    provider: 'antigravity',
+    subscriptionActiveUntil: '2099-01-19T15:59:59Z',
+    benefits: { subscriptionSource: 'mail-sync', subscriptionRenewCycle: 'none', subscriptionWillRenew: false },
+  }).join(' ');
+  assert.match(mailCanceled, /订阅至 2099\/01\/19 · 邮件同步/);
   const todayLocal = '2026-12-27';
   const nowLocal = (() => {
     const d = new Date();

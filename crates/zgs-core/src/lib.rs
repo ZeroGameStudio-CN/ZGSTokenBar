@@ -5,6 +5,7 @@ pub mod env_hygiene;
 pub mod history;
 pub mod ipc;
 pub mod ledger;
+pub mod mail_sync;
 pub mod paths;
 pub mod providers;
 pub mod rate;

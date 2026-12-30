@@ -8,6 +8,9 @@ use zgs_core::PRODUCT_VERSION;
 use zgs_core::activity::detect_usage_activity;
 use zgs_core::ipc::{current_session_pipe_name, spawn_pipe_server};
 use zgs_core::ledger::UnifiedTokenLedger;
+use zgs_core::mail_sync::{
+    DEFAULT_LOOKBACK_DAYS, has_enabled_mail_sync_accounts, mail_sync_status_json, run_mail_sync,
+};
 use zgs_core::providers::accounts::manage_codex_accounts;
 use zgs_core::providers::strategy::{QuotaAlertEvent, QuotaRateHistory, recommend_codex_accounts};
 use zgs_core::providers::{QuotaEngine, QuotaSnapshot};
@@ -47,6 +50,189 @@ pub fn refresh_codex_accounts_cache(state: &Arc<RwLock<SharedAppState>>, main_hw
         s.revs.accounts += 1;
     }
     notify_state_dirty(state, main_hwnd);
+}
+
+/// Refresh non-secret mail-sync status snapshot in background (NEVER on UI thread!).
+pub fn refresh_mail_sync_status_cache(state: &Arc<RwLock<SharedAppState>>, main_hwnd: isize) {
+    let (paths, settings) = {
+        let s = read_state(state);
+        (s.paths.clone(), s.settings.clone())
+    };
+    let status = mail_sync_status_json(&paths, &settings);
+    {
+        let mut s = write_state(state);
+        s.mail_sync_status = status;
+        s.revs.settings += 1;
+    }
+    notify_state_dirty(state, main_hwnd);
+}
+
+/// Single-flight read-only IMAP billing-email sync coordinator.
+pub fn trigger_mail_sync_refresh(
+    state: Arc<RwLock<SharedAppState>>,
+    main_hwnd: isize,
+    rt: &tokio::runtime::Handle,
+    user_initiated: bool,
+    force: bool,
+) {
+    let coords = read_state(&state).coords.clone();
+    if user_initiated {
+        coords.mail_sync_user_initiated.store(true, Ordering::Release);
+    }
+    if force {
+        coords.mail_sync_force.store(true, Ordering::Release);
+    }
+    if coords.mail_sync_in_flight.swap(true, Ordering::AcqRel) {
+        coords.mail_sync_pending_rerun.store(true, Ordering::Release);
+        return;
+    }
+    if user_initiated {
+        let zh = read_state(&state).is_zh();
+        {
+            let mut s = write_state(&state);
+            s.set_operation(
+                "mailSync",
+                "pending",
+                if zh { "正在检查订阅账单邮件..." } else { "Checking subscription emails..." },
+            );
+        }
+        notify_state_dirty(&state, main_hwnd);
+    }
+
+    rt.spawn(async move {
+        let mut notify_user = user_initiated;
+        loop {
+            coords.mail_sync_pending_rerun.store(false, Ordering::Release);
+            notify_user |= coords.mail_sync_user_initiated.swap(false, Ordering::AcqRel);
+            let force_now = coords.mail_sync_force.swap(false, Ordering::AcqRel);
+            let (paths, mut draft_settings, write_protected, zh) = {
+                let s = read_state(&state);
+                (
+                    s.paths.clone(),
+                    s.settings.clone(),
+                    s.settings_write_protected,
+                    s.is_zh(),
+                )
+            };
+            let now = Utc::now();
+            let outcome = run_mail_sync(
+                &paths,
+                &mut draft_settings,
+                write_protected,
+                force_now,
+                DEFAULT_LOOKBACK_DAYS,
+                now,
+            )
+            .await;
+
+            let mut applied_subs = false;
+            if let Ok((true, rep)) = &outcome
+                && !write_protected
+            {
+                let p_save = paths.clone();
+                let applied_entries: Vec<_> = rep
+                    .events
+                    .iter()
+                    .filter(|e| e.applied)
+                    .filter_map(|e| {
+                        draft_settings
+                            .account_subscriptions
+                            .get(&e.key)
+                            .cloned()
+                            .map(|entry| (e.key.clone(), entry))
+                    })
+                    .collect();
+                let st_save = state.clone();
+                let saved = tokio::task::spawn_blocking(move || {
+                    let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut live_draft = read_state(&st_save).settings.clone();
+                    for (k, entry) in applied_entries {
+                        live_draft.account_subscriptions.insert(k, entry);
+                    }
+                    live_draft.save_merged(&p_save)
+                })
+                .await;
+                if let Ok(Ok(merged)) = saved {
+                    let mut s = write_state(&state);
+                    s.settings = merged;
+                    s.revs.quota += 1;
+                    s.revs.settings += 1;
+                    applied_subs = true;
+                }
+            }
+
+            let p_stat = paths.clone();
+            let s_snap = read_state(&state).settings.clone();
+            let next_status = tokio::task::spawn_blocking(move || {
+                mail_sync_status_json(&p_stat, &s_snap)
+            })
+            .await
+            .ok();
+            if let Some(st_json) = next_status {
+                let mut s = write_state(&state);
+                s.mail_sync_status = st_json;
+                s.revs.settings += 1;
+                if applied_subs {
+                    s.revs.quota += 1;
+                }
+            }
+
+            if coords.mail_sync_pending_rerun.swap(false, Ordering::AcqRel) {
+                notify_state_dirty(&state, main_hwnd);
+                continue;
+            }
+            coords.mail_sync_in_flight.store(false, Ordering::Release);
+            if coords.mail_sync_pending_rerun.swap(false, Ordering::AcqRel)
+                && !coords.mail_sync_in_flight.swap(true, Ordering::AcqRel)
+            {
+                notify_state_dirty(&state, main_hwnd);
+                continue;
+            }
+            notify_user |= coords.mail_sync_user_initiated.swap(false, Ordering::AcqRel);
+            {
+                let mut s = write_state(&state);
+                if notify_user {
+                    let (status, msg) = match &outcome {
+                        Ok((_, rep)) if !rep.errors.is_empty() => (
+                            "error",
+                            if zh {
+                                format!("邮件同步部分失败：{}", rep.errors.join("; "))
+                            } else {
+                                format!("Mail sync errors: {}", rep.errors.join("; "))
+                            },
+                        ),
+                        Ok((_, rep)) => (
+                            "success",
+                            if zh {
+                                format!(
+                                    "邮件同步完成：检查 {} 封 · 匹配 {} 条 · 更新 {} 个账号",
+                                    rep.checked_messages, rep.matched_events, rep.updated_accounts
+                                )
+                            } else {
+                                format!(
+                                    "Mail sync done: {} checked · {} matched · {} updated",
+                                    rep.checked_messages, rep.matched_events, rep.updated_accounts
+                                )
+                            },
+                        ),
+                        Err(e) => (
+                            "error",
+                            if zh {
+                                format!("邮件同步失败：{}", e.message)
+                            } else {
+                                format!("Mail sync failed: {}", e.message)
+                            },
+                        ),
+                    };
+                    s.set_operation("mailSync", status, msg);
+                } else {
+                    s.revs.operation += 1;
+                }
+            }
+            notify_state_dirty(&state, main_hwnd);
+            break;
+        }
+    });
 }
 
 /// Single-flight reset-forecast refresh coordinator: deduplicates triggers, updates cached snapshot,
@@ -1029,6 +1215,57 @@ pub fn spawn_background_runtime(
             if sleep_or_wake_or_shutdown(
                 &coords,
                 &coords.forecast_wake,
+                Duration::from_secs(wait_secs),
+            )
+            .await
+            {
+                break;
+            }
+        }
+    });
+
+    // 8) Scheduled read-only IMAP billing-email sync loop (completely idle when disabled or unconfigured)
+    let ms_state = state.clone();
+    let rt_ms = rt.handle().clone();
+    rt.spawn(async move {
+        let (isolated, coords) = {
+            let s = read_state(&ms_state);
+            (s.paths.isolated_data_root, s.coords.clone())
+        };
+        if isolated {
+            return;
+        }
+        if sleep_or_wake_or_shutdown(&coords, &coords.mail_sync_wake, Duration::from_secs(20)).await
+        {
+            return;
+        }
+        loop {
+            if coords.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let (paths, enabled, mins) = {
+                let s = read_state(&ms_state);
+                (
+                    s.paths.clone(),
+                    s.settings.mail_sync_enabled,
+                    s.settings.mail_sync_poll_minutes.clamp(15, 1440) as u64,
+                )
+            };
+            let ready = if enabled {
+                let p_chk = paths.clone();
+                tokio::task::spawn_blocking(move || has_enabled_mail_sync_accounts(&p_chk))
+                    .await
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if ready {
+                trigger_mail_sync_refresh(ms_state.clone(), main_hwnd_raw, &rt_ms, false, false);
+            }
+            let wait_secs = if ready { mins * 60 } else { 3600 };
+            if sleep_or_wake_or_shutdown(
+                &coords,
+                &coords.mail_sync_wake,
                 Duration::from_secs(wait_secs),
             )
             .await

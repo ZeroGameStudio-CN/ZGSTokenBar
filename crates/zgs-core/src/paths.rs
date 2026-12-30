@@ -167,6 +167,14 @@ impl AppPaths {
         self.data_dir.join("provider-accounts.v1.dpapi")
     }
 
+    pub fn mail_sync_vault_path(&self) -> PathBuf {
+        self.data_dir.join("mail-sync.v1.dpapi")
+    }
+
+    pub fn mail_sync_state_path(&self) -> PathBuf {
+        self.data_dir.join("mail-sync-state.json")
+    }
+
     pub fn cockpit_accounts_path(&self) -> PathBuf {
         self.data_dir.join("cockpit-accounts.json")
     }

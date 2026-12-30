@@ -1344,6 +1344,8 @@ impl PreviewCard {
         let plan_end = card.subscription_active_until;
         let billing = &card.benefits;
         let is_manual_sub = billing.subscription_source.as_deref() == Some("manual");
+        let is_mail_sub = billing.subscription_source.as_deref() == Some("mail-sync");
+        let is_date_only_sub = is_manual_sub || is_mail_sub;
         let is_auto_cycle = matches!(
             billing.subscription_renew_cycle.as_deref(),
             Some("monthly" | "yearly")
@@ -1363,7 +1365,7 @@ impl PreviewCard {
                 end,
                 now,
                 billing.billing_start.filter(|_| plan_end.is_none()),
-                is_manual_sub,
+                is_date_only_sub,
                 is_auto_cycle,
                 zh,
             )
@@ -1376,7 +1378,13 @@ impl PreviewCard {
         c.text(Right, if expired { ROSE } else { WHITE }, 103, 133, 174, period_text);
         if ui.hit(14, 119, 272, 27) {
             c.highlight(14, 120, 272, 26, tint);
-            let detail_tag = if is_manual_sub {
+            let detail_tag = if is_mail_sub {
+                match billing.subscription_renew_cycle.as_deref() {
+                    Some("monthly") => if zh { " · 邮件按月" } else { " · mail monthly" },
+                    Some("yearly") => if zh { " · 邮件按年" } else { " · mail yearly" },
+                    _ => if zh { " · 邮件同步" } else { " · mail sync" },
+                }
+            } else if is_manual_sub {
                 match billing.subscription_renew_cycle.as_deref() {
                     Some("monthly") => if zh { " · 手动按月" } else { " · manual monthly" },
                     Some("yearly") => if zh { " · 手动按年" } else { " · manual yearly" },
@@ -1393,7 +1401,7 @@ impl PreviewCard {
             };
             let value = period
                 .map(|end| {
-                    let fmt = if is_manual_sub { "%Y/%m/%d" } else { "%Y/%m/%d %H:%M %:z" };
+                    let fmt = if is_date_only_sub { "%Y/%m/%d" } else { "%Y/%m/%d %H:%M %:z" };
                     format!("{}{detail_tag}", end.with_timezone(&Local).format(fmt))
                 })
                 .unwrap_or_else(|| {

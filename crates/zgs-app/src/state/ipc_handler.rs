@@ -5,6 +5,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zgs_core::PRODUCT_VERSION;
 use zgs_core::ipc::{ApiRequestEnvelope, ApiResponseEnvelope, UiBounds};
+use zgs_core::mail_sync::{
+    DEFAULT_LOOKBACK_DAYS, MailSyncConfigureInput, configure_mail_sync_account,
+    mail_sync_status_json, remove_mail_sync_accounts, run_mail_sync, run_mail_sync_from_fixture,
+};
 use zgs_core::providers::accounts::{
     apply_account_subscription_settings, list_cockpit_accounts, manage_codex_accounts,
     manage_provider_accounts, sync_cockpit_accounts,
@@ -18,8 +22,8 @@ use crate::dock::DockLayout;
 
 use super::{
     SETTINGS_WRITER, SharedAppState, UiCommand, WM_UI_COMMAND, notify_main_raw, notify_state_dirty,
-    push_ui_command, read_state, refresh_codex_accounts_cache, trigger_quota_refresh,
-    trigger_quota_refresh_with_options, trigger_reset_forecast_refresh,
+    push_ui_command, read_state, refresh_codex_accounts_cache, refresh_mail_sync_status_cache,
+    trigger_quota_refresh, trigger_quota_refresh_with_options, trigger_reset_forecast_refresh,
     trigger_router_history_fetch, write_state,
 };
 
@@ -576,6 +580,286 @@ pub(super) async fn handle_ipc_request(
                     ApiResponseEnvelope::ok(rid, res)
                 }
                 Err((code, msg, retryable)) => ApiResponseEnvelope::err(rid, code, &msg, retryable),
+            }
+        }
+        "accounts.mailSync" => {
+            let action = params
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status")
+                .to_string();
+            let paths = read_state(&state).paths.clone();
+            match action.as_str() {
+                "status" => {
+                    let st_c = state.clone();
+                    let res = rt
+                        .spawn_blocking(move || {
+                            let s_snap = read_state(&st_c).settings.clone();
+                            mail_sync_status_json(&paths, &s_snap)
+                        })
+                        .await;
+                    match res {
+                        Ok(v) => {
+                            {
+                                let mut s = write_state(&state);
+                                s.mail_sync_status = v.clone();
+                            }
+                            ApiResponseEnvelope::ok(rid, v)
+                        }
+                        Err(e) => ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true),
+                    }
+                }
+                "configure" => {
+                    let id = params.get("id").and_then(|v| v.as_str()).map(String::from);
+                    let email = params.get("email").and_then(|v| v.as_str()).map(String::from);
+                    let password = params.get("password").and_then(|v| v.as_str()).map(String::from);
+                    let host = params.get("host").and_then(|v| v.as_str()).map(String::from);
+                    let port = params.get("port").and_then(|v| v.as_u64()).and_then(|p| u16::try_from(p).ok());
+                    let mailbox = params.get("mailbox").and_then(|v| v.as_str()).map(String::from);
+                    let proxy = params.get("proxy").and_then(|v| v.as_str()).map(String::from);
+                    let account_enabled = params.get("accountEnabled").and_then(|v| v.as_bool());
+                    let enabled_opt = params.get("enabled").and_then(|v| v.as_bool());
+                    let poll_mins_opt = params.get("pollMinutes").and_then(|v| v.as_i64());
+
+                    let touch_vault = id.is_some()
+                        || email.is_some()
+                        || password.is_some()
+                        || host.is_some()
+                        || port.is_some()
+                        || mailbox.is_some()
+                        || proxy.is_some()
+                        || account_enabled.is_some();
+
+                    let account_summary = if touch_vault {
+                        let p_v = paths.clone();
+                        let input = MailSyncConfigureInput {
+                            id,
+                            email,
+                            password,
+                            host,
+                            port,
+                            mailbox,
+                            proxy,
+                            account_enabled,
+                        };
+                        match rt
+                            .spawn_blocking(move || {
+                                configure_mail_sync_account(&p_v, input, chrono::Utc::now())
+                            })
+                            .await
+                        {
+                            Ok(Ok(sum)) => Some(sum),
+                            Ok(Err(e)) => {
+                                return ApiResponseEnvelope::err(rid, e.code, &e.message, false);
+                            }
+                            Err(e) => {
+                                return ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(mins) = poll_mins_opt
+                        && !(15..=1440).contains(&mins)
+                    {
+                        return ApiResponseEnvelope::err(
+                            rid,
+                            "invalid_arguments",
+                            "pollMinutes must be between 15 and 1440.",
+                            false,
+                        );
+                    }
+                    let auto_enable = enabled_opt.or_else(|| account_summary.as_ref().map(|_| true));
+                    if auto_enable.is_some() || poll_mins_opt.is_some() {
+                        if let Err((code, msg, retryable)) =
+                            persist_settings_ipc(&state, &rt, true, false, move |_s, draft| {
+                                let mut changed = false;
+                                if let Some(en) = auto_enable {
+                                    if draft.mail_sync_enabled != en {
+                                        draft.mail_sync_enabled = en;
+                                        changed = true;
+                                    }
+                                }
+                                if let Some(mins) = poll_mins_opt {
+                                    let m = mins as i32;
+                                    if draft.mail_sync_poll_minutes != m {
+                                        draft.mail_sync_poll_minutes = m;
+                                        changed = true;
+                                    }
+                                }
+                                Ok((changed, ()))
+                            })
+                            .await
+                        {
+                            return ApiResponseEnvelope::err(rid, code, &msg, retryable);
+                        }
+                    }
+
+                    let st_c = state.clone();
+                    let status_res = rt
+                        .spawn_blocking(move || {
+                            let s_snap = read_state(&st_c).settings.clone();
+                            mail_sync_status_json(&paths, &s_snap)
+                        })
+                        .await;
+                    let status = match status_res {
+                        Ok(v) => {
+                            {
+                                let mut s = write_state(&state);
+                                s.mail_sync_status = v.clone();
+                                s.revs.settings += 1;
+                            }
+                            if read_state(&state).settings.mail_sync_enabled {
+                                read_state(&state).coords.mail_sync_wake.notify_one();
+                            }
+                            notify_state_dirty(&state, main_hwnd);
+                            v
+                        }
+                        Err(e) => {
+                            return ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true);
+                        }
+                    };
+                    ApiResponseEnvelope::ok(
+                        rid,
+                        json!({
+                            "action": "configure",
+                            "account": account_summary,
+                            "status": status,
+                        }),
+                    )
+                }
+                "remove" => {
+                    let id = params.get("id").and_then(|v| v.as_str()).map(String::from);
+                    let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let p_v = paths.clone();
+                    let (removed, remaining) = match rt
+                        .spawn_blocking(move || remove_mail_sync_accounts(&p_v, id.as_deref(), all))
+                        .await
+                    {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(e)) => {
+                            return ApiResponseEnvelope::err(rid, e.code, &e.message, false);
+                        }
+                        Err(e) => {
+                            return ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true);
+                        }
+                    };
+                    if remaining == 0 {
+                        let _ = persist_settings_ipc(&state, &rt, true, false, |_s, draft| {
+                            let changed = draft.mail_sync_enabled;
+                            draft.mail_sync_enabled = false;
+                            Ok((changed, ()))
+                        })
+                        .await;
+                    }
+                    let st_c = state.clone();
+                    let _ = rt
+                        .spawn_blocking(move || refresh_mail_sync_status_cache(&st_c, main_hwnd))
+                        .await;
+                    ApiResponseEnvelope::ok(
+                        rid,
+                        json!({
+                            "action": "remove",
+                            "removed": removed,
+                            "remaining": remaining,
+                        }),
+                    )
+                }
+                "run" => {
+                    let dry_run = params.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let force = params.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let lookback = params
+                        .get("lookbackDays")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(DEFAULT_LOOKBACK_DAYS);
+                    let fixture = params.get("fixture").and_then(|v| v.as_str()).map(String::from);
+                    let fixture_email = params
+                        .get("fixtureEmail")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+
+                    let mut draft = read_state(&state).settings.clone();
+                    let now = chrono::Utc::now();
+                    let outcome = if let Some(ref fdir) = fixture {
+                        let p_f = paths.clone();
+                        let fd = std::path::PathBuf::from(fdir);
+                        let mut d_clone = draft.clone();
+                        match rt
+                            .spawn_blocking(move || {
+                                run_mail_sync_from_fixture(
+                                    &p_f,
+                                    &mut d_clone,
+                                    &fd,
+                                    fixture_email.as_deref(),
+                                    dry_run,
+                                    force,
+                                    now,
+                                )
+                                .map(|(m, rep)| (m, rep, d_clone))
+                            })
+                            .await
+                        {
+                            Ok(Ok((m, rep, updated_draft))) => {
+                                draft = updated_draft;
+                                Ok((m, rep))
+                            }
+                            Ok(Err(e)) => Err(e),
+                            Err(e) => Err(zgs_core::mail_sync::MailSyncError::new(
+                                "internal_error",
+                                e.to_string(),
+                            )),
+                        }
+                    } else {
+                        run_mail_sync(&paths, &mut draft, dry_run, force, lookback, now).await
+                    };
+
+                    match outcome {
+                        Ok((mutated, report)) => {
+                            if mutated && !dry_run {
+                                let applied_entries: Vec<_> = report
+                                    .events
+                                    .iter()
+                                    .filter(|e| e.applied)
+                                    .filter_map(|e| {
+                                        draft
+                                            .account_subscriptions
+                                            .get(&e.key)
+                                            .cloned()
+                                            .map(|entry| (e.key.clone(), entry))
+                                    })
+                                    .collect();
+                                if let Err((code, msg, retryable)) =
+                                    persist_settings_ipc(&state, &rt, true, false, move |_s, live| {
+                                        for (k, entry) in applied_entries {
+                                            live.account_subscriptions.insert(k, entry);
+                                        }
+                                        Ok((true, ()))
+                                    })
+                                    .await
+                                {
+                                    return ApiResponseEnvelope::err(rid, code, &msg, retryable);
+                                }
+                                {
+                                    let mut s = write_state(&state);
+                                    s.revs.quota += 1;
+                                }
+                            }
+                            let st_c = state.clone();
+                            let _ = rt
+                                .spawn_blocking(move || refresh_mail_sync_status_cache(&st_c, main_hwnd))
+                                .await;
+                            ApiResponseEnvelope::ok(rid, json!(report))
+                        }
+                        Err(e) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
+                    }
+                }
+                _ => ApiResponseEnvelope::err(
+                    rid,
+                    "invalid_arguments",
+                    "Use accounts.mailSync action status|configure|remove|run.",
+                    false,
+                ),
             }
         }
         "codex.accounts.manage" => {

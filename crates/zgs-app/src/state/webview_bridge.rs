@@ -3,6 +3,9 @@ use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use serde_json::Value;
+use zgs_core::mail_sync::{
+    MailSyncConfigureInput, configure_mail_sync_account, remove_mail_sync_accounts,
+};
 use zgs_core::providers::accounts::{manage_codex_accounts, sync_cockpit_accounts};
 use zgs_core::reset_forecast::{ResetForecastSnapshot, is_trusted_notice_url};
 use zgs_core::router::RouterClient;
@@ -13,9 +16,9 @@ use zgs_core::settings::{
 
 use super::{
     ImportPreviewState, SharedAppState, UiCommand, notify_state_dirty, read_state,
-    refresh_codex_accounts_cache, save_settings_bg, trigger_quota_refresh,
-    trigger_quota_refresh_with_options, trigger_reset_forecast_refresh,
-    trigger_router_history_fetch, write_state,
+    refresh_codex_accounts_cache, refresh_mail_sync_status_cache, save_settings_bg,
+    trigger_mail_sync_refresh, trigger_quota_refresh, trigger_quota_refresh_with_options,
+    trigger_reset_forecast_refresh, trigger_router_history_fetch, write_state,
 };
 
 fn subscription_target_from_msg(v: &Value) -> (Option<String>, Vec<String>) {
@@ -366,6 +369,118 @@ pub fn handle_webview_message(
                 notify_state_dirty(state, main_hwnd);
             }
         }
+        "configureMailSync" => {
+            let email = v.get("email").and_then(|x| x.as_str()).map(String::from);
+            let password = v.get("password").and_then(|x| x.as_str()).map(String::from);
+            let host = v
+                .get("host")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let proxy = v
+                .get("proxy")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let (paths, zh) = {
+                let mut s = write_state(state);
+                let zh = s.is_zh();
+                s.set_operation(
+                    "configureMailSync",
+                    "pending",
+                    if zh { "正在保存邮箱同步凭据..." } else { "Saving mail-sync account..." },
+                );
+                (s.paths.clone(), zh)
+            };
+            notify_state_dirty(state, main_hwnd);
+            let st2 = state.clone();
+            let rt2 = rt.clone();
+            rt.spawn_blocking(move || {
+                let input = MailSyncConfigureInput {
+                    email,
+                    password,
+                    host,
+                    proxy,
+                    ..Default::default()
+                };
+                match configure_mail_sync_account(&paths, input, Utc::now()) {
+                    Ok(summary) => {
+                        {
+                            let mut s = write_state(&st2);
+                            s.settings.mail_sync_enabled = true;
+                            s.revs.settings += 1;
+                            s.set_operation(
+                                "configureMailSync",
+                                "success",
+                                if zh {
+                                    format!("已保存邮箱 {}（{}），正在同步...", summary.label, summary.host)
+                                } else {
+                                    format!("Saved {} ({}), syncing...", summary.label, summary.host)
+                                },
+                            );
+                        }
+                        save_settings_bg(&st2, &rt2, main_hwnd);
+                        refresh_mail_sync_status_cache(&st2, main_hwnd);
+                        read_state(&st2).coords.mail_sync_wake.notify_one();
+                        trigger_mail_sync_refresh(st2, main_hwnd, &rt2, true, false);
+                    }
+                    Err(e) => {
+                        {
+                            let mut s = write_state(&st2);
+                            s.set_operation("configureMailSync", "error", e.message);
+                        }
+                        notify_state_dirty(&st2, main_hwnd);
+                    }
+                }
+            });
+        }
+        "removeMailSyncAccount" => {
+            if let Some(id) = v.get("id").and_then(|x| x.as_str()).map(String::from) {
+                let (paths, zh) = {
+                    let s = read_state(state);
+                    (s.paths.clone(), s.is_zh())
+                };
+                let st2 = state.clone();
+                let rt2 = rt.clone();
+                rt.spawn_blocking(move || {
+                    match remove_mail_sync_accounts(&paths, Some(&id), false) {
+                        Ok((_, remaining)) => {
+                            let need_save = {
+                                let mut s = write_state(&st2);
+                                let disabled = remaining == 0 && s.settings.mail_sync_enabled;
+                                if disabled {
+                                    s.settings.mail_sync_enabled = false;
+                                }
+                                s.revs.settings += 1;
+                                s.set_operation(
+                                    "removeMailSyncAccount",
+                                    "success",
+                                    if zh { "已移除邮箱同步账号" } else { "Removed mail-sync account" },
+                                );
+                                disabled
+                            };
+                            if need_save {
+                                save_settings_bg(&st2, &rt2, main_hwnd);
+                            }
+                            refresh_mail_sync_status_cache(&st2, main_hwnd);
+                        }
+                        Err(e) => {
+                            {
+                                let mut s = write_state(&st2);
+                                s.set_operation("removeMailSyncAccount", "error", e.message);
+                            }
+                            notify_state_dirty(&st2, main_hwnd);
+                        }
+                    }
+                });
+            }
+        }
+        "runMailSync" => {
+            let force = v.get("force").and_then(|x| x.as_bool()).unwrap_or(false);
+            trigger_mail_sync_refresh(state.clone(), main_hwnd, rt, true, force);
+        }
         "clearHiddenItems" => {
             {
                 let mut s = write_state(state);
@@ -701,6 +816,7 @@ pub fn handle_webview_message(
             let mut placement_changed = false;
             let mut wake_quota = false;
             let mut wake_forecast = false;
+            let mut wake_mail_sync = false;
             let mut reload_router_hist = false;
             {
                 let mut s = write_state(state);
@@ -874,6 +990,18 @@ pub fn handle_webview_message(
                             s.settings.reset_forecast_alerts = b;
                         }
                     }
+                    "mailSyncEnabled" => {
+                        if let Some(b) = val.as_bool() {
+                            s.settings.mail_sync_enabled = b;
+                            wake_mail_sync = true;
+                        }
+                    }
+                    "mailSyncPollMinutes" => {
+                        if let Some(n) = val.as_i64() {
+                            s.settings.mail_sync_poll_minutes = (n as i32).clamp(15, 1440);
+                            wake_mail_sync = true;
+                        }
+                    }
                     _ => {}
                 }
                 s.revs.settings += 1;
@@ -884,6 +1012,11 @@ pub fn handle_webview_message(
             if wake_forecast {
                 trigger_reset_forecast_refresh(state.clone(), main_hwnd, rt, false);
                 read_state(state).coords.forecast_wake.notify_one();
+            }
+            if wake_mail_sync {
+                let st_m = state.clone();
+                rt.spawn_blocking(move || refresh_mail_sync_status_cache(&st_m, main_hwnd));
+                read_state(state).coords.mail_sync_wake.notify_one();
             }
             if reload_router_hist {
                 trigger_router_history_fetch(state.clone(), main_hwnd, rt);

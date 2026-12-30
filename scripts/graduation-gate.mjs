@@ -744,6 +744,9 @@ async function runGate() {
         () => runCommand('node', [
           'scripts/reset-forecast-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'reset-forecast-cli'),
         ], { buffered: true }),
+        () => runCommand('node', [
+          'scripts/mail-sync-acceptance.mjs', join(cliOutput, 'ZGSTokenBar.Cli.exe'), join(artifactsPath, 'mail-sync-cli'),
+        ], { buffered: true }),
       ];
       failureCode = await runParallel(phase4Tasks);
     }

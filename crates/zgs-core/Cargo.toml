@@ -18,6 +18,8 @@ base64.workspace = true
 aes-gcm.workspace = true
 uuid.workspace = true
 tokio.workspace = true
+native-tls.workspace = true
+tokio-native-tls.workspace = true
 reqwest.workspace = true
 windows-core.workspace = true
 windows = { workspace = true, features = [

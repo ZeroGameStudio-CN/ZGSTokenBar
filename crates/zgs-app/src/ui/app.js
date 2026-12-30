@@ -149,16 +149,22 @@
     if (until && Number.isFinite(Date.parse(until))) {
       const expired = Date.parse(until) <= Date.now();
       const isManual = benefits.subscriptionSource === 'manual';
+      const isMail = benefits.subscriptionSource === 'mail-sync';
       const cycle = benefits.subscriptionRenewCycle || 'none';
       const willRenew = benefits.subscriptionWillRenew;
       if (expired) {
-        const suffix = isManual ? (zh() ? ' · 手动' : ' · manual') : '';
+        const suffix = isMail ? t(' · 邮件同步', ' · mail sync')
+          : isManual ? t(' · 手动', ' · manual') : '';
         add(`${t('订阅已到期', 'Expired')} ${dayOnly(until)}${suffix}`, 'danger');
-      } else if (isManual) {
+      } else if (isManual || isMail) {
         const cycleLbl = (cycle === 'monthly' || cycle === 'yearly') ? t('续费', 'Renews') : t('订阅至', 'Valid until');
-        const tag = cycle === 'monthly' ? t(' · 手动按月', ' · manual monthly')
-          : cycle === 'yearly' ? t(' · 手动按年', ' · manual yearly')
-          : t(' · 手动', ' · manual');
+        const tag = isMail
+          ? (cycle === 'monthly' ? t(' · 邮件按月', ' · mail monthly')
+            : cycle === 'yearly' ? t(' · 邮件按年', ' · mail yearly')
+            : t(' · 邮件同步', ' · mail sync'))
+          : (cycle === 'monthly' ? t(' · 手动按月', ' · manual monthly')
+            : cycle === 'yearly' ? t(' · 手动按年', ' · manual yearly')
+            : t(' · 手动', ' · manual'));
         add(`${cycleLbl} ${dayOnly(until)}${tag}`, '');
       } else {
         const base = willRenew === false ? t('到期', 'Ends')
@@ -606,6 +612,7 @@
           <div class="card" id="s-dock-card"></div>
           <div class="card" id="s-general-card"></div>
           <div class="card" id="s-forecast-card"></div>
+          <div class="card" id="s-mailsync-card"></div>
           <div class="card" id="s-modules-card"></div>
           <div class="card" id="s-codex-card"></div>
           <div class="card" id="s-about-card"></div>
@@ -2312,7 +2319,7 @@
     if (S.mountedView !== 'settings') return false;
     // Never clobber an active <select> or <input> being edited by the user!
     const active = document.activeElement;
-    if (active && (active.tagName === 'SELECT' || (active.tagName === 'INPUT' && (active.type === 'number' || active.type === 'text' || active.type === 'url')))) {
+    if (active && (active.tagName === 'SELECT' || (active.tagName === 'INPUT' && (active.type === 'number' || active.type === 'text' || active.type === 'url' || active.type === 'email' || active.type === 'password')))) {
       return false;
     }
     const sd = S.parts.settings || {};
@@ -2469,6 +2476,55 @@
           <input class="input-num" type="number" min="1" max="60" value="${rfPoll}" data-set="resetForecastPollMinutes"></div>
         <div class="setting-row"><span>${t('收到新官方重置预告时弹出系统通知', 'Show tray notification on new official reset notice')}</span>
           <input type="checkbox" ${rfAlerts ? 'checked' : ''} data-set-bool="resetForecastAlerts"></div>
+      `);
+    }
+
+    const mailCard = $('s-mailsync-card');
+    if (mailCard) {
+      const ms = sd.mailSync || {};
+      const msAccounts = ms.accounts || [];
+      const msState = ms.state || {};
+      const msEnabled = s.mailSyncEnabled === true;
+      const msPoll = s.mailSyncPollMinutes ?? 60;
+      const msBusy = !!op.mailSyncBusy;
+      const statusText = msState.lastError
+        ? `<span class="danger">${esc(msState.lastError)}</span>`
+        : msState.lastSyncAt
+          ? `<span class="muted">${t('上次同步', 'Last sync')} ${fmtLocalShort(msState.lastSyncAt)} · ${t('检查', 'checked')} ${msState.lastCheckedMessages ?? 0} · ${t('匹配', 'matched')} ${msState.lastMatchedEvents ?? 0} · ${t('更新', 'updated')} ${msState.lastUpdatedAccounts ?? 0}</span>`
+          : `<span class="muted">${t('尚未同步（支持单主箱转发或多邮箱直连）', 'Not synced yet (supports 1 forwarded inbox or multiple mailboxes)')}</span>`;
+      setHtml(mailCard, `
+        <div class="card-head">
+          <span class="card-title">${t('订阅邮件自动同步（IMAP 只读）', 'Subscription Mail Sync (Read-only IMAP)')}</span>
+          <button class="tiny-btn" data-act="runMailSync" ${(msBusy || !ms.configured) ? 'disabled' : ''}>${msBusy ? t('同步中...', 'Syncing...') : t('立即同步', 'Sync Now')}</button>
+        </div>
+        <div class="card-sub">${t('自动读取 Google One / Google Play 续费与取消邮件更新 AGY 订阅日；自动走系统代理（免 TUN），凭据由 Windows DPAPI 加密', 'Reads Google One / Play renewal & cancel emails to update AGY dates; uses system proxy automatically (no TUN); credentials encrypted via DPAPI')}</div>
+        <div class="setting-row"><span>${t('启用后台定时同步', 'Enable background mail sync')}</span>
+          <input type="checkbox" ${msEnabled ? 'checked' : ''} data-set-bool="mailSyncEnabled"></div>
+        <div class="setting-row"><span>${t('同步间隔（分钟）', 'Sync interval (min)')}</span>
+          <input class="input-num" type="number" min="15" max="1440" value="${msPoll}" data-set="mailSyncPollMinutes"></div>
+        <div class="setting-row"><span>${t('最近状态', 'Status')}</span><span class="text-xs">${statusText}</span></div>
+        ${msAccounts.map(a => `<div class="setting-row">
+          <div class="row-sm min-0"><b class="trunc">${esc(a.label)}</b><span class="badge">${esc(a.host)}:${a.port}</span><span class="muted text-xs">${esc(a.proxy)}</span></div>
+          <button class="tiny-btn danger" data-remove-mail-acc="${esc(a.id)}">${t('移除', 'Remove')}</button>
+        </div>`).join('')}
+        <div class="setting-row">
+          <span>${t('添加 / 更新邮箱', 'Add / update mailbox')}</span>
+          <div class="rf-url-row">
+            <input class="input-text" id="ms-email" type="email" placeholder="you@gmail.com">
+            <input class="input-text" id="ms-password" type="password" placeholder="${t('16 位应用专用密码', 'App Password')}">
+          </div>
+        </div>
+        <div class="setting-row">
+          <span>${t('IMAP 主机 / 代理（可选）', 'IMAP host / proxy (optional)')}</span>
+          <div class="rf-url-row">
+            <input class="input-text" id="ms-host" type="text" placeholder="${t('自动识别（如 imap.gmail.com）', 'Auto (e.g. imap.gmail.com)')}">
+            <select id="ms-proxy">
+              <option value="auto">${t('自动系统代理', 'Auto system proxy')}</option>
+              <option value="direct">${t('直连（不走代理）', 'Direct')}</option>
+            </select>
+            <button class="tiny-btn" data-act="saveMailSyncAccount">${t('保存并同步', 'Save & Sync')}</button>
+          </div>
+        </div>
       `);
     }
 
@@ -2794,6 +2850,8 @@
       S.confirmRemoveId = '';
       patchAccounts();
       post('removeCodexAccount', { id });
+    } else if (el.dataset.removeMailAcc) {
+      post('removeMailSyncAccount', { id: el.dataset.removeMailAcc });
     } else if (el.dataset.moveBlk) {
       post('moveBlock', { blockId: el.dataset.moveBlk, beforeBlockId: el.dataset.moveBefore || null });
     } else if (el.dataset.rproj !== undefined) {
@@ -2841,6 +2899,21 @@
           showToast('success', t('已保存重置预告源地址并触发刷新', 'Saved reset forecast URL'));
         }
       }
+      else if (a === 'saveMailSyncAccount') {
+        const email = ($('ms-email')?.value || '').trim();
+        const password = ($('ms-password')?.value || '').trim();
+        const host = ($('ms-host')?.value || '').trim();
+        const proxy = ($('ms-proxy')?.value || 'auto').trim();
+        if (!email || !password) {
+          showToast('error', t('请填写邮箱与应用专用密码', 'Enter email and App Password'));
+          return;
+        }
+        if ($('ms-password')) $('ms-password').value = '';
+        post('configureMailSync', { email, password, host: host || null, proxy });
+      }
+      else if (a === 'runMailSync') {
+        post('runMailSync', { force: false });
+      }
       else if (a === 'cancelRemove') { S.confirmRemoveId = ''; patchAccounts(); }
       else if (a === 'cancelSubEdit') { S.subEdit = null; renderModal(); }
       else if (a === 'saveSubEdit') {
@@ -2865,42 +2938,7 @@
       else if (a === 'dismissToast') { S.toast = null; renderToast(); }
       else if (a === 'cancelRouterConfirm') { S.routerConfirm = null; renderModal(); }
       else if (a === 'confirmRouterControl') {
-        if (S.subEdit) {
-      const se = S.subEdit;
-      setHtml(host, uiModal({
-        bgKey: 'subedit',
-        title: t('设置订阅日期', 'Set Subscription Date'),
-        compact: true,
-        headerRight: `<button class="close-btn" data-act="cancelSubEdit">✕</button>`,
-        body: `
-          <div class="row-sm min-0">
-            <b class="trunc">${esc(se.label)}</b>
-            ${se.badge ? `<span class="badge">${esc(se.badge)}</span>` : ''}
-          </div>
-          <div class="card-sub">${t('仅在上游接口未提供订阅日期时生效；若上游返回实时日期将自动优先使用上游。', 'Used only when the provider API omits a subscription date; live provider dates always take precedence.')}</div>
-          <div class="setting-row">
-            <span class="text-body">${t('到期 / 下次续费日', 'Expiry / next renewal')}</span>
-            <input type="date" id="sub-edit-date" value="${esc(se.activeUntil || '')}">
-          </div>
-          <div class="setting-row">
-            <span class="text-body">${t('续费顺延方式', 'Renewal rollover')}</span>
-            <select id="sub-edit-cycle">
-              <option value="none" ${se.renewCycle === 'none' ? 'selected' : ''}>${t('固定到期日（不顺延）', 'Fixed date (no rollover)')}</option>
-              <option value="monthly" ${se.renewCycle === 'monthly' ? 'selected' : ''}>${t('每月自动顺延', 'Monthly auto-rollover')}</option>
-              <option value="yearly" ${se.renewCycle === 'yearly' ? 'selected' : ''}>${t('每年自动顺延', 'Yearly auto-rollover')}</option>
-            </select>
-          </div>`,
-        footer: `
-          <div>${se.hasExisting ? `<button class="btn" data-act="clearSubEdit">${t('清除', 'Clear')}</button>` : ''}</div>
-          <div class="row shrink-0">
-            <button class="btn" data-act="cancelSubEdit">${t('取消', 'Cancel')}</button>
-            <button class="btn primary" data-act="saveSubEdit">${t('保存', 'Save')}</button>
-          </div>`,
-      }));
-      return;
-    }
-
-    if (S.routerConfirm) {
+        if (S.routerConfirm) {
           const payload = S.routerConfirm;
           S.routerConfirm = null;
           renderModal();

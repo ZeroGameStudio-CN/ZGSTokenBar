@@ -57,13 +57,15 @@ pub const AGY_TIERS: &[&str] = &["free", "pro", "ultra", "other"];
 pub const SUBSCRIPTION_CYCLE_NONE: &str = "none";
 pub const SUBSCRIPTION_CYCLE_MONTHLY: &str = "monthly";
 pub const SUBSCRIPTION_CYCLE_YEARLY: &str = "yearly";
+pub const SUBSCRIPTION_SOURCE_MANUAL: &str = "manual";
+pub const SUBSCRIPTION_SOURCE_MAIL_SYNC: &str = "mail-sync";
 
 fn default_renew_cycle() -> String {
     SUBSCRIPTION_CYCLE_NONE.to_string()
 }
 
-/// Optional user-configured subscription expiry/renewal override for accounts whose
-/// upstream API does not report a subscription date (e.g., Antigravity / Google One).
+/// Optional user-configured or mail-synced subscription expiry/renewal override for accounts
+/// whose upstream API does not report a subscription date (e.g., Antigravity / Google One).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManualSubscription {
@@ -74,6 +76,12 @@ pub struct ManualSubscription {
     pub renew_cycle: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// `"manual"` (default when omitted) or `"mail-sync"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Timestamp of the billing email that produced this entry (RFC3339), if mail-synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +160,9 @@ fn default_reset_forecast_mode() -> String {
 }
 fn default_reset_forecast_poll_minutes() -> i32 {
     5
+}
+fn default_mail_sync_poll_minutes() -> i32 {
+    60
 }
 
 /// Full backwards-compatible representation of `%APPDATA%\ZGSTokenBar\settings.json`.
@@ -233,6 +244,10 @@ pub struct AppSettings {
     pub reset_forecast_poll_minutes: i32,
     #[serde(default = "default_true")]
     pub reset_forecast_alerts: bool,
+    #[serde(default)]
+    pub mail_sync_enabled: bool,
+    #[serde(default = "default_mail_sync_poll_minutes")]
+    pub mail_sync_poll_minutes: i32,
     #[serde(default, deserialize_with = "de_null_default")]
     pub account_subscriptions: BTreeMap<String, ManualSubscription>,
     #[serde(flatten)]
@@ -281,6 +296,8 @@ impl Default for AppSettings {
             reset_forecast_feed_url: String::new(),
             reset_forecast_poll_minutes: default_reset_forecast_poll_minutes(),
             reset_forecast_alerts: true,
+            mail_sync_enabled: false,
+            mail_sync_poll_minutes: default_mail_sync_poll_minutes(),
             account_subscriptions: BTreeMap::new(),
             extra: BTreeMap::new(),
             base: None,
@@ -478,6 +495,7 @@ impl AppSettings {
             .unwrap_or("auto")
             .to_string();
         self.reset_forecast_poll_minutes = self.reset_forecast_poll_minutes.clamp(1, 60);
+        self.mail_sync_poll_minutes = self.mail_sync_poll_minutes.clamp(15, 1440);
         if let Ok(valid) = validate_reset_forecast_url(&self.reset_forecast_feed_url) {
             self.reset_forecast_feed_url = valid;
         } else {
@@ -494,12 +512,20 @@ impl AppSettings {
             let cycle = normalize_renew_cycle(&entry.renew_cycle)
                 .unwrap_or(SUBSCRIPTION_CYCLE_NONE)
                 .to_string();
+            let source = entry
+                .source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| matches!(*s, SUBSCRIPTION_SOURCE_MANUAL | SUBSCRIPTION_SOURCE_MAIL_SYNC))
+                .map(String::from);
             norm_subs.insert(
                 k,
                 ManualSubscription {
                     active_until: until,
                     renew_cycle: cycle,
                     updated_at: entry.updated_at.clone().filter(|s| !s.trim().is_empty()),
+                    source,
+                    email_date: entry.email_date.clone().filter(|s| !s.trim().is_empty()),
                 },
             );
         }
@@ -559,6 +585,40 @@ impl AppSettings {
             active_until: until,
             renew_cycle: cycle,
             updated_at,
+            source: Some(SUBSCRIPTION_SOURCE_MANUAL.to_string()),
+            email_date: None,
+        };
+        self.account_subscriptions.insert(key.clone(), entry.clone());
+        Ok((key, entry))
+    }
+
+    pub fn set_mail_synced_subscription(
+        &mut self,
+        canonical_key: &str,
+        aliases: &[&str],
+        active_until: &str,
+        renew_cycle: &str,
+        email_date: &str,
+        updated_at: Option<String>,
+    ) -> Result<(String, ManualSubscription), &'static str> {
+        let key = normalize_subscription_key(canonical_key)
+            .ok_or("Invalid account subscription key (opaque ID required).")?;
+        let until = normalize_subscription_date_input(active_until)?;
+        let cycle = normalize_renew_cycle(renew_cycle)
+            .ok_or("Expected renew cycle: none, monthly, or yearly.")?
+            .to_string();
+        for alias in aliases {
+            let a = alias.trim();
+            if !a.is_empty() && a != key {
+                self.account_subscriptions.remove(a);
+            }
+        }
+        let entry = ManualSubscription {
+            active_until: until,
+            renew_cycle: cycle,
+            updated_at,
+            source: Some(SUBSCRIPTION_SOURCE_MAIL_SYNC.to_string()),
+            email_date: Some(email_date.to_string()),
         };
         self.account_subscriptions.insert(key.clone(), entry.clone());
         Ok((key, entry))
@@ -1103,7 +1163,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
-fn add_months_clamped(anchor: NaiveDate, months: u32) -> Option<NaiveDate> {
+pub(crate) fn add_months_clamped(anchor: NaiveDate, months: u32) -> Option<NaiveDate> {
     let total = (anchor.year() as i64) * 12 + (anchor.month0() as i64) + (months as i64);
     let y = total.div_euclid(12) as i32;
     let m = (total.rem_euclid(12) + 1) as u32;
@@ -1367,6 +1427,8 @@ mod tests {
             active_until: "2024-02-29".into(),
             renew_cycle: "yearly".into(),
             updated_at: None,
+            source: None,
+            email_date: None,
         };
         let y2025 = DateTime::parse_from_rfc3339("2025-01-10T00:00:00Z").unwrap().with_timezone(&Utc);
         assert_eq!(

@@ -2128,7 +2128,7 @@ fn infer_provider_from_sub_key(key: &str) -> Option<String> {
     None
 }
 
-fn collect_known_subscription_accounts(paths: &AppPaths) -> Vec<SubscriptionTargetInfo> {
+pub(crate) fn collect_known_subscription_accounts(paths: &AppPaths) -> Vec<SubscriptionTargetInfo> {
     let mut by_key: BTreeMap<String, SubscriptionTargetInfo> = BTreeMap::new();
     let mut upsert = |canonical_key: String,
                       alias_list: Vec<String>,
@@ -2320,6 +2320,8 @@ pub fn list_account_subscriptions_json(
             "renewCycle": entry.renew_cycle,
             "effectiveUntil": effective,
             "updatedAt": entry.updated_at,
+            "source": entry.source.as_deref().unwrap_or(crate::settings::SUBSCRIPTION_SOURCE_MANUAL),
+            "emailDate": entry.email_date,
         }));
     }
     serde_json::json!({

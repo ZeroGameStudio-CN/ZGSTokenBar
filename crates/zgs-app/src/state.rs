@@ -16,6 +16,7 @@ use zgs_core::PRODUCT_VERSION;
 use zgs_core::activity::{UsageActivitySnapshot, detect_usage_activity};
 use zgs_core::ipc::{UiBounds, WindowInspection};
 use zgs_core::ledger::UnifiedTokenSummary;
+use zgs_core::mail_sync::mail_sync_status_json;
 use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::CodexAccountRow;
 use zgs_core::providers::strategy::{
@@ -36,9 +37,10 @@ use zgs_core::updates::ReleaseUpdateInfo;
 use crate::dock::{DockHitZone, PreviewCard, PreviewRenderer, PreviewState, PreviewTarget};
 
 pub use runtime::{
-    refresh_codex_accounts_cache, save_settings_bg, shutdown_background_runtime,
-    spawn_background_runtime, trigger_quota_refresh, trigger_quota_refresh_with_options,
-    trigger_reset_forecast_refresh, trigger_router_history_fetch,
+    refresh_codex_accounts_cache, refresh_mail_sync_status_cache, save_settings_bg,
+    shutdown_background_runtime, spawn_background_runtime, trigger_mail_sync_refresh,
+    trigger_quota_refresh, trigger_quota_refresh_with_options, trigger_reset_forecast_refresh,
+    trigger_router_history_fetch,
 };
 pub use webview_bridge::handle_webview_message;
 #[cfg(test)]
@@ -185,10 +187,15 @@ pub struct RuntimeCoords {
     pub forecast_in_flight: AtomicBool,
     pub forecast_pending_rerun: AtomicBool,
     pub forecast_user_initiated: AtomicBool,
+    pub mail_sync_in_flight: AtomicBool,
+    pub mail_sync_pending_rerun: AtomicBool,
+    pub mail_sync_user_initiated: AtomicBool,
+    pub mail_sync_force: AtomicBool,
     pub router_hist_seq: AtomicU64,
     pub op_seq: AtomicU64,
     pub quota_wake: tokio::sync::Notify,
     pub forecast_wake: tokio::sync::Notify,
+    pub mail_sync_wake: tokio::sync::Notify,
     pub milestone_tracker: Mutex<QuotaMilestoneTracker>,
     pub milestone_primed: AtomicBool,
     pub stabilizer: Arc<Mutex<QuotaSnapshotStabilizer>>,
@@ -213,10 +220,15 @@ impl Default for RuntimeCoords {
             forecast_in_flight: AtomicBool::new(false),
             forecast_pending_rerun: AtomicBool::new(false),
             forecast_user_initiated: AtomicBool::new(false),
+            mail_sync_in_flight: AtomicBool::new(false),
+            mail_sync_pending_rerun: AtomicBool::new(false),
+            mail_sync_user_initiated: AtomicBool::new(false),
+            mail_sync_force: AtomicBool::new(false),
             router_hist_seq: AtomicU64::new(0),
             op_seq: AtomicU64::new(0),
             quota_wake: tokio::sync::Notify::new(),
             forecast_wake: tokio::sync::Notify::new(),
+            mail_sync_wake: tokio::sync::Notify::new(),
             milestone_tracker: Mutex::new(QuotaMilestoneTracker::default()),
             milestone_primed: AtomicBool::new(false),
             stabilizer: Arc::new(Mutex::new(QuotaSnapshotStabilizer::default())),
@@ -263,6 +275,7 @@ pub struct SharedAppState {
     pub(super) samples: BTreeMap<String, BTreeMap<String, WindowSample>>,
     pub quota: QuotaSnapshot,
     pub reset_forecast: ResetForecastSnapshot,
+    pub mail_sync_status: Value,
     pub codex_advice: Vec<CodexAccountAdvice>,
     pub codex_accounts_cache: Vec<CodexAccountRow>,
     pub codex_accounts_total: usize,
@@ -407,6 +420,7 @@ impl SharedAppState {
         let engine = QuotaEngine::new(paths.clone());
         let quota = engine.load_cached();
         let reset_forecast = load_cached_reset_forecast(&paths, &settings);
+        let mail_sync_status = mail_sync_status_json(&paths, &settings);
         let codex_advice = recommend_codex_accounts(&quota.cards, Utc::now());
         let activity = if paths.isolated_data_root {
             UsageActivitySnapshot::default()
@@ -439,6 +453,7 @@ impl SharedAppState {
             samples: Default::default(),
             quota,
             reset_forecast,
+            mail_sync_status,
             codex_advice,
             codex_accounts_cache: Vec::new(),
             codex_accounts_total: 0,
@@ -1003,7 +1018,10 @@ impl SharedAppState {
                             })
                         });
                     let provider_has_sub = c.subscription_active_until.is_some()
-                        && c.benefits.subscription_source.as_deref() != Some("manual");
+                        && !matches!(
+                            c.benefits.subscription_source.as_deref(),
+                            Some("manual" | "mail-sync")
+                        );
                     (
                         c.key.clone(),
                         json!({
@@ -1090,6 +1108,7 @@ impl SharedAppState {
                         "agyVisibleTiers": self.settings.visible_tiers("antigravity"),
                         "modules": self.settings.list_modules(),
                         "availableUpdate": self.available_update,
+                        "mailSync": self.mail_sync_status,
                     }
                 }),
             );
@@ -1129,6 +1148,7 @@ impl SharedAppState {
                         "quotaBusy": self.coords.quota_in_flight.load(Ordering::Relaxed),
                         "syncBusy": self.coords.sync_in_flight.load(Ordering::Relaxed),
                         "forecastBusy": self.coords.forecast_in_flight.load(Ordering::Relaxed),
+                        "mailSyncBusy": self.coords.mail_sync_in_flight.load(Ordering::Relaxed),
                     }
                 }),
             );
@@ -1190,7 +1210,13 @@ impl SharedAppState {
                 let primary = resolved
                     .select_primary_and_secondary(mode, &self.settings.antigravity_primary_group)
                     .0;
-                let live_advice = recommend_codex_accounts(&self.quota.cards, now);
+                let resolved_all: Vec<_> = self
+                    .quota
+                    .cards
+                    .iter()
+                    .map(|c| c.with_manual_subscription(&self.settings, now))
+                    .collect();
+                let live_advice = recommend_codex_accounts(&resolved_all, now);
                 let advice = live_advice.iter().find(|a| a.key == *key);
                 let forecast = self
                     .settings
