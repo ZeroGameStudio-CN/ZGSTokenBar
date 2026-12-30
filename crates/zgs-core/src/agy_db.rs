@@ -11,6 +11,7 @@
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
+use chrono::{DateTime, Utc};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -361,6 +362,36 @@ fn next_pb_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u32, PbVal<'a>)>
     }
 }
 
+/// Millisecond-precision lifecycle timestamps extracted from an AGY `steps.metadata`
+/// protobuf blob (`step_type = 15`, `status = 3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AgyStepTiming {
+    pub start: DateTime<Utc>,
+    pub first_token: Option<DateTime<Utc>>,
+    pub end: DateTime<Utc>,
+}
+
+fn extract_pb_timestamp(buf: &[u8]) -> Option<DateTime<Utc>> {
+    let mut pos = 0;
+    let mut secs: Option<u64> = None;
+    let mut nanos: u64 = 0;
+    while let Some((field, val)) = next_pb_field(buf, &mut pos) {
+        if let PbVal::Varint(v) = val {
+            match field {
+                1 => secs = Some(v),
+                2 => nanos = v,
+                _ => {}
+            }
+        }
+    }
+    let sec = secs?;
+    // Plausible UTC epoch range: 2020-01-01 .. 2100-01-01.
+    if !(1_577_836_800..=4_102_444_800).contains(&sec) || nanos >= 1_000_000_000 {
+        return None;
+    }
+    DateTime::from_timestamp(sec as i64, nanos as u32)
+}
+
 /// Extract model enum ID from a `steps.metadata` protobuf blob (field 11, varint > 0).
 pub(crate) fn extract_step_metadata_model_enum(meta: &[u8]) -> Option<u64> {
     let mut pos = 0;
@@ -373,6 +404,52 @@ pub(crate) fn extract_step_metadata_model_enum(meta: &[u8]) -> Option<u64> {
         }
     }
     None
+}
+
+/// Extract authoritative `(start=f1, first_token=f6, end=f7|f8)` timestamps from a completed
+/// `PLANNER_RESPONSE` (`step_type = 15`, `status = 3`) `steps.metadata` protobuf blob.
+pub(crate) fn extract_step_metadata_timing(meta: &[u8]) -> Option<AgyStepTiming> {
+    let mut pos = 0;
+    let mut f1: Option<DateTime<Utc>> = None;
+    let mut f6: Option<DateTime<Utc>> = None;
+    let mut f7: Option<DateTime<Utc>> = None;
+    let mut f8: Option<DateTime<Utc>> = None;
+    while let Some((field, val)) = next_pb_field(meta, &mut pos) {
+        if let PbVal::Bytes(b) = val {
+            match field {
+                1 => f1 = extract_pb_timestamp(b),
+                6 => f6 = extract_pb_timestamp(b),
+                7 => f7 = extract_pb_timestamp(b),
+                8 => f8 = extract_pb_timestamp(b),
+                _ => {}
+            }
+        }
+    }
+    let start = f1?;
+    let end = f7.or(f8)?;
+    if end < start {
+        return None;
+    }
+    let first_token = f6.filter(|&ft| ft >= start && ft <= end);
+    Some(AgyStepTiming { start, first_token, end })
+}
+
+/// Extract the exact completion timestamp (`f8`, falling back to `f7`) from a completed
+/// non-planner tool step (`step_type != 15`, `status = 3`) `steps.metadata` blob.
+pub(crate) fn extract_step_metadata_completed_at(meta: &[u8]) -> Option<DateTime<Utc>> {
+    let mut pos = 0;
+    let mut f7: Option<DateTime<Utc>> = None;
+    let mut f8: Option<DateTime<Utc>> = None;
+    while let Some((field, val)) = next_pb_field(meta, &mut pos) {
+        if let PbVal::Bytes(b) = val {
+            match field {
+                7 => f7 = extract_pb_timestamp(b),
+                8 => f8 = extract_pb_timestamp(b),
+                _ => {}
+            }
+        }
+    }
+    f8.or(f7)
 }
 
 fn extract_config_blob_model_enum(config_blob: &[u8]) -> Option<u64> {
@@ -492,6 +569,62 @@ pub(crate) fn read_step_model_enums(db_path: &Path, step_indices: &[i64]) -> Vec
     out
 }
 
+/// Batch-read authoritative millisecond completion timings for completed (`status = 3`)
+/// `PLANNER_RESPONSE` steps (`step_type = 15`) and completed tool steps (`step_type != 15`)
+/// from an AGY conversation DB in a single read-only SQLite open.
+pub(crate) fn read_step_timings(
+    db_path: &Path,
+    planner_indices: &[i64],
+    tool_indices: &[i64],
+) -> (Vec<(i64, AgyStepTiming)>, Vec<(i64, DateTime<Utc>)>) {
+    let mut ids: Vec<i64> = planner_indices
+        .iter()
+        .chain(tool_indices.iter())
+        .copied()
+        .filter(|&i| i >= 0)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(db) = ReadonlyDb::open(db_path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut sql = String::from(
+        "SELECT idx, step_type, metadata FROM steps WHERE status = 3 AND metadata IS NOT NULL AND idx IN (",
+    );
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str(&id.to_string());
+    }
+    sql.push(')');
+    let Some(stmt) = db.prepare(&sql) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut planner_out = Vec::new();
+    let mut tool_out = Vec::new();
+    while stmt.step_row() {
+        let idx = stmt.col_i64(0);
+        let step_type = stmt.col_i64(1);
+        let blob = stmt.col_blob(2);
+        if step_type == 15 {
+            if planner_indices.contains(&idx)
+                && let Some(timing) = extract_step_metadata_timing(blob)
+            {
+                planner_out.push((idx, timing));
+            }
+        } else if tool_indices.contains(&idx)
+            && let Some(completed_at) = extract_step_metadata_completed_at(blob)
+        {
+            tool_out.push((idx, completed_at));
+        }
+    }
+    (planner_out, tool_out)
+}
+
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
@@ -540,6 +673,46 @@ pub(crate) mod test_helpers {
         out.extend_from_slice(payload);
     }
 
+    pub(crate) fn encode_pb_timestamp(field: u32, ts: DateTime<Utc>, out: &mut Vec<u8>) {
+        let mut inner = Vec::new();
+        encode_pb_varint(1, ts.timestamp().max(0) as u64, &mut inner);
+        let nanos = ts.timestamp_subsec_nanos() as u64;
+        if nanos > 0 {
+            encode_pb_varint(2, nanos, &mut inner);
+        }
+        encode_pb_bytes(field, &inner, out);
+    }
+
+    pub(crate) fn step_meta_with_timing(
+        enum_id: u64,
+        start: DateTime<Utc>,
+        first_token: Option<DateTime<Utc>>,
+        end: DateTime<Utc>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        encode_pb_timestamp(1, start, &mut buf);
+        encode_pb_varint(3, 2, &mut buf);
+        if let Some(ft) = first_token {
+            encode_pb_timestamp(6, ft, &mut buf);
+        }
+        encode_pb_timestamp(7, end, &mut buf);
+        encode_pb_timestamp(8, end, &mut buf);
+        if enum_id > 0 {
+            encode_pb_varint(11, enum_id, &mut buf);
+        }
+        buf
+    }
+
+    pub(crate) fn tool_meta_with_completed_at(
+        created: DateTime<Utc>,
+        completed: DateTime<Utc>,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        encode_pb_timestamp(1, created, &mut buf);
+        encode_pb_timestamp(8, completed, &mut buf);
+        buf
+    }
+
     pub(crate) fn step_meta_with_enum(enum_id: u64) -> Vec<u8> {
         let mut buf = Vec::new();
         encode_pb_bytes(1, b"\x08\x01", &mut buf);
@@ -558,6 +731,97 @@ pub(crate) mod test_helpers {
         let mut root = Vec::new();
         encode_pb_bytes(10, &f10, &mut root);
         root
+    }
+
+    /// Create a temporary AGY-shaped SQLite database with explicit per-step status (`3` = DONE, `8` = RUNNING).
+    pub(crate) fn create_agy_test_db_with_status(
+        path: &Path,
+        wal_mode: bool,
+        steps: &[(i64, i64, i64, &[u8])],
+        tmb: Option<&[u8]>,
+    ) -> bool {
+        let Some(api) = sqlite() else { return false };
+        let (exec_fn, bind_i64, bind_blob) = unsafe {
+            let Ok(module) =
+                LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            else {
+                return false;
+            };
+            let Some(e) = GetProcAddress(module, PCSTR(b"sqlite3_exec\0".as_ptr())) else {
+                return false;
+            };
+            let Some(bi) = GetProcAddress(module, PCSTR(b"sqlite3_bind_int64\0".as_ptr())) else {
+                return false;
+            };
+            let Some(bb) = GetProcAddress(module, PCSTR(b"sqlite3_bind_blob\0".as_ptr())) else {
+                return false;
+            };
+            (
+                std::mem::transmute::<_, ExecFn>(e),
+                std::mem::transmute::<_, BindInt64Fn>(bi),
+                std::mem::transmute::<_, BindBlobFn>(bb),
+            )
+        };
+        let cpath = CString::new(path.to_str().unwrap()).unwrap();
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (api.open_v2)(
+                cpath.as_ptr(),
+                &mut raw,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                std::ptr::null(),
+            )
+        };
+        if rc != SQLITE_OK || raw.is_null() {
+            if !raw.is_null() {
+                unsafe {
+                    (api.close_v2)(raw);
+                }
+            }
+            return false;
+        }
+        let db = ReadonlyDb { api, raw };
+        let setup = if wal_mode {
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0, metadata BLOB);
+             CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);"
+        } else {
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 0, metadata BLOB);
+             CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);"
+        };
+        let csetup = CString::new(setup).unwrap();
+        let rc = unsafe {
+            exec_fn(db.raw, csetup.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        assert_eq!(rc, SQLITE_OK, "sqlite3_exec setup failed");
+        for &(idx, step_type, status, meta) in steps {
+            let stmt = db
+                .prepare("INSERT INTO steps (idx, step_type, status, metadata) VALUES (?1, ?2, ?3, ?4)")
+                .expect("prepare step insert");
+            unsafe {
+                assert_eq!(bind_i64(stmt.raw, 1, idx), SQLITE_OK);
+                assert_eq!(bind_i64(stmt.raw, 2, step_type), SQLITE_OK);
+                assert_eq!(bind_i64(stmt.raw, 3, status), SQLITE_OK);
+                assert_eq!(
+                    bind_blob(stmt.raw, 4, meta.as_ptr() as *const c_void, meta.len() as c_int, -1),
+                    SQLITE_OK
+                );
+                assert_ne!((api.step)(stmt.raw), SQLITE_ROW);
+            }
+        }
+        if let Some(blob) = tmb {
+            let stmt = db
+                .prepare("INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)")
+                .expect("prepare tmb insert");
+            unsafe {
+                assert_eq!(
+                    bind_blob(stmt.raw, 1, blob.as_ptr() as *const c_void, blob.len() as c_int, -1),
+                    SQLITE_OK
+                );
+                assert_ne!((api.step)(stmt.raw), SQLITE_ROW);
+            }
+        }
+        true
     }
 
     /// Create a temporary AGY-shaped SQLite database for tests using `winsqlite3.dll`.
@@ -789,6 +1053,38 @@ mod tests {
         std::fs::write(&bad, b"not a sqlite file").unwrap();
         assert_eq!(read_conversation_model_enum(&bad), None);
         assert_eq!(read_conversation_model_enum(&tmp.join("missing.db")), None);
+
+        // Millisecond step timing extraction (`status = 3` DONE only; ignores `status = 8` RUNNING)
+        let db3 = tmp.join("conv-timing.db");
+        let t_start = DateTime::from_timestamp(1_798_600_000, 125_000_000).unwrap();
+        let t_ft = DateTime::from_timestamp(1_798_600_006, 625_000_000).unwrap();
+        let t_end = DateTime::from_timestamp(1_798_600_045, 375_000_000).unwrap();
+        let t_tool_done = DateTime::from_timestamp(1_798_600_052, 500_000_000).unwrap();
+        let planner_done = step_meta_with_timing(1535, t_start, Some(t_ft), t_end);
+        let planner_running = step_meta_with_timing(1535, t_start, Some(t_ft), t_end);
+        let tool_done = tool_meta_with_completed_at(t_ft, t_tool_done);
+        assert!(create_agy_test_db_with_status(
+            &db3,
+            true,
+            &[
+                (10, 15, 3, &planner_done),
+                (11, 132, 3, &tool_done),
+                (12, 15, 8, &planner_running),
+            ],
+            None,
+        ));
+        let (pt, tt) = read_step_timings(&db3, &[10, 12], &[11]);
+        assert_eq!(
+            pt,
+            vec![(10, AgyStepTiming { start: t_start, first_token: Some(t_ft), end: t_end })]
+        );
+        assert_eq!(tt, vec![(11, t_tool_done)]);
+        assert!(!tmp.join("conv-timing.db-wal").exists(), "closed WAL timing read must not create -wal");
+        assert!(!tmp.join("conv-timing.db-shm").exists(), "closed WAL timing read must not create -shm");
+
+        // Inverted timestamps are rejected cleanly
+        let inverted = step_meta_with_timing(1535, t_end, None, t_start);
+        assert_eq!(extract_step_metadata_timing(&inverted), None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

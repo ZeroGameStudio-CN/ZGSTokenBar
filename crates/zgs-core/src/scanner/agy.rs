@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -12,19 +12,30 @@ use crate::settings::PROVIDER_AGY;
 use super::fs_util::{contains_bytes, json_i64, parse_ts, sanitize_title, strip_utf8_bom};
 use super::{
     BOOTSTRAP_TAIL_BYTES, ConversationTurn, JsonlCursor, MAX_USAGE_TRACK_ENTRIES,
-    RUNNING_STALE_SECONDS, TurnLlmTracker, non_empty_str, record_sample,
+    RUNNING_STALE_SECONDS, TurnLlmTracker, non_empty_str, record_sample_opt,
 };
 
+const MAX_PENDING_DB_TIMING_STEPS: usize = 64;
+
 // ═══════════════════════════════════════════════════════════════════════
-// AGY INCREMENTAL PARSER (FIXED: incremental offset, single-step elapsed, no sample loss!)
+// AGY INCREMENTAL PARSER (authoritative SQLite step timings + multi-tool barrier!)
 // ═══════════════════════════════════════════════════════════════════════
 
 struct PendingAgyPlanner {
     step: i64,
+    turn_id: String,
     start: DateTime<Utc>,
     output: i64,
     model: Option<String>,
     has_tc: bool,
+    /// Number of tool calls emitted by this planner step (`0` for non-tool responses).
+    expected_tools: usize,
+    /// Distinct following tool step indices observed for this planner step.
+    seen_tool_steps: HashSet<i64>,
+    /// Count of following tool steps observed (handles steps without `step_index`).
+    tools_seen: usize,
+    /// Latest `created_at` seen across the following parallel tool steps.
+    last_tool_ts: Option<DateTime<Utc>>,
     status: Option<String>,
     /// Gap ceiling locked at parse time so a rejected cold-start gap never resurrects on a later live poll.
     max_gap_secs: i64,
@@ -32,10 +43,25 @@ struct PendingAgyPlanner {
     settled: bool,
 }
 
+struct PendingDbStep {
+    turn_id: String,
+    output: i64,
+    model: Option<String>,
+    retries_left: u8,
+}
+
 #[derive(Debug, Clone)]
 enum AgyStepOutcome {
-    Resolved { start: DateTime<Utc>, end: DateTime<Utc>, model: Option<String> },
+    Resolved { start: DateTime<Utc>, end: DateTime<Utc>, model: Option<String>, db_verified: bool },
     Rejected,
+}
+
+fn tool_call_count(root: &Value) -> usize {
+    match root.get("tool_calls") {
+        Some(Value::Array(arr)) => arr.len(),
+        Some(Value::Object(obj)) if !obj.is_empty() => 1,
+        _ => 0,
+    }
 }
 
 fn is_only_finish_tool(root: &Value) -> bool {
@@ -120,6 +146,20 @@ pub(super) struct AgyFileState {
     /// True when the latest `PLANNER_RESPONSE` invoked only the terminal `finish` tool, so its
     /// immediately following `GENERIC:DONE` step closes the turn instead of re-entering `generating`.
     pending_terminal_tool: bool,
+    /// Number of parallel tool calls expected to complete before returning to `generating`.
+    expected_tool_calls: usize,
+    completed_tool_calls: usize,
+    completed_tool_steps: HashSet<i64>,
+    latest_planner_step: Option<i64>,
+    first_token_secs: Option<f64>,
+    /// Completed `PLANNER_RESPONSE` steps awaiting authoritative `[f1, f7]` reconciliation from SQLite.
+    pending_db_steps: HashMap<i64, PendingDbStep>,
+    pending_db_order: VecDeque<i64>,
+    /// Completed tool steps from the latest tool batch awaiting exact `max(f8)` completion time from SQLite.
+    pending_tool_end_steps: Vec<i64>,
+    pending_tool_end_retries: u8,
+    db_timing_probe_stamp: Option<(Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>, u64)>,
+    db_timing_probe_at: Option<DateTime<Utc>>,
     turn_id: String,
     user_step: Option<i64>,
     has_user_input: bool,
@@ -159,6 +199,17 @@ impl AgyFileState {
             provisional_probe_at: None,
             known_step_models: Vec::new(),
             pending_terminal_tool: false,
+            expected_tool_calls: 0,
+            completed_tool_calls: 0,
+            completed_tool_steps: HashSet::new(),
+            latest_planner_step: None,
+            first_token_secs: None,
+            pending_db_steps: HashMap::new(),
+            pending_db_order: VecDeque::new(),
+            pending_tool_end_steps: Vec::new(),
+            pending_tool_end_retries: 0,
+            db_timing_probe_stamp: None,
+            db_timing_probe_at: None,
             turn_id: "turn-0".into(),
             user_step: None,
             has_user_input: false,
@@ -270,6 +321,9 @@ impl AgyFileState {
         let mut cursor = std::mem::take(&mut self.cursor);
         let scanned = cursor.read(file, len, |line| self.process_line(line, file_mtime, now, is_live_poll));
         self.cursor = cursor;
+        // Reconcile authoritative millisecond DB timings BEFORE provisional transcript fallback
+        // so completed multi-tool / no-tool calls never emit a transient distorted estimate.
+        self.reconcile_db_timings(now);
         if scanned > 0 {
             self.flush_pending_planner(file_mtime, now);
         }
@@ -277,15 +331,170 @@ impl AgyFileState {
         scanned
     }
 
+    fn queue_pending_db_step(&mut self, step: i64, output: i64, model: Option<String>) {
+        if step < 0 || output <= 0 {
+            return;
+        }
+        if matches!(self.step_outcomes.get(&step), Some(AgyStepOutcome::Resolved { db_verified: true, .. })) {
+            return;
+        }
+        let is_new = !self.pending_db_steps.contains_key(&step);
+        self.pending_db_steps.insert(
+            step,
+            PendingDbStep { turn_id: self.turn_id.clone(), output, model, retries_left: 3 },
+        );
+        if is_new {
+            self.pending_db_order.push_back(step);
+            while self.pending_db_steps.len() > MAX_PENDING_DB_TIMING_STEPS {
+                if let Some(old_s) = self.pending_db_order.pop_front() {
+                    self.pending_db_steps.remove(&old_s);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.db_timing_probe_stamp = None;
+    }
+
+    pub(super) fn reconcile_db_timings(&mut self, now: DateTime<Utc>) {
+        if (self.pending_db_steps.is_empty() && self.pending_tool_end_steps.is_empty())
+            || self.convs_dir.as_os_str().is_empty()
+        {
+            return;
+        }
+        let db_path = self.convs_dir.join(format!("{}.db", self.conv_id));
+        let Ok(db_meta) = fs::metadata(&db_path) else {
+            // No conversation DB alongside transcript (e.g., synthetic fixtures or pruned DB):
+            // fall back cleanly to transcript heuristics without retrying every tick.
+            self.pending_db_steps.clear();
+            self.pending_db_order.clear();
+            self.pending_tool_end_steps.clear();
+            self.pending_tool_end_retries = 0;
+            return;
+        };
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_meta = fs::metadata(Path::new(&wal_os)).ok();
+        let stamp = (
+            db_meta.modified().ok(),
+            db_meta.len(),
+            wal_meta.as_ref().and_then(|m| m.modified().ok()),
+            wal_meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        );
+        if self.db_timing_probe_stamp == Some(stamp)
+            && self.db_timing_probe_at.is_some_and(|t| (now - t).num_seconds() < 2)
+        {
+            return;
+        }
+        self.db_timing_probe_stamp = Some(stamp);
+        self.db_timing_probe_at = Some(now);
+
+        let planner_ids: Vec<i64> = self.pending_db_steps.keys().copied().collect();
+        let tool_ids = self.pending_tool_end_steps.clone();
+        let (planner_timings, tool_timings) =
+            crate::agy_db::read_step_timings(&db_path, &planner_ids, &tool_ids);
+
+        let skew_cap = now + Duration::seconds(crate::rate::FUTURE_CLOCK_SKEW_SECS);
+        for (step, timing) in planner_timings {
+            let Some(entry) = self.pending_db_steps.remove(&step) else {
+                continue;
+            };
+            self.pending_db_order.retain(|&s| s != step);
+            if timing.end > skew_cap {
+                continue;
+            }
+            let eff_end = timing.end.min(now);
+            let is_cur_turn = entry.turn_id == self.turn_id;
+            if is_cur_turn {
+                self.last_resolved_end =
+                    Some(self.last_resolved_end.map_or(eff_end, |prev| prev.max(eff_end)));
+                self.step_outcomes.insert(
+                    step,
+                    AgyStepOutcome::Resolved {
+                        start: timing.start,
+                        end: timing.end,
+                        model: entry.model.clone(),
+                        db_verified: true,
+                    },
+                );
+                if self.latest_planner_step == Some(step) {
+                    if let Some(ft) = timing.first_token {
+                        let ttft = ((ft - timing.start).num_milliseconds() as f64 / 1000.0).max(0.0);
+                        if ttft.is_finite() {
+                            self.first_token_secs = Some(ttft);
+                        }
+                    }
+                    if self.phase == "tools" {
+                        self.phase_started_at = Some(eff_end);
+                    } else if self.phase == "generating" {
+                        self.phase_started_at =
+                            Some(self.phase_started_at.map_or(eff_end, |prev| prev.max(eff_end)));
+                    }
+                }
+            }
+            if self.pending_planner.as_ref().is_some_and(|p| p.step == step) {
+                self.pending_planner = None;
+            }
+            self.upsert_sample_for_turn(
+                step,
+                &entry.turn_id,
+                timing.start,
+                timing.end,
+                entry.output,
+                entry.model,
+                now,
+            );
+        }
+
+        // Decrement retries for planner steps not yet committed as `status = 3` in SQLite.
+        let mut expired = Vec::new();
+        for (&step, entry) in &mut self.pending_db_steps {
+            entry.retries_left = entry.retries_left.saturating_sub(1);
+            if entry.retries_left == 0 {
+                expired.push(step);
+            }
+        }
+        for step in expired {
+            self.pending_db_steps.remove(&step);
+            self.pending_db_order.retain(|&s| s != step);
+        }
+
+        if !self.pending_tool_end_steps.is_empty() {
+            let max_completed = tool_timings
+                .iter()
+                .filter_map(|&(_, completed_at)| (completed_at <= skew_cap).then(|| completed_at.min(now)))
+                .max();
+            let resolved_all = tool_timings.len() >= self.pending_tool_end_steps.len();
+            if let Some(eff) = max_completed
+                && self.phase == "generating"
+            {
+                self.phase_started_at = Some(self.last_resolved_end.map_or(eff, |prev| prev.max(eff)));
+                self.last_resolved_end = Some(self.last_resolved_end.map_or(eff, |prev| prev.max(eff)));
+            }
+            if resolved_all || self.pending_tool_end_retries <= 1 {
+                self.pending_tool_end_steps.clear();
+                self.pending_tool_end_retries = 0;
+            } else {
+                self.pending_tool_end_retries -= 1;
+            }
+        }
+    }
+
     pub(super) fn flush_pending_planner(&mut self, file_mtime: DateTime<Utc>, now: DateTime<Utc>) {
-        let mut resolved: Option<(i64, DateTime<Utc>, DateTime<Utc>, i64, Option<String>)> = None;
+        let mut resolved: Option<(i64, String, DateTime<Utc>, DateTime<Utc>, i64, Option<String>)> = None;
         let mut rejected_step: Option<i64> = None;
         if let Some(ref mut p) = self.pending_planner {
             if p.settled {
                 return;
             }
             let done = p.status.as_deref().is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("DONE"));
-            let cand_end = file_mtime.min(now);
+            // For multi-tool calls awaiting remaining tool steps, use the latest seen tool timestamp
+            // when available, falling back to `file_mtime` provisionally until remaining tools arrive.
+            let cand_end = if p.has_tc {
+                p.last_tool_ts.unwrap_or(file_mtime).min(now)
+            } else {
+                file_mtime.min(now)
+            };
             if done && p.output > 0 && cand_end >= p.start {
                 let gap = (cand_end - p.start).num_seconds();
                 if gap <= p.max_gap_secs {
@@ -294,12 +503,16 @@ impl AgyFileState {
                     } else {
                         cand_end
                     };
-                    p.settled = true;
+                    // Keep multi-tool pending open when not all expected tool steps have arrived yet
+                    // so subsequent tool steps on the next poll still advance `last_tool_ts`.
+                    if !p.has_tc || p.tools_seen >= p.expected_tools {
+                        p.settled = true;
+                    }
                     self.last_resolved_end = Some(self.last_resolved_end.map_or(end, |prev| prev.max(end)));
-                    if p.has_tc {
+                    if p.has_tc && self.phase == "tools" {
                         self.phase_started_at = Some(end);
                     }
-                    resolved = Some((p.step, p.start, end, p.output, p.model.clone()));
+                    resolved = Some((p.step, p.turn_id.clone(), p.start, end, p.output, p.model.clone()));
                 } else {
                     // Permanently reject so neither a follow-up live poll nor a DONE replay can resurrect it!
                     p.settled = true;
@@ -310,9 +523,14 @@ impl AgyFileState {
         if let Some(rstep) = rejected_step {
             self.step_outcomes.insert(rstep, AgyStepOutcome::Rejected);
         }
-        if let Some((step, start, end, out, model)) = resolved {
-            self.step_outcomes.insert(step, AgyStepOutcome::Resolved { start, end, model: model.clone() });
-            self.upsert_sample(step, start, end, out, model, now);
+        if let Some((step, turn_id, start, end, out, model)) = resolved {
+            if turn_id == self.turn_id {
+                self.step_outcomes.insert(
+                    step,
+                    AgyStepOutcome::Resolved { start, end, model: model.clone(), db_verified: false },
+                );
+            }
+            self.upsert_sample_for_turn(step, &turn_id, start, end, out, model, now);
         }
     }
 
@@ -381,12 +599,15 @@ impl AgyFileState {
                 json_i64(&root, "output_tokens").unwrap_or(0),
             );
             output = current;
-            if let Some(outcome) = self.step_outcomes.get(&step) {
-                if let AgyStepOutcome::Resolved { start, end, model } = outcome {
+            if let Some(outcome) = self.step_outcomes.get(&step).cloned() {
+                if let AgyStepOutcome::Resolved { start, end, model, db_verified } = outcome {
                     if current > prior {
-                        self.upsert_sample(step, *start, *end, current, model.clone(), now);
+                        self.upsert_sample(step, start, end, current, model.clone(), now);
                         if let Some(p) = self.pending_planner.as_mut().filter(|p| p.step == step) {
                             p.output = current;
+                        }
+                        if !db_verified {
+                            self.queue_pending_db_step(step, current, model);
                         }
                     }
                 }
@@ -395,32 +616,104 @@ impl AgyFileState {
         }
 
         // Resolve a previous pending PLANNER_RESPONSE cleanly (different step or new event) without
-        // resurrecting rejected idle gaps or letting same-step replays spoof a tool boundary.
-        if let Some(p) = self.pending_planner.take_if(|_| !same_step) {
+        // resurrecting rejected idle gaps or cutting multi-tool responses short at the FIRST tool step!
+        let is_tool_followup = self.pending_planner.as_ref().is_some_and(|p| {
+            p.has_tc
+                && !same_step
+                && step != p.step
+                && !matches!(ev_type, "USER_INPUT" | "PLANNER_RESPONSE" | "SYSTEM_MESSAGE")
+        });
+        if is_tool_followup {
+            let mut finalized: Option<(i64, String, DateTime<Utc>, DateTime<Utc>, i64, Option<String>)> = None;
+            let mut clear_pending = false;
+            if let Some(p) = self.pending_planner.as_mut() {
+                if let Some(ts) = created {
+                    p.last_tool_ts = Some(p.last_tool_ts.map_or(ts, |prev| prev.max(ts)));
+                }
+                let is_new_tool = match step_index {
+                    Some(sid) => p.seen_tool_steps.insert(sid),
+                    None => true,
+                };
+                if is_new_tool {
+                    p.tools_seen = p.tools_seen.saturating_add(1);
+                }
+                if p.tools_seen >= p.expected_tools.max(1) {
+                    clear_pending = true;
+                    if p.output > 0
+                        && let Some(next_ts) = p.last_tool_ts
+                        && next_ts >= p.start
+                        && (next_ts - p.start).num_seconds() <= 900
+                    {
+                        let end = if next_ts == p.start {
+                            p.start + Duration::milliseconds(500)
+                        } else {
+                            next_ts
+                        };
+                        finalized =
+                            Some((p.step, p.turn_id.clone(), p.start, end, p.output, p.model.clone()));
+                    }
+                }
+            }
+            if clear_pending {
+                self.pending_planner = None;
+            }
+            if let Some((pstep, tid, pstart, end, pout, pmodel)) = finalized {
+                self.last_resolved_end = Some(self.last_resolved_end.map_or(end, |prev| prev.max(end)));
+                if tid == self.turn_id {
+                    self.step_outcomes.insert(
+                        pstep,
+                        AgyStepOutcome::Resolved {
+                            start: pstart,
+                            end,
+                            model: pmodel.clone(),
+                            db_verified: false,
+                        },
+                    );
+                }
+                self.upsert_sample_for_turn(pstep, &tid, pstart, end, pout, pmodel, now);
+            }
+        } else if let Some(p) = self.pending_planner.take_if(|_| !same_step) {
             let p_done = p.status.as_deref().is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("DONE"));
             if p.output > 0 {
-                if p.has_tc && ev_type != "USER_INPUT" && step != p.step {
-                    // Exact end of tool-emitting PLANNER_RESPONSE is the immediately following tool step's created_at.
-                    if let Some(next_ts) = created {
-                        if next_ts >= p.start && (next_ts - p.start).num_seconds() <= 900 {
-                            let end = if next_ts == p.start {
-                                p.start + Duration::milliseconds(500)
-                            } else {
-                                next_ts
-                            };
-                            self.last_resolved_end =
-                                Some(self.last_resolved_end.map_or(end, |prev| prev.max(end)));
+                if p.has_tc {
+                    if let Some(next_ts) = p.last_tool_ts
+                        && next_ts >= p.start
+                        && (next_ts - p.start).num_seconds() <= 900
+                    {
+                        let end = if next_ts == p.start {
+                            p.start + Duration::milliseconds(500)
+                        } else {
+                            next_ts
+                        };
+                        self.last_resolved_end =
+                            Some(self.last_resolved_end.map_or(end, |prev| prev.max(end)));
+                        if p.turn_id == self.turn_id {
                             self.step_outcomes.insert(
                                 p.step,
-                                AgyStepOutcome::Resolved { start: p.start, end, model: p.model.clone() },
+                                AgyStepOutcome::Resolved {
+                                    start: p.start,
+                                    end,
+                                    model: p.model.clone(),
+                                    db_verified: false,
+                                },
                             );
-                            self.upsert_sample(p.step, p.start, end, p.output, p.model, now);
                         }
+                        self.upsert_sample_for_turn(p.step, &p.turn_id, p.start, end, p.output, p.model, now);
                     }
-                } else if !p.has_tc && !p.settled && p_done {
+                } else if !p.settled && p_done {
                     let cand_end = created.map(|t| t.min(file_mtime)).unwrap_or(file_mtime).min(now);
+                    // On cold replay without DB, cap gaps ended by a later USER_INPUT / SYSTEM_MESSAGE
+                    // tightly so multi-minute user/background waits do not fabricate 1–10 tok/s samples.
+                    let gap_limit = if !is_live_poll
+                        && matches!(ev_type, "USER_INPUT" | "SYSTEM_MESSAGE")
+                    {
+                        let inter_event_cap = ((p.output as f64) / 15.0 + 15.0).clamp(20.0, 120.0) as i64;
+                        p.max_gap_secs.min(inter_event_cap)
+                    } else {
+                        p.max_gap_secs
+                    };
                     if cand_end >= p.start {
-                        if (cand_end - p.start).num_seconds() <= p.max_gap_secs {
+                        if (cand_end - p.start).num_seconds() <= gap_limit {
                             let end = if cand_end == p.start {
                                 (p.start + Duration::milliseconds(500)).min(now)
                             } else {
@@ -428,12 +721,21 @@ impl AgyFileState {
                             };
                             self.last_resolved_end =
                                 Some(self.last_resolved_end.map_or(end, |prev| prev.max(end)));
-                            self.step_outcomes.insert(
-                                p.step,
-                                AgyStepOutcome::Resolved { start: p.start, end, model: p.model.clone() },
+                            if p.turn_id == self.turn_id {
+                                self.step_outcomes.insert(
+                                    p.step,
+                                    AgyStepOutcome::Resolved {
+                                        start: p.start,
+                                        end,
+                                        model: p.model.clone(),
+                                        db_verified: false,
+                                    },
+                                );
+                            }
+                            self.upsert_sample_for_turn(
+                                p.step, &p.turn_id, p.start, end, p.output, p.model, now,
                             );
-                            self.upsert_sample(p.step, p.start, end, p.output, p.model, now);
-                        } else {
+                        } else if p.turn_id == self.turn_id {
                             self.step_outcomes.insert(p.step, AgyStepOutcome::Rejected);
                         }
                     }
@@ -452,6 +754,13 @@ impl AgyFileState {
             self.user_step = step_index;
             self.has_user_input = true;
             self.pending_terminal_tool = false;
+            self.expected_tool_calls = 0;
+            self.completed_tool_calls = 0;
+            self.completed_tool_steps.clear();
+            self.latest_planner_step = None;
+            self.first_token_secs = None;
+            self.pending_tool_end_steps.clear();
+            self.pending_tool_end_retries = 0;
             self.turn_id = format!("turn-{step}");
             self.turn_start = created;
             self.last_resolved_end = created;
@@ -472,6 +781,7 @@ impl AgyFileState {
                 self.title = Some(t);
             }
         } else if planner {
+            self.latest_planner_step = step_index;
             if let Some(m) = non_empty_str(&root, "model") {
                 self.model = Some(m.to_owned());
                 self.provisional_model = None;
@@ -485,15 +795,26 @@ impl AgyFileState {
                     }
                 }
             }
-            let has_tools = root.get("tool_calls").is_some_and(|v| {
-                v.as_array().is_some_and(|a| !a.is_empty()) || v.as_object().is_some_and(|o| !o.is_empty())
-            });
+            let tc_count = tool_call_count(&root);
+            let has_tools = tc_count > 0;
+            if !same_step {
+                self.expected_tool_calls = tc_count;
+                self.completed_tool_calls = 0;
+                self.completed_tool_steps.clear();
+                self.pending_tool_end_steps.clear();
+                self.pending_tool_end_retries = 0;
+            } else {
+                self.expected_tool_calls = self.expected_tool_calls.max(tc_count);
+            }
             if has_tools {
                 self.pending_terminal_tool = is_only_finish_tool(&root);
             } else if !same_step {
                 self.pending_terminal_tool = false;
             }
             let done = status.as_deref().is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("DONE"));
+            if done && output > 0 && let Some(sidx) = step_index {
+                self.queue_pending_db_step(sidx, output, self.model.clone());
+            }
             let cold_gap = ((output as f64) / 10.0).clamp(60.0, 600.0) as i64;
             let mut tools = has_tools;
             if let Some(p) = self.pending_planner.as_mut() {
@@ -501,6 +822,7 @@ impl AgyFileState {
                 p.status = status;
                 p.model.clone_from(&self.model);
                 p.has_tc |= has_tools;
+                p.expected_tools = p.expected_tools.max(tc_count);
                 tools = p.has_tc;
                 if !is_live_poll {
                     p.max_gap_secs = p.max_gap_secs.max(cold_gap);
@@ -508,10 +830,15 @@ impl AgyFileState {
             } else if let Some(start) = created {
                 self.pending_planner = Some(PendingAgyPlanner {
                     step,
+                    turn_id: self.turn_id.clone(),
                     start,
                     output,
                     model: self.model.clone(),
                     has_tc: tools,
+                    expected_tools: tc_count,
+                    seen_tool_steps: HashSet::new(),
+                    tools_seen: 0,
+                    last_tool_ts: None,
                     status,
                     max_gap_secs: if is_live_poll || tools { 900 } else { cold_gap },
                     settled: false,
@@ -538,14 +865,49 @@ impl AgyFileState {
                     self.phase_started_at = created;
                 }
                 self.phase = "tools".into();
+                self.pending_tool_end_steps.clear();
+                self.pending_tool_end_retries = 0;
             } else if self.pending_terminal_tool {
                 self.pending_terminal_tool = false;
+                self.expected_tool_calls = 0;
+                self.completed_tool_calls = 0;
+                self.completed_tool_steps.clear();
+                self.pending_tool_end_steps.clear();
+                self.pending_tool_end_retries = 0;
                 self.phase = "completed".into();
                 self.phase_started_at = None;
             } else if self.phase != "completed" && self.phase != "idle" {
-                self.phase = "generating".into();
-                if let Some(ts) = created {
-                    self.phase_started_at = Some(ts);
+                let is_new_completion = match step_index {
+                    Some(sid) => self.completed_tool_steps.insert(sid),
+                    None => true,
+                };
+                if is_new_completion {
+                    self.completed_tool_calls = self.completed_tool_calls.saturating_add(1);
+                }
+                if self.expected_tool_calls == 0 || self.completed_tool_calls >= self.expected_tool_calls {
+                    self.phase = "generating".into();
+                    let mut start_est = created;
+                    if is_live_poll {
+                        let live_ts = file_mtime.min(now);
+                        start_est = Some(start_est.map_or(live_ts, |c| c.max(live_ts)));
+                    }
+                    if let Some(lre) = self.last_resolved_end {
+                        start_est = Some(start_est.map_or(lre, |s| s.max(lre)));
+                    }
+                    self.phase_started_at = start_est;
+                    self.pending_tool_end_steps = self
+                        .completed_tool_steps
+                        .iter()
+                        .copied()
+                        .filter(|&i| i >= 0)
+                        .take(32)
+                        .collect();
+                    if !self.pending_tool_end_steps.is_empty() {
+                        self.pending_tool_end_retries = 2;
+                        self.db_timing_probe_stamp = None;
+                    }
+                } else {
+                    self.phase = "tools".into();
                 }
             }
         }
@@ -562,14 +924,29 @@ impl AgyFileState {
         model: Option<String>,
         now: DateTime<Utc>,
     ) {
-        record_sample(
+        let tid = self.turn_id.clone();
+        self.upsert_sample_for_turn(step, &tid, start, end, output, model, now);
+    }
+
+    fn upsert_sample_for_turn(
+        &mut self,
+        step: i64,
+        turn_id: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        output: i64,
+        model: Option<String>,
+        now: DateTime<Utc>,
+    ) {
+        let tracker = if turn_id == self.turn_id { Some(&mut self.turn_llm) } else { None };
+        record_sample_opt(
             &mut self.samples,
             &mut self.overflow,
-            &mut self.turn_llm,
+            tracker,
             ResponseSample {
                 provider_id: PROVIDER_AGY.into(),
                 session_id: self.conv_id.clone(),
-                turn_id: Some(self.turn_id.clone()),
+                turn_id: Some(turn_id.to_owned()),
                 model,
                 start,
                 end,
@@ -664,7 +1041,7 @@ impl AgyFileState {
             completed,
             interrupted: false,
             stale,
-            first_token_seconds: None,
+            first_token_seconds: self.first_token_secs,
             turn_avg_tok_s: turn_avg,
             last_response_tok_s: last_sample.map(|s| s.avg_tok_per_sec()),
             window_tok_s: 0.0,

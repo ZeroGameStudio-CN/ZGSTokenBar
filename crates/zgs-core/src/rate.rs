@@ -20,6 +20,13 @@ pub const FUTURE_CLOCK_SKEW_SECS: i64 = 5;
 const IN_FLIGHT_FULL_CONFIDENCE_SECS: f64 = 120.0;
 /// Maximum reference speed (tok/s) used for bounded in-flight estimation.
 const MAX_REFERENCE_SPEED_TOK_S: f64 = 500.0;
+/// Exponential recency half-life (seconds) for reference-speed weighting.
+const REF_DECAY_HALF_LIFE_SECS: f64 = 180.0;
+/// Winsorization ceiling relative to the pool median speed (active when >=3 samples exist).
+const REF_OUTLIER_MEDIAN_MULTIPLIER: f64 = 3.0;
+/// Empirical Bayes virtual duration (seconds) for shrinking thin-session estimates toward
+/// the same `(provider, model)` peer baseline.
+const REF_SESSION_PRIOR_SECS: f64 = 25.0;
 /// Minimum output tokens preferred when computing a session/model reference speed.
 const PREFERRED_REF_MIN_TOKENS: i64 = 20;
 /// Minimum duration (seconds) preferred when computing a session/model reference speed.
@@ -1042,11 +1049,16 @@ fn in_flight_confidence(silence_secs: f64) -> f64 {
     }
 }
 
-/// Output-weighted reference speed (tok/s) for a generating session, preferring:
-/// 1) Same session + same model (last 15 min, up to 5 samples)
-/// 2) Same session (any model, last 15 min, up to 5 samples)
-/// 3) Same provider + same model across sessions (last 30 min, up to 10 samples)
-/// 4) Same provider across sessions (last 30 min, up to 10 samples)
+/// Robust, recency-weighted reference speed (tok/s) for a generating session, using:
+/// - Exponential time-decay weights (`half_life = 180s`) so fresher calls adapt smoothly.
+/// - Winsorized outlier capping (`<= 3x median` when `>= 3` samples exist) so a single
+///   distorted fallback timestamp cannot hijack in-flight estimation up to `500 tok/s`.
+/// - Empirical Bayes shrinkage toward the same `(provider, model)` peer baseline when the
+///   session itself has `< 25s` of observed LLM duration, preferring:
+///   1) Same session + same model (last 15 min, up to 8 samples; blended with peer prior if thin)
+///   2) Same session (any model, last 15 min, up to 8 samples)
+///   3) Same provider + same model across sessions (last 30 min, up to 16 samples)
+///   4) Same provider across sessions (last 30 min, up to 16 samples)
 fn estimate_reference_speed(
     provider_id: &str,
     session_id: &str,
@@ -1057,12 +1069,11 @@ fn estimate_reference_speed(
     let model_norm = model.map(str::trim).filter(|m| !m.is_empty());
     let sess_cutoff = now - Duration::minutes(15);
 
-    let weighted = |pred: &dyn Fn(&ResponseSample) -> bool, max_n: usize| -> Option<f64> {
+    // Returns `(weighted_output, weighted_duration)` in decayed seconds for the selected pool.
+    let pool_stats = |pred: &dyn Fn(&ResponseSample) -> bool, max_n: usize| -> Option<(f64, f64)> {
         for strict in [true, false] {
-            let mut out_sum = 0.0f64;
-            let mut dur_sum = 0.0f64;
-            let mut count = 0usize;
-            for s in samples_desc {
+            let mut picked: Vec<(&ResponseSample, f64, f64)> = Vec::new();
+            for &s in samples_desc {
                 if !pred(s) {
                     continue;
                 }
@@ -1070,52 +1081,92 @@ fn estimate_reference_speed(
                 if strict && (s.output_tokens < PREFERRED_REF_MIN_TOKENS || dur < PREFERRED_REF_MIN_SECS) {
                     continue;
                 }
-                out_sum += s.output_tokens as f64;
-                dur_sum += dur;
-                count += 1;
-                if count >= max_n {
+                picked.push((s, dur, s.output_tokens as f64 / dur));
+                if picked.len() >= max_n {
                     break;
                 }
             }
-            if count > 0 && dur_sum > 0.0 && out_sum > 0.0 {
-                let spd = (out_sum / dur_sum).clamp(0.0, MAX_REFERENCE_SPEED_TOK_S);
-                if spd.is_finite() && spd > 0.0 {
-                    return Some(spd);
-                }
+            if picked.is_empty() {
+                continue;
+            }
+            let winsor_cap = if picked.len() >= 3 {
+                let mut spds: Vec<f64> = picked.iter().map(|(_, _, spd)| *spd).collect();
+                spds.sort_by(f64::total_cmp);
+                let med = spds[spds.len() / 2];
+                (med * REF_OUTLIER_MEDIAN_MULTIPLIER).clamp(10.0, MAX_REFERENCE_SPEED_TOK_S)
+            } else {
+                MAX_REFERENCE_SPEED_TOK_S
+            };
+            let mut out_sum = 0.0f64;
+            let mut dur_sum = 0.0f64;
+            for (s, dur, _) in picked {
+                let age_secs = ((now - s.end).num_milliseconds() as f64 / 1000.0).max(0.0);
+                let decay = 0.5_f64.powf(age_secs / REF_DECAY_HALF_LIFE_SECS);
+                let eff_out = (s.output_tokens as f64).min(winsor_cap * dur);
+                out_sum += eff_out * decay;
+                dur_sum += dur * decay;
+            }
+            if dur_sum > 0.0 && out_sum > 0.0 {
+                return Some((out_sum, dur_sum));
             }
         }
         None
     };
 
+    let to_speed = |(out_sum, dur_sum): (f64, f64)| -> Option<f64> {
+        let spd = (out_sum / dur_sum).clamp(0.0, MAX_REFERENCE_SPEED_TOK_S);
+        (spd.is_finite() && spd > 0.0).then_some(spd)
+    };
+
     if let Some(m) = model_norm {
-        if let Some(spd) = weighted(
+        if let Some((so, sd)) = pool_stats(
             &|s| {
                 s.provider_id == provider_id
                     && s.session_id == session_id
                     && s.end >= sess_cutoff
                     && s.model.as_deref().is_some_and(|sm| sm.eq_ignore_ascii_case(m))
             },
-            5,
+            8,
         ) {
-            return Some(spd);
+            // Shrink thin/stale session estimates toward the same `(provider, model)` peer baseline
+            // so a single tiny tool-call step does not swing live estimation wildly.
+            if sd < REF_SESSION_PRIOR_SECS
+                && let Some((po, pd)) = pool_stats(
+                    &|s| {
+                        s.provider_id == provider_id
+                            && s.session_id != session_id
+                            && s.model.as_deref().is_some_and(|sm| sm.eq_ignore_ascii_case(m))
+                    },
+                    16,
+                )
+            {
+                let prior_spd = (po / pd).clamp(0.0, MAX_REFERENCE_SPEED_TOK_S);
+                let prior_w = (REF_SESSION_PRIOR_SECS - sd).min(pd).max(0.0);
+                let blended = ((so + prior_spd * prior_w) / (sd + prior_w))
+                    .clamp(0.0, MAX_REFERENCE_SPEED_TOK_S);
+                if blended.is_finite() && blended > 0.0 {
+                    return Some(blended);
+                }
+            }
+            return to_speed((so, sd));
         }
     }
-    if let Some(spd) =
-        weighted(&|s| s.provider_id == provider_id && s.session_id == session_id && s.end >= sess_cutoff, 5)
+    if let Some(stats) =
+        pool_stats(&|s| s.provider_id == provider_id && s.session_id == session_id && s.end >= sess_cutoff, 8)
     {
-        return Some(spd);
+        return to_speed(stats);
     }
     if let Some(m) = model_norm {
-        if let Some(spd) = weighted(
+        if let Some(stats) = pool_stats(
             &|s| {
                 s.provider_id == provider_id && s.model.as_deref().is_some_and(|sm| sm.eq_ignore_ascii_case(m))
             },
-            10,
+            16,
         ) {
-            return Some(spd);
+            return to_speed(stats);
         }
     }
-    weighted(&|s| s.provider_id == provider_id, 10)
+    pool_stats(&|s| s.provider_id == provider_id, 16).and_then(to_speed)
 }
 
 fn overlap_secs(a: DateTime<Utc>, b: DateTime<Utc>, start: DateTime<Utc>, end: DateTime<Utc>) -> f64 {
@@ -1680,6 +1731,58 @@ mod tests {
         assert_eq!(
             rate.active_models.iter().map(|m| m.count).sum::<usize>(),
             rate.generating_count + rate.tools_count
+        );
+    }
+
+    #[test]
+    fn reference_speed_winsorizes_extreme_outlier_and_shrinks_thin_session_to_model_prior() {
+        let now = Utc::now();
+        // 1) Winsorization: 3 normal 100 tok/s calls + 1 bogus 2000 tok/s spike (20,000 tok in 10s).
+        // Without Winsorization: 23,000 / 40s = 575 -> clamped to 500 tok/s.
+        // With 3x-median Winsorization (median=100, cap=300): spike capped to 3,000 tok -> ~150 tok/s!
+        let samples = vec![
+            mk_sample(PROVIDER_AGY, "s1", "gemini-4-neon-xhigh", now - Duration::seconds(80), now - Duration::seconds(70), 1000),
+            mk_sample(PROVIDER_AGY, "s1", "gemini-4-neon-xhigh", now - Duration::seconds(65), now - Duration::seconds(55), 1000),
+            mk_sample(PROVIDER_AGY, "s1", "gemini-4-neon-xhigh", now - Duration::seconds(50), now - Duration::seconds(40), 1000),
+            mk_sample(PROVIDER_AGY, "s1", "gemini-4-neon-xhigh", now - Duration::seconds(35), now - Duration::seconds(25), 20_000),
+        ];
+        let live = vec![LiveSessionState {
+            provider_id: PROVIDER_AGY.into(),
+            session_id: "s1".into(),
+            turn_id: Some("t1".into()),
+            model: Some("gemini-4-neon-xhigh".into()),
+            phase: "generating".into(),
+            phase_started_at: Some(now - Duration::seconds(25)),
+            last_activity: now - Duration::seconds(1),
+        }];
+        let rate = compute_live_rate(&samples, &live, now);
+        // Estimate covers 25s of the 30s window -> ref_spd = estimated_tok_s * 30 / 25
+        let implied_ref = rate.estimated_tok_s * 30.0 / 25.0;
+        assert!(
+            implied_ref > 120.0 && implied_ref < 200.0,
+            "Winsorized ref speed should stay near ~150 tok/s instead of hitting 500 (got {implied_ref:.1})"
+        );
+
+        // 2) Empirical Bayes shrinkage: thin session `s_thin` has 1 short 100-tok/10s (10 tok/s) call,
+        // while peer session `s_peer` has 30s of 100 tok/s calls on the same model.
+        let eb_samples = vec![
+            mk_sample(PROVIDER_AGY, "s_peer", "gemini-4-neon-xhigh", now - Duration::seconds(90), now - Duration::seconds(60), 3000),
+            mk_sample(PROVIDER_AGY, "s_thin", "gemini-4-neon-xhigh", now - Duration::seconds(50), now - Duration::seconds(40), 100),
+        ];
+        let eb_live = vec![LiveSessionState {
+            provider_id: PROVIDER_AGY.into(),
+            session_id: "s_thin".into(),
+            turn_id: Some("t2".into()),
+            model: Some("gemini-4-neon-xhigh".into()),
+            phase: "generating".into(),
+            phase_started_at: Some(now - Duration::seconds(30)),
+            last_activity: now - Duration::seconds(1),
+        }];
+        let eb_rate = compute_live_rate(&eb_samples, &eb_live, now);
+        assert!(
+            eb_rate.estimated_tok_s > 50.0 && eb_rate.estimated_tok_s < 85.0,
+            "thin session should shrink smoothly toward 100 tok/s model prior (got {:.1})",
+            eb_rate.estimated_tok_s
         );
     }
 }

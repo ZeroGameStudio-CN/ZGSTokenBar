@@ -458,6 +458,17 @@ fn record_sample(
     effort: Option<&str>,
     now: DateTime<Utc>,
 ) -> bool {
+    record_sample_opt(samples, overflow, Some(tracker), sample, effort, now)
+}
+
+fn record_sample_opt(
+    samples: &mut Vec<ResponseSample>,
+    overflow: &mut FoldedWindow,
+    tracker: Option<&mut TurnLlmTracker>,
+    sample: ResponseSample,
+    effort: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
     let Some((start, end)) = normalize_sample_window(sample.start, sample.end, sample.output_tokens, now)
     else {
         return false;
@@ -470,13 +481,15 @@ fn record_sample(
             sample.model = sample.model.or(old.model);
         }
     }
-    tracker.record(
-        sample.sample_key.as_deref(),
-        sample.model.as_deref(),
-        effort,
-        sample.output_tokens,
-        sample.duration_secs(),
-    );
+    if let Some(tracker) = tracker {
+        tracker.record(
+            sample.sample_key.as_deref(),
+            sample.model.as_deref(),
+            effort,
+            sample.output_tokens,
+            sample.duration_secs(),
+        );
+    }
     let pos = samples.partition_point(|s| s.end <= end);
     samples.insert(pos, sample);
     let cutoff = now - Duration::seconds(SAMPLE_HORIZON_SECS);

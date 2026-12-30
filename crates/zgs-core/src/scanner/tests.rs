@@ -2660,3 +2660,192 @@ fn scanner_decoupled_agy_discovery_polls_active_sessions_and_caches_cold_dirs() 
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn agy_db_timings_fix_multitool_inflation_notool_idle_wait_and_populate_ttft() {
+    use crate::agy_db::test_helpers::{
+        create_agy_test_db_with_status, step_meta_with_timing, tool_meta_with_completed_at,
+    };
+
+    let now = Utc::now();
+    let tmp = std::env::temp_dir().join(format!("zgs-agy-db-timing-{}", uuid::Uuid::new_v4().simple()));
+    let paths = isolated_paths(&tmp);
+    let conv_id = "neon-multitool";
+    let convs_dir = paths.agy_dir.join("conversations");
+    let logs_dir = paths.agy_dir.join("brain").join(conv_id).join(".system_generated").join("logs");
+    fs::create_dir_all(&convs_dir).unwrap();
+    fs::create_dir_all(&logs_dir).unwrap();
+
+    // Multi-tool PLANNER_RESPONSE: real duration 78.9s (14,420 tok => ~182.8 tok/s), TTFT = 11.2s.
+    // Tool #1 was streamed at +23s (old bug computed 14,420 / 23 = 627 tok/s!).
+    // Tool #4 completed execution at +85.4s (so next generating phase starts at +85.4s, not +78s).
+    let p_start = now - Duration::milliseconds(95_000);
+    let p_ft = p_start + Duration::milliseconds(11_200);
+    let p_end = p_start + Duration::milliseconds(78_900);
+    let t1_created = p_start + Duration::seconds(23);
+    let t4_created = p_start + Duration::seconds(78);
+    let t4_done = p_start + Duration::milliseconds(85_400);
+
+    // Also include an earlier no-tool reply (step 1) followed 120s later by SYSTEM_MESSAGE,
+    // whose real DB duration was 10.0s (600 tok => 60 tok/s, NOT 5 tok/s!).
+    let nt_start = now - Duration::seconds(260);
+    let nt_ft = nt_start + Duration::seconds(4);
+    let nt_end = nt_start + Duration::seconds(10);
+
+    let meta_nt = step_meta_with_timing(1535, nt_start, Some(nt_ft), nt_end);
+    let meta_mt = step_meta_with_timing(1535, p_start, Some(p_ft), p_end);
+    let meta_t4 = tool_meta_with_completed_at(t4_created, t4_done);
+    assert!(create_agy_test_db_with_status(
+        &convs_dir.join(format!("{conv_id}.db")),
+        true,
+        &[
+            (1, 15, 3, &meta_nt),
+            (10, 15, 3, &meta_mt),
+            (14, 132, 3, &meta_t4),
+        ],
+        None,
+    ));
+
+    let transcript = logs_dir.join("transcript.jsonl");
+    write_events(
+        &transcript,
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": (nt_start - Duration::seconds(1)).to_rfc3339(), "content": "check"}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": nt_start.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 600, "tool_calls": []}),
+            json!({"step_index": 2, "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": (nt_start + Duration::seconds(120)).to_rfc3339()}),
+            json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": p_start.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 14420, "tool_calls": [{"name":"update_steps"},{"name":"update_focus"},{"name":"write_file"},{"name":"write_file"}]}),
+            json!({"step_index": 11, "type": "GENERIC", "status": "DONE", "created_at": t1_created.to_rfc3339()}),
+            json!({"step_index": 12, "type": "GENERIC", "status": "DONE", "created_at": t1_created.to_rfc3339()}),
+            json!({"step_index": 13, "type": "GENERIC", "status": "DONE", "created_at": (p_start + Duration::seconds(64)).to_rfc3339()}),
+            json!({"step_index": 14, "type": "GENERIC", "status": "DONE", "created_at": t4_created.to_rfc3339()}),
+        ],
+    );
+
+    let mut scanner = UnifiedConversationScanner::new();
+    let snap = scanner.refresh(&paths, now);
+    let turn = snap.turns.iter().find(|t| t.session_id == conv_id).expect("neon turn");
+    let expected_spd = 14420.0 / 78.9;
+    let got_spd = turn.last_response_tok_s.expect("last_response_tok_s");
+    assert!(
+        (got_spd - expected_spd).abs() < 0.5,
+        "DB timing must yield ~{expected_spd:.1} tok/s instead of 627 tok/s (got {got_spd:.1})"
+    );
+    assert!(
+        (turn.first_token_seconds.expect("AGY TTFT") - 11.2).abs() < 0.05,
+        "DB f6-f1 must populate AGY TTFT"
+    );
+    assert_eq!(turn.phase, "generating");
+    // Step 10 ended 16.1s ago, so it overlaps the 30s window by 13.9s -> confirmed ~= 14420*(13.9/78.9)/30 = 84.7 tok/s!
+    assert!(
+        turn.confirmed_tok_s > 80.0 && turn.confirmed_tok_s < 90.0,
+        "multi-tool sample must overlap current 30s window using DB end (got {:.1})",
+        turn.confirmed_tok_s
+    );
+    // Step 1 (no-tool followed 120s later by SYSTEM_MESSAGE) must have exact 10.0s DB duration (60 tok/s)!
+    let st = scanner.agy.get(&transcript).expect("agy state");
+    let s1 = st.samples.iter().find(|s| s.sample_key.as_deref() == Some("step-1")).expect("step-1");
+    assert!((s1.duration_secs() - 10.0).abs() < 0.05, "step-1 must use exact 10s DB duration");
+    // Tool #4 completion (`f8 = t4_done`) must refine live generating phase_started_at!
+    let live = st.to_live_session(now).expect("generating live session");
+    assert_eq!(live.phase_started_at, Some(t4_done));
+    assert!(!convs_dir.join(format!("{conv_id}.db-wal")).exists());
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn agy_multitool_fallback_without_db_uses_last_tool_and_parallel_tool_barrier() {
+    let now = Utc::now();
+    let t0 = now - Duration::seconds(60);
+    let mut st = AgyFileState::new("no-db-multitool".into());
+
+    // Emit PLANNER_RESPONSE with 3 parallel tools
+    st.process_line(
+        format!(
+            r#"{{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"{}","content":"edit"}}"#,
+            (t0 - Duration::seconds(1)).to_rfc3339()
+        )
+        .as_bytes(),
+        t0,
+        now,
+        true,
+    );
+    st.process_line(
+        format!(
+            r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"gemini-4-neon-xhigh","output_tokens":9000,"tool_calls":[{{"name":"update_steps"}},{{"name":"update_focus"}},{{"name":"write_file"}}]}}"#,
+            t0.to_rfc3339()
+        )
+        .as_bytes(),
+        t0 + Duration::seconds(10),
+        now,
+        true,
+    );
+    assert_eq!(st.phase, "tools");
+
+    // Tool #1 and #2 finish at +10s -> phase MUST stay "tools" (parallel barrier!)
+    for (idx, ts) in [(2, t0 + Duration::seconds(10)), (3, t0 + Duration::seconds(10))] {
+        st.process_line(
+            format!(r#"{{"step_index":{idx},"type":"GENERIC","status":"DONE","created_at":"{}"}}"#, ts.to_rfc3339())
+                .as_bytes(),
+            ts,
+            now,
+            true,
+        );
+        assert_eq!(st.phase, "tools", "must stay in tools until all 3 parallel tools complete");
+    }
+
+    // Tool #3 finishes at +50s (created at +50s, file_mtime at +55s) -> now enters generating,
+    // and step-1 duration uses LAST tool (+50s => 180 tok/s, NOT +10s => 900 tok/s)!
+    let t3_created = t0 + Duration::seconds(50);
+    let t3_done = t0 + Duration::seconds(55);
+    st.process_line(
+        format!(
+            r#"{{"step_index":4,"type":"GENERIC","status":"DONE","created_at":"{}"}}"#,
+            t3_created.to_rfc3339()
+        )
+        .as_bytes(),
+        t3_done,
+        now,
+        true,
+    );
+    assert_eq!(st.phase, "generating");
+    let sample = st.samples.iter().find(|s| s.sample_key.as_deref() == Some("step-1")).expect("step-1");
+    assert!(
+        (sample.duration_secs() - 50.0).abs() < 0.2,
+        "multi-tool fallback must use last tool created_at (50s, got {}s)",
+        sample.duration_secs()
+    );
+    assert!((sample.avg_tok_per_sec() - 180.0).abs() < 1.0);
+    let live = st.to_live_session(now).expect("generating live session");
+    assert_eq!(
+        live.phase_started_at,
+        Some(t3_done),
+        "live generating phase_started_at must not backdate before tool completion"
+    );
+
+    // Cold-start no-DB tc=0 reply (100 tok) followed 80s later by SYSTEM_MESSAGE must be rejected
+    let mut cold = AgyFileState::new("no-db-cold-wait".into());
+    cold.process_line(
+        format!(
+            r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"gemini-4-neon-xhigh","output_tokens":100,"tool_calls":[]}}"#,
+            (now - Duration::seconds(100)).to_rfc3339()
+        )
+        .as_bytes(),
+        now - Duration::seconds(20),
+        now,
+        false,
+    );
+    cold.process_line(
+        format!(
+            r#"{{"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","created_at":"{}"}}"#,
+            (now - Duration::seconds(20)).to_rfc3339()
+        )
+        .as_bytes(),
+        now - Duration::seconds(20),
+        now,
+        false,
+    );
+    assert!(
+        cold.samples.is_empty(),
+        "no-DB cold tc=0 reply followed by 80s idle gap must not fabricate 1.25 tok/s"
+    );
+}
