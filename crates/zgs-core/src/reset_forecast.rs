@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::paths::{AppPaths, FileLock, atomic_write_unlocked, read_to_string_bounded};
-use crate::providers::strategy::QuotaAlertEvent;
+use crate::providers::strategy::{QuotaAlertEvent, QuotaRateHistory, QuotaRateSample};
 use crate::providers::{MAX_SMALL_JSON_BYTES, build_http_client_with_timeout, read_bytes_bounded};
 use crate::scanner::parse_ts;
 use crate::settings::{AppSettings, MODULE_RESET_FORECAST};
@@ -393,13 +393,19 @@ impl ProviderResetForecast {
                     return false;
                 }
                 if let Some(rst) = &latest_reset {
+                    if numeric_event_id(&rst.event_id)
+                        .zip(numeric_event_id(&e.event_id))
+                        .is_some_and(|(r, f)| r == f)
+                    {
+                        return false;
+                    }
                     match (rst.announced_at, e.announced_at) {
                         (Some(rt), Some(et)) if rt > et => return false,
                         (Some(rt), Some(et)) if rt < et => {}
                         _ => {
                             if numeric_event_id(&rst.event_id)
                                 .zip(numeric_event_id(&e.event_id))
-                                .is_some_and(|(r, f)| r > f)
+                                .is_some_and(|(r, f)| r >= f)
                             {
                                 return false;
                             }
@@ -564,10 +570,375 @@ impl ResetForecastCache {
         let Ok(_lock) = FileLock::acquire(&p, Duration::from_secs(2)) else {
             return;
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+        let mut to_save = self.clone();
+        to_save.schema_version = CACHE_SCHEMA_VERSION;
+        if let Ok(bytes) = serde_json::to_vec_pretty(&to_save) {
             let _ = atomic_write_unlocked(&p, &bytes);
         }
     }
+
+    /// Persist an updated snapshot while preserving `notified_event_ids` and `primed` under lock.
+    pub fn update_snapshot(paths: &AppPaths, snap: &ResetForecastSnapshot) {
+        let p = paths.reset_forecast_cache_path();
+        let Ok(_lock) = FileLock::acquire(&p, Duration::from_secs(2)) else {
+            return;
+        };
+        let mut cache = if p.exists() {
+            read_to_string_bounded(&p, MAX_CACHE_BYTES)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+                .unwrap_or_default()
+        } else {
+            Self::default()
+        };
+        cache.schema_version = CACHE_SCHEMA_VERSION;
+        cache.snapshot = snap.clone();
+        if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
+            let _ = atomic_write_unlocked(&p, &bytes);
+        }
+    }
+}
+
+fn signal_progression_rank(signal: &str) -> u8 {
+    match signal {
+        "precursor" => 1,
+        "imminent" => 2,
+        "rolling_out" => 3,
+        "completed" => 4,
+        _ => 0,
+    }
+}
+
+fn same_logical_event(a: &ResetForecastEvent, b: &ResetForecastEvent) -> bool {
+    a.event_id == b.event_id
+        || numeric_event_id(&a.event_id)
+            .zip(numeric_event_id(&b.event_id))
+            .is_some_and(|(na, nb)| na == nb)
+}
+
+/// Merge supplemental public-tracker events into a primary provider forecast (e.g. when a custom
+/// feed lags behind a newer official completion notice). Preserves richer localized summaries from
+/// `primary` while advancing lifecycle state and adding newer events from `supplement`.
+pub fn merge_provider_forecast(
+    primary: &mut ProviderResetForecast,
+    supplement: &ProviderResetForecast,
+    now: DateTime<Utc>,
+) {
+    let mut merged: Vec<ResetForecastEvent> = Vec::new();
+    for ev in primary
+        .active_forecast
+        .iter()
+        .chain(primary.latest_reset.iter())
+        .chain(primary.recent_events.iter())
+    {
+        if !merged.iter().any(|x| x.event_id == ev.event_id) {
+            merged.push(ev.clone());
+        }
+    }
+
+    for sup in supplement
+        .active_forecast
+        .iter()
+        .chain(supplement.latest_reset.iter())
+        .chain(supplement.recent_events.iter())
+    {
+        if let Some(existing) = merged.iter_mut().find(|x| same_logical_event(x, sup)) {
+            let cur_rank = signal_progression_rank(&existing.signal);
+            let sup_rank = signal_progression_rank(&sup.signal);
+            if cur_rank > 0 && sup_rank > cur_rank {
+                existing.signal = sup.signal.clone();
+                if matches!(existing.signal.as_str(), "completed" | "rolling_out") {
+                    existing.expected_at = None;
+                    existing.expected_time_exact = false;
+                }
+            }
+            if existing.announced_at.is_none() {
+                existing.announced_at = sup.announced_at;
+            }
+            if existing.expected_at.is_none()
+                && matches!(existing.signal.as_str(), "imminent" | "precursor")
+            {
+                existing.expected_at = sup.expected_at;
+            }
+            if existing.url.is_none() {
+                existing.url = sup.url.clone();
+            }
+            if existing.author.is_none() {
+                existing.author = sup.author.clone();
+            }
+            if existing.original_text.trim().is_empty() && !sup.original_text.trim().is_empty() {
+                existing.original_text = sup.original_text.clone();
+            }
+            if existing.summary_en.trim().is_empty() && !sup.summary_en.trim().is_empty() {
+                existing.summary_en = sup.summary_en.clone();
+            }
+            if existing.summary_zh.trim().is_empty() && !sup.summary_zh.trim().is_empty() {
+                existing.summary_zh = sup.summary_zh.clone();
+            }
+            if existing.model_scope.is_empty() && !sup.model_scope.is_empty() {
+                existing.model_scope = sup.model_scope.clone();
+            }
+        } else {
+            merged.push(sup.clone());
+        }
+    }
+
+    if let Some(sup_ts) = supplement.last_checked_at {
+        if primary.last_checked_at.is_none_or(|t| sup_ts > t) {
+            primary.last_checked_at = Some(sup_ts);
+        }
+    }
+    primary.active_forecast = None;
+    primary.latest_reset = None;
+    primary.recent_events = merged;
+    primary.recompute_status(now);
+}
+
+pub fn merge_supplement_snapshot(
+    primary: &mut ResetForecastSnapshot,
+    supplement: &ResetForecastSnapshot,
+    now: DateTime<Utc>,
+) {
+    for (pid, sup_prov) in &supplement.providers {
+        if let Some(existing) = primary.providers.get_mut(pid) {
+            merge_provider_forecast(existing, sup_prov, now);
+        } else {
+            let mut cloned = sup_prov.clone();
+            cloned.recompute_status(now);
+            primary.providers.insert(pid.clone(), cloned);
+        }
+    }
+    primary.recompute_all(now);
+}
+
+fn provider_for_card_key(card_key: &str) -> &str {
+    let prefix = card_key.split('.').next().unwrap_or(card_key);
+    canonical_provider(prefix)
+}
+
+fn window_matches_model_scope(window_label: &str, scopes: &[String]) -> bool {
+    if scopes.is_empty() {
+        return true;
+    }
+    let lower = window_label.to_ascii_lowercase();
+    scopes
+        .iter()
+        .any(|s| !s.trim().is_empty() && lower.contains(&s.trim().to_ascii_lowercase()))
+}
+
+fn detect_early_reset_in_series(
+    provider: &str,
+    samples: &[QuotaRateSample],
+    announced_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let mut latest_observed: Option<DateTime<Utc>> = None;
+    for idx in 0..samples.len() - 1 {
+        let prev = &samples[idx];
+        let curr = &samples[idx + 1];
+        // The reset must be observed strictly after the forecast was announced, while the pre-reset
+        // high-usage sample cannot predate the announcement by more than 30 min (avoids blaming a
+        // prior day's offline reset on a brand-new forecast).
+        if curr.captured_at <= announced_at
+            || curr.captured_at > now + chrono::Duration::minutes(5)
+            || prev.captured_at < announced_at - chrono::Duration::minutes(30)
+        {
+            continue;
+        }
+        // Must occur well ahead of the window's natural reset deadline (>= 45 min early).
+        let Some(prev_resets) = prev.resets_at else {
+            continue;
+        };
+        if curr.captured_at + chrono::Duration::minutes(45) >= prev_resets {
+            continue;
+        }
+        let drop = prev.used_percent - curr.used_percent;
+        let reset_drop = if provider == "antigravity" {
+            // Antigravity official extra resets clear usage without moving weekly refresh timestamps.
+            prev.used_percent >= 10.0 && (curr.used_percent <= 2.0 || drop >= 20.0)
+        } else {
+            let resets_advanced = curr
+                .resets_at
+                .is_some_and(|cr| cr > prev_resets + chrono::Duration::minutes(20));
+            let cleared = prev.used_percent >= 5.0
+                && (curr.used_percent <= 1.0
+                    || (drop >= 15.0 && curr.used_percent <= prev.used_percent * 0.5));
+            let clear_without_shift = prev.used_percent >= 15.0 && curr.used_percent <= 1.0;
+            (resets_advanced && cleared) || clear_without_shift
+        };
+        if !reset_drop {
+            continue;
+        }
+        // Reject transient single-poll API glitches that bounce back to the same old cycle and
+        // usage level within 20 minutes.
+        let reverted_glitch = samples[idx + 2..].iter().any(|after| {
+            after.captured_at <= curr.captured_at + chrono::Duration::minutes(20)
+                && after
+                    .resets_at
+                    .is_some_and(|ar| (ar - prev_resets).num_minutes().abs() < 20)
+                && after.used_percent >= prev.used_percent - 5.0
+        });
+        if reverted_glitch {
+            continue;
+        }
+        latest_observed = Some(match latest_observed {
+            Some(existing) => existing.max(curr.captured_at),
+            None => curr.captured_at,
+        });
+    }
+    latest_observed
+}
+
+fn series_confirms_unreset_active_peer(
+    samples: &[QuotaRateSample],
+    observed_at: DateTime<Utc>,
+) -> bool {
+    let Some(latest) = samples.last() else {
+        return false;
+    };
+    if latest.captured_at <= observed_at || latest.used_percent < 15.0 {
+        return false;
+    }
+    let Some(latest_resets) = latest.resets_at else {
+        return false;
+    };
+    if latest_resets <= observed_at + chrono::Duration::minutes(45) {
+        return false;
+    }
+    samples.iter().any(|before| {
+        before.captured_at <= observed_at
+            && before.used_percent >= 15.0
+            && before
+                .resets_at
+                .is_some_and(|br| (br - latest_resets).num_minutes().abs() < 20)
+    })
+}
+
+/// Reconcile pending (`imminent` / `precursor`) forecasts against locally observed quota telemetry.
+/// If local quota history proves an early official reset already landed after the forecast was
+/// announced, mark the forecast completed so stale taskbar badges and banners clear immediately
+/// even when upstream tweet trackers lag or omit a completion post.
+pub fn reconcile_with_quota_history(
+    snap: &mut ResetForecastSnapshot,
+    history: &QuotaRateHistory,
+    now: DateTime<Utc>,
+) -> bool {
+    if !snap.enabled || history.series.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for (pid, prov) in snap.providers.iter_mut() {
+        let Some(active) = prov.active_forecast.clone() else {
+            continue;
+        };
+        if !matches!(active.signal.as_str(), "imminent" | "precursor") {
+            continue;
+        }
+        let Some(announced_at) = active.announced_at else {
+            continue;
+        };
+
+        let mut reset_hits: Vec<(String, String, DateTime<Utc>)> = Vec::new();
+        for (series_key, samples) in &history.series {
+            let Some((card_key, window_label)) = series_key.split_once('\0') else {
+                continue;
+            };
+            if provider_for_card_key(card_key) != pid.as_str() {
+                continue;
+            }
+            if pid == "antigravity" && !window_matches_model_scope(window_label, &active.model_scope)
+            {
+                continue;
+            }
+            if let Some(obs_at) = detect_early_reset_in_series(pid, samples, announced_at, now) {
+                reset_hits.push((card_key.to_string(), window_label.to_string(), obs_at));
+            }
+        }
+        if reset_hits.is_empty() {
+            continue;
+        }
+
+        let mut reset_cards: Vec<&str> = Vec::new();
+        let mut observed_at = reset_hits[0].2;
+        for (card_key, _, ts) in &reset_hits {
+            if !reset_cards.contains(&card_key.as_str()) {
+                reset_cards.push(card_key.as_str());
+            }
+            if *ts > observed_at {
+                observed_at = *ts;
+            }
+        }
+
+        // Guard against single-account manual reset cards when a second active peer account on the
+        // same window still clearly sits on its pre-reset high-usage cycle after `observed_at`.
+        if reset_cards.len() == 1 {
+            let hit_card = reset_cards[0];
+            let hit_windows: Vec<&str> = reset_hits.iter().map(|(_, w, _)| w.as_str()).collect();
+            let has_unreset_peer = history.series.iter().any(|(series_key, samples)| {
+                let Some((card_key, window_label)) = series_key.split_once('\0') else {
+                    return false;
+                };
+                card_key != hit_card
+                    && provider_for_card_key(card_key) == pid.as_str()
+                    && hit_windows.contains(&window_label)
+                    && series_confirms_unreset_active_peer(samples, observed_at)
+            });
+            if has_unreset_peer {
+                continue;
+            }
+        }
+
+        let local_id = format!("local-observed-{}-{}", prov.provider, active.event_id);
+        let completed = ResetForecastEvent {
+            event_id: local_id.clone(),
+            signal: "completed".to_string(),
+            announced_at: Some(observed_at),
+            expected_at: None,
+            deadline: false,
+            expected_time_exact: false,
+            eta_text: None,
+            summary_zh: format!(
+                "本机实测 {} 额度已提前重置（原预告已落地）。",
+                prov.product
+            ),
+            summary_en: format!(
+                "Local quota telemetry observed an early {} reset (forecast fulfilled).",
+                prov.product
+            ),
+            translation_zh: String::new(),
+            original_text: String::new(),
+            url: active.url.clone(),
+            author: None,
+            source: "local-quota-observed".to_string(),
+            via: Some("Local Quota".to_string()),
+            model_scope: active.model_scope.clone(),
+        };
+        prov.recent_events.retain(|e| e.event_id != local_id);
+        prov.recent_events.push(completed);
+        prov.recompute_status(now);
+        changed = true;
+    }
+    changed
+}
+
+pub fn reconcile_with_paths(
+    snap: &mut ResetForecastSnapshot,
+    paths: &AppPaths,
+    now: DateTime<Utc>,
+) -> bool {
+    if !snap.enabled
+        || !snap
+            .providers
+            .values()
+            .any(|p| p.active_forecast.as_ref().is_some_and(|e| matches!(e.signal.as_str(), "imminent" | "precursor")))
+    {
+        return false;
+    }
+    let history = QuotaRateHistory::load(paths);
+    reconcile_with_quota_history(snap, &history, now)
 }
 
 pub fn canonical_provider(provider: &str) -> &str {
@@ -1362,6 +1733,9 @@ pub fn evaluate_alert(
         ) {
             continue;
         }
+        if ev.source == "local-quota-observed" {
+            continue;
+        }
         if matches!(ev.signal.as_str(), "completed" | "rolling_out")
             && ev
                 .announced_at
@@ -1496,27 +1870,67 @@ pub async fn refresh_reset_forecast(
             snap = pub_snap;
         }
         _ => {
-            // "auto": prefer configured custom feed URL; gracefully fall back to public feeds if unreachable.
+            // "auto": prefer configured custom feed URL; for non-loopback custom feeds, also
+            // cross-merge structured public feeds with a short bounded budget so a lagging custom
+            // feed never leaves a stale imminent alert hanging after an official reset lands.
             if !custom_url.is_empty() {
-                match fetch_json_bounded(custom_url).await.and_then(|v| {
-                    parse_custom_payload(&v, now)
-                        .ok_or_else(|| "unrecognized reset forecast JSON schema".to_string())
-                }) {
-                    Ok(mut parsed) => {
-                        parsed.mode = "auto".to_string();
-                        snap = parsed;
-                    }
-                    Err(custom_err) => {
-                        let (mut pub_snap, ok_count) = fetch_public_sources(now, &cache.snapshot).await;
-                        pub_snap.mode = "auto".to_string();
-                        pub_snap.fallback_used = ok_count > 0;
-                        if ok_count == 0 {
-                            pub_snap.error = Some(format!(
-                                "custom ({custom_err}); public ({})",
-                                pub_snap.error.unwrap_or_default()
-                            ));
+                if paths.isolated_data_root || is_loopback_url(custom_url) {
+                    match fetch_json_bounded(custom_url).await.and_then(|v| {
+                        parse_custom_payload(&v, now)
+                            .ok_or_else(|| "unrecognized reset forecast JSON schema".to_string())
+                    }) {
+                        Ok(mut parsed) => {
+                            parsed.mode = "auto".to_string();
+                            snap = parsed;
                         }
-                        snap = pub_snap;
+                        Err(custom_err) => {
+                            snap = cache.snapshot.clone();
+                            snap.enabled = true;
+                            snap.mode = "auto".to_string();
+                            snap.source_kind =
+                                if snap.providers.is_empty() { "none" } else { "cache" }.to_string();
+                            snap.stale = true;
+                            snap.fallback_used = false;
+                            snap.error = Some(custom_err);
+                            snap.recompute_all(now);
+                        }
+                    }
+                } else {
+                    let cached_for_pub = cache.snapshot.clone();
+                    let mut pub_task = tokio::spawn(async move {
+                        fetch_public_sources(now, &cached_for_pub).await
+                    });
+                    match fetch_json_bounded(custom_url).await.and_then(|v| {
+                        parse_custom_payload(&v, now)
+                            .ok_or_else(|| "unrecognized reset forecast JSON schema".to_string())
+                    }) {
+                        Ok(mut parsed) => {
+                            parsed.mode = "auto".to_string();
+                            match tokio::time::timeout(Duration::from_secs(3), &mut pub_task).await {
+                                Ok(Ok((pub_snap, ok_count))) if ok_count > 0 => {
+                                    merge_supplement_snapshot(&mut parsed, &pub_snap, now);
+                                }
+                                _ => {
+                                    pub_task.abort();
+                                }
+                            }
+                            snap = parsed;
+                        }
+                        Err(custom_err) => {
+                            let (mut pub_snap, ok_count) = match pub_task.await {
+                                Ok(res) => res,
+                                Err(_) => fetch_public_sources(now, &cache.snapshot).await,
+                            };
+                            pub_snap.mode = "auto".to_string();
+                            pub_snap.fallback_used = ok_count > 0;
+                            if ok_count == 0 {
+                                pub_snap.error = Some(format!(
+                                    "custom ({custom_err}); public ({})",
+                                    pub_snap.error.unwrap_or_default()
+                                ));
+                            }
+                            snap = pub_snap;
+                        }
                     }
                 }
             } else {
@@ -1527,6 +1941,7 @@ pub async fn refresh_reset_forecast(
         }
     }
 
+    reconcile_with_paths(&mut snap, paths, now);
     let allow_alerts = settings.enable_alerts && settings.reset_forecast_alerts;
     let alert = evaluate_alert(&mut cache, &snap, allow_alerts, zh, now);
     cache.snapshot = snap.clone();
@@ -1538,13 +1953,15 @@ pub fn load_cached_reset_forecast(paths: &AppPaths, settings: &AppSettings) -> R
     if !settings.is_reset_forecast_enabled() {
         return ResetForecastSnapshot::disabled(&settings.reset_forecast_mode);
     }
+    let now = Utc::now();
     let mut cache = ResetForecastCache::load(paths);
     cache.snapshot.enabled = true;
     cache.snapshot.mode = settings.reset_forecast_mode.clone();
     if cache.snapshot.providers.is_empty() && cache.snapshot.source_kind == "disabled" {
         cache.snapshot.source_kind = "none".to_string();
     }
-    cache.snapshot.recompute_all(Utc::now());
+    cache.snapshot.recompute_all(now);
+    reconcile_with_paths(&mut cache.snapshot, paths, now);
     cache.snapshot
 }
 
@@ -1790,5 +2207,367 @@ mod tests {
         assert!(!is_trusted_notice_url("https://evil.example/status/1"));
         assert!(!is_trusted_notice_url("https://x.com@evil.example/status/1"));
         assert!(!is_trusted_notice_url("javascript:alert(1)"));
+    }
+
+    fn ts(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    fn sample(at: &str, used: f64, resets: Option<&str>) -> QuotaRateSample {
+        QuotaRateSample {
+            captured_at: ts(at),
+            used_percent: used,
+            resets_at: resets.map(ts),
+        }
+    }
+
+    #[test]
+    fn merge_supplement_clears_stale_custom_forecast_with_newer_public_completion() {
+        let now = ts("2026-12-30T05:35:00Z");
+        let custom_payload = json!({
+            "schemaVersion": 1,
+            "service": "zgs-external-monitors",
+            "generatedAt": "2026-12-30T05:33:00Z",
+            "staleAfterSeconds": 900,
+            "providers": {
+                "codex": {
+                    "provider": "codex",
+                    "product": "Codex",
+                    "status": "imminent",
+                    "lastCheckedAt": "2026-12-30T05:33:00Z",
+                    "source": "nextreset",
+                    "healthStatus": "ok",
+                    "activeForecast": {
+                        "eventId": "2137714741552595054",
+                        "signal": "imminent",
+                        "announcedAt": "2026-12-29T00:58:05Z",
+                        "expectedAt": "2026-12-30T08:00:00Z",
+                        "summaryZh": "官方称明天将再次重置额度，属预告性信号。",
+                        "originalText": "@mgeorgi We will reset again tomorrow",
+                        "url": "https://x.com/thsottiaux/status/2137714741552595054",
+                        "author": "thsottiaux",
+                        "source": "deepseek+reset-archive"
+                    },
+                    "latestReset": {
+                        "eventId": "2128395632465576043",
+                        "signal": "completed",
+                        "announcedAt": "2026-12-03T07:47:17Z",
+                        "summaryZh": "旧重置",
+                        "source": "deepseek+reset-archive"
+                    },
+                    "recentEvents": []
+                },
+                "antigravity": {
+                    "provider": "antigravity",
+                    "product": "AGY",
+                    "status": "quiet",
+                    "lastCheckedAt": "2026-12-30T05:31:00Z",
+                    "source": "nextreset",
+                    "healthStatus": "ok",
+                    "latestReset": {
+                        "eventId": "2137657618319728735",
+                        "signal": "completed",
+                        "announcedAt": "2026-12-28T21:11:06Z",
+                        "summaryZh": "AGY 宣布重置 Gemini 额度。",
+                        "modelScope": ["Gemini"],
+                        "source": "structured-reset"
+                    },
+                    "recentEvents": []
+                }
+            }
+        });
+        let public_codex_json = json!({
+            "meta": {"api_version": "v1", "generated_at": "2026-12-30T05:34:07Z"},
+            "data": {
+                "latest_reset": {
+                    "id": "2138086935554113935",
+                    "announced_at": "2026-12-30T01:37:03Z",
+                    "text": "OK. We're going, will be propagated by 6pm PST.",
+                    "source": {"author": "thsottiaux", "url": "https://x.com/thsottiaux/status/2138086935554113935"}
+                },
+                "scheduled_reset": null,
+                "active_watch": null
+            }
+        });
+        let public_agy_json = json!({
+            "schemaVersion": "1.0",
+            "productId": "antigravity",
+            "dataAsOf": "2026-12-30T05:11:41Z",
+            "events": [{
+                "eventId": "antigravity-2137657618319728735",
+                "lifecycle": "rolling_out",
+                "announcementAt": "2026-12-28T21:11:06Z",
+                "modelScope": {"models": ["Gemini"]},
+                "evidence": [{
+                    "postId": "2137657618319728735",
+                    "author": "_mohansolo",
+                    "sourceUrl": "https://x.com/_mohansolo/status/2137657618319728735",
+                    "publishedAt": "2026-12-28T21:11:06Z",
+                    "text": "Resetting Gemini quota again!"
+                }]
+            }]
+        });
+
+        let mut custom = parse_zgs_forecast_v1(&custom_payload, now).unwrap();
+        assert_eq!(custom.providers["codex"].status, "imminent");
+        assert_eq!(custom.active_count(), 1);
+
+        let mut sup = ResetForecastSnapshot {
+            enabled: true,
+            ..Default::default()
+        };
+        sup.providers
+            .insert("codex".into(), parse_codex_resets_v1(&public_codex_json, now).unwrap());
+        sup.providers.insert(
+            "antigravity".into(),
+            parse_nextreset_agy_v1(&public_agy_json, now).unwrap(),
+        );
+
+        merge_supplement_snapshot(&mut custom, &sup, now);
+        // Newer official completion (01:37Z) supersedes yesterday's imminent forecast and has aged >2h -> quiet.
+        assert_eq!(custom.providers["codex"].status, "quiet");
+        assert!(custom.providers["codex"].active_forecast.is_none());
+        assert_eq!(
+            custom.providers["codex"].latest_reset.as_ref().unwrap().event_id,
+            "2138086935554113935"
+        );
+        assert_eq!(custom.providers["codex"].dock_badge(), None);
+        // Aged AGY event stays completed/quiet and preserves custom Chinese summary.
+        assert_eq!(custom.providers["antigravity"].status, "quiet");
+        assert_eq!(
+            custom.providers["antigravity"].latest_reset.as_ref().unwrap().signal,
+            "completed"
+        );
+        assert_eq!(
+            custom.providers["antigravity"]
+                .latest_reset
+                .as_ref()
+                .unwrap()
+                .summary_zh,
+            "AGY 宣布重置 Gemini 额度。"
+        );
+        assert_eq!(custom.active_count(), 0);
+    }
+
+    #[test]
+    fn observed_same_numeric_id_clears_imminent_forecast() {
+        let now = ts("2026-12-29T01:00:00Z");
+        let mut p = ProviderResetForecast {
+            provider: "codex".into(),
+            product: "Codex".into(),
+            recent_events: vec![
+                ResetForecastEvent {
+                    event_id: "2137685978311720999".into(),
+                    signal: "imminent".into(),
+                    announced_at: Some(ts("2026-12-29T00:05:00Z")),
+                    expected_at: Some(ts("2026-12-29T08:00:00Z")),
+                    ..Default::default()
+                },
+                ResetForecastEvent {
+                    event_id: "observed-2137685978311720999".into(),
+                    signal: "completed".into(),
+                    announced_at: Some(ts("2026-12-29T00:00:00Z")),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        p.recompute_status(now);
+        assert!(p.active_forecast.is_none());
+        assert_eq!(p.status, "completed");
+        assert_eq!(p.dock_badge(), None);
+    }
+
+    fn pending_codex_snap(announced: &str, expected: &str) -> ResetForecastSnapshot {
+        let ev = ResetForecastEvent {
+            event_id: "2137714741552595054".into(),
+            signal: "imminent".into(),
+            announced_at: Some(ts(announced)),
+            expected_at: Some(ts(expected)),
+            summary_zh: "官方称明天将再次重置额度。".into(),
+            url: Some("https://x.com/thsottiaux/status/2137714741552595054".into()),
+            ..Default::default()
+        };
+        let mut p = ProviderResetForecast {
+            provider: "codex".into(),
+            product: "Codex".into(),
+            status: "imminent".into(),
+            active_forecast: Some(ev.clone()),
+            recent_events: vec![ev],
+            ..Default::default()
+        };
+        p.recompute_status(ts("2026-12-30T05:35:00Z"));
+        let mut providers = BTreeMap::new();
+        providers.insert("codex".into(), p);
+        ResetForecastSnapshot {
+            enabled: true,
+            providers,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reconciles_codex_forecast_from_local_early_reset_and_rejects_false_positives() {
+        let now = ts("2026-12-30T05:35:00Z");
+
+        // 1. Two Pro accounts reset early (5+ days ahead of natural deadline) -> reconciled & aged to quiet.
+        let mut snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
+        let mut hist = QuotaRateHistory::default();
+        hist.series.insert(
+            "codex.acct1\07d".into(),
+            vec![
+                sample("2026-12-30T01:42:49Z", 100.0, Some("2027-01-04T23:42:56Z")),
+                sample("2026-12-30T01:47:49Z", 0.0, Some("2027-01-06T01:47:49Z")),
+                sample("2026-12-30T05:33:37Z", 17.0, Some("2027-01-06T03:24:39Z")),
+            ],
+        );
+        hist.series.insert(
+            "codex.acct2\07d".into(),
+            vec![
+                sample("2026-12-30T01:42:49Z", 100.0, Some("2027-01-05T02:43:38Z")),
+                sample("2026-12-30T01:47:49Z", 0.0, Some("2027-01-06T01:47:49Z")),
+                sample("2026-12-30T05:33:37Z", 9.0, Some("2027-01-06T03:25:48Z")),
+            ],
+        );
+        assert!(reconcile_with_quota_history(&mut snap, &hist, now));
+        assert!(snap.providers["codex"].active_forecast.is_none());
+        assert_eq!(snap.providers["codex"].status, "quiet");
+        assert_eq!(snap.providers["codex"].dock_badge(), None);
+        assert_eq!(
+            snap.providers["codex"].latest_reset.as_ref().unwrap().source,
+            "local-quota-observed"
+        );
+
+        // Freshly observed (<2h) becomes `completed` with no dock badge and no synthetic balloon alert.
+        let fresh_now = ts("2026-12-30T02:15:00Z");
+        let mut fresh_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
+        assert!(reconcile_with_quota_history(&mut fresh_snap, &hist, fresh_now));
+        assert_eq!(fresh_snap.providers["codex"].status, "completed");
+        assert_eq!(fresh_snap.providers["codex"].dock_badge(), None);
+        let mut cache = ResetForecastCache {
+            primed: true,
+            ..Default::default()
+        };
+        assert!(evaluate_alert(&mut cache, &fresh_snap, true, true, fresh_now).is_none());
+
+        // 2. Natural deadline expiry must NOT clear an active forecast.
+        let mut nat_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
+        let mut nat_hist = QuotaRateHistory::default();
+        nat_hist.series.insert(
+            "codex.acct1\07d".into(),
+            vec![
+                sample("2026-12-30T01:40:00Z", 100.0, Some("2026-12-30T01:45:00Z")),
+                sample("2026-12-30T01:47:00Z", 0.0, Some("2027-01-06T01:47:00Z")),
+            ],
+        );
+        assert!(!reconcile_with_quota_history(&mut nat_snap, &nat_hist, now));
+        assert_eq!(nat_snap.providers["codex"].status, "imminent");
+
+        // 3. Transient single-poll API glitch reverting within 20 min must NOT clear forecast.
+        let mut glitch_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
+        let mut glitch_hist = QuotaRateHistory::default();
+        glitch_hist.series.insert(
+            "codex.acct1\07d".into(),
+            vec![
+                sample("2026-12-30T01:40:00Z", 80.0, Some("2027-01-04T23:42:56Z")),
+                sample("2026-12-30T01:45:00Z", 0.0, Some("2027-01-04T23:42:56Z")),
+                sample("2026-12-30T01:50:00Z", 80.0, Some("2027-01-04T23:42:56Z")),
+            ],
+        );
+        assert!(!reconcile_with_quota_history(&mut glitch_snap, &glitch_hist, now));
+        assert_eq!(glitch_snap.providers["codex"].status, "imminent");
+
+        // 4. Single-account manual reset card while a second active peer stays at 70% unreset must NOT clear.
+        let mut card_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
+        let mut card_hist = QuotaRateHistory::default();
+        card_hist.series.insert(
+            "codex.acct1\07d".into(),
+            vec![
+                sample("2026-12-30T01:42:00Z", 100.0, Some("2027-01-04T23:42:56Z")),
+                sample("2026-12-30T01:47:00Z", 0.0, Some("2027-01-06T01:47:00Z")),
+            ],
+        );
+        card_hist.series.insert(
+            "codex.acct2\07d".into(),
+            vec![
+                sample("2026-12-30T01:42:00Z", 70.0, Some("2027-01-05T02:43:38Z")),
+                sample("2026-12-30T02:00:00Z", 72.0, Some("2027-01-05T02:43:38Z")),
+            ],
+        );
+        assert!(!reconcile_with_quota_history(&mut card_snap, &card_hist, now));
+        assert_eq!(card_snap.providers["codex"].status, "imminent");
+
+        // 5. Prior offline reset whose pre-reset sample predates the announcement must NOT clear new forecast.
+        let mut old_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
+        let mut old_hist = QuotaRateHistory::default();
+        old_hist.series.insert(
+            "codex.acct1\07d".into(),
+            vec![
+                sample("2026-12-28T10:00:00Z", 95.0, Some("2027-01-03T10:00:00Z")),
+                sample("2026-12-29T02:00:00Z", 0.0, Some("2027-01-05T02:00:00Z")),
+            ],
+        );
+        assert!(!reconcile_with_quota_history(&mut old_snap, &old_hist, now));
+        assert_eq!(old_snap.providers["codex"].status, "imminent");
+    }
+
+    #[test]
+    fn reconciles_antigravity_unchanged_deadline_reset_respecting_model_scope() {
+        let now = ts("2026-12-30T05:35:00Z");
+        let ev = ResetForecastEvent {
+            event_id: "2139000000000000001".into(),
+            signal: "imminent".into(),
+            announced_at: Some(ts("2026-12-29T20:00:00Z")),
+            expected_at: Some(ts("2026-12-30T08:00:00Z")),
+            summary_zh: "AGY 计划重置 Gemini 额度。".into(),
+            model_scope: vec!["Gemini".into()],
+            ..Default::default()
+        };
+        let mut prov = ProviderResetForecast {
+            provider: "antigravity".into(),
+            product: "AGY".into(),
+            status: "imminent".into(),
+            active_forecast: Some(ev.clone()),
+            recent_events: vec![ev],
+            ..Default::default()
+        };
+        prov.recompute_status(now);
+        let mut providers = BTreeMap::new();
+        providers.insert("antigravity".into(), prov);
+        let base_snap = ResetForecastSnapshot {
+            enabled: true,
+            providers,
+            ..Default::default()
+        };
+
+        // Claude window dropping does NOT reconcile a Gemini-scoped forecast.
+        let mut wrong_scope = base_snap.clone();
+        let mut claude_hist = QuotaRateHistory::default();
+        claude_hist.series.insert(
+            "antigravity.acct1\0Claude and GPT models · 7d".into(),
+            vec![
+                sample("2026-12-30T01:00:00Z", 80.0, Some("2027-01-04T00:00:00Z")),
+                sample("2026-12-30T01:10:00Z", 0.0, Some("2027-01-04T00:00:00Z")),
+            ],
+        );
+        assert!(!reconcile_with_quota_history(&mut wrong_scope, &claude_hist, now));
+        assert_eq!(wrong_scope.providers["antigravity"].status, "imminent");
+
+        // Gemini window clearing with unchanged weekly refresh time reconciles even if usage climbs hours later.
+        let mut matched = base_snap;
+        let mut gemini_hist = QuotaRateHistory::default();
+        gemini_hist.series.insert(
+            "antigravity.acct1\0Gemini Models · 7d".into(),
+            vec![
+                sample("2026-12-30T01:00:00Z", 65.0, Some("2027-01-04T00:00:00Z")),
+                sample("2026-12-30T01:10:00Z", 0.0, Some("2027-01-04T00:00:00Z")),
+                sample("2026-12-30T01:20:00Z", 3.0, Some("2027-01-04T00:00:00Z")),
+                sample("2026-12-30T05:30:00Z", 68.0, Some("2027-01-04T00:00:00Z")),
+            ],
+        );
+        assert!(reconcile_with_quota_history(&mut matched, &gemini_hist, now));
+        assert!(matched.providers["antigravity"].active_forecast.is_none());
+        assert_eq!(matched.providers["antigravity"].status, "quiet");
+        assert_eq!(matched.providers["antigravity"].dock_badge(), None);
     }
 }

@@ -9,9 +9,11 @@ use zgs_core::activity::detect_usage_activity;
 use zgs_core::ipc::{current_session_pipe_name, spawn_pipe_server};
 use zgs_core::ledger::UnifiedTokenLedger;
 use zgs_core::providers::accounts::manage_codex_accounts;
-use zgs_core::providers::strategy::{QuotaAlertEvent, recommend_codex_accounts};
+use zgs_core::providers::strategy::{QuotaAlertEvent, QuotaRateHistory, recommend_codex_accounts};
 use zgs_core::providers::{QuotaEngine, QuotaSnapshot};
-use zgs_core::reset_forecast::{ResetForecastSnapshot, refresh_reset_forecast};
+use zgs_core::reset_forecast::{
+    ResetForecastCache, ResetForecastSnapshot, reconcile_with_quota_history, refresh_reset_forecast,
+};
 use zgs_core::router::{RouterClient, RouterDayBucket, RouterOverview};
 use zgs_core::scanner::UnifiedConversationScanner;
 use zgs_core::settings::{MODULE_ROUTER, MODULE_SYSTEM_METRICS, apply_startup_registration};
@@ -231,6 +233,7 @@ pub fn trigger_quota_refresh_with_options(
                 let s = read_state(&state);
                 (s.paths.clone(), s.settings.clone(), s.is_zh())
             };
+            let paths_for_rf = paths.clone();
             let engine = QuotaEngine::new(paths);
             let mut snap = engine
                 .refresh_all_with_options(&settings, Some(coords.stabilizer.clone()), force_now)
@@ -244,8 +247,25 @@ pub fn trigger_quota_refresh_with_options(
                 .and_then(|mut tr| tr.evaluate(&snap.cards, settings.enable_alerts, zh));
             let card_cnt = snap.cards.len();
             let err_cnt = snap.cards.iter().filter(|c| c.error.is_some()).count();
+            let has_pending_rf = {
+                let s = read_state(&state);
+                s.settings.is_reset_forecast_enabled()
+                    && s.reset_forecast.providers.values().any(|p| {
+                        p.active_forecast
+                            .as_ref()
+                            .is_some_and(|e| matches!(e.signal.as_str(), "imminent" | "precursor"))
+                    })
+            };
+            let rate_hist_for_rf = if has_pending_rf {
+                let p_load = paths_for_rf.clone();
+                tokio::task::spawn_blocking(move || QuotaRateHistory::load(&p_load))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
 
-            {
+            let reconciled_rf = {
                 let mut s = write_state(&state);
                 if s.preview.target.is_some() || s.window.panel_visible {
                     let rank: BTreeMap<_, _> = s.quota.cards.iter().enumerate().map(|(i, c)| (&c.key, i)).collect();
@@ -254,6 +274,23 @@ pub fn trigger_quota_refresh_with_options(
                 s.quota = snap;
                 s.codex_advice = advice;
                 s.revs.quota += 1;
+                if let Some(hist) = rate_hist_for_rf.as_ref() {
+                    if reconcile_with_quota_history(&mut s.reset_forecast, hist, now) {
+                        s.revs.settings += 1;
+                        Some(s.reset_forecast.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(updated_rf) = reconciled_rf {
+                let p_save = paths_for_rf.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    ResetForecastCache::update_snapshot(&p_save, &updated_rf);
+                })
+                .await;
             }
             if let Some(ev) = alert {
                 push_ui_command(&state, main_hwnd, UiCommand::ShowBalloon(ev));

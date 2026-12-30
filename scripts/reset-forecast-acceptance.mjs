@@ -176,12 +176,40 @@ try {
   assert.equal(cached.result.snapshot.providers.codex.status, 'imminent');
   assert.ok(fs.existsSync(path.join(data, 'reset-forecast-cache.json')));
 
+  // Local quota telemetry showing an early reset after `announcedAt` must clear the lingering imminent forecast
+  const preResetIso = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+  const postResetIso = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const oldDeadlineIso = new Date(Date.now() + 5 * 86400 * 1000).toISOString();
+  const newDeadlineIso = new Date(Date.now() + 7 * 86400 * 1000).toISOString();
+  fs.writeFileSync(
+    path.join(data, 'quota-rate-history.json'),
+    JSON.stringify({
+      version: 2,
+      series: {
+        'codex.demo1\u00007d': [
+          { capturedAt: preResetIso, usedPercent: 100, resetsAt: oldDeadlineIso },
+          { capturedAt: postResetIso, usedPercent: 0, resetsAt: newDeadlineIso },
+        ],
+      },
+    }),
+  );
+  const reconciledStatus = await invoke(['--profile', 'headless', 'reset-forecast', 'status']);
+  assert.equal(requests, 1);
+  assert.equal(reconciledStatus.result.snapshot.providers.codex.status, 'completed');
+  assert.equal(reconciledStatus.result.snapshot.providers.codex.activeForecast ?? null, null);
+  assert.equal(reconciledStatus.result.snapshot.providers.codex.latestReset.source, 'local-quota-observed');
+
+  const reconciledRefresh = await invoke(['--profile', 'headless', 'reset-forecast', 'refresh']);
+  assert.equal(requests, 2);
+  assert.equal(reconciledRefresh.result.snapshot.providers.codex.status, 'completed');
+  assert.equal(reconciledRefresh.result.snapshot.providers.codex.activeForecast ?? null, null);
+
   // Clear URL and disable cleanly
   const off = await invoke(['--profile', 'headless', 'reset-forecast', 'config', '--disable', '--url', 'none']);
   assert.equal(off.result.enabled, false);
   assert.equal(off.result.feedUrl, '');
 
-  console.log('PASS shipped CLI reset-forecast config, custom feed fetch, cache, and validation');
+  console.log('PASS shipped CLI reset-forecast config, custom feed fetch, local reconciliation, cache, and validation');
 } finally {
   server.close();
 }

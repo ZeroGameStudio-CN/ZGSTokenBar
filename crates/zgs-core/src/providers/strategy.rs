@@ -55,7 +55,9 @@ impl Default for QuotaRateHistory {
 
 fn is_rate_cycle_edge(a: &QuotaRateSample, b: &QuotaRateSample) -> bool {
     match (a.resets_at, b.resets_at) {
-        (Some(ar), Some(br)) => (br - ar).num_minutes().abs() >= 20,
+        (Some(ar), Some(br)) => {
+            (br - ar).num_minutes().abs() >= 20 || b.used_percent + 5.0 < a.used_percent
+        }
         (None, Some(_)) | (Some(_), None) => true,
         (None, None) => b.used_percent + 5.0 < a.used_percent,
     }
@@ -1900,5 +1902,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pace_glitch.status, "safe", "stabilized glitch card must not show exhausted/warning");
+    }
+
+    #[test]
+    fn rate_history_preserves_same_deadline_reset_edge() {
+        let now = Utc::now();
+        let same_deadline = now + Duration::days(4);
+        let mut samples = vec![
+            QuotaRateSample { captured_at: now - Duration::hours(12), used_percent: 40.0, resets_at: Some(same_deadline) },
+            QuotaRateSample { captured_at: now - Duration::hours(10) - Duration::minutes(5), used_percent: 65.0, resets_at: Some(same_deadline) },
+            QuotaRateSample { captured_at: now - Duration::hours(10), used_percent: 0.0, resets_at: Some(same_deadline) },
+            QuotaRateSample { captured_at: now - Duration::hours(9) - Duration::minutes(50), used_percent: 2.0, resets_at: Some(same_deadline) },
+            QuotaRateSample { captured_at: now, used_percent: 15.0, resets_at: Some(same_deadline) },
+        ];
+        compact_rate_series(&mut samples, now);
+        assert!(
+            samples.windows(2).any(|w| w[0].used_percent >= 60.0 && w[1].used_percent <= 1.0),
+            "compaction dropped same-deadline reset edge: {samples:?}"
+        );
     }
 }
