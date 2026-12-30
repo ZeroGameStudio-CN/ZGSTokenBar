@@ -167,6 +167,21 @@ try {
   writeFileSync(donorTranscript, '\n');
   const afterEarlyClear = await until(r => r.generatingSessionCount === 0);
   assert.deepEqual(afterEarlyClear.activeModels, []);
+  // Refresh the Codex sample right before preview hover checks so heavy host load across earlier
+  // AGY polling assertions can never expire the initial [-14s, -9s] sample out of the 30s window.
+  const previewNow = Date.now() - start;
+  const previewEndMs = start + previewNow - 1000;
+  appendFileSync(
+    rollout,
+    event(previewNow - 4000, 'event_msg', { type: 'task_started', turn_id: 'turn-preview' })
+      + event(previewNow - 1000, 'token_usage_record', {
+        response_id: 'recorded-preview',
+        model: 'example',
+        usage: { output_tokens: 300 },
+      })
+      + event(previewNow - 900, 'event_msg', { type: 'task_complete' }),
+  );
+  await until(r => Date.parse(r.recordedResponseAt) >= previewEndMs && r.measuredOutputTokensPerSecond >= 10);
   const preview = (...args) => {
     const command = call(['mini', 'preview', ...args]);
     assert(command.ok, JSON.stringify(command.error));

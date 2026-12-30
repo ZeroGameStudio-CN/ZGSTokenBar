@@ -19,6 +19,7 @@ use windows::core::{PCSTR, w};
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
 const SQLITE_NULL: c_int = 5;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 const SQLITE_OPEN_URI: c_int = 0x0000_0040;
@@ -162,7 +163,12 @@ fn has_live_wal_sidecars(db_path: &Path) -> bool {
     }
     let mut shm = db_path.as_os_str().to_os_string();
     shm.push("-shm");
-    Path::new(&shm).exists()
+    if Path::new(&shm).exists() {
+        return true;
+    }
+    let mut journal = db_path.as_os_str().to_os_string();
+    journal.push("-journal");
+    std::fs::metadata(Path::new(&journal)).is_ok_and(|m| m.len() > 0)
 }
 
 impl ReadonlyDb {
@@ -219,8 +225,17 @@ impl ReadonlyDb {
 }
 
 impl StmtGuard {
-    fn step_row(&self) -> bool {
+    fn step_row(&mut self) -> bool {
         unsafe { (self.api.step)(self.raw) == SQLITE_ROW }
+    }
+
+    fn step_checked(&mut self) -> Result<bool, c_int> {
+        let rc = unsafe { (self.api.step)(self.raw) };
+        match rc {
+            SQLITE_ROW => Ok(true),
+            SQLITE_DONE => Ok(false),
+            other => Err(other),
+        }
     }
 
     fn col_i64(&self, col: c_int) -> i64 {
@@ -229,12 +244,10 @@ impl StmtGuard {
 
     fn col_blob(&self, col: c_int) -> &[u8] {
         unsafe {
-            let len = (self.api.column_bytes)(self.raw, col);
-            if len <= 0 {
-                return &[];
-            }
+            // SQLite requires calling sqlite3_column_blob before sqlite3_column_bytes.
             let ptr = (self.api.column_blob)(self.raw, col);
-            if ptr.is_null() {
+            let len = (self.api.column_bytes)(self.raw, col);
+            if ptr.is_null() || len <= 0 {
                 return &[];
             }
             std::slice::from_raw_parts(ptr as *const u8, len as usize)
@@ -288,7 +301,7 @@ fn query_stmt_text_rows(
     sql: &str,
     col_count: usize,
 ) -> Option<Vec<Vec<Option<String>>>> {
-    let stmt = db.prepare(sql)?;
+    let mut stmt = db.prepare(sql)?;
     let mut rows = Vec::new();
     while stmt.step_row() {
         let mut row = Vec::with_capacity(col_count);
@@ -314,6 +327,9 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     while *pos < buf.len() && shift < 64 {
         let b = buf[*pos];
         *pos += 1;
+        if shift == 63 && b > 1 {
+            return None;
+        }
         val |= ((b & 0x7f) as u64) << shift;
         if (b & 0x80) == 0 {
             return Some(val);
@@ -375,7 +391,8 @@ fn extract_pb_timestamp(buf: &[u8]) -> Option<DateTime<Utc>> {
     let mut pos = 0;
     let mut secs: Option<u64> = None;
     let mut nanos: u64 = 0;
-    while let Some((field, val)) = next_pb_field(buf, &mut pos) {
+    while pos < buf.len() {
+        let (field, val) = next_pb_field(buf, &mut pos)?;
         if let PbVal::Varint(v) = val {
             match field {
                 1 => secs = Some(v),
@@ -426,16 +443,13 @@ pub(crate) fn extract_step_metadata_timing(meta: &[u8]) -> Option<AgyStepTiming>
         }
     }
     let start = f1?;
-    let end = f7.or(f8)?;
-    if end < start {
-        return None;
-    }
+    let end = f7.filter(|&t| t >= start).or_else(|| f8.filter(|&t| t >= start))?;
     let first_token = f6.filter(|&ft| ft >= start && ft <= end);
     Some(AgyStepTiming { start, first_token, end })
 }
 
-/// Extract the exact completion timestamp (`f8`, falling back to `f7`) from a completed
-/// non-planner tool step (`step_type != 15`, `status = 3`) `steps.metadata` blob.
+/// Extract the exact completion timestamp (`f8`, falling back to `f7`) from a terminal
+/// non-planner tool step (`step_type != 15`, `status IN (3, 6, 7)`) `steps.metadata` blob.
 pub(crate) fn extract_step_metadata_completed_at(meta: &[u8]) -> Option<DateTime<Utc>> {
     let mut pos = 0;
     let mut f7: Option<DateTime<Utc>> = None;
@@ -516,7 +530,7 @@ pub(crate) fn extract_tmb_model_enum(tmb: &[u8]) -> Option<u64> {
 /// been inserted yet.
 pub(crate) fn read_conversation_model_enum(db_path: &Path) -> Option<u64> {
     let db = ReadonlyDb::open(db_path)?;
-    if let Some(stmt) = db.prepare(
+    if let Some(mut stmt) = db.prepare(
         "SELECT metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 8",
     ) {
         while stmt.step_row() {
@@ -525,7 +539,7 @@ pub(crate) fn read_conversation_model_enum(db_path: &Path) -> Option<u64> {
             }
         }
     }
-    if let Some(stmt) = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1")
+    if let Some(mut stmt) = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1")
         && stmt.step_row()
         && let Some(enum_id) = extract_tmb_model_enum(stmt.col_blob(0))
     {
@@ -556,7 +570,7 @@ pub(crate) fn read_step_model_enums(db_path: &Path, step_indices: &[i64]) -> Vec
         sql.push_str(&id.to_string());
     }
     sql.push(')');
-    let Some(stmt) = db.prepare(&sql) else {
+    let Some(mut stmt) = db.prepare(&sql) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -570,13 +584,15 @@ pub(crate) fn read_step_model_enums(db_path: &Path, step_indices: &[i64]) -> Vec
 }
 
 /// Batch-read authoritative millisecond completion timings for completed (`status = 3`)
-/// `PLANNER_RESPONSE` steps (`step_type = 15`) and completed tool steps (`step_type != 15`)
-/// from an AGY conversation DB in a single read-only SQLite open.
+/// `PLANNER_RESPONSE` steps (`step_type = 15`) and terminal tool steps (`step_type != 15`,
+/// `status IN (3, 6, 7)` covering DONE/CANCELED/ERROR) from an AGY conversation DB in a
+/// single read-only SQLite open. Returns `None` on open/prepare/busy errors so callers can
+/// distinguish transient SQLite contention from genuinely uncommitted rows.
 pub(crate) fn read_step_timings(
     db_path: &Path,
     planner_indices: &[i64],
     tool_indices: &[i64],
-) -> (Vec<(i64, AgyStepTiming)>, Vec<(i64, DateTime<Utc>)>) {
+) -> Option<(Vec<(i64, AgyStepTiming)>, Vec<(i64, DateTime<Utc>)>)> {
     let mut ids: Vec<i64> = planner_indices
         .iter()
         .chain(tool_indices.iter())
@@ -586,13 +602,11 @@ pub(crate) fn read_step_timings(
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
-    let Some(db) = ReadonlyDb::open(db_path) else {
-        return (Vec::new(), Vec::new());
-    };
+    let db = ReadonlyDb::open(db_path)?;
     let mut sql = String::from(
-        "SELECT idx, step_type, metadata FROM steps WHERE status = 3 AND metadata IS NOT NULL AND idx IN (",
+        "SELECT idx, step_type, metadata FROM steps WHERE metadata IS NOT NULL AND ((step_type = 15 AND status = 3) OR (step_type != 15 AND status IN (3, 6, 7))) AND idx IN (",
     );
     for (i, id) in ids.iter().enumerate() {
         if i > 0 {
@@ -601,28 +615,32 @@ pub(crate) fn read_step_timings(
         sql.push_str(&id.to_string());
     }
     sql.push(')');
-    let Some(stmt) = db.prepare(&sql) else {
-        return (Vec::new(), Vec::new());
-    };
+    let mut stmt = db.prepare(&sql)?;
     let mut planner_out = Vec::new();
     let mut tool_out = Vec::new();
-    while stmt.step_row() {
-        let idx = stmt.col_i64(0);
-        let step_type = stmt.col_i64(1);
-        let blob = stmt.col_blob(2);
-        if step_type == 15 {
-            if planner_indices.contains(&idx)
-                && let Some(timing) = extract_step_metadata_timing(blob)
-            {
-                planner_out.push((idx, timing));
+    loop {
+        match stmt.step_checked() {
+            Ok(true) => {
+                let idx = stmt.col_i64(0);
+                let step_type = stmt.col_i64(1);
+                let blob = stmt.col_blob(2);
+                if step_type == 15 {
+                    if planner_indices.contains(&idx)
+                        && let Some(timing) = extract_step_metadata_timing(blob)
+                    {
+                        planner_out.push((idx, timing));
+                    }
+                } else if tool_indices.contains(&idx)
+                    && let Some(completed_at) = extract_step_metadata_completed_at(blob)
+                {
+                    tool_out.push((idx, completed_at));
+                }
             }
-        } else if tool_indices.contains(&idx)
-            && let Some(completed_at) = extract_step_metadata_completed_at(blob)
-        {
-            tool_out.push((idx, completed_at));
+            Ok(false) => break,
+            Err(_) => return None,
         }
     }
-    (planner_out, tool_out)
+    Some((planner_out, tool_out))
 }
 
 #[cfg(test)]
@@ -1063,6 +1081,8 @@ mod tests {
         let planner_done = step_meta_with_timing(1535, t_start, Some(t_ft), t_end);
         let planner_running = step_meta_with_timing(1535, t_start, Some(t_ft), t_end);
         let tool_done = tool_meta_with_completed_at(t_ft, t_tool_done);
+        let t_tool_err = DateTime::from_timestamp(1_798_600_060, 250_000_000).unwrap();
+        let tool_err = tool_meta_with_completed_at(t_ft, t_tool_err);
         assert!(create_agy_test_db_with_status(
             &db3,
             true,
@@ -1070,21 +1090,32 @@ mod tests {
                 (10, 15, 3, &planner_done),
                 (11, 132, 3, &tool_done),
                 (12, 15, 8, &planner_running),
+                (13, 132, 7, &tool_err),
             ],
             None,
         ));
-        let (pt, tt) = read_step_timings(&db3, &[10, 12], &[11]);
+        let (pt, tt) = read_step_timings(&db3, &[10, 12], &[11, 13]).expect("read_step_timings");
         assert_eq!(
             pt,
             vec![(10, AgyStepTiming { start: t_start, first_token: Some(t_ft), end: t_end })]
         );
-        assert_eq!(tt, vec![(11, t_tool_done)]);
+        assert_eq!(tt, vec![(11, t_tool_done), (13, t_tool_err)]);
         assert!(!tmp.join("conv-timing.db-wal").exists(), "closed WAL timing read must not create -wal");
         assert!(!tmp.join("conv-timing.db-shm").exists(), "closed WAL timing read must not create -shm");
 
-        // Inverted timestamps are rejected cleanly
+        // Inverted timestamps are rejected cleanly, corrupt f7 < start falls back to valid f8,
+        // and truncated protobuf timestamps are rejected.
         let inverted = step_meta_with_timing(1535, t_end, None, t_start);
         assert_eq!(extract_step_metadata_timing(&inverted), None);
+        let mut corrupt_f7_valid_f8 = Vec::new();
+        encode_pb_timestamp(1, t_start, &mut corrupt_f7_valid_f8);
+        encode_pb_timestamp(7, t_start - chrono::Duration::seconds(5), &mut corrupt_f7_valid_f8);
+        encode_pb_timestamp(8, t_end, &mut corrupt_f7_valid_f8);
+        assert_eq!(
+            extract_step_metadata_timing(&corrupt_f7_valid_f8),
+            Some(AgyStepTiming { start: t_start, first_token: None, end: t_end })
+        );
+        assert_eq!(extract_pb_timestamp(&[0x08, 0x80, 0x80, 0x80, 0x80, 0x06, 0x10, 0x80]), None);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

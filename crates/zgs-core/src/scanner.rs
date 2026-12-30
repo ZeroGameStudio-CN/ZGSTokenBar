@@ -222,6 +222,24 @@ impl TurnLlmTracker {
         self.unkeyed_seq = 0;
     }
 
+    fn remove_key(&mut self, key: &str) {
+        if self.active_calls.remove(key).is_some() {
+            self.active_order.retain(|k| k != key);
+        }
+        if let Some(receipt) = self.folded_receipts.remove(key) {
+            self.folded_receipt_order.retain(|k| k != key);
+            let bkey = (receipt.model, receipt.effort);
+            if let Some(bucket) = self.folded.get_mut(&bkey) {
+                bucket.output_tokens = bucket.output_tokens.saturating_sub(receipt.output_tokens);
+                bucket.duration_secs = (bucket.duration_secs - receipt.duration_secs).max(0.0);
+                bucket.sample_count = bucket.sample_count.saturating_sub(1);
+                if bucket.sample_count == 0 {
+                    self.folded.remove(&bkey);
+                }
+            }
+        }
+    }
+
     fn has_key(&self, key: &str) -> bool {
         self.active_calls.contains_key(key) || self.folded_receipts.contains_key(key)
     }
@@ -276,11 +294,14 @@ impl TurnLlmTracker {
         if let Some(receipt) = self.folded_receipts.get_mut(&call_key) {
             let new_out = receipt.output_tokens.max(output_tokens);
             let d_out = new_out - receipt.output_tokens;
-            if d_out > 0 {
+            let d_dur = dur - receipt.duration_secs;
+            if d_out > 0 || d_dur.abs() > 1e-6 {
                 receipt.output_tokens = new_out;
+                receipt.duration_secs = dur;
                 let bkey = (receipt.model.clone(), receipt.effort.clone());
                 if let Some(bucket) = self.folded.get_mut(&bkey) {
                     bucket.output_tokens = bucket.output_tokens.saturating_add(d_out);
+                    bucket.duration_secs = (bucket.duration_secs + d_dur).max(0.0);
                     let call_spd = new_out as f64 / receipt.duration_secs;
                     if call_spd > bucket.max_call_tok_s {
                         bucket.max_call_tok_s = call_spd;

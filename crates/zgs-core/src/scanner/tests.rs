@@ -2849,3 +2849,199 @@ fn agy_multitool_fallback_without_db_uses_last_tool_and_parallel_tool_barrier() 
         "no-DB cold tc=0 reply followed by 80s idle gap must not fabricate 1.25 tok/s"
     );
 }
+
+#[test]
+fn agy_replay_stale_tool_partial_db_finish_ttft_and_zombie_rejection_guards() {
+    use crate::agy_db::test_helpers::{
+        create_agy_test_db_with_status, step_meta_with_timing, tool_meta_with_completed_at,
+    };
+
+    let now = Utc::now();
+    let t0 = now - Duration::seconds(40);
+
+    // 1) P0-2a: PLANNER_RESPONSE(output=0, tc=1) -> GENERIC:DONE -> PLANNER_RESPONSE(output=5000) replay
+    // must NOT reset tool barrier or trap phase back in "tools"!
+    let mut st = AgyFileState::new("replay-0".into());
+    for ev in [
+        json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": (t0 - Duration::seconds(1)).to_rfc3339(), "content": "run"}),
+        json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t0.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 0, "tool_calls": [{"name": "read_file"}]}),
+        json!({"step_index": 11, "type": "GENERIC", "status": "DONE", "created_at": (t0 + Duration::seconds(5)).to_rfc3339()}),
+        json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t0.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 5000, "tool_calls": [{"name": "read_file"}]}),
+    ] {
+        st.process_line(ev.to_string().as_bytes(), t0 + Duration::seconds(6), now, true);
+    }
+    assert_eq!(st.phase, "generating", "late DONE replay must not re-trap session in tools");
+
+    // 2) P1-1: stale tool completion (step 3 < latest_planner_step 20) must NOT advance step 20's tool barrier!
+    let mut st2 = AgyFileState::new("stale-tool".into());
+    for ev in [
+        json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": (t0 - Duration::seconds(1)).to_rfc3339(), "content": "bg"}),
+        json!({"step_index": 20, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t0.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 1000, "tool_calls": [{"name": "a"}, {"name": "b"}]}),
+        json!({"step_index": 3, "type": "GENERIC", "status": "DONE", "created_at": (t0 + Duration::seconds(2)).to_rfc3339()}),
+        json!({"step_index": 21, "type": "GENERIC", "status": "DONE", "created_at": (t0 + Duration::seconds(5)).to_rfc3339()}),
+    ] {
+        st2.process_line(ev.to_string().as_bytes(), t0 + Duration::seconds(5), now, true);
+    }
+    assert_eq!(st2.phase, "tools", "stale step 3 completion must not satisfy step 20's 2-tool barrier");
+
+    // 3) P1-2, P1-4, P1-6: DB reconciliation handles partial tool timings without backdating phase_started_at,
+    // preserves TTFT across trailing `finish` (output=0), and purges provisional sample when DB shows >900s!
+    let tmp = std::env::temp_dir().join(format!("zgs-agy-audit-{}", uuid::Uuid::new_v4().simple()));
+    let paths = isolated_paths(&tmp);
+    let cid = "audit-db";
+    let convs_dir = paths.agy_dir.join("conversations");
+    let logs_dir = paths.agy_dir.join("brain").join(cid).join(".system_generated").join("logs");
+    fs::create_dir_all(&convs_dir).unwrap();
+    fs::create_dir_all(&logs_dir).unwrap();
+
+    // Step 10: valid 20s call with 6.5s TTFT; Step 11 (DONE at +25s) and Step 12 (still running/missing in DB!)
+    let s10_start = now - Duration::seconds(50);
+    let s10_ft = s10_start + Duration::milliseconds(6500);
+    let s10_end = s10_start + Duration::seconds(20);
+    let s11_done = s10_start + Duration::seconds(25);
+    let s12_file_done = s10_start + Duration::seconds(45);
+    // Step 5: DB shows 950s (> 900s ceiling) -> any provisional sample must be purged!
+    let s5_start = now - Duration::seconds(1100);
+    let s5_end = s5_start + Duration::seconds(950);
+
+    let m5 = step_meta_with_timing(1535, s5_start, None, s5_end);
+    let m10 = step_meta_with_timing(1535, s10_start, Some(s10_ft), s10_end);
+    let m11 = tool_meta_with_completed_at(s10_end, s11_done);
+    assert!(create_agy_test_db_with_status(
+        &convs_dir.join(format!("{cid}.db")),
+        true,
+        &[
+            (5, 15, 3, &m5),
+            (10, 15, 3, &m10),
+            (11, 132, 3, &m11),
+        ],
+        None,
+    ));
+
+    let tr = logs_dir.join("transcript.jsonl");
+    write_events(
+        &tr,
+        &[
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": (s5_start - Duration::seconds(1)).to_rfc3339(), "content": "audit"}),
+            json!({"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": s5_start.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 5000, "tool_calls": [{"name": "x"}]}),
+            json!({"step_index": 6, "type": "GENERIC", "status": "DONE", "created_at": (s5_start + Duration::seconds(10)).to_rfc3339()}),
+            json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": s10_start.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 2000, "tool_calls": [{"name": "a"}, {"name": "b"}]}),
+            json!({"step_index": 11, "type": "GENERIC", "status": "DONE", "created_at": s10_end.to_rfc3339()}),
+            json!({"step_index": 12, "type": "GENERIC", "status": "ERROR", "created_at": s12_file_done.to_rfc3339()}),
+        ],
+    );
+    let f = std::fs::OpenOptions::new().write(true).open(&tr).unwrap();
+    f.set_modified(std::time::SystemTime::from(s12_file_done)).unwrap();
+
+    let mut scanner = UnifiedConversationScanner::new();
+    let snap = scanner.refresh(&paths, now);
+    let st_db = scanner.agy.get(&tr).expect("db state");
+    assert!(
+        st_db.samples.iter().all(|s| s.sample_key.as_deref() != Some("step-5")),
+        "DB >900s step must purge provisional 10s sample from samples"
+    );
+    let live = st_db.to_live_session(now).expect("generating after tools");
+    assert!(
+        live.phase_started_at.expect("phase_started_at") >= s12_file_done,
+        "partial DB tool_timings (only step 11) must NOT pull phase_started_at backward from step 12 ({:?} < {:?})",
+        live.phase_started_at,
+        s12_file_done
+    );
+    let turn = snap.turns.iter().find(|t| t.session_id == cid).expect("turn");
+    assert!((turn.first_token_seconds.expect("TTFT") - 6.5).abs() < 0.05);
+
+    // Append trailing `finish` step (output_tokens=0) -> cold start must STILL preserve step 10's 6.5s TTFT!
+    let mut raw = fs::read_to_string(&tr).unwrap();
+    raw.push_str(&format!(
+        "{}\n{}\n",
+        json!({"step_index": 13, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": (now - Duration::seconds(2)).to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 0, "tool_calls": [{"name": "finish"}]}),
+        json!({"step_index": 14, "type": "GENERIC", "status": "DONE", "created_at": (now - Duration::seconds(1)).to_rfc3339()}),
+    ));
+    fs::write(&tr, raw).unwrap();
+    let cold_snap = UnifiedConversationScanner::new().refresh(&paths, now);
+    let cold_turn = cold_snap.turns.iter().find(|t| t.session_id == cid).expect("cold finish turn");
+    assert!(cold_turn.completed);
+    assert!(
+        (cold_turn.first_token_seconds.expect("cold TTFT across finish") - 6.5).abs() < 0.05,
+        "cold start on finish-ended turn must keep step 10 TTFT"
+    );
+
+    // 4) Round 2 P1-1 & P1-2: RUNNING->DONE replay after tool finished keeps generating (and finish keeps completed),
+    // and duplicate GENERIC:DONE replay while generating never overwrites phase_started_at!
+    let mut r2 = AgyFileState::new("r2-running-done".into());
+    let rt0 = now - Duration::seconds(50);
+    let rt_tool = rt0 + Duration::seconds(10);
+    let rt_dup = rt0 + Duration::seconds(40);
+    r2.process_line(
+        json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": (rt0 - Duration::seconds(1)).to_rfc3339(), "content": "r2"}).to_string().as_bytes(),
+        rt0,
+        now,
+        true,
+    );
+    r2.process_line(
+        json!({"step_index": 40, "type": "PLANNER_RESPONSE", "status": "RUNNING", "created_at": rt0.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 0, "tool_calls": [{"name": "read_file"}]}).to_string().as_bytes(),
+        rt0,
+        now,
+        true,
+    );
+    r2.process_line(
+        json!({"step_index": 41, "type": "GENERIC", "status": "DONE", "created_at": rt_tool.to_rfc3339()}).to_string().as_bytes(),
+        rt_tool,
+        now,
+        true,
+    );
+    assert_eq!(r2.phase, "generating");
+    r2.process_line(
+        json!({"step_index": 40, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": rt0.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 1000, "tool_calls": [{"name": "read_file"}]}).to_string().as_bytes(),
+        rt_tool + Duration::seconds(1),
+        now,
+        true,
+    );
+    assert_eq!(r2.phase, "generating", "RUNNING->DONE replay after tool finished must NOT flip back to tools");
+    let s40 = r2.samples.iter().find(|s| s.sample_key.as_deref() == Some("step-40")).expect("step-40 finalized");
+    assert!((s40.duration_secs() - 10.0).abs() < 0.2, "step-40 must retain tool timestamp (10s)");
+    // Duplicate GENERIC:DONE replay 30s later must NOT clobber phase_started_at!
+    let orig_phase_start = r2.to_live_session(now).expect("live").phase_started_at;
+    r2.process_line(
+        json!({"step_index": 41, "type": "GENERIC", "status": "DONE", "created_at": rt_tool.to_rfc3339()}).to_string().as_bytes(),
+        rt_dup,
+        now,
+        true,
+    );
+    assert_eq!(
+        r2.to_live_session(now).expect("live after dup").phase_started_at,
+        orig_phase_start,
+        "duplicate GENERIC:DONE replay while generating must not wipe in-flight phase_started_at"
+    );
+
+    // Same RUNNING->DONE pattern for terminal `finish` tool must stay "completed"!
+    let mut r2_fin = AgyFileState::new("r2-finish".into());
+    r2_fin.process_line(
+        json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": (rt0 - Duration::seconds(1)).to_rfc3339(), "content": "fin"}).to_string().as_bytes(),
+        rt0,
+        now,
+        true,
+    );
+    r2_fin.process_line(
+        json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "RUNNING", "created_at": rt0.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 0, "tool_calls": [{"name": "finish"}]}).to_string().as_bytes(),
+        rt0,
+        now,
+        true,
+    );
+    r2_fin.process_line(
+        json!({"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": rt_tool.to_rfc3339()}).to_string().as_bytes(),
+        rt_tool,
+        now,
+        true,
+    );
+    assert_eq!(r2_fin.phase, "completed");
+    r2_fin.process_line(
+        json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": rt0.to_rfc3339(), "model": "gemini-4-neon-xhigh", "output_tokens": 200, "tool_calls": [{"name": "finish"}]}).to_string().as_bytes(),
+        rt_tool + Duration::seconds(1),
+        now,
+        true,
+    );
+    assert_eq!(r2_fin.phase, "completed", "finish RUNNING->DONE replay must stay completed");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -1049,15 +1049,43 @@ fn in_flight_confidence(silence_secs: f64) -> f64 {
     }
 }
 
+/// Compute the weighted median of `(value, weight)` pairs with exact midpoint interpolation
+/// when cumulative weight lands exactly on `0.5 * total_weight`.
+fn weighted_median(mut pairs: Vec<(f64, f64)>) -> f64 {
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let total_w: f64 = pairs.iter().map(|(_, w)| *w).sum();
+    if !total_w.is_finite() || total_w <= 0.0 {
+        return pairs[pairs.len() / 2].0;
+    }
+    let half = 0.5 * total_w;
+    let mut cum = 0.0;
+    for i in 0..pairs.len() {
+        cum += pairs[i].1;
+        if cum > half + 1e-12 {
+            return pairs[i].0;
+        }
+        if (cum - half).abs() <= 1e-12 {
+            return if i + 1 < pairs.len() {
+                0.5 * (pairs[i].0 + pairs[i + 1].0)
+            } else {
+                pairs[i].0
+            };
+        }
+    }
+    pairs.last().map(|(v, _)| *v).unwrap_or(0.0)
+}
+
 /// Robust, recency-weighted reference speed (tok/s) for a generating session, using:
 /// - Exponential time-decay weights (`half_life = 180s`) so fresher calls adapt smoothly.
-/// - Winsorized outlier capping (`<= 3x median` when `>= 3` samples exist) so a single
-///   distorted fallback timestamp cannot hijack in-flight estimation up to `500 tok/s`.
-/// - Empirical Bayes shrinkage toward the same `(provider, model)` peer baseline when the
-///   session itself has `< 25s` of observed LLM duration, preferring:
+/// - Decayed-duration-weighted median Winsorization (`<= 3x weighted_median` when `>= 3` samples
+///   exist) so short TTFT-bound tool steps never crush legitimate long code-gen calls, while
+///   single distorted fallback spikes cannot hijack in-flight estimation up to `500 tok/s`.
+/// - Empirical Bayes shrinkage toward the same `(provider, model)` peer baseline (scaled by peer
+///   recency so stale peer calls never outweigh a fresh session call) when the session has `< 25s`
+///   of recent LLM duration, preferring:
 ///   1) Same session + same model (last 15 min, up to 8 samples; blended with peer prior if thin)
-///   2) Same session (any model, last 15 min, up to 8 samples)
-///   3) Same provider + same model across sessions (last 30 min, up to 16 samples)
+///   2) Same provider + same model across sessions (last 30 min, up to 16 samples)
+///   3) Same session (any model, last 15 min, up to 8 samples)
 ///   4) Same provider across sessions (last 30 min, up to 16 samples)
 fn estimate_reference_speed(
     provider_id: &str,
@@ -1069,10 +1097,10 @@ fn estimate_reference_speed(
     let model_norm = model.map(str::trim).filter(|m| !m.is_empty());
     let sess_cutoff = now - Duration::minutes(15);
 
-    // Returns `(weighted_output, weighted_duration)` in decayed seconds for the selected pool.
-    let pool_stats = |pred: &dyn Fn(&ResponseSample) -> bool, max_n: usize| -> Option<(f64, f64)> {
+    // Returns `(weighted_output, weighted_duration, max_decay)` in decayed seconds for the pool.
+    let pool_stats = |pred: &dyn Fn(&ResponseSample) -> bool, max_n: usize| -> Option<(f64, f64, f64)> {
         for strict in [true, false] {
-            let mut picked: Vec<(&ResponseSample, f64, f64)> = Vec::new();
+            let mut picked: Vec<(&ResponseSample, f64, f64, f64)> = Vec::new();
             for &s in samples_desc {
                 if !pred(s) {
                     continue;
@@ -1081,7 +1109,9 @@ fn estimate_reference_speed(
                 if strict && (s.output_tokens < PREFERRED_REF_MIN_TOKENS || dur < PREFERRED_REF_MIN_SECS) {
                     continue;
                 }
-                picked.push((s, dur, s.output_tokens as f64 / dur));
+                let age_secs = ((now - s.end).num_milliseconds() as f64 / 1000.0).max(0.0);
+                let decay = 0.5_f64.powf(age_secs / REF_DECAY_HALF_LIFE_SECS);
+                picked.push((s, dur, s.output_tokens as f64 / dur, decay));
                 if picked.len() >= max_n {
                     break;
                 }
@@ -1090,36 +1120,38 @@ fn estimate_reference_speed(
                 continue;
             }
             let winsor_cap = if picked.len() >= 3 {
-                let mut spds: Vec<f64> = picked.iter().map(|(_, _, spd)| *spd).collect();
-                spds.sort_by(f64::total_cmp);
-                let med = spds[spds.len() / 2];
-                (med * REF_OUTLIER_MEDIAN_MULTIPLIER).clamp(10.0, MAX_REFERENCE_SPEED_TOK_S)
+                let wmed = weighted_median(
+                    picked.iter().map(|(_, dur, spd, decay)| (*spd, *dur * *decay)).collect(),
+                );
+                (wmed * REF_OUTLIER_MEDIAN_MULTIPLIER).clamp(10.0, MAX_REFERENCE_SPEED_TOK_S)
             } else {
                 MAX_REFERENCE_SPEED_TOK_S
             };
             let mut out_sum = 0.0f64;
             let mut dur_sum = 0.0f64;
-            for (s, dur, _) in picked {
-                let age_secs = ((now - s.end).num_milliseconds() as f64 / 1000.0).max(0.0);
-                let decay = 0.5_f64.powf(age_secs / REF_DECAY_HALF_LIFE_SECS);
+            let mut max_decay = 0.0f64;
+            for (s, dur, _, decay) in picked {
                 let eff_out = (s.output_tokens as f64).min(winsor_cap * dur);
                 out_sum += eff_out * decay;
                 dur_sum += dur * decay;
+                if decay > max_decay {
+                    max_decay = decay;
+                }
             }
             if dur_sum > 0.0 && out_sum > 0.0 {
-                return Some((out_sum, dur_sum));
+                return Some((out_sum, dur_sum, max_decay));
             }
         }
         None
     };
 
-    let to_speed = |(out_sum, dur_sum): (f64, f64)| -> Option<f64> {
+    let to_speed = |(out_sum, dur_sum, _): (f64, f64, f64)| -> Option<f64> {
         let spd = (out_sum / dur_sum).clamp(0.0, MAX_REFERENCE_SPEED_TOK_S);
         (spd.is_finite() && spd > 0.0).then_some(spd)
     };
 
     if let Some(m) = model_norm {
-        if let Some((so, sd)) = pool_stats(
+        if let Some((so, sd, _)) = pool_stats(
             &|s| {
                 s.provider_id == provider_id
                     && s.session_id == session_id
@@ -1129,9 +1161,10 @@ fn estimate_reference_speed(
             8,
         ) {
             // Shrink thin/stale session estimates toward the same `(provider, model)` peer baseline
-            // so a single tiny tool-call step does not swing live estimation wildly.
+            // scaled by peer recency (`pd * peer_max_decay`) so stale peer calls never outweigh
+            // a fresh active-session call.
             if sd < REF_SESSION_PRIOR_SECS
-                && let Some((po, pd)) = pool_stats(
+                && let Some((po, pd, peer_max_decay)) = pool_stats(
                     &|s| {
                         s.provider_id == provider_id
                             && s.session_id != session_id
@@ -1141,22 +1174,16 @@ fn estimate_reference_speed(
                 )
             {
                 let prior_spd = (po / pd).clamp(0.0, MAX_REFERENCE_SPEED_TOK_S);
-                let prior_w = (REF_SESSION_PRIOR_SECS - sd).min(pd).max(0.0);
+                let eff_peer_dur = pd * peer_max_decay;
+                let prior_w = (REF_SESSION_PRIOR_SECS - sd).min(eff_peer_dur).max(0.0);
                 let blended = ((so + prior_spd * prior_w) / (sd + prior_w))
                     .clamp(0.0, MAX_REFERENCE_SPEED_TOK_S);
                 if blended.is_finite() && blended > 0.0 {
                     return Some(blended);
                 }
             }
-            return to_speed((so, sd));
+            return to_speed((so, sd, 1.0));
         }
-    }
-    if let Some(stats) =
-        pool_stats(&|s| s.provider_id == provider_id && s.session_id == session_id && s.end >= sess_cutoff, 8)
-    {
-        return to_speed(stats);
-    }
-    if let Some(m) = model_norm {
         if let Some(stats) = pool_stats(
             &|s| {
                 s.provider_id == provider_id && s.model.as_deref().is_some_and(|sm| sm.eq_ignore_ascii_case(m))
@@ -1165,6 +1192,11 @@ fn estimate_reference_speed(
         ) {
             return to_speed(stats);
         }
+    }
+    if let Some(stats) =
+        pool_stats(&|s| s.provider_id == provider_id && s.session_id == session_id && s.end >= sess_cutoff, 8)
+    {
+        return to_speed(stats);
     }
     pool_stats(&|s| s.provider_id == provider_id, 16).and_then(to_speed)
 }
@@ -1783,6 +1815,75 @@ mod tests {
             eb_rate.estimated_tok_s > 50.0 && eb_rate.estimated_tok_s < 85.0,
             "thin session should shrink smoothly toward 100 tok/s model prior (got {:.1})",
             eb_rate.estimated_tok_s
+        );
+    }
+
+    #[test]
+    fn weighted_median_preserves_long_codegen_calls_and_stale_peers_do_not_overpower_fresh_session() {
+        let now = Utc::now();
+        // P0-1a: 3 short tool calls (~12 tok/s, 3s each) + 2 long codegen calls (171 tok/s, 35s each).
+        // Duration-weighted median is 171 tok/s (NOT unweighted 14 tok/s!), so real codegen calls are never crushed!
+        let mix_samples = vec![
+            mk_sample(PROVIDER_AGY, "s1", "gemini-4-neon-xhigh", now - Duration::seconds(115), now - Duration::seconds(80), 6000),
+            mk_sample(PROVIDER_AGY, "s1", "gemini-4-neon-xhigh", now - Duration::seconds(78), now - Duration::seconds(43), 6000),
+            mk_sample(PROVIDER_AGY, "s1", "gemini-4-neon-xhigh", now - Duration::seconds(42), now - Duration::seconds(39), 36),
+            mk_sample(PROVIDER_AGY, "s1", "gemini-4-neon-xhigh", now - Duration::seconds(38), now - Duration::seconds(35), 36),
+            mk_sample(PROVIDER_AGY, "s1", "gemini-4-neon-xhigh", now - Duration::seconds(34), now - Duration::seconds(31), 42),
+        ];
+        let mix_live = vec![LiveSessionState {
+            provider_id: PROVIDER_AGY.into(),
+            session_id: "s1".into(),
+            turn_id: Some("t1".into()),
+            model: Some("gemini-4-neon-xhigh".into()),
+            phase: "generating".into(),
+            phase_started_at: Some(now - Duration::seconds(30)),
+            last_activity: now - Duration::seconds(1),
+        }];
+        let mix_rate = compute_live_rate(&mix_samples, &mix_live, now);
+        assert!(
+            mix_rate.estimated_tok_s > 130.0,
+            "duration-weighted median must not let short tool steps crush long codegen speed (got {:.1})",
+            mix_rate.estimated_tok_s
+        );
+
+        // P0-1b: exact midpoint interpolation on even-weight split [50, 55, 600, 800] -> 327.5 (not 600)
+        assert!((weighted_median(vec![(50.0, 10.0), (55.0, 10.0), (600.0, 10.0), (800.0, 10.0)]) - 327.5).abs() < 1e-6);
+
+        // P2-2: 16 stale 15-minute-old peer calls at 200 tok/s must NOT overpower a fresh 10s call at 40 tok/s!
+        let mut stale_peer_samples = Vec::new();
+        for i in 0..16 {
+            let end = now - Duration::seconds(900 + i * 2);
+            stale_peer_samples.push(mk_sample(
+                PROVIDER_AGY,
+                &format!("peer-{i}"),
+                "gemini-4-neon-xhigh",
+                end - Duration::seconds(60),
+                end,
+                12_000, // 200 tok/s
+            ));
+        }
+        stale_peer_samples.push(mk_sample(
+            PROVIDER_AGY,
+            "fresh-s",
+            "gemini-4-neon-xhigh",
+            now - Duration::seconds(45),
+            now - Duration::seconds(35),
+            400, // 40 tok/s, fresh
+        ));
+        let fresh_live = vec![LiveSessionState {
+            provider_id: PROVIDER_AGY.into(),
+            session_id: "fresh-s".into(),
+            turn_id: Some("t2".into()),
+            model: Some("gemini-4-neon-xhigh".into()),
+            phase: "generating".into(),
+            phase_started_at: Some(now - Duration::seconds(30)),
+            last_activity: now - Duration::seconds(1),
+        }];
+        let fresh_rate = compute_live_rate(&stale_peer_samples, &fresh_live, now);
+        assert!(
+            fresh_rate.estimated_tok_s < 65.0,
+            "15-minute-old peer calls must not outweigh a fresh 40 tok/s session call (got {:.1})",
+            fresh_rate.estimated_tok_s
         );
     }
 }
