@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "script": null,
+  "codeQuality": {
+    "enabled": true,
+    "mode": "block",
+    "maxFunctionLines": 120,
+    "maxComplexity": 20,
+    "duplicateWindowLines": 10
+  },
+  "hardcoding": {
+    "enabled": true,
+    "mode": "block"
+  },
+  "ruleHygiene": {
+    "enabled": true,
+    "forbidGlobs": [
+      "docs/rules/*.md"
+    ]
+  }
+}
