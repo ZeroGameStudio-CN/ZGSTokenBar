@@ -349,6 +349,13 @@ impl ProviderResetForecast {
         }
     }
 
+    /// Evaluate the provider forecast at `now` without waiting for the next network poll.
+    pub fn at(&self, now: DateTime<Utc>) -> Self {
+        let mut cloned = self.clone();
+        cloned.recompute_status(now);
+        cloned
+    }
+
     pub fn recompute_status(&mut self, now: DateTime<Utc>) {
         const FRESH_RESET_WINDOW_SECS: i64 = 2 * 3600;
         let mut all: Vec<ResetForecastEvent> = Vec::new();
@@ -366,6 +373,13 @@ impl ProviderResetForecast {
             }
         }
         for ev in &mut all {
+            if matches!(ev.signal.as_str(), "imminent" | "precursor")
+                && event_misclassified_as_pending(ev)
+            {
+                ev.signal = "completed".to_string();
+                ev.expected_at = None;
+                ev.deadline = false;
+            }
             if ev.signal == "rolling_out"
                 && ev
                     .announced_at
@@ -536,6 +550,68 @@ impl ResetForecastSnapshot {
             .filter(|p| p.dock_badge().is_some())
             .count()
     }
+
+    /// Return a time-aged view of this snapshot evaluated at `now`.
+    pub fn at(&self, now: DateTime<Utc>) -> Self {
+        let mut cloned = self.clone();
+        cloned.recompute_all(now);
+        cloned
+    }
+}
+
+/// Detect upstream events mistakenly tagged `imminent` / `precursor` even though the announcement
+/// clearly describes a reset that has already landed (and contains no promise of another upcoming
+/// reset). E.g. `"Happy GPT-6.3 Astra day. Reset landed."` with `expectedAt <= announcedAt`.
+fn event_misclassified_as_pending(ev: &ResetForecastEvent) -> bool {
+    let orig_low = ev.original_text.to_ascii_lowercase();
+    let zh_combined = format!("{} {}", ev.summary_zh, ev.translation_zh);
+
+    // Never reclassify mixed posts announcing a past completion AND a second/upcoming reset.
+    let has_future_promise = [
+        "tomorrow",
+        "another",
+        "again",
+        "second reset",
+        "will reset",
+        "landing ",
+        "lands by",
+        "lands before",
+        "ship a reset",
+        "in the next",
+        "next hour",
+        "every single day",
+    ]
+    .iter()
+    .any(|kw| orig_low.contains(kw))
+        || ["明天", "再次", "下次", "第二次", "即将发生", "即将重置", "计划重置"]
+            .iter()
+            .any(|kw| zh_combined.contains(kw));
+    if has_future_promise {
+        return false;
+    }
+
+    let expected_not_after_announced = ev
+        .expected_at
+        .zip(ev.announced_at)
+        .is_some_and(|(exp, ann)| exp <= ann);
+
+    let explicitly_landed = [
+        "reset landed",
+        "reset has landed",
+        "reset is done",
+        "reset complete",
+        "reset is complete",
+        "reset completed",
+        "have been reset",
+        "has been reset",
+    ]
+    .iter()
+    .any(|kw| orig_low.contains(kw))
+        || ["重置已生效", "重置已完成", "已完成重置"]
+            .iter()
+            .any(|kw| zh_combined.contains(kw));
+
+    expected_not_after_announced || explicitly_landed
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -763,9 +839,10 @@ fn detect_early_reset_in_series(
             let resets_advanced = curr
                 .resets_at
                 .is_some_and(|cr| cr > prev_resets + chrono::Duration::minutes(20));
-            let cleared = prev.used_percent >= 5.0
-                && (curr.used_percent <= 1.0
-                    || (drop >= 15.0 && curr.used_percent <= prev.used_percent * 0.5));
+            let cleared = (prev.used_percent >= 1.0 && curr.used_percent <= 0.1)
+                || (prev.used_percent >= 5.0
+                    && (curr.used_percent <= 1.0
+                        || (drop >= 15.0 && curr.used_percent <= prev.used_percent * 0.5)));
             let clear_without_shift = prev.used_percent >= 15.0 && curr.used_percent <= 1.0;
             (resets_advanced && cleared) || clear_without_shift
         };
@@ -2569,5 +2646,69 @@ mod tests {
         assert!(matched.providers["antigravity"].active_forecast.is_none());
         assert_eq!(matched.providers["antigravity"].status, "quiet");
         assert_eq!(matched.providers["antigravity"].dock_badge(), None);
+    }
+
+    #[test]
+    fn reclassifies_already_landed_mislabelled_imminent_without_breaking_mixed_posts() {
+        let now = ts("2026-12-12T04:30:00Z");
+        // Real upstream mislabel: `"Happy GPT-6.3 Astra day. Reset landed."` with expectedAt <= announcedAt.
+        let mut landed = ProviderResetForecast {
+            provider: "codex".into(),
+            product: "Codex".into(),
+            recent_events: vec![ResetForecastEvent {
+                event_id: "2131602423676641488".into(),
+                signal: "imminent".into(),
+                announced_at: Some(ts("2026-12-12T04:09:55Z")),
+                expected_at: Some(ts("2026-12-12T04:00:00Z")),
+                original_text: "Happy GPT-6.3 Astra day. Reset landed.".into(),
+                summary_zh: "Tibo 宣布 GPT-6.3 Astra 发布日当天重置已生效。".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        landed.recompute_status(now);
+        assert!(landed.active_forecast.is_none());
+        assert_eq!(landed.status, "completed");
+        assert_eq!(landed.dock_badge(), None);
+        // Aging past 2h via `.at(...)` clears to quiet without needing another network refresh.
+        let aged = landed.at(ts("2026-12-12T07:00:00Z"));
+        assert_eq!(aged.status, "quiet");
+        assert!(aged.display_event().is_none());
+
+        // Mixed announcement ("done now. Tomorrow there is another one") MUST stay imminent!
+        let mut mixed = ProviderResetForecast {
+            provider: "codex".into(),
+            product: "Codex".into(),
+            recent_events: vec![ResetForecastEvent {
+                event_id: "2136995950824673692".into(),
+                signal: "imminent".into(),
+                announced_at: Some(ts("2026-12-27T01:21:52Z")),
+                expected_at: Some(ts("2026-12-28T00:00:00Z")),
+                original_text: "Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST.".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        mixed.recompute_status(ts("2026-12-27T05:00:00Z"));
+        assert_eq!(mixed.status, "imminent");
+        assert!(mixed.active_forecast.is_some());
+        assert_eq!(mixed.dock_badge(), Some("imminent"));
+
+        // Light Codex usage (3% -> 0% with reset deadline jumping ahead 5 days) also reconciles.
+        let mut light_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
+        let mut light_hist = QuotaRateHistory::default();
+        light_hist.series.insert(
+            "codex.light1\07d".into(),
+            vec![
+                sample("2026-12-30T01:42:00Z", 3.0, Some("2027-01-05T02:00:00Z")),
+                sample("2026-12-30T01:47:00Z", 0.0, Some("2027-01-06T01:47:00Z")),
+            ],
+        );
+        assert!(reconcile_with_quota_history(
+            &mut light_snap,
+            &light_hist,
+            ts("2026-12-30T05:35:00Z")
+        ));
+        assert_eq!(light_snap.providers["codex"].status, "quiet");
     }
 }

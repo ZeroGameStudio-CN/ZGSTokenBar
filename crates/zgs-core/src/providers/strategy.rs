@@ -409,6 +409,32 @@ pub fn weekly_release_for(
         .max()
 }
 
+/// Return a window's cached `PaceInfo` only while it has not aged past its reset boundary.
+/// Clears stale `exhausted` / `warning` after `w.resets_at <= now`, and clears stale
+/// `weekly_blocked` once no matching exhausted weekly sibling remains unexpired.
+pub fn active_pace<'a>(
+    w: &'a QuotaWindow,
+    sibling_windows: &[QuotaWindow],
+    now: DateTime<Utc>,
+) -> Option<&'a PaceInfo> {
+    let pace = w.pace.as_ref()?;
+    if pace.status == "weekly_blocked" {
+        let still_blocked = sibling_windows.iter().any(|sw| {
+            sw.label != w.label
+                && !sw.unlimited
+                && is_weekly_window(sw)
+                && same_weekly_group(&w.label, &sw.label)
+                && sw.used_percent.is_some_and(|u| u >= 99.5)
+                && sw.resets_at.is_none_or(|r| r > now)
+        });
+        return still_blocked.then_some(pace);
+    }
+    if w.resets_at.is_some_and(|r| r <= now) {
+        return None;
+    }
+    Some(pace)
+}
+
 fn format_depletion_labels(secs_to_empty: f64) -> (String, String, f64) {
     let hrs = secs_to_empty / 3600.0;
     let (zh, en) = if hrs < 1.0 {
@@ -1027,6 +1053,18 @@ pub fn recommend_codex_accounts(cards: &[QuotaCard], now: DateTime<Utc>) -> Vec<
             .subscription_active_until
             .is_some_and(|exp| exp <= now);
 
+        let depleted_all_past_reset = min_rem.is_some_and(|m| m <= 1.0) && {
+            let depleted_wins: Vec<&QuotaWindow> = [w5, w7]
+                .into_iter()
+                .flatten()
+                .filter(|w| w.remaining_percent().is_some_and(|r| r <= 1.0))
+                .collect();
+            !depleted_wins.is_empty()
+                && depleted_wins
+                    .iter()
+                    .all(|w| w.resets_at.is_some_and(|r| r <= now))
+        };
+
         let (state, reason_zh, reason_en) = if sub_expired {
             (
                 "expired",
@@ -1038,6 +1076,12 @@ pub fn recommend_codex_accounts(cards: &[QuotaCard], now: DateTime<Utc>) -> Vec<
                 "refresh",
                 format!("额度待刷新（{}）", card.error.as_deref().unwrap_or("错误")),
                 format!("Needs refresh ({})", card.error.as_deref().unwrap_or("error")),
+            )
+        } else if depleted_all_past_reset {
+            (
+                "refresh",
+                "重置时间已到 · 等待刷新额度".into(),
+                "Reset time reached · awaiting refresh".into(),
             )
         } else if min_rem.is_some_and(|m| m <= 1.0) {
             let wait_txt = reset_deadline
@@ -1059,10 +1103,15 @@ pub fn recommend_codex_accounts(cards: &[QuotaCard], now: DateTime<Utc>) -> Vec<
             let mut parts_en = Vec::new();
             if let Some(rc) = &card.reset_cards {
                 if rc.available_count > 0 {
-                    if let Some(exp) = rc.next_expiry.filter(|&e| e > now) {
-                        let d = fmt_dur_short(exp - now);
-                        parts_zh.push(format!("{} 张重置卡 {d} 后到期", rc.available_count));
-                        parts_en.push(format!("{} reset card(s) expire in {d}", rc.available_count));
+                    if let Some(exp) = rc.next_expiry {
+                        if exp > now {
+                            let d = fmt_dur_short(exp - now);
+                            parts_zh.push(format!("{} 张重置卡 {d} 后到期", rc.available_count));
+                            parts_en.push(format!("{} reset card(s) expire in {d}", rc.available_count));
+                        } else {
+                            parts_zh.push(format!("{} 张重置卡已过到期时间 · 待刷新", rc.available_count));
+                            parts_en.push(format!("{} reset card(s) expired · refresh", rc.available_count));
+                        }
                     } else {
                         parts_zh.push(format!("可用 {} 张重置卡", rc.available_count));
                         parts_en.push(format!("{} reset card(s) available", rc.available_count));
@@ -1123,11 +1172,14 @@ pub fn recommend_codex_accounts(cards: &[QuotaCard], now: DateTime<Utc>) -> Vec<
                     .cmp(&b.next_deadline.unwrap_or(DateTime::<Utc>::MAX_UTC))
             })
             .then_with(|| {
-                b.reset_cards
-                    .as_ref()
-                    .map(|r| r.available_count)
-                    .unwrap_or(0)
-                    .cmp(&a.reset_cards.as_ref().map(|r| r.available_count).unwrap_or(0))
+                let active_cards = |r: &CodexAccountAdvice| {
+                    r.reset_cards
+                        .as_ref()
+                        .filter(|rc| rc.next_expiry.is_none_or(|e| e > now))
+                        .map(|rc| rc.available_count)
+                        .unwrap_or(0)
+                };
+                active_cards(b).cmp(&active_cards(a))
             })
             .then_with(|| {
                 b.rem_7d
@@ -1920,5 +1972,66 @@ mod tests {
             samples.windows(2).any(|w| w[0].used_percent >= 60.0 && w[1].used_percent <= 1.0),
             "compaction dropped same-deadline reset edge: {samples:?}"
         );
+    }
+
+    #[test]
+    fn active_pace_and_codex_advice_clear_stale_post_reset_warnings() {
+        let now = Utc::now();
+        let expired_7d = QuotaWindow {
+            label: "Gemini · 7d".into(),
+            used_percent: Some(100.0),
+            resets_at: Some(now - Duration::minutes(5)),
+            duration_seconds: 604_800,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: Some("已耗尽 · 等待重置".into()),
+            pace: Some(PaceInfo {
+                status: "exhausted".into(),
+                projected_remaining_percent: Some(0.0),
+                hours_to_empty: Some(0.0),
+                label_zh: "已耗尽 · 等待重置".into(),
+                label_en: "Depleted · Waiting for reset".into(),
+            }),
+            token_estimate: None,
+        };
+        let blocked_5h = QuotaWindow {
+            label: "Gemini · 5h".into(),
+            used_percent: Some(10.0),
+            resets_at: Some(now + Duration::hours(3)),
+            duration_seconds: 18_000,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: Some("周限额已耗尽 · 短窗受阻".into()),
+            pace: Some(PaceInfo {
+                status: "weekly_blocked".into(),
+                projected_remaining_percent: Some(0.0),
+                hours_to_empty: Some(0.0),
+                label_zh: "周限额已耗尽 · 短窗受阻".into(),
+                label_en: "Weekly limit full · 5h blocked".into(),
+            }),
+            token_estimate: None,
+        };
+        let siblings = vec![expired_7d.clone(), blocked_5h.clone()];
+        assert!(active_pace(&expired_7d, &siblings, now).is_none());
+        assert!(active_pace(&blocked_5h, &siblings, now).is_none());
+
+        // Codex card depleted before reset boundary now past `resets_at` switches from `waiting` to `refresh`.
+        let mut past_due = mk_codex_card("past", 0.0, 100.0, now - Duration::minutes(3), now - Duration::minutes(10));
+        past_due.windows[0].resets_at = Some(now + Duration::hours(2));
+        let mut expired_cards = mk_codex_card("expcards", 10.0, 20.0, now + Duration::days(3), now);
+        expired_cards.reset_cards = Some(CodexResetCards {
+            available_count: 2,
+            applicable_count: Some(2),
+            next_expiry: Some(now - Duration::hours(1)),
+        });
+        let advice = recommend_codex_accounts(&[past_due, expired_cards], now);
+        let past_row = advice.iter().find(|r| r.key == "past").unwrap();
+        assert_eq!(past_row.state, "refresh");
+        assert!(past_row.reason_zh.contains("重置时间已到"));
+        assert!(!past_row.reason_zh.contains("约 — 后重置"));
+        let card_row = advice.iter().find(|r| r.key == "expcards").unwrap();
+        assert_eq!(card_row.state, "ready");
+        assert!(card_row.reason_zh.contains("待刷新"));
+        assert!(!card_row.reason_zh.contains("可用 2 张重置卡"));
     }
 }

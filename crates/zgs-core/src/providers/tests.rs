@@ -1060,3 +1060,85 @@ fn parse_agy_cli_json_and_grok_token_endpoint_guards_reject_malformed_inputs() {
     assert!(!is_allowed_grok_token_endpoint("https://notx.ai/oauth2/token"));
     assert!(!is_allowed_grok_token_endpoint("https://user:pass@auth.x.ai/oauth2/token"));
 }
+
+#[tokio::test]
+async fn antigravity_cooldown_cache_bypasses_once_consumed_window_passes_reset() {
+    let now = Utc::now();
+    let email = "reset-due@example.com";
+    let id = crate::paths::provider_account_selector("antigravity", email);
+    let vault_acc = accounts::ImportedProviderAccount {
+        provider: "antigravity".into(),
+        account_id: id.clone(),
+        label: mask_email(email),
+        email: Some(email.into()),
+        login: None,
+        plan: Some("g1-ultra-tier".into()),
+        access_token: "ya29.test".into(),
+        refresh_token: "1//test".into(),
+        token_type: Some("Bearer".into()),
+        expires_at: Some(now + ChronoDuration::hours(1)),
+        oauth_client_key: Some("antigravity_unified".into()),
+        token_endpoint: None,
+        client_id: None,
+        subscription_active_until: None,
+        import_source: "cockpit".into(),
+        imported_at: Some(now),
+        verified_at: None,
+        updated_at: Some(now),
+    };
+    let mut cached = QuotaCard::new_base(id.clone(), "antigravity", "r***e@example.com", "#739df5", "agy-vault");
+    cached.identity_hash = vault_acc.identity_hash();
+    cached.captured_at = Some(now - ChronoDuration::minutes(2));
+    cached.windows = vec![QuotaWindow {
+        label: "Claude and GPT models · 7d".into(),
+        used_percent: Some(100.0),
+        resets_at: Some(now - ChronoDuration::seconds(30)),
+        duration_seconds: 604_800,
+        unlimited: false,
+        previous_reset: None,
+        pace_hint: Some("已耗尽 · 等待重置".into()),
+        pace: None,
+        token_estimate: None,
+    }];
+    let mut prev_cards = HashMap::new();
+    prev_cards.insert(id.clone(), cached);
+
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fetches_c = fetches.clone();
+    let (cards, _) = fetch_antigravity_accounts_with(
+        &[vault_acc],
+        &prev_cards,
+        &HashSet::new(),
+        None,
+        Some(now),
+        false,
+        false,
+        now,
+        || async { None },
+        move |acc| {
+            let f = fetches_c.clone();
+            async move {
+                f.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut fresh = QuotaCard::new_base(acc.account_id.clone(), "antigravity", acc.masked_label(), "#739df5", "agy-vault");
+                fresh.identity_hash = acc.identity_hash();
+                fresh.captured_at = Some(now);
+                fresh.windows = vec![QuotaWindow {
+                    label: "Claude and GPT models · 7d".into(),
+                    used_percent: Some(0.0),
+                    resets_at: Some(now + ChronoDuration::days(7)),
+                    duration_seconds: 604_800,
+                    unlimited: false,
+                    previous_reset: None,
+                    pace_hint: None,
+                    pace: None,
+                    token_estimate: None,
+                }];
+                fresh
+            }
+        },
+    )
+    .await;
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1, "expired reset window must bypass 15m cooldown cache");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].windows[0].used_percent, Some(0.0));
+}

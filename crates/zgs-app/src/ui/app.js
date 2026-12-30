@@ -159,8 +159,12 @@
     if (resets && Number.isFinite(resets.availableCount)) {
       const parts = [t(`重置卡 ${resets.availableCount} 张`, `Reset cards ${resets.availableCount}`)];
       if (resets.applicableCount != null) parts.push(t(`主额度可用 ${resets.applicableCount} 张`, `Applicable ${resets.applicableCount}`));
-      if (resets.availableCount > 0 && resets.nextExpiry) parts.push(`${t('到期', 'Exp.')} ${date(resets.nextExpiry)}`);
-      add(parts.join(' · '), resets.availableCount > 0 ? 'gen' : '');
+      const expMs = resets.nextExpiry ? Date.parse(resets.nextExpiry) : NaN;
+      const cardExpired = resets.availableCount > 0 && Number.isFinite(expMs) && expMs <= Date.now();
+      if (resets.availableCount > 0 && resets.nextExpiry) {
+        parts.push(cardExpired ? t('待刷新', 'Refresh') : `${t('到期', 'Exp.')} ${date(resets.nextExpiry)}`);
+      }
+      add(parts.join(' · '), resets.availableCount > 0 && !cardExpired ? 'gen' : '');
     }
     return badges;
   }
@@ -1603,21 +1607,34 @@
               ${allWindows.map(w => {
                 const rem = w.unlimited ? 100 : (w.usedPercent != null ? Math.max(0, Math.min(100, 100 - w.usedPercent)) : null);
                 const healthyCol = PROV_COLORS[c.provider] || c.accent || DEFAULT_ACCENT;
-                const col = w.pace?.status === 'weekly_blocked' ? '#ec6b7e' : (rem == null ? '#64748b' : rem <= 15 ? '#ec6b7e' : rem <= 30 ? '#e6b566' : healthyCol);
                 const sample = cm.windowSamples?.[w.label];
-                const paceObj = w.pace;
-                const paceTxt = paceObj ? (zh() ? paceObj.labelZh : paceObj.labelEn) : (w.paceHint || '');
-                const paceCls = paceObj ? ((paceObj.status === 'exhausted' || paceObj.status === 'weekly_blocked') ? 'danger' : paceObj.status === 'warning' ? 'amber' : 'muted') : 'muted';
-                const weeklyReset = allWindows
+                const resetMs = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+                const resetPassed = Number.isFinite(resetMs) && resetMs <= Date.now();
+                const blockingWeekly = allWindows
                   .filter(sw => sw.label !== w.label && !sw.unlimited
                     && (sw.durationSeconds >= 432000 || /7d|1w/i.test(sw.label || ''))
                     && sameWeeklyGroup(w.label, sw.label)
-                    && sw.usedPercent >= 99.5 && Date.parse(sw.resetsAt) > Date.now())
-                  .map(sw => sw.resetsAt).sort().at(-1);
+                    && sw.usedPercent >= 99.5
+                    && (!sw.resetsAt || Date.parse(sw.resetsAt) > Date.now()));
+                const weeklyReset = blockingWeekly.map(sw => sw.resetsAt).filter(Boolean).sort().at(-1);
+                const isWeeklyBlocked = w.pace?.status === 'weekly_blocked' && blockingWeekly.length > 0;
+                const rawPace = w.pace;
+                const paceObj = rawPace
+                  ? (rawPace.status === 'weekly_blocked'
+                    ? (isWeeklyBlocked ? rawPace : null)
+                    : (resetPassed ? null : rawPace))
+                  : null;
+                const col = isWeeklyBlocked ? '#ec6b7e' : (rem == null ? '#64748b' : rem <= 15 ? '#ec6b7e' : rem <= 30 ? '#e6b566' : healthyCol);
+                const paceTxt = paceObj
+                  ? (zh() ? paceObj.labelZh : paceObj.labelEn)
+                  : (resetPassed && w.usedPercent >= 1
+                    ? t('重置时间已到 · 待刷新', 'Reset reached · Refreshing')
+                    : (!resetPassed && !rawPace ? (w.paceHint || '') : ''));
+                const paceCls = paceObj ? ((paceObj.status === 'exhausted' || paceObj.status === 'weekly_blocked') ? 'danger' : paceObj.status === 'warning' ? 'amber' : 'muted') : 'muted';
                 return `<div class="q-win">
                   <div class="card-head text-body tnum">
                     <span class="trunc">${esc(w.label)}</span>
-                    <span class="shrink-0"><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${w.pace?.status === 'weekly_blocked' ? t('解除周限 ', 'Unblocks ') + fmtReset(weeklyReset) : fmtReset(w.resetsAt)}</span></span>
+                    <span class="shrink-0"><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${isWeeklyBlocked && weeklyReset ? t('解除周限 ', 'Unblocks ') + fmtReset(weeklyReset) : fmtReset(w.resetsAt)}</span></span>
                   </div>
                   <div class="prog-track"><div class="prog-fill" style="width:${rem ?? 0}%;background:${esc(col)}"></div></div>
                   ${renderQuotaEstimateLine(c.provider, w, sample)}

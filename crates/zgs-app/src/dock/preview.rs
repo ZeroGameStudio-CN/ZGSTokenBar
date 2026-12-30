@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::hash::{Hash, Hasher};
 use zgs_core::providers::{
     QuotaCard, QuotaWindow,
-    strategy::{CodexAccountAdvice, PaceInfo, weekly_release_for},
+    strategy::{CodexAccountAdvice, PaceInfo, active_pace, weekly_release_for},
 };
 use zgs_core::rate::{ActiveModelCount, ProviderRateShare, provider_display_name, round_1dp};
 use zgs_core::scanner::ConversationTurn;
@@ -1235,7 +1235,9 @@ impl PreviewCard {
         let now = Utc::now();
         let tint = accent(&card.provider);
         let expired = card.subscription_active_until.is_some_and(|end| end <= now);
-        let blocked = primary.and_then(|w| w.pace.as_ref()).is_some_and(|p| p.status == "weekly_blocked");
+        let blocked = primary
+            .and_then(|w| active_pace(w, &card.windows, now))
+            .is_some_and(|p| p.status == "weekly_blocked");
         let (state, ink) = if expired {
             (if zh { "已到期" } else { "Expired" }, ROSE)
         } else if card.error.is_some() {
@@ -1399,7 +1401,8 @@ impl PreviewCard {
         };
         c.text(if amount.len() <= 7 { Hero } else { Number }, color, 33, 208, 154, amount);
         if let Some(window) = shown {
-            let limited = window.pace.as_ref().is_some_and(|p| p.status == "weekly_blocked");
+            let limited = active_pace(window, &card.windows, now)
+                .is_some_and(|p| p.status == "weekly_blocked");
             let release = if limited {
                 weekly_release_for(&card.windows, Some(window), now)
             } else {
@@ -1602,7 +1605,7 @@ impl PreviewCard {
             }
         }
         if fields.len() < 4 {
-            if let Some(pace) = shown.and_then(|w| w.pace.as_ref()) {
+            if let Some(pace) = shown.and_then(|w| active_pace(w, &card.windows, now)) {
                 let (summary, pace_col) = compact_pace_summary(pace, zh);
                 fields.push((if zh { "消耗预计" } else { "Pace" }, summary, pace_col));
             }
@@ -1698,7 +1701,7 @@ impl PreviewCard {
                     }
                     parts.join("   ·   ")
                 } else if matches!(*label, "消耗预计" | "Pace") {
-                    if let Some((w, p)) = shown.and_then(|w| w.pace.as_ref().map(|p| (w, p))) {
+                    if let Some((w, p)) = shown.and_then(|w| active_pace(w, &card.windows, now).map(|p| (w, p))) {
                         format!("{}  ·  {}", w.label, if zh { &p.label_zh } else { &p.label_en })
                     } else {
                         format!("{label}   {value}")
@@ -1767,9 +1770,7 @@ impl PreviewCard {
                         )
                     })
                     .unwrap_or_default();
-                let pace_detail = w
-                    .pace
-                    .as_ref()
+                let pace_detail = active_pace(w, &card.windows, now)
                     .map(|p| format!("  ·  {}", if zh { &p.label_zh } else { &p.label_en }))
                     .unwrap_or_default();
                 let est_detail = resolved
@@ -1821,13 +1822,16 @@ impl PreviewCard {
                 };
                 c.text(Small, DIM, 320, reset_y, 295, status_line);
             }
-            let pace = w.pace.as_ref();
+            let pace = active_pace(w, &card.windows, now);
+            let reset_passed = w.resets_at.is_some_and(|r| r <= now);
             let msg = pace
                 .map(|p| if zh { &p.label_zh } else { &p.label_en })
-                .or(w.pace_hint.as_ref())
+                .or_else(|| (!reset_passed && w.pace.is_none()).then_some(w.pace_hint.as_ref()).flatten())
                 .cloned()
                 .unwrap_or_else(|| {
-                    if idle_unstarted {
+                    if reset_passed && w.used_percent.is_some_and(|u| u >= 1.0) {
+                        if zh { "重置时间已到 · 待刷新".into() } else { "Reset reached · Refreshing".into() }
+                    } else if idle_unstarted {
                         if zh { "已用 0% · 满额待用".into() } else { "Used 0% · Ready".into() }
                     } else {
                         format!("{} {}", if zh { "已用" } else { "Used" }, percent(w.used_percent))

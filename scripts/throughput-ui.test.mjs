@@ -78,6 +78,12 @@ test('subscription badges retain reported zeroes, expiry and billing semantics',
   assert.match(badges, /订阅已到期 2020/);
   assert.match(badges, /计费周期 2027/);
   assert.match(badges, /重置卡 0 张/);
+  const expCardBadges = page.window.badges({
+    provider: 'codex',
+    resetCards: { availableCount: 1, applicableCount: 1, nextExpiry: '2020-03-15T01:00:00Z' },
+  }).join(' ');
+  assert.match(expCardBadges, /重置卡 1 张.*待刷新/);
+  assert.doesNotMatch(expCardBadges, /badge gen/);
   assert.equal(page.window.badges({ provider: 'codex' }).length, 0);
   assert.match(page.window.badges({ benefits: { creditsUnlimited: true } }).join(' '), /不限/);
   const todayLocal = '2026-12-27';
@@ -389,6 +395,16 @@ test('quota panel scopes weekly_blocked reset time per model group and displays 
   // Gemini · 5h weekly_blocked must show Gemini · 7d's ~24h reset, NOT Claude/GPT · 7d's ~72h reset!
   assert.match(html, /解除周限 (23h|24h|1d)/);
   assert.doesNotMatch(html, /解除周限 3d/);
+
+  // Once Gemini · 7d passes its reset timestamp, stale exhausted & weekly_blocked warnings must clear cleanly.
+  const pastReset = new Date(Date.now() - 5 * 60_000).toISOString();
+  S.parts.quota.quota.cards[0].windows[0].resetsAt = pastReset;
+  patchQuota();
+  const postHtml = elements.get('q-grid').innerHTML;
+  assert.match(postHtml, /重置时间已到 · 待刷新/);
+  assert.doesNotMatch(postHtml, /已耗尽 · 等待重置/);
+  assert.doesNotMatch(postHtml, /周限额已耗尽 · 短窗受阻/);
+  assert.doesNotMatch(postHtml, /解除周限 —/);
 });
 
 test('usage activity hover shows formatted daily total and per-provider breakdown and survives re-hover', () => {

@@ -141,6 +141,15 @@ where
         if prev.error.is_some() || prev.windows.is_empty() {
             return None;
         }
+        // Never serve cached usage past a consumed window's reset boundary: force an immediate
+        // live refresh once `resets_at <= now` so cleared quotas do not linger as exhausted.
+        if prev.windows.iter().any(|w| {
+            !w.unlimited
+                && w.used_percent.is_some_and(|u| u >= 1.0)
+                && w.resets_at.is_some_and(|r| r <= now)
+        }) {
+            return None;
+        }
         if let (Some(exp_h), Some(prev_h)) = (
             expected_hash.and_then(crate::paths::normalize_identity_hash),
             prev.identity_hash

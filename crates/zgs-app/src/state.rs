@@ -20,7 +20,7 @@ use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::CodexAccountRow;
 use zgs_core::providers::strategy::{
     CodexAccountAdvice, QuotaAlertEvent, QuotaMilestoneTracker, QuotaSnapshotStabilizer,
-    recommend_codex_accounts,
+    active_pace, recommend_codex_accounts,
 };
 use zgs_core::providers::{QuotaEngine, QuotaSnapshot, dock_account_counts};
 use zgs_core::rate::LiveOutputRate;
@@ -797,11 +797,10 @@ impl SharedAppState {
                 Some(((secs_left as f64) / (w.duration_seconds as f64) * 100.0).clamp(0.0, 100.0))
             });
             let pace_warning = primary_w
-                .and_then(|w| w.pace.as_ref())
+                .and_then(|w| active_pace(w, &card.windows, now))
                 .is_some_and(|p| p.status != "safe");
             let weekly_blocked = card.windows_for_group(&self.settings.antigravity_primary_group).iter().any(|w| {
-                w.pace
-                    .as_ref()
+                active_pace(w, &card.windows, now)
                     .is_some_and(|p| p.status == "weekly_blocked")
             });
             let in_use = self.activity.is_card_in_use(card);
@@ -811,6 +810,7 @@ impl SharedAppState {
                 let forecast_badge = if self.settings.is_reset_forecast_enabled() {
                     self.reset_forecast
                         .provider(&card.provider)
+                        .map(|p| p.at(now))
                         .and_then(|p| p.dock_badge())
                 } else {
                     None
@@ -999,6 +999,9 @@ impl SharedAppState {
                     provider_usd_per_token.insert(prov.to_string(), rate);
                 }
             }
+            let now = Utc::now();
+            let rf_now = self.reset_forecast.at(now);
+            let live_advice = recommend_codex_accounts(&self.quota.cards, now);
             let today_local = Local::now().format("%Y-%m-%d").to_string();
             parts.insert(
                 "quota".into(),
@@ -1006,9 +1009,9 @@ impl SharedAppState {
                     "rev": self.revs.quota.saturating_add(self.revs.settings),
                     "value": {
                         "quota": self.quota,
-                        "resetForecast": self.reset_forecast,
+                        "resetForecast": rf_now,
                         "cardMeta": card_meta,
-                        "codexAdvice": self.codex_advice,
+                        "codexAdvice": live_advice,
                         "focusCardKey": self.focus_card_key,
                         "providerUsdPerToken": provider_usd_per_token,
                         "todayLocalDate": today_local,
@@ -1151,13 +1154,15 @@ impl SharedAppState {
                 {
                     return None;
                 }
+                let now = Utc::now();
                 let mode = self.settings.ring_window_mode_for(&card.provider);
                 let primary = card.select_primary_and_secondary(mode, &self.settings.antigravity_primary_group).0;
-                let advice = self.codex_advice.iter().find(|a| a.key == *key);
+                let live_advice = recommend_codex_accounts(&self.quota.cards, now);
+                let advice = live_advice.iter().find(|a| a.key == *key);
                 let forecast = self
                     .settings
                     .is_reset_forecast_enabled()
-                    .then(|| self.reset_forecast.provider(&card.provider))
+                    .then(|| self.reset_forecast.provider(&card.provider).map(|p| p.at(now)))
                     .flatten();
                 PreviewCard::quota_with_forecast(
                     card,
@@ -1166,7 +1171,7 @@ impl SharedAppState {
                     &self.tokens,
                     advice,
                     self.samples.get(key),
-                    forecast,
+                    forecast.as_ref(),
                     ui,
                     zh,
                 )
@@ -1370,9 +1375,9 @@ impl SharedAppState {
                     "hasCreditsInfo": c.credits_balance.is_some() || c.benefits.credits_unlimited || c.benefits.has_credits.is_some(),
                     "hasResetCardsInfo": c.reset_cards.is_some(),
                     "hasResetForecast": self.settings.is_reset_forecast_enabled()
-                        && self.reset_forecast.provider(&c.provider).and_then(|p| p.display_event()).is_some(),
+                        && self.reset_forecast.provider(&c.provider).map(|p| p.at(Utc::now())).is_some_and(|p| p.display_event().is_some()),
                     "resetForecastStatus": self.settings.is_reset_forecast_enabled()
-                        .then(|| self.reset_forecast.provider(&c.provider).map(|p| p.status.as_str()))
+                        .then(|| self.reset_forecast.provider(&c.provider).map(|p| p.at(Utc::now()).status))
                         .flatten(),
                 })
             })
@@ -1487,6 +1492,7 @@ impl SharedAppState {
         if (now - self.live_rate.captured_at).num_seconds() > 30 {
             health.push("usage_stale");
         }
+        let rf_now = self.reset_forecast.at(now);
         let diagnostics = json!({
             "lastHealthCheckAt":now,"healthIssues":health,"quotaFailures":quota_failures,
             "taskbarFitRingCap":self.adaptive_ring_cap,
@@ -1503,9 +1509,9 @@ impl SharedAppState {
             "routerHistoryOffset":self.router_history_offset,"routerHistoryIncomplete":self.router_history_meta.incomplete,
             "routerAvailable":self.router.available,"routerStale":self.router.stale,"codexImportVisible":self.import_preview.open,
             "resetForecastEnabled":self.settings.is_reset_forecast_enabled(),
-            "resetForecastSource":self.reset_forecast.source_kind,
-            "resetForecastStale":self.reset_forecast.stale,
-            "resetForecastActiveCount":self.reset_forecast.active_count(),
+            "resetForecastSource":rf_now.source_kind,
+            "resetForecastStale":rf_now.stale,
+            "resetForecastActiveCount":rf_now.active_count(),
             "pendingConversationCount":self.turns.iter().filter(|t| !t.completed && !t.interrupted && !t.stale).count()
         });
         WindowInspection {
