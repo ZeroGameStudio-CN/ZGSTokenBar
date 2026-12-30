@@ -1142,3 +1142,81 @@ async fn antigravity_cooldown_cache_bypasses_once_consumed_window_passes_reset()
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0].windows[0].used_percent, Some(0.0));
 }
+
+#[test]
+fn parse_codex_subscription_handles_active_inactive_and_manual_precedence() {
+    let active_body = serde_json::json!({
+        "plan_type": "pro",
+        "is_active": true,
+        "active_start": "2026-12-12T05:05:05Z",
+        "active_until": "2027-01-12T05:05:05Z",
+        "billing_period": "monthly",
+        "will_renew": false,
+        "entitlement": {
+            "has_active_subscription": true,
+            "expires_at": "2027-01-12T11:05:05+00:00",
+            "renews_at": "2027-01-12T05:05:05+00:00"
+        }
+    });
+    assert_eq!(
+        codex::parse_codex_subscription(&active_body),
+        codex::CodexSubscriptionFetch::Active(codex::CodexSubscriptionInfo {
+            active_until: parse_ts(active_body.get("active_until")),
+            will_renew: Some(false),
+            billing_period: Some("monthly".into()),
+        })
+    );
+
+    // Free account that previously had Pro still returns plan_type="pro" with is_active=false.
+    let inactive_body = serde_json::json!({
+        "plan_type": "pro",
+        "is_active": false,
+        "active_start": null,
+        "active_until": null,
+        "billing_period": "monthly",
+        "will_renew": false,
+        "entitlement": { "has_active_subscription": false }
+    });
+    assert_eq!(
+        codex::parse_codex_subscription(&inactive_body),
+        codex::CodexSubscriptionFetch::Inactive
+    );
+
+    // Provider live date always wins over manual override.
+    let now = DateTime::parse_from_rfc3339("2026-12-30T12:00:00Z").unwrap().with_timezone(&Utc);
+    let provider_until = DateTime::parse_from_rfc3339("2027-01-12T05:05:05Z").unwrap().with_timezone(&Utc);
+    let mut settings = crate::settings::AppSettings::default();
+    settings
+        .set_manual_subscription("antigravity:id:1122334455667788", &[], "2026-12-15", "monthly", None)
+        .unwrap();
+    settings
+        .set_manual_subscription("codex:id:9988776655443322", &[], "2028-01-01", "none", None)
+        .unwrap();
+
+    let mut codex_card = QuotaCard::new_base("codex.1", "codex", "Codex", "#45bfa3", "local");
+    codex_card.identity_hash = Some("9988776655443322".into());
+    codex_card.subscription_active_until = Some(provider_until);
+    let projected_codex = codex_card.with_manual_subscription(&settings, now);
+    assert_eq!(projected_codex.subscription_active_until, Some(provider_until));
+    assert_eq!(projected_codex.benefits.subscription_source.as_deref(), Some("provider"));
+
+    // AGY card without provider date inherits manual override with monthly rollover.
+    let mut agy_ultra = QuotaCard::new_base("antigravity.local", "antigravity", "Antigravity", "#739df5", "agy-cli");
+    agy_ultra.badge = Some("Google AI Ultra".into());
+    agy_ultra.identity_hash = Some("1122334455667788".into());
+    let projected_ultra = agy_ultra.with_manual_subscription(&settings, now);
+    assert_eq!(projected_ultra.benefits.subscription_source.as_deref(), Some("manual"));
+    assert_eq!(projected_ultra.benefits.subscription_renew_cycle.as_deref(), Some("monthly"));
+    assert_eq!(
+        projected_ultra.subscription_active_until.unwrap().with_timezone(&Local).format("%Y-%m-%d").to_string(),
+        "2027-01-15"
+    );
+
+    // Downgraded free AGY account must NOT auto-roll a past date forward.
+    agy_ultra.badge = Some("Free".into());
+    let projected_free = agy_ultra.with_manual_subscription(&settings, now);
+    assert_eq!(
+        projected_free.subscription_active_until.unwrap().with_timezone(&Local).format("%Y-%m-%d").to_string(),
+        "2026-12-15"
+    );
+}

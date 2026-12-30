@@ -962,6 +962,8 @@ pub(super) async fn fetch_copilot_with_token(
     c.selector = Some(card_key.into());
     c.identity_hash = hash_usage_identity(login.as_deref());
     c.windows = windows;
+    c.subscription_active_until = subscription_until(&body);
+    c.benefits = QuotaBenefits::from_usage(&body);
     c.captured_at = Some(now);
     c.attempted_at = Some(now);
     Ok(c)

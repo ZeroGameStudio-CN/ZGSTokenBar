@@ -11,7 +11,8 @@ use zgs_core::PRODUCT_VERSION;
 use zgs_core::ipc::{ApiRequestEnvelope, current_session_pipe_name, invoke_pipe};
 use zgs_core::paths::{AppPaths, sha256_hex};
 use zgs_core::providers::accounts::{
-    list_cockpit_accounts, manage_codex_accounts, manage_provider_accounts, sync_cockpit_accounts,
+    apply_account_subscription_settings, list_cockpit_accounts, manage_codex_accounts,
+    manage_provider_accounts, sync_cockpit_accounts,
 };
 use zgs_core::reset_forecast::{load_cached_reset_forecast, refresh_reset_forecast};
 use zgs_core::router::{RouterClient, is_hex};
@@ -196,7 +197,7 @@ fn cmd_help(as_json: bool) -> i32 {
         "window inspect",
         "router show|hide|verify|history|details|projects|project <key|all> (v6 18762 primary + 18761 fallback)",
         "reset-forecast status|refresh|config [--mode auto|custom|public|off] [--url <https-url|none>] [--poll-minutes <1-60>] [--alerts on|off] [--enable|--disable]",
-        "accounts list|preview|import|verify|remove (see accounts help)",
+        "accounts list|preview|import|verify|remove|subscription (see accounts help)",
         "codex-accounts list|preview|sync|import|remove|quota|strategy|tiers|open (see codex-accounts help)",
         "cockpit-accounts sync|list [--platform <id>] [--offset <n>]",
         "codex-usage export --output <new.csv> [--range retained|today|1d|7d|30d|all] [--sort recent|date|tokens|name|state|started|input|output|cache|cache-hit|cost|speed|first] [--ascending] [--model <model>] [--project <name>] [--search <text>] | summary",
@@ -1201,15 +1202,21 @@ async fn cmd_accounts(args: &[String], opts: &CliOpts) -> i32 {
             "accounts import (--from-cockpit | --file <path>...) [--provider <id>] (--id <sel>... | --all) [--verify] [--offset <n>]",
             "accounts verify [--provider <id>] [--id <sel>...] [--offset <n>]",
             "accounts remove --id <sel>... [--provider <id>] [--offset <n>]",
+            "accounts subscription list [--provider <id>]",
+            "accounts subscription set --id <account-id> --until <YYYY-MM-DD|RFC3339> [--cycle none|monthly|yearly]",
+            "accounts subscription clear (--id <account-id> | --all)",
         ];
         return emit_ok(opts.json, "accounts help", json!(lines), Some(&lines.join("\n")));
+    }
+    if sub == "subscription" {
+        return cmd_accounts_subscription(&args[1..], opts).await;
     }
     if !matches!(sub.as_str(), "list" | "preview" | "import" | "verify" | "remove") {
         return emit_err(
             opts.json,
             &format!("accounts {sub}"),
             "invalid_arguments",
-            "Use accounts list|preview|import|verify|remove.",
+            "Use accounts list|preview|import|verify|remove|subscription.",
             false,
             2,
         );
@@ -1319,6 +1326,137 @@ async fn cmd_accounts(args: &[String], opts: &CliOpts) -> i32 {
     {
         Ok(res) => emit_ok(opts.json, &format!("accounts {sub}"), json!(res), None),
         Err(e) => emit_err(opts.json, &format!("accounts {sub}"), e.code, &e.message, false, api_err_exit(e.code)),
+    }
+}
+
+async fn cmd_accounts_subscription(args: &[String], opts: &CliOpts) -> i32 {
+    let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "list".into());
+    if matches!(sub.as_str(), "help" | "--help" | "-h") {
+        let lines = vec![
+            "accounts subscription list [--provider <id>]",
+            "accounts subscription set --id <account-id> --until <YYYY-MM-DD|RFC3339> [--cycle none|monthly|yearly]",
+            "accounts subscription clear (--id <account-id> | --all)",
+        ];
+        return emit_ok(
+            opts.json,
+            "accounts subscription help",
+            json!(lines),
+            Some(&lines.join("\n")),
+        );
+    }
+    let cmd_name = format!("accounts subscription {sub}");
+    if !matches!(sub.as_str(), "list" | "set" | "clear") {
+        return emit_err(
+            opts.json,
+            &cmd_name,
+            "invalid_arguments",
+            "Use accounts subscription list|set|clear.",
+            false,
+            2,
+        );
+    }
+
+    let mut id: Option<String> = None;
+    let mut until: Option<String> = None;
+    let mut cycle: Option<String> = None;
+    let mut provider: Option<String> = None;
+    let mut all = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--id" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --id value.", false, 2);
+                };
+                id = Some(v.clone());
+            }
+            "--until" | "--date" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --until value.", false, 2);
+                };
+                until = Some(v.clone());
+            }
+            "--cycle" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --cycle value.", false, 2);
+                };
+                cycle = Some(v.clone());
+            }
+            "--provider" | "--platform" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --provider value.", false, 2);
+                };
+                provider = Some(v.clone());
+            }
+            "--all" => all = true,
+            other => {
+                return emit_err(opts.json, &cmd_name, "invalid_arguments", &format!("Unknown option: {other}"), false, 2);
+            }
+        }
+        i += 1;
+    }
+
+    if sub == "list" && (id.is_some() || until.is_some() || cycle.is_some() || all) {
+        return emit_err(opts.json, &cmd_name, "invalid_arguments", "Unexpected option for accounts subscription list.", false, 2);
+    }
+    if sub == "set" && (all || provider.is_some() || id.is_none() || until.is_none()) {
+        return emit_err(opts.json, &cmd_name, "invalid_arguments", "accounts subscription set requires --id and --until.", false, 2);
+    }
+    if sub == "clear" && (until.is_some() || cycle.is_some() || provider.is_some() || (id.is_none() && !all) || (id.is_some() && all)) {
+        return emit_err(opts.json, &cmd_name, "invalid_arguments", "accounts subscription clear requires either --id or --all.", false, 2);
+    }
+
+    if opts.profile == "desktop" {
+        let resp = invoke_desktop(
+            "accounts.subscription",
+            Some(json!({
+                "action": sub,
+                "id": id,
+                "until": until,
+                "cycle": cycle,
+                "provider": provider,
+                "all": all,
+            })),
+            opts,
+        )
+        .await;
+        if let Some(code) = desktop_or_fallback(resp, &cmd_name, opts) {
+            return code;
+        }
+    }
+
+    let paths = AppPaths::resolve();
+    let mut settings = match AppSettings::load_checked(&paths) {
+        Ok(s) => s,
+        Err(e) => {
+            return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
+        }
+    };
+    let now = chrono::Utc::now();
+    match apply_account_subscription_settings(
+        &paths,
+        &mut settings,
+        &sub,
+        id.as_deref(),
+        until.as_deref(),
+        cycle.as_deref(),
+        all,
+        provider.as_deref(),
+        now,
+    ) {
+        Ok((mutated, result)) => {
+            if mutated {
+                if let Err(e) = settings.save(&paths) {
+                    return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
+                }
+            }
+            emit_ok(opts.json, &cmd_name, result, None)
+        }
+        Err(e) => emit_err(opts.json, &cmd_name, e.code, &e.message, false, api_err_exit(e.code)),
     }
 }
 

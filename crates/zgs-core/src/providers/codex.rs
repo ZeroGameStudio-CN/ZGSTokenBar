@@ -569,6 +569,7 @@ pub(super) async fn fetch_single_codex(
     client: &Client,
     paths: &AppPaths,
     mut cred: CodexCred,
+    prev_card: Option<&QuotaCard>,
     now: DateTime<Utc>,
 ) -> Option<QuotaCard> {
     let can_refresh = !paths.isolated_data_root
@@ -634,7 +635,54 @@ pub(super) async fn fetch_single_codex(
             reset_cards = Some(detail);
         }
     }
-    let profile_stats = fetch_codex_profile_stats(client, &cred).await;
+    let (profile_stats, sub_fetch) = tokio::join!(
+        fetch_codex_profile_stats(client, &cred),
+        fetch_codex_subscription(client, &cred),
+    );
+
+    let mut benefits = QuotaBenefits::from_usage(&body);
+    let mut final_sub_until = sub_until;
+    if final_sub_until.is_some() {
+        benefits.subscription_source = Some("provider".into());
+    }
+    match sub_fetch {
+        CodexSubscriptionFetch::Active(info) => {
+            final_sub_until = info.active_until.or(final_sub_until);
+            benefits.subscription_will_renew = info.will_renew;
+            benefits.subscription_renew_cycle = info.billing_period;
+            benefits.subscription_source = Some("provider".into());
+        }
+        CodexSubscriptionFetch::Inactive => {
+            // Authoritative inactive response clears any stale paid end date.
+            final_sub_until = None;
+            benefits.subscription_will_renew = None;
+            benefits.subscription_renew_cycle = None;
+            benefits.subscription_source = None;
+        }
+        CodexSubscriptionFetch::Failed => {
+            if final_sub_until.is_none()
+                && plan.as_deref().is_none_or(|p| !p.eq_ignore_ascii_case("free"))
+                && let Some(prev) = prev_card
+            {
+                let id_hash = hash_usage_identity(cred.email.as_deref());
+                let same_acct = prev.selector.as_deref() == Some(cred.selector.as_str())
+                    && prev.identity_hash == id_hash;
+                if same_acct
+                    && prev.subscription_active_until.is_some()
+                    && prev.benefits.subscription_source.as_deref() != Some("manual")
+                {
+                    final_sub_until = prev.subscription_active_until;
+                    benefits.subscription_will_renew = prev.benefits.subscription_will_renew;
+                    benefits.subscription_renew_cycle = prev.benefits.subscription_renew_cycle.clone();
+                    benefits.subscription_source = prev
+                        .benefits
+                        .subscription_source
+                        .clone()
+                        .or_else(|| Some("provider".into()));
+                }
+            }
+        }
+    }
 
     let mut c = QuotaCard::new_base(cred.key, "codex", "Codex", "#45bfa3", cred.source);
     c.badge = plan;
@@ -644,13 +692,91 @@ pub(super) async fn fetch_single_codex(
     c.identity_hash = hash_usage_identity(cred.email.as_deref());
     c.windows = windows;
     c.credits_balance = credits_balance;
-    c.subscription_active_until = sub_until;
-    c.benefits = QuotaBenefits::from_usage(&body);
+    c.subscription_active_until = final_sub_until;
+    c.benefits = benefits;
     c.reset_cards = reset_cards;
     c.account_lifetime_tokens = profile_stats.as_ref().map(|s| s.lifetime_tokens);
     c.captured_at = Some(now);
     c.attempted_at = Some(now);
     Some(c)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CodexSubscriptionInfo {
+    pub(super) active_until: Option<DateTime<Utc>>,
+    pub(super) will_renew: Option<bool>,
+    pub(super) billing_period: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CodexSubscriptionFetch {
+    Active(CodexSubscriptionInfo),
+    Inactive,
+    Failed,
+}
+
+async fn fetch_codex_subscription(client: &Client, cred: &CodexCred) -> CodexSubscriptionFetch {
+    let mut req = client
+        .get("https://chatgpt.com/backend-api/subscriptions")
+        .timeout(Duration::from_secs(6))
+        .header("Authorization", format!("Bearer {}", cred.access_token))
+        .header("Accept", "application/json")
+        .header("Cache-Control", "no-cache")
+        .header("User-Agent", "codex-cli");
+    if let Some(aid) = &cred.account_id {
+        req = req
+            .query(&[("account_id", aid.as_str())])
+            .header("ChatGPT-Account-Id", aid);
+    }
+    let Ok(resp) = req.send().await else {
+        return CodexSubscriptionFetch::Failed;
+    };
+    if !resp.status().is_success() {
+        return CodexSubscriptionFetch::Failed;
+    }
+    let Some(body) = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await else {
+        return CodexSubscriptionFetch::Failed;
+    };
+    parse_codex_subscription(&body)
+}
+
+pub(super) fn parse_codex_subscription(body: &Value) -> CodexSubscriptionFetch {
+    let is_active = body.get("is_active").and_then(Value::as_bool);
+    let ent_active = body
+        .pointer("/entitlement/has_active_subscription")
+        .and_then(Value::as_bool);
+    if is_active == Some(false) || (is_active.is_none() && ent_active == Some(false)) {
+        return CodexSubscriptionFetch::Inactive;
+    }
+    let active_until = parse_ts(body.get("active_until"))
+        .or_else(|| parse_ts(body.pointer("/entitlement/renews_at")))
+        .or_else(|| parse_ts(body.pointer("/entitlement/cancels_at")))
+        .or_else(|| parse_ts(body.pointer("/entitlement/expires_at")));
+    let Some(until) = active_until else {
+        return if is_active == Some(true) || ent_active == Some(true) {
+            CodexSubscriptionFetch::Failed
+        } else {
+            CodexSubscriptionFetch::Inactive
+        };
+    };
+    let will_renew = body
+        .get("will_renew")
+        .and_then(Value::as_bool)
+        .or_else(|| body.pointer("/last_active_subscription/will_renew").and_then(Value::as_bool));
+    let billing_period = body
+        .get("billing_period")
+        .or_else(|| body.pointer("/entitlement/billing_period"))
+        .and_then(Value::as_str)
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "monthly" | "month" => Some("monthly".to_string()),
+            "yearly" | "annual" | "year" => Some("yearly".to_string()),
+            _ => None,
+        });
+    CodexSubscriptionFetch::Active(CodexSubscriptionInfo {
+        active_until: Some(until),
+        will_renew,
+        billing_period,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -51,6 +51,7 @@
     routerOutcome: 'all',
     routerOffset: 0,
     routerConfirm: null,
+    subEdit: null,
     confirmRemoveId: '',
     modalRecord: null,
     modalJson: null,
@@ -132,6 +133,11 @@
       const d = new Date(iso);
       return Number.isFinite(d.getTime()) ? `${d.getFullYear()}/${fmtLocalShort(iso).replace('-', '/')}` : '—';
     };
+    const dayOnly = iso => {
+      const d = new Date(iso);
+      if (!Number.isFinite(d.getTime())) return '—';
+      return `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
+    };
     const localDay = todayLocalDate || localDateStr();
     if (card.accountTodayTokens != null && Number.isFinite(card.accountTodayTokens) && card.accountTodayTokens >= 0
       && card.accountTodaySource === 'local-jsonl'
@@ -142,8 +148,25 @@
     const benefits = card.benefits || {};
     if (until && Number.isFinite(Date.parse(until))) {
       const expired = Date.parse(until) <= Date.now();
-      const label = expired ? t('订阅已到期', 'Expired') : t('订阅有效至', 'Valid until');
-      add(`${label} ${date(until)}`, expired ? 'danger' : '');
+      const isManual = benefits.subscriptionSource === 'manual';
+      const cycle = benefits.subscriptionRenewCycle || 'none';
+      const willRenew = benefits.subscriptionWillRenew;
+      if (expired) {
+        const suffix = isManual ? (zh() ? ' · 手动' : ' · manual') : '';
+        add(`${t('订阅已到期', 'Expired')} ${dayOnly(until)}${suffix}`, 'danger');
+      } else if (isManual) {
+        const cycleLbl = (cycle === 'monthly' || cycle === 'yearly') ? t('续费', 'Renews') : t('订阅至', 'Valid until');
+        const tag = cycle === 'monthly' ? t(' · 手动按月', ' · manual monthly')
+          : cycle === 'yearly' ? t(' · 手动按年', ' · manual yearly')
+          : t(' · 手动', ' · manual');
+        add(`${cycleLbl} ${dayOnly(until)}${tag}`, '');
+      } else {
+        const base = willRenew === false ? t('到期', 'Ends')
+          : willRenew === true ? t('续费', 'Renews')
+          : t('订阅有效至', 'Valid until');
+        const tag = willRenew === false ? t(' · 不续费', ' · no renew') : '';
+        add(`${base} ${dayOnly(until)}${tag}`, '');
+      }
     }
     if (benefits.billingEnd) {
       const span = benefits.billingStart ? `${date(benefits.billingStart)} – ` : '';
@@ -404,6 +427,41 @@
           <div class="row shrink-0">
             <button class="btn" data-act="confirmCodexImportAll" ${rows.length === 0 ? 'disabled' : ''}>${t('全部导入', 'Import All')}</button>
             <button class="btn primary" data-act="confirmCodexImportSelected" ${rows.length === 0 ? 'disabled' : ''}>${t('导入所选', 'Import Selected')}</button>
+          </div>`,
+      }));
+      return;
+    }
+
+    if (S.subEdit) {
+      const se = S.subEdit;
+      setHtml(host, uiModal({
+        bgKey: 'subedit',
+        title: t('设置订阅日期', 'Set Subscription Date'),
+        compact: true,
+        headerRight: `<button class="close-btn" data-act="cancelSubEdit">✕</button>`,
+        body: `
+          <div class="row-sm min-0">
+            <b class="trunc">${esc(se.label)}</b>
+            ${se.badge ? `<span class="badge">${esc(se.badge)}</span>` : ''}
+          </div>
+          <div class="card-sub">${t('仅在上游接口未提供订阅日期时生效；若上游返回实时日期将自动优先使用上游。', 'Used only when the provider API omits a subscription date; live provider dates always take precedence.')}</div>
+          <div class="setting-row">
+            <span class="text-body">${t('到期 / 下次续费日', 'Expiry / next renewal')}</span>
+            <input type="date" id="sub-edit-date" value="${esc(se.activeUntil || '')}">
+          </div>
+          <div class="setting-row">
+            <span class="text-body">${t('续费顺延方式', 'Renewal rollover')}</span>
+            <select id="sub-edit-cycle">
+              <option value="none" ${se.renewCycle === 'none' ? 'selected' : ''}>${t('固定到期日（不顺延）', 'Fixed date (no rollover)')}</option>
+              <option value="monthly" ${se.renewCycle === 'monthly' ? 'selected' : ''}>${t('每月自动顺延', 'Monthly auto-rollover')}</option>
+              <option value="yearly" ${se.renewCycle === 'yearly' ? 'selected' : ''}>${t('每年自动顺延', 'Yearly auto-rollover')}</option>
+            </select>
+          </div>`,
+        footer: `
+          <div>${se.hasExisting ? `<button class="btn" data-act="clearSubEdit">${t('清除', 'Clear')}</button>` : ''}</div>
+          <div class="row shrink-0">
+            <button class="btn" data-act="cancelSubEdit">${t('取消', 'Cancel')}</button>
+            <button class="btn primary" data-act="saveSubEdit">${t('保存', 'Save')}</button>
           </div>`,
       }));
       return;
@@ -1594,7 +1652,10 @@
                   ${cm.inUse ? `<span class="badge ok">${t('在用', 'Active')}</span>` : ''}
                   ${c.badge ? `<span class="badge">${esc(c.badge)}</span>` : ''}
                 </div>
-                ${dockId ? `<button class="tiny-btn ${isHidden ? 'muted' : ''}" data-toggle-hide="${esc(dockId)}" data-card-key="${esc(c.key)}" data-provider="${esc(c.provider)}" data-next-hidden="${isHidden ? '0' : '1'}">${statusLbl}</button>` : ''}
+                <span class="row-sm shrink-0">
+                  ${(!cm.providerHasSubscription || cm.manualSubscription) ? `<button class="tiny-btn ${cm.manualSubscription ? '' : 'muted'}" data-edit-sub="${esc(c.key)}">${cm.manualSubscription ? t('改订阅日', 'Edit sub') : t('+ 订阅日', '+ Sub')}</button>` : ''}
+                  ${dockId ? `<button class="tiny-btn ${isHidden ? 'muted' : ''}" data-toggle-hide="${esc(dockId)}" data-card-key="${esc(c.key)}" data-provider="${esc(c.provider)}" data-next-hidden="${isHidden ? '0' : '1'}">${statusLbl}</button>` : ''}
+                </span>
               </div>
               <div class="card-head">
                 <span class="card-sub trunc">${esc(c.accountHint || c.source)}</span>
@@ -2620,12 +2681,13 @@
     // Backdrop click to close modal (without inline stopPropagation breaking child clicks!)
     if (e.target && e.target.dataset && e.target.dataset.modalBg) {
       if (e.target.dataset.modalBg === 'import') post('cancelCodexImport');
+      else if (e.target.dataset.modalBg === 'subedit') { S.subEdit = null; renderModal(); }
       else if (e.target.dataset.modalBg === 'rconfirm') { S.routerConfirm = null; renderModal(); }
       else { S.modalRecord = null; S.modalJson = null; S.copyStatus = ''; renderModal(); }
       return;
     }
 
-    const el = e.target.closest('[data-notice-url],[data-model-key],[data-rctrl],[data-rcat],[data-rpage],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-move-blk],[data-tkey]');
+    const el = e.target.closest('[data-notice-url],[data-model-key],[data-rctrl],[data-rcat],[data-rpage],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-edit-sub],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-move-blk],[data-tkey]');
     if (!el) return;
 
     if (el.dataset.noticeUrl) {
@@ -2703,6 +2765,27 @@
         provider: el.dataset.provider || '',
         hidden: el.dataset.nextHidden === '1',
       });
+    } else if (el.dataset.editSub) {
+      const qData = S.parts.quota || {};
+      const card = (qData.quota?.cards || []).find(x => x.key === el.dataset.editSub);
+      if (card) {
+        const cm = qData.cardMeta?.[card.key] || {};
+        const ms = cm.manualSubscription || null;
+        const initDate = ms?.activeUntil ? String(ms.activeUntil).slice(0, 10) : '';
+        S.subEdit = {
+          cardKey: card.key,
+          provider: card.provider,
+          selector: card.selector || null,
+          identityHash: card.identityHash || null,
+          existingKey: ms?.key || null,
+          label: card.accountHint || card.label,
+          badge: card.badge || '',
+          activeUntil: initDate,
+          renewCycle: ms?.renewCycle || 'monthly',
+          hasExisting: !!ms,
+        };
+        renderModal();
+      }
     } else if (el.dataset.askRemove) {
       S.confirmRemoveId = el.dataset.askRemove;
       patchAccounts();
@@ -2759,10 +2842,65 @@
         }
       }
       else if (a === 'cancelRemove') { S.confirmRemoveId = ''; patchAccounts(); }
+      else if (a === 'cancelSubEdit') { S.subEdit = null; renderModal(); }
+      else if (a === 'saveSubEdit') {
+        if (S.subEdit) {
+          const dt = ($('sub-edit-date')?.value || '').trim();
+          const cyc = ($('sub-edit-cycle')?.value || 'none').trim();
+          if (!dt) { showToast('error', t('请选择订阅日期', 'Please select a date')); return; }
+          const payload = { ...S.subEdit, activeUntil: dt, renewCycle: cyc };
+          S.subEdit = null;
+          renderModal();
+          post('setAccountSubscription', payload);
+        }
+      }
+      else if (a === 'clearSubEdit') {
+        if (S.subEdit) {
+          const payload = { ...S.subEdit };
+          S.subEdit = null;
+          renderModal();
+          post('clearAccountSubscription', payload);
+        }
+      }
       else if (a === 'dismissToast') { S.toast = null; renderToast(); }
       else if (a === 'cancelRouterConfirm') { S.routerConfirm = null; renderModal(); }
       else if (a === 'confirmRouterControl') {
-        if (S.routerConfirm) {
+        if (S.subEdit) {
+      const se = S.subEdit;
+      setHtml(host, uiModal({
+        bgKey: 'subedit',
+        title: t('设置订阅日期', 'Set Subscription Date'),
+        compact: true,
+        headerRight: `<button class="close-btn" data-act="cancelSubEdit">✕</button>`,
+        body: `
+          <div class="row-sm min-0">
+            <b class="trunc">${esc(se.label)}</b>
+            ${se.badge ? `<span class="badge">${esc(se.badge)}</span>` : ''}
+          </div>
+          <div class="card-sub">${t('仅在上游接口未提供订阅日期时生效；若上游返回实时日期将自动优先使用上游。', 'Used only when the provider API omits a subscription date; live provider dates always take precedence.')}</div>
+          <div class="setting-row">
+            <span class="text-body">${t('到期 / 下次续费日', 'Expiry / next renewal')}</span>
+            <input type="date" id="sub-edit-date" value="${esc(se.activeUntil || '')}">
+          </div>
+          <div class="setting-row">
+            <span class="text-body">${t('续费顺延方式', 'Renewal rollover')}</span>
+            <select id="sub-edit-cycle">
+              <option value="none" ${se.renewCycle === 'none' ? 'selected' : ''}>${t('固定到期日（不顺延）', 'Fixed date (no rollover)')}</option>
+              <option value="monthly" ${se.renewCycle === 'monthly' ? 'selected' : ''}>${t('每月自动顺延', 'Monthly auto-rollover')}</option>
+              <option value="yearly" ${se.renewCycle === 'yearly' ? 'selected' : ''}>${t('每年自动顺延', 'Yearly auto-rollover')}</option>
+            </select>
+          </div>`,
+        footer: `
+          <div>${se.hasExisting ? `<button class="btn" data-act="clearSubEdit">${t('清除', 'Clear')}</button>` : ''}</div>
+          <div class="row shrink-0">
+            <button class="btn" data-act="cancelSubEdit">${t('取消', 'Cancel')}</button>
+            <button class="btn primary" data-act="saveSubEdit">${t('保存', 'Save')}</button>
+          </div>`,
+      }));
+      return;
+    }
+
+    if (S.routerConfirm) {
           const payload = S.routerConfirm;
           S.routerConfirm = null;
           renderModal();
@@ -2891,6 +3029,7 @@
     if (e.key === 'Escape') {
       const imp = S.parts.accounts?.importPreview;
       if (imp && imp.open) { post('cancelCodexImport'); }
+      else if (S.subEdit) { S.subEdit = null; renderModal(); }
       else if (S.routerConfirm) { S.routerConfirm = null; renderModal(); }
       else if (S.modalJson != null) { S.modalRecord = null; S.modalJson = null; S.copyStatus = ''; renderModal(); }
       else post('hide');

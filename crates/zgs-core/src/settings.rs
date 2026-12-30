@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -53,6 +54,27 @@ pub const ALL_MODULES: &[(&str, &str, bool, bool)] = &[
 pub const DEFAULT_DOCK_BLOCK_ORDER: &[&str] = &["accounts", "router", "system", "rate"];
 pub const CODEX_TIERS: &[&str] = &["free", "plus", "pro", "other"];
 pub const AGY_TIERS: &[&str] = &["free", "pro", "ultra", "other"];
+pub const SUBSCRIPTION_CYCLE_NONE: &str = "none";
+pub const SUBSCRIPTION_CYCLE_MONTHLY: &str = "monthly";
+pub const SUBSCRIPTION_CYCLE_YEARLY: &str = "yearly";
+
+fn default_renew_cycle() -> String {
+    SUBSCRIPTION_CYCLE_NONE.to_string()
+}
+
+/// Optional user-configured subscription expiry/renewal override for accounts whose
+/// upstream API does not report a subscription date (e.g., Antigravity / Google One).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualSubscription {
+    /// Local calendar date (`YYYY-MM-DD`) or RFC3339 timestamp.
+    pub active_until: String,
+    /// `"none"` (fixed end date), `"monthly"`, or `"yearly"`.
+    #[serde(default = "default_renew_cycle")]
+    pub renew_cycle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -211,6 +233,8 @@ pub struct AppSettings {
     pub reset_forecast_poll_minutes: i32,
     #[serde(default = "default_true")]
     pub reset_forecast_alerts: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub account_subscriptions: BTreeMap<String, ManualSubscription>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
     #[serde(skip)]
@@ -257,6 +281,7 @@ impl Default for AppSettings {
             reset_forecast_feed_url: String::new(),
             reset_forecast_poll_minutes: default_reset_forecast_poll_minutes(),
             reset_forecast_alerts: true,
+            account_subscriptions: BTreeMap::new(),
             extra: BTreeMap::new(),
             base: None,
         }
@@ -458,6 +483,100 @@ impl AppSettings {
         } else {
             self.reset_forecast_feed_url.clear();
         }
+        let mut norm_subs = BTreeMap::new();
+        for (raw_k, entry) in &self.account_subscriptions {
+            let Some(k) = normalize_subscription_key(raw_k) else {
+                continue;
+            };
+            let Ok(until) = normalize_subscription_date_input(&entry.active_until) else {
+                continue;
+            };
+            let cycle = normalize_renew_cycle(&entry.renew_cycle)
+                .unwrap_or(SUBSCRIPTION_CYCLE_NONE)
+                .to_string();
+            norm_subs.insert(
+                k,
+                ManualSubscription {
+                    active_until: until,
+                    renew_cycle: cycle,
+                    updated_at: entry.updated_at.clone().filter(|s| !s.trim().is_empty()),
+                },
+            );
+        }
+        self.account_subscriptions = norm_subs;
+    }
+
+    pub fn find_manual_subscription(
+        &self,
+        provider: &str,
+        card_key: &str,
+        selector: Option<&str>,
+        identity_hash: Option<&str>,
+    ) -> Option<(&str, &ManualSubscription)> {
+        if self.account_subscriptions.is_empty() {
+            return None;
+        }
+        if let Some(id_key) = identity_subscription_key(provider, identity_hash)
+            && let Some((k, v)) = self.account_subscriptions.get_key_value(&id_key)
+        {
+            return Some((k.as_str(), v));
+        }
+        if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty())
+            && let Some((k, v)) = self.account_subscriptions.get_key_value(sel)
+        {
+            return Some((k.as_str(), v));
+        }
+        let ck = card_key.trim();
+        if !ck.is_empty()
+            && let Some((k, v)) = self.account_subscriptions.get_key_value(ck)
+        {
+            return Some((k.as_str(), v));
+        }
+        None
+    }
+
+    pub fn set_manual_subscription(
+        &mut self,
+        canonical_key: &str,
+        aliases: &[&str],
+        active_until: &str,
+        renew_cycle: &str,
+        updated_at: Option<String>,
+    ) -> Result<(String, ManualSubscription), &'static str> {
+        let key = normalize_subscription_key(canonical_key)
+            .ok_or("Invalid account subscription key (opaque ID required).")?;
+        let until = normalize_subscription_date_input(active_until)?;
+        let cycle = normalize_renew_cycle(renew_cycle)
+            .ok_or("Expected renew cycle: none, monthly, or yearly.")?
+            .to_string();
+        for alias in aliases {
+            let a = alias.trim();
+            if !a.is_empty() && a != key {
+                self.account_subscriptions.remove(a);
+            }
+        }
+        let entry = ManualSubscription {
+            active_until: until,
+            renew_cycle: cycle,
+            updated_at,
+        };
+        self.account_subscriptions.insert(key.clone(), entry.clone());
+        Ok((key, entry))
+    }
+
+    pub fn clear_manual_subscription(&mut self, key_or_alias: &str, aliases: &[&str]) -> bool {
+        let mut removed = false;
+        let primary = key_or_alias.trim();
+        if !primary.is_empty() {
+            removed |= self.account_subscriptions.remove(primary).is_some();
+        }
+        for alias in aliases {
+            let a = alias.trim();
+            if !a.is_empty() {
+                removed |= self.account_subscriptions.remove(a).is_some();
+            }
+        }
+        removed
     }
 
     pub fn is_reset_forecast_enabled(&self) -> bool {
@@ -897,6 +1016,176 @@ pub fn parse_tiers(provider: &str, raw: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+pub fn canonical_subscription_provider(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" | "antigravity-local" => "antigravity".into(),
+        "github-copilot" | "copilot" => "copilot".into(),
+        "grok-local" | "grok" => "grok".into(),
+        other => other.to_string(),
+    }
+}
+
+pub fn identity_subscription_key(provider: &str, identity_hash: Option<&str>) -> Option<String> {
+    let prov = canonical_subscription_provider(provider);
+    let h = identity_hash.map(str::trim).filter(|s| !s.is_empty())?;
+    if prov.is_empty() || h.contains('@') || h.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(format!("{prov}:id:{h}"))
+}
+
+pub fn canonical_subscription_key(
+    provider: &str,
+    card_key: &str,
+    selector: Option<&str>,
+    identity_hash: Option<&str>,
+) -> Option<String> {
+    identity_subscription_key(provider, identity_hash)
+        .or_else(|| selector.and_then(normalize_subscription_key))
+        .or_else(|| normalize_subscription_key(card_key))
+}
+
+pub fn normalize_subscription_key(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 160
+        || s.contains('@')
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+pub fn normalize_renew_cycle(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "none" | "fixed" | "once" => Some(SUBSCRIPTION_CYCLE_NONE),
+        "monthly" | "month" => Some(SUBSCRIPTION_CYCLE_MONTHLY),
+        "yearly" | "annual" | "year" => Some(SUBSCRIPTION_CYCLE_YEARLY),
+        _ => None,
+    }
+}
+
+pub fn normalize_subscription_date_input(raw: &str) -> Result<String, &'static str> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("Subscription date cannot be empty.");
+    }
+    let date_cand = s.replace('/', "-");
+    if let Ok(d) = NaiveDate::parse_from_str(&date_cand, "%Y-%m-%d") {
+        if !(2000..=2100).contains(&d.year()) {
+            return Err("Subscription year must be between 2000 and 2100.");
+        }
+        return Ok(d.format("%Y-%m-%d").to_string());
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        let utc = dt.with_timezone(&Utc);
+        if !(2000..=2100).contains(&utc.year()) {
+            return Err("Subscription year must be between 2000 and 2100.");
+        }
+        return Ok(utc.to_rfc3339());
+    }
+    Err("Expected YYYY-MM-DD date or RFC3339 timestamp.")
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn add_months_clamped(anchor: NaiveDate, months: u32) -> Option<NaiveDate> {
+    let total = (anchor.year() as i64) * 12 + (anchor.month0() as i64) + (months as i64);
+    let y = total.div_euclid(12) as i32;
+    let m = (total.rem_euclid(12) + 1) as u32;
+    let d = anchor.day().min(days_in_month(y, m));
+    NaiveDate::from_ymd_opt(y, m, d)
+}
+
+fn local_end_of_day(date: NaiveDate) -> Option<DateTime<Utc>> {
+    let ndt = date.and_hms_opt(23, 59, 59)?;
+    Local
+        .from_local_datetime(&ndt)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&ndt).latest())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+pub fn plan_allows_subscription_rollover(plan: Option<&str>) -> bool {
+    !plan.is_some_and(|b| {
+        let l = b.trim().to_ascii_lowercase();
+        l == "free" || l == "free-tier"
+    })
+}
+
+/// Resolve a `ManualSubscription` to an effective UTC timestamp at `now`.
+/// When `allow_rollover` is true and `renew_cycle` is `"monthly"` or `"yearly"`,
+/// dates in the past advance by whole calendar cycles (preserving the anchor day
+/// with month-end clamping, e.g. Jan 31 -> Feb 28 -> Mar 31) until `> now`.
+pub fn resolve_manual_subscription_until(
+    entry: &ManualSubscription,
+    now: DateTime<Utc>,
+    allow_rollover: bool,
+) -> Option<DateTime<Utc>> {
+    let step_months: u32 = if !allow_rollover {
+        0
+    } else {
+        match entry.renew_cycle.as_str() {
+            SUBSCRIPTION_CYCLE_MONTHLY => 1,
+            SUBSCRIPTION_CYCLE_YEARLY => 12,
+            _ => 0,
+        }
+    };
+    if let Ok(anchor) = NaiveDate::parse_from_str(entry.active_until.trim(), "%Y-%m-%d") {
+        let mut dt = local_end_of_day(anchor)?;
+        if step_months == 0 || dt > now {
+            return Some(dt);
+        }
+        let max_steps = if step_months == 1 { 1200 } else { 100 };
+        for k in 1..=max_steps {
+            let next_date = add_months_clamped(anchor, k * step_months)?;
+            dt = local_end_of_day(next_date)?;
+            if dt > now {
+                return Some(dt);
+            }
+        }
+        return Some(dt);
+    }
+    let parsed = DateTime::parse_from_rfc3339(entry.active_until.trim())
+        .ok()?
+        .with_timezone(&Utc);
+    if step_months == 0 || parsed > now {
+        return Some(parsed);
+    }
+    let local_anchor = parsed.with_timezone(&Local);
+    let anchor_date = local_anchor.date_naive();
+    let anchor_time = local_anchor.time();
+    let max_steps = if step_months == 1 { 1200 } else { 100 };
+    let mut dt = parsed;
+    for k in 1..=max_steps {
+        let next_date = add_months_clamped(anchor_date, k * step_months)?;
+        let ndt = next_date.and_time(anchor_time);
+        dt = Local
+            .from_local_datetime(&ndt)
+            .earliest()
+            .or_else(|| Local.from_local_datetime(&ndt).latest())?
+            .with_timezone(&Utc);
+        if dt > now {
+            return Some(dt);
+        }
+    }
+    Some(dt)
+}
+
 /// Apply or remove Windows CurrentUser Run registry entry for open-at-login.
 /// Uses `RegCreateKeyExW` so missing Run keys are created cleanly and reconciles exe paths on launch.
 pub fn apply_startup_registration(enabled: bool, exe_path: &Path) {
@@ -1009,5 +1298,96 @@ mod tests {
             false,
         );
         assert!(s.hidden_dock_items.is_empty());
+    }
+
+    #[test]
+    fn manual_subscription_validation_rollover_and_lookup() {
+        let mut s = AppSettings::default();
+        // Raw emails are rejected to keep settings.json privacy-safe.
+        assert!(
+            s.set_manual_subscription("user@example.com", &[], "2027-01-15", "monthly", None)
+                .is_err()
+        );
+        assert!(
+            s.set_manual_subscription("antigravity:id:abc", &[], "not-a-date", "monthly", None)
+                .is_err()
+        );
+        assert!(
+            s.set_manual_subscription("antigravity:id:abc", &[], "2027-01-15", "weekly", None)
+                .is_err()
+        );
+
+        // Set by legacy alias first, then migrate to canonical identity key with alias cleanup.
+        s.set_manual_subscription("antigravity.54cd034398", &[], "2027/01/15", "none", None)
+            .unwrap();
+        let (key, entry) = s
+            .set_manual_subscription(
+                "antigravity:id:deadbeef12345678",
+                &["antigravity.54cd034398"],
+                "2026-12-31",
+                "monthly",
+                None,
+            )
+            .unwrap();
+        assert_eq!(key, "antigravity:id:deadbeef12345678");
+        assert_eq!(entry.active_until, "2026-12-31");
+        assert_eq!(entry.renew_cycle, "monthly");
+        assert_eq!(s.account_subscriptions.len(), 1);
+
+        // Lookup matches both vault card and antigravity.local via shared identity_hash.
+        assert!(
+            s.find_manual_subscription(
+                "antigravity",
+                "antigravity.local",
+                None,
+                Some("deadbeef12345678")
+            )
+            .is_some()
+        );
+
+        // Month-end clamping preserves anchor day 31 across Feb 28 -> Mar 31.
+        let feb_now = DateTime::parse_from_rfc3339("2027-02-05T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let feb_eff = resolve_manual_subscription_until(&entry, feb_now, true).unwrap();
+        assert_eq!(feb_eff.with_timezone(&Local).format("%Y-%m-%d").to_string(), "2027-02-28");
+
+        let mar_now = DateTime::parse_from_rfc3339("2027-03-02T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mar_eff = resolve_manual_subscription_until(&entry, mar_now, true).unwrap();
+        assert_eq!(mar_eff.with_timezone(&Local).format("%Y-%m-%d").to_string(), "2027-03-31");
+
+        // Free/downgraded accounts disable auto-rollover so past dates stay expired.
+        let no_roll = resolve_manual_subscription_until(&entry, mar_now, false).unwrap();
+        assert_eq!(no_roll.with_timezone(&Local).format("%Y-%m-%d").to_string(), "2026-12-31");
+
+        // Yearly leap-day clamping (2024-02-29 -> 2025-02-28 -> 2028-02-29).
+        let leap = ManualSubscription {
+            active_until: "2024-02-29".into(),
+            renew_cycle: "yearly".into(),
+            updated_at: None,
+        };
+        let y2025 = DateTime::parse_from_rfc3339("2025-01-10T00:00:00Z").unwrap().with_timezone(&Utc);
+        assert_eq!(
+            resolve_manual_subscription_until(&leap, y2025, true)
+                .unwrap()
+                .with_timezone(&Local)
+                .format("%Y-%m-%d")
+                .to_string(),
+            "2025-02-28"
+        );
+        let y2027 = DateTime::parse_from_rfc3339("2027-06-01T00:00:00Z").unwrap().with_timezone(&Utc);
+        assert_eq!(
+            resolve_manual_subscription_until(&leap, y2027, true)
+                .unwrap()
+                .with_timezone(&Local)
+                .format("%Y-%m-%d")
+                .to_string(),
+            "2028-02-29"
+        );
+
+        assert!(s.clear_manual_subscription("antigravity:id:deadbeef12345678", &[]));
+        assert!(s.account_subscriptions.is_empty());
     }
 }

@@ -88,6 +88,10 @@ pub struct CodexAccountRow {
     pub account_today_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_lifetime_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_active_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_will_renew: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -554,6 +558,8 @@ fn codex_summary_rows_page<'a>(
             account_today_date: None,
             account_today_source: None,
             account_lifetime_tokens: None,
+            subscription_active_until: None,
+            subscription_will_renew: None,
         })
         .collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
@@ -793,6 +799,11 @@ pub fn manage_codex_accounts(
                         .get("accountLifetimeTokens")
                         .and_then(|v| v.as_i64())
                         .filter(|&n| n >= 0);
+                    let subscription_active_until =
+                        parse_ts(card.get("subscriptionActiveUntil"));
+                    let subscription_will_renew = card
+                        .pointer("/benefits/subscriptionWillRenew")
+                        .and_then(|v| v.as_bool());
                     rows.push(CodexAccountRow {
                         id: sel,
                         label: masked_label(login),
@@ -811,6 +822,8 @@ pub fn manage_codex_accounts(
                         account_today_date,
                         account_today_source,
                         account_lifetime_tokens,
+                        subscription_active_until,
+                        subscription_will_renew,
                     });
                 } else {
                     rows.push(CodexAccountRow {
@@ -827,6 +840,8 @@ pub fn manage_codex_accounts(
                         account_today_date: None,
                         account_today_source: None,
                         account_lifetime_tokens: None,
+                        subscription_active_until: None,
+                        subscription_will_renew: None,
                     });
                 }
             }
@@ -2083,6 +2098,341 @@ pub async fn sync_cockpit_accounts(paths: &AppPaths) -> Result<Value, AccountsEr
         obj.insert("failed".into(), serde_json::json!(failed_count));
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct SubscriptionTargetInfo {
+    pub canonical_key: String,
+    pub aliases: Vec<String>,
+    pub account_id: Option<String>,
+    pub provider: Option<String>,
+    pub label: Option<String>,
+    pub plan: Option<String>,
+}
+
+fn infer_provider_from_sub_key(key: &str) -> Option<String> {
+    let low = key.trim().to_ascii_lowercase();
+    if let Some((prefix, _)) = low.split_once(":id:") {
+        let p = crate::settings::canonical_subscription_provider(prefix);
+        return (!p.is_empty()).then_some(p);
+    }
+    if let Some((prefix, _)) = low.split_once('.') {
+        let p = crate::settings::canonical_subscription_provider(prefix);
+        if matches!(
+            p.as_str(),
+            "antigravity" | "codex" | "claude" | "grok" | "copilot" | "cursor"
+        ) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn collect_known_subscription_accounts(paths: &AppPaths) -> Vec<SubscriptionTargetInfo> {
+    let mut by_key: BTreeMap<String, SubscriptionTargetInfo> = BTreeMap::new();
+    let mut upsert = |canonical_key: String,
+                      alias_list: Vec<String>,
+                      account_id: Option<String>,
+                      provider: Option<String>,
+                      label: Option<String>,
+                      plan: Option<String>| {
+        let entry = by_key.entry(canonical_key.clone()).or_insert_with(|| {
+            SubscriptionTargetInfo {
+                canonical_key: canonical_key.clone(),
+                aliases: vec![canonical_key],
+                account_id: None,
+                provider: None,
+                label: None,
+                plan: None,
+            }
+        });
+        for a in alias_list {
+            let t = a.trim();
+            if !t.is_empty() && !entry.aliases.iter().any(|x| x == t) {
+                entry.aliases.push(t.to_string());
+            }
+        }
+        if entry.account_id.is_none() {
+            entry.account_id = account_id;
+        }
+        if entry.provider.is_none() {
+            entry.provider = provider;
+        }
+        if entry.label.is_none() {
+            entry.label = label;
+        }
+        if entry.plan.is_none() {
+            entry.plan = plan;
+        }
+    };
+
+    if let Ok(vault) = read_imported_provider_accounts(paths) {
+        for acc in vault.into_values() {
+            let id_hash = acc.identity_hash();
+            let Some(ck) = crate::settings::canonical_subscription_key(
+                &acc.provider,
+                &acc.account_id,
+                Some(&acc.account_id),
+                id_hash.as_deref(),
+            ) else {
+                continue;
+            };
+            upsert(
+                ck,
+                vec![acc.account_id.clone()],
+                Some(acc.account_id.clone()),
+                Some(acc.provider.clone()),
+                Some(acc.masked_label()),
+                acc.plan.clone(),
+            );
+        }
+    }
+
+    if let Ok(codex) = read_imported_codex(paths) {
+        for login in codex.into_values() {
+            let sel = codex_account_selector(&login.account_id);
+            let id_hash = hash_usage_identity(login.email.as_deref());
+            let Some(ck) = crate::settings::canonical_subscription_key(
+                "codex",
+                &sel,
+                Some(&sel),
+                id_hash.as_deref(),
+            ) else {
+                continue;
+            };
+            upsert(
+                ck,
+                vec![sel.clone()],
+                Some(sel),
+                Some("codex".into()),
+                Some(masked_label(&login)),
+                login.plan.clone(),
+            );
+        }
+    }
+
+    if let Ok(raw) = super::read_file_to_string_bounded(&paths.quota_cache_path(), super::MAX_STORE_FILE_BYTES)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(cards) = val.get("cards").and_then(|v| v.as_array())
+    {
+        for card in cards {
+            let Some(provider) = card.get("provider").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(key) = card.get("key").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let selector = card.get("selector").and_then(|v| v.as_str());
+            let id_hash = card.get("identityHash").and_then(|v| v.as_str());
+            let Some(ck) = crate::settings::canonical_subscription_key(
+                provider, key, selector, id_hash,
+            ) else {
+                continue;
+            };
+            let mut aliases = vec![key.to_string()];
+            if let Some(sel) = selector {
+                aliases.push(sel.to_string());
+            }
+            let label = card
+                .get("accountHint")
+                .and_then(|v| v.as_str())
+                .or_else(|| card.get("label").and_then(|v| v.as_str()))
+                .map(String::from);
+            let plan = card.get("badge").and_then(|v| v.as_str()).map(String::from);
+            upsert(
+                ck,
+                aliases,
+                selector.map(String::from).or_else(|| Some(key.to_string())),
+                Some(crate::settings::canonical_subscription_provider(provider)),
+                label,
+                plan,
+            );
+        }
+    }
+
+    by_key.into_values().collect()
+}
+
+pub fn resolve_subscription_target(
+    paths: &AppPaths,
+    raw_id: &str,
+) -> Result<SubscriptionTargetInfo, AccountsError> {
+    let clean = crate::settings::normalize_subscription_key(raw_id).ok_or_else(|| AccountsError {
+        code: "invalid_arguments",
+        message: "Account ID must be a non-empty opaque selector/key (no email addresses).".into(),
+    })?;
+    let known = collect_known_subscription_accounts(paths);
+    if let Some(mut matched) = known.into_iter().find(|item| {
+        item.canonical_key.eq_ignore_ascii_case(&clean)
+            || item.aliases.iter().any(|a| a.eq_ignore_ascii_case(&clean))
+    }) {
+        if !matched.aliases.iter().any(|a| a == &clean) {
+            matched.aliases.push(clean);
+        }
+        return Ok(matched);
+    }
+    Ok(SubscriptionTargetInfo {
+        canonical_key: clean.clone(),
+        aliases: vec![clean.clone()],
+        account_id: Some(clean.clone()),
+        provider: infer_provider_from_sub_key(&clean),
+        label: None,
+        plan: None,
+    })
+}
+
+pub fn list_account_subscriptions_json(
+    paths: &AppPaths,
+    settings: &crate::settings::AppSettings,
+    provider_filter: Option<&str>,
+    now: DateTime<Utc>,
+) -> Value {
+    let known = collect_known_subscription_accounts(paths);
+    let filter_prov = provider_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(crate::settings::canonical_subscription_provider);
+    let mut rows = Vec::new();
+    for (key, entry) in &settings.account_subscriptions {
+        let info = known.iter().find(|k| {
+            k.canonical_key == *key || k.aliases.iter().any(|a| a == key)
+        });
+        let provider = info
+            .and_then(|i| i.provider.clone())
+            .or_else(|| infer_provider_from_sub_key(key));
+        if let Some(fp) = filter_prov.as_deref()
+            && provider.as_deref() != Some(fp)
+        {
+            continue;
+        }
+        let allow_rollover = crate::settings::plan_allows_subscription_rollover(
+            info.and_then(|i| i.plan.as_deref()),
+        );
+        let effective =
+            crate::settings::resolve_manual_subscription_until(entry, now, allow_rollover);
+        rows.push(serde_json::json!({
+            "key": key,
+            "accountId": info.and_then(|i| i.account_id.clone()),
+            "provider": provider,
+            "label": info.and_then(|i| i.label.clone()),
+            "plan": info.and_then(|i| i.plan.clone()),
+            "activeUntil": entry.active_until,
+            "renewCycle": entry.renew_cycle,
+            "effectiveUntil": effective,
+            "updatedAt": entry.updated_at,
+        }));
+    }
+    serde_json::json!({
+        "subscriptions": rows,
+        "total": rows.len(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_account_subscription_settings(
+    paths: &AppPaths,
+    settings: &mut crate::settings::AppSettings,
+    action: &str,
+    id: Option<&str>,
+    until: Option<&str>,
+    cycle: Option<&str>,
+    all: bool,
+    provider_filter: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(bool, Value), AccountsError> {
+    match action {
+        "list" => Ok((
+            false,
+            list_account_subscriptions_json(paths, settings, provider_filter, now),
+        )),
+        "set" => {
+            let raw_id = id.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                AccountsError {
+                    code: "invalid_arguments",
+                    message: "Missing --id <account-id>.".into(),
+                }
+            })?;
+            let raw_until = until.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                AccountsError {
+                    code: "invalid_arguments",
+                    message: "Missing --until <YYYY-MM-DD|RFC3339>.".into(),
+                }
+            })?;
+            let raw_cycle = cycle.unwrap_or(crate::settings::SUBSCRIPTION_CYCLE_NONE);
+            let target = resolve_subscription_target(paths, raw_id)?;
+            let alias_refs: Vec<&str> = target.aliases.iter().map(String::as_str).collect();
+            let (stored_key, entry) = settings
+                .set_manual_subscription(
+                    &target.canonical_key,
+                    &alias_refs,
+                    raw_until,
+                    raw_cycle,
+                    Some(now.to_rfc3339()),
+                )
+                .map_err(|msg| AccountsError {
+                    code: "invalid_arguments",
+                    message: msg.into(),
+                })?;
+            let allow_rollover =
+                crate::settings::plan_allows_subscription_rollover(target.plan.as_deref());
+            let effective =
+                crate::settings::resolve_manual_subscription_until(&entry, now, allow_rollover);
+            Ok((
+                true,
+                serde_json::json!({
+                    "action": "set",
+                    "key": stored_key,
+                    "requestedId": raw_id,
+                    "accountId": target.account_id,
+                    "provider": target.provider,
+                    "label": target.label,
+                    "plan": target.plan,
+                    "activeUntil": entry.active_until,
+                    "renewCycle": entry.renew_cycle,
+                    "effectiveUntil": effective,
+                    "total": settings.account_subscriptions.len(),
+                }),
+            ))
+        }
+        "clear" => {
+            if all {
+                let removed = settings.account_subscriptions.len();
+                settings.account_subscriptions.clear();
+                return Ok((
+                    removed > 0,
+                    serde_json::json!({
+                        "action": "clear",
+                        "all": true,
+                        "removed": removed,
+                        "total": 0,
+                    }),
+                ));
+            }
+            let raw_id = id.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                AccountsError {
+                    code: "invalid_arguments",
+                    message: "Specify --id <account-id> or --all.".into(),
+                }
+            })?;
+            let target = resolve_subscription_target(paths, raw_id)?;
+            let alias_refs: Vec<&str> = target.aliases.iter().map(String::as_str).collect();
+            let removed = settings.clear_manual_subscription(&target.canonical_key, &alias_refs);
+            Ok((
+                removed,
+                serde_json::json!({
+                    "action": "clear",
+                    "key": target.canonical_key,
+                    "requestedId": raw_id,
+                    "removed": usize::from(removed),
+                    "total": settings.account_subscriptions.len(),
+                }),
+            ))
+        }
+        _ => Err(AccountsError {
+            code: "invalid_arguments",
+            message: "Use accounts subscription list|set|clear.".into(),
+        }),
+    }
 }
 
 #[cfg(test)]

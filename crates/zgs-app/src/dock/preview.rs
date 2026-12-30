@@ -1343,9 +1343,16 @@ impl PreviewCard {
         // can drive the "active until" label and the expired state.
         let plan_end = card.subscription_active_until;
         let billing = &card.benefits;
+        let is_manual_sub = billing.subscription_source.as_deref() == Some("manual");
+        let is_auto_cycle = matches!(
+            billing.subscription_renew_cycle.as_deref(),
+            Some("monthly" | "yearly")
+        ) && billing.subscription_will_renew != Some(false);
         let period = plan_end.or(billing.billing_end);
         let label = if plan_end.is_none() && billing.billing_end.is_some() {
             if zh { "计费周期" } else { "Billing cycle" }
+        } else if plan_end.is_some() && is_auto_cycle && !expired {
+            if zh { "订阅续费日" } else { "Renews on" }
         } else if zh {
             "订阅有效期"
         } else {
@@ -1380,8 +1387,26 @@ impl PreviewCard {
         c.text(Right, if expired { ROSE } else { WHITE }, 103, 133, 174, period_text);
         if ui.hit(14, 119, 272, 27) {
             c.highlight(14, 120, 272, 26, tint);
+            let detail_tag = if is_manual_sub {
+                match billing.subscription_renew_cycle.as_deref() {
+                    Some("monthly") => if zh { " · 手动按月" } else { " · manual monthly" },
+                    Some("yearly") => if zh { " · 手动按年" } else { " · manual yearly" },
+                    _ => if zh { " · 手动" } else { " · manual" },
+                }
+            } else if plan_end.is_some() {
+                match billing.subscription_will_renew {
+                    Some(false) => if zh { " · 不自动续费" } else { " · no auto-renew" },
+                    Some(true) => if zh { " · 自动续费" } else { " · auto-renew" },
+                    None => "",
+                }
+            } else {
+                ""
+            };
             let value = period
-                .map(|end| end.with_timezone(&Local).format("%Y/%m/%d %H:%M %:z").to_string())
+                .map(|end| {
+                    let fmt = if is_manual_sub { "%Y/%m/%d" } else { "%Y/%m/%d %H:%M %:z" };
+                    format!("{}{detail_tag}", end.with_timezone(&Local).format(fmt))
+                })
                 .unwrap_or_else(|| {
                     if zh { "服务方没有返回日期".to_string() } else { "No provider date".into() }
                 });

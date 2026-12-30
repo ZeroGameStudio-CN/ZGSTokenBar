@@ -86,6 +86,18 @@ test('subscription badges retain reported zeroes, expiry and billing semantics',
   assert.doesNotMatch(expCardBadges, /badge gen/);
   assert.equal(page.window.badges({ provider: 'codex' }).length, 0);
   assert.match(page.window.badges({ benefits: { creditsUnlimited: true } }).join(' '), /不限/);
+  const codexNoRenew = page.window.badges({
+    provider: 'codex',
+    subscriptionActiveUntil: '2099-01-12T05:05:05Z',
+    benefits: { subscriptionSource: 'provider', subscriptionWillRenew: false },
+  }).join(' ');
+  assert.match(codexNoRenew, /到期 2099\/01\/12 · 不续费/);
+  const manualMonthly = page.window.badges({
+    provider: 'antigravity',
+    subscriptionActiveUntil: '2099-01-15T15:59:59Z',
+    benefits: { subscriptionSource: 'manual', subscriptionRenewCycle: 'monthly', subscriptionWillRenew: true },
+  }).join(' ');
+  assert.match(manualMonthly, /续费 2099\/01\/15 · 手动按月/);
   const todayLocal = '2026-12-27';
   const nowLocal = (() => {
     const d = new Date();

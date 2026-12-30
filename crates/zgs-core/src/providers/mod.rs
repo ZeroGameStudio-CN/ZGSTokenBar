@@ -108,6 +108,12 @@ pub struct QuotaBenefits {
     pub billing_end: Option<DateTime<Utc>>,
     pub credits_unlimited: bool,
     pub has_credits: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_will_renew: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_renew_cycle: Option<String>,
 }
 
 impl QuotaBenefits {
@@ -225,6 +231,39 @@ impl QuotaCard {
             attempted_at: None,
             error: None,
         }
+    }
+
+    /// Project a card with user-configured local subscription fallback from `AppSettings`.
+    /// Provider-reported live dates always take precedence and are never overwritten.
+    pub fn with_manual_subscription(&self, settings: &AppSettings, now: DateTime<Utc>) -> Self {
+        let mut card = self.clone();
+        if card.subscription_active_until.is_some()
+            && card.benefits.subscription_source.as_deref() != Some("manual")
+        {
+            if card.benefits.subscription_source.is_none() {
+                card.benefits.subscription_source = Some("provider".into());
+            }
+            return card;
+        }
+        if let Some((_, entry)) = settings.find_manual_subscription(
+            &card.provider,
+            &card.key,
+            card.selector.as_deref(),
+            card.identity_hash.as_deref(),
+        ) {
+            let allow_rollover =
+                crate::settings::plan_allows_subscription_rollover(card.badge.as_deref());
+            if let Some(until) =
+                crate::settings::resolve_manual_subscription_until(entry, now, allow_rollover)
+            {
+                card.subscription_active_until = Some(until);
+                card.benefits.subscription_source = Some("manual".into());
+                card.benefits.subscription_renew_cycle = Some(entry.renew_cycle.clone());
+                card.benefits.subscription_will_renew =
+                    Some(entry.renew_cycle != crate::settings::SUBSCRIPTION_CYCLE_NONE);
+            }
+        }
+        card
     }
 
     /// Returns per-account today tokens for the current LOCAL calendar date
@@ -516,7 +555,7 @@ impl QuotaEngine {
         ) = tokio::join!(
             async {
                 if need_codex {
-                    self.fetch_codex_with_creds(codex_creds, now).await
+                    self.fetch_codex_with_creds(codex_creds, &prev_cards, now).await
                 } else {
                     Vec::new()
                 }
@@ -679,7 +718,12 @@ impl QuotaEngine {
 
     // ─────────────────────────── CODEX (bounded 3x parallel) ───────────────────────────
 
-    async fn fetch_codex_with_creds(&self, creds: Vec<CodexCred>, now: DateTime<Utc>) -> Vec<QuotaCard> {
+    async fn fetch_codex_with_creds(
+        &self,
+        creds: Vec<CodexCred>,
+        prev_cards: &HashMap<String, QuotaCard>,
+        now: DateTime<Utc>,
+    ) -> Vec<QuotaCard> {
         if creds.is_empty() {
             return Vec::new();
         }
@@ -688,10 +732,11 @@ impl QuotaEngine {
         for (idx, cred) in creds.into_iter().enumerate() {
             let client = self.client.clone();
             let paths = self.paths.clone();
+            let prev_card = prev_cards.get(&cred.key).cloned();
             let permit_sem = sem.clone();
             set.spawn(async move {
                 let _permit = permit_sem.acquire_owned().await.ok();
-                (idx, fetch_single_codex(&client, &paths, cred, now).await)
+                (idx, fetch_single_codex(&client, &paths, cred, prev_card.as_ref(), now).await)
             });
         }
         let mut indexed = Vec::new();

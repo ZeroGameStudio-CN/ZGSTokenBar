@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 use zgs_core::PRODUCT_VERSION;
 use zgs_core::ipc::{ApiRequestEnvelope, ApiResponseEnvelope, UiBounds};
 use zgs_core::providers::accounts::{
-    list_cockpit_accounts, manage_codex_accounts, manage_provider_accounts, sync_cockpit_accounts,
+    apply_account_subscription_settings, list_cockpit_accounts, manage_codex_accounts,
+    manage_provider_accounts, sync_cockpit_accounts,
 };
 use zgs_core::reset_forecast::{ResetForecastSnapshot, refresh_reset_forecast};
 use zgs_core::settings::{
@@ -532,6 +533,49 @@ pub(super) async fn handle_ipc_request(
                     ApiResponseEnvelope::ok(rid, json!(res))
                 }
                 Err(e) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
+            }
+        }
+        "accounts.subscription" => {
+            let action = params
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list")
+                .to_string();
+            let id = params.get("id").and_then(|v| v.as_str()).map(String::from);
+            let until = params.get("until").and_then(|v| v.as_str()).map(String::from);
+            let cycle = params.get("cycle").and_then(|v| v.as_str()).map(String::from);
+            let provider = params
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let all = params.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            match persist_settings_ipc(&state, &rt, true, false, move |s, draft| {
+                apply_account_subscription_settings(
+                    &s.paths,
+                    draft,
+                    &action,
+                    id.as_deref(),
+                    until.as_deref(),
+                    cycle.as_deref(),
+                    all,
+                    provider.as_deref(),
+                    chrono::Utc::now(),
+                )
+                .map_err(|e| (e.code, e.message, false))
+            })
+            .await
+            {
+                Ok((res, changed)) => {
+                    if changed {
+                        {
+                            let mut s = write_state(&state);
+                            s.revs.quota += 1;
+                        }
+                        notify_state_dirty(&state, main_hwnd);
+                    }
+                    ApiResponseEnvelope::ok(rid, res)
+                }
+                Err((code, msg, retryable)) => ApiResponseEnvelope::err(rid, code, &msg, retryable),
             }
         }
         "codex.accounts.manage" => {

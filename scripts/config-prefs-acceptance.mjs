@@ -121,6 +121,32 @@ assert.equal(enabledRouter.result.enabled, true);
 const disabledRouter = invoke(['--profile', 'headless', 'plugin', 'disable', 'zgstokenbar.monitor.router']);
 assert.equal(disabledRouter.result.enabled, false);
 
+const accountsHelp = invoke(['accounts', 'help']);
+assert.ok(accountsHelp.result.some(line => line.includes('accounts subscription set')));
+const subHelp = invoke(['accounts', 'subscription', 'help']);
+assert.ok(subHelp.result.some(line => line.includes('--cycle none|monthly|yearly')));
+
+const badSubEmail = invoke(['--profile', 'headless', 'accounts', 'subscription', 'set', '--id', 'user@example.com', '--until', '2027-01-15'], 2);
+assert.equal(badSubEmail.error.code, 'invalid_arguments');
+const badSubDate = invoke(['--profile', 'headless', 'accounts', 'subscription', 'set', '--id', 'antigravity.54cd034398', '--until', 'bad-date'], 2);
+assert.equal(badSubDate.error.code, 'invalid_arguments');
+
+const subSet = invoke(['--profile', 'headless', 'accounts', 'subscription', 'set', '--id', 'antigravity.54cd034398', '--until', '2027-01-15', '--cycle', 'monthly']);
+assert.equal(subSet.result.action, 'set');
+assert.equal(subSet.result.key, 'antigravity.54cd034398');
+assert.equal(subSet.result.activeUntil, '2027-01-15');
+assert.equal(subSet.result.renewCycle, 'monthly');
+assert.equal(subSet.result.total, 1);
+
+const subList = invoke(['--profile', 'headless', 'accounts', 'subscription', 'list', '--provider', 'agy']);
+assert.equal(subList.result.total, 1);
+assert.equal(subList.result.subscriptions[0].key, 'antigravity.54cd034398');
+assert.equal(subList.result.subscriptions[0].renewCycle, 'monthly');
+
+const subClear = invoke(['--profile', 'headless', 'accounts', 'subscription', 'clear', '--id', 'antigravity.54cd034398']);
+assert.equal(subClear.result.removed, 1);
+assert.equal(subClear.result.total, 0);
+
 const futureData = path.join(fixture, 'future-schema-data');
 fs.mkdirSync(futureData, { recursive: true });
 const futurePath = path.join(futureData, 'settings.json');

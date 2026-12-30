@@ -7,8 +7,8 @@ use zgs_core::providers::accounts::{manage_codex_accounts, sync_cockpit_accounts
 use zgs_core::reset_forecast::{ResetForecastSnapshot, is_trusted_notice_url};
 use zgs_core::router::RouterClient;
 use zgs_core::settings::{
-    MODULE_RESET_FORECAST, normalize_reset_forecast_mode, provider_module_id,
-    validate_reset_forecast_url,
+    MODULE_RESET_FORECAST, canonical_subscription_key, normalize_reset_forecast_mode,
+    provider_module_id, validate_reset_forecast_url,
 };
 
 use super::{
@@ -17,6 +17,23 @@ use super::{
     trigger_quota_refresh_with_options, trigger_reset_forecast_refresh,
     trigger_router_history_fetch, write_state,
 };
+
+fn subscription_target_from_msg(v: &Value) -> (Option<String>, Vec<String>) {
+    let provider = v.get("provider").and_then(|x| x.as_str()).unwrap_or("");
+    let card_key = v.get("cardKey").and_then(|x| x.as_str()).unwrap_or("");
+    let selector = v.get("selector").and_then(|x| x.as_str());
+    let id_hash = v.get("identityHash").and_then(|x| x.as_str());
+    let existing_key = v.get("existingKey").and_then(|x| x.as_str());
+    let canon = canonical_subscription_key(provider, card_key, selector, id_hash);
+    let mut aliases = Vec::new();
+    for cand in [Some(card_key), selector, existing_key].into_iter().flatten() {
+        let t = cand.trim();
+        if !t.is_empty() && !aliases.iter().any(|x| x == t) {
+            aliases.push(t.to_string());
+        }
+    }
+    (canon, aliases)
+}
 
 /// Apply a message arriving from the embedded WebView2 UI (non-blocking, with explicit operation feedback!).
 pub fn handle_webview_message(
@@ -285,6 +302,68 @@ pub fn handle_webview_message(
                 save_settings_bg(state, rt, main_hwnd);
                 notify_state_dirty(state, main_hwnd);
                 return Some(UiCommand::SyncPlacement);
+            }
+        }
+        "setAccountSubscription" => {
+            let (canon_opt, aliases) = subscription_target_from_msg(&v);
+            let active_until = v.get("activeUntil").and_then(|x| x.as_str()).unwrap_or("");
+            let renew_cycle = v.get("renewCycle").and_then(|x| x.as_str()).unwrap_or("none");
+            if let Some(canon) = canon_opt {
+                let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+                let ok = {
+                    let mut s = write_state(state);
+                    let zh = s.is_zh();
+                    match s.settings.set_manual_subscription(
+                        &canon,
+                        &alias_refs,
+                        active_until,
+                        renew_cycle,
+                        Some(Utc::now().to_rfc3339()),
+                    ) {
+                        Ok(_) => {
+                            s.revs.settings += 1;
+                            s.revs.quota += 1;
+                            s.set_operation(
+                                "setAccountSubscription",
+                                "success",
+                                if zh { "已保存订阅日期" } else { "Saved subscription date" },
+                            );
+                            true
+                        }
+                        Err(msg) => {
+                            s.set_operation("setAccountSubscription", "error", msg);
+                            false
+                        }
+                    }
+                };
+                if ok {
+                    save_settings_bg(state, rt, main_hwnd);
+                }
+                notify_state_dirty(state, main_hwnd);
+            }
+        }
+        "clearAccountSubscription" => {
+            let (canon_opt, aliases) = subscription_target_from_msg(&v);
+            let canon = canon_opt.unwrap_or_else(|| aliases.first().cloned().unwrap_or_default());
+            let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+            let removed = {
+                let mut s = write_state(state);
+                let zh = s.is_zh();
+                let ch = s.settings.clear_manual_subscription(&canon, &alias_refs);
+                if ch {
+                    s.revs.settings += 1;
+                    s.revs.quota += 1;
+                    s.set_operation(
+                        "clearAccountSubscription",
+                        "success",
+                        if zh { "已清除手动订阅日期" } else { "Cleared manual subscription date" },
+                    );
+                }
+                ch
+            };
+            if removed {
+                save_settings_bg(state, rt, main_hwnd);
+                notify_state_dirty(state, main_hwnd);
             }
         }
         "clearHiddenItems" => {

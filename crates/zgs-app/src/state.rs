@@ -944,6 +944,13 @@ impl SharedAppState {
                 .collect();
             let codex_tiers = self.settings.visible_tiers("codex");
             let agy_tiers = self.settings.visible_tiers("antigravity");
+            let now = Utc::now();
+            let resolved_cards: Vec<_> = self
+                .quota
+                .cards
+                .iter()
+                .map(|c| c.with_manual_subscription(&self.settings, now))
+                .collect();
             let card_meta: BTreeMap<String, Value> = self
                 .quota
                 .cards
@@ -980,6 +987,23 @@ impl SharedAppState {
                     } else {
                         "overflow"
                     };
+                    let manual_sub = self
+                        .settings
+                        .find_manual_subscription(
+                            &c.provider,
+                            &c.key,
+                            c.selector.as_deref(),
+                            c.identity_hash.as_deref(),
+                        )
+                        .map(|(k, v)| {
+                            json!({
+                                "key": k,
+                                "activeUntil": v.active_until,
+                                "renewCycle": v.renew_cycle,
+                            })
+                        });
+                    let provider_has_sub = c.subscription_active_until.is_some()
+                        && c.benefits.subscription_source.as_deref() != Some("manual");
                     (
                         c.key.clone(),
                         json!({
@@ -988,6 +1012,8 @@ impl SharedAppState {
                             "dockStatus": dock_status,
                             "inUse": self.activity.is_card_in_use(c),
                             "windowSamples": self.samples.get(&c.key),
+                            "providerHasSubscription": provider_has_sub,
+                            "manualSubscription": manual_sub,
                         }),
                     )
                 })
@@ -999,16 +1025,20 @@ impl SharedAppState {
                     provider_usd_per_token.insert(prov.to_string(), rate);
                 }
             }
-            let now = Utc::now();
             let rf_now = self.reset_forecast.at(now);
-            let live_advice = recommend_codex_accounts(&self.quota.cards, now);
+            let live_advice = recommend_codex_accounts(&resolved_cards, now);
             let today_local = Local::now().format("%Y-%m-%d").to_string();
+            let resolved_quota = QuotaSnapshot {
+                cards: resolved_cards,
+                captured_at: self.quota.captured_at,
+                deepseek_balance: self.quota.deepseek_balance.clone(),
+            };
             parts.insert(
                 "quota".into(),
                 json!({
                     "rev": self.revs.quota.saturating_add(self.revs.settings),
                     "value": {
-                        "quota": self.quota,
+                        "quota": resolved_quota,
                         "resetForecast": rf_now,
                         "cardMeta": card_meta,
                         "codexAdvice": live_advice,
@@ -1155,19 +1185,22 @@ impl SharedAppState {
                     return None;
                 }
                 let now = Utc::now();
-                let mode = self.settings.ring_window_mode_for(&card.provider);
-                let primary = card.select_primary_and_secondary(mode, &self.settings.antigravity_primary_group).0;
+                let resolved = card.with_manual_subscription(&self.settings, now);
+                let mode = self.settings.ring_window_mode_for(&resolved.provider);
+                let primary = resolved
+                    .select_primary_and_secondary(mode, &self.settings.antigravity_primary_group)
+                    .0;
                 let live_advice = recommend_codex_accounts(&self.quota.cards, now);
                 let advice = live_advice.iter().find(|a| a.key == *key);
                 let forecast = self
                     .settings
                     .is_reset_forecast_enabled()
-                    .then(|| self.reset_forecast.provider(&card.provider).map(|p| p.at(now)))
+                    .then(|| self.reset_forecast.provider(&resolved.provider).map(|p| p.at(now)))
                     .flatten();
                 PreviewCard::quota_with_forecast(
-                    card,
+                    &resolved,
                     primary,
-                    self.activity.is_card_in_use(card),
+                    self.activity.is_card_in_use(&resolved),
                     &self.tokens,
                     advice,
                     self.samples.get(key),
@@ -1329,7 +1362,8 @@ impl SharedAppState {
         let v = frame.as_ref().map(|f| f.viewport()).unwrap_or_default();
         let quota = if let Some(PreviewTarget::Quota(key)) = &self.preview.target {
             let now = Utc::now();
-            self.quota.cards.iter().find(|c| &c.key == key).map(|c| {
+            self.quota.cards.iter().find(|c| &c.key == key).map(|raw_c| {
+                let c = raw_c.with_manual_subscription(&self.settings, now);
                 let mode = self.settings.ring_window_mode_for(&c.provider);
                 let primary = c
                     .select_primary_and_secondary(mode, &self.settings.antigravity_primary_group)

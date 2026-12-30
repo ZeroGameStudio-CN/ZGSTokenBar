@@ -369,9 +369,13 @@ html, body {
 .btn.primary { background: var(--accent); color: #081022; border-color: var(--accent); }
 body.light .btn.primary { color: #ffffff; }
 
-select, input[type=number] {
+select, input[type=number], input[type=date] {
   background: var(--tile); color: var(--hero); border: 1px solid var(--border-hi);
   border-radius: var(--radius-sm); padding: 3px 6px; font: inherit; font-size: 11px;
+  color-scheme: dark;
+}
+body.light select, body.light input[type=number], body.light input[type=date] {
+  color-scheme: light;
 }
 .input-sm { font-size: 10.5px; padding: 1px 5px; }
 .input-num { width: 70px; }
