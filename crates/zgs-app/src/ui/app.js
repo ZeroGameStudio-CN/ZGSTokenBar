@@ -1708,10 +1708,48 @@
         return base.slice(0, 14);
       }
       const sid = String(slotId || '').trim().toLowerCase();
-      if (sid.includes('_m5_') || sid.includes('-m5-') || sid.endsWith('_m5') || sid.startsWith('m5_')) return 'M5';
-      if (sid.startsWith('pob_gui') || sid.startsWith('pob_headless') || sid.startsWith('ze_host')) return '9950';
+      if (
+        sid.includes('_m5_')
+        || sid.includes('-m5-')
+        || sid.endsWith('_m5')
+        || sid.endsWith('-m5')
+        || sid.startsWith('m5_')
+        || sid.startsWith('m5-')
+      ) return 'M5';
+      if (
+        sid.startsWith('pob_gui')
+        || sid.startsWith('pob_headless')
+        || sid.startsWith('p5_headless')
+        || sid.startsWith('p5_gui')
+        || sid.startsWith('p5_')
+        || sid.startsWith('ze_host')
+        || sid.startsWith('local_')
+      ) return '9950';
       return '';
     };
+    const repoPrefix = raw => {
+      const s = String(raw || '').trim();
+      if (!s) return '';
+      const idx = s.indexOf(':');
+      if (idx === 0) return '';
+      return (idx > 0 ? s.slice(0, idx) : s).trim();
+    };
+    const mergedProjs = (() => {
+      const out = [...projs];
+      const seen = new Set();
+      for (const p of out) {
+        if (p?.key) seen.add(String(p.key).trim().toLowerCase());
+        if (p?.name) seen.add(String(p.name).trim().toLowerCase());
+      }
+      for (const s of slots) {
+        const repo = repoPrefix(s?.repoBranchKey);
+        const low = repo.toLowerCase();
+        if (!repo || seen.has(low)) continue;
+        seen.add(low);
+        out.push({ key: repo, name: repo, v6Derived: true });
+      }
+      return out;
+    })();
     const fmtSlotRev = s => {
       if (s?.revisionLabel) return String(s.revisionLabel);
       if (s?.loadedChangeset != null && Number(s.loadedChangeset) > 0) return `cs${s.loadedChangeset}`;
@@ -1824,9 +1862,9 @@
 
     const projBar = $('r-projects');
     if (projBar) {
-      const pHtml = projs.length > 0
+      const pHtml = mergedProjs.length > 0
         ? `<button class="pill ${S.routerProject === 'all' ? 'active' : ''}" data-rproj="all">${t('全部项目', 'All Projects')}</button>` +
-          projs.map(p => `<button class="pill ${S.routerProject === p.key ? 'active' : ''}" data-rproj="${esc(p.key)}">${esc(p.name || p.key.slice(0, 8))}</button>`).join('')
+          mergedProjs.map(p => `<button class="pill ${S.routerProject === p.key ? 'active' : ''}" data-rproj="${esc(p.key)}">${esc(p.name || p.key.slice(0, 8))}</button>`).join('')
         : '';
       setHtml(projBar, pHtml);
     }
@@ -1841,7 +1879,7 @@
       const scopeTag = S.routerSlot
         ? `${t('槽位', 'Slot')} ${S.routerSlot}`
         : (S.routerProject !== 'all'
-            ? (projs.find(p => p.key === S.routerProject)?.name || S.routerProject.slice(0, 8))
+            ? (mergedProjs.find(p => p.key === S.routerProject)?.name || (S.routerProject.length > 24 ? S.routerProject.slice(0, 8) : S.routerProject))
             : t('全部项目', 'All Projects'));
       const rangeLbl = S.routerScope === 'today' ? `${t('今日', 'Today')} (${todayDate})` : `${t('全部历史', 'All-Time')} (${sum.activeDays}${t('天', 'd')})`;
       const denom = Math.max(1, sum.editor + sum.cleanup + sum.other + sum.unmeasured, sum.occupied);
@@ -1897,21 +1935,42 @@
     }
 
     const q = S.routerSearch.trim().toLowerCase();
+    const matchProjectValue = (val, target) => {
+      if (!val || !target) return false;
+      const v = String(val).trim().toLowerCase();
+      const tg = String(target).trim().toLowerCase();
+      if (!v || !tg) return false;
+      return v === tg || v.startsWith(`${tg}:`);
+    };
+    const activeProjObj = S.routerProject !== 'all'
+      ? mergedProjs.find(p => p.key === S.routerProject)
+      : null;
+    const projTargets = S.routerProject !== 'all'
+      ? Array.from(new Set(
+          [S.routerProject, activeProjObj?.key, activeProjObj?.name]
+            .map(x => String(x || '').trim().toLowerCase())
+            .filter(Boolean)
+        ))
+      : [];
+    const matchProject = (item) => {
+      if (S.routerProject === 'all') return true;
+      if (activeProjObj?.verifySlotId && item.slotId
+        && String(item.slotId).trim().toLowerCase() === String(activeProjObj.verifySlotId).trim().toLowerCase()) {
+        return true;
+      }
+      const values = [item.projectKey, item.project, item.projectName, item.repoBranchKey, item.target];
+      return values.some(v => v && projTargets.some(tg => matchProjectValue(v, tg)));
+    };
+    const matchSearch = (item) => {
+      if (!q) return true;
+      const hl = item.hostLabel || fmtHostLabel(item.hostId, item.slotId);
+      const hay = `${item.displayName || ''} ${item.task || ''} ${item.sourceTaskId || ''} ${item.slotDisplayName || ''} ${item.displayLabel || ''} ${item.slotLabel || ''} ${item.slotId || ''} ${hl} ${item.hostId || ''} ${item.repoBranchKey || ''} ${item.phase || ''} ${item.verifyKind || ''}`.toLowerCase();
+      return hay.includes(q);
+    };
     const matchFilter = (item) => {
-      if (S.routerProject !== 'all') {
-        const pObj = projs.find(p => p.key === S.routerProject);
-        const pName = (pObj?.name || '').toLowerCase();
-        const pk = S.routerProject.toLowerCase();
-        const values = [item.projectKey, item.project, item.projectName, item.repoBranchKey, item.target];
-        if (!values.some(v => v && [pk, pName].includes(String(v).toLowerCase()))) return false;
-      }
+      if (!matchProject(item)) return false;
       if (S.routerSlot && (item.slotId || item.slotLabel) !== S.routerSlot) return false;
-      if (q) {
-        const hl = item.hostLabel || fmtHostLabel(item.hostId, item.slotId);
-        const hay = `${item.displayName || ''} ${item.task || ''} ${item.sourceTaskId || ''} ${item.slotLabel || ''} ${item.slotId || ''} ${hl} ${item.hostId || ''} ${item.repoBranchKey || ''} ${item.phase || ''} ${item.verifyKind || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+      return matchSearch(item);
     };
 
     // The native client binds these indices to this exact overview snapshot.
@@ -1921,13 +1980,27 @@
       return Number.isInteger(i) ? vActive[i] : null;
     };
 
-    setText($('r-slots-title'), `${t('验证槽位池', 'Verify Slots')} (${slots.length})`);
+    const filteredSlots = slots.filter(s => {
+      const act = leaseJob(s);
+      const ctx = act ? {
+        ...act,
+        ...s,
+        repoBranchKey: s.repoBranchKey || act.repoBranchKey,
+        hostId: s.hostId || act.hostId,
+        hostLabel: s.hostLabel || act.hostLabel,
+      } : s;
+      return matchProject(ctx) && matchSearch(ctx);
+    });
+    const slotCountTxt = (S.routerProject !== 'all' || q)
+      ? `${filteredSlots.length}/${slots.length}`
+      : `${slots.length}`;
+    setText($('r-slots-title'), `${t('验证槽位池', 'Verify Slots')} (${slotCountTxt})`);
     setText($('r-slots-sub'), S.routerSlot
       ? `${t('已按槽位筛选', 'Filtered')}: ${S.routerSlot} (${t('再点取消', 'click to clear')})`
-      : `${projs.length} ${t('个项目 · 点击槽位筛选', 'projects · click slot')}`);
+      : `${mergedProjs.length} ${t('个项目 · 点击槽位筛选', 'projects · click slot')}`);
     const slotsGrid = $('r-slots-grid');
     if (slotsGrid) {
-      const slotItems = slots.map(s => {
+      const slotItems = filteredSlots.map(s => {
         const sid = s.slotId || s.displayLabel || '';
         const selected = S.routerSlot && S.routerSlot === sid;
         const st = s.state || 'idle';
@@ -1945,7 +2018,7 @@
         return { sid, lbl: cleanSlotName(s), hostLbl, canCheckin, selected, st, busy, reclaiming, alert, act, startedTs, hbTs: busy ? s.heartbeatAt : null, taskLbl, ramStr, mode, rev };
       });
       const slotsHtml = slotItems.length === 0
-        ? `<div class="muted">${t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`
+        ? `<div class="muted">${slots.length > 0 ? t('当前筛选范围内无匹配槽位', 'No matching slots in filter') : t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`
         : slotItems.map(x => {
             const startedMs = x.busy ? toEpochMs(x.startedTs) : null;
             const hbMs = toEpochMs(x.hbTs);
@@ -1979,7 +2052,14 @@
       const lease = s.currentLease;
       if (!lease) continue;
       const a = leaseJob(s) || s;
-      if (!matchFilter(a)) continue;
+      const filterItem = a === s ? s : {
+        ...s,
+        ...a,
+        repoBranchKey: a.repoBranchKey || s.repoBranchKey,
+        hostId: a.hostId || s.hostId,
+        hostLabel: a.hostLabel || s.hostLabel,
+      };
+      if (!matchFilter(filterItem)) continue;
       const hostLbl = s.hostLabel || fmtHostLabel(s.hostId, s.slotId);
       const canCheckin = slotCanCheckin(s);
       allActive.push({
@@ -2635,6 +2715,7 @@
       post('moveBlock', { blockId: el.dataset.moveBlk, beforeBlockId: el.dataset.moveBefore || null });
     } else if (el.dataset.rproj !== undefined) {
       S.routerProject = el.dataset.rproj;
+      S.routerSlot = '';
       post('selectRouterProject', { projectKey: S.routerProject });
       S.dirty.add('router'); scheduleFlush();
     } else if (el.dataset.rslot !== undefined) {

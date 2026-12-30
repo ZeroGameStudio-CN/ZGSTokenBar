@@ -730,20 +730,35 @@ async fn dual_source_v6_primary_merges_direct_projects_days_and_falls_back_clean
                     })),
                     "/api/verify/history" => ("200 OK", json!({
                         "available": true,
-                        "items": [{
-                            "id": "verify:v6-1",
-                            "slotId": "POB_M5_Verify_03",
-                            "slotLabel": "POB_M5_Verify_03",
-                            "displayName": "land:m5-equal-checkin",
-                            "verifyOnly": false,
-                            "landedChangeset": 21189,
-                            "createdLocal": "2026-12-30T02:15:43+08:00",
-                            "outcome": "completed",
-                            "occupiedSeconds": 55.0,
-                            "executionSeconds": 55.0
-                        }],
-                        "total": 1,
-                        "limit": 1,
+                        "items": [
+                            {
+                                "id": "verify:v6-1",
+                                "slotId": "POB_M5_Verify_03",
+                                "slotLabel": "POB_M5_Verify_03",
+                                "repoBranchKey": "POB:/main",
+                                "displayName": "land:m5-equal-checkin",
+                                "verifyOnly": false,
+                                "landedChangeset": 21189,
+                                "createdLocal": "2026-12-30T02:15:43+08:00",
+                                "outcome": "completed",
+                                "occupiedSeconds": 55.0,
+                                "executionSeconds": 55.0
+                            },
+                            {
+                                "id": "verify:v6-p5-1",
+                                "slotId": "P5_Headless_01",
+                                "slotLabel": "P5_Headless_01",
+                                "repoBranchKey": "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912",
+                                "displayName": "verify:p5-polish",
+                                "verifyOnly": true,
+                                "createdLocal": "2026-12-30T03:00:00+08:00",
+                                "outcome": "completed",
+                                "occupiedSeconds": 40.0,
+                                "executionSeconds": 40.0
+                            }
+                        ],
+                        "total": 2,
+                        "limit": 100,
                         "offset": 0
                     })),
                     _ => ("404 Not Found", json!({"error": "not found"})),
@@ -791,7 +806,7 @@ async fn dual_source_v6_primary_merges_direct_projects_days_and_falls_back_clean
     assert_eq!(hist_fb["items"][0]["slotLabel"], "POB_M5_Verify_03");
     assert_eq!(hist_fb["items"][0]["hostLabel"], "M5");
 
-    // 3) Direct Core down, v6 up -> stays available and derives non-zero days from v6 items!
+    // 3) Direct Core down, v6 up -> stays available, derives non-zero days, and filters v6-only projects cleanly!
     v6_down.store(false, Ordering::SeqCst);
     dc_down.store(true, Ordering::SeqCst);
     let v6_only = c.poll_overview().await;
@@ -801,5 +816,16 @@ async fn dual_source_v6_primary_merges_direct_projects_days_and_falls_back_clean
     let derived_days = c.fetch_all_history_days(&[], true).await;
     assert_eq!(derived_days.len(), 1);
     assert_eq!(derived_days[0].date, "2026-12-30");
-    assert!((derived_days[0].occupied_seconds - 55.0).abs() < 0.01);
+    assert!((derived_days[0].occupied_seconds - 95.0).abs() < 0.01);
+
+    let (p5_items, p5_total, p5_days, p5_meta) = c
+        .fetch_scoped_history_filtered(&[], true, "ZGSProject_5", None, "all", "all", "all", "", 0, 50)
+        .await;
+    assert!(!p5_meta.incomplete);
+    assert_eq!(p5_total, 1);
+    assert_eq!(p5_items.len(), 1);
+    assert_eq!(p5_items[0]["id"], "verify:v6-p5-1");
+    assert_eq!(p5_items[0]["hostLabel"], "9950");
+    assert_eq!(p5_days.len(), 1);
+    assert!((p5_days[0].occupied_seconds - 40.0).abs() < 0.01);
 }

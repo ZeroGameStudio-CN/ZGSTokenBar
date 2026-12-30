@@ -215,6 +215,34 @@ pub fn merge_history_days(sources: &[Vec<RouterDayBucket>]) -> Vec<RouterDayBuck
     by_date.into_values().rev().collect()
 }
 
+/// Extract the repository prefix from a `repoBranchKey` (e.g. `"ZGSProject_5:/main/foo"` -> `"ZGSProject_5"`).
+pub fn repo_prefix_from_branch_key(repo_branch_key: &str) -> Option<&str> {
+    let trimmed = repo_branch_key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefix = match trimmed.find(':') {
+        Some(0) => return None,
+        Some(idx) => trimmed[..idx].trim(),
+        None => trimmed,
+    };
+    (!prefix.is_empty()).then_some(prefix)
+}
+
+/// Match a candidate field (`repoBranchKey`, `projectName`, etc.) against a project/repo name:
+/// case-insensitive exact match OR `<project>:` prefix match.
+pub fn matches_project_token(value: &str, project: &str) -> bool {
+    let v = value.trim();
+    let p = project.trim();
+    if v.is_empty() || p.is_empty() {
+        return false;
+    }
+    if v.eq_ignore_ascii_case(p) {
+        return true;
+    }
+    repo_prefix_from_branch_key(v).is_some_and(|prefix| prefix.eq_ignore_ascii_case(p))
+}
+
 /// Resolve the Verify Router `/api/verify/history?scope=...` query value for a selected project/slot.
 pub fn resolve_verify_history_scope(
     projects: &[Value],
@@ -255,6 +283,16 @@ pub fn resolve_verify_history_scope(
         {
             return format!("project:{name}");
         }
+    }
+    let trimmed = project_key.trim();
+    let repo = trimmed
+        .strip_prefix("project:")
+        .or_else(|| trimmed.strip_prefix("repo:"))
+        .or_else(|| trimmed.strip_prefix("v6:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if !repo.is_empty() && !is_hex(repo, 64) {
+        return format!("project:{repo}");
     }
     "all".into()
 }
@@ -425,11 +463,20 @@ pub fn infer_host_label_from_slot(slot_id: &str) -> Option<String> {
         return None;
     }
     let low = trimmed.to_ascii_lowercase();
-    if low.contains("_m5_") || low.contains("-m5-") || low.ends_with("_m5") || low.starts_with("m5_") {
+    if low.contains("_m5_")
+        || low.contains("-m5-")
+        || low.ends_with("_m5")
+        || low.ends_with("-m5")
+        || low.starts_with("m5_")
+        || low.starts_with("m5-")
+    {
         return Some("M5".into());
     }
     if low.starts_with("pob_gui")
         || low.starts_with("pob_headless")
+        || low.starts_with("p5_headless")
+        || low.starts_with("p5_gui")
+        || low.starts_with("p5_")
         || low.starts_with("ze_host")
         || low.starts_with("local_")
     {
@@ -1070,26 +1117,58 @@ fn filter_verify_history_items(
                         return false;
                     }
                 } else if let Some(primary) = scope.strip_prefix("primary:") {
-                    let norm_p = primary.replace('\\', "/").to_ascii_lowercase();
+                    let norm_p = primary.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
                     let p = it
                         .get("primaryProjectPath")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .replace('\\', "/")
+                        .trim_end_matches('/')
                         .to_ascii_lowercase();
-                    if !p.is_empty() && p != norm_p {
-                        return false;
+                    if !p.is_empty() {
+                        if p != norm_p {
+                            return false;
+                        }
+                    } else {
+                        let repo = norm_p.rsplit('/').next().unwrap_or("");
+                        let matched = !repo.is_empty()
+                            && [
+                                it.get("repoBranchKey").and_then(Value::as_str),
+                                it.get("projectName").and_then(Value::as_str),
+                                it.get("project").and_then(Value::as_str),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .any(|v| matches_project_token(v, repo));
+                        if !matched {
+                            return false;
+                        }
                     }
                 } else if let Some(proj) = scope.strip_prefix("project:") {
-                    let pl = proj.to_ascii_lowercase();
-                    let hay = format!(
-                        "{} {} {}",
-                        it["projectName"].as_str().unwrap_or(""),
-                        it["repoBranchKey"].as_str().unwrap_or(""),
-                        it["slotId"].as_str().unwrap_or("")
-                    )
-                    .to_ascii_lowercase();
-                    if !hay.contains(&pl) {
+                    let repo = proj.trim();
+                    let path_base = it
+                        .get("primaryProjectPath")
+                        .and_then(Value::as_str)
+                        .map(|s| s.replace('\\', "/"))
+                        .and_then(|s| s.trim_end_matches('/').rsplit('/').next().map(str::to_string));
+                    let direct_match = [
+                        it.get("repoBranchKey").and_then(Value::as_str),
+                        it.get("projectName").and_then(Value::as_str),
+                        it.get("project").and_then(Value::as_str),
+                        path_base.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| matches_project_token(v, repo));
+                    let slot_fallback = !direct_match
+                        && it.get("repoBranchKey").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+                        && it.get("projectName").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
+                        && it.get("slotId").and_then(Value::as_str).is_some_and(|sid| {
+                            let s = sid.trim().to_ascii_lowercase();
+                            let r = repo.to_ascii_lowercase();
+                            !r.is_empty() && (s == r || s.starts_with(&format!("{r}_")) || s.starts_with(&format!("{r}-")))
+                        });
+                    if !direct_match && !slot_fallback {
                         return false;
                     }
                 }
@@ -1170,8 +1249,12 @@ pub fn stamp_verify_clocks(overview: &mut Value, now: f64) {
         for slot in slots.as_array_mut().into_iter().flatten().filter(|s| s.is_object()) {
             slot["currentLease"] = current_lease(slot, active, now).unwrap_or(Value::Null);
             let sid = slot["slotId"].as_str().map(str::trim).unwrap_or("").to_string();
-            if let Some(host_id) = slot["hostId"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                let hl = format_host_label(host_id);
+            let host_label = slot["hostId"]
+                .as_str()
+                .map(format_host_label)
+                .filter(|s| !s.is_empty())
+                .or_else(|| infer_host_label_from_slot(&sid));
+            if let Some(hl) = host_label {
                 if !sid.is_empty() {
                     slot_host_map.insert(sid.clone(), hl.clone());
                 }
@@ -1320,11 +1403,6 @@ impl RouterClient {
         }
     }
 
-    /// Alias of [`RouterClient::new`] for configurable Direct Core endpoint tests.
-    pub fn with_base_url(base_url: &str) -> Self {
-        Self::new(base_url)
-    }
-
     /// Dual-source client preferring `verify_v6_base_url` (`18762`) for Verify Pool with
     /// transparent fallback to `base_url` (`18761`) while keeping Direct Core projects intact.
     pub fn with_urls(base_url: &str, verify_v6_base_url: &str) -> Self {
@@ -1335,12 +1413,6 @@ impl RouterClient {
             verify_base_url: (!verify.is_empty() && verify != base).then_some(verify),
             base_url: base,
         }
-    }
-
-    pub fn with_verify_base_url(mut self, verify_v6_base_url: &str) -> Self {
-        let verify = verify_v6_base_url.trim_end_matches('/').to_string();
-        self.verify_base_url = (!verify.is_empty() && verify != self.base_url).then_some(verify);
-        self
     }
 
     async fn read_body_bounded(
@@ -1399,11 +1471,6 @@ impl RouterClient {
         val.as_array()
             .cloned()
             .ok_or_else(|| "Invalid project catalog".into())
-    }
-
-    pub async fn read_verify_health(&self) -> Result<Value, String> {
-        let base = self.verify_base_url.as_deref().unwrap_or(&self.base_url);
-        self.get_json_from(base, "api/health").await
     }
 
     async fn read_v6_verify_snapshot(&self) -> Option<(Value, Option<Value>)> {
@@ -1586,18 +1653,6 @@ impl RouterClient {
         self.get_json(&route).await
     }
 
-    pub async fn read_project_history(
-        &self,
-        project_key: &str,
-        day: &str,
-        query: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Value, String> {
-        self.read_project_history_filtered(project_key, day, "all", "all", query, offset, limit)
-            .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn read_project_history_filtered(
         &self,
@@ -1728,7 +1783,12 @@ impl RouterClient {
                     }
                 }
             } else {
-                cursors.push(Cursor { project: Some((project_key, project_key)), ..Default::default() });
+                let in_direct_projects = projects
+                    .iter()
+                    .any(|p| p.get("key").and_then(Value::as_str) == Some(project_key));
+                if in_direct_projects || !supports_verify {
+                    cursors.push(Cursor { project: Some((project_key, project_key)), ..Default::default() });
+                }
             }
         }
         let mut sources: Vec<Vec<RouterDayBucket>> = Vec::new();
@@ -1867,32 +1927,6 @@ impl RouterClient {
         (items, final_total, merged_days, meta)
     }
 
-    pub async fn fetch_scoped_history(
-        &self,
-        projects: &[Value],
-        supports_verify: bool,
-        project_key: &str,
-        slot_id: Option<&str>,
-        day: &str,
-        limit: usize,
-    ) -> (Vec<Value>, usize, Vec<RouterDayBucket>) {
-        let (items, total, days, _) = self
-            .fetch_scoped_history_filtered(
-                projects,
-                supports_verify,
-                project_key,
-                slot_id,
-                day,
-                "all",
-                "all",
-                "",
-                0,
-                limit,
-            )
-            .await;
-        (items, total, days)
-    }
-
     pub async fn export_csv(&self, project_key: &str) -> Result<String, String> {
         let url = format!("{}/api/export?project={}", self.base_url, url_encode(project_key));
         let resp = self
@@ -1906,29 +1940,6 @@ impl RouterClient {
         }
         let bytes = Self::read_body_bounded(resp, 16 * 1024 * 1024, "Router export too large").await?;
         String::from_utf8(bytes).map_err(|e| e.to_string())
-    }
-
-    pub async fn send_control(
-        &self,
-        instance_id: &str,
-        project_key: &str,
-        request_id: &str,
-        action: &str,
-        queue_version: Option<&str>,
-        position: Option<i64>,
-        queued_only: bool,
-    ) -> Result<Value, String> {
-        self.send_qualified_control(
-            instance_id,
-            project_key,
-            request_id,
-            action,
-            queue_version,
-            position,
-            queued_only,
-            None,
-        )
-        .await
     }
 
     pub async fn send_qualified_control(
@@ -2679,5 +2690,117 @@ mod tests {
         // Wire round-trip via to_api_json -> from_json preserves every field.
         let rt = RouterDayBucket::from_json(&days[0].to_api_json()).unwrap();
         assert_eq!(rt, days[0]);
+    }
+
+    #[test]
+    fn p5_slot_host_inference_prefers_m5_before_local_prefixes() {
+        assert_eq!(infer_host_label_from_slot("P5_Headless_01").as_deref(), Some("9950"));
+        assert_eq!(infer_host_label_from_slot("P5_GUI").as_deref(), Some("9950"));
+        assert_eq!(infer_host_label_from_slot("p5_verify_local").as_deref(), Some("9950"));
+        assert_eq!(infer_host_label_from_slot("P5_M5_Verify_01").as_deref(), Some("M5"));
+        assert_eq!(infer_host_label_from_slot("p5-m5-verify-02").as_deref(), Some("M5"));
+        assert_eq!(infer_host_label_from_slot("P5_M5").as_deref(), Some("M5"));
+        assert_eq!(infer_host_label_from_slot("ZE_Host_01").as_deref(), Some("9950"));
+        assert_eq!(infer_host_label_from_slot("ZE_M5_Verify_01").as_deref(), Some("M5"));
+        assert_eq!(infer_host_label_from_slot("unknown_slot"), None);
+
+        let mut hist = vec![
+            json!({"slotId": "P5_Headless_01", "repoBranchKey": "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912"}),
+            json!({"slotId": "P5_M5_Verify_01", "repoBranchKey": "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912"}),
+        ];
+        normalize_verify_history_items(&mut hist);
+        assert_eq!(hist[0]["hostLabel"], "9950");
+        assert_eq!(hist[1]["hostLabel"], "M5");
+    }
+
+    #[test]
+    fn repo_prefix_matching_and_v6_history_scope_filter_accurately() {
+        assert_eq!(
+            repo_prefix_from_branch_key("ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912"),
+            Some("ZGSProject_5")
+        );
+        assert_eq!(repo_prefix_from_branch_key("POB:/main"), Some("POB"));
+        assert_eq!(repo_prefix_from_branch_key("zeroengine:/main"), Some("zeroengine"));
+        assert_eq!(repo_prefix_from_branch_key(":/main"), None);
+
+        assert!(matches_project_token(
+            "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912",
+            "ZGSProject_5"
+        ));
+        assert!(matches_project_token(
+            "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912",
+            "zgsproject_5"
+        ));
+        assert!(!matches_project_token("ZGSProject_5:/main", "ZGSProject"));
+        assert!(!matches_project_token("POB_Tools:/main", "POB"));
+
+        // Synthetic v6-only project keys resolve to project:<repo> instead of falling open to "all".
+        assert_eq!(resolve_verify_history_scope(&[], "ZGSProject_5", None), "project:ZGSProject_5");
+        assert_eq!(resolve_verify_history_scope(&[], "zeroengine", None), "project:zeroengine");
+
+        let rows = vec![
+            json!({
+                "id": "p5-1",
+                "slotId": "P5_Headless_01",
+                "repoBranchKey": "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912",
+                "outcome": "completed"
+            }),
+            json!({
+                "id": "p5-2",
+                "slotId": "P5_M5_Verify_01",
+                "repoBranchKey": "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912",
+                "outcome": "completed"
+            }),
+            json!({
+                "id": "pob-1",
+                "slotId": "POB_M5_Verify_01",
+                "repoBranchKey": "POB:/main",
+                "outcome": "completed"
+            }),
+            json!({
+                "id": "ze-1",
+                "slotId": "ZE_Host_01",
+                "repoBranchKey": "zeroengine:/main/fix-pob-collision",
+                "outcome": "completed"
+            }),
+            json!({
+                "id": "legacy-primary",
+                "slotId": "POB_Headless",
+                "primaryProjectPath": "D:\\unity\\projects\\POB",
+                "outcome": "completed"
+            }),
+        ];
+
+        // `primary:` filters v6 rows (which lack primaryProjectPath) by repo prefix instead of failing open.
+        let p5_primary = filter_verify_history_items(
+            &rows,
+            "primary:D:/unity/projects/ZGSProject_5",
+            "all",
+            "all",
+            "all",
+            "",
+        );
+        let p5_ids: Vec<&str> = p5_primary.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(p5_ids, vec!["p5-1", "p5-2"]);
+
+        let pob_primary = filter_verify_history_items(
+            &rows,
+            "primary:D:/unity/projects/POB",
+            "all",
+            "all",
+            "all",
+            "",
+        );
+        let pob_ids: Vec<&str> = pob_primary.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(pob_ids, vec!["pob-1", "legacy-primary"]);
+
+        // `project:` matches repo prefix case-insensitively without false positives from branch names.
+        let pob_proj = filter_verify_history_items(&rows, "project:pob", "all", "all", "all", "");
+        let pob_proj_ids: Vec<&str> = pob_proj.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(pob_proj_ids, vec!["pob-1", "legacy-primary"]);
+
+        let ze_proj = filter_verify_history_items(&rows, "project:zeroengine", "all", "all", "all", "");
+        let ze_ids: Vec<&str> = ze_proj.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ze_ids, vec!["ze-1"]);
     }
 }

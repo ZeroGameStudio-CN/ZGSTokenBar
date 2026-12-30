@@ -264,6 +264,110 @@ test('router v6 panel surfaces M5/9950 hosts, checkin badges, compute admission,
   assert.doesNotMatch(hist, /POB 无头/);
 });
 
+test('router multi-project chips merge v6 repo prefixes, filter slots/jobs by repoBranchKey prefix, and infer P5 hosts', () => {
+  const {S, patchRouter, elements} = panelHarness(
+    'r-projects', 'r-slots-title', 'r-slots-sub', 'r-slots-grid',
+    'r-active-section', 'r-queue-card', 'r-history-card', 'r-occ-card',
+  );
+  S.mountedView = 'router';
+  const p5Branch = 'ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912';
+  const active = [
+    {id: 'run-pob', slotId: 'POB_M5_Verify_01', repoBranchKey: 'POB:/main', phase: 'verifying', displayName: 'verify:pob-main'},
+    {id: 'run-p5', slotId: 'P5_M5_Verify_01', repoBranchKey: p5Branch, phase: 'staging_candidate', displayName: 'land:p5-polish'},
+  ];
+  const slots = [
+    {slotId: 'POB_M5_Verify_01', hostId: 'zgs-dev-macos-01', repoBranchKey: 'POB:/main', state: 'leased', currentLease: {submissionId: 'run-pob', activeIndex: 0, occupiedSince: 1700000000}},
+    {slotId: 'POB_Tools_01', hostId: 'local', repoBranchKey: 'POB_Tools:/main', state: 'clean', currentLease: null},
+    {slotId: 'P5_Headless_01', repoBranchKey: p5Branch, state: 'clean', currentLease: null},
+    {slotId: 'P5_M5_Verify_01', repoBranchKey: p5Branch, state: 'leased', currentLease: {submissionId: 'run-p5', activeIndex: 1, occupiedSince: 1700000010}},
+    {slotId: 'ZE_Host_01', hostId: 'local', repoBranchKey: 'zeroengine:/main', state: 'clean', currentLease: null},
+  ];
+  const queued = [
+    {id: 'q-pob', repoBranchKey: 'POB:/main', displayName: 'queue:pob-job', queueSince: 1699999900},
+    {id: 'q-p5', repoBranchKey: p5Branch, displayName: 'queue:p5-job', queueSince: 1699999910},
+    {id: 'q-ze', repoBranchKey: 'zeroengine:/main', displayName: 'queue:ze-job', queueSince: 1699999920},
+  ];
+  // Hybrid 18761 + 18762: Direct Core has POB + ZGSProject_5, while zeroengine & POB_Tools exist only on v6.
+  S.parts.router = {
+    router: {
+      available: true,
+      projects: [
+        {key: 'dc-pob-key', name: 'POB'},
+        {key: 'dc-p5-key', name: 'ZGSProject_5'},
+      ],
+      verifyOverview: {slots, active, queued},
+    },
+    historyItems: [
+      {id: 'h-p5-local', slotId: 'P5_Headless_01', repoBranchKey: p5Branch, displayName: 'verify:p5-local', outcome: 'completed', occupiedSeconds: 42},
+      {id: 'h-p5-m5', slotId: 'P5_M5_Verify_01', repoBranchKey: p5Branch, displayName: 'land:p5-m5', outcome: 'completed', occupiedSeconds: 51},
+    ],
+  };
+
+  patchRouter();
+  const chipsHtml = elements.get('r-projects').innerHTML;
+  assert.match(chipsHtml, /data-rproj="dc-pob-key">POB<\/button>/);
+  assert.match(chipsHtml, /data-rproj="dc-p5-key">ZGSProject_5<\/button>/);
+  assert.match(chipsHtml, /data-rproj="zeroengine">zeroengine<\/button>/);
+  assert.match(chipsHtml, /data-rproj="POB_Tools">POB_Tools<\/button>/);
+  // Deduplicated: no duplicate POB or ZGSProject_5 buttons.
+  assert.equal((chipsHtml.match(/>POB<\/button>/g) || []).length, 1);
+  assert.equal((chipsHtml.match(/>ZGSProject_5<\/button>/g) || []).length, 1);
+
+  // P5 slot host inference without hostId: P5_Headless_01 -> 9950, P5_M5_Verify_01 -> M5!
+  const allGrid = elements.get('r-slots-grid').innerHTML;
+  assert.match(allGrid, /<span class="badge">9950<\/span><b class="trunc">P5_Headless_01<\/b>/);
+  assert.match(allGrid, /<span class="badge">M5<\/span><b class="trunc">P5_M5_Verify_01<\/b>/);
+
+  // Select Direct Core ZGSProject_5 chip -> filters slots, active, and queued via `<project>:` prefix!
+  S.routerProject = 'dc-p5-key';
+  patchRouter();
+  assert.equal(elements.get('r-slots-title').textContent, '验证槽位池 (2/5)');
+  const p5Grid = elements.get('r-slots-grid').innerHTML;
+  const p5Active = elements.get('r-active-section').innerHTML;
+  const p5Queue = elements.get('r-queue-card').innerHTML;
+  assert.match(p5Grid, /P5_Headless_01/);
+  assert.match(p5Grid, /P5_M5_Verify_01/);
+  assert.doesNotMatch(p5Grid, /POB_M5_Verify_01|ZE_Host_01|POB_Tools_01/);
+  assert.match(p5Active, /land:p5-polish/);
+  assert.doesNotMatch(p5Active, /verify:pob-main/);
+  assert.match(p5Queue, /queue:p5-job/);
+  assert.doesNotMatch(p5Queue, /queue:pob-job|queue:ze-job/);
+
+  // Selecting a slot card inside ZGSProject_5 keeps ZGSProject_5 slots visible while narrowing active/queue to that slot.
+  S.routerSlot = 'P5_Headless_01';
+  patchRouter();
+  assert.match(elements.get('r-slots-grid').innerHTML, /P5_Headless_01/);
+  assert.match(elements.get('r-slots-grid').innerHTML, /P5_M5_Verify_01/);
+  assert.equal(elements.get('r-active-section').innerHTML, '');
+  S.routerSlot = '';
+
+  // Prefix isolation: POB must NOT match POB_Tools:/main!
+  S.routerProject = 'dc-pob-key';
+  patchRouter();
+  assert.equal(elements.get('r-slots-title').textContent, '验证槽位池 (1/5)');
+  assert.match(elements.get('r-slots-grid').innerHTML, /POB_M5_Verify_01/);
+  assert.doesNotMatch(elements.get('r-slots-grid').innerHTML, /POB_Tools_01|P5_Headless_01/);
+
+  // Pure v6 mode (18761 phased out -> r.projects is empty): chips derive directly from slots!
+  S.parts.router.router.projects = [];
+  S.routerProject = 'ZGSProject_5';
+  patchRouter();
+  const pureV6Chips = elements.get('r-projects').innerHTML;
+  assert.match(pureV6Chips, /data-rproj="POB">POB<\/button>/);
+  assert.match(pureV6Chips, /data-rproj="ZGSProject_5">ZGSProject_5<\/button>/);
+  assert.match(pureV6Chips, /data-rproj="zeroengine">zeroengine<\/button>/);
+  assert.match(elements.get('r-slots-grid').innerHTML, /P5_Headless_01/);
+  assert.doesNotMatch(elements.get('r-slots-grid').innerHTML, /POB_M5_Verify_01|ZE_Host_01/);
+  assert.match(elements.get('r-occ-card').innerHTML, /ZGSProject_5/);
+
+  // History rows lacking hostId also resolve P5_Headless_01 -> 9950 and P5_M5_Verify_01 -> M5.
+  S.routerHistoryMode = true;
+  patchRouter();
+  const histHtml = elements.get('r-history-card').innerHTML;
+  assert.match(histHtml, /<span class="badge">9950<\/span> P5_Headless_01/);
+  assert.match(histHtml, /<span class="badge">M5<\/span> P5_M5_Verify_01/);
+});
+
 test('thirty day weekly and daily activity cover the same dates', () => {
   const {S, patchUsageLedger, elements} = panelHarness('u-activity-viz');
   S.mountedView='usage';
