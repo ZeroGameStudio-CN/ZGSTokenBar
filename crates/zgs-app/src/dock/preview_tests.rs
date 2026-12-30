@@ -1621,3 +1621,73 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
     assert!(exact_zh.contains_text(&tz_short_zh) && !exact_zh.contains_text("未定具体钟点"));
     assert!(exact_zh.contains_text(&format!("最晚 {tz_full_zh}")));
 }
+
+#[test]
+fn subscription_period_text_uses_exact_calendar_days_without_plus_one_drift() {
+    use chrono::TimeZone;
+    use crate::dock::preview::format_subscription_period_text;
+    let local_dt = |y, m, d, h, min, s| {
+        Local
+            .with_ymd_and_hms(y, m, d, h, min, s)
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc)
+    };
+    let manual_jan19 = local_dt(2027, 1, 19, 23, 59, 59);
+    let now_dec30_eve = local_dt(2026, 12, 30, 22, 5, 0);
+    let now_dec30_morn = local_dt(2026, 12, 30, 8, 0, 0);
+    let now_jan19_morn = local_dt(2027, 1, 19, 9, 0, 0);
+    let now_jan20 = local_dt(2027, 1, 20, 0, 1, 0);
+
+    // Dec has 31 days -> 2026-12-30 to 2027-01-19 is always 20 calendar days, morning or evening.
+    assert_eq!(
+        format_subscription_period_text(manual_jan19, now_dec30_eve, None, true, false, true),
+        "2027/01/19  ·  余 20 天"
+    );
+    assert_eq!(
+        format_subscription_period_text(manual_jan19, now_dec30_morn, None, true, false, true),
+        "2027/01/19  ·  余 20 天"
+    );
+    assert_eq!(
+        format_subscription_period_text(manual_jan19, now_jan19_morn, None, true, false, true),
+        "2027/01/19  ·  今日到期"
+    );
+    assert_eq!(
+        format_subscription_period_text(manual_jan19, now_jan19_morn, None, true, true, true),
+        "2027/01/19  ·  今日续费"
+    );
+    assert_eq!(
+        format_subscription_period_text(manual_jan19, now_jan20, None, true, false, true),
+        "2027/01/19  ·  已结束"
+    );
+
+    // Provider exact timestamp: morning vs afternoon never drifts by +1 day beyond 24h,
+    // and switches to hours/minutes within 24h.
+    let codex_jan12 = local_dt(2027, 1, 12, 13, 5, 5);
+    assert_eq!(
+        format_subscription_period_text(codex_jan12, now_dec30_eve, None, false, false, true),
+        "2027/01/12  ·  余 13 天"
+    );
+    assert_eq!(
+        format_subscription_period_text(
+            codex_jan12,
+            local_dt(2026, 12, 31, 9, 0, 0),
+            None,
+            false,
+            false,
+            true
+        ),
+        "2027/01/12  ·  余 12 天"
+    );
+    assert_eq!(
+        format_subscription_period_text(
+            codex_jan12,
+            local_dt(2027, 1, 11, 14, 5, 5),
+            None,
+            false,
+            false,
+            true
+        ),
+        "2027/01/12  ·  23h 0m"
+    );
+}

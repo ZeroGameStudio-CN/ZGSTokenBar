@@ -1359,25 +1359,14 @@ impl PreviewCard {
             "Valid until"
         };
         let period_text = if let Some(end) = period {
-            let date = end.with_timezone(&Local).format("%Y/%m/%d").to_string();
-            let delta = end - now;
-            let days = (delta.num_seconds().max(0) + 86399) / 86400;
-            if let Some(from) = billing.billing_start.filter(|_| plan_end.is_none()) {
-                format!(
-                    "{} – {}",
-                    from.with_timezone(&Local).format("%m/%d"),
-                    end.with_timezone(&Local).format("%m/%d")
-                )
-            } else if delta <= chrono::Duration::zero() {
-                format!("{date}  ·  {}", if zh { "已结束" } else { "Ended" })
-            } else if days <= 1 {
-                let mins = delta.num_minutes().max(1);
-                format!("{date}  ·  {}h {}m", mins / 60, mins % 60)
-            } else if zh {
-                format!("{date}  ·  余 {days} 天")
-            } else {
-                format!("{date}  ·  {days}d left")
-            }
+            format_subscription_period_text(
+                end,
+                now,
+                billing.billing_start.filter(|_| plan_end.is_none()),
+                is_manual_sub,
+                is_auto_cycle,
+                zh,
+            )
         } else if zh {
             "未提供".to_owned()
         } else {
@@ -3123,5 +3112,49 @@ unsafe fn draw_curve(
         }
         rt.FillEllipse(&D2D1_ELLIPSE { point: tip, radiusX: 3., radiusY: 3. }, &stroke);
         Ok(())
+    }
+}
+
+pub(crate) fn format_subscription_period_text(
+    end: DateTime<Utc>,
+    now: DateTime<Utc>,
+    billing_start: Option<DateTime<Utc>>,
+    is_manual_sub: bool,
+    is_auto_cycle: bool,
+    zh: bool,
+) -> String {
+    let end_local = end.with_timezone(&Local);
+    let now_local = now.with_timezone(&Local);
+    let date = end_local.format("%Y/%m/%d").to_string();
+    let delta = end - now;
+    if let Some(from) = billing_start {
+        return format!(
+            "{} – {}",
+            from.with_timezone(&Local).format("%m/%d"),
+            end_local.format("%m/%d")
+        );
+    }
+    if delta <= chrono::Duration::zero() {
+        return format!("{date}  ·  {}", if zh { "已结束" } else { "Ended" });
+    }
+    let cal_days = (end_local.date_naive() - now_local.date_naive()).num_days();
+    if is_manual_sub && cal_days <= 0 {
+        let today = if !zh {
+            "Today"
+        } else if is_auto_cycle {
+            "今日续费"
+        } else {
+            "今日到期"
+        };
+        return format!("{date}  ·  {today}");
+    }
+    if !is_manual_sub && (delta < chrono::Duration::hours(24) || cal_days <= 0) {
+        let mins = delta.num_minutes().max(1);
+        return format!("{date}  ·  {}h {}m", mins / 60, mins % 60);
+    }
+    if zh {
+        format!("{date}  ·  余 {cal_days} 天")
+    } else {
+        format!("{date}  ·  {cal_days}d left")
     }
 }
