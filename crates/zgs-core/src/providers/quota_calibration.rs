@@ -1247,6 +1247,18 @@ fn fold_file_forward_drifts(
                 let tight_only: Vec<_> = candidates.iter().filter(|c| c.1).copied().collect();
                 if tight_only.len() == 1 {
                     parent_of[b] = Some(tight_only[0].0);
+                } else if tight_only.len() > 1
+                    && tight_cards[tight_only[0].0].len() == 1
+                    && tight_only
+                        .iter()
+                        .all(|c| tight_cards[c.0] == tight_cards[tight_only[0].0])
+                {
+                    // Multiple nested drift candidates (e.g. parent R and +6s blip matching own +1s
+                    // known reset) all belong to the exact same card -> fold into the dominant cycle.
+                    parent_of[b] = tight_only
+                        .iter()
+                        .max_by_key(|c| (pct_cnts[c.0], tokens[c.0]))
+                        .map(|c| c.0);
                 } else {
                     let owner_only: Vec<_> = candidates.iter().filter(|c| c.2).copied().collect();
                     if owner_only.len() == 1 {
@@ -4511,12 +4523,28 @@ mod tests {
                 reset_c.timestamp(),
             ));
             if pct == 95.0 {
+                // Nested +6s (two events bracketing +12s) and +12s forward drifts: reproduces
+                // exact production `17b567cb` where +6s falls <=5s from known_reset (reset_c + 1s).
                 cc += 500_000;
                 lc.push(mk_tc(
                     today_noon - Duration::hours(2) + Duration::seconds(idx as i64 * 60 + 5),
                     cc,
                     95.0,
-                    reset_c.timestamp() + 6, // +6s from current reset_c, +5s from known_reset (reset_c + 1s)!
+                    reset_c.timestamp() + 6,
+                ));
+                cc += 300_000;
+                lc.push(mk_tc(
+                    today_noon - Duration::hours(2) + Duration::seconds(idx as i64 * 60 + 10),
+                    cc,
+                    95.0,
+                    reset_c.timestamp() + 12,
+                ));
+                cc += 400_000;
+                lc.push(mk_tc(
+                    today_noon - Duration::hours(2) + Duration::seconds(idx as i64 * 60 + 15),
+                    cc,
+                    95.0,
+                    reset_c.timestamp() + 6,
                 ));
             }
         }
