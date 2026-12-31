@@ -482,6 +482,25 @@ test('quota panel renders per-account local-day today tokens and calibrated 100%
   const multiNullCovHtml = elements.get('q-grid').innerHTML;
   assert.match(multiNullCovHtml, /含多端·不入历史/);
   assert.doesNotMatch(multiNullCovHtml, /0%/);
+
+  // Calibrated cross-model USD average + per-model pure-bucket Token averages render cleanly.
+  S.parts.quota.quota.cards[0].windows[0].tokenEstimate.multiDevicePartial = false;
+  S.parts.quota.quota.cards[0].windows[0].tokenEstimate.calibratedAverageUsd = 9_680;
+  S.parts.quota.quota.cards[0].windows[0].tokenEstimate.modelEstimates = [
+    { model: 'gpt-6.3-astra', averageCapacityTokens: 4_850_000_000, calibratedCycles: 3 },
+  ];
+  S.parts.quota.quota.cards[0].windows[0].tokenEstimate.planBaseline = {
+    plan: 'pro', cycles: 9, accounts: 4, averageCapacityUsd: 9_690, medianCapacityUsd: 9_684,
+    models: [
+      { model: 'gpt-6.3-astra', cycles: 9, accounts: 4, averageCapacityTokens: 4_860_000_000 },
+      { model: 'gpt-5.4-mini', cycles: 2, accounts: 1, averageCapacityTokens: 12_000_000_000 },
+    ],
+  };
+  patchQuota();
+  const avgHtml = elements.get('q-grid').innerHTML;
+  assert.match(avgHtml, /Pro 同档均值 \(9轮\/4号\) · USD ≈\$9,690 \(中位 ≈\$9,684\)/);
+  assert.match(avgHtml, /分模型: Astra ≈4\.86B \(9轮\) · GPT-5\.4-mini ≈12\.00B \(2轮\)/);
+  assert.match(avgHtml, /本号均值 \(3轮\) · USD ≈\$9,680/);
 });
 
 test('quota panel scopes weekly_blocked reset time per model group and displays AGY depletion pace', () => {

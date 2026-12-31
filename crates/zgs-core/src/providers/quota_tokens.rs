@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,73 @@ const MAX_CALIBRATION_SAMPLES: usize = 3;
 const MAX_KNOWN_RESETS: usize = 16;
 const RESET_TOLERANCE_SECS: i64 = 120;
 
+/// Verified per-model pure closed-bucket 100% capacity sample persisted inside a cycle.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapacitySample {
+    pub model: String,
+    pub span_percent: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_usd: Option<f64>,
+}
+
+/// Per-model pure closed-bucket capacity estimate (current + calibrated multi-cycle mean/median).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelQuotaEstimate {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_capacity_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_capacity_usd: Option<f64>,
+    #[serde(default)]
+    pub current_span_percent: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_capacity_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_capacity_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_capacity_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_capacity_usd: Option<f64>,
+    #[serde(default)]
+    pub calibrated_cycles: i32,
+}
+
+/// Same-plan & same-window per-model pure-bucket calibrated baseline aggregated across accounts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanModelBaseline {
+    pub model: String,
+    pub cycles: i32,
+    pub accounts: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_capacity_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_capacity_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_capacity_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_capacity_usd: Option<f64>,
+}
+
+/// Same-plan & same-window cross-cycle calibrated baseline (cross-model USD + per-model Tokens).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanQuotaBaseline {
+    pub plan: String,
+    pub cycles: i32,
+    pub accounts: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average_capacity_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_capacity_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<PlanModelBaseline>,
+}
+
 /// Read-only per-window token & 100% capacity estimate attached to `QuotaWindow` and CLI output.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +100,8 @@ pub struct QuotaTokenEstimate {
     pub current_capacity_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub average_capacity_tokens: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_average_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub median_capacity_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +125,10 @@ pub struct QuotaTokenEstimate {
     pub multi_device_partial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_coverage_percent: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_estimates: Vec<ModelQuotaEstimate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_baseline: Option<PlanQuotaBaseline>,
     pub source: String,
 }
 
@@ -102,6 +175,8 @@ pub struct CodexCalibrationSample {
     pub capacity_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelCapacitySample>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -133,6 +208,8 @@ pub struct CurrentClosedBucketSnapshot {
     pub multi_device_partial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_coverage_percent: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelCapacitySample>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -152,6 +229,7 @@ impl CurrentClosedBucketSnapshot {
             && self.preliminary == other.preliminary
             && self.multi_device_partial == other.multi_device_partial
             && self.local_coverage_percent == other.local_coverage_percent
+            && self.models == other.models
     }
 }
 
@@ -276,16 +354,7 @@ impl CodexCalibrationHistory {
             .iter()
             .filter_map(|s| s.capacity_tokens.filter(|&v| v > 0))
             .collect();
-        if vals.is_empty() {
-            return None;
-        }
-        vals.sort_unstable();
-        let n = vals.len();
-        if n % 2 == 1 {
-            Some(vals[n / 2])
-        } else {
-            Some(((vals[n / 2 - 1] as f64 + vals[n / 2] as f64) / 2.0).round() as i64)
-        }
+        median_i64(&mut vals)
     }
 
     fn median_usd(&self) -> Option<f64> {
@@ -294,18 +363,151 @@ impl CodexCalibrationHistory {
             .iter()
             .filter_map(|s| s.capacity_usd.filter(|v| v.is_finite() && *v > 0.0))
             .collect();
-        if vals.is_empty() {
-            return None;
-        }
-        vals.sort_by(f64::total_cmp);
-        let n = vals.len();
-        let raw = if n % 2 == 1 {
-            vals[n / 2]
-        } else {
-            (vals[n / 2 - 1] + vals[n / 2]) / 2.0
-        };
-        Some((raw * 100.0).round() / 100.0)
+        median_usd(&mut vals)
     }
+
+    fn average_usd(&self) -> Option<f64> {
+        let vals: Vec<f64> = self
+            .samples
+            .iter()
+            .filter_map(|s| s.capacity_usd.filter(|v| v.is_finite() && *v > 0.0))
+            .collect();
+        mean_usd(&vals)
+    }
+
+    fn model_estimates(&self, current_models: &[ModelCapacitySample]) -> Vec<ModelQuotaEstimate> {
+        struct Acc {
+            cur_tok: Option<i64>,
+            cur_usd: Option<f64>,
+            cur_span: i32,
+            tok_vals: Vec<i64>,
+            usd_vals: Vec<f64>,
+            cycles: i32,
+        }
+        let mut by_model: BTreeMap<String, Acc> = BTreeMap::new();
+        for cm in current_models {
+            let key = cm.model.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let e = by_model.entry(key.to_string()).or_insert_with(|| Acc {
+                cur_tok: None,
+                cur_usd: None,
+                cur_span: 0,
+                tok_vals: Vec::new(),
+                usd_vals: Vec::new(),
+                cycles: 0,
+            });
+            e.cur_tok = cm.capacity_tokens.filter(|&v| v > 0);
+            e.cur_usd = cm.capacity_usd.filter(|v| v.is_finite() && *v > 0.0);
+            e.cur_span = cm.span_percent.max(0);
+        }
+        for s in &self.samples {
+            for ms in &s.models {
+                let key = ms.model.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let tok = ms.capacity_tokens.filter(|&v| v > 0);
+                let usd = ms.capacity_usd.filter(|v| v.is_finite() && *v > 0.0);
+                if tok.is_none() && usd.is_none() {
+                    continue;
+                }
+                let e = by_model.entry(key.to_string()).or_insert_with(|| Acc {
+                    cur_tok: None,
+                    cur_usd: None,
+                    cur_span: 0,
+                    tok_vals: Vec::new(),
+                    usd_vals: Vec::new(),
+                    cycles: 0,
+                });
+                e.cycles += 1;
+                if let Some(t) = tok {
+                    e.tok_vals.push(t);
+                }
+                if let Some(u) = usd {
+                    e.usd_vals.push(u);
+                }
+            }
+        }
+        let mut out: Vec<ModelQuotaEstimate> = by_model
+            .into_iter()
+            .filter_map(|(model, mut acc)| {
+                let avg_tok = mean_i64(&acc.tok_vals);
+                let med_tok = median_i64(&mut acc.tok_vals);
+                let avg_usd = mean_usd(&acc.usd_vals);
+                let med_usd = median_usd(&mut acc.usd_vals);
+                if acc.cur_tok.is_none()
+                    && acc.cur_usd.is_none()
+                    && avg_tok.is_none()
+                    && avg_usd.is_none()
+                {
+                    return None;
+                }
+                Some(ModelQuotaEstimate {
+                    model,
+                    current_capacity_tokens: acc.cur_tok,
+                    current_capacity_usd: acc.cur_usd,
+                    current_span_percent: acc.cur_span,
+                    average_capacity_tokens: avg_tok,
+                    median_capacity_tokens: med_tok,
+                    average_capacity_usd: avg_usd,
+                    median_capacity_usd: med_usd,
+                    calibrated_cycles: acc.cycles,
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.calibrated_cycles
+                .cmp(&a.calibrated_cycles)
+                .then_with(|| b.current_span_percent.cmp(&a.current_span_percent))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        out
+    }
+}
+
+fn mean_i64(vals: &[i64]) -> Option<i64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let avg = vals.iter().map(|&v| v as f64).sum::<f64>() / (vals.len() as f64);
+    (avg.is_finite() && avg > 0.0).then_some(avg.round() as i64)
+}
+
+fn median_i64(vals: &mut [i64]) -> Option<i64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_unstable();
+    let n = vals.len();
+    if n % 2 == 1 {
+        Some(vals[n / 2])
+    } else {
+        Some(((vals[n / 2 - 1] as f64 + vals[n / 2] as f64) / 2.0).round() as i64)
+    }
+}
+
+fn mean_usd(vals: &[f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let avg = vals.iter().copied().sum::<f64>() / (vals.len() as f64);
+    (avg.is_finite() && avg > 0.0).then_some((avg * 100.0).round() / 100.0)
+}
+
+fn median_usd(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    let n = vals.len();
+    let raw = if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        (vals[n / 2 - 1] + vals[n / 2]) / 2.0
+    };
+    (raw.is_finite() && raw > 0.0).then_some((raw * 100.0).round() / 100.0)
 }
 
 /// On-disk schema v1 compatible with existing `codex-quota-token-history.json`.
@@ -880,12 +1082,14 @@ impl SeriesState {
         if let Some(cal) = &self.calibration {
             let median_tok = cal.median_tokens();
             let median_usd = cal.median_usd();
+            let cal_avg_usd = cal.average_usd();
             let cal_cycles = cal.samples.len() as i32;
             let cur_match = cal.current.as_ref().filter(|cur| match window_resets_at {
                 Some(ra) => same_cycle(cur.resets_at, ra),
                 None => false,
             });
             if let Some(cur) = cur_match {
+                let model_estimates = cal.model_estimates(&cur.models);
                 return Some(QuotaTokenEstimate {
                     observed_tokens: cur.observed_tokens,
                     observed_span_percent: cur.closed_span_percent as f64,
@@ -893,6 +1097,7 @@ impl SeriesState {
                     current_capacity_tokens: cur.current_capacity_tokens,
                     current_capacity_usd: cur.current_capacity_usd,
                     average_capacity_tokens: legacy_avg,
+                    calibrated_average_usd: cal_avg_usd,
                     median_capacity_tokens: median_tok,
                     median_capacity_usd: median_usd,
                     max_capacity_tokens: self.max_capacity_tokens.filter(|&v| v > 0),
@@ -905,10 +1110,13 @@ impl SeriesState {
                     preliminary: cur.preliminary,
                     multi_device_partial: cur.multi_device_partial,
                     local_coverage_percent: cur.local_coverage_percent,
+                    model_estimates,
+                    plan_baseline: None,
                     source: JSONL_CLOSED_BUCKET_SOURCE_KEY.into(),
                 });
             }
             if cal_cycles > 0 {
+                let model_estimates = cal.model_estimates(&[]);
                 return Some(QuotaTokenEstimate {
                     observed_tokens: 0,
                     observed_span_percent: 0.0,
@@ -916,6 +1124,7 @@ impl SeriesState {
                     current_capacity_tokens: None,
                     current_capacity_usd: None,
                     average_capacity_tokens: legacy_avg,
+                    calibrated_average_usd: cal_avg_usd,
                     median_capacity_tokens: median_tok,
                     median_capacity_usd: median_usd,
                     max_capacity_tokens: self.max_capacity_tokens.filter(|&v| v > 0),
@@ -928,6 +1137,8 @@ impl SeriesState {
                     preliminary: false,
                     multi_device_partial: false,
                     local_coverage_percent: None,
+                    model_estimates,
+                    plan_baseline: None,
                     source: JSONL_CLOSED_BUCKET_SOURCE_KEY.into(),
                 });
             }
@@ -974,6 +1185,7 @@ impl SeriesState {
             current_capacity_tokens,
             current_capacity_usd: None,
             average_capacity_tokens: legacy_avg,
+            calibrated_average_usd: None,
             median_capacity_tokens: None,
             median_capacity_usd: None,
             max_capacity_tokens: self.max_capacity_tokens.filter(|&v| v > 0),
@@ -986,6 +1198,8 @@ impl SeriesState {
             preliminary: current_capacity_tokens.is_some() && observed_span_percent < MINIMUM_COMPLETED_SPAN_PERCENT,
             multi_device_partial: false,
             local_coverage_percent: None,
+            model_estimates: Vec::new(),
+            plan_baseline: None,
             source: source.into(),
         })
     }
@@ -1289,10 +1503,38 @@ impl CodexQuotaTokenTracker {
         capacity_usd: Option<f64>,
         now: DateTime<Utc>,
     ) -> bool {
+        self.record_calibrated_cycle_with_models(
+            card_key,
+            window_label,
+            duration_ticks,
+            plan,
+            resets_at,
+            span_percent,
+            capacity_tokens,
+            capacity_usd,
+            Vec::new(),
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_calibrated_cycle_with_models(
+        &mut self,
+        card_key: &str,
+        window_label: &str,
+        duration_ticks: i64,
+        plan: Option<&str>,
+        resets_at: DateTime<Utc>,
+        span_percent: i32,
+        capacity_tokens: Option<i64>,
+        capacity_usd: Option<f64>,
+        models: Vec<ModelCapacitySample>,
+        now: DateTime<Utc>,
+    ) -> bool {
         if self.write_protected || duration_ticks <= 0 || span_percent < 15 {
             return false;
         }
-        if capacity_tokens.is_none() && capacity_usd.is_none() {
+        if capacity_tokens.is_none() && capacity_usd.is_none() && models.is_empty() {
             return false;
         }
         let ck = card_key.trim();
@@ -1324,11 +1566,13 @@ impl CodexQuotaTokenTracker {
             if span_percent >= existing.span_percent
                 && (existing.span_percent != span_percent
                     || existing.capacity_tokens != capacity_tokens
-                    || existing.capacity_usd != capacity_usd)
+                    || existing.capacity_usd != capacity_usd
+                    || existing.models != models)
             {
                 existing.span_percent = span_percent;
                 existing.capacity_tokens = capacity_tokens;
                 existing.capacity_usd = capacity_usd;
+                existing.models = models;
                 existing.updated_at = now;
                 changed = true;
             }
@@ -1347,6 +1591,7 @@ impl CodexQuotaTokenTracker {
                 span_percent,
                 capacity_tokens,
                 capacity_usd,
+                models,
                 updated_at: now,
             });
             cal.samples.sort_by_key(|s| s.resets_at);
@@ -1497,6 +1742,120 @@ impl CodexQuotaTokenTracker {
         changed
     }
 
+    fn plan_baseline_for(
+        &self,
+        plan: &str,
+        norm_label: &str,
+        duration_ticks: i64,
+    ) -> Option<PlanQuotaBaseline> {
+        let plan_norm = plan.trim().to_ascii_lowercase();
+        if plan_norm.is_empty() || duration_ticks <= 0 {
+            return None;
+        }
+        let mut accounts: HashSet<&str> = HashSet::new();
+        let mut cycles = 0i32;
+        let mut usd_vals: Vec<f64> = Vec::new();
+        struct ModelPool<'a> {
+            accounts: HashSet<&'a str>,
+            cycles: i32,
+            tok_vals: Vec<i64>,
+            usd_vals: Vec<f64>,
+        }
+        let mut by_model: BTreeMap<String, ModelPool<'_>> = BTreeMap::new();
+
+        for st in self.states.values() {
+            if st.key.window_label != norm_label || st.key.duration_ticks != duration_ticks {
+                continue;
+            }
+            let Some(cal) = st.calibration.as_ref() else {
+                continue;
+            };
+            if !cal
+                .plan
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(&plan_norm))
+                || cal.samples.is_empty()
+            {
+                continue;
+            }
+            accounts.insert(st.key.card_key.as_str());
+            for s in &cal.samples {
+                cycles += 1;
+                if let Some(u) = s.capacity_usd.filter(|v| v.is_finite() && *v > 0.0) {
+                    usd_vals.push(u);
+                }
+                for ms in &s.models {
+                    let m = ms.model.trim();
+                    if m.is_empty() {
+                        continue;
+                    }
+                    let tok = ms.capacity_tokens.filter(|&v| v > 0);
+                    let usd = ms.capacity_usd.filter(|v| v.is_finite() && *v > 0.0);
+                    if tok.is_none() && usd.is_none() {
+                        continue;
+                    }
+                    let entry = by_model.entry(m.to_string()).or_insert_with(|| ModelPool {
+                        accounts: HashSet::new(),
+                        cycles: 0,
+                        tok_vals: Vec::new(),
+                        usd_vals: Vec::new(),
+                    });
+                    entry.accounts.insert(st.key.card_key.as_str());
+                    entry.cycles += 1;
+                    if let Some(t) = tok {
+                        entry.tok_vals.push(t);
+                    }
+                    if let Some(u) = usd {
+                        entry.usd_vals.push(u);
+                    }
+                }
+            }
+        }
+        if cycles == 0 {
+            return None;
+        }
+        let average_capacity_usd = mean_usd(&usd_vals);
+        let median_capacity_usd = median_usd(&mut usd_vals);
+        let mut models: Vec<PlanModelBaseline> = by_model
+            .into_iter()
+            .filter_map(|(model, mut pool)| {
+                let avg_tok = mean_i64(&pool.tok_vals);
+                let med_tok = median_i64(&mut pool.tok_vals);
+                let avg_usd = mean_usd(&pool.usd_vals);
+                let med_usd = median_usd(&mut pool.usd_vals);
+                if avg_tok.is_none() && avg_usd.is_none() {
+                    return None;
+                }
+                Some(PlanModelBaseline {
+                    model,
+                    cycles: pool.cycles,
+                    accounts: pool.accounts.len() as i32,
+                    average_capacity_tokens: avg_tok,
+                    median_capacity_tokens: med_tok,
+                    average_capacity_usd: avg_usd,
+                    median_capacity_usd: med_usd,
+                })
+            })
+            .collect();
+        models.sort_by(|a, b| {
+            b.cycles
+                .cmp(&a.cycles)
+                .then_with(|| b.accounts.cmp(&a.accounts))
+                .then_with(|| a.model.cmp(&b.model))
+        });
+        if average_capacity_usd.is_none() && models.is_empty() {
+            return None;
+        }
+        Some(PlanQuotaBaseline {
+            plan: plan_norm,
+            cycles,
+            accounts: accounts.len() as i32,
+            average_capacity_usd,
+            median_capacity_usd,
+            models,
+        })
+    }
+
     pub fn estimate_for(
         &self,
         card_key: &str,
@@ -1521,7 +1880,12 @@ impl CodexQuotaTokenTracker {
                 duration_ticks: ticks,
             };
             if let Some(st) = self.states.get(&key) {
-                if let Some(est) = st.to_estimate(resets_at) {
+                if let Some(mut est) = st.to_estimate(resets_at) {
+                    if est.source == JSONL_CLOSED_BUCKET_SOURCE_KEY
+                        && let Some(plan) = st.calibration.as_ref().and_then(|c| c.plan.as_deref())
+                    {
+                        est.plan_baseline = self.plan_baseline_for(plan, &norm_label, ticks);
+                    }
                     return Some(est);
                 }
             }
@@ -2024,6 +2388,7 @@ mod tests {
             current_capacity_tokens: Some(2_000_000_000),
             current_capacity_usd: Some(3_800.0),
             average_capacity_tokens: None,
+            calibrated_average_usd: None,
             median_capacity_tokens: Some(4_800_000_000),
             median_capacity_usd: Some(9_100.0),
             max_capacity_tokens: None,
@@ -2036,6 +2401,8 @@ mod tests {
             preliminary: false,
             multi_device_partial: true,
             local_coverage_percent: Some(40),
+            model_estimates: Vec::new(),
+            plan_baseline: None,
             source: JSONL_CLOSED_BUCKET_SOURCE_KEY.into(),
         };
         assert_eq!(multi_est.effective_capacity(), Some((4_800_000_000, false)));
@@ -2070,6 +2437,7 @@ mod tests {
             preliminary: false,
             multi_device_partial: true,
             local_coverage_percent: Some(40),
+            models: Vec::new(),
             updated_at: now,
         };
         assert!(mono.update_current_closed_snapshot("codex.m", "7d", ticks, Some("pro"), snap_new.clone()));

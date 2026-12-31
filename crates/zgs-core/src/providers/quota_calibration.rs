@@ -27,12 +27,13 @@ use crate::paths::{
 };
 use crate::providers::QuotaCard;
 use crate::providers::quota_tokens::{
-    CodexQuotaTokenTracker, CurrentClosedBucketSnapshot, normalize_window_label,
+    CodexQuotaTokenTracker, CurrentClosedBucketSnapshot, ModelCapacitySample,
+    normalize_window_label,
 };
 use crate::providers::strategy::window_duration_ticks;
 use crate::scanner::{collect_recent_jsonl, json_i64, parse_ts};
 
-pub const CALIBRATION_CACHE_SCHEMA: i32 = 4;
+pub const CALIBRATION_CACHE_SCHEMA: i32 = 5;
 pub const ACCOUNT_TODAY_SOURCE_LOCAL_JSONL: &str = "local-jsonl";
 const CALIBRATION_WINDOW_DAYS: i64 = 21;
 const FORK_PARENT_FALLBACK_WINDOW_DAYS: i64 = 90;
@@ -97,6 +98,59 @@ pub struct PctBucket {
     pub priced_usd: f64,
     #[serde(rename = "n", default, skip_serializing_if = "is_zero_i64")]
     pub unpriced_tokens: i64,
+    /// Normalized `model` (or `model@tier` for non-standard tier) iff every positive-token event
+    /// in this 1% bucket used that single model+tier; `None` if unknown or mixed (`mixed_models`).
+    #[serde(rename = "m", default, skip_serializing_if = "Option::is_none")]
+    pub model_key: Option<String>,
+    /// `true` once two distinct `(model, tier)` pairs or an unknown model contributed to this bucket.
+    #[serde(rename = "mx", default, skip_serializing_if = "is_false")]
+    pub mixed_models: bool,
+}
+
+impl PctBucket {
+    fn merge_model(&mut self, prior_tokens: i64, incoming_model: Option<&str>, incoming_mixed: bool) {
+        if self.mixed_models || incoming_mixed {
+            self.mixed_models = true;
+            self.model_key = None;
+            return;
+        }
+        match (self.model_key.as_deref(), incoming_model) {
+            (None, Some(m)) if prior_tokens == 0 => {
+                self.model_key = Some(m.to_string());
+            }
+            (Some(a), Some(b)) if a == b => {}
+            _ => {
+                self.mixed_models = true;
+                self.model_key = None;
+            }
+        }
+    }
+
+    fn merge_bucket(&mut self, other: &PctBucket) {
+        let prior = self.tokens;
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.priced_usd += other.priced_usd;
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);
+        self.merge_model(prior, other.model_key.as_deref(), other.mixed_models);
+    }
+}
+
+pub fn normalize_bucket_model_key(model: Option<&str>, tier: &str) -> Option<String> {
+    let raw = model?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let stripped = raw.rsplit('/').next().unwrap_or(raw).trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let m = stripped.to_ascii_lowercase();
+    let t = tier.trim().to_ascii_lowercase();
+    if !t.is_empty() && t != "standard" {
+        Some(format!("{m}@{t}"))
+    } else {
+        Some(m)
+    }
 }
 
 fn is_zero_f64(v: &f64) -> bool {
@@ -153,7 +207,7 @@ impl FileWindowCycle {
         }
     }
 
-    fn add_delta(&mut self, pct: u8, tokens: i64, priced_usd: Option<f64>) {
+    fn add_delta(&mut self, pct: u8, tokens: i64, priced_usd: Option<f64>, model_key: Option<&str>) {
         if tokens <= 0 || pct > 100 {
             return;
         }
@@ -165,16 +219,20 @@ impl FileWindowCycle {
                     tokens: 0,
                     priced_usd: 0.0,
                     unpriced_tokens: 0,
+                    model_key: None,
+                    mixed_models: false,
                 });
                 self.buckets.len() - 1
             }
         };
         let slot = &mut self.buckets[idx];
+        let prior_tokens = slot.tokens;
         slot.tokens = slot.tokens.saturating_add(tokens);
         match priced_usd.filter(|v| v.is_finite() && *v >= 0.0) {
             Some(usd) => slot.priced_usd += usd,
             None => slot.unpriced_tokens = slot.unpriced_tokens.saturating_add(tokens),
         }
+        slot.merge_model(prior_tokens, model_key, model_key.is_none());
     }
 }
 
@@ -222,6 +280,17 @@ struct CalibrationFileEntry {
     window_cycles: Vec<FileWindowCycle>,
 }
 
+/// Pure single-model closed-bucket evaluation output within a cycle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelBucketEval {
+    pub model: String,
+    pub closed_span_percent: i32,
+    pub current_capacity_tokens: Option<i64>,
+    pub current_capacity_usd: Option<f64>,
+    pub preliminary: bool,
+    pub archivable: bool,
+}
+
 /// Pure evaluation output from closed interior buckets (`1..=99`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosedBucketEval {
@@ -238,43 +307,26 @@ pub struct ClosedBucketEval {
     pub capacity_usd_max: Option<f64>,
     pub preliminary: bool,
     pub archivable: bool,
+    pub by_model: Vec<ModelBucketEval>,
 }
 
-/// Evaluate a cycle's observed integer `used_percent` bitmask and per-bucket deltas.
-///
-/// Closed-bucket theorem:
-/// - Interior bucket `k in 1..=99` is closed iff both `k-1` and `k+1` were observed AND `buckets[k].tokens > 0`.
-/// - Bucket `100` (where credits overflow accumulates) is NEVER included.
-/// - Cross-device gaps where intermediate buckets have 0 local events are automatically excluded.
-/// - For `R` maximal contiguous runs totaling `d` closed buckets, true continuous span lies in `(d - R, d + R)`.
-/// - `5 <= d < 15` (`d - R >= 4`): 2-half consistency check (`max <= 2.5 * min`), preliminary (not archived).
-/// - `d >= 15` (`d - R >= 10`): 3-segment consistency check (`q_i in [0.5 * m, 2.0 * m]`), formal + archivable.
-/// - Tokens and exact API-equivalent USD are evaluated independently; USD requires zero unpriced tokens in the closed span.
-pub fn evaluate_closed_buckets(seen_mask: u128, buckets: &[PctBucket]) -> ClosedBucketEval {
-    let mut by_pct: [Option<&PctBucket>; 101] = [None; 101];
-    let mut non_overflow_tokens = 0i64;
-    for b in buckets {
-        if (b.pct as usize) <= 100 {
-            by_pct[b.pct as usize] = Some(b);
-            if b.pct <= 99 && b.tokens > 0 {
-                non_overflow_tokens = non_overflow_tokens.saturating_add(b.tokens);
-            }
-        }
-    }
+struct SubsetEval {
+    runs: usize,
+    sum_tokens: i64,
+    capacity_tokens: Option<i64>,
+    capacity_tokens_min: Option<i64>,
+    capacity_tokens_max: Option<i64>,
+    capacity_usd: Option<f64>,
+    capacity_usd_min: Option<f64>,
+    capacity_usd_max: Option<f64>,
+    preliminary: bool,
+    archivable: bool,
+}
 
-    let covers_cycle_start = (seen_mask & 1u128) != 0;
-    let mut closed: Vec<u8> = Vec::with_capacity(99);
-    for k in 1u8..=99u8 {
-        let prev_seen = (seen_mask & (1u128 << (k - 1))) != 0;
-        let next_seen = (seen_mask & (1u128 << (k + 1))) != 0;
-        if prev_seen && next_seen && by_pct[k as usize].is_some_and(|b| b.tokens > 0) {
-            closed.push(k);
-        }
-    }
-
+fn evaluate_bucket_subset(closed: &[u8], by_pct: &[Option<&PctBucket>; 101]) -> SubsetEval {
     let mut runs = 0usize;
     let mut prev_k: Option<u8> = None;
-    for &k in &closed {
+    for &k in closed {
         if prev_k.is_none_or(|p| k != p + 1) {
             runs += 1;
         }
@@ -286,7 +338,7 @@ pub fn evaluate_closed_buckets(seen_mask: u128, buckets: &[PctBucket]) -> Closed
     let mut sum_tokens = 0i64;
     let mut sum_usd = 0.0f64;
     let mut sum_unpriced = 0i64;
-    for &k in &closed {
+    for &k in closed {
         if let Some(b) = by_pct[k as usize] {
             sum_tokens = sum_tokens.saturating_add(b.tokens);
             sum_usd += b.priced_usd;
@@ -331,7 +383,7 @@ pub fn evaluate_closed_buckets(seen_mask: u128, buckets: &[PctBucket]) -> Closed
             (false, false, false, false)
         };
 
-    let (current_capacity_tokens, capacity_tokens_min, capacity_tokens_max) = if tok_ok {
+    let (capacity_tokens, capacity_tokens_min, capacity_tokens_max) = if tok_ok {
         let df = d as f64;
         let lo_den = (d + runs) as f64;
         let hi_den = (d - runs) as f64;
@@ -343,7 +395,7 @@ pub fn evaluate_closed_buckets(seen_mask: u128, buckets: &[PctBucket]) -> Closed
         (None, None, None)
     };
 
-    let (current_capacity_usd, capacity_usd_min, capacity_usd_max) = if usd_ok {
+    let (capacity_usd, capacity_usd_min, capacity_usd_max) = if usd_ok {
         let df = d as f64;
         let lo_den = (d + runs) as f64;
         let hi_den = (d - runs) as f64;
@@ -356,26 +408,108 @@ pub fn evaluate_closed_buckets(seen_mask: u128, buckets: &[PctBucket]) -> Closed
         (None, None, None)
     };
 
-    let observed_tokens = if tok_ok || usd_ok {
-        sum_tokens
+    SubsetEval {
+        runs,
+        sum_tokens,
+        capacity_tokens,
+        capacity_tokens_min,
+        capacity_tokens_max,
+        capacity_usd,
+        capacity_usd_min,
+        capacity_usd_max,
+        preliminary: preliminary && (tok_ok || usd_ok),
+        archivable,
+    }
+}
+
+/// Evaluate a cycle's observed integer `used_percent` bitmask and per-bucket deltas.
+///
+/// Closed-bucket theorem:
+/// - Interior bucket `k in 1..=99` is closed iff both `k-1` and `k+1` were observed AND `buckets[k].tokens > 0`.
+/// - Bucket `100` (where credits overflow accumulates) is NEVER included.
+/// - Cross-device gaps where intermediate buckets have 0 local events are automatically excluded.
+/// - For `R` maximal contiguous runs totaling `d` closed buckets, true continuous span lies in `(d - R, d + R)`.
+/// - `5 <= d < 15` (`d - R >= 4`): 2-half consistency check (`max <= 2.5 * min`), preliminary (not archived).
+/// - `d >= 15` (`d - R >= 10`): 3-segment consistency check (`q_i in [0.5 * m, 2.0 * m]`), formal + archivable.
+/// - Tokens and exact API-equivalent USD are evaluated independently; USD requires zero unpriced tokens in the closed span.
+/// - Per-model estimates (`by_model`) evaluate ONLY pure single-model closed buckets (`!mixed_models`).
+pub fn evaluate_closed_buckets(seen_mask: u128, buckets: &[PctBucket]) -> ClosedBucketEval {
+    let mut by_pct: [Option<&PctBucket>; 101] = [None; 101];
+    let mut non_overflow_tokens = 0i64;
+    for b in buckets {
+        if (b.pct as usize) <= 100 {
+            by_pct[b.pct as usize] = Some(b);
+            if b.pct <= 99 && b.tokens > 0 {
+                non_overflow_tokens = non_overflow_tokens.saturating_add(b.tokens);
+            }
+        }
+    }
+
+    let covers_cycle_start = (seen_mask & 1u128) != 0;
+    let mut closed: Vec<u8> = Vec::with_capacity(99);
+    for k in 1u8..=99u8 {
+        let prev_seen = (seen_mask & (1u128 << (k - 1))) != 0;
+        let next_seen = (seen_mask & (1u128 << (k + 1))) != 0;
+        if prev_seen && next_seen && by_pct[k as usize].is_some_and(|b| b.tokens > 0) {
+            closed.push(k);
+        }
+    }
+
+    let whole = evaluate_bucket_subset(&closed, &by_pct);
+
+    let mut pure_by_model: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    for &k in &closed {
+        if let Some(b) = by_pct[k as usize]
+            && !b.mixed_models
+            && let Some(mk) = b.model_key.as_deref()
+        {
+            pure_by_model.entry(mk).or_default().push(k);
+        }
+    }
+    let mut by_model: Vec<ModelBucketEval> = pure_by_model
+        .into_iter()
+        .filter_map(|(mk, sub_closed)| {
+            let sub = evaluate_bucket_subset(&sub_closed, &by_pct);
+            if sub.capacity_tokens.is_none() && sub.capacity_usd.is_none() {
+                return None;
+            }
+            Some(ModelBucketEval {
+                model: mk.to_string(),
+                closed_span_percent: sub_closed.len() as i32,
+                current_capacity_tokens: sub.capacity_tokens,
+                current_capacity_usd: sub.capacity_usd,
+                preliminary: sub.preliminary,
+                archivable: sub.archivable,
+            })
+        })
+        .collect();
+    by_model.sort_by(|a, b| {
+        b.closed_span_percent
+            .cmp(&a.closed_span_percent)
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
+    let observed_tokens = if whole.capacity_tokens.is_some() || whole.capacity_usd.is_some() {
+        whole.sum_tokens
     } else {
         non_overflow_tokens
     };
 
     ClosedBucketEval {
-        closed_span_percent: d as i32,
-        closed_runs: runs as i32,
-        closed_tokens: sum_tokens,
+        closed_span_percent: closed.len() as i32,
+        closed_runs: whole.runs as i32,
+        closed_tokens: whole.sum_tokens,
         observed_tokens,
         covers_cycle_start,
-        current_capacity_tokens,
-        current_capacity_usd,
-        capacity_tokens_min,
-        capacity_tokens_max,
-        capacity_usd_min,
-        capacity_usd_max,
-        preliminary: preliminary && (tok_ok || usd_ok),
-        archivable,
+        current_capacity_tokens: whole.capacity_tokens,
+        current_capacity_usd: whole.capacity_usd,
+        capacity_tokens_min: whole.capacity_tokens_min,
+        capacity_tokens_max: whole.capacity_tokens_max,
+        capacity_usd_min: whole.capacity_usd_min,
+        capacity_usd_max: whole.capacity_usd_max,
+        preliminary: whole.preliminary,
+        archivable: whole.archivable || by_model.iter().any(|m| m.archivable),
+        by_model,
     }
 }
 
@@ -1191,11 +1325,7 @@ pub fn apply_calibration_snapshot(
                     continue;
                 }
                 match existing.buckets.iter_mut().find(|x| x.pct == b.pct) {
-                    Some(eb) => {
-                        eb.tokens = eb.tokens.saturating_add(b.tokens);
-                        eb.priced_usd += b.priced_usd;
-                        eb.unpriced_tokens = eb.unpriced_tokens.saturating_add(b.unpriced_tokens);
-                    }
+                    Some(eb) => eb.merge_bucket(b),
                     None => existing.buckets.push(b.clone()),
                 }
             }
@@ -1268,8 +1398,20 @@ pub fn apply_calibration_snapshot(
         let cycle_start = cl.resets_at_epoch.saturating_sub(cl.window_secs);
         let cycle_fully_in_window = is_current || cycle_start >= complete_cycle_min_start;
 
+        let archived_models: Vec<ModelCapacitySample> = eval
+            .by_model
+            .iter()
+            .filter(|m| m.archivable)
+            .map(|m| ModelCapacitySample {
+                model: m.model.clone(),
+                span_percent: m.closed_span_percent,
+                capacity_tokens: m.current_capacity_tokens,
+                capacity_usd: m.current_capacity_usd,
+            })
+            .collect();
+
         if eval.archivable && cycle_fully_in_window && !multi_device_partial {
-            if tracker.record_calibrated_cycle(
+            if tracker.record_calibrated_cycle_with_models(
                 &cm.canonical_id,
                 &label,
                 ticks,
@@ -1278,12 +1420,23 @@ pub fn apply_calibration_snapshot(
                 eval.closed_span_percent,
                 eval.current_capacity_tokens,
                 eval.current_capacity_usd,
+                archived_models,
                 now,
             ) {
                 tracker_changed = true;
             }
         }
         if is_current {
+            let current_models: Vec<ModelCapacitySample> = eval
+                .by_model
+                .iter()
+                .map(|m| ModelCapacitySample {
+                    model: m.model.clone(),
+                    span_percent: m.closed_span_percent,
+                    capacity_tokens: m.current_capacity_tokens,
+                    capacity_usd: m.current_capacity_usd,
+                })
+                .collect();
             let snap_cur = CurrentClosedBucketSnapshot {
                 resets_at: resets_dt,
                 closed_span_percent: eval.closed_span_percent,
@@ -1299,6 +1452,7 @@ pub fn apply_calibration_snapshot(
                 preliminary: eval.preliminary,
                 multi_device_partial,
                 local_coverage_percent,
+                models: current_models,
                 updated_at: now,
             };
             if tracker.update_current_closed_snapshot(
@@ -1552,12 +1706,7 @@ fn cluster_window_cycles(
                     continue;
                 }
                 match cl.buckets.iter_mut().find(|x| x.pct == b.pct) {
-                    Some(existing) => {
-                        existing.tokens = existing.tokens.saturating_add(b.tokens);
-                        existing.priced_usd += b.priced_usd;
-                        existing.unpriced_tokens =
-                            existing.unpriced_tokens.saturating_add(b.unpriced_tokens);
-                    }
+                    Some(existing) => existing.merge_bucket(b),
                     None => cl.buckets.push(b.clone()),
                 }
             }
@@ -2067,7 +2216,9 @@ fn scan_codex_calibration_file(
                         };
                         cyc.mark_seen(pct);
                         if delta_all > 0 {
-                            cyc.add_delta(pct, delta_all, event_usd);
+                            let bucket_model =
+                                normalize_bucket_model_key(current_model.as_deref(), &current_tier);
+                            cyc.add_delta(pct, delta_all, event_usd, bucket_model.as_deref());
                         }
                         canonical_wins.push((wsec, cyc.resets_at_epoch));
                     }
@@ -2195,6 +2346,8 @@ mod tests {
             tokens,
             priced_usd: usd,
             unpriced_tokens: unpriced,
+            model_key: None,
+            mixed_models: false,
         }
     }
 
@@ -3574,5 +3727,191 @@ mod tests {
         assert_eq!(cards_sw[1].account_today_tokens, Some(17 * 48_000_000));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pure_model_buckets_isolate_mixed_buckets_and_compute_per_model_and_plan_averages() {
+        // Buckets 0..=40 observed:
+        // - 1..=16: pure `gpt-6.3-astra` at 48M tok / $96 per 1% -> 4.80B tok / $9,600
+        // - 17..=22: MIXED (`gpt-6.3-astra` + `gpt-5.4-mini`) at 80M tok / $96 per 1% -> excluded from per-model Token avg!
+        // - 23..=39: pure `gpt-5.4-mini` at 120M tok / $96 per 1% -> 12.00B tok / $9,600
+        let pcts: Vec<u8> = (0..=40).collect();
+        let mask = mask_from(&pcts);
+        let mut buckets: Vec<PctBucket> = Vec::new();
+        for k in 1..=16 {
+            buckets.push(PctBucket {
+                pct: k,
+                tokens: 48_000_000,
+                priced_usd: 96.0,
+                unpriced_tokens: 0,
+                model_key: Some("gpt-6.3-astra".into()),
+                mixed_models: false,
+            });
+        }
+        for k in 17..=22 {
+            let mut b = PctBucket {
+                pct: k,
+                tokens: 30_000_000,
+                priced_usd: 60.0,
+                unpriced_tokens: 0,
+                model_key: Some("gpt-6.3-astra".into()),
+                mixed_models: false,
+            };
+            b.merge_bucket(&PctBucket {
+                pct: k,
+                tokens: 50_000_000,
+                priced_usd: 36.0,
+                unpriced_tokens: 0,
+                model_key: Some("gpt-5.4-mini".into()),
+                mixed_models: false,
+            });
+            assert!(b.mixed_models);
+            assert_eq!(b.model_key, None);
+            buckets.push(b);
+        }
+        for k in 23..=39 {
+            buckets.push(PctBucket {
+                pct: k,
+                tokens: 120_000_000,
+                priced_usd: 96.0,
+                unpriced_tokens: 0,
+                model_key: Some("gpt-5.4-mini".into()),
+                mixed_models: false,
+            });
+        }
+
+        let eval = evaluate_closed_buckets(mask, &buckets);
+        // Cross-model USD stays steady at $9,600 across ALL 39 closed buckets!
+        assert_eq!(eval.current_capacity_usd, Some(9_600.0));
+        assert!(eval.archivable);
+        assert_eq!(eval.by_model.len(), 2);
+        let astra = eval.by_model.iter().find(|m| m.model == "gpt-6.3-astra").unwrap();
+        let mini = eval.by_model.iter().find(|m| m.model == "gpt-5.4-mini").unwrap();
+        assert_eq!(astra.closed_span_percent, 16);
+        assert_eq!(astra.current_capacity_tokens, Some(4_800_000_000));
+        assert_eq!(astra.current_capacity_usd, Some(9_600.0));
+        assert!(astra.archivable);
+        assert_eq!(mini.closed_span_percent, 17);
+        assert_eq!(mini.current_capacity_tokens, Some(12_000_000_000));
+        assert_eq!(mini.current_capacity_usd, Some(9_600.0));
+        assert!(mini.archivable);
+
+        // Non-standard tier produces distinct bucket key (`@priority` != standard).
+        assert_eq!(
+            normalize_bucket_model_key(Some("openai/GPT-6.3-Astra"), "standard").as_deref(),
+            Some("gpt-6.3-astra")
+        );
+        assert_eq!(
+            normalize_bucket_model_key(Some("gpt-6.3-astra"), "priority").as_deref(),
+            Some("gpt-6.3-astra@priority")
+        );
+
+        // Cross-account same-plan baseline isolates `pro` from `plus` and aggregates pure-model averages.
+        let now = Utc::now();
+        let ticks = 604_800 * 10_000_000;
+        let mut tr = CodexQuotaTokenTracker::default();
+        assert!(tr.record_calibrated_cycle_with_models(
+            "codex.pro1",
+            "7d",
+            ticks,
+            Some("pro"),
+            now - Duration::days(7),
+            50,
+            Some(4_800_000_000),
+            Some(9_600.0),
+            vec![ModelCapacitySample {
+                model: "gpt-6.3-astra".into(),
+                span_percent: 50,
+                capacity_tokens: Some(4_800_000_000),
+                capacity_usd: Some(9_600.0),
+            }],
+            now,
+        ));
+        assert!(tr.record_calibrated_cycle_with_models(
+            "codex.pro1",
+            "7d",
+            ticks,
+            Some("pro"),
+            now,
+            40,
+            Some(5_000_000_000),
+            Some(10_000.0),
+            vec![ModelCapacitySample {
+                model: "gpt-6.3-astra".into(),
+                span_percent: 40,
+                capacity_tokens: Some(5_000_000_000),
+                capacity_usd: Some(10_000.0),
+            }],
+            now,
+        ));
+        assert!(tr.record_calibrated_cycle_with_models(
+            "codex.pro2",
+            "7d",
+            ticks,
+            Some("pro"),
+            now,
+            35,
+            None,
+            Some(9_800.0),
+            vec![
+                ModelCapacitySample {
+                    model: "gpt-6.3-astra".into(),
+                    span_percent: 20,
+                    capacity_tokens: Some(4_600_000_000),
+                    capacity_usd: Some(9_800.0),
+                },
+                ModelCapacitySample {
+                    model: "gpt-5.4-mini".into(),
+                    span_percent: 15,
+                    capacity_tokens: Some(12_000_000_000),
+                    capacity_usd: Some(9_800.0),
+                },
+            ],
+            now,
+        ));
+        // Plus account MUST NOT leak into Pro plan baseline!
+        assert!(tr.record_calibrated_cycle_with_models(
+            "codex.plus1",
+            "7d",
+            ticks,
+            Some("plus"),
+            now,
+            50,
+            Some(500_000_000),
+            Some(1_000.0),
+            vec![ModelCapacitySample {
+                model: "gpt-6.3-astra".into(),
+                span_percent: 50,
+                capacity_tokens: Some(500_000_000),
+                capacity_usd: Some(1_000.0),
+            }],
+            now,
+        ));
+
+        let est = tr
+            .estimate_for("codex.pro1", None, "7d", 604_800, Some(now + Duration::days(7)))
+            .expect("pro1 estimate");
+        // Account-level calibrated USD avg = mean(9600, 10000) = 9800.
+        assert_eq!(est.calibrated_average_usd, Some(9_800.0));
+        assert_eq!(est.model_estimates.len(), 1);
+        assert_eq!(est.model_estimates[0].model, "gpt-6.3-astra");
+        assert_eq!(est.model_estimates[0].average_capacity_tokens, Some(4_900_000_000));
+        assert_eq!(est.model_estimates[0].calibrated_cycles, 2);
+
+        // Plan-level baseline across Pro accounts: 3 cycles, 2 accounts, USD avg = 9800, Astra avg = 4.80B, Mini avg = 12.00B.
+        let pb = est.plan_baseline.expect("pro plan baseline");
+        assert_eq!(pb.plan, "pro");
+        assert_eq!(pb.cycles, 3);
+        assert_eq!(pb.accounts, 2);
+        assert_eq!(pb.average_capacity_usd, Some(9_800.0));
+        assert_eq!(pb.median_capacity_usd, Some(9_800.0));
+        assert_eq!(pb.models.len(), 2);
+        assert_eq!(pb.models[0].model, "gpt-6.3-astra");
+        assert_eq!(pb.models[0].cycles, 3);
+        assert_eq!(pb.models[0].accounts, 2);
+        assert_eq!(pb.models[0].average_capacity_tokens, Some(4_800_000_000));
+        assert_eq!(pb.models[1].model, "gpt-5.4-mini");
+        assert_eq!(pb.models[1].cycles, 1);
+        assert_eq!(pb.models[1].average_capacity_tokens, Some(12_000_000_000));
     }
 }

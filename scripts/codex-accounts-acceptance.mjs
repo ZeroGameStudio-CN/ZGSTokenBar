@@ -120,11 +120,22 @@ fs.writeFileSync(path.join(data, 'codex-quota-token-history.json'), JSON.stringi
           capacityUsdMin: 10_312.5,
           capacityUsdMax: 11_785.71,
           preliminary: false,
+          models: [
+            { model: 'gpt-6.3-astra', spanPercent: 15, capacityTokens: 5_700_000_000, capacityUsd: 11_000 },
+          ],
           updatedAt: now,
         },
         samples: [
-          { resetsAt: prevResetIso, spanPercent: 99, capacityTokens: 3_840_000_000, capacityUsd: 7_596, updatedAt: now },
-          { resetsAt: resetIso, spanPercent: 15, capacityTokens: 5_700_000_000, capacityUsd: 11_000, updatedAt: now },
+          {
+            resetsAt: prevResetIso, spanPercent: 99, capacityTokens: 3_840_000_000, capacityUsd: 7_596,
+            models: [{ model: 'gpt-6.3-astra', spanPercent: 99, capacityTokens: 3_840_000_000, capacityUsd: 7_596 }],
+            updatedAt: now,
+          },
+          {
+            resetsAt: resetIso, spanPercent: 15, capacityTokens: 5_700_000_000, capacityUsd: 11_000,
+            models: [{ model: 'gpt-6.3-astra', spanPercent: 15, capacityTokens: 5_700_000_000, capacityUsd: 11_000 }],
+            updatedAt: now,
+          },
         ],
       },
     },
@@ -148,7 +159,11 @@ fs.writeFileSync(path.join(data, 'codex-quota-token-history.json'), JSON.stringi
           updatedAt: now,
         },
         samples: [
-          { resetsAt: prevResetIso, spanPercent: 99, capacityTokens: 3_640_000_000, capacityUsd: 6_879, updatedAt: now },
+          {
+            resetsAt: prevResetIso, spanPercent: 99, capacityTokens: 3_640_000_000, capacityUsd: 6_879,
+            models: [{ model: 'gpt-6.3-astra', spanPercent: 99, capacityTokens: 3_640_000_000, capacityUsd: 6_879 }],
+            updatedAt: now,
+          },
         ],
       },
     },
@@ -183,12 +198,23 @@ for (const [idx, [id, remaining]] of refills.entries()) {
     assert.equal(window.tokenEstimate.currentCapacityTokens, 5_700_000_000);
     assert.equal(window.tokenEstimate.currentCapacityUsd, 11_000);
     assert.equal(window.tokenEstimate.medianCapacityTokens, 4_770_000_000);
+    assert.equal(window.tokenEstimate.calibratedAverageUsd, 9_298);
+    assert.equal(window.tokenEstimate.modelEstimates.length, 1);
+    assert.equal(window.tokenEstimate.modelEstimates[0].model, 'gpt-6.3-astra');
+    assert.equal(window.tokenEstimate.modelEstimates[0].averageCapacityTokens, 4_770_000_000);
+    assert.equal(window.tokenEstimate.planBaseline.cycles, 3);
+    assert.equal(window.tokenEstimate.planBaseline.accounts, 2);
+    assert.equal(window.tokenEstimate.planBaseline.averageCapacityUsd, 8_491.67);
+    assert.equal(window.tokenEstimate.planBaseline.models[0].averageCapacityTokens, 4_393_333_333);
     assert.equal(window.estimated100PercentUsd, 11_000);
   } else {
     assert.equal(window.tokenEstimate.source, 'jsonl-closed-bucket');
     assert.equal(window.tokenEstimate.currentCapacityTokens, undefined);
     assert.equal(window.tokenEstimate.medianCapacityTokens, 3_640_000_000);
     assert.equal(window.tokenEstimate.medianCapacityUsd, 6_879);
+    assert.equal(window.tokenEstimate.calibratedAverageUsd, 6_879);
+    assert.equal(window.tokenEstimate.planBaseline.cycles, 3);
+    assert.equal(window.tokenEstimate.planBaseline.accounts, 2);
     assert.equal(window.estimated100PercentUsd, 6_879);
   }
 }

@@ -1563,6 +1563,74 @@
 
     const usdRates = qData.providerUsdPerToken || {};
     const todayLocalDate = qData.todayLocalDate || localDateStr();
+    const fmtCalModel = (raw) => {
+      const s = String(raw || '').trim();
+      if (!s) return '—';
+      const atIdx = s.indexOf('@');
+      const rawBase = (atIdx >= 0 ? s.slice(0, atIdx) : s).trim();
+      const tier = atIdx >= 0 ? s.slice(atIdx + 1).trim().toLowerCase() : '';
+      const tail = rawBase.split('/').pop().trim();
+      const low = tail.toLowerCase();
+      let base = tail;
+      const famHit = ['-astra', '-sol', '-luna', '-terra', '-spark']
+        .map(f => low.indexOf(f))
+        .find(i => i >= 0);
+      if (famHit != null && famHit >= 0) {
+        const rest = tail.slice(famHit + 1);
+        base = rest ? rest[0].toUpperCase() + rest.slice(1) : tail;
+      } else if (low.startsWith('gpt-')) {
+        base = `GPT-${low.slice(4)}`;
+      }
+      if (tier === 'priority') return `${base}${t('·快', '·fast')}`;
+      if (tier === 'flex') return `${base}·flex`;
+      if (tier && tier !== 'standard') return `${base}·${tier}`;
+      return base;
+    };
+    const renderQuotaAverageLines = (te) => {
+      if (!te) return '';
+      const pb = te.planBaseline && te.planBaseline.cycles > 0 ? te.planBaseline : null;
+      const acctAvgUsd = Number.isFinite(te.calibratedAverageUsd) && te.calibratedAverageUsd > 0 ? te.calibratedAverageUsd : null;
+      const acctModels = (te.modelEstimates || []).filter(m =>
+        (m.calibratedCycles || 0) > 0 && ((m.averageCapacityTokens > 0) || (Number.isFinite(m.averageCapacityUsd) && m.averageCapacityUsd > 0))
+      );
+      const usePlanScope = !!(pb && ((pb.accounts || 0) > 1 || pb.cycles > (te.calibratedCycles || 0)));
+      const rows = [];
+      const renderModelChips = (list) => list.slice(0, 3).map(m => {
+        const tok = m.averageCapacityTokens > 0 ? `≈${fmtTok(m.averageCapacityTokens)}` : '';
+        const usd = !tok && Number.isFinite(m.averageCapacityUsd) && m.averageCapacityUsd > 0 ? `≈${fmtUsd(m.averageCapacityUsd)}` : '';
+        const cyc = m.cycles || m.calibratedCycles || 0;
+        return `${esc(fmtCalModel(m.model))} ${tok || usd}${cyc > 0 ? ` (${cyc}${t('轮', 'c')})` : ''}`;
+      }).join(' · ');
+
+      if (pb) {
+        const planName = pb.plan ? pb.plan[0].toUpperCase() + pb.plan.slice(1) : '';
+        const scopeTxt = usePlanScope && pb.accounts > 1
+          ? t(`${planName ? `${planName} ` : ''}同档均值 (${pb.cycles}轮/${pb.accounts}号)`, `${planName ? `${planName} ` : ''}Plan avg (${pb.cycles}c/${pb.accounts}a)`)
+          : t(`历史均值 (${pb.cycles}轮)`, `Calibrated avg (${pb.cycles}c)`);
+        const usdPart = Number.isFinite(pb.averageCapacityUsd) && pb.averageCapacityUsd > 0
+          ? `USD ≈${fmtUsd(pb.averageCapacityUsd)}` : '';
+        const medUsdPart = Number.isFinite(pb.medianCapacityUsd) && pb.medianCapacityUsd > 0 && pb.cycles > 1
+          ? ` (${t('中位', 'med')} ≈${fmtUsd(pb.medianCapacityUsd)})` : '';
+        const left = `${scopeTxt}${usdPart ? ` · ${usdPart}${medUsdPart}` : ''}`;
+        const pbModels = (pb.models || []).filter(m => m.cycles > 0 && (m.averageCapacityTokens > 0 || m.averageCapacityUsd > 0));
+        const right = pbModels.length > 0
+          ? `${t('分模型', 'By model')}: ${renderModelChips(pbModels)}`
+          : t('分模型待纯单模型样本', 'Per-model awaiting pure span');
+        rows.push(`<div class="win-meta muted"><span>${left}</span><span>${right}</span></div>`);
+      } else if ((te.calibratedCycles || 0) > 0 && (acctAvgUsd != null || acctModels.length > 0)) {
+        const left = `${t(`历史均值 (${te.calibratedCycles}轮)`, `Calibrated avg (${te.calibratedCycles}c)`)}${acctAvgUsd != null ? ` · USD ≈${fmtUsd(acctAvgUsd)}` : ''}`;
+        const right = acctModels.length > 0
+          ? `${t('分模型', 'By model')}: ${renderModelChips(acctModels)}`
+          : t('分模型待纯单模型样本', 'Per-model awaiting pure span');
+        rows.push(`<div class="win-meta muted"><span>${left}</span><span>${right}</span></div>`);
+      }
+      if (usePlanScope && (te.calibratedCycles || 0) >= 2 && (acctAvgUsd != null || acctModels.length > 0)) {
+        const left = `${t(`本号均值 (${te.calibratedCycles}轮)`, `Acct avg (${te.calibratedCycles}c)`)}${acctAvgUsd != null ? ` · USD ≈${fmtUsd(acctAvgUsd)}` : ''}`;
+        const right = acctModels.length > 0 ? renderModelChips(acctModels) : '';
+        rows.push(`<div class="win-meta muted"><span>${left}</span><span>${right}</span></div>`);
+      }
+      return rows.join('');
+    };
     const renderQuotaEstimateLine = (provider, w, localSample) => {
       const te = w.tokenEstimate;
       if (te) {
@@ -1580,6 +1648,7 @@
             ? t(`含多端·本机约${te.localCoveragePercent}%`, `multi-device ~${te.localCoveragePercent}% local`)
             : t('含多端·不入历史', 'multi-device, not archived'));
         const multiTag = multiText ? ` · ${multiText}` : '';
+        const avgHtml = renderQuotaAverageLines(te);
         if ((hasCurTok || hasCurUsd) && (!isMulti || (!hasMedTok && !hasMedUsd))) {
           const lbl = isMulti ? t('本机估', 'Local est.')
             : (te.preliminary ? t('初估满额', 'Prelim 100%') : t('满额估算', '100% est.'));
@@ -1587,7 +1656,7 @@
           const usdPart = hasCurUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.currentCapacityUsd)}` : '';
           const rangePart = (te.capacityTokensMin > 0 && te.capacityTokensMax > 0)
             ? ` (${fmtTok(te.capacityTokensMin)}–${fmtTok(te.capacityTokensMax)})` : '';
-          return `<div class="win-meta"><span>${spanLbl} ${span}% · ${fmtTok(obs)} tok${multiTag}</span><span class="${isMulti ? 'amber' : 'ok'}">${lbl} ${tokPart}${usdPart}${rangePart}</span></div>`;
+          return `<div class="win-meta"><span>${spanLbl} ${span}% · ${fmtTok(obs)} tok${multiTag}</span><span class="${isMulti ? 'amber' : 'ok'}">${lbl} ${tokPart}${usdPart}${rangePart}</span></div>${avgHtml}`;
         }
         const pendingSpan = spanNum >= 5
           ? `${spanLbl} ${span}% (${t('波动待稳', 'volatile')})`
@@ -1599,9 +1668,9 @@
           const leftMeta = isMulti
             ? `${t('本期', 'Cycle')} ${fmtTok(obs)} tok${multiTag}`
             : `${t('本期', 'Cycle')} ${fmtTok(obs)} tok · ${pendingSpan}`;
-          return `<div class="win-meta"><span>${leftMeta}</span><span class="ok">${t('历史中位', 'Hist median')} ${tokPart}${usdPart} (${cycles}${t('轮', 'c')})</span></div>`;
+          return `<div class="win-meta"><span>${leftMeta}</span><span class="ok">${t('历史中位', 'Hist median')} ${tokPart}${usdPart} (${cycles}${t('轮', 'c')})</span></div>${avgHtml}`;
         }
-        return `<div class="win-meta"><span>${t('本期观测', 'Observed')} ${fmtTok(obs)} tok${multiTag}</span><span class="muted">${pendingSpan}${spanNum >= 5 ? '' : t('，待校准', ', pending')}</span></div>`;
+        return `<div class="win-meta"><span>${t('本期观测', 'Observed')} ${fmtTok(obs)} tok${multiTag}</span><span class="muted">${pendingSpan}${spanNum >= 5 ? '' : t('，待校准', ', pending')}</span></div>${avgHtml}`;
       }
       if (provider !== 'codex' && localSample) {
         const rate = Number.isFinite(usdRates[provider]) && usdRates[provider] > 0 ? usdRates[provider] : null;

@@ -1778,6 +1778,7 @@ impl PreviewCard {
                 w,
                 usage.and_then(|m| m.get(&w.label)),
                 usd_per_token,
+                zh,
             );
             if chosen {
                 c.highlight(310, y - 12, 312, pitch - 3, col);
@@ -1930,6 +1931,12 @@ impl PreviewCard {
                     );
                 }
             }
+        }
+        if count == 1
+            && let Some(w) = card.windows.first()
+            && let Some(est) = w.token_estimate.as_ref()
+        {
+            draw_quota_averages_band(&mut c, ui, est, tint, zh);
         }
         c
     }
@@ -2517,6 +2524,339 @@ struct ResolvedWindowEstimate {
     local_coverage_percent: Option<i32>,
     calibrated_cycles: i32,
     is_local: bool,
+    avg_summary: Option<String>,
+}
+
+fn compact_calibration_model_label(model_key: &str, zh: bool) -> String {
+    let trimmed = model_key.trim();
+    if trimmed.is_empty() {
+        return "—".into();
+    }
+    let (raw_base, tier) = match trimmed.split_once('@') {
+        Some((b, t)) => (b.trim(), Some(t.trim()).filter(|s| !s.is_empty())),
+        None => (trimmed, None),
+    };
+    let tail = raw_base.rsplit('/').next().unwrap_or(raw_base).trim();
+    let low = tail.to_ascii_lowercase();
+    let base = if let Some(pos) = low
+        .find("-astra")
+        .or_else(|| low.find("-sol"))
+        .or_else(|| low.find("-luna"))
+        .or_else(|| low.find("-terra"))
+        .or_else(|| low.find("-spark"))
+    {
+        let fam_rest = &tail[pos + 1..];
+        let mut chars = fam_rest.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+            None => tail.to_string(),
+        }
+    } else if let Some(rest) = low.strip_prefix("gpt-") {
+        format!("GPT-{rest}")
+    } else {
+        tail.to_string()
+    };
+    match tier.map(str::to_ascii_lowercase).as_deref() {
+        Some("priority") => format!("{base}{}", if zh { "·快" } else { "·fast" }),
+        Some("flex") => format!("{base}·flex"),
+        Some(other) if other != "standard" => format!("{base}·{other}"),
+        _ => base,
+    }
+}
+
+struct AvgModelRow<'a> {
+    model: &'a str,
+    cycles: i32,
+    accounts: i32,
+    avg_tokens: Option<i64>,
+    med_tokens: Option<i64>,
+    avg_usd: Option<f64>,
+}
+
+struct ResolvedAverages<'a> {
+    plan_label: Option<&'a str>,
+    use_plan_scope: bool,
+    cycles: i32,
+    accounts: i32,
+    avg_usd: Option<f64>,
+    med_usd: Option<f64>,
+    acct_avg_usd: Option<f64>,
+    acct_cycles: i32,
+    models: Vec<AvgModelRow<'a>>,
+}
+
+fn resolve_calibrated_averages(est: &zgs_core::providers::QuotaTokenEstimate) -> Option<ResolvedAverages<'_>> {
+    let acct_avg_usd = est.calibrated_average_usd.filter(|v| v.is_finite() && *v > 0.0);
+    let acct_med_usd = est.median_capacity_usd.filter(|v| v.is_finite() && *v > 0.0);
+    let acct_models: Vec<AvgModelRow<'_>> = est
+        .model_estimates
+        .iter()
+        .filter(|m| m.calibrated_cycles > 0 && (m.average_capacity_tokens.is_some() || m.average_capacity_usd.is_some()))
+        .map(|m| AvgModelRow {
+            model: m.model.as_str(),
+            cycles: m.calibrated_cycles,
+            accounts: 1,
+            avg_tokens: m.average_capacity_tokens.filter(|&v| v > 0),
+            med_tokens: m.median_capacity_tokens.filter(|&v| v > 0),
+            avg_usd: m.average_capacity_usd.filter(|v| v.is_finite() && *v > 0.0),
+        })
+        .collect();
+
+    if let Some(pb) = est.plan_baseline.as_ref().filter(|p| p.cycles > 0) {
+        let use_plan_scope = pb.accounts > 1 || pb.cycles > est.calibrated_cycles;
+        let plan_models: Vec<AvgModelRow<'_>> = pb
+            .models
+            .iter()
+            .filter(|m| m.cycles > 0 && (m.average_capacity_tokens.is_some() || m.average_capacity_usd.is_some()))
+            .map(|m| AvgModelRow {
+                model: m.model.as_str(),
+                cycles: m.cycles,
+                accounts: m.accounts,
+                avg_tokens: m.average_capacity_tokens.filter(|&v| v > 0),
+                med_tokens: m.median_capacity_tokens.filter(|&v| v > 0),
+                avg_usd: m.average_capacity_usd.filter(|v| v.is_finite() && *v > 0.0),
+            })
+            .collect();
+        let avg_usd = pb.average_capacity_usd.filter(|v| v.is_finite() && *v > 0.0);
+        let med_usd = pb.median_capacity_usd.filter(|v| v.is_finite() && *v > 0.0);
+        if avg_usd.is_some() || !plan_models.is_empty() {
+            return Some(ResolvedAverages {
+                plan_label: Some(pb.plan.as_str()),
+                use_plan_scope,
+                cycles: pb.cycles,
+                accounts: pb.accounts,
+                avg_usd,
+                med_usd,
+                acct_avg_usd,
+                acct_cycles: est.calibrated_cycles,
+                models: plan_models,
+            });
+        }
+    }
+    if est.calibrated_cycles > 0 && (acct_avg_usd.is_some() || !acct_models.is_empty()) {
+        return Some(ResolvedAverages {
+            plan_label: None,
+            use_plan_scope: false,
+            cycles: est.calibrated_cycles,
+            accounts: 1,
+            avg_usd: acct_avg_usd,
+            med_usd: acct_med_usd,
+            acct_avg_usd,
+            acct_cycles: est.calibrated_cycles,
+            models: acct_models,
+        });
+    }
+    None
+}
+
+fn format_plan_title(plan: &str) -> String {
+    let mut chars = plan.trim().chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn draw_quota_averages_band(
+    c: &mut PreviewCard,
+    ui: &PreviewState,
+    est: &zgs_core::providers::QuotaTokenEstimate,
+    tint: u32,
+    zh: bool,
+) {
+    let Some(avg) = resolve_calibrated_averages(est) else {
+        return;
+    };
+    c.line(320, 241, 295);
+    let hdr = if avg.use_plan_scope {
+        let p = avg.plan_label.map(format_plan_title).unwrap_or_default();
+        if zh {
+            if p.is_empty() { "同档均值参考".into() } else { format!("同档均值 · {p}") }
+        } else if p.is_empty() {
+            "Plan avg baseline".into()
+        } else {
+            format!("{p} avg baseline")
+        }
+    } else if zh {
+        "历史均值参考".into()
+    } else {
+        "Calibrated avg".into()
+    };
+    let scope_meta = if avg.use_plan_scope && avg.accounts > 1 {
+        if zh {
+            format!("{}轮 · {}号", avg.cycles, avg.accounts)
+        } else {
+            format!("{}c · {}a", avg.cycles, avg.accounts)
+        }
+    } else if zh {
+        format!("{}轮校准", avg.cycles)
+    } else {
+        format!("{}c calibrated", avg.cycles)
+    };
+    c.text(Small, TEXT, 320, 255, 180, hdr);
+    c.text(Detail, DIM, 500, 255, 115, scope_meta);
+
+    let mut next_y = 270;
+    if let Some(usd) = avg.avg_usd {
+        if ui.hit(320, next_y, 295, 24) {
+            c.highlight(316, next_y - 2, 303, 28, MINT);
+            let med_s = avg
+                .med_usd
+                .map(|m| {
+                    if zh {
+                        format!("  ·  中位 ≈{}", fmt_usd_compact(m))
+                    } else {
+                        format!("  ·  med ≈{}", fmt_usd_compact(m))
+                    }
+                })
+                .unwrap_or_default();
+            let acct_s = if avg.use_plan_scope
+                && avg.acct_cycles > 0
+                && let Some(au) = avg.acct_avg_usd
+            {
+                if zh {
+                    format!("  ·  本号均 ≈{} ({}轮)", fmt_usd_compact(au), avg.acct_cycles)
+                } else {
+                    format!("  ·  Acct avg ≈{} ({}c)", fmt_usd_compact(au), avg.acct_cycles)
+                }
+            } else {
+                String::new()
+            };
+            let scope = if avg.accounts > 1 {
+                if zh { format!("{}轮/{}号", avg.cycles, avg.accounts) } else { format!("{}c/{}a", avg.cycles, avg.accounts) }
+            } else if zh {
+                format!("{}轮", avg.cycles)
+            } else {
+                format!("{}c", avg.cycles)
+            };
+            let line = if zh {
+                format!(
+                    "跨模型 USD 均值 ≈{}{med_s}  ·  {scope}{acct_s}",
+                    fmt_usd_compact(usd),
+                )
+            } else {
+                format!(
+                    "Cross-model USD avg ≈{}{med_s}  ·  {scope}{acct_s}",
+                    fmt_usd_compact(usd),
+                )
+            };
+            c.inspect("quota", MINT, line);
+        }
+        c.tile(320, next_y, 295, 24, 6, MINT, 14);
+        c.text(
+            Small,
+            WHITE,
+            329,
+            next_y + 12,
+            138,
+            format!("{} ≈{}", if zh { "USD 均" } else { "USD avg" }, fmt_usd_compact(usd)),
+        );
+        let right = match (avg.med_usd, avg.cycles > 1, zh) {
+            (Some(med), true, true) => format!("中位 ≈{} · 跨模型", fmt_usd_compact(med)),
+            (Some(med), true, false) => format!("med ≈{} · all", fmt_usd_compact(med)),
+            (_, _, true) => format!("跨模型 · {}轮", avg.cycles),
+            (_, _, false) => format!("all models · {}c", avg.cycles),
+        };
+        c.text(Detail, MINT, 466, next_y + 12, 140, right);
+        next_y += 30;
+    }
+
+    if avg.models.is_empty() {
+        c.tile(320, next_y, 295, 24, 6, WHITE, 8);
+        c.text(
+            Small,
+            DIM,
+            329,
+            next_y + 12,
+            148,
+            if zh { "分模型 Token 均值" } else { "Per-model tok avg" },
+        );
+        c.text(
+            Detail,
+            DIM,
+            476,
+            next_y + 12,
+            130,
+            if zh { "待纯单模型样本" } else { "Awaiting pure span" },
+        );
+        return;
+    }
+
+    let max_rows = if next_y <= 270 { 3 } else { 2 };
+    for row in avg.models.iter().take(max_rows) {
+        let short_m = compact_calibration_model_label(row.model, zh);
+        if ui.hit(320, next_y, 295, 24) {
+            c.highlight(316, next_y - 2, 303, 28, tint);
+            let tok_s = row
+                .avg_tokens
+                .map(|t| format!("≈{}", fmt_tokens_short(t)))
+                .unwrap_or_else(|| "—".into());
+            let med_s = row
+                .med_tokens
+                .filter(|_| row.cycles > 1)
+                .map(|m| {
+                    if zh {
+                        format!("  ·  中位 ≈{}", fmt_tokens_short(m))
+                    } else {
+                        format!("  ·  med ≈{}", fmt_tokens_short(m))
+                    }
+                })
+                .unwrap_or_default();
+            let usd_s = row
+                .avg_usd
+                .map(|u| format!("  ·  ≈{}", fmt_usd_compact(u)))
+                .unwrap_or_default();
+            let scope = if row.accounts > 1 {
+                if zh { format!("{}轮/{}号", row.cycles, row.accounts) } else { format!("{}c/{}a", row.cycles, row.accounts) }
+            } else if zh {
+                format!("{}轮", row.cycles)
+            } else {
+                format!("{}c", row.cycles)
+            };
+            let line = if zh {
+                format!("{} 纯桶均值 {tok_s}{med_s}{usd_s}  ·  {scope}", row.model)
+            } else {
+                format!("{} pure avg {tok_s}{med_s}{usd_s}  ·  {scope}", row.model)
+            };
+            c.inspect("quota", tint, line);
+        }
+        c.tile(320, next_y, 295, 24, 6, WHITE, 10);
+        let left = if let Some(tok) = row.avg_tokens {
+            format!(
+                "{short_m} {} ≈{}",
+                if zh { "均" } else { "avg" },
+                fmt_tokens_short(tok)
+            )
+        } else if let Some(usd) = row.avg_usd {
+            format!(
+                "{short_m} {} ≈{}",
+                if zh { "均" } else { "avg" },
+                fmt_usd_compact(usd)
+            )
+        } else {
+            short_m
+        };
+        let right = if let Some(med) = row.med_tokens.filter(|_| row.cycles > 1) {
+            if zh {
+                format!("中位 ≈{} · {}轮", fmt_tokens_short(med), row.cycles)
+            } else {
+                format!("med ≈{} · {}c", fmt_tokens_short(med), row.cycles)
+            }
+        } else if let Some(usd) = row.avg_usd.filter(|_| row.avg_tokens.is_some()) {
+            if zh {
+                format!("≈{} · {}轮", fmt_usd_compact(usd), row.cycles)
+            } else {
+                format!("≈{} · {}c", fmt_usd_compact(usd), row.cycles)
+            }
+        } else if zh {
+            format!("{}轮纯样本", row.cycles)
+        } else {
+            format!("{}c pure", row.cycles)
+        };
+        c.text(Small, WHITE, 329, next_y + 12, 152, left);
+        c.text(Detail, TEXT, 480, next_y + 12, 126, right);
+        next_y += 30;
+    }
 }
 
 fn resolve_window_estimate(
@@ -2524,6 +2864,7 @@ fn resolve_window_estimate(
     w: &QuotaWindow,
     local: Option<&crate::state::WindowSample>,
     usd_per_token: Option<f64>,
+    zh: bool,
 ) -> Option<ResolvedWindowEstimate> {
     if let Some(est) = &w.token_estimate {
         let cur_tok = est.current_capacity_tokens.filter(|&v| v > 0);
@@ -2540,6 +2881,24 @@ fn resolve_window_estimate(
         // a `multi_device_partial` current reading never overrides a clean calibrated historical median.
         let use_cur = has_cur && (!est.multi_device_partial || !has_med);
         let use_med = !use_cur && has_med;
+        let avg_summary = resolve_calibrated_averages(est).and_then(|avg| {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(u) = avg.avg_usd {
+                parts.push(format!("USD ≈{}", fmt_usd_compact(u)));
+            }
+            if let Some(top_m) = avg.models.first()
+                && let Some(t) = top_m.avg_tokens
+            {
+                let short_m = compact_calibration_model_label(top_m.model, zh);
+                parts.push(format!("{short_m} ≈{}", fmt_tokens_short(t)));
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                let unit = if zh { "轮" } else { "c" };
+                Some(format!("{} ({}{unit})", parts.join(" / "), avg.cycles))
+            }
+        });
         return Some(ResolvedWindowEstimate {
             observed_tokens: est.observed_tokens,
             span_percent: est.observed_span_percent,
@@ -2559,6 +2918,7 @@ fn resolve_window_estimate(
             local_coverage_percent: est.local_coverage_percent,
             calibrated_cycles: est.calibrated_cycles,
             is_local: est.source == "jsonl-closed-bucket",
+            avg_summary,
         });
     }
     if provider == "codex" {
@@ -2583,6 +2943,7 @@ fn resolve_window_estimate(
         local_coverage_percent: None,
         calibrated_cycles: 0,
         is_local: true,
+        avg_summary: None,
     })
 }
 
@@ -2847,7 +3208,12 @@ fn format_estimate_inspect(est: &ResolvedWindowEstimate, zh: bool) -> String {
             (false, true) => "满额价值",
             (false, false) => "100% val",
         };
-        return format!("{hdr} {val_str}{range_part}  ·  {span}{multi_note}");
+        let avg_note = est
+            .avg_summary
+            .as_deref()
+            .map(|s| format!("  ·  {} {s}", if zh { "均值" } else { "Avg" }))
+            .unwrap_or_default();
+        return format!("{hdr} {val_str}{range_part}  ·  {span}{multi_note}{avg_note}");
     }
     if est.span_percent >= 5.0 {
         if zh {

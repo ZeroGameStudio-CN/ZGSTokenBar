@@ -892,6 +892,57 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
     let frame_vol =
         PreviewCard::quota(&volatile, volatile.windows.first(), true, &tokens, None, None, &ui, true);
     assert!(frame_vol.contains_label("波动待稳 (18%)"));
+
+    // Per-model pure-bucket Token averages + cross-model USD baseline band on single-window Codex cards.
+    let mut avg_card = card.clone();
+    {
+        let est = avg_card.windows[0].token_estimate.as_mut().unwrap();
+        est.current_capacity_tokens = Some(4_880_000_000);
+        est.current_capacity_usd = Some(9_686.0);
+        est.observed_span_percent = 31.0;
+        est.calibrated_average_usd = Some(9_700.0);
+        est.calibrated_cycles = 2;
+        est.plan_baseline = Some(zgs_core::providers::quota_tokens::PlanQuotaBaseline {
+            plan: "pro".into(),
+            cycles: 9,
+            accounts: 4,
+            average_capacity_usd: Some(9_690.0),
+            median_capacity_usd: Some(9_684.0),
+            models: vec![
+                zgs_core::providers::quota_tokens::PlanModelBaseline {
+                    model: "gpt-6.3-astra".into(),
+                    cycles: 9,
+                    accounts: 4,
+                    average_capacity_tokens: Some(4_860_000_000),
+                    median_capacity_tokens: Some(4_850_000_000),
+                    average_capacity_usd: Some(9_690.0),
+                    median_capacity_usd: Some(9_684.0),
+                },
+                zgs_core::providers::quota_tokens::PlanModelBaseline {
+                    model: "gpt-6.3-astra@priority".into(),
+                    cycles: 2,
+                    accounts: 1,
+                    average_capacity_tokens: Some(2_400_000_000),
+                    median_capacity_tokens: Some(2_400_000_000),
+                    average_capacity_usd: Some(9_600.0),
+                    median_capacity_usd: Some(9_600.0),
+                },
+            ],
+        });
+    }
+    let frame_avg_zh =
+        PreviewCard::quota(&avg_card, avg_card.windows.first(), true, &tokens, None, None, &ui, true);
+    assert!(frame_avg_zh.contains_label("同档均值 · Pro"));
+    assert!(frame_avg_zh.contains_label("9轮 · 4号"));
+    assert!(frame_avg_zh.contains_label("USD 均 ≈$9690"));
+    assert!(frame_avg_zh.contains_label("Astra 均 ≈4.86B"));
+    assert!(frame_avg_zh.contains_label("Astra·快 均 ≈2.40B"));
+
+    let frame_avg_en =
+        PreviewCard::quota(&avg_card, avg_card.windows.first(), true, &tokens, None, None, &ui, false);
+    assert!(frame_avg_en.contains_label("Pro avg baseline"));
+    assert!(frame_avg_en.contains_label("USD avg ≈$9690"));
+    assert!(frame_avg_en.contains_label("Astra·fast avg ≈2.40B"));
 }
 
 #[test]

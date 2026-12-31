@@ -1806,7 +1806,7 @@ async fn cmd_codex_accounts(args: &[String], opts: &CliOpts) -> i32 {
             "codex-accounts import --file <path>... (--id <sel>... | --all)",
             "codex-accounts sync (--id <sel>... | --all)",
             "codex-accounts remove --id <sel>...",
-            "codex-accounts quota [--offset <n>] (includes previousReset, accountTodayTokens and 100% token/USD estimates when recorded)",
+            "codex-accounts quota [--offset <n>] (includes previousReset, accountTodayTokens, 100% token/USD estimates, per-model pure-bucket averages, and same-plan baselines when recorded)",
             "codex-accounts strategy (recommended Codex account usage order)",
             "codex-accounts tiers [--set <free,plus,pro,other|all|none>]",
             "codex-accounts open",

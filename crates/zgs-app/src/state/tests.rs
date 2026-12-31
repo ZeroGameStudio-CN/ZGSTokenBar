@@ -343,6 +343,7 @@ fn merge_codex_local_telemetry_blocks_stale_resurrection_and_estimate_regression
         current_capacity_tokens: Some(cap),
         current_capacity_usd: None,
         average_capacity_tokens: None,
+        calibrated_average_usd: None,
         median_capacity_tokens: Some(4_800_000_000),
         median_capacity_usd: None,
         max_capacity_tokens: None,
@@ -355,6 +356,8 @@ fn merge_codex_local_telemetry_blocks_stale_resurrection_and_estimate_regression
         preliminary: false,
         multi_device_partial: multi,
         local_coverage_percent: multi.then_some(45),
+        model_estimates: Vec::new(),
+        plan_baseline: None,
         source: "jsonl-closed-bucket".into(),
     };
     let fresh_card: QuotaCard = serde_json::from_value(serde_json::json!({
