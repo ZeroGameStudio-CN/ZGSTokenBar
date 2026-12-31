@@ -185,7 +185,18 @@ impl CodexCalibrationHistory {
     }
 
     fn record_known_reset(&mut self, resets_at: DateTime<Utc>) -> bool {
-        if self.known_resets.iter().any(|&r| same_cycle(r, resets_at)) {
+        if let Some(pos) = self
+            .known_resets
+            .iter()
+            .position(|&r| same_cycle(r, resets_at))
+        {
+            // Repair pre-lock idle drift (e.g. a 0% poll 110s before cycle lock) once an active
+            // `>0%` timestamp arrives, without churning disk writes on normal ±3s server jitter.
+            if (resets_at - self.known_resets[pos]).num_seconds().abs() > 3 {
+                self.known_resets[pos] = resets_at;
+                self.known_resets.sort();
+                return true;
+            }
             return false;
         }
         if self.known_resets.len() >= MAX_KNOWN_RESETS
@@ -709,6 +720,12 @@ impl SeriesState {
                 self.current_sources.clear();
                 self.reset_active_source();
                 rolled = true;
+            } else if used_percent > 0.0
+                && self.current_max_used_percent.is_none_or(|m| m <= 0.0)
+                && (resets_at - cur_reset).num_seconds().abs() > 3
+            {
+                self.current_resets_at = Some(resets_at);
+                rolled = true;
             }
         } else {
             self.current_resets_at = Some(resets_at);
@@ -1102,6 +1119,21 @@ impl CodexQuotaTokenTracker {
                     window_label: normalize_window_label(&w.label, ticks),
                     duration_ticks: ticks,
                 };
+                // Idle `0%` windows report a rolling `resets_at = now + duration` on every poll;
+                // recording them floods `known_resets` and evicts real historical cycles. Still
+                // run `sync_plan` on any existing calibration so plan changes at `0%` clear immediately.
+                let active_cycle = w.used_percent.is_some_and(|u| u > 0.0);
+                if !active_cycle {
+                    if let Some(cal) = self
+                        .states
+                        .get_mut(&key)
+                        .and_then(|s| s.calibration.as_mut())
+                        && cal.sync_plan(plan)
+                    {
+                        changed = true;
+                    }
+                    continue;
+                }
                 let state = self
                     .states
                     .entry(key.clone())
@@ -2080,6 +2112,88 @@ mod tests {
             .profile_rate_for("codex.s95", "7d", ticks, reset)
             .expect("profile_rate_for must stay available via paired <95% checkpoint");
         assert!((rate - 100_000.0).abs() < 1.0, "got {rate}");
+
+        // 10) Idle `0%` rolling `resets_at = now + 7d` polls must NOT flood `known_resets` or evict
+        //     real historical cycles, while a plan change at `0%` still clears stale samples immediately,
+        //     and an active `>0%` poll repairs pre-lock idle drift (`-110s`) in place without ±3s churn.
+        let mut kr_tr = CodexQuotaTokenTracker::default();
+        let hist_reset = now - Duration::days(1);
+        assert!(kr_tr.record_calibrated_cycle(
+            "codex.idle_kr",
+            "7d",
+            ticks,
+            Some("pro"),
+            hist_reset,
+            50,
+            Some(4_800_000_000),
+            Some(9_500.0),
+            now,
+        ));
+        assert!(kr_tr.record_known_resets_from_cards(&[sample_card(
+            "codex.idle_kr",
+            10.0,
+            hist_reset,
+            now,
+            1_000_000,
+        )]));
+        for step in 1..=20 {
+            let rolling = now + Duration::days(7) + Duration::minutes(step * 5);
+            assert!(!kr_tr.record_known_resets_from_cards(&[sample_card(
+                "codex.idle_kr",
+                0.0,
+                rolling,
+                now + Duration::minutes(step * 5),
+                1_000_000,
+            )]));
+        }
+        let kept = kr_tr.known_resets_for("codex.idle_kr", "codex.idle_kr");
+        assert!(kept.iter().any(|&(_, ts)| ts == hist_reset.timestamp()));
+        assert!(kept.iter().all(|&(_, ts)| ts == hist_reset.timestamp()));
+
+        // Plan downgrade at `0%` still clears old-plan samples immediately.
+        let mut zero_free = sample_card("codex.idle_kr", 0.0, now + Duration::days(1), now, 1_000_000);
+        zero_free.badge = Some("free".into());
+        assert!(kr_tr.record_known_resets_from_cards(&[zero_free]));
+        assert!(
+            kr_tr
+                .estimate_for("codex.idle_kr", None, "7d", 604_800, Some(now + Duration::days(1)))
+                .is_none()
+        );
+
+        // Pre-lock idle drift (`-110s`) repaired in place once active `>0%` locks; `+1s` jitter is a no-op.
+        let locked_reset = now + Duration::days(6);
+        let prelock_reset = locked_reset - Duration::seconds(110);
+        assert!(kr_tr.observe_cards(
+            &[sample_card("codex.repair", 0.0, prelock_reset, now - Duration::seconds(110), 1_000_000)],
+            now,
+        ));
+        assert!(kr_tr.record_known_resets_from_cards(&[sample_card(
+            "codex.repair",
+            1.0,
+            prelock_reset,
+            now - Duration::seconds(110),
+            1_000_000,
+        )]));
+        assert!(kr_tr.observe_cards(
+            &[sample_card("codex.repair", 5.0, locked_reset, now, 1_200_000)],
+            now,
+        ));
+        assert!(kr_tr.record_known_resets_from_cards(&[sample_card(
+            "codex.repair",
+            5.0,
+            locked_reset,
+            now,
+            1_200_000,
+        )]));
+        assert!(!kr_tr.record_known_resets_from_cards(&[sample_card(
+            "codex.repair",
+            6.0,
+            locked_reset + Duration::seconds(1),
+            now + Duration::seconds(10),
+            1_300_000,
+        )]));
+        let repaired = kr_tr.known_resets_for("codex.repair", "codex.repair");
+        assert!(repaired.iter().all(|&(_, ts)| ts == locked_reset.timestamp()));
 
         let _ = fs::remove_dir_all(&root);
     }

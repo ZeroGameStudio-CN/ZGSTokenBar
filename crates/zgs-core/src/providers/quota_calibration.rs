@@ -32,12 +32,17 @@ use crate::providers::quota_tokens::{
 use crate::providers::strategy::window_duration_ticks;
 use crate::scanner::{collect_recent_jsonl, json_i64, parse_ts};
 
-pub const CALIBRATION_CACHE_SCHEMA: i32 = 3;
+pub const CALIBRATION_CACHE_SCHEMA: i32 = 4;
 pub const ACCOUNT_TODAY_SOURCE_LOCAL_JSONL: &str = "local-jsonl";
 const CALIBRATION_WINDOW_DAYS: i64 = 21;
 const FORK_PARENT_FALLBACK_WINDOW_DAYS: i64 = 90;
 const COMPLETE_CYCLE_MARGIN_SECS: i64 = 86_400;
 const RESET_TOLERANCE_SECS: i64 = 120;
+/// Locked (`used_percent > 0`) OpenAI `resets_at` jitter is <= 3s in ~99% of events.
+const TIGHT_RESET_TOLERANCE_SECS: i64 = 5;
+/// Minimum separation from the runner-up card required to disambiguate a tight (`<= 5s`) reset
+/// match purely by timestamp even across switched or mixed homes.
+const DISAMBIGUATION_GAP_SECS: i64 = 30;
 const PRELIMINARY_MIN_BUCKETS: usize = 5;
 const PRELIMINARY_MIN_EFFECTIVE_SPAN: usize = 4;
 const FORMAL_MIN_BUCKETS: usize = 15;
@@ -67,7 +72,7 @@ struct DailyAnchor {
 impl DailyAnchor {
     fn matches(&self, other: &Self) -> bool {
         self.window_secs == other.window_secs
-            && (self.resets_at_epoch - other.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
+            && (self.resets_at_epoch - other.resets_at_epoch).abs() <= TIGHT_RESET_TOLERANCE_SECS
             && plans_compatible(self.plan.as_deref(), other.plan.as_deref())
     }
 }
@@ -452,10 +457,132 @@ fn read_codex_home_selector(home: &Path) -> Option<String> {
 struct MergedCluster {
     window_secs: i64,
     resets_at_epoch: i64,
+    anchor_locked: bool,
+    anchor_weight: i64,
     plan: Option<String>,
     seen_mask: u128,
     buckets: Vec<PctBucket>,
     home_hashes: HashSet<String>,
+}
+
+impl MergedCluster {
+    fn absorb_anchor(&mut self, resets_at_epoch: i64, locked: bool, weight: i64) {
+        if (locked, weight) > (self.anchor_locked, self.anchor_weight) {
+            self.resets_at_epoch = resets_at_epoch;
+            self.anchor_locked = locked;
+            self.anchor_weight = weight;
+        }
+    }
+}
+
+fn cycle_non_overflow_tokens(buckets: &[PctBucket]) -> i64 {
+    buckets
+        .iter()
+        .filter(|b| b.pct <= 99 && b.tokens > 0)
+        .map(|b| b.tokens)
+        .fold(0i64, i64::saturating_add)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MatchResolution {
+    None,
+    Unique(usize),
+    Ambiguous(Vec<usize>),
+}
+
+/// Disambiguate candidate card matches `(card_idx, min_abs_reset_diff_secs)` within `±120s`.
+///
+/// 1. Clear timestamp winner: unique best match within `<= 5s` while every other candidate is
+///    `> 30s` away (handles accounts started ~1 min apart even after switching homes).
+/// 2. Active-window owned-home tie-break (`allow_home_owner_tiebreak = true`, Pass 1 only):
+///    if every observing home agrees on one `home_owner` card whose own current `resets_at`
+///    matches within `<= 5s`, and every competing candidate is either `> 5s` away or owns a
+///    distinct active home, attribute to that owner (handles simultaneous multi-instance launches
+///    while keeping single-home identical-second switches safely ambiguous).
+fn disambiguate_card_matches(
+    matches: &[(usize, i64)],
+    homes: &[&str],
+    card_metas: &[CardMeta],
+    home_owner: &HashMap<String, String>,
+    allow_home_owner_tiebreak: bool,
+) -> MatchResolution {
+    match matches.len() {
+        0 => return MatchResolution::None,
+        1 => return MatchResolution::Unique(matches[0].0),
+        _ => {}
+    }
+    let mut ranked: Vec<(usize, i64)> = matches.to_vec();
+    ranked.sort_by_key(|&(mi, diff)| (diff, mi));
+    let (best_mi, best_diff) = ranked[0];
+    let second_diff = ranked[1].1;
+    if best_diff <= TIGHT_RESET_TOLERANCE_SECS && second_diff > DISAMBIGUATION_GAP_SECS {
+        return MatchResolution::Unique(best_mi);
+    }
+    if allow_home_owner_tiebreak && !homes.is_empty() {
+        if let Some(owner_sel) = home_owner.get(homes[0]).map(String::as_str)
+            && homes
+                .iter()
+                .all(|h| home_owner.get(*h).map(String::as_str) == Some(owner_sel))
+            && let Some(&(owner_mi, owner_diff)) = ranked
+                .iter()
+                .find(|&&(mi, _)| card_metas[mi].canonical_id == owner_sel)
+            && owner_diff <= TIGHT_RESET_TOLERANCE_SECS
+        {
+            let others_separated = ranked.iter().all(|&(other_mi, other_diff)| {
+                if other_mi == owner_mi || other_diff > TIGHT_RESET_TOLERANCE_SECS {
+                    return true;
+                }
+                let other_sel = card_metas[other_mi].canonical_id.as_str();
+                home_owner
+                    .iter()
+                    .any(|(hh, sel)| sel == other_sel && !homes.contains(&hh.as_str()))
+            });
+            if others_separated {
+                return MatchResolution::Unique(owner_mi);
+            }
+        }
+    }
+    MatchResolution::Ambiguous(matches.iter().map(|&(mi, _)| mi).collect())
+}
+
+fn match_cards_for_window(
+    card_metas: &[CardMeta],
+    window_secs: i64,
+    resets_at_epoch: i64,
+    plan: Option<&str>,
+    use_current: bool,
+    homes: &[&str],
+    home_owner: &HashMap<String, String>,
+) -> MatchResolution {
+    let mut matches: Vec<(usize, i64)> = Vec::new();
+    for (mi, cm) in card_metas.iter().enumerate() {
+        if !plans_compatible(cm.plan.as_deref(), plan) {
+            continue;
+        }
+        let best_diff = if use_current {
+            cm.current_windows
+                .iter()
+                .filter_map(|&(wsec, ra, _, _)| {
+                    (wsec == window_secs)
+                        .then(|| (ra - resets_at_epoch).abs())
+                        .filter(|&d| d <= RESET_TOLERANCE_SECS)
+                })
+                .min()
+        } else {
+            cm.known_historical_resets
+                .iter()
+                .filter_map(|&(wsec, ra)| {
+                    (wsec == window_secs)
+                        .then(|| (ra - resets_at_epoch).abs())
+                        .filter(|&d| d <= RESET_TOLERANCE_SECS)
+                })
+                .min()
+        };
+        if let Some(d) = best_diff {
+            matches.push((mi, d));
+        }
+    }
+    disambiguate_card_matches(&matches, homes, card_metas, home_owner, use_current)
 }
 
 #[derive(Debug, Clone)]
@@ -809,35 +936,32 @@ pub fn apply_calibration_snapshot(
                 home_seen_plans.entry(hh.clone()).or_default().insert(p.clone());
             }
         }
-        let mut matched_cards: Vec<usize> = Vec::new();
-        for (mi, cm) in card_metas.iter().enumerate() {
-            if !plans_compatible(cm.plan.as_deref(), cl.plan.as_deref()) {
-                continue;
+        let home_refs: Vec<&str> = cl.home_hashes.iter().map(String::as_str).collect();
+        match match_cards_for_window(
+            &card_metas,
+            cl.window_secs,
+            cl.resets_at_epoch,
+            cl.plan.as_deref(),
+            true,
+            &home_refs,
+            home_owner,
+        ) {
+            MatchResolution::Unique(mi) => {
+                cluster_attr[ci] = (Attribution::Card(mi), true);
             }
-            let hit = cm.current_windows.iter().any(|&(wsec, ra, _, _)| {
-                wsec == cl.window_secs && (ra - cl.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
-            });
-            if hit {
-                matched_cards.push(mi);
-            }
-        }
-        match matched_cards.len() {
-            1 => {
-                cluster_attr[ci] = (Attribution::Card(matched_cards[0]), true);
-            }
-            n if n >= 2 => {
-                for &mi in &matched_cards {
+            MatchResolution::Ambiguous(mis) => {
+                for &mi in &mis {
                     ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
                 }
-                cluster_attr[ci] = (Attribution::Ambiguous(matched_cards), true);
+                cluster_attr[ci] = (Attribution::Ambiguous(mis), true);
             }
-            _ => {}
+            MatchResolution::None => {}
         }
     }
 
     // Disambiguate Pass-1 coincidental launches within ±120s across distinct homes:
     // if a card matched both an own-home cluster and a foreign-owner cluster whose `resets_at_epoch`
-    // differs by >2s (distinct cycle start), reject the foreign cluster before populating
+    // differs by >5s (distinct cycle start), reject the foreign cluster before populating
     // `home_seen_selectors` so it neither contaminates the card's buckets nor marks the foreign home mixed.
     let mut pass1_by_card_win: HashMap<(usize, i64), Vec<usize>> = HashMap::new();
     for (ci, cl) in clusters.iter().enumerate() {
@@ -875,7 +999,7 @@ pub fn apply_calibration_snapshot(
             if foreign_only
                 && own_resets
                     .iter()
-                    .all(|&own_ra| (own_ra - clusters[ci].resets_at_epoch).abs() > 2)
+                    .all(|&own_ra| (own_ra - clusters[ci].resets_at_epoch).abs() > TIGHT_RESET_TOLERANCE_SECS)
             {
                 cluster_attr[ci] = (Attribution::HomeConflict(vec![mi]), false);
             }
@@ -900,33 +1024,33 @@ pub fn apply_calibration_snapshot(
         if cluster_attr[ci].0 != Attribution::Unresolved {
             continue;
         }
-        let mut hist_matches: Vec<usize> = Vec::new();
-        for (mi, cm) in card_metas.iter().enumerate() {
-            if !plans_compatible(cm.plan.as_deref(), cl.plan.as_deref()) {
-                continue;
+        let home_refs: Vec<&str> = cl.home_hashes.iter().map(String::as_str).collect();
+        match match_cards_for_window(
+            &card_metas,
+            cl.window_secs,
+            cl.resets_at_epoch,
+            cl.plan.as_deref(),
+            false,
+            &home_refs,
+            home_owner,
+        ) {
+            MatchResolution::Unique(mi) => {
+                cluster_attr[ci] = (Attribution::Card(mi), false);
+                let sel = &card_metas[mi].canonical_id;
+                for hh in &cl.home_hashes {
+                    home_seen_selectors
+                        .entry(hh.clone())
+                        .or_default()
+                        .insert(sel.clone());
+                }
             }
-            let hit = cm.known_historical_resets.iter().any(|&(wsec, ra)| {
-                wsec == cl.window_secs && (ra - cl.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
-            });
-            if hit {
-                hist_matches.push(mi);
+            MatchResolution::Ambiguous(mis) => {
+                for &mi in &mis {
+                    ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
+                }
+                cluster_attr[ci] = (Attribution::Ambiguous(mis), false);
             }
-        }
-        if hist_matches.len() == 1 {
-            let mi = hist_matches[0];
-            cluster_attr[ci] = (Attribution::Card(mi), false);
-            let sel = &card_metas[mi].canonical_id;
-            for hh in &cl.home_hashes {
-                home_seen_selectors
-                    .entry(hh.clone())
-                    .or_default()
-                    .insert(sel.clone());
-            }
-        } else if hist_matches.len() >= 2 {
-            for &mi in &hist_matches {
-                ambiguous_cards_any.insert(card_metas[mi].canonical_id.clone());
-            }
-            cluster_attr[ci] = (Attribution::Ambiguous(hist_matches), false);
+            MatchResolution::None => {}
         }
     }
 
@@ -948,7 +1072,7 @@ pub fn apply_calibration_snapshot(
 
     // Pass 2b: Priority-3 (consistent non-mixed home ownership).
     // Evaluate each unresolved cluster together with any sibling clusters sharing the same
-    // `(window_secs, resets_at ± 120s, compatible plan)` so unrecorded collisions across homes
+    // `(window_secs, resets_at ± 30s, compatible plan)` so unrecorded collisions across homes
     // (including non-mixed + mixed home conflicts) are never attributed to one owner.
     let unresolved_indices: Vec<usize> = (0..clusters.len())
         .filter(|&ci| cluster_attr[ci].0 == Attribution::Unresolved)
@@ -960,7 +1084,7 @@ pub fn apply_calibration_snapshot(
         for (other_i, other) in clusters.iter().enumerate() {
             if other_i == ci
                 || (other.window_secs == cl.window_secs
-                    && (other.resets_at_epoch - cl.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
+                    && (other.resets_at_epoch - cl.resets_at_epoch).abs() <= DISAMBIGUATION_GAP_SECS
                     && plans_compatible(other.plan.as_deref(), cl.plan.as_deref())
                     && (pass2b_candidates.contains(&other_i)
                         || matches!(cluster_attr[other_i].0, Attribution::HomeConflict(_))))
@@ -1054,6 +1178,7 @@ pub fn apply_calibration_snapshot(
                 && (ecl.resets_at_epoch - cl.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
         }) {
             *cur_flag |= *is_current;
+            existing.absorb_anchor(cl.resets_at_epoch, cl.anchor_locked, cl.anchor_weight);
             if existing.plan.is_none() && cl.plan.is_some() {
                 existing.plan = cl.plan.clone();
             }
@@ -1269,63 +1394,64 @@ fn resolve_daily_anchor(
     mixed_homes: &HashSet<String>,
 ) -> DailyResolve {
     if let Some(anc) = anchor {
+        let homes = [entry_home_hash];
         // Check Priority 1 directly against current card windows first so collisions are caught immediately.
-        let mut p1: Vec<usize> = Vec::new();
-        for (mi, cm) in card_metas.iter().enumerate() {
-            if !plans_compatible(cm.plan.as_deref(), anc.plan.as_deref()) {
-                continue;
-            }
-            if cm.current_windows.iter().any(|&(wsec, ra, _, _)| {
-                wsec == anc.window_secs && (ra - anc.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
-            }) {
-                p1.push(mi);
-            }
-        }
-        if p1.len() == 1 {
-            return DailyResolve::Card(p1[0]);
-        }
-        if p1.len() >= 2 {
-            return DailyResolve::Ambiguous(p1);
+        match match_cards_for_window(
+            card_metas,
+            anc.window_secs,
+            anc.resets_at_epoch,
+            anc.plan.as_deref(),
+            true,
+            &homes,
+            home_owner,
+        ) {
+            MatchResolution::Unique(mi) => return DailyResolve::Card(mi),
+            MatchResolution::Ambiguous(mis) => return DailyResolve::Ambiguous(mis),
+            MatchResolution::None => {}
         }
 
         // Next check already-resolved clusters matching this anchor (preserving colliding indices & home conflicts).
-        let mut cluster_hits: Vec<usize> = Vec::new();
+        let mut card_hits: HashMap<usize, i64> = HashMap::new();
         let mut ambig_cards: Vec<usize> = Vec::new();
-        let mut hit_ambig = false;
-        let mut hit_home_conflict = false;
+        let mut near_ambig = false;
+        let mut any_ambig = false;
         for (ci, cl) in clusters.iter().enumerate() {
-            if cl.window_secs == anc.window_secs
-                && (cl.resets_at_epoch - anc.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
-                && plans_compatible(cl.plan.as_deref(), anc.plan.as_deref())
+            if cl.window_secs != anc.window_secs
+                || !plans_compatible(cl.plan.as_deref(), anc.plan.as_deref())
             {
-                match &cluster_attr[ci].0 {
-                    Attribution::Card(mi) => {
-                        if !cluster_hits.contains(mi) {
-                            cluster_hits.push(*mi);
-                        }
-                    }
-                    Attribution::Ambiguous(mis) => {
-                        hit_ambig = true;
-                        for &mi in mis {
-                            if !ambig_cards.contains(&mi) {
-                                ambig_cards.push(mi);
-                            }
-                        }
-                    }
-                    Attribution::HomeConflict(mis) => {
-                        hit_home_conflict = true;
-                        for &mi in mis {
-                            if !ambig_cards.contains(&mi) {
-                                ambig_cards.push(mi);
-                            }
-                        }
-                    }
-                    Attribution::Unresolved => {}
+                continue;
+            }
+            let diff = (cl.resets_at_epoch - anc.resets_at_epoch).abs();
+            if diff > RESET_TOLERANCE_SECS {
+                continue;
+            }
+            match &cluster_attr[ci].0 {
+                Attribution::Card(mi) => {
+                    card_hits
+                        .entry(*mi)
+                        .and_modify(|prev| *prev = (*prev).min(diff))
+                        .or_insert(diff);
                 }
+                Attribution::Ambiguous(mis) | Attribution::HomeConflict(mis) => {
+                    any_ambig = true;
+                    if diff <= DISAMBIGUATION_GAP_SECS {
+                        near_ambig = true;
+                    }
+                    for &mi in mis {
+                        if !ambig_cards.contains(&mi) {
+                            ambig_cards.push(mi);
+                        }
+                    }
+                }
+                Attribution::Unresolved => {}
             }
         }
-        if hit_ambig || hit_home_conflict || cluster_hits.len() >= 2 {
-            for mi in cluster_hits {
+        let card_hit_vec: Vec<(usize, i64)> = card_hits.into_iter().collect();
+        let has_tight_card = card_hit_vec
+            .iter()
+            .any(|&(_, d)| d <= TIGHT_RESET_TOLERANCE_SECS);
+        if near_ambig || (any_ambig && !has_tight_card) {
+            for (mi, _) in card_hit_vec {
                 if !ambig_cards.contains(&mi) {
                     ambig_cards.push(mi);
                 }
@@ -1335,27 +1461,25 @@ fn resolve_daily_anchor(
             }
             return DailyResolve::Unresolved;
         }
-        if cluster_hits.len() == 1 {
-            return DailyResolve::Card(cluster_hits[0]);
+        match disambiguate_card_matches(&card_hit_vec, &homes, card_metas, home_owner, false) {
+            MatchResolution::Unique(mi) => return DailyResolve::Card(mi),
+            MatchResolution::Ambiguous(mis) => return DailyResolve::Ambiguous(mis),
+            MatchResolution::None => {}
         }
 
         // Priority 2 fallback against known historical resets.
-        let mut p2: Vec<usize> = Vec::new();
-        for (mi, cm) in card_metas.iter().enumerate() {
-            if !plans_compatible(cm.plan.as_deref(), anc.plan.as_deref()) {
-                continue;
-            }
-            if cm.known_historical_resets.iter().any(|&(wsec, ra)| {
-                wsec == anc.window_secs && (ra - anc.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
-            }) {
-                p2.push(mi);
-            }
-        }
-        if p2.len() == 1 {
-            return DailyResolve::Card(p2[0]);
-        }
-        if p2.len() >= 2 {
-            return DailyResolve::Ambiguous(p2);
+        match match_cards_for_window(
+            card_metas,
+            anc.window_secs,
+            anc.resets_at_epoch,
+            anc.plan.as_deref(),
+            false,
+            &homes,
+            home_owner,
+        ) {
+            MatchResolution::Unique(mi) => return DailyResolve::Card(mi),
+            MatchResolution::Ambiguous(mis) => return DailyResolve::Ambiguous(mis),
+            MatchResolution::None => {}
         }
     }
 
@@ -1400,9 +1524,14 @@ fn cluster_window_cycles(
     let mut clusters: Vec<MergedCluster> = Vec::new();
     for (cyc, hh) in raw {
         let cyc_owner = home_owner.get(hh).map(String::as_str);
+        let cyc_locked = cyc.effective_max_seen_pct() > 0;
+        let cyc_weight = cycle_non_overflow_tokens(&cyc.buckets);
+        // Pre-cluster only within tight (`±5s`) locked-reset jitter so distinct accounts started
+        // 10-120s apart in the same or switched home are never merged before attribution; same-card
+        // clusters with wider pre-lock/blip spread are merged in `merged_attributed` after Pass 1/2.
         let target = clusters.iter_mut().rev().find(|cl| {
             cl.window_secs == cyc.window_secs
-                && (cl.resets_at_epoch - cyc.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
+                && (cl.resets_at_epoch - cyc.resets_at_epoch).abs() <= TIGHT_RESET_TOLERANCE_SECS
                 && plans_compatible(cl.plan.as_deref(), cyc.plan.as_deref())
                 && !cl.home_hashes.iter().any(|existing_hh| {
                     match (home_owner.get(existing_hh).map(String::as_str), cyc_owner) {
@@ -1412,6 +1541,7 @@ fn cluster_window_cycles(
                 })
         });
         if let Some(cl) = target {
+            cl.absorb_anchor(cyc.resets_at_epoch, cyc_locked, cyc_weight);
             if cl.plan.is_none() && cyc.plan.is_some() {
                 cl.plan = cyc.plan.clone();
             }
@@ -1437,6 +1567,8 @@ fn cluster_window_cycles(
             clusters.push(MergedCluster {
                 window_secs: cyc.window_secs,
                 resets_at_epoch: cyc.resets_at_epoch,
+                anchor_locked: cyc_locked,
+                anchor_weight: cyc_weight,
                 plan: cyc.plan.clone(),
                 seen_mask: cyc.seen_mask(),
                 buckets: cyc.buckets.clone(),
@@ -1833,35 +1965,87 @@ fn scan_codex_calibration_file(
                         }
                     }
                 }
+                let mut canonical_wins: Vec<(i64, i64)> = Vec::with_capacity(parsed_wins.len());
                 if in_window {
                     for &(wsec, resets_at_epoch, pct) in &parsed_wins {
                         if resets_at_epoch < event_cutoff.timestamp() {
                             continue;
                         }
-                        // Split into a fresh cycle if `used_percent` dropped sharply (`>=5%`)
-                        // on an unchanged `resets_at` (early quota refill / reset card) so
-                        // pre-refill and post-refill bucket tokens are never double-counted.
-                        let existing_idx = window_cycles.iter().rposition(|c| {
-                            c.window_secs == wsec
-                                && (c.resets_at_epoch - resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
-                                && plans_compatible(c.plan.as_deref(), plan.as_deref())
-                        });
+                        // Prefer a tight (`<= 5s`) match first so two accounts 6-120s apart in the
+                        // same rollout file never merge; only fall back to `<= 120s` when no tight
+                        // cycle exists (absorbing pre-lock 0% drift and temporary stale-header blips).
+                        let existing_idx = window_cycles
+                            .iter()
+                            .rposition(|c| {
+                                c.window_secs == wsec
+                                    && (c.resets_at_epoch - resets_at_epoch).abs()
+                                        <= TIGHT_RESET_TOLERANCE_SECS
+                                    && plans_compatible(c.plan.as_deref(), plan.as_deref())
+                            })
+                            .or_else(|| {
+                                window_cycles.iter().rposition(|c| {
+                                    c.window_secs == wsec
+                                        && (c.resets_at_epoch - resets_at_epoch).abs()
+                                            <= RESET_TOLERANCE_SECS
+                                        && plans_compatible(c.plan.as_deref(), plan.as_deref())
+                                })
+                            });
                         let cyc = match existing_idx {
-                            Some(pos) if pct.saturating_add(5) < window_cycles[pos].effective_max_seen_pct() => {
-                                // Early refill detected: discard pre-refill buckets for this same
-                                // resets_at so the post-refill segment starts cleanly without mixing.
-                                window_cycles[pos] = FileWindowCycle {
-                                    window_secs: wsec,
-                                    resets_at_epoch,
-                                    plan: plan.clone().or_else(|| window_cycles[pos].plan.clone()),
-                                    seen_mask_lo: 0,
-                                    seen_mask_hi: 0,
-                                    max_seen_pct: 0,
-                                    buckets: Vec::new(),
-                                };
-                                &mut window_cycles[pos]
+                            Some(pos)
+                                if pct.saturating_add(5)
+                                    < window_cycles[pos].effective_max_seen_pct() =>
+                            {
+                                let reset_diff =
+                                    (window_cycles[pos].resets_at_epoch - resets_at_epoch).abs();
+                                if reset_diff <= TIGHT_RESET_TOLERANCE_SECS {
+                                    // Early refill on the same resets_at: discard pre-refill buckets
+                                    // so the post-refill segment starts cleanly without doubling.
+                                    window_cycles[pos] = FileWindowCycle {
+                                        window_secs: wsec,
+                                        resets_at_epoch,
+                                        plan: plan.clone().or_else(|| window_cycles[pos].plan.clone()),
+                                        seen_mask_lo: 0,
+                                        seen_mask_hi: 0,
+                                        max_seen_pct: 0,
+                                        buckets: Vec::new(),
+                                    };
+                                    &mut window_cycles[pos]
+                                } else {
+                                    // Distinct account/cycle with a different resets_at: preserve
+                                    // the prior cycle's buckets and open a separate cycle entry.
+                                    let new_pos = window_cycles.len();
+                                    window_cycles.push(FileWindowCycle {
+                                        window_secs: wsec,
+                                        resets_at_epoch,
+                                        plan: plan.clone(),
+                                        seen_mask_lo: 0,
+                                        seen_mask_hi: 0,
+                                        max_seen_pct: 0,
+                                        buckets: Vec::new(),
+                                    });
+                                    &mut window_cycles[new_pos]
+                                }
                             }
                             Some(pos) => {
+                                let prev_max = window_cycles[pos].effective_max_seen_pct();
+                                let old_reset = window_cycles[pos].resets_at_epoch;
+                                // Snap pre-lock `0%` rolling timestamp (e.g. 8-15s early) to the
+                                // real locked `resets_at` once `pct > 0` or a newer `0%` tick arrives.
+                                if prev_max == 0
+                                    && (pct > 0 || resets_at_epoch > old_reset)
+                                    && old_reset != resets_at_epoch
+                                {
+                                    window_cycles[pos].resets_at_epoch = resets_at_epoch;
+                                    for row in &mut daily_rows {
+                                        if let Some(a) = row.anchor.as_mut()
+                                            && a.window_secs == wsec
+                                            && a.resets_at_epoch == old_reset
+                                            && plans_compatible(a.plan.as_deref(), plan.as_deref())
+                                        {
+                                            a.resets_at_epoch = resets_at_epoch;
+                                        }
+                                    }
+                                }
                                 if window_cycles[pos].plan.is_none() && plan.is_some() {
                                     window_cycles[pos].plan = plan.clone();
                                 }
@@ -1885,12 +2069,17 @@ fn scan_codex_calibration_file(
                         if delta_all > 0 {
                             cyc.add_delta(pct, delta_all, event_usd);
                         }
+                        canonical_wins.push((wsec, cyc.resets_at_epoch));
                     }
                 }
-                // Pick widest window (7d preferred over 5h) as the single daily attribution anchor.
-                if let Some(&(wsec, resets_at_epoch, _)) =
-                    parsed_wins.iter().max_by_key(|x| x.0)
-                {
+                // Pick widest window (7d preferred over 5h) using the cycle's canonical locked
+                // `resets_at_epoch` so stale-header blips do not fragment daily attribution.
+                let widest = canonical_wins
+                    .iter()
+                    .copied()
+                    .max_by_key(|x| x.0)
+                    .or_else(|| parsed_wins.iter().max_by_key(|x| x.0).map(|&(w, r, _)| (w, r)));
+                if let Some((wsec, resets_at_epoch)) = widest {
                     let anc = DailyAnchor {
                         window_secs: wsec,
                         resets_at_epoch,
@@ -3144,6 +3333,246 @@ mod tests {
             (950_000_000..=1_050_000_000).contains(&cap),
             "early refill must not double bucket capacity, got {cap} (sel={sel_a})"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn close_resets_within_120s_disambiguate_across_homes_post_switch_and_simultaneous_launch() {
+        let root = std::env::temp_dir().join(format!("zgs-qcal-disambig-{}", uuid::Uuid::new_v4().simple()));
+        let home_a = root.join("home-a");
+        let home_b = root.join("home-b");
+        fs::create_dir_all(home_a.join("sessions")).unwrap();
+        fs::create_dir_all(home_b.join("sessions")).unwrap();
+        let bridge_dir = root.join("bridge");
+        fs::create_dir_all(&bridge_dir).unwrap();
+        let bridge_file = bridge_dir.join("instances.json");
+        fs::write(
+            &bridge_file,
+            serde_json::json!({
+                "instances": [{ "codexHome": home_b.to_string_lossy() }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut paths = test_paths(&root, home_a.clone());
+        paths.bridge_registry = bridge_file;
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        fs::write(home_a.join("auth.json"), r#"{"tokens":{"access_token":"t1","account_id":"acct-d1"}}"#).unwrap();
+        fs::write(home_b.join("auth.json"), r#"{"tokens":{"access_token":"t2","account_id":"acct-d2"}}"#).unwrap();
+        let sel_1 = codex_account_selector("acct-d1");
+        let sel_2 = codex_account_selector("acct-d2");
+        let sel_3 = codex_account_selector("acct-d3");
+        let sel_4 = codex_account_selector("acct-d4");
+
+        let now = Utc::now();
+        let today_noon = now
+            .with_timezone(&Local)
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let mk_tc = |ts: DateTime<Utc>, cum_all: i64, pct: f64, reset_epoch: i64| {
+            serde_json::json!({
+                "timestamp": ts.to_rfc3339(),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "total_tokens": cum_all,
+                            "input_tokens": cum_all * 9 / 10,
+                            "cached_input_tokens": cum_all * 8 / 10
+                        },
+                        "last_token_usage": { "input_tokens": 100_000 }
+                    },
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "pro",
+                        "primary": { "used_percent": pct, "window_minutes": 10080, "resets_at": reset_epoch }
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        // 1) Active pair (sel_1 & sel_2): 74s apart across distinct owned homes; sel_2 has +1s jitter.
+        // 2) Post-switch pair (sel_3 & sel_4): 69s apart in those SAME homes (neither owns a home anymore!),
+        //    AND both start with a pre-lock 0% tick (-8s / -15s early) before locking at reset_3 / reset_4!
+        let reset_1 = now + Duration::days(6);
+        let reset_2 = reset_1 + Duration::seconds(74);
+        let reset_3 = now + Duration::days(5);
+        let reset_4 = reset_3 + Duration::seconds(69);
+
+        let mut lines_a = vec![serde_json::json!({
+            "timestamp": (today_noon - Duration::hours(4)).to_rfc3339(),
+            "type": "turn_context",
+            "payload": { "model": "gpt-5.4", "service_tier": "standard" }
+        })
+        .to_string()];
+        let mut cum_a = 0i64;
+        // sel_3 (40M/1% -> 4.0B) with -8s pre-lock 0% tick
+        cum_a += 5_000_000;
+        lines_a.push(mk_tc(today_noon - Duration::hours(3), cum_a, 0.0, reset_3.timestamp() - 8));
+        for pct in 1..=16 {
+            cum_a += 40_000_000;
+            lines_a.push(mk_tc(
+                today_noon - Duration::hours(3) + Duration::seconds(pct as i64),
+                cum_a,
+                pct as f64,
+                reset_3.timestamp(),
+            ));
+        }
+        // sel_1 (45M/1% -> 4.5B) today in same rollout file
+        cum_a += 5_000_000;
+        lines_a.push(mk_tc(today_noon - Duration::minutes(30), cum_a, 0.0, reset_1.timestamp()));
+        for pct in 1..=16 {
+            cum_a += 45_000_000;
+            lines_a.push(mk_tc(
+                today_noon - Duration::minutes(29) + Duration::seconds(pct as i64),
+                cum_a,
+                pct as f64,
+                reset_1.timestamp(),
+            ));
+        }
+        fs::write(home_a.join("sessions").join("rollout-a.jsonl"), lines_a.join("\n") + "\n").unwrap();
+
+        let mut lines_b = vec![serde_json::json!({
+            "timestamp": (today_noon - Duration::hours(4)).to_rfc3339(),
+            "type": "turn_context",
+            "payload": { "model": "gpt-5.4", "service_tier": "standard" }
+        })
+        .to_string()];
+        let mut cum_b = 0i64;
+        // sel_4 (50M/1% -> 5.0B) with -15s pre-lock 0% tick
+        cum_b += 5_000_000;
+        lines_b.push(mk_tc(today_noon - Duration::hours(3), cum_b, 0.0, reset_4.timestamp() - 15));
+        for pct in 1..=16 {
+            cum_b += 50_000_000;
+            lines_b.push(mk_tc(
+                today_noon - Duration::hours(3) + Duration::seconds(pct as i64),
+                cum_b,
+                pct as f64,
+                reset_4.timestamp(),
+            ));
+        }
+        // sel_2 (55M/1% -> 5.5B) with +1s jitter
+        cum_b += 5_000_000;
+        lines_b.push(mk_tc(today_noon - Duration::minutes(30), cum_b, 0.0, reset_2.timestamp() + 1));
+        for pct in 1..=16 {
+            cum_b += 55_000_000;
+            lines_b.push(mk_tc(
+                today_noon - Duration::minutes(29) + Duration::seconds(pct as i64),
+                cum_b,
+                pct as f64,
+                reset_2.timestamp() + (pct % 2) as i64,
+            ));
+        }
+        fs::write(home_b.join("sessions").join("rollout-b.jsonl"), lines_b.join("\n") + "\n").unwrap();
+
+        let mut cards = vec![
+            mk_card(&sel_1, reset_1, "pro"),
+            mk_card(&sel_2, reset_2, "pro"),
+            mk_card(&sel_3, reset_3, "pro"),
+            mk_card(&sel_4, reset_4, "pro"),
+        ];
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        assert!(refresh_and_apply(&paths, &mut cards, &mut tracker, &Map::new(), now));
+
+        let e1 = tracker.estimate_for(&sel_1, Some(&sel_1), "7d", 604_800, Some(reset_1)).expect("sel_1 est");
+        let e2 = tracker.estimate_for(&sel_2, Some(&sel_2), "7d", 604_800, Some(reset_2)).expect("sel_2 est");
+        let e3 = tracker.estimate_for(&sel_3, Some(&sel_3), "7d", 604_800, Some(reset_3)).expect("sel_3 est");
+        let e4 = tracker.estimate_for(&sel_4, Some(&sel_4), "7d", 604_800, Some(reset_4)).expect("sel_4 est");
+        assert_eq!(e1.current_capacity_tokens, Some(4_500_000_000));
+        assert_eq!(e2.current_capacity_tokens, Some(5_500_000_000));
+        assert_eq!(e3.current_capacity_tokens, Some(4_000_000_000));
+        assert_eq!(e4.current_capacity_tokens, Some(5_000_000_000));
+        assert_eq!(e1.calibrated_cycles, 1);
+        assert_eq!(e2.calibrated_cycles, 1);
+        assert_eq!(e3.calibrated_cycles, 1);
+        assert_eq!(e4.calibrated_cycles, 1);
+        assert_eq!(cards[0].account_today_tokens, Some(5_000_000 + 16 * 45_000_000));
+        assert_eq!(cards[1].account_today_tokens, Some(5_000_000 + 16 * 55_000_000));
+        assert_eq!(cards[2].account_today_tokens, Some(5_000_000 + 16 * 40_000_000));
+        assert_eq!(cards[3].account_today_tokens, Some(5_000_000 + 16 * 50_000_000));
+
+        // 3) Simultaneous 0-second launch across two distinct owned homes (`home_a` -> sel_1, `home_b` -> sel_2)
+        //    MUST still cleanly disambiguate both accounts without cross-contamination!
+        let _ = fs::remove_file(home_a.join("sessions").join("rollout-a.jsonl"));
+        let _ = fs::remove_file(home_b.join("sessions").join("rollout-b.jsonl"));
+        let reset_simul = now + Duration::days(7);
+        let mut s_a = Vec::new();
+        let mut s_b = Vec::new();
+        let mut ca = 0i64;
+        let mut cb = 0i64;
+        for pct in 0..=16 {
+            ca += 30_000_000;
+            cb += 60_000_000;
+            s_a.push(mk_tc(today_noon + Duration::seconds(pct as i64), ca, pct as f64, reset_simul.timestamp()));
+            s_b.push(mk_tc(today_noon + Duration::seconds(pct as i64), cb, pct as f64, reset_simul.timestamp()));
+        }
+        fs::write(home_a.join("sessions").join("rollout-simul-a.jsonl"), s_a.join("\n") + "\n").unwrap();
+        fs::write(home_b.join("sessions").join("rollout-simul-b.jsonl"), s_b.join("\n") + "\n").unwrap();
+
+        let mut cards_simul = vec![
+            mk_card(&sel_1, reset_simul, "pro"),
+            mk_card(&sel_2, reset_simul, "pro"),
+        ];
+        let mut tracker_simul = CodexQuotaTokenTracker::default();
+        assert!(refresh_and_apply(&paths, &mut cards_simul, &mut tracker_simul, &Map::new(), now));
+        let es1 = tracker_simul.estimate_for(&sel_1, Some(&sel_1), "7d", 604_800, Some(reset_simul)).expect("simul 1");
+        let es2 = tracker_simul.estimate_for(&sel_2, Some(&sel_2), "7d", 604_800, Some(reset_simul)).expect("simul 2");
+        assert_eq!(es1.current_capacity_tokens, Some(3_000_000_000));
+        assert_eq!(es2.current_capacity_tokens, Some(6_000_000_000));
+        assert_eq!(cards_simul[0].account_today_tokens, Some(17 * 30_000_000));
+        assert_eq!(cards_simul[1].account_today_tokens, Some(17 * 60_000_000));
+
+        // 4) Safety guard: single home with two cards sharing `reset_simul ± 1s` (sel_3 has NO separate home)
+        //    MUST stay Ambiguous and never misattribute!
+        let _ = fs::remove_file(home_b.join("sessions").join("rollout-simul-b.jsonl"));
+        let mut cards_unsafe = vec![
+            mk_card(&sel_1, reset_simul, "pro"),
+            mk_card(&sel_3, reset_simul + Duration::seconds(1), "pro"),
+        ];
+        let mut tracker_unsafe = CodexQuotaTokenTracker::default();
+        let _ = refresh_and_apply(&paths, &mut cards_unsafe, &mut tracker_unsafe, &Map::new(), now);
+        assert_eq!(cards_unsafe[0].account_today_tokens, None);
+        assert_eq!(cards_unsafe[1].account_today_tokens, None);
+        assert!(tracker_unsafe.estimate_for(&sel_1, Some(&sel_1), "7d", 604_800, Some(reset_simul)).is_none());
+
+        // 5) Same-file account switch 74s apart with `%` drop preserves BOTH accounts' buckets!
+        let _ = fs::remove_file(home_a.join("sessions").join("rollout-simul-a.jsonl"));
+        let reset_sw1 = now + Duration::days(6) + Duration::hours(2);
+        let reset_sw2 = reset_sw1 + Duration::seconds(74);
+        let mut sw_lines = Vec::new();
+        let mut csw = 0i64;
+        for pct in 0..=16 {
+            csw += 35_000_000;
+            sw_lines.push(mk_tc(today_noon + Duration::seconds(pct as i64), csw, pct as f64, reset_sw1.timestamp()));
+        }
+        for pct in 0..=16 {
+            csw += 48_000_000;
+            sw_lines.push(mk_tc(today_noon + Duration::minutes(5) + Duration::seconds(pct as i64), csw, pct as f64, reset_sw2.timestamp()));
+        }
+        fs::write(home_a.join("sessions").join("rollout-switch-74s.jsonl"), sw_lines.join("\n") + "\n").unwrap();
+
+        let mut cards_sw = vec![
+            mk_card(&sel_1, reset_sw1, "pro"),
+            mk_card(&sel_2, reset_sw2, "pro"),
+        ];
+        let mut tracker_sw = CodexQuotaTokenTracker::default();
+        assert!(refresh_and_apply(&paths, &mut cards_sw, &mut tracker_sw, &Map::new(), now));
+        let ew1 = tracker_sw.estimate_for(&sel_1, Some(&sel_1), "7d", 604_800, Some(reset_sw1)).expect("sw 1");
+        let ew2 = tracker_sw.estimate_for(&sel_2, Some(&sel_2), "7d", 604_800, Some(reset_sw2)).expect("sw 2");
+        assert_eq!(ew1.current_capacity_tokens, Some(3_500_000_000));
+        assert_eq!(ew2.current_capacity_tokens, Some(4_800_000_000));
+        assert_eq!(cards_sw[0].account_today_tokens, Some(17 * 35_000_000));
+        assert_eq!(cards_sw[1].account_today_tokens, Some(17 * 48_000_000));
+
         let _ = fs::remove_dir_all(&root);
     }
 }
