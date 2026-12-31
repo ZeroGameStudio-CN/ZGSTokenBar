@@ -262,7 +262,8 @@ impl CodexCalibrationHistory {
         }
     }
 
-    fn record_known_reset(&mut self, resets_at: DateTime<Utc>) -> bool {
+    fn record_known_reset(&mut self, resets_at: DateTime<Utc>, duration_secs: i64) -> bool {
+        let changed = self.prune_idle_known_reset_flood(duration_secs);
         if let Some(pos) = self
             .known_resets
             .iter()
@@ -273,21 +274,81 @@ impl CodexCalibrationHistory {
             if (resets_at - self.known_resets[pos]).num_seconds().abs() > 3 {
                 self.known_resets[pos] = resets_at;
                 self.known_resets.sort();
+                self.prune_idle_known_reset_flood(duration_secs);
                 return true;
             }
-            return false;
+            return changed;
         }
         if self.known_resets.len() >= MAX_KNOWN_RESETS
             && self.known_resets.first().is_some_and(|&oldest| resets_at <= oldest)
         {
-            return false;
+            return changed;
         }
         self.known_resets.push(resets_at);
         self.known_resets.sort();
+        self.prune_idle_known_reset_flood(duration_secs);
         if self.known_resets.len() > MAX_KNOWN_RESETS {
             let excess = self.known_resets.len() - MAX_KNOWN_RESETS;
             self.known_resets.drain(0..excess);
         }
+        true
+    }
+
+    /// Collapse legacy idle-0% rolling poll floods (monotonically ascending timestamps spaced
+    /// `<= min(15m, duration/10)` apart leading up to the cycle's locked reset) while keeping
+    /// every sample-backed reset and distinct real cycle untouched.
+    fn prune_idle_known_reset_flood(&mut self, duration_secs: i64) -> bool {
+        if self.known_resets.len() < 2 {
+            return false;
+        }
+        let step_max_secs = (duration_secs / 10).clamp(60, 15 * 60);
+        let orig = self.known_resets.clone();
+        self.known_resets.sort();
+        self.known_resets.dedup();
+        let len = self.known_resets.len();
+        let mut kept = Vec::with_capacity(len);
+        for i in 0..len {
+            let curr = self.known_resets[i];
+            if i + 1 < len {
+                let next = self.known_resets[i + 1];
+                let gap = (next - curr).num_seconds();
+                let sample_backed = self
+                    .samples
+                    .iter()
+                    .any(|s| same_cycle(s.resets_at, curr));
+                if gap <= step_max_secs && !sample_backed {
+                    continue;
+                }
+            }
+            kept.push(curr);
+        }
+        if kept != orig {
+            self.known_resets = kept;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evict historical samples that belong to an obsolete quota regime (e.g., before an official
+    /// 2x/4x limit increase or confirmed multi-cycle cut) so mixed-regime averages never skew baselines.
+    fn prune_regime_outliers(&mut self) -> bool {
+        if self.samples.len() < 2 {
+            return false;
+        }
+        self.samples.sort_by_key(|s| s.resets_at);
+        let keep: Vec<bool> = (0..self.samples.len())
+            .map(|i| !sample_superseded_by_newer(&self.samples[i], &self.samples[i + 1..]))
+            .collect();
+        if keep.iter().all(|&k| k) {
+            return false;
+        }
+        let mut idx = 0usize;
+        self.samples.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
         true
     }
 
@@ -473,6 +534,101 @@ fn mean_i64(vals: &[i64]) -> Option<i64> {
     }
     let avg = vals.iter().map(|&v| v as f64).sum::<f64>() / (vals.len() as f64);
     (avg.is_finite() && avg > 0.0).then_some(avg.round() as i64)
+}
+
+/// Compare a newer calibrated cycle against an older one to detect >=2x quota-regime shifts.
+/// Prefers cross-model USD (immune to model mix changes); falls back to Tokens only when both
+/// lack USD and share compatible model identity.
+fn sample_regime_ratio(
+    newer: &CodexCalibrationSample,
+    older: &CodexCalibrationSample,
+) -> Option<f64> {
+    if let (Some(nu), Some(ou)) = (
+        newer.capacity_usd.filter(|v| v.is_finite() && *v > 0.0),
+        older.capacity_usd.filter(|v| v.is_finite() && *v > 0.0),
+    ) {
+        return Some(nu / ou);
+    }
+    let same_model = match (newer.models.as_slice(), older.models.as_slice()) {
+        ([], []) => true,
+        ([a], [b]) => a.model.eq_ignore_ascii_case(&b.model),
+        _ => false,
+    };
+    if same_model
+        && let (Some(nt), Some(ot)) = (
+            newer.capacity_tokens.filter(|&v| v > 0),
+            older.capacity_tokens.filter(|&v| v > 0),
+        )
+    {
+        return Some(nt as f64 / ot as f64);
+    }
+    None
+}
+
+/// True iff `candidate` is obsolete compared to strictly newer cycles in `newer`:
+/// - Any single verified newer cycle >= 2.0x higher (impossible via multi-device partiality,
+///   proving `candidate` came from an older lower-quota regime or undetected historical partial).
+/// - Or >= 2 verified newer cycles both <= 0.5x lower (confirming a real downward quota cut
+///   without evicting on a single-cycle undetected multi-device dip).
+fn sample_superseded_by_newer(
+    candidate: &CodexCalibrationSample,
+    newer: &[CodexCalibrationSample],
+) -> bool {
+    let mut lower_confirmed = 0usize;
+    for n in newer {
+        if n.resets_at <= candidate.resets_at + Duration::seconds(RESET_TOLERANCE_SECS) {
+            continue;
+        }
+        let Some(ratio) = sample_regime_ratio(n, candidate) else {
+            continue;
+        };
+        if ratio >= 2.0 {
+            return true;
+        }
+        if ratio <= 0.5 {
+            lower_confirmed += 1;
+            if lower_confirmed >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn filter_inliers_f64<'a, T>(items: &'a [(T, f64)]) -> Vec<&'a (T, f64)> {
+    if items.len() < 3 {
+        return items.iter().collect();
+    }
+    let mut sorted: Vec<f64> = items.iter().map(|(_, v)| *v).collect();
+    let Some(med) = median_usd(&mut sorted) else {
+        return items.iter().collect();
+    };
+    let lo = 0.5 * med;
+    let hi = 2.0 * med;
+    let kept: Vec<&'a (T, f64)> = items.iter().filter(|(_, v)| *v >= lo && *v <= hi).collect();
+    if kept.is_empty() {
+        items.iter().collect()
+    } else {
+        kept
+    }
+}
+
+fn filter_inliers_i64<'a, T>(items: &'a [(T, i64)]) -> Vec<&'a (T, i64)> {
+    if items.len() < 3 {
+        return items.iter().collect();
+    }
+    let mut sorted: Vec<i64> = items.iter().map(|(_, v)| *v).collect();
+    let Some(med) = median_i64(&mut sorted) else {
+        return items.iter().collect();
+    };
+    let lo = (med as f64 * 0.5).floor() as i64;
+    let hi = (med as f64 * 2.0).ceil() as i64;
+    let kept: Vec<&'a (T, i64)> = items.iter().filter(|(_, v)| *v >= lo && *v <= hi).collect();
+    if kept.is_empty() {
+        items.iter().collect()
+    } else {
+        kept
+    }
 }
 
 fn median_i64(vals: &mut [i64]) -> Option<i64> {
@@ -1209,6 +1365,7 @@ impl SeriesState {
 pub struct CodexQuotaTokenTracker {
     states: HashMap<SeriesKey, SeriesState>,
     write_protected: bool,
+    dirty_on_load: bool,
 }
 
 impl CodexQuotaTokenTracker {
@@ -1221,18 +1378,21 @@ impl CodexQuotaTokenTracker {
             return Self {
                 states: HashMap::new(),
                 write_protected: true,
+                dirty_on_load: false,
             };
         };
         let Ok(hist) = serde_json::from_str::<CodexQuotaTokenHistory>(&raw) else {
             return Self {
                 states: HashMap::new(),
                 write_protected: true,
+                dirty_on_load: false,
             };
         };
         if hist.schema_version != CODEX_QUOTA_TOKEN_HISTORY_SCHEMA {
             return Self {
                 states: HashMap::new(),
                 write_protected: true,
+                dirty_on_load: false,
             };
         }
         let has_future_calibration = hist.series.iter().any(|s| {
@@ -1241,14 +1401,21 @@ impl CodexQuotaTokenTracker {
                 .is_some_and(|c| c.version > CALIBRATION_VERSION)
         });
         let mut states = HashMap::new();
+        let mut dirty_on_load = false;
         for item in hist.series {
-            if let Some(st) = SeriesState::from_history(item) {
+            if let Some(mut st) = SeriesState::from_history(item) {
+                let dur_secs = st.key.duration_ticks / 10_000_000;
+                if let Some(cal) = st.calibration.as_mut() {
+                    dirty_on_load |= cal.prune_idle_known_reset_flood(dur_secs);
+                    dirty_on_load |= cal.prune_regime_outliers();
+                }
                 states.entry(st.key.clone()).or_insert(st);
             }
         }
         Self {
             states,
             write_protected: has_future_calibration,
+            dirty_on_load: dirty_on_load && !has_future_calibration,
         }
     }
 
@@ -1307,7 +1474,7 @@ impl CodexQuotaTokenTracker {
         if self.write_protected {
             return false;
         }
-        let mut changed = false;
+        let mut changed = std::mem::take(&mut self.dirty_on_load);
         for card in cards {
             if card.provider != "codex" || card.error.is_some() {
                 continue;
@@ -1317,6 +1484,29 @@ impl CodexQuotaTokenTracker {
                 continue;
             }
             let plan = card.badge.as_deref();
+            // Cross-window plan sync: when an account changes tier (e.g. Pro `7d` -> Free `30d`/`1d`),
+            // invalidate stale calibration samples/current on ALL of that account's series so orphaned
+            // prior-tier windows never leak into `plan_baseline` or survive a later re-subscription.
+            if let Some(norm_plan) = plan
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                for st in self.states.values_mut() {
+                    if st.key.card_key != ck {
+                        continue;
+                    }
+                    if let Some(cal) = st.calibration.as_mut()
+                        && cal
+                            .plan
+                            .as_deref()
+                            .is_some_and(|prev| !prev.eq_ignore_ascii_case(&norm_plan))
+                    {
+                        if cal.sync_plan(Some(&norm_plan)) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
             for w in &card.windows {
                 if w.unlimited {
                     continue;
@@ -1328,6 +1518,7 @@ impl CodexQuotaTokenTracker {
                 if ticks <= 0 {
                     continue;
                 }
+                let dur_secs = ticks / 10_000_000;
                 let key = SeriesKey {
                     card_key: ck.to_string(),
                     window_label: normalize_window_label(&w.label, ticks),
@@ -1342,9 +1533,9 @@ impl CodexQuotaTokenTracker {
                         .states
                         .get_mut(&key)
                         .and_then(|s| s.calibration.as_mut())
-                        && cal.sync_plan(plan)
                     {
-                        changed = true;
+                        changed |= cal.sync_plan(plan);
+                        changed |= cal.prune_idle_known_reset_flood(dur_secs);
                     }
                     continue;
                 }
@@ -1358,7 +1549,7 @@ impl CodexQuotaTokenTracker {
                 if cal.sync_plan(plan) {
                     changed = true;
                 }
-                if cal.record_known_reset(ra) {
+                if cal.record_known_reset(ra, dur_secs) {
                     changed = true;
                 }
             }
@@ -1558,6 +1749,20 @@ impl CodexQuotaTokenTracker {
             return changed;
         }
 
+        let candidate = CodexCalibrationSample {
+            resets_at,
+            span_percent,
+            capacity_tokens,
+            capacity_usd,
+            models: models.clone(),
+            updated_at: now,
+        };
+        if sample_superseded_by_newer(&candidate, &cal.samples) {
+            // Never re-insert an obsolete pre-regime historical sample during 21-day rescans.
+            changed |= cal.prune_regime_outliers();
+            return changed;
+        }
+
         if let Some(existing) = cal
             .samples
             .iter_mut()
@@ -1584,16 +1789,10 @@ impl CodexQuotaTokenTracker {
                     .first()
                     .is_some_and(|oldest| resets_at <= oldest.resets_at)
             {
+                changed |= cal.prune_regime_outliers();
                 return changed;
             }
-            cal.samples.push(CodexCalibrationSample {
-                resets_at,
-                span_percent,
-                capacity_tokens,
-                capacity_usd,
-                models,
-                updated_at: now,
-            });
+            cal.samples.push(candidate);
             cal.samples.sort_by_key(|s| s.resets_at);
             if cal.samples.len() > MAX_CALIBRATION_SAMPLES {
                 let excess = cal.samples.len() - MAX_CALIBRATION_SAMPLES;
@@ -1601,6 +1800,7 @@ impl CodexQuotaTokenTracker {
             }
             changed = true;
         }
+        changed |= cal.prune_regime_outliers();
         changed
     }
 
@@ -1752,14 +1952,12 @@ impl CodexQuotaTokenTracker {
         if plan_norm.is_empty() || duration_ticks <= 0 {
             return None;
         }
-        let mut accounts: HashSet<&str> = HashSet::new();
-        let mut cycles = 0i32;
-        let mut usd_vals: Vec<f64> = Vec::new();
+        let mut usd_entries: Vec<(&str, f64)> = Vec::new();
+        let mut all_accounts: HashSet<&str> = HashSet::new();
+        let mut total_raw_cycles = 0i32;
         struct ModelPool<'a> {
-            accounts: HashSet<&'a str>,
-            cycles: i32,
-            tok_vals: Vec<i64>,
-            usd_vals: Vec<f64>,
+            tok_entries: Vec<(&'a str, i64)>,
+            usd_entries: Vec<(&'a str, f64)>,
         }
         let mut by_model: BTreeMap<String, ModelPool<'_>> = BTreeMap::new();
 
@@ -1778,11 +1976,12 @@ impl CodexQuotaTokenTracker {
             {
                 continue;
             }
-            accounts.insert(st.key.card_key.as_str());
+            let ck = st.key.card_key.as_str();
+            all_accounts.insert(ck);
             for s in &cal.samples {
-                cycles += 1;
+                total_raw_cycles += 1;
                 if let Some(u) = s.capacity_usd.filter(|v| v.is_finite() && *v > 0.0) {
-                    usd_vals.push(u);
+                    usd_entries.push((ck, u));
                 }
                 for ms in &s.models {
                     let m = ms.model.trim();
@@ -1795,41 +1994,53 @@ impl CodexQuotaTokenTracker {
                         continue;
                     }
                     let entry = by_model.entry(m.to_string()).or_insert_with(|| ModelPool {
-                        accounts: HashSet::new(),
-                        cycles: 0,
-                        tok_vals: Vec::new(),
-                        usd_vals: Vec::new(),
+                        tok_entries: Vec::new(),
+                        usd_entries: Vec::new(),
                     });
-                    entry.accounts.insert(st.key.card_key.as_str());
-                    entry.cycles += 1;
                     if let Some(t) = tok {
-                        entry.tok_vals.push(t);
+                        entry.tok_entries.push((ck, t));
                     }
                     if let Some(u) = usd {
-                        entry.usd_vals.push(u);
+                        entry.usd_entries.push((ck, u));
                     }
                 }
             }
         }
-        if cycles == 0 {
+        if total_raw_cycles == 0 {
             return None;
         }
+        // Exclude extreme cross-regime / undetected-partial outliers outside `[0.5 * med, 2.0 * med]`
+        // when `>= 3` samples exist so a single stale outlier never skews the plan-wide mean.
+        let inlier_usd = filter_inliers_f64(&usd_entries);
+        let mut usd_vals: Vec<f64> = inlier_usd.iter().map(|(_, u)| *u).collect();
         let average_capacity_usd = mean_usd(&usd_vals);
         let median_capacity_usd = median_usd(&mut usd_vals);
+
         let mut models: Vec<PlanModelBaseline> = by_model
             .into_iter()
-            .filter_map(|(model, mut pool)| {
-                let avg_tok = mean_i64(&pool.tok_vals);
-                let med_tok = median_i64(&mut pool.tok_vals);
-                let avg_usd = mean_usd(&pool.usd_vals);
-                let med_usd = median_usd(&mut pool.usd_vals);
+            .filter_map(|(model, pool)| {
+                let tok_in = filter_inliers_i64(&pool.tok_entries);
+                let usd_in = filter_inliers_f64(&pool.usd_entries);
+                let mut tok_vals: Vec<i64> = tok_in.iter().map(|(_, v)| *v).collect();
+                let mut m_usd_vals: Vec<f64> = usd_in.iter().map(|(_, v)| *v).collect();
+                let avg_tok = mean_i64(&tok_vals);
+                let med_tok = median_i64(&mut tok_vals);
+                let avg_usd = mean_usd(&m_usd_vals);
+                let med_usd = median_usd(&mut m_usd_vals);
                 if avg_tok.is_none() && avg_usd.is_none() {
                     return None;
                 }
+                let (m_cycles, m_accounts) = if !tok_in.is_empty() {
+                    let accts: HashSet<&str> = tok_in.iter().map(|(a, _)| *a).collect();
+                    (tok_in.len() as i32, accts.len() as i32)
+                } else {
+                    let accts: HashSet<&str> = usd_in.iter().map(|(a, _)| *a).collect();
+                    (usd_in.len() as i32, accts.len() as i32)
+                };
                 Some(PlanModelBaseline {
                     model,
-                    cycles: pool.cycles,
-                    accounts: pool.accounts.len() as i32,
+                    cycles: m_cycles,
+                    accounts: m_accounts,
                     average_capacity_tokens: avg_tok,
                     median_capacity_tokens: med_tok,
                     average_capacity_usd: avg_usd,
@@ -1846,10 +2057,16 @@ impl CodexQuotaTokenTracker {
         if average_capacity_usd.is_none() && models.is_empty() {
             return None;
         }
+        let (cycles, accounts) = if !inlier_usd.is_empty() {
+            let accts: HashSet<&str> = inlier_usd.iter().map(|(a, _)| *a).collect();
+            (inlier_usd.len() as i32, accts.len() as i32)
+        } else {
+            (total_raw_cycles, all_accounts.len() as i32)
+        };
         Some(PlanQuotaBaseline {
             plan: plan_norm,
             cycles,
-            accounts: accounts.len() as i32,
+            accounts,
             average_capacity_usd,
             median_capacity_usd,
             models,
@@ -2562,6 +2779,229 @@ mod tests {
         )]));
         let repaired = kr_tr.known_resets_for("codex.repair", "codex.repair");
         assert!(repaired.iter().all(|&(_, ts)| ts == locked_reset.timestamp()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prunes_idle_known_reset_flood_cross_window_plan_changes_and_regime_outliers() {
+        let root = std::env::temp_dir().join(format!("zgs-qtok-prune-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&root).unwrap();
+        let paths = AppPaths::for_data_dir(root.clone());
+        let now = Utc::now();
+        let ticks_7d = 604_800 * 10_000_000_i64;
+        let locked = now + Duration::days(6);
+
+        // 1) Legacy 5-minute idle-0% `knownResets` flood + 3.6x stale pre-regime sample on disk
+        //    are pruned in-memory on `load()` and mark `dirty_on_load` so the next cycle persists them.
+        let mut flood_known = Vec::new();
+        for step in (1..=15).rev() {
+            flood_known.push((locked - Duration::minutes(step * 5)).to_rfc3339());
+        }
+        flood_known.push(locked.to_rfc3339());
+        let old_regime_reset = now - Duration::days(9);
+        let raw_json = serde_json::json!({
+            "schemaVersion": 1,
+            "series": [
+                {
+                    "cardKey": "codex.q",
+                    "windowLabel": "7d",
+                    "durationTicks": ticks_7d,
+                    "calibration": {
+                        "version": 2,
+                        "plan": "pro",
+                        "samples": [
+                            {
+                                "resetsAt": old_regime_reset.to_rfc3339(),
+                                "spanPercent": 80,
+                                "capacityTokens": 1_362_700_000_i64,
+                                "capacityUsd": 2_728.6,
+                                "models": [{
+                                    "model": "gpt-6.3-astra",
+                                    "spanPercent": 80,
+                                    "capacityTokens": 1_362_700_000_i64,
+                                    "capacityUsd": 2_728.6
+                                }],
+                                "updatedAt": old_regime_reset.to_rfc3339()
+                            },
+                            {
+                                "resetsAt": locked.to_rfc3339(),
+                                "spanPercent": 50,
+                                "capacityTokens": 4_891_900_000_i64,
+                                "capacityUsd": 9_720.5,
+                                "models": [{
+                                    "model": "gpt-6.3-astra",
+                                    "spanPercent": 50,
+                                    "capacityTokens": 4_891_900_000_i64,
+                                    "capacityUsd": 9_720.5
+                                }],
+                                "updatedAt": now.to_rfc3339()
+                            }
+                        ],
+                        "knownResets": flood_known
+                    }
+                }
+            ]
+        });
+        fs::write(
+            paths.codex_quota_token_history_path(),
+            serde_json::to_string_pretty(&raw_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        // Idle flood collapsed to just the final locked timestamp (16 -> 1).
+        let kr = tracker.known_resets_for("codex.q", "codex.q");
+        assert!(!kr.is_empty());
+        assert!(kr.iter().all(|&(_, ts)| ts == locked.timestamp()));
+        let cal_kr_len = tracker
+            .states
+            .values()
+            .next()
+            .and_then(|s| s.calibration.as_ref())
+            .map(|c| c.known_resets.len());
+        assert_eq!(cal_kr_len, Some(1));
+
+        // Stale 1.36B / $2728.6 pre-regime sample was evicted on load, leaving only 4.89B / $9720.5.
+        let est = tracker
+            .estimate_for("codex.q", None, "7d", 604_800, Some(locked))
+            .expect("clean pro estimate");
+        assert_eq!(est.calibrated_cycles, 1);
+        assert_eq!(est.median_capacity_tokens, Some(4_891_900_000));
+        assert!((est.calibrated_average_usd.unwrap() - 9_720.5).abs() < 0.1);
+
+        // Re-inserting the superseded older pre-regime sample during a 21d rescan is rejected (no write storm).
+        assert!(!tracker.record_calibrated_cycle_with_models(
+            "codex.q",
+            "7d",
+            ticks_7d,
+            Some("pro"),
+            old_regime_reset,
+            80,
+            Some(1_362_700_000),
+            Some(2_728.6),
+            vec![ModelCapacitySample {
+                model: "gpt-6.3-astra".into(),
+                span_percent: 80,
+                capacity_tokens: Some(1_362_700_000),
+                capacity_usd: Some(2_728.6),
+            }],
+            now,
+        ));
+
+        // `dirty_on_load` propagates through `record_known_resets_from_cards` even for an unchanged card.
+        let same_card = sample_card("codex.q", 50.0, locked, now, 1_000_000);
+        assert!(tracker.record_known_resets_from_cards(&[same_card.clone()]));
+        // Subsequent identical call is clean (no write storm).
+        assert!(!tracker.record_known_resets_from_cards(&[same_card]));
+
+        // 2) Cross-window plan sync: account switches from `pro` (with `7d` sample) to `free`
+        //    (which only reports `1d` / `30d`, never `7d`) -> MUST wipe the stale `7d` pro calibration!
+        let mut free_card = sample_card("codex.q", 0.0, now + Duration::days(1), now, 1_000_000);
+        free_card.badge = Some("free".into());
+        free_card.windows[0].label = "1d".into();
+        free_card.windows[0].duration_seconds = 86_400;
+        assert!(tracker.record_known_resets_from_cards(&[free_card]));
+        assert!(
+            tracker
+                .estimate_for("codex.q", None, "7d", 604_800, Some(locked))
+                .is_none(),
+            "cross-window plan switch must clear stale 7d pro samples"
+        );
+        assert!(tracker.known_resets_for("codex.q", "codex.q").is_empty());
+
+        // 3) `plan_baseline_for` filters out `[<0.5*median, >2.0*median]` cross-account outliers.
+        let mut pb_tr = CodexQuotaTokenTracker::default();
+        for (i, (acct, tok, usd)) in [
+            ("codex.p1", 4_820_000_000_i64, 9_680.0_f64),
+            ("codex.p2", 4_860_000_000, 9_720.0),
+            ("codex.p3", 4_900_000_000, 9_750.0),
+            ("codex.p_old", 1_360_000_000, 2_720.0), // lone stale account that never got a newer cycle
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(pb_tr.record_calibrated_cycle_with_models(
+                acct,
+                "7d",
+                ticks_7d,
+                Some("pro"),
+                now - Duration::days(i as i64 + 1),
+                50,
+                Some(tok),
+                Some(usd),
+                vec![ModelCapacitySample {
+                    model: "gpt-6.3-astra".into(),
+                    span_percent: 50,
+                    capacity_tokens: Some(tok),
+                    capacity_usd: Some(usd),
+                }],
+                now,
+            ));
+        }
+        let pb = pb_tr
+            .plan_baseline_for("pro", "7d", ticks_7d)
+            .expect("pro plan baseline");
+        assert!(
+            pb.average_capacity_usd.unwrap() > 9_650.0,
+            "outlier $2720 must be excluded from plan average: {:?}",
+            pb.average_capacity_usd
+        );
+        assert!(
+            pb.models[0].average_capacity_tokens.unwrap() > 4_800_000_000,
+            "outlier 1.36B must be excluded from plan model average: {:?}",
+            pb.models[0].average_capacity_tokens
+        );
+
+        // 4) Downward regime cut (<= 0.5x): a single low cycle is NOT enough to evict older history,
+        //    but 2 consecutive confirmed low cycles DO supersede the obsolete higher regime.
+        let mut cut_tr = CodexQuotaTokenTracker::default();
+        assert!(cut_tr.record_calibrated_cycle(
+            "codex.cut",
+            "7d",
+            ticks_7d,
+            Some("pro"),
+            now - Duration::days(21),
+            60,
+            Some(5_000_000_000),
+            Some(10_000.0),
+            now,
+        ));
+        assert!(cut_tr.record_calibrated_cycle(
+            "codex.cut",
+            "7d",
+            ticks_7d,
+            Some("pro"),
+            now - Duration::days(14),
+            60,
+            Some(2_000_000_000),
+            Some(4_000.0),
+            now,
+        ));
+        assert_eq!(
+            cut_tr
+                .estimate_for("codex.cut", None, "7d", 604_800, Some(now + Duration::days(6)))
+                .unwrap()
+                .calibrated_cycles,
+            2,
+            "single low cycle should not prematurely drop prior cycle"
+        );
+        assert!(cut_tr.record_calibrated_cycle(
+            "codex.cut",
+            "7d",
+            ticks_7d,
+            Some("pro"),
+            now - Duration::days(7),
+            60,
+            Some(2_100_000_000),
+            Some(4_200.0),
+            now,
+        ));
+        let est_cut = cut_tr
+            .estimate_for("codex.cut", None, "7d", 604_800, Some(now + Duration::days(6)))
+            .unwrap();
+        assert_eq!(est_cut.calibrated_cycles, 2, "two low cycles supersede obsolete 10k sample");
+        assert!(est_cut.calibrated_average_usd.unwrap() < 4_200.0);
 
         let _ = fs::remove_dir_all(&root);
     }

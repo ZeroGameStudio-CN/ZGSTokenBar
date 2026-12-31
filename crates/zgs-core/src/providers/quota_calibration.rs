@@ -33,7 +33,7 @@ use crate::providers::quota_tokens::{
 use crate::providers::strategy::window_duration_ticks;
 use crate::scanner::{collect_recent_jsonl, json_i64, parse_ts};
 
-pub const CALIBRATION_CACHE_SCHEMA: i32 = 5;
+pub const CALIBRATION_CACHE_SCHEMA: i32 = 6;
 pub const ACCOUNT_TODAY_SOURCE_LOCAL_JSONL: &str = "local-jsonl";
 const CALIBRATION_WINDOW_DAYS: i64 = 21;
 const FORK_PARENT_FALLBACK_WINDOW_DAYS: i64 = 90;
@@ -41,6 +41,11 @@ const COMPLETE_CYCLE_MARGIN_SECS: i64 = 86_400;
 const RESET_TOLERANCE_SECS: i64 = 120;
 /// Locked (`used_percent > 0`) OpenAI `resets_at` jitter is <= 3s in ~99% of events.
 const TIGHT_RESET_TOLERANCE_SECS: i64 = 5;
+/// Maximum positive header-latency drift (`resets_at = T_emit + stale reset_after_seconds`)
+/// observed on slow turns / reconnects inside the same active cycle (empirically <= 15m).
+const FORWARD_DRIFT_MAX_SECS: i64 = 1_200;
+/// Maximum wall-clock gap between an opening/tail forward-drifted blip and its parent cycle.
+const DRIFT_ADJACENT_GAP_SECS: i64 = 3_600;
 /// Minimum separation from the runner-up card required to disambiguate a tight (`<= 5s`) reset
 /// match purely by timestamp even across switched or mixed homes.
 const DISAMBIGUATION_GAP_SECS: i64 = 30;
@@ -175,6 +180,10 @@ struct FileWindowCycle {
     seen_mask_hi: u64,
     #[serde(rename = "mx", default)]
     max_seen_pct: u8,
+    #[serde(rename = "ft", default)]
+    first_ts: i64,
+    #[serde(rename = "lt", default)]
+    last_ts: i64,
     #[serde(rename = "b", default, skip_serializing_if = "Vec::is_empty")]
     buckets: Vec<PctBucket>,
 }
@@ -182,6 +191,15 @@ struct FileWindowCycle {
 impl FileWindowCycle {
     fn seen_mask(&self) -> u128 {
         (self.seen_mask_lo as u128) | ((self.seen_mask_hi as u128) << 64)
+    }
+
+    fn min_seen_pct(&self) -> Option<u8> {
+        let m = self.seen_mask();
+        (m != 0).then(|| m.trailing_zeros() as u8)
+    }
+
+    fn seen_pct_count(&self) -> u32 {
+        self.seen_mask().count_ones()
     }
 
     fn effective_max_seen_pct(&self) -> u8 {
@@ -193,6 +211,40 @@ impl FileWindowCycle {
             0
         } else {
             (127 - m.leading_zeros()) as u8
+        }
+    }
+
+    fn record_ts(&mut self, ts_epoch: i64) {
+        if ts_epoch <= 0 {
+            return;
+        }
+        if self.first_ts <= 0 || ts_epoch < self.first_ts {
+            self.first_ts = ts_epoch;
+        }
+        if ts_epoch > self.last_ts {
+            self.last_ts = ts_epoch;
+        }
+    }
+
+    fn merge_from(&mut self, other: &FileWindowCycle) {
+        self.seen_mask_lo |= other.seen_mask_lo;
+        self.seen_mask_hi |= other.seen_mask_hi;
+        self.max_seen_pct = self
+            .effective_max_seen_pct()
+            .max(other.effective_max_seen_pct());
+        if self.plan.is_none() && other.plan.is_some() {
+            self.plan = other.plan.clone();
+        }
+        self.record_ts(other.first_ts);
+        self.record_ts(other.last_ts);
+        for b in &other.buckets {
+            if b.tokens <= 0 || b.pct > 100 {
+                continue;
+            }
+            match self.buckets.iter_mut().find(|x| x.pct == b.pct) {
+                Some(existing) => existing.merge_bucket(b),
+                None => self.buckets.push(b.clone()),
+            }
         }
     }
 
@@ -617,6 +669,14 @@ fn cycle_non_overflow_tokens(buckets: &[PctBucket]) -> i64 {
         .fold(0i64, i64::saturating_add)
 }
 
+fn cycle_total_tokens(buckets: &[PctBucket]) -> i64 {
+    buckets
+        .iter()
+        .filter(|b| b.pct <= 100 && b.tokens > 0)
+        .map(|b| b.tokens)
+        .fold(0i64, i64::saturating_add)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MatchResolution {
     None,
@@ -716,6 +776,47 @@ fn match_cards_for_window(
             matches.push((mi, d));
         }
     }
+    // Forward-drift guard (Pass 1 / current windows): when NO card matches tightly (`<= 5s`)
+    // and every observing home agrees on a single owner card `O` whose current window lies
+    // `[6s ..= 20m]` BEHIND `resets_at_epoch`, prevent a foreign card from hijacking `O`'s
+    // delayed-header blip (e.g. `O` drifted +145s, landing +71s from another account `X`).
+    if use_current
+        && !homes.is_empty()
+        && matches.iter().all(|&(_, d)| d > TIGHT_RESET_TOLERANCE_SECS)
+        && let Some(owner_sel) = home_owner.get(homes[0]).map(String::as_str)
+        && homes
+            .iter()
+            .all(|h| home_owner.get(*h).map(String::as_str) == Some(owner_sel))
+        && let Some(owner_mi) = card_metas.iter().position(|cm| {
+            cm.canonical_id == owner_sel
+                && plans_compatible(cm.plan.as_deref(), plan)
+                && cm.current_windows.iter().any(|&(wsec, ra, _, _)| {
+                    wsec == window_secs
+                        && resets_at_epoch > ra + TIGHT_RESET_TOLERANCE_SECS
+                        && resets_at_epoch - ra <= FORWARD_DRIFT_MAX_SECS
+                })
+        })
+    {
+        let competing_without_separate_home: Vec<usize> = matches
+            .iter()
+            .map(|&(mi, _)| mi)
+            .filter(|&mi| {
+                if mi == owner_mi {
+                    return false;
+                }
+                let sel = card_metas[mi].canonical_id.as_str();
+                !home_owner
+                    .iter()
+                    .any(|(hh, s)| s == sel && !homes.contains(&hh.as_str()))
+            })
+            .collect();
+        if competing_without_separate_home.is_empty() {
+            return MatchResolution::Unique(owner_mi);
+        }
+        let mut amb = vec![owner_mi];
+        amb.extend(competing_without_separate_home);
+        return MatchResolution::Ambiguous(amb);
+    }
     disambiguate_card_matches(&matches, homes, card_metas, home_owner, use_current)
 }
 
@@ -734,6 +835,16 @@ enum Attribution {
     Ambiguous(Vec<usize>),
     Unresolved,
     HomeConflict(Vec<usize>),
+    /// Foreign-home loose (`>5s`) cluster rejected from a card that already owns a tight
+    /// own-home cluster; must neither contaminate buckets nor poison the victim's daily total.
+    RejectedForeign,
+}
+
+#[derive(Debug, Clone)]
+struct FileTelemetry {
+    home_hash: String,
+    window_cycles: Vec<FileWindowCycle>,
+    today_rows: Vec<(Option<DailyAnchor>, i64)>,
 }
 
 struct InMemoryCalibrationState {
@@ -753,9 +864,10 @@ fn prod_calibration_cache() -> &'static Mutex<Option<InMemoryCalibrationState>> 
 /// Pre-scanned local Codex JSONL telemetry snapshot prepared outside the `quota-cache.json` lock.
 pub struct CalibrationSnapshot {
     home_owner: HashMap<String, String>,
+    files: Vec<FileTelemetry>,
+    #[cfg(test)]
     clusters: Vec<MergedCluster>,
     today_local: String,
-    today_rows: Vec<(String, Option<DailyAnchor>, i64)>,
     cutoff_epoch: i64,
 }
 
@@ -863,15 +975,13 @@ pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> Cal
         cache_dirty
     };
 
-    let (clusters, today_rows) = if paths.isolated_data_root {
+    let files = if paths.isolated_data_root {
         let (mut cache_doc, force_flush) = load_calibration_cache(&cache_path);
         let cache_dirty = update_doc(&mut cache_doc);
         if cache_dirty || force_flush {
             let _ = save_calibration_cache(&cache_path, &cache_doc);
         }
-        let cl = cluster_window_cycles(&cache_doc, &home_owner);
-        let rows = collect_today_rows(&cache_doc, &today_local);
-        (cl, rows)
+        collect_file_telemetry(&cache_doc, &today_local)
     } else {
         let path_key = normalize_cmp(&cache_path);
         let mut guard = prod_calibration_cache()
@@ -925,8 +1035,7 @@ pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> Cal
         } else {
             None
         };
-        let cl = cluster_window_cycles(&st.doc, &home_owner);
-        let rows = collect_today_rows(&st.doc, &today_local);
+        let ft = collect_file_telemetry(&st.doc, &today_local);
         drop(guard);
         if let Some((snap_gen, doc_to_write)) = flush_job {
             if save_calibration_cache(&cache_path, &doc_to_write) {
@@ -942,31 +1051,260 @@ pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> Cal
                 }
             }
         }
-        (cl, rows)
+        ft
     };
+
+    #[cfg(test)]
+    let clusters = cluster_window_cycles(&files, &home_owner);
 
     CalibrationSnapshot {
         home_owner,
+        files,
+        #[cfg(test)]
         clusters,
         today_local,
-        today_rows,
         cutoff_epoch,
     }
 }
 
-fn collect_today_rows(
-    cache_doc: &CalibrationCacheDoc,
-    today_local: &str,
-) -> Vec<(String, Option<DailyAnchor>, i64)> {
-    let mut rows = Vec::new();
+fn collect_file_telemetry(cache_doc: &CalibrationCacheDoc, today_local: &str) -> Vec<FileTelemetry> {
+    let mut out = Vec::new();
     for entry in cache_doc.files.values() {
-        for row in &entry.daily_rows {
-            if row.local_date == today_local && row.tokens > 0 {
-                rows.push((entry.home_hash.clone(), row.anchor.clone(), row.tokens));
-            }
+        let today_rows: Vec<(Option<DailyAnchor>, i64)> = entry
+            .daily_rows
+            .iter()
+            .filter(|r| r.local_date == today_local && r.tokens > 0)
+            .map(|r| (r.anchor.clone(), r.tokens))
+            .collect();
+        if entry.window_cycles.is_empty() && today_rows.is_empty() {
+            continue;
+        }
+        out.push(FileTelemetry {
+            home_hash: entry.home_hash.clone(),
+            window_cycles: entry.window_cycles.clone(),
+            today_rows,
+        });
+    }
+    out
+}
+
+fn tight_card_matches(
+    card_metas: &[CardMeta],
+    window_secs: i64,
+    resets_at_epoch: i64,
+    plan: Option<&str>,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (mi, cm) in card_metas.iter().enumerate() {
+        if !plans_compatible(cm.plan.as_deref(), plan) {
+            continue;
+        }
+        let hit_cur = cm.current_windows.iter().any(|&(wsec, ra, _, _)| {
+            wsec == window_secs && (ra - resets_at_epoch).abs() <= TIGHT_RESET_TOLERANCE_SECS
+        });
+        let hit_hist = !hit_cur
+            && cm.known_historical_resets.iter().any(|&(wsec, ra)| {
+                wsec == window_secs && (ra - resets_at_epoch).abs() <= TIGHT_RESET_TOLERANCE_SECS
+            });
+        if hit_cur || hit_hist {
+            out.push(mi);
         }
     }
-    rows
+    out
+}
+
+/// Fold Codex CLI forward-drifted header blips (`resets_at = T_emit + stale reset_after_seconds`,
+/// shifted `+6s..+20m` ahead of the file's dominant locked cycle at continuous `used_percent`)
+/// back into their parent cycle BEFORE cross-file clustering and daily attribution.
+fn fold_file_forward_drifts(
+    files: &mut [FileTelemetry],
+    card_metas: &[CardMeta],
+    home_owner: &HashMap<String, String>,
+) {
+    for f in files.iter_mut() {
+        let n = f.window_cycles.len();
+        if n < 2 {
+            continue;
+        }
+        let tokens: Vec<i64> = f
+            .window_cycles
+            .iter()
+            .map(|c| cycle_total_tokens(&c.buckets))
+            .collect();
+        let pct_cnts: Vec<u32> = f.window_cycles.iter().map(|c| c.seen_pct_count()).collect();
+        let min_pcts: Vec<Option<u8>> = f.window_cycles.iter().map(|c| c.min_seen_pct()).collect();
+        let max_pcts: Vec<u8> = f
+            .window_cycles
+            .iter()
+            .map(|c| c.effective_max_seen_pct())
+            .collect();
+        let tight_cards: Vec<Vec<usize>> = f
+            .window_cycles
+            .iter()
+            .map(|c| tight_card_matches(card_metas, c.window_secs, c.resets_at_epoch, c.plan.as_deref()))
+            .collect();
+        let file_owner = home_owner.get(&f.home_hash).map(String::as_str);
+
+        let mut parent_of: Vec<Option<usize>> = vec![None; n];
+        for b in 0..n {
+            let pct_cnt_b = pct_cnts[b];
+            let Some(min_p_b) = min_pcts[b] else {
+                continue;
+            };
+            if pct_cnt_b == 0 || pct_cnt_b > 5 {
+                continue;
+            }
+            let max_p_b = max_pcts[b];
+            let cyc_b = &f.window_cycles[b];
+            let mut candidates: Vec<(usize, bool, bool)> = Vec::new();
+            for a in 0..n {
+                if a == b {
+                    continue;
+                }
+                let cyc_a = &f.window_cycles[a];
+                if cyc_a.window_secs != cyc_b.window_secs
+                    || !plans_compatible(cyc_a.plan.as_deref(), cyc_b.plan.as_deref())
+                {
+                    continue;
+                }
+                let delta = cyc_b.resets_at_epoch - cyc_a.resets_at_epoch;
+                if delta <= TIGHT_RESET_TOLERANCE_SECS || delta > FORWARD_DRIFT_MAX_SECS {
+                    continue;
+                }
+                let Some(min_p_a) = min_pcts[a] else {
+                    continue;
+                };
+                let max_p_a = max_pcts[a];
+                let strong_card_anchor = !tight_cards[a].is_empty() && tight_cards[b].is_empty();
+                if max_p_a == 0 || (tokens[a] <= tokens[b] && !(strong_card_anchor && pct_cnt_b <= 2)) {
+                    continue;
+                }
+                let a_dominant =
+                    pct_cnts[a] >= pct_cnt_b.saturating_mul(2) || strong_card_anchor;
+                if !a_dominant {
+                    continue;
+                }
+
+                let sandwiched = cyc_a.first_ts > 0
+                    && cyc_b.first_ts > 0
+                    && cyc_a.first_ts <= cyc_b.first_ts
+                    && cyc_b.last_ts <= cyc_a.last_ts
+                    && (min_p_b > 0
+                        || max_p_a <= 2
+                        || (min_p_a == 0 && max_p_b <= 1 && tight_cards[b].is_empty()))
+                    && min_p_b >= min_p_a.saturating_sub(2)
+                    && max_p_b <= max_p_a.saturating_add(2);
+                let opening_drift = cyc_a.first_ts > 0
+                    && cyc_b.last_ts > 0
+                    && cyc_b.last_ts <= cyc_a.first_ts
+                    && (cyc_a.first_ts - cyc_b.last_ts) <= DRIFT_ADJACENT_GAP_SECS
+                    && min_p_b >= min_p_a.saturating_sub(2)
+                    && max_p_b <= min_p_a.saturating_add(2);
+                let tail_drift = cyc_a.last_ts > 0
+                    && cyc_b.first_ts > 0
+                    && cyc_b.first_ts >= cyc_a.last_ts
+                    && (cyc_b.first_ts - cyc_a.last_ts) <= DRIFT_ADJACENT_GAP_SECS
+                    && min_p_b >= max_p_a.saturating_sub(1)
+                    && max_p_b <= max_p_a.saturating_add(2);
+                if !(sandwiched || opening_drift || tail_drift) {
+                    continue;
+                }
+
+                let a_owns_home = file_owner.is_some_and(|o| {
+                    tight_cards[a]
+                        .iter()
+                        .any(|&mi| card_metas[mi].canonical_id == o)
+                });
+                if !tight_cards[b].is_empty() {
+                    // Only fold a blip that coincidentally hit another card's `resets_at ± 5s`
+                    // if it is a tiny sandwiched fluke inside `A`'s owned home while every
+                    // matching card in `tight_cards[b]` owns a distinct home.
+                    let all_foreign_have_own_home = tight_cards[b].iter().all(|&mi| {
+                        let sel = card_metas[mi].canonical_id.as_str();
+                        Some(sel) != file_owner
+                            && home_owner
+                                .iter()
+                                .any(|(hh, s)| s == sel && hh != &f.home_hash)
+                    });
+                    if !(sandwiched
+                        && a_owns_home
+                        && all_foreign_have_own_home
+                        && pct_cnt_b <= 2
+                        && tokens[b].saturating_mul(20) < tokens[a])
+                    {
+                        continue;
+                    }
+                }
+                candidates.push((a, !tight_cards[a].is_empty(), a_owns_home));
+            }
+            if candidates.len() == 1 {
+                parent_of[b] = Some(candidates[0].0);
+            } else if candidates.len() > 1 {
+                let tight_only: Vec<_> = candidates.iter().filter(|c| c.1).copied().collect();
+                if tight_only.len() == 1 {
+                    parent_of[b] = Some(tight_only[0].0);
+                } else {
+                    let owner_only: Vec<_> = candidates.iter().filter(|c| c.2).copied().collect();
+                    if owner_only.len() == 1 {
+                        parent_of[b] = Some(owner_only[0].0);
+                    }
+                }
+            }
+        }
+
+        if parent_of.iter().all(Option::is_none) {
+            continue;
+        }
+        // Resolve chains (DAG since `R_b > R_a`).
+        let mut root_of: Vec<Option<usize>> = vec![None; n];
+        for i in 0..n {
+            let mut cur = parent_of[i];
+            let mut steps = 0usize;
+            while let Some(p) = cur {
+                if steps >= n {
+                    cur = None;
+                    break;
+                }
+                if let Some(next) = parent_of[p] {
+                    cur = Some(next);
+                    steps += 1;
+                } else {
+                    break;
+                }
+            }
+            root_of[i] = cur;
+        }
+
+        // Rewrite `today_rows` anchors and merge folded cycles into their parent.
+        let orig_cycles = f.window_cycles.clone();
+        for b in 0..n {
+            let Some(root) = root_of[b] else {
+                continue;
+            };
+            let src = &orig_cycles[b];
+            let dst_reset = orig_cycles[root].resets_at_epoch;
+            let dst_plan = orig_cycles[root].plan.clone();
+            f.window_cycles[root].merge_from(src);
+            for (anc_opt, _) in &mut f.today_rows {
+                if let Some(anc) = anc_opt.as_mut()
+                    && anc.window_secs == src.window_secs
+                    && (anc.resets_at_epoch - src.resets_at_epoch).abs() <= TIGHT_RESET_TOLERANCE_SECS
+                    && plans_compatible(anc.plan.as_deref(), src.plan.as_deref())
+                {
+                    anc.resets_at_epoch = dst_reset;
+                    if anc.plan.is_none() && dst_plan.is_some() {
+                        anc.plan = dst_plan.clone();
+                    }
+                }
+            }
+        }
+        let mut idx = 0usize;
+        f.window_cycles.retain(|_| {
+            let keep = root_of[idx].is_none();
+            idx += 1;
+            keep
+        });
+    }
 }
 
 /// Incrementally refresh local 21-day Codex JSONL telemetry, compute closed-bucket 100% capacity
@@ -1054,8 +1392,18 @@ pub fn apply_calibration_snapshot(
         return tracker_changed;
     }
 
-    let clusters = &snap.clusters;
     let home_owner = &snap.home_owner;
+    let mut files = snap.files.clone();
+    fold_file_forward_drifts(&mut files, &card_metas, home_owner);
+    let clusters = cluster_window_cycles(&files, home_owner);
+    let today_rows: Vec<(String, Option<DailyAnchor>, i64)> = files
+        .iter()
+        .flat_map(|f| {
+            f.today_rows
+                .iter()
+                .map(|(a, t)| (f.home_hash.clone(), a.clone(), *t))
+        })
+        .collect();
 
     // Pass 1: Priority-1 attribution (unique current-window match).
     let mut cluster_attr: Vec<(Attribution, bool)> =
@@ -1106,22 +1454,27 @@ pub fn apply_calibration_snapshot(
                 .push(ci);
         }
     }
-    for ((mi, _), group) in pass1_by_card_win {
-        if group.len() < 2 {
-            continue;
-        }
+    let mut pass1_own_resets: HashMap<(usize, i64), Vec<i64>> = HashMap::new();
+    for ((mi, wsec), group) in pass1_by_card_win {
         let cid = card_metas[mi].canonical_id.as_str();
         let own_resets: Vec<i64> = group
             .iter()
             .filter(|&&ci| {
-                clusters[ci]
-                    .home_hashes
+                let cl = &clusters[ci];
+                cl.home_hashes
                     .iter()
                     .any(|hh| home_owner.get(hh).is_some_and(|o| o == cid))
+                    && card_metas[mi].current_windows.iter().any(|&(cw, cra, _, _)| {
+                        cw == wsec && (cra - cl.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
+                    })
             })
             .map(|&ci| clusters[ci].resets_at_epoch)
             .collect();
         if own_resets.is_empty() {
+            continue;
+        }
+        pass1_own_resets.insert((mi, wsec), own_resets.clone());
+        if group.len() < 2 {
             continue;
         }
         for &ci in &group {
@@ -1135,7 +1488,7 @@ pub fn apply_calibration_snapshot(
                     .iter()
                     .all(|&own_ra| (own_ra - clusters[ci].resets_at_epoch).abs() > TIGHT_RESET_TOLERANCE_SECS)
             {
-                cluster_attr[ci] = (Attribution::HomeConflict(vec![mi]), false);
+                cluster_attr[ci] = (Attribution::RejectedForeign, false);
             }
         }
     }
@@ -1306,10 +1659,11 @@ pub fn apply_calibration_snapshot(
         let (Attribution::Card(mi), is_current) = &cluster_attr[ci] else {
             continue;
         };
-        if let Some((_, cur_flag, existing)) = merged_attributed.iter_mut().find(|(emi, _, ecl)| {
+        if let Some((_, cur_flag, existing)) = merged_attributed.iter_mut().find(|(emi, cur, ecl)| {
             *emi == *mi
                 && ecl.window_secs == cl.window_secs
-                && (ecl.resets_at_epoch - cl.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS
+                && ((*cur && *is_current)
+                    || (ecl.resets_at_epoch - cl.resets_at_epoch).abs() <= RESET_TOLERANCE_SECS)
         }) {
             *cur_flag |= *is_current;
             existing.absorb_anchor(cl.resets_at_epoch, cl.anchor_locked, cl.anchor_weight);
@@ -1331,6 +1685,21 @@ pub fn apply_calibration_snapshot(
             }
         } else {
             merged_attributed.push((*mi, *is_current, cl.clone()));
+        }
+    }
+    for (mi, is_current, cl) in &mut merged_attributed {
+        if !*is_current {
+            continue;
+        }
+        if let Some(&(_, card_ra, _, _)) = card_metas[*mi]
+            .current_windows
+            .iter()
+            .find(|&&(wsec, _, _, _)| wsec == cl.window_secs)
+        {
+            let delta = cl.resets_at_epoch - card_ra;
+            if delta > RESET_TOLERANCE_SECS && delta <= FORWARD_DRIFT_MAX_SECS {
+                cl.resets_at_epoch = card_ra;
+            }
         }
     }
 
@@ -1472,13 +1841,14 @@ pub fn apply_calibration_snapshot(
     let mut today_tokens: HashMap<String, i64> = HashMap::new();
     let mut ambiguous_today: HashSet<String> = HashSet::new();
 
-    for (entry_hh, anc_opt, tokens) in &snap.today_rows {
+    for (entry_hh, anc_opt, tokens) in &today_rows {
         let resolved = resolve_daily_anchor(
             anc_opt.as_ref(),
             entry_hh,
             &card_metas,
-            clusters,
+            &clusters,
             &cluster_attr,
+            &pass1_own_resets,
             home_owner,
             &mixed_homes,
         );
@@ -1538,18 +1908,21 @@ enum DailyResolve {
     Unresolved,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_daily_anchor(
     anchor: Option<&DailyAnchor>,
     entry_home_hash: &str,
     card_metas: &[CardMeta],
     clusters: &[MergedCluster],
     cluster_attr: &[(Attribution, bool)],
+    pass1_own_resets: &HashMap<(usize, i64), Vec<i64>>,
     home_owner: &HashMap<String, String>,
     mixed_homes: &HashSet<String>,
 ) -> DailyResolve {
     if let Some(anc) = anchor {
         let homes = [entry_home_hash];
-        // Check Priority 1 directly against current card windows first so collisions are caught immediately.
+        // Check Priority 1 directly against current card windows first so collisions are caught immediately,
+        // applying the exact same foreign-home loose-drift rejection as Pass 1.
         match match_cards_for_window(
             card_metas,
             anc.window_secs,
@@ -1559,7 +1932,22 @@ fn resolve_daily_anchor(
             &homes,
             home_owner,
         ) {
-            MatchResolution::Unique(mi) => return DailyResolve::Card(mi),
+            MatchResolution::Unique(mi) => {
+                let cid = card_metas[mi].canonical_id.as_str();
+                let is_foreign_loose = home_owner
+                    .get(entry_home_hash)
+                    .is_some_and(|o| o != cid)
+                    && pass1_own_resets
+                        .get(&(mi, anc.window_secs))
+                        .is_some_and(|own| {
+                            own.iter().all(|&own_ra| {
+                                (own_ra - anc.resets_at_epoch).abs() > TIGHT_RESET_TOLERANCE_SECS
+                            })
+                        });
+                if !is_foreign_loose {
+                    return DailyResolve::Card(mi);
+                }
+            }
             MatchResolution::Ambiguous(mis) => return DailyResolve::Ambiguous(mis),
             MatchResolution::None => {}
         }
@@ -1597,7 +1985,7 @@ fn resolve_daily_anchor(
                         }
                     }
                 }
-                Attribution::Unresolved => {}
+                Attribution::Unresolved | Attribution::RejectedForeign => {}
             }
         }
         let card_hit_vec: Vec<(usize, i64)> = card_hits.into_iter().collect();
@@ -1658,11 +2046,11 @@ fn resolve_daily_anchor(
 }
 
 fn cluster_window_cycles(
-    cache: &CalibrationCacheDoc,
+    files: &[FileTelemetry],
     home_owner: &HashMap<String, String>,
 ) -> Vec<MergedCluster> {
     let mut raw: Vec<(&FileWindowCycle, &str)> = Vec::new();
-    for entry in cache.files.values() {
+    for entry in files {
         for cyc in &entry.window_cycles {
             if cyc.window_secs > 0 && cyc.resets_at_epoch > 0 {
                 raw.push((cyc, entry.home_hash.as_str()));
@@ -2116,64 +2504,54 @@ fn scan_codex_calibration_file(
                 }
                 let mut canonical_wins: Vec<(i64, i64)> = Vec::with_capacity(parsed_wins.len());
                 if in_window {
+                    let event_ts_epoch = event_ts.map(|t| t.timestamp()).unwrap_or(0);
                     for &(wsec, resets_at_epoch, pct) in &parsed_wins {
                         if resets_at_epoch < event_cutoff.timestamp() {
                             continue;
                         }
-                        // Prefer a tight (`<= 5s`) match first so two accounts 6-120s apart in the
-                        // same rollout file never merge; only fall back to `<= 120s` when no tight
-                        // cycle exists (absorbing pre-lock 0% drift and temporary stale-header blips).
-                        let existing_idx = window_cycles
-                            .iter()
-                            .rposition(|c| {
-                                c.window_secs == wsec
-                                    && (c.resets_at_epoch - resets_at_epoch).abs()
-                                        <= TIGHT_RESET_TOLERANCE_SECS
-                                    && plans_compatible(c.plan.as_deref(), plan.as_deref())
-                            })
-                            .or_else(|| {
-                                window_cycles.iter().rposition(|c| {
+                        // Match strictly by closest tight (`<= 5s`) reset first so distinct accounts
+                        // or mid-cycle forward-drifted headers never cross-merge at scan time;
+                        // only snap a pre-lock `0%` cycle within `<= 120s` (closest) so `-8s/-15s`
+                        // pre-lock ticks converge onto the locked cycle anchor.
+                        let find_closest = |tol: i64, require_zero: bool| -> Option<usize> {
+                            window_cycles
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| {
                                     c.window_secs == wsec
-                                        && (c.resets_at_epoch - resets_at_epoch).abs()
-                                            <= RESET_TOLERANCE_SECS
+                                        && (!require_zero || c.effective_max_seen_pct() == 0)
+                                        && (c.resets_at_epoch - resets_at_epoch).abs() <= tol
                                         && plans_compatible(c.plan.as_deref(), plan.as_deref())
                                 })
-                            });
+                                .min_by_key(|(idx, c)| {
+                                    (
+                                        (c.resets_at_epoch - resets_at_epoch).abs(),
+                                        std::cmp::Reverse(*idx),
+                                    )
+                                })
+                                .map(|(idx, _)| idx)
+                        };
+                        let existing_idx = find_closest(TIGHT_RESET_TOLERANCE_SECS, false)
+                            .or_else(|| find_closest(RESET_TOLERANCE_SECS, true));
                         let cyc = match existing_idx {
                             Some(pos)
                                 if pct.saturating_add(5)
                                     < window_cycles[pos].effective_max_seen_pct() =>
                             {
-                                let reset_diff =
-                                    (window_cycles[pos].resets_at_epoch - resets_at_epoch).abs();
-                                if reset_diff <= TIGHT_RESET_TOLERANCE_SECS {
-                                    // Early refill on the same resets_at: discard pre-refill buckets
-                                    // so the post-refill segment starts cleanly without doubling.
-                                    window_cycles[pos] = FileWindowCycle {
-                                        window_secs: wsec,
-                                        resets_at_epoch,
-                                        plan: plan.clone().or_else(|| window_cycles[pos].plan.clone()),
-                                        seen_mask_lo: 0,
-                                        seen_mask_hi: 0,
-                                        max_seen_pct: 0,
-                                        buckets: Vec::new(),
-                                    };
-                                    &mut window_cycles[pos]
-                                } else {
-                                    // Distinct account/cycle with a different resets_at: preserve
-                                    // the prior cycle's buckets and open a separate cycle entry.
-                                    let new_pos = window_cycles.len();
-                                    window_cycles.push(FileWindowCycle {
-                                        window_secs: wsec,
-                                        resets_at_epoch,
-                                        plan: plan.clone(),
-                                        seen_mask_lo: 0,
-                                        seen_mask_hi: 0,
-                                        max_seen_pct: 0,
-                                        buckets: Vec::new(),
-                                    });
-                                    &mut window_cycles[new_pos]
-                                }
+                                // Early refill on the same tight `resets_at`: discard pre-refill
+                                // buckets so the post-refill segment starts cleanly without doubling.
+                                window_cycles[pos] = FileWindowCycle {
+                                    window_secs: wsec,
+                                    resets_at_epoch,
+                                    plan: plan.clone().or_else(|| window_cycles[pos].plan.clone()),
+                                    seen_mask_lo: 0,
+                                    seen_mask_hi: 0,
+                                    max_seen_pct: 0,
+                                    first_ts: 0,
+                                    last_ts: 0,
+                                    buckets: Vec::new(),
+                                };
+                                &mut window_cycles[pos]
                             }
                             Some(pos) => {
                                 let prev_max = window_cycles[pos].effective_max_seen_pct();
@@ -2209,12 +2587,15 @@ fn scan_codex_calibration_file(
                                     seen_mask_lo: 0,
                                     seen_mask_hi: 0,
                                     max_seen_pct: 0,
+                                    first_ts: 0,
+                                    last_ts: 0,
                                     buckets: Vec::new(),
                                 });
                                 &mut window_cycles[pos]
                             }
                         };
                         cyc.mark_seen(pct);
+                        cyc.record_ts(event_ts_epoch);
                         if delta_all > 0 {
                             let bucket_model =
                                 normalize_bucket_model_key(current_model.as_deref(), &current_tier);
@@ -3913,5 +4294,184 @@ mod tests {
         assert_eq!(pb.models[1].model, "gpt-5.4-mini");
         assert_eq!(pb.models[1].cycles, 1);
         assert_eq!(pb.models[1].average_capacity_tokens, Some(12_000_000_000));
+    }
+
+    #[test]
+    fn forward_drifted_headers_fold_cleanly_without_hijacking_or_wiping_close_account() {
+        let root = std::env::temp_dir().join(format!("zgs-qcal-drift-{}", uuid::Uuid::new_v4().simple()));
+        let home_a = root.join("home-a");
+        let home_b = root.join("home-b");
+        fs::create_dir_all(home_a.join("sessions")).unwrap();
+        fs::create_dir_all(home_b.join("sessions")).unwrap();
+        let bridge_dir = root.join("bridge");
+        fs::create_dir_all(&bridge_dir).unwrap();
+        let bridge_file = bridge_dir.join("instances.json");
+        fs::write(
+            &bridge_file,
+            serde_json::json!({ "instances": [{ "codexHome": home_b.to_string_lossy() }] }).to_string(),
+        )
+        .unwrap();
+        let mut paths = test_paths(&root, home_a.clone());
+        paths.bridge_registry = bridge_file;
+        fs::create_dir_all(&paths.data_dir).unwrap();
+
+        fs::write(home_a.join("auth.json"), r#"{"tokens":{"access_token":"t1","account_id":"acct-q"}}"#).unwrap();
+        fs::write(home_b.join("auth.json"), r#"{"tokens":{"access_token":"t2","account_id":"acct-l"}}"#).unwrap();
+        let sel_a = codex_account_selector("acct-q");
+        let sel_b = codex_account_selector("acct-l");
+
+        let now = Utc::now();
+        let today_noon = now
+            .with_timezone(&Local)
+            .date_naive()
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_local_timezone(Local)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Two active accounts 74s apart — exact production geometry (`04:52:33Z` vs `04:53:47Z`).
+        let reset_a = now + Duration::days(6);
+        let reset_b = reset_a + Duration::seconds(74);
+
+        let mk_tc = |ts: DateTime<Utc>, cum_all: i64, pct: f64, reset_epoch: i64| {
+            serde_json::json!({
+                "timestamp": ts.to_rfc3339(),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "total_tokens": cum_all,
+                            "input_tokens": cum_all * 9 / 10,
+                            "cached_input_tokens": cum_all * 8 / 10
+                        },
+                        "last_token_usage": { "input_tokens": 100_000 }
+                    },
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "plan_type": "pro",
+                        "primary": { "used_percent": pct, "window_minutes": 10080, "resets_at": reset_epoch }
+                    }
+                }
+            })
+            .to_string()
+        };
+
+        // Home A main rollout:
+        // - Opening forward drift (+386s) at pct=0 before real locked cycle starts!
+        // - Core 0..=16 ticks at `reset_a` (48M each)
+        // - Mid-cycle forward drifts: +145s (+71s from sel_b!), +183s, +192s (+118s from sel_b!),
+        //   +211s (+137s from sel_b, previously triggered near_ambig wipe of sel_b!), +336s, +33s, +61s,
+        //   AND a 1-event coincidental fluke at exact +74s (`reset_b`, 0s from sel_b!) sandwiched mid-cycle!
+        // - Tail forward drift (+226s) at pct=16 right after the last locked tick!
+        let mut la = vec![serde_json::json!({
+            "timestamp": (today_noon - Duration::minutes(15)).to_rfc3339(),
+            "type": "turn_context",
+            "payload": { "model": "gpt-6.3-astra", "service_tier": "standard" }
+        })
+        .to_string()];
+        let mut ca = 0i64;
+        // Opening drift (+386s)
+        ca += 500_000;
+        la.push(mk_tc(today_noon - Duration::minutes(10), ca, 0.0, reset_a.timestamp() + 386));
+        for pct in 0..=16 {
+            ca += 48_000_000;
+            la.push(mk_tc(
+                today_noon + Duration::seconds(pct as i64 * 10),
+                ca,
+                pct as f64,
+                reset_a.timestamp(),
+            ));
+            if pct == 5 {
+                for (off, drift) in [(1, 145), (2, 183), (3, 192), (4, 211), (5, 336)] {
+                    ca += 200_000;
+                    la.push(mk_tc(
+                        today_noon + Duration::seconds(pct as i64 * 10 + off),
+                        ca,
+                        pct as f64,
+                        reset_a.timestamp() + drift,
+                    ));
+                }
+            }
+            if pct == 10 {
+                for (off, drift) in [(1, 33), (2, 61), (3, 74)] {
+                    ca += 200_000;
+                    la.push(mk_tc(
+                        today_noon + Duration::seconds(pct as i64 * 10 + off),
+                        ca,
+                        pct as f64,
+                        reset_a.timestamp() + drift,
+                    ));
+                }
+            }
+        }
+        // Tail drift (+226s) right after pct=16
+        ca += 500_000;
+        la.push(mk_tc(today_noon + Duration::seconds(170), ca, 16.0, reset_a.timestamp() + 226));
+        fs::write(home_a.join("sessions").join("rollout-a-drift.jsonl"), la.join("\n") + "\n").unwrap();
+
+        // Standalone 1-event file in Home A with +145s drift (lands +71s from sel_b, outside sel_a's 120s!)
+        let standalone_a = 1_000_000_i64;
+        fs::write(
+            home_a.join("sessions").join("rollout-a-solo-drift.jsonl"),
+            mk_tc(today_noon + Duration::minutes(5), standalone_a, 16.0, reset_a.timestamp() + 145) + "\n",
+        )
+        .unwrap();
+
+        // Home B rollout: 0..=16 ticks at `reset_b + 1s` (47M each) plus +427s & +783s mid-cycle drifts.
+        let mut lb = vec![serde_json::json!({
+            "timestamp": (today_noon - Duration::minutes(15)).to_rfc3339(),
+            "type": "turn_context",
+            "payload": { "model": "gpt-6.3-astra", "service_tier": "standard" }
+        })
+        .to_string()];
+        let mut cb = 0i64;
+        for pct in 0..=16 {
+            cb += 47_000_000;
+            lb.push(mk_tc(
+                today_noon + Duration::seconds(pct as i64 * 10),
+                cb,
+                pct as f64,
+                reset_b.timestamp() + 1,
+            ));
+            if pct == 8 {
+                for (off, drift) in [(1, 427), (2, 783)] {
+                    cb += 300_000;
+                    lb.push(mk_tc(
+                        today_noon + Duration::seconds(pct as i64 * 10 + off),
+                        cb,
+                        pct as f64,
+                        reset_b.timestamp() + drift,
+                    ));
+                }
+            }
+        }
+        fs::write(home_b.join("sessions").join("rollout-b-drift.jsonl"), lb.join("\n") + "\n").unwrap();
+
+        let mut cards = vec![
+            mk_card(&sel_a, reset_a, "pro"),
+            mk_card(&sel_b, reset_b, "pro"),
+        ];
+        let mut tracker = CodexQuotaTokenTracker::load(&paths);
+        assert!(refresh_and_apply(&paths, &mut cards, &mut tracker, &Map::new(), now));
+
+        // 100% exact reconciliation on BOTH accounts — ZERO lost tokens, ZERO hijack, ZERO wipeout!
+        assert_eq!(cards[0].account_today_tokens, Some(ca + standalone_a));
+        assert_eq!(cards[1].account_today_tokens, Some(cb));
+        assert_eq!(cards[0].account_today_source.as_deref(), Some("local-jsonl"));
+        assert_eq!(cards[1].account_today_source.as_deref(), Some("local-jsonl"));
+
+        let ea = tracker
+            .estimate_for(&sel_a, Some(&sel_a), "7d", 604_800, Some(reset_a))
+            .expect("sel_a calibrated");
+        let eb = tracker
+            .estimate_for(&sel_b, Some(&sel_b), "7d", 604_800, Some(reset_b))
+            .expect("sel_b calibrated");
+        assert!((4_750_000_000..=4_900_000_000).contains(&ea.current_capacity_tokens.unwrap()));
+        assert!((4_650_000_000..=4_800_000_000).contains(&eb.current_capacity_tokens.unwrap()));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
