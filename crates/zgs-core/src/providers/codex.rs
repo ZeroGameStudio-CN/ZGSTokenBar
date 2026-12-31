@@ -11,7 +11,9 @@ use crate::paths::{
     AppPaths, FileLock, atomic_write_unlocked, codex_account_selector, hash_usage_identity,
     mask_email, normalize_cmp, sha256_hex, stable_card_key,
 };
-use crate::providers::quota_tokens::{CodexQuotaTokenTracker, QuotaTokenEstimate};
+use crate::providers::quota_tokens::{
+    CodexQuotaTokenTracker, QuotaTokenEstimate, normalize_codex_plan,
+};
 use crate::providers::strategy::{CodexResetCards, QuotaRateHistory, update_codex_reset_history};
 use crate::scanner::parse_ts;
 
@@ -631,7 +633,7 @@ pub(super) async fn fetch_single_codex(
                 }
             }
             let mut c = QuotaCard::new_base(cred.key, "codex", "Codex", "#45bfa3", cred.source);
-            c.badge = cred.plan;
+            c.badge = normalize_codex_plan(cred.plan.as_deref());
             c.active = cred.active;
             c.account_hint = cred.email.as_deref().map(mask_email);
             c.selector = Some(cred.selector);
@@ -699,7 +701,7 @@ pub(super) async fn fetch_single_codex(
     }
 
     let mut c = QuotaCard::new_base(cred.key, "codex", "Codex", "#45bfa3", cred.source);
-    c.badge = plan;
+    c.badge = normalize_codex_plan(plan.as_deref());
     c.active = cred.active;
     c.account_hint = cred.email.as_deref().map(mask_email);
     c.selector = Some(cred.selector);
@@ -906,7 +908,7 @@ pub(super) fn build_codex_card_from_cockpit_snapshot(
         }
     }
     let mut c = QuotaCard::new_base(cred.key.clone(), "codex", "Codex", "#45bfa3", "cockpit-snapshot");
-    c.badge = plan;
+    c.badge = normalize_codex_plan(plan.as_deref());
     c.active = cred.active;
     c.account_hint = cred.email.as_deref().map(mask_email);
     c.selector = Some(cred.selector.clone());

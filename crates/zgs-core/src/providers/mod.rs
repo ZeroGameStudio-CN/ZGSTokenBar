@@ -683,6 +683,9 @@ impl QuotaEngine {
                             card.windows = prev.windows.clone();
                             card.captured_at = prev.captured_at;
                             if card.selector == prev.selector && card.identity_hash == prev.identity_hash {
+                                if prev.badge.is_some() {
+                                    card.badge = prev.badge.clone();
+                                }
                                 card.subscription_active_until = card.subscription_active_until.or(prev.subscription_active_until);
                                 card.credits_balance = card.credits_balance.or(prev.credits_balance);
                                 if card.benefits.is_empty() {card.benefits.clone_from(&prev.benefits);}

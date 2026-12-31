@@ -28,7 +28,7 @@ use crate::paths::{
 use crate::providers::QuotaCard;
 use crate::providers::quota_tokens::{
     CodexQuotaTokenTracker, CurrentClosedBucketSnapshot, ModelCapacitySample,
-    normalize_window_label,
+    normalize_codex_plan, normalize_window_label,
 };
 use crate::providers::strategy::window_duration_ticks;
 use crate::scanner::{collect_recent_jsonl, json_i64, parse_ts};
@@ -605,8 +605,7 @@ fn plans_compatible(a: Option<&str>, b: Option<&str>) -> bool {
 }
 
 fn normalize_plan(raw: Option<&str>) -> Option<String> {
-    raw.map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+    normalize_codex_plan(raw)
 }
 
 fn home_hash(home: &Path) -> String {
@@ -1232,7 +1231,7 @@ fn fold_file_forward_drifts(
                                 .any(|(hh, s)| s == sel && hh != &f.home_hash)
                     });
                     if !(sandwiched
-                        && a_owns_home
+                        && file_owner.is_some()
                         && all_foreign_have_own_home
                         && pct_cnt_b <= 2
                         && tokens[b].saturating_mul(20) < tokens[a])
@@ -1926,6 +1925,22 @@ fn resolve_daily_anchor(
 ) -> DailyResolve {
     if let Some(anc) = anchor {
         let homes = [entry_home_hash];
+        let is_foreign_loose = |mi: usize| -> bool {
+            let cid = card_metas[mi].canonical_id.as_str();
+            home_owner
+                .get(entry_home_hash)
+                .is_some_and(|o| o != cid)
+                && pass1_own_resets
+                    .get(&(mi, anc.window_secs))
+                    .is_some_and(|own| {
+                        own.iter().any(|&own_ra| {
+                            let d = (own_ra - anc.resets_at_epoch).abs();
+                            d > TIGHT_RESET_TOLERANCE_SECS && d <= RESET_TOLERANCE_SECS
+                        }) && own.iter().all(|&own_ra| {
+                            (own_ra - anc.resets_at_epoch).abs() > TIGHT_RESET_TOLERANCE_SECS
+                        })
+                    })
+        };
         // Check Priority 1 directly against current card windows first so collisions are caught immediately,
         // applying the exact same foreign-home loose-drift rejection as Pass 1.
         match match_cards_for_window(
@@ -1938,18 +1953,7 @@ fn resolve_daily_anchor(
             home_owner,
         ) {
             MatchResolution::Unique(mi) => {
-                let cid = card_metas[mi].canonical_id.as_str();
-                let is_foreign_loose = home_owner
-                    .get(entry_home_hash)
-                    .is_some_and(|o| o != cid)
-                    && pass1_own_resets
-                        .get(&(mi, anc.window_secs))
-                        .is_some_and(|own| {
-                            own.iter().all(|&own_ra| {
-                                (own_ra - anc.resets_at_epoch).abs() > TIGHT_RESET_TOLERANCE_SECS
-                            })
-                        });
-                if !is_foreign_loose {
+                if !is_foreign_loose(mi) {
                     return DailyResolve::Card(mi);
                 }
             }
@@ -1974,10 +1978,12 @@ fn resolve_daily_anchor(
             }
             match &cluster_attr[ci].0 {
                 Attribution::Card(mi) => {
-                    card_hits
-                        .entry(*mi)
-                        .and_modify(|prev| *prev = (*prev).min(diff))
-                        .or_insert(diff);
+                    if !is_foreign_loose(*mi) {
+                        card_hits
+                            .entry(*mi)
+                            .and_modify(|prev| *prev = (*prev).min(diff))
+                            .or_insert(diff);
+                    }
                 }
                 Attribution::Ambiguous(mis) | Attribution::HomeConflict(mis) => {
                     any_ambig = true;
@@ -2014,7 +2020,7 @@ fn resolve_daily_anchor(
             MatchResolution::None => {}
         }
 
-        // Priority 2 fallback against known historical resets.
+        // Priority 2 fallback against known historical resets (also enforcing foreign-loose guard).
         match match_cards_for_window(
             card_metas,
             anc.window_secs,
@@ -2024,7 +2030,11 @@ fn resolve_daily_anchor(
             &homes,
             home_owner,
         ) {
-            MatchResolution::Unique(mi) => return DailyResolve::Card(mi),
+            MatchResolution::Unique(mi) => {
+                if !is_foreign_loose(mi) {
+                    return DailyResolve::Card(mi);
+                }
+            }
             MatchResolution::Ambiguous(mis) => return DailyResolve::Ambiguous(mis),
             MatchResolution::None => {}
         }
@@ -4533,6 +4543,34 @@ mod tests {
         assert_eq!(cards2[1].account_today_tokens, Some(cb));
         assert_eq!(cards2[2].account_today_tokens, Some(cc));
         assert_eq!(cards2[3].account_today_tokens, Some(cd));
+
+        // JWT/Cockpit `"chatgptpro"` badge during transient network timeout MUST still match `"pro"`
+        // logs (never collapse to 0 or bleed into neighbor `sel_b`), AND even if `sel_a` is absent
+        // from `cards` altogether, `sel_b` (with its own tight own-home cluster 74s away) MUST NOT
+        // steal `home_a`'s foreign-home tokens via cluster-scan or Priority-2 fallback!
+        let mut cards_jwt_plan = vec![
+            mk_card(&sel_a, reset_a, "chatgptpro"),
+            mk_card(&sel_b, reset_b, "pro"),
+            mk_card(&sel_c, reset_c, "ChatGPT_Pro"),
+            mk_card(&sel_d, reset_d, "chatgpt-pro"),
+        ];
+        refresh_and_apply(&paths, &mut cards_jwt_plan, &mut tracker, &Map::new(), now);
+        assert_eq!(cards_jwt_plan[0].account_today_tokens, Some(ca + standalone_a));
+        assert_eq!(cards_jwt_plan[1].account_today_tokens, Some(cb));
+        assert_eq!(cards_jwt_plan[2].account_today_tokens, Some(cc));
+        assert_eq!(cards_jwt_plan[3].account_today_tokens, Some(cd));
+
+        let mut cards_without_a = vec![
+            mk_card(&sel_b, reset_b, "pro"),
+            mk_card(&sel_c, reset_c, "pro"),
+            mk_card(&sel_d, reset_d, "pro"),
+        ];
+        refresh_and_apply(&paths, &mut cards_without_a, &mut tracker, &Map::new(), now);
+        assert_eq!(
+            cards_without_a[0].account_today_tokens,
+            Some(cb),
+            "neighbor sel_b must never steal unimported foreign-home tokens 74s away"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

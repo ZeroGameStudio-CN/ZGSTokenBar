@@ -250,11 +250,27 @@ pub struct CodexCalibrationHistory {
     pub rejected_multi_device_resets: Vec<DateTime<Utc>>,
 }
 
+/// Canonicalize Codex plan names across OpenAI `/wham/usage` (`"pro"`, `"plus"`, `"free"`),
+/// local JSONL logs (`"pro"`), and JWT / Cockpit metadata (`"chatgptpro"`, `"chatgpt_plus"`, ...),
+/// so transient timeouts or Cockpit fallbacks never create false `"chatgptpro" != "pro"` mismatches.
+pub fn normalize_codex_plan(raw: Option<&str>) -> Option<String> {
+    let low = raw?.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    let stripped = low
+        .strip_prefix("chatgpt")
+        .map(|rest| rest.trim_start_matches(['_', '-', ' ']))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(&low);
+    Some(stripped.to_string())
+}
+
 impl CodexCalibrationHistory {
     fn new(plan: Option<&str>) -> Self {
         Self {
             version: CALIBRATION_VERSION,
-            plan: plan.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()),
+            plan: normalize_codex_plan(plan),
             current: None,
             samples: Vec::new(),
             known_resets: Vec::new(),
@@ -390,17 +406,21 @@ impl CodexCalibrationHistory {
     }
 
     fn sync_plan(&mut self, plan: Option<&str>) -> bool {
-        let norm = plan.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
-        let Some(next) = norm else {
+        let Some(next) = normalize_codex_plan(plan) else {
             return false;
         };
         if let Some(prev) = &self.plan {
-            if !prev.eq_ignore_ascii_case(&next) {
+            let prev_norm = normalize_codex_plan(Some(prev.as_str()));
+            if prev_norm.as_deref() != Some(next.as_str()) {
                 self.plan = Some(next);
                 self.samples.clear();
                 self.current = None;
                 self.known_resets.clear();
                 self.rejected_multi_device_resets.clear();
+                return true;
+            }
+            if *prev != next {
+                self.plan = Some(next);
                 return true;
             }
             return false;
@@ -1406,6 +1426,12 @@ impl CodexQuotaTokenTracker {
             if let Some(mut st) = SeriesState::from_history(item) {
                 let dur_secs = st.key.duration_ticks / 10_000_000;
                 if let Some(cal) = st.calibration.as_mut() {
+                    if let Some(norm) = normalize_codex_plan(cal.plan.as_deref())
+                        && cal.plan.as_deref() != Some(norm.as_str())
+                    {
+                        cal.plan = Some(norm);
+                        dirty_on_load = true;
+                    }
                     dirty_on_load |= cal.prune_idle_known_reset_flood(dur_secs);
                     dirty_on_load |= cal.prune_regime_outliers();
                 }
@@ -1487,23 +1513,16 @@ impl CodexQuotaTokenTracker {
             // Cross-window plan sync: when an account changes tier (e.g. Pro `7d` -> Free `30d`/`1d`),
             // invalidate stale calibration samples/current on ALL of that account's series so orphaned
             // prior-tier windows never leak into `plan_baseline` or survive a later re-subscription.
-            if let Some(norm_plan) = plan
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-            {
+            if let Some(norm_plan) = normalize_codex_plan(plan) {
                 for st in self.states.values_mut() {
                     if st.key.card_key != ck {
                         continue;
                     }
                     if let Some(cal) = st.calibration.as_mut()
-                        && cal
-                            .plan
-                            .as_deref()
-                            .is_some_and(|prev| !prev.eq_ignore_ascii_case(&norm_plan))
+                        && cal.plan.is_some()
+                        && cal.sync_plan(Some(&norm_plan))
                     {
-                        if cal.sync_plan(Some(&norm_plan)) {
-                            changed = true;
-                        }
+                        changed = true;
                     }
                 }
             }
@@ -1948,8 +1967,10 @@ impl CodexQuotaTokenTracker {
         norm_label: &str,
         duration_ticks: i64,
     ) -> Option<PlanQuotaBaseline> {
-        let plan_norm = plan.trim().to_ascii_lowercase();
-        if plan_norm.is_empty() || duration_ticks <= 0 {
+        let Some(plan_norm) = normalize_codex_plan(Some(plan)) else {
+            return None;
+        };
+        if duration_ticks <= 0 {
             return None;
         }
         let mut usd_entries: Vec<(&str, f64)> = Vec::new();
@@ -2893,7 +2914,18 @@ mod tests {
         let same_card = sample_card("codex.q", 50.0, locked, now, 1_000_000);
         assert!(tracker.record_known_resets_from_cards(&[same_card.clone()]));
         // Subsequent identical call is clean (no write storm).
-        assert!(!tracker.record_known_resets_from_cards(&[same_card]));
+        assert!(!tracker.record_known_resets_from_cards(&[same_card.clone()]));
+        // JWT/Cockpit `"chatgptpro"` alias MUST normalize to `"pro"` and NEVER wipe calibrated samples.
+        let mut jwt_pro = same_card;
+        jwt_pro.badge = Some("chatgptpro".into());
+        assert!(!tracker.record_known_resets_from_cards(&[jwt_pro]));
+        assert_eq!(
+            tracker
+                .estimate_for("codex.q", None, "7d", 604_800, Some(locked))
+                .expect("chatgptpro alias preserves pro estimate")
+                .calibrated_cycles,
+            1
+        );
 
         // 2) Cross-window plan sync: account switches from `pro` (with `7d` sample) to `free`
         //    (which only reports `1d` / `30d`, never `7d`) -> MUST wipe the stale `7d` pro calibration!
