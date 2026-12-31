@@ -112,6 +112,56 @@ fn compact_rate_pass(
     kept
 }
 
+fn same_rate_cycle_reset(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
+    match (a, b) {
+        (Some(ar), Some(br)) => (br - ar).num_minutes().abs() < 20,
+        _ => false,
+    }
+}
+
+/// Strip transient same-cycle stale-replica downward dips (`1..=4` samples dropping `>= 5%`
+/// and snapping right back to `>= prev - 5%` via a `>= 5%` upward jump within `<= 45m`),
+/// while preserving genuine mid-cycle refills that stay low and climb gradually.
+fn strip_same_cycle_downward_dips_samples(vec: &mut Vec<QuotaRateSample>) {
+    if vec.len() < 3 {
+        return;
+    }
+    let n = vec.len();
+    let mut out: Vec<QuotaRateSample> = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if let Some(prev) = out.last()
+            && same_rate_cycle_reset(prev.resets_at, vec[i].resets_at)
+            && vec[i].used_percent + 5.0 < prev.used_percent
+        {
+            let mut snap_j: Option<usize> = None;
+            let limit = (i + 5).min(n);
+            for j in (i + 1)..limit {
+                if !same_rate_cycle_reset(prev.resets_at, vec[j].resets_at)
+                    || (vec[j].captured_at - prev.captured_at).num_seconds() > 45 * 60
+                {
+                    break;
+                }
+                if vec[j].used_percent >= prev.used_percent - 5.0 {
+                    if vec[j].used_percent - vec[j - 1].used_percent >= 5.0 {
+                        snap_j = Some(j);
+                    }
+                    break;
+                }
+            }
+            if let Some(j) = snap_j {
+                i = j;
+                continue;
+            }
+        }
+        out.push(vec[i].clone());
+        i += 1;
+    }
+    if out.len() != n {
+        *vec = out;
+    }
+}
+
 /// Multi-resolution time-stratified compaction so high-frequency polling never crushes
 /// long-horizon circadian history:
 /// - Last 6h: 2-minute resolution (or 30s on >=0.5% jumps), thinned first if over cap so
@@ -121,6 +171,7 @@ fn compact_rate_pass(
 fn compact_rate_series(vec: &mut Vec<QuotaRateSample>, now: DateTime<Utc>) {
     let cutoff = now - Duration::hours(192);
     vec.retain(|s| s.captured_at >= cutoff);
+    strip_same_cycle_downward_dips_samples(vec);
     if vec.len() <= 2 {
         return;
     }
@@ -148,7 +199,12 @@ impl QuotaRateHistory {
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
         {
-            Some(h) if h.version == QUOTA_RATE_HISTORY_VERSION => h,
+            Some(mut h) if h.version == QUOTA_RATE_HISTORY_VERSION => {
+                for v in h.series.values_mut() {
+                    strip_same_cycle_downward_dips_samples(v);
+                }
+                h
+            }
             // Legacy v0/v1 history stamped poll-time `now` on stale cached cards; reset cleanly to v2
             // so stale plateaus cannot fabricate burn cliffs when cached cards later refresh.
             Some(h) if h.version < QUOTA_RATE_HISTORY_VERSION => Self::default(),
@@ -242,14 +298,54 @@ impl QuotaRateHistory {
     }
 }
 
-/// Stabilizes transient >=10% downward remaining jumps (e.g. partial API glitches) by holding
-/// the previous stable reading until a second consecutive sample confirms the drop.
+#[derive(Debug, Clone)]
+struct StabilizerEntry {
+    prev_used: f64,
+    prev_reset: Option<DateTime<Utc>>,
+    pending_up: Option<f64>,
+    pending_down: Option<(f64, u8)>,
+}
+
+/// Stabilizes transient `>=10%` upward spikes (requires 2 consecutive samples) AND same-cycle
+/// `>=10%` downward stale-replica regressions (requires 3 consecutive samples, e.g. OpenAI
+/// `/wham/usage` intermittently returning an hours-old cached `8%`/`0%` response on the same
+/// `resets_at`) while letting genuine cycle resets (`resets_at` moved `>=20m` or near expiry)
+/// pass through immediately.
 #[derive(Debug, Default)]
 pub struct QuotaSnapshotStabilizer {
-    state: HashMap<String, (f64, Option<DateTime<Utc>>, Option<f64>)>,
+    state: HashMap<String, StabilizerEntry>,
 }
 
 impl QuotaSnapshotStabilizer {
+    /// Seed missing entries from fresh (`<=6h`) cached cards on startup/restart so the very first
+    /// live poll cannot immediately regress onto a stale read-replica reading.
+    pub fn seed_from_cached(&mut self, prev_cards: &HashMap<String, QuotaCard>, now: DateTime<Utc>) {
+        for card in prev_cards.values() {
+            if card.error.is_some()
+                || card
+                    .captured_at
+                    .is_none_or(|c| now - c > Duration::hours(6) || c > now + Duration::minutes(5))
+            {
+                continue;
+            }
+            for w in &card.windows {
+                if w.unlimited {
+                    continue;
+                }
+                let Some(used) = w.used_percent else {
+                    continue;
+                };
+                let key = format!("{}\0{}", card.key, w.label);
+                self.state.entry(key).or_insert(StabilizerEntry {
+                    prev_used: used,
+                    prev_reset: w.resets_at,
+                    pending_up: None,
+                    pending_down: None,
+                });
+            }
+        }
+    }
+
     pub fn stabilize(&mut self, cards: &mut [QuotaCard], now: DateTime<Utc>) {
         for card in cards.iter_mut() {
             if card.error.is_some() {
@@ -268,40 +364,75 @@ impl QuotaSnapshotStabilizer {
                     .is_none_or(|r| r > now + Duration::minutes(2));
                 match self.state.get_mut(&key) {
                     None => {
-                        self.state.insert(key, (new_used, w.resets_at, None));
+                        self.state.insert(
+                            key,
+                            StabilizerEntry {
+                                prev_used: new_used,
+                                prev_reset: w.resets_at,
+                                pending_up: None,
+                                pending_down: None,
+                            },
+                        );
                     }
-                    Some((prev_used, prev_reset, pending_drop)) => {
-                        let cycle_changed = match (*prev_reset, w.resets_at) {
+                    Some(entry) => {
+                        let cycle_changed = match (entry.prev_reset, w.resets_at) {
                             (Some(pr), Some(nr)) => (nr - pr).num_minutes().abs() >= 20,
                             _ => false,
                         };
                         if cycle_changed {
-                            *prev_used = new_used;
-                            *prev_reset = w.resets_at;
-                            *pending_drop = None;
+                            entry.prev_used = new_used;
+                            entry.prev_reset = w.resets_at;
+                            entry.pending_up = None;
+                            entry.pending_down = None;
                             continue;
                         }
-                        let jump = new_used - *prev_used;
+                        let same_cycle = same_rate_cycle_reset(entry.prev_reset, w.resets_at);
+                        let jump = new_used - entry.prev_used;
                         if jump >= 10.0 && far_from_reset {
-                            if let Some(pend) = *pending_drop {
+                            entry.pending_down = None;
+                            if let Some(pend) = entry.pending_up {
                                 if (new_used - pend).abs() <= 5.0 || new_used >= pend {
-                                    // Confirmed on second consecutive sample!
-                                    *prev_used = new_used;
-                                    *prev_reset = w.resets_at;
-                                    *pending_drop = None;
+                                    // Confirmed on second consecutive sample.
+                                    entry.prev_used = new_used;
+                                    entry.prev_reset = w.resets_at;
+                                    entry.pending_up = None;
                                 } else {
-                                    *pending_drop = Some(new_used);
-                                    w.used_percent = Some(*prev_used);
+                                    entry.pending_up = Some(new_used);
+                                    w.used_percent = Some(entry.prev_used);
                                 }
                             } else {
-                                // First suspicious >=10% drop: hold previous stable value until confirmed
-                                *pending_drop = Some(new_used);
-                                w.used_percent = Some(*prev_used);
+                                // First suspicious >=10% spike: hold previous stable value until confirmed.
+                                entry.pending_up = Some(new_used);
+                                w.used_percent = Some(entry.prev_used);
+                            }
+                        } else if -jump >= 10.0 && same_cycle && far_from_reset {
+                            // Same-cycle >=10% downward regression (stale read replica): require 3
+                            // consecutive confirming samples before adopting a mid-cycle refill.
+                            entry.pending_up = None;
+                            if let Some((pend, count)) = entry.pending_down {
+                                if (new_used - pend).abs() <= 5.0 || new_used <= pend {
+                                    let next_count = count.saturating_add(1);
+                                    if next_count >= 3 {
+                                        entry.prev_used = new_used;
+                                        entry.prev_reset = w.resets_at;
+                                        entry.pending_down = None;
+                                    } else {
+                                        entry.pending_down = Some((new_used, next_count));
+                                        w.used_percent = Some(entry.prev_used);
+                                    }
+                                } else {
+                                    entry.pending_down = Some((new_used, 1));
+                                    w.used_percent = Some(entry.prev_used);
+                                }
+                            } else {
+                                entry.pending_down = Some((new_used, 1));
+                                w.used_percent = Some(entry.prev_used);
                             }
                         } else {
-                            *prev_used = new_used;
-                            *prev_reset = w.resets_at;
-                            *pending_drop = None;
+                            entry.prev_used = new_used;
+                            entry.prev_reset = w.resets_at;
+                            entry.pending_up = None;
+                            entry.pending_down = None;
                         }
                     }
                 }
@@ -677,26 +808,74 @@ pub fn compute_pace_info_observed(
         pts.push((obs_secs, used));
     }
 
-    // Strip isolated 1-sample upward glitches (e.g. 30% -> 90% -> 30%) on same-cycle windows
-    // so a transient spike never amputates prior circadian history as a mid-cycle refill.
+    // Strip transient same-cycle glitches BEFORE mid-cycle refill detection so neither
+    // upward spikes (`30% -> 95% -> 30%`) nor stale-replica downward dips (`39% -> 0% -> 0% -> 40%`
+    // or `48% -> 8% -> 49%`) amputate circadian history or fabricate vertical burn cliffs.
     if w.resets_at.is_some() && pts.len() >= 3 {
-        let mut cleaned = Vec::with_capacity(pts.len());
-        cleaned.push(pts[0]);
-        for i in 1..pts.len() - 1 {
-            let Some(&(_, prev_u)) = cleaned.last() else {
-                continue;
-            };
-            let cur_u = pts[i].1;
-            let next_u = pts[i + 1].1;
-            if cur_u > prev_u + 5.0 && next_u <= prev_u + 5.0 {
-                continue;
+        let max_dip_secs = if w.duration_seconds > 86_400 {
+            45.0 * 60.0
+        } else {
+            15.0 * 60.0
+        };
+        let mut no_dips = Vec::with_capacity(pts.len());
+        let mut i = 0usize;
+        while i < pts.len() {
+            if let Some(&(prev_t, prev_u)) = no_dips.last()
+                && pts[i].1 + 5.0 < prev_u
+            {
+                let mut snap_j: Option<usize> = None;
+                let limit = (i + 5).min(pts.len());
+                for j in (i + 1)..limit {
+                    if pts[j].0 - prev_t > max_dip_secs {
+                        break;
+                    }
+                    if pts[j].1 >= prev_u - 5.0 {
+                        if pts[j].1 - pts[j - 1].1 >= 5.0 {
+                            snap_j = Some(j);
+                        }
+                        break;
+                    }
+                }
+                if let Some(j) = snap_j {
+                    i = j;
+                    continue;
+                }
             }
-            cleaned.push(pts[i]);
+            no_dips.push(pts[i]);
+            i += 1;
         }
-        if let Some(&tail) = pts.last() {
-            cleaned.push(tail);
+        pts = no_dips;
+
+        if pts.len() >= 3 {
+            let mut cleaned = Vec::with_capacity(pts.len());
+            cleaned.push(pts[0]);
+            let mut k = 1usize;
+            while k < pts.len() - 1 {
+                let Some(&(prev_t, prev_u)) = cleaned.last() else {
+                    break;
+                };
+                if pts[k].1 > prev_u + 5.0 {
+                    if pts[k + 1].1 <= prev_u + 5.0 {
+                        k += 1;
+                        continue;
+                    }
+                    if k + 2 < pts.len()
+                        && pts[k + 1].1 > prev_u + 5.0
+                        && pts[k + 2].1 <= prev_u + 5.0
+                        && pts[k + 2].0 - prev_t <= 15.0 * 60.0
+                    {
+                        k += 2;
+                        continue;
+                    }
+                }
+                cleaned.push(pts[k]);
+                k += 1;
+            }
+            if let Some(&tail) = pts.last() {
+                cleaned.push(tail);
+            }
+            pts = cleaned;
         }
-        pts = cleaned;
     }
 
     let mut had_mid_cycle_drop = false;
@@ -2033,5 +2212,151 @@ mod tests {
         assert_eq!(card_row.state, "ready");
         assert!(card_row.reason_zh.contains("待刷新"));
         assert!(!card_row.reason_zh.contains("可用 2 张重置卡"));
+    }
+
+    #[test]
+    fn downward_stale_replica_dips_are_stabilized_stripped_and_never_inflate_pace_eta() {
+        let now = Utc::now();
+        let reset_7d = now + Duration::days(7) - Duration::hours(8); // 8h into 7d cycle
+
+        // 1) Simulate real production 8h Codex 7d trajectory (~6.5%/h avg, ~10%/h last hour -> ~5.6h ETA)
+        //    contaminated with BOTH single-poll (`37% -> 0% -> 38%`) AND consecutive 2-poll
+        //    (`39% -> 0% -> 0% -> 40%`) stale-replica dips!
+        let mut samples = Vec::new();
+        for m in (0..=480).step_by(10) {
+            let t = now - Duration::minutes(480 - m);
+            let used = if m <= 420 {
+                (m as f64 / 420.0) * 39.0
+            } else {
+                39.0 + ((m - 420) as f64 / 60.0) * 13.0
+            };
+            samples.push(QuotaRateSample {
+                captured_at: t,
+                used_percent: used.round(),
+                resets_at: Some(reset_7d),
+            });
+        }
+        let mut polluted = samples.clone();
+        // Inject 1-sample dip at -40m and 2-sample consecutive dip at -35m/-33m (exact `l***k` failure).
+        let pos1 = polluted.iter().position(|s| (now - s.captured_at).num_minutes() <= 40).unwrap();
+        let t1 = polluted[pos1].captured_at;
+        polluted.insert(
+            pos1,
+            QuotaRateSample {
+                captured_at: t1 - Duration::minutes(1),
+                used_percent: 0.0,
+                resets_at: Some(reset_7d),
+            },
+        );
+        let pos2 = polluted.iter().position(|s| (now - s.captured_at).num_minutes() <= 30).unwrap();
+        let t2 = polluted[pos2].captured_at;
+        polluted.insert(
+            pos2,
+            QuotaRateSample {
+                captured_at: t2 - Duration::minutes(3),
+                used_percent: 0.0,
+                resets_at: Some(reset_7d),
+            },
+        );
+        polluted.insert(
+            pos2 + 1,
+            QuotaRateSample {
+                captured_at: t2 - Duration::minutes(1),
+                used_percent: 0.0,
+                resets_at: Some(reset_7d),
+            },
+        );
+
+        let w7 = QuotaWindow {
+            label: "7d".into(),
+            used_percent: Some(52.0),
+            resets_at: Some(reset_7d),
+            duration_seconds: 7 * 86_400,
+            unlimited: false,
+            previous_reset: None,
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        };
+        let p_clean = compute_pace_info_observed(&w7, &samples, &[], Some(now), now).unwrap();
+        let p_polluted = compute_pace_info_observed(&w7, &polluted, &[], Some(now), now).unwrap();
+        assert_eq!(p_polluted.status, "warning");
+        let h_clean = p_clean.hours_to_empty.unwrap();
+        let h_polluted = p_polluted.hours_to_empty.unwrap();
+        assert!(
+            (h_clean - h_polluted).abs() < 0.35,
+            "stale downward dips corrupted pace ETA: clean={h_clean:.2}h polluted={h_polluted:.2}h"
+        );
+        assert!(h_polluted > 4.0, "expected ~5h ETA, got {h_polluted:.2}h");
+
+        // Compaction self-heals existing downward dips out of persisted rate history.
+        let mut compacted = polluted.clone();
+        compact_rate_series(&mut compacted, now);
+        assert!(
+            compacted
+                .iter()
+                .filter(|s| (now - s.captured_at).num_minutes() <= 60)
+                .all(|s| s.used_percent >= 35.0),
+            "compaction failed to self-heal downward dips"
+        );
+
+        // 2) QuotaSnapshotStabilizer seeded from fresh cached card blocks 1- AND 2-poll same-cycle
+        //    downward regressions (`48% -> 8% -> 8% -> 49%`), confirms a genuine 3-poll refill
+        //    (`49% -> 10% -> 10% -> 11%`), and accepts immediate cycle resets (`resets_at + 7d`).
+        let mut stab = QuotaSnapshotStabilizer::default();
+        let mut prev_map = HashMap::new();
+        prev_map.insert(
+            "codex.r1".to_string(),
+            mk_codex_card("codex.r1", 10.0, 48.0, reset_7d, now - Duration::minutes(2)),
+        );
+        stab.seed_from_cached(&prev_map, now);
+
+        for k in 1..=2 {
+            let mut dip = vec![mk_codex_card(
+                "codex.r1",
+                10.0,
+                8.0,
+                reset_7d,
+                now + Duration::minutes(k),
+            )];
+            stab.stabilize(&mut dip, now + Duration::minutes(k));
+            assert_eq!(
+                dip[0].windows[1].used_percent,
+                Some(48.0),
+                "stale downward dip poll #{k} must be held at 48%"
+            );
+        }
+        // Snap back to 49% resets pending_down cleanly.
+        let mut recover = vec![mk_codex_card("codex.r1", 10.0, 49.0, reset_7d, now + Duration::minutes(3))];
+        stab.stabilize(&mut recover, now + Duration::minutes(3));
+        assert_eq!(recover[0].windows[1].used_percent, Some(49.0));
+
+        // Genuine 3-poll same-cycle refill confirms on poll #3.
+        for (k, val) in [(4, 10.0), (5, 10.0), (6, 11.0)] {
+            let mut refill = vec![mk_codex_card(
+                "codex.r1",
+                10.0,
+                val,
+                reset_7d,
+                now + Duration::minutes(k),
+            )];
+            stab.stabilize(&mut refill, now + Duration::minutes(k));
+            if k < 6 {
+                assert_eq!(refill[0].windows[1].used_percent, Some(49.0));
+            } else {
+                assert_eq!(refill[0].windows[1].used_percent, Some(11.0));
+            }
+        }
+
+        // Genuine cycle rollover (`resets_at` moves by +7d) passes through on poll #1 with zero lag.
+        let mut rolled = vec![mk_codex_card(
+            "codex.r1",
+            0.0,
+            0.0,
+            reset_7d + Duration::days(7),
+            now + Duration::minutes(7),
+        )];
+        stab.stabilize(&mut rolled, now + Duration::minutes(7));
+        assert_eq!(rolled[0].windows[1].used_percent, Some(0.0));
     }
 }

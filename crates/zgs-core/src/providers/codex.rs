@@ -587,6 +587,8 @@ pub(super) async fn fetch_single_codex(
             .get("https://chatgpt.com/backend-api/wham/usage")
             .header("Authorization", format!("Bearer {}", c.access_token))
             .header("Accept", "application/json")
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
             .header("User-Agent", "codex-cli");
         if let Some(aid) = &c.account_id {
             req = req.header("ChatGPT-Account-Id", aid);
@@ -612,9 +614,21 @@ pub(super) async fn fetch_single_codex(
                 Err(e) => sanitize_network_error(&e),
             };
             // Fallback to fresh local Cockpit decrypted Codex quota snapshot (within 7 days)
-            // so Cockpit-managed / expired-token accounts still show accurate quota windows!
+            // so Cockpit-managed / expired-token accounts still show accurate quota windows —
+            // unless this is a transient non-auth error and `prev_card` is already fresher than
+            // Cockpit's snapshot (preventing hours-old Cockpit snapshots from overwriting live data).
             if let Some(card) = build_codex_card_from_cockpit_snapshot(&cred, now) {
-                return Some(card);
+                let prev_is_fresher = !super::http::is_auth_error_text(&err_msg)
+                    && prev_card.is_some_and(|prev| {
+                        !prev.windows.is_empty()
+                            && prev.selector.as_deref() == Some(cred.selector.as_str())
+                            && prev.captured_at.is_some_and(|pt| {
+                                card.captured_at.is_none_or(|ct| pt >= ct)
+                            })
+                    });
+                if !prev_is_fresher {
+                    return Some(card);
+                }
             }
             let mut c = QuotaCard::new_base(cred.key, "codex", "Codex", "#45bfa3", cred.source);
             c.badge = cred.plan;

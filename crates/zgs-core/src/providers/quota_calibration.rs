@@ -1175,7 +1175,12 @@ fn fold_file_forward_drifts(
                     continue;
                 };
                 let max_p_a = max_pcts[a];
-                let strong_card_anchor = !tight_cards[a].is_empty() && tight_cards[b].is_empty();
+                let foreign_tight_b: Vec<usize> = tight_cards[b]
+                    .iter()
+                    .copied()
+                    .filter(|mi| !tight_cards[a].contains(mi))
+                    .collect();
+                let strong_card_anchor = !tight_cards[a].is_empty() && foreign_tight_b.is_empty();
                 if max_p_a == 0 || (tokens[a] <= tokens[b] && !(strong_card_anchor && pct_cnt_b <= 2)) {
                     continue;
                 }
@@ -1191,7 +1196,7 @@ fn fold_file_forward_drifts(
                     && cyc_b.last_ts <= cyc_a.last_ts
                     && (min_p_b > 0
                         || max_p_a <= 2
-                        || (min_p_a == 0 && max_p_b <= 1 && tight_cards[b].is_empty()))
+                        || (min_p_a == 0 && max_p_b <= 1 && foreign_tight_b.is_empty()))
                     && min_p_b >= min_p_a.saturating_sub(2)
                     && max_p_b <= max_p_a.saturating_add(2);
                 let opening_drift = cyc_a.first_ts > 0
@@ -1215,11 +1220,11 @@ fn fold_file_forward_drifts(
                         .iter()
                         .any(|&mi| card_metas[mi].canonical_id == o)
                 });
-                if !tight_cards[b].is_empty() {
-                    // Only fold a blip that coincidentally hit another card's `resets_at ± 5s`
+                if !foreign_tight_b.is_empty() {
+                    // Only fold a blip that coincidentally hit ANOTHER card's `resets_at ± 5s`
                     // if it is a tiny sandwiched fluke inside `A`'s owned home while every
-                    // matching card in `tight_cards[b]` owns a distinct home.
-                    let all_foreign_have_own_home = tight_cards[b].iter().all(|&mi| {
+                    // competing card in `foreign_tight_b` owns a distinct home.
+                    let all_foreign_have_own_home = foreign_tight_b.iter().all(|&mi| {
                         let sel = card_metas[mi].canonical_id.as_str();
                         Some(sel) != file_owner
                             && home_owner
@@ -4471,6 +4476,63 @@ mod tests {
             .expect("sel_b calibrated");
         assert!((4_750_000_000..=4_900_000_000).contains(&ea.current_capacity_tokens.unwrap()));
         assert!((4_650_000_000..=4_800_000_000).contains(&eb.current_capacity_tokens.unwrap()));
+
+        // Switched-out depleted pair 69s apart (`z***s` vs `z***n`) running earlier in the same
+        // now-reassigned homes: a +6s forward drift on `sel_c` that coincidentally falls <=5s from
+        // `sel_c`'s OWN `known_historical_resets` (+1s jitter) MUST still fold cleanly into `sel_c`
+        // without causing `sel_c`/`sel_d` ambiguity or wiping their `account_today_tokens`!
+        let sel_c = codex_account_selector("acct-zs");
+        let sel_d = codex_account_selector("acct-zn");
+        let reset_c = now + Duration::days(5);
+        let reset_d = reset_c + Duration::seconds(69);
+        let mut lc = vec![serde_json::json!({
+            "timestamp": (today_noon - Duration::hours(3)).to_rfc3339(),
+            "type": "turn_context",
+            "payload": { "model": "gpt-6.3-astra", "service_tier": "standard" }
+        })
+        .to_string()];
+        let mut cc = 0i64;
+        for (idx, pct) in [94.0, 95.0, 96.0].into_iter().enumerate() {
+            cc += 48_000_000;
+            lc.push(mk_tc(
+                today_noon - Duration::hours(2) + Duration::seconds(idx as i64 * 60),
+                cc,
+                pct,
+                reset_c.timestamp(),
+            ));
+            if pct == 95.0 {
+                cc += 500_000;
+                lc.push(mk_tc(
+                    today_noon - Duration::hours(2) + Duration::seconds(idx as i64 * 60 + 5),
+                    cc,
+                    95.0,
+                    reset_c.timestamp() + 6, // +6s from current reset_c, +5s from known_reset (reset_c + 1s)!
+                ));
+            }
+        }
+        fs::write(home_a.join("sessions").join("rollout-c-earlier.jsonl"), lc.join("\n") + "\n").unwrap();
+        let cd = 60_000_000_i64;
+        fs::write(
+            home_b.join("sessions").join("rollout-d-earlier.jsonl"),
+            mk_tc(today_noon - Duration::hours(2), cd, 98.0, reset_d.timestamp()) + "\n",
+        )
+        .unwrap();
+
+        let mut cards2 = vec![
+            mk_card(&sel_a, reset_a, "pro"),
+            mk_card(&sel_b, reset_b, "pro"),
+            mk_card(&sel_c, reset_c, "pro"),
+            mk_card(&sel_d, reset_d, "pro"),
+        ];
+        // Pre-seed `sel_c`'s known_resets with `reset_c + 1s` (exact production +1s server jitter).
+        let mut card_c_jitter = mk_card(&sel_c, reset_c + Duration::seconds(1), "pro");
+        card_c_jitter.windows[0].used_percent = Some(95.0);
+        tracker.record_known_resets_from_cards(&[card_c_jitter]);
+        assert!(refresh_and_apply(&paths, &mut cards2, &mut tracker, &Map::new(), now));
+        assert_eq!(cards2[0].account_today_tokens, Some(ca + standalone_a));
+        assert_eq!(cards2[1].account_today_tokens, Some(cb));
+        assert_eq!(cards2[2].account_today_tokens, Some(cc));
+        assert_eq!(cards2[3].account_today_tokens, Some(cd));
 
         let _ = fs::remove_dir_all(&root);
     }

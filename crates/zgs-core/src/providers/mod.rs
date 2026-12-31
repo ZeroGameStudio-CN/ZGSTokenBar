@@ -710,11 +710,12 @@ impl QuotaEngine {
         let codex_local_usage = settings.usage_sources()[0];
         let cards = tokio::task::spawn_blocking(move || {
             merge_or_strip_cockpit_cards(&paths_bg, &mut cards, &vault_providers, now);
-            // Stabilize transient >=10% upward glitches BEFORE recording rate history,
-            // computing pace forecasts, or persisting quota-cache.json so glitches never
-            // contradict UI pace or poison multi-day history.
+            // Stabilize transient >=10% upward spikes and same-cycle downward stale-replica drops
+            // BEFORE recording rate history, computing pace forecasts, or persisting quota-cache.json
+            // so glitches never contradict UI pace or poison multi-day history (even right after restart).
             if let Some(stab) = stabilizer {
                 if let Ok(mut st) = stab.lock() {
+                    st.seed_from_cached(&prev_cards, now);
                     st.stabilize(&mut cards, now);
                 }
             }
