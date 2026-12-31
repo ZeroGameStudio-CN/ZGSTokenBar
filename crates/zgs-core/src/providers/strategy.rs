@@ -119,23 +119,27 @@ fn same_rate_cycle_reset(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> 
     }
 }
 
-/// Strip transient same-cycle stale-replica downward dips (`1..=4` samples dropping `>= 5%`
-/// and snapping right back to `>= prev - 5%` via a `>= 5%` upward jump within `<= 45m`),
-/// while preserving genuine mid-cycle refills that stay low and climb gradually.
-fn strip_same_cycle_downward_dips_samples(vec: &mut Vec<QuotaRateSample>) {
+/// Strip transient same-cycle glitches from persisted rate history:
+/// 1) Stale-replica downward snap-back dips (`1..=4` samples dropping `>= 5%` and snapping back
+///    to `>= prev - 5%` via a `>= 5%` upward jump within `<= 45m`).
+/// 2) Transient upward snap-back spikes (`1..=2` samples jumping `> prev + 5%` and snapping back
+///    to `<= prev + 5%` within `<= 15m`).
+/// Preserves genuine mid-cycle refills that stay low and climb gradually.
+fn strip_same_cycle_glitches_samples(vec: &mut Vec<QuotaRateSample>) {
     if vec.len() < 3 {
         return;
     }
-    let n = vec.len();
-    let mut out: Vec<QuotaRateSample> = Vec::with_capacity(n);
+    let orig_len = vec.len();
+    // Pass 1: strip downward snap-back dips.
+    let mut no_dips: Vec<QuotaRateSample> = Vec::with_capacity(orig_len);
     let mut i = 0usize;
-    while i < n {
-        if let Some(prev) = out.last()
+    while i < vec.len() {
+        if let Some(prev) = no_dips.last()
             && same_rate_cycle_reset(prev.resets_at, vec[i].resets_at)
             && vec[i].used_percent + 5.0 < prev.used_percent
         {
             let mut snap_j: Option<usize> = None;
-            let limit = (i + 5).min(n);
+            let limit = (i + 5).min(vec.len());
             for j in (i + 1)..limit {
                 if !same_rate_cycle_reset(prev.resets_at, vec[j].resets_at)
                     || (vec[j].captured_at - prev.captured_at).num_seconds() > 45 * 60
@@ -154,10 +158,47 @@ fn strip_same_cycle_downward_dips_samples(vec: &mut Vec<QuotaRateSample>) {
                 continue;
             }
         }
-        out.push(vec[i].clone());
+        no_dips.push(vec[i].clone());
         i += 1;
     }
-    if out.len() != n {
+    // Pass 2: strip 1..=2-sample upward snap-back spikes.
+    let mut out: Vec<QuotaRateSample> = Vec::with_capacity(no_dips.len());
+    if let Some(first) = no_dips.first() {
+        out.push(first.clone());
+    }
+    let mut k = 1usize;
+    while k + 1 < no_dips.len() {
+        if let Some(prev) = out.last()
+            && same_rate_cycle_reset(prev.resets_at, no_dips[k].resets_at)
+            && no_dips[k].used_percent > prev.used_percent + 5.0
+        {
+            if same_rate_cycle_reset(prev.resets_at, no_dips[k + 1].resets_at)
+                && no_dips[k + 1].used_percent <= prev.used_percent + 5.0
+                && (no_dips[k + 1].captured_at - prev.captured_at).num_seconds() <= 15 * 60
+            {
+                k += 1;
+                continue;
+            }
+            if k + 2 < no_dips.len()
+                && same_rate_cycle_reset(prev.resets_at, no_dips[k + 1].resets_at)
+                && same_rate_cycle_reset(prev.resets_at, no_dips[k + 2].resets_at)
+                && no_dips[k + 1].used_percent > prev.used_percent + 5.0
+                && no_dips[k + 2].used_percent <= prev.used_percent + 5.0
+                && (no_dips[k + 2].captured_at - prev.captured_at).num_seconds() <= 15 * 60
+            {
+                k += 2;
+                continue;
+            }
+        }
+        out.push(no_dips[k].clone());
+        k += 1;
+    }
+    if no_dips.len() >= 2
+        && let Some(last) = no_dips.last()
+    {
+        out.push(last.clone());
+    }
+    if out.len() != orig_len {
         *vec = out;
     }
 }
@@ -171,7 +212,7 @@ fn strip_same_cycle_downward_dips_samples(vec: &mut Vec<QuotaRateSample>) {
 fn compact_rate_series(vec: &mut Vec<QuotaRateSample>, now: DateTime<Utc>) {
     let cutoff = now - Duration::hours(192);
     vec.retain(|s| s.captured_at >= cutoff);
-    strip_same_cycle_downward_dips_samples(vec);
+    strip_same_cycle_glitches_samples(vec);
     if vec.len() <= 2 {
         return;
     }
@@ -201,7 +242,7 @@ impl QuotaRateHistory {
         {
             Some(mut h) if h.version == QUOTA_RATE_HISTORY_VERSION => {
                 for v in h.series.values_mut() {
-                    strip_same_cycle_downward_dips_samples(v);
+                    strip_same_cycle_glitches_samples(v);
                 }
                 h
             }
@@ -304,13 +345,15 @@ struct StabilizerEntry {
     prev_reset: Option<DateTime<Utc>>,
     pending_up: Option<f64>,
     pending_down: Option<(f64, u8)>,
+    pending_back_reset: Option<(DateTime<Utc>, u8)>,
 }
 
-/// Stabilizes transient `>=10%` upward spikes (requires 2 consecutive samples) AND same-cycle
+/// Stabilizes transient `>=10%` upward spikes (requires 2 consecutive samples), same-cycle
 /// `>=10%` downward stale-replica regressions (requires 3 consecutive samples, e.g. OpenAI
 /// `/wham/usage` intermittently returning an hours-old cached `8%`/`0%` response on the same
-/// `resets_at`) while letting genuine cycle resets (`resets_at` moved `>=20m` or near expiry)
-/// pass through immediately.
+/// `resets_at`), AND backward `resets_at` stale-replica jumps (requires 3 consecutive samples
+/// while `prev_reset` is still in the future), while letting genuine forward cycle rollovers
+/// (`resets_at` moved forward `>=20m` or `prev_reset` near expiry) pass through immediately.
 #[derive(Debug, Default)]
 pub struct QuotaSnapshotStabilizer {
     state: HashMap<String, StabilizerEntry>,
@@ -341,6 +384,7 @@ impl QuotaSnapshotStabilizer {
                     prev_reset: w.resets_at,
                     pending_up: None,
                     pending_down: None,
+                    pending_back_reset: None,
                 });
             }
         }
@@ -371,21 +415,50 @@ impl QuotaSnapshotStabilizer {
                                 prev_reset: w.resets_at,
                                 pending_up: None,
                                 pending_down: None,
+                                pending_back_reset: None,
                             },
                         );
                     }
                     Some(entry) => {
-                        let cycle_changed = match (entry.prev_reset, w.resets_at) {
-                            (Some(pr), Some(nr)) => (nr - pr).num_minutes().abs() >= 20,
-                            _ => false,
-                        };
-                        if cycle_changed {
-                            entry.prev_used = new_used;
-                            entry.prev_reset = w.resets_at;
-                            entry.pending_up = None;
-                            entry.pending_down = None;
-                            continue;
+                        if let (Some(pr), Some(nr)) = (entry.prev_reset, w.resets_at) {
+                            let diff_min = (nr - pr).num_minutes();
+                            if diff_min >= 20 || (diff_min <= -20 && pr <= now + Duration::minutes(2)) {
+                                // Genuine forward cycle rollover (or prior cycle already expired).
+                                entry.prev_used = new_used;
+                                entry.prev_reset = w.resets_at;
+                                entry.pending_up = None;
+                                entry.pending_down = None;
+                                entry.pending_back_reset = None;
+                                continue;
+                            }
+                            if diff_min <= -20 && pr > now + Duration::minutes(2) {
+                                // Backward resets_at jump while current cycle is still active:
+                                // classic stale read-replica returning an older cycle. Require 3
+                                // consecutive confirmations before adopting.
+                                entry.pending_up = None;
+                                entry.pending_down = None;
+                                if let Some((pend_r, count)) = entry.pending_back_reset
+                                    && (nr - pend_r).num_minutes().abs() < 20
+                                {
+                                    let next_count = count.saturating_add(1);
+                                    if next_count >= 3 {
+                                        entry.prev_used = new_used;
+                                        entry.prev_reset = w.resets_at;
+                                        entry.pending_back_reset = None;
+                                    } else {
+                                        entry.pending_back_reset = Some((nr, next_count));
+                                        w.used_percent = Some(entry.prev_used);
+                                        w.resets_at = entry.prev_reset;
+                                    }
+                                } else {
+                                    entry.pending_back_reset = Some((nr, 1));
+                                    w.used_percent = Some(entry.prev_used);
+                                    w.resets_at = entry.prev_reset;
+                                }
+                                continue;
+                            }
                         }
+                        entry.pending_back_reset = None;
                         let same_cycle = same_rate_cycle_reset(entry.prev_reset, w.resets_at);
                         let jump = new_used - entry.prev_used;
                         if jump >= 10.0 && far_from_reset {
@@ -1081,13 +1154,20 @@ pub fn update_codex_reset_history(
             }
             let key = reset_history_key(sel, &w.label, ticks);
 
-            let plan = card.badge.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+            let plan = crate::providers::quota_tokens::normalize_codex_plan(card.badge.as_deref())
+                .unwrap_or_default();
             let prev_entry = history.get(&key);
             if prev_entry.and_then(|v| parse_ts(v.get("capturedAt"))).is_some_and(|ts| ts >= captured_at) {
                 continue;
             }
             let prev_entry = prev_entry
-                .filter(|v| v["plan"].as_str().is_none_or(|p| p.eq_ignore_ascii_case(&plan)))
+                .filter(|v| {
+                    v["plan"].as_str().is_none_or(|p| {
+                        crate::providers::quota_tokens::normalize_codex_plan(Some(p))
+                            .unwrap_or_default()
+                            == plan
+                    })
+                })
                 .filter(|v| {
                     parse_ts(v.get("capturedAt"))
                         .is_some_and(|ts| captured_at - ts <= Duration::seconds(ticks / 10_000_000))

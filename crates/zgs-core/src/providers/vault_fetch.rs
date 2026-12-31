@@ -481,7 +481,12 @@ pub(super) fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
         .and_then(|v| v.as_str())
         .unwrap_or("Account")
         .to_string();
-    let badge = item.get("badge").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let raw_badge = item.get("badge").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let badge = if provider == "codex" {
+        crate::providers::quota_tokens::normalize_codex_plan(raw_badge.as_deref())
+    } else {
+        raw_badge
+    };
     let accent = item
         .get("accent")
         .and_then(|v| v.as_str())
@@ -1995,7 +2000,12 @@ pub(super) fn enrich_cards_with_map(
                 if reset_history
                     .get(&key)
                     .and_then(|v| v["plan"].as_str())
-                    .is_none_or(|plan| plan.eq_ignore_ascii_case(card.badge.as_deref().unwrap_or("")))
+                    .is_none_or(|plan| {
+                        crate::providers::quota_tokens::normalize_codex_plan(Some(plan))
+                            == crate::providers::quota_tokens::normalize_codex_plan(
+                                card.badge.as_deref(),
+                            )
+                    })
                 {
                     w.previous_reset = lookup_previous_reset(reset_history, sel, &w.label, ticks)
                         .filter(|pr| card.captured_at.is_none_or(|ts| pr.captured_at < ts));

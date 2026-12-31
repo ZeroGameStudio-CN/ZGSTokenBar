@@ -393,6 +393,7 @@ pub(super) fn collect_codex_credentials(paths: &AppPaths) -> Vec<CodexCred> {
                         c.cockpit_snapshot = Some(snap);
                     }
                 }
+                c.plan = normalize_codex_plan(c.plan.as_deref());
                 out.push(c);
             }
         }
@@ -429,7 +430,7 @@ pub(super) fn collect_codex_credentials(paths: &AppPaths) -> Vec<CodexCred> {
                     selector: sel,
                     account_id: Some(login.account_id),
                     email,
-                    plan,
+                    plan: normalize_codex_plan(plan.as_deref()),
                     access_token,
                     refresh_token,
                     client_id: if login.client_id.trim().is_empty() {

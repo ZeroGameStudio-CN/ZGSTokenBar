@@ -545,7 +545,7 @@ fn codex_summary_rows_page<'a>(
             label: masked_label(l),
             imported: is_imported(l),
             active: None,
-            plan: l.plan.clone(),
+            plan: crate::providers::quota_tokens::normalize_codex_plan(l.plan.as_deref()),
             status: None,
             captured_at: None,
             windows: None,
@@ -809,11 +809,11 @@ pub fn manage_codex_accounts(
                         label: masked_label(login),
                         imported: true,
                         active: Some(active),
-                        plan: card
-                            .get("badge")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                            .or_else(|| login.plan.clone()),
+                        plan: crate::providers::quota_tokens::normalize_codex_plan(
+                            card.get("badge")
+                                .and_then(|v| v.as_str())
+                                .or(login.plan.as_deref()),
+                        ),
                         status: Some("observed".into()),
                         captured_at: cap,
                         windows: Some(windows),
@@ -831,7 +831,9 @@ pub fn manage_codex_accounts(
                         label: masked_label(login),
                         imported: true,
                         active: Some(false),
-                        plan: login.plan.clone(),
+                        plan: crate::providers::quota_tokens::normalize_codex_plan(
+                            login.plan.as_deref(),
+                        ),
                         status: Some("not_observed".into()),
                         captured_at: None,
                         windows: Some(Vec::new()),
