@@ -2332,6 +2332,102 @@ impl PreviewCard {
                 );
             }
         }
+        if let Some(g) = r.godot_admission.as_ref().filter(|g| g.active_count > 0 || g.queued_count > 0) {
+            let title = if zh {
+                format!("Godot 调度 ({}/{})", g.active_count, g.queued_count)
+            } else {
+                format!("Godot ({}/{})", g.active_count, g.queued_count)
+            };
+            let right_hdr = if g.legacy_waiter_count > 0 {
+                if zh {
+                    format!("旧副本 {}", g.legacy_waiter_count)
+                } else {
+                    format!("{} legacy", g.legacy_waiter_count)
+                }
+            } else if g.active_exclusive_count > 0 {
+                if zh { "GPU 独占" } else { "GPU Excl" }.into()
+            } else if g.active_gpu_count > 0 {
+                if zh { "GPU 并发" } else { "GPU Shared" }.into()
+            } else {
+                "CPU".into()
+            };
+            row(
+                title,
+                right_hdr,
+                if g.legacy_waiter_count > 0 { GOLD } else { DIM },
+                true,
+                None,
+            );
+            let lane_tag = |gpu: bool, ex: bool| match (gpu, ex, zh) {
+                (true, true, true) => "GPU独占",
+                (true, true, false) => "GPU-EX",
+                (true, false, _) => "GPU",
+                (false, _, _) => "CPU",
+            };
+            for a in &g.active {
+                let lane = lane_tag(a.gpu, a.exclusive);
+                let dur = a
+                    .since_unix
+                    .map(|t| fmt_elapsed_short((now - t).max(0.0)))
+                    .unwrap_or_else(|| if zh { "运行中" } else { "Run" }.into());
+                let name = match a.project.as_deref() {
+                    Some(p) if !p.eq_ignore_ascii_case(&a.mode) => format!("{p} · {}", a.mode),
+                    _ => a.mode.clone(),
+                };
+                let left = format!("[{lane}] {name}");
+                let detail = if zh {
+                    format!("Godot 运行 {dur} · [{lane}] {name} · PID {}", a.pid)
+                } else {
+                    format!("Godot running {dur} · [{lane}] {name} · PID {}", a.pid)
+                };
+                row(left, dur, if a.exclusive { BLUE } else { MINT }, false, Some(detail));
+            }
+            for q in &g.queued {
+                let lane = lane_tag(q.gpu, q.exclusive);
+                let seq = q.seq.map(|s| format!("#{s}")).unwrap_or_else(|| "#?".into());
+                let target = q.project.as_deref().unwrap_or(&q.mode);
+                let name = match q.project.as_deref() {
+                    Some(p) if !p.eq_ignore_ascii_case(&q.mode) => format!("{p} · {}", q.mode),
+                    _ => q.mode.clone(),
+                };
+                let legacy_tag = if q.gpu && q.fair_level == 0 {
+                    if zh { " [旧版]" } else { " [old]" }
+                } else {
+                    ""
+                };
+                let wait = q
+                    .since_unix
+                    .map(|t| fmt_elapsed_short((now - t).max(0.0)))
+                    .unwrap_or_default();
+                let right = if wait.is_empty() {
+                    seq.clone()
+                } else if zh {
+                    format!("等 {wait}")
+                } else {
+                    format!("Wait {wait}")
+                };
+                let fair_txt = match (q.fair_level, zh) {
+                    (0, true) => "旧版副本",
+                    (0, false) => "legacy",
+                    (1, _) => "fair-v1",
+                    _ => "fair-v2",
+                };
+                let left = format!("{seq} [{lane}] {target}{legacy_tag}");
+                let detail = if zh {
+                    format!("Godot 排队 {seq} · {right} · [{lane}] {name} · {fair_txt} · PID {}", q.pid)
+                } else {
+                    format!("Godot queued {seq} · {right} · [{lane}] {name} · {fair_txt} · PID {}", q.pid)
+                };
+                row(
+                    left,
+                    right,
+                    if q.gpu && q.fair_level == 0 { ROSE } else { GOLD },
+                    false,
+                    Some(detail),
+                );
+            }
+        }
+        let has_rows = !rows.is_empty();
         let start = c.list(ui, rows.len(), 12, 70, 306);
         if c.2.max() > 0 {
             c.inspect("range", DIM, format!("{}    {}", c.2.range(), if zh { "滚轮浏览" } else { "Scroll" }));
@@ -2349,7 +2445,7 @@ impl PreviewCard {
             c.text(Body, if header { WHITE } else { TEXT }, 320, y, 218, left);
             c.text(Detail, col, 539, y, 77, right);
         }
-        if !has_runs && !has_queue && slots.is_empty() {
+        if !has_rows {
             c.text(
                 Body,
                 DIM,

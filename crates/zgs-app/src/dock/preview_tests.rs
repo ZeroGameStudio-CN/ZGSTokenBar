@@ -188,6 +188,110 @@ fn router_card_shows_v6_m5_9950_checkin_compute_admission_and_separates_blocked(
 }
 
 #[test]
+fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
+    use zgs_core::router::{GodotAdmissionOverview, GodotLeaseEntry};
+
+    let now = 1_700_000_200.0;
+    let obs = DateTime::<Utc>::from_timestamp(now as i64, 0).unwrap();
+    let r = RouterOverview {
+        available: true,
+        stale: true,
+        observed_at: Some(obs),
+        state: "running".into(),
+        running_count: 2,
+        queued_count: 2,
+        godot_admission: Some(GodotAdmissionOverview {
+            available: true,
+            scope: "v1".into(),
+            active_count: 2,
+            active_gpu_count: 1,
+            active_exclusive_count: 1,
+            active_cpu_count: 1,
+            queued_count: 2,
+            queued_gpu_count: 2,
+            queued_exclusive_count: 0,
+            legacy_waiter_count: 1,
+            active: vec![
+                GodotLeaseEntry {
+                    lease_id: "g_ex".into(),
+                    pid: 4100,
+                    gpu: true,
+                    exclusive: true,
+                    mode: "play".into(),
+                    project: Some("zgs-project-5".into()),
+                    seq: None,
+                    fair_level: 2,
+                    since_unix: Some(now - 35.0),
+                },
+                GodotLeaseEntry {
+                    lease_id: "g_cpu".into(),
+                    pid: 4101,
+                    gpu: false,
+                    exclusive: false,
+                    mode: "test".into(),
+                    project: Some("zeroengine-godot".into()),
+                    seq: None,
+                    fair_level: 2,
+                    since_unix: Some(now - 12.0),
+                },
+            ],
+            queued: vec![
+                GodotLeaseEntry {
+                    lease_id: "w_old".into(),
+                    pid: 4200,
+                    gpu: true,
+                    exclusive: false,
+                    mode: "play".into(),
+                    project: None,
+                    seq: Some(199),
+                    fair_level: 0,
+                    since_unix: Some(now - 120.0),
+                },
+                GodotLeaseEntry {
+                    lease_id: "w_v2".into(),
+                    pid: 4201,
+                    gpu: true,
+                    exclusive: false,
+                    mode: "record".into(),
+                    project: Some("zgs-project-5".into()),
+                    seq: Some(235),
+                    fair_level: 2,
+                    since_unix: Some(now - 15.0),
+                },
+            ],
+        }),
+        ..Default::default()
+    };
+
+    let zh = PreviewCard::router(&r, "today", &PreviewState::default(), true);
+    assert!(zh.contains_text("Godot 调度 (2/2)"));
+    assert!(zh.contains_text("旧副本 1"));
+    assert!(zh.contains_text("[GPU独占] zgs-project-5 · play"));
+    assert!(zh.contains_text("[CPU] zeroengine-godot · test"));
+    assert!(zh.contains_text("#199 [GPU] play [旧版]"));
+    assert!(zh.contains_text("#235 [GPU] zgs-project-5"));
+    assert!(!zh.contains_text("当前无运行或排队任务"));
+
+    let en = PreviewCard::router(&r, "today", &PreviewState::default(), false);
+    assert!(en.contains_text("Godot (2/2)"));
+    assert!(en.contains_text("1 legacy"));
+    assert!(en.contains_text("[GPU-EX] zgs-project-5 · play"));
+    assert!(en.contains_text("#199 [GPU] play [old]"));
+    assert!(!en.contains_text("No active or queued jobs"));
+
+    // Hovering row 3 (legacy waiter #199) surfaces full Godot detail including fair status & PID, without duplicating mode.
+    let hovered = PreviewCard::router(
+        &r,
+        "today",
+        &PreviewState { pointer: Some((377, 160)), pinned: true, ..Default::default() },
+        true,
+    );
+    assert_eq!(hovered.detail(), "task");
+    assert!(hovered.contains_text("Godot 排队 #199 · 等 2m 00s · [GPU] play · 旧版副本 · PID 4200"));
+    assert!(!hovered.contains_text("play · play"));
+}
+
+#[test]
 fn native_hover_frames() {
     let now = Utc::now();
     let mut ring: QuotaCard = serde_json::from_value(json!({

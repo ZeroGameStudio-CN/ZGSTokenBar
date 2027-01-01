@@ -266,6 +266,25 @@ const rawCli = (args, code) => {
 rawCli(['cockpit-accounts', '--bogus'], 2);
 rawCli(['router', '--help'], 0);
 rawCli(['router', 'verify', 'unexpected'], 2);
+rawCli(['router', 'godot', 'unexpected'], 2);
+{
+  const godotEnv = { ...env, ZGS_GODOT_ADMISSION_SCOPE: 'off' };
+  const godotRes = spawnSync(cli, ['router', 'godot', '--json'], {
+    encoding: 'utf8',
+    env: godotEnv,
+    windowsHide: true,
+    timeout: 10000,
+  });
+  assert.ifError(godotRes.error);
+  assert.equal(godotRes.status, 0, godotRes.stdout + godotRes.stderr);
+  const envJson = JSON.parse(godotRes.stdout);
+  assert.equal(envJson.ok, true);
+  assert.equal(envJson.command, 'router godot');
+  assert.equal(envJson.result.available, false);
+  assert.equal(envJson.result.scope, 'off');
+  assert.equal(envJson.result.activeCount, 0);
+  assert.equal(envJson.result.queuedCount, 0);
+}
 
 // Multi-provider independent DPAPI vault (`accounts`) & Cockpit-CLI-free import acceptance
 const callAccounts = (args, code = 0) => {

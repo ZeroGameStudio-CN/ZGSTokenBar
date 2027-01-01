@@ -707,3 +707,68 @@ test('quota panel renders official reset forecast banner when enabled and hides 
   assert.match(exactHtml, /原帖 by 4pm PST/);
   assert.doesNotMatch(exactHtml, /原帖未定具体钟点/);
 });
+
+test('router panel renders local Godot scheduler active/queued rows, escapes HTML, and hides in history mode', () => {
+  const {S, patchRouter, elements, document} = panelHarness('r-godot-section', 'r-active-section', 'r-queue-card');
+  S.mountedView = 'router';
+  S.parts.router = {
+    router: {
+      available: true,
+      observedAt: '2023-11-14T22:13:50Z',
+      stale: true,
+      runningCount: 2,
+      queuedCount: 2,
+      godotAdmission: {
+        available: true,
+        scope: 'v1',
+        activeCount: 2,
+        activeGpuCount: 1,
+        activeExclusiveCount: 1,
+        activeCpuCount: 1,
+        queuedCount: 2,
+        queuedGpuCount: 2,
+        queuedExclusiveCount: 0,
+        legacyWaiterCount: 1,
+        active: [
+          {leaseId:'a1', pid:4100, gpu:true, exclusive:true, mode:'play', project:'<img src=x onerror=1>', fairLevel:2, sinceUnix:1700000000},
+          {leaseId:'a2', pid:4101, gpu:false, exclusive:false, mode:'test', project:'zeroengine-godot', fairLevel:2, sinceUnix:1700000010},
+        ],
+        queued: [
+          {leaseId:'q1', pid:4200, gpu:true, exclusive:false, mode:'play', seq:199, fairLevel:0, sinceUnix:1699999900},
+          {leaseId:'q2', pid:4201, gpu:true, exclusive:false, mode:'record', project:'zgs-project-5', seq:235, fairLevel:2, sinceUnix:1699999990},
+        ],
+      },
+    },
+  };
+  const runClock = {dataset:{rts:'1700000000000', rkind:'run'}, classList:{toggle(){}}};
+  const waitClock = {dataset:{rts:'1699999900000', rkind:'wait'}, classList:{toggle(){}}};
+  document.querySelectorAll = q => q === '[data-rts]' ? [runClock, waitClock] : [];
+  patchRouter();
+  const html = elements.get('r-godot-section').innerHTML;
+  assert.match(html, /Godot 本地调度器 \(2 \/ 2\)/);
+  assert.match(html, /旧副本 1/);
+  assert.match(html, /GPU 独占/);
+  assert.match(html, /&lt;img src=x onerror=1&gt;/);
+  assert.doesNotMatch(html, /<img src=x/);
+  assert.doesNotMatch(html, /play\s*·\s*play/);
+  assert.match(html, /#199/);
+  assert.match(html, /旧版副本/);
+  assert.match(html, /fair v2/);
+  assert.match(html, /data-rts="1700000000000" data-rkind="run"/);
+  assert.match(html, /data-rts="1699999900000" data-rkind="wait"/);
+  assert.equal(runClock.textContent, '30s');
+  assert.equal(waitClock.textContent, '2m 10s');
+  assert.equal(elements.get('r-queue-card').innerHTML, '');
+
+  // Zero active/queued hides Godot card cleanly.
+  S.parts.router.router.godotAdmission = {available:true, scope:'v1', activeCount:0, queuedCount:0, active:[], queued:[]};
+  patchRouter();
+  assert.equal(elements.get('r-godot-section').innerHTML, '');
+  assert.match(elements.get('r-queue-card').innerHTML, /当前无等待排队任务/);
+
+  // History mode also hides Godot card.
+  S.parts.router.router.godotAdmission = {available:true, scope:'v1', activeCount:1, queuedCount:0, active:[{pid:1, gpu:false, mode:'test'}], queued:[]};
+  S.routerHistoryMode = true;
+  patchRouter();
+  assert.equal(elements.get('r-godot-section').innerHTML, '');
+});

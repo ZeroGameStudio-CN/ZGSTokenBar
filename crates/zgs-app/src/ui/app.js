@@ -598,6 +598,7 @@
             </div>
             <div class="cards-grid" id="r-slots-grid"></div>
           </div>
+          <div id="r-godot-section"></div>
           <div id="r-active-section"></div>
           <div id="r-queue-card"></div>
           <div id="r-history-card"></div>
@@ -2262,6 +2263,84 @@
       return [button('move', t('置顶', 'Top'), 1, rank === 1), button('move', '↑', rank - 1, !(rank > 1)),
         button('move', '↓', rank + 1, !(rank > 0)), button('cancel_queued', t('取消', 'Cancel'))].join(' ');
     };
+    const godotEl = $('r-godot-section');
+    const godotActive = r.godotAdmission && ((Number(r.godotAdmission.activeCount) || 0) > 0 || (Number(r.godotAdmission.queuedCount) || 0) > 0);
+    const godotQueuedCount = godotActive ? (Number(r.godotAdmission.queuedCount) || 0) : 0;
+    if (godotEl) {
+      const g = r.godotAdmission;
+      const showGodot = !S.routerHistoryMode && godotActive;
+      if (!showGodot) {
+        setHtml(godotEl, '');
+      } else {
+        const gActive = Array.isArray(g.active) ? g.active : [];
+        const gQueued = Array.isArray(g.queued) ? g.queued : [];
+        const laneText = it => it.exclusive ? t('GPU 独占', 'GPU Excl') : (it.gpu ? 'GPU' : 'CPU');
+        const laneCls = it => it.exclusive ? 'amber' : (it.gpu ? 'gen' : '');
+        const labelHtml = (it, bold) => {
+          const proj = it.project ? String(it.project) : '';
+          const mode = it.mode ? String(it.mode) : '';
+          if (proj && mode && proj.toLowerCase() !== mode.toLowerCase()) {
+            return bold
+              ? `<b>${esc(proj)}</b> <span class="muted">· ${esc(mode)}</span>`
+              : `${esc(proj)} <span class="muted">· ${esc(mode)}</span>`;
+          }
+          const primary = proj || mode || 'godot';
+          return bold ? `<b>${esc(primary)}</b>` : esc(primary);
+        };
+        const fairBadge = it => {
+          if (!it.gpu) return '<span class="badge">CPU</span>';
+          const lv = Number(it.fairLevel || 0);
+          if (lv >= 2) return '<span class="badge gen">fair v2</span>';
+          if (lv === 1) return '<span class="badge">fair v1</span>';
+          return `<span class="badge danger">${t('旧版副本', 'legacy')}</span>`;
+        };
+        const gRows = [
+          ...gActive.map(it => {
+            const tsMs = toEpochMs(it.sinceUnix);
+            return `<tr>
+              <td><span class="badge gen">${t('运行', 'Run')}</span> <span class="badge ${laneCls(it)}">${esc(laneText(it))}</span></td>
+              <td class="trunc">${labelHtml(it, true)}</td>
+              <td class="muted tnum">PID ${esc(it.pid)}</td>
+              <td><span class="badge">${t('活跃', 'active')}</span></td>
+              <td class="num accent val"${tsMs != null ? ` data-rts="${tsMs}" data-rkind="run"` : ''}>—</td>
+            </tr>`;
+          }),
+          ...gQueued.map(it => {
+            const tsMs = toEpochMs(it.sinceUnix);
+            const seq = it.seq != null ? `#${it.seq}` : '#?';
+            return `<tr>
+              <td><span class="badge amber">${t('排队', 'Wait')} ${esc(seq)}</span> <span class="badge ${laneCls(it)}">${esc(laneText(it))}</span></td>
+              <td class="trunc">${labelHtml(it, false)}</td>
+              <td class="muted tnum">PID ${esc(it.pid)}</td>
+              <td>${fairBadge(it)}</td>
+              <td class="num val"${tsMs != null ? ` data-rts="${tsMs}" data-rkind="wait"` : ''}>—</td>
+            </tr>`;
+          }),
+        ].join('');
+        const actCnt = Number(g.activeCount) || 0;
+        const qCnt = Number(g.queuedCount) || 0;
+        const gpuCnt = Number(g.activeGpuCount) || 0;
+        const exCnt = Number(g.activeExclusiveCount) || 0;
+        const cpuCnt = Number(g.activeCpuCount) || 0;
+        const legacyCnt = Number(g.legacyWaiterCount) || 0;
+        const subChips = [
+          `GPU ${gpuCnt}${exCnt ? ` (${t('独占', 'excl')} ${exCnt})` : ''}`,
+          `CPU ${cpuCnt}`,
+          `${t('排队', 'Wait')} ${qCnt}`,
+        ];
+        const legacyChip = legacyCnt > 0
+          ? ` <span class="badge danger">${t('旧副本', 'Legacy')} ${esc(legacyCnt)}</span>` : '';
+        setHtml(godotEl, `<div class="card">
+          <div class="card-head">
+            <span class="card-title">${t('Godot 本地调度器', 'Godot Scheduler')} (${esc(actCnt)} / ${esc(qCnt)})${legacyChip}</span>
+            <span class="card-sub">${esc(subChips.join(' · '))}</span>
+          </div>
+          <table class="data-table"><thead><tr><th>${t('通道', 'Lane')}</th><th>${t('项目 / 模式', 'Project / Mode')}</th><th>PID</th><th>${t('协议', 'Proto')}</th><th class="num">${t('时长', 'Time')}</th></tr></thead>
+          <tbody>${gRows}</tbody></table>
+        </div>`);
+      }
+    }
+
     const actEl = $('r-active-section');
     if (actEl) {
       const actHtml = (!S.routerHistoryMode && allActive.length > 0) ? `<div class="card">
@@ -2309,7 +2388,7 @@
             <td class="actions">${queueButtons(item)}</td>
           </tr>`;
         }).join('')}</tbody></table>
-      </div>` : `<div class="card">${uiEmpty(t('当前无等待排队任务', 'No tasks in waiting queue'))}</div>`);
+      </div>` : (godotQueuedCount > 0 ? '' : `<div class="card">${uiEmpty(t('当前无等待排队任务', 'No tasks in waiting queue'))}</div>`));
       setHtml(qCard, qHtml);
     }
 

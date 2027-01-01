@@ -195,7 +195,7 @@ fn cmd_help(as_json: bool) -> i32 {
         "mini tiers <codex|antigravity|agy> [--set <tiers|all|none>]",
         "mini move <dock-block-id> [before-dock-block-id] [--expected-ui-revision <n>]",
         "window inspect",
-        "router show|hide|verify|history|details|projects|project <key|all> (v6 18762 primary + 18761 fallback)",
+        "router show|hide|verify|godot|history|details|projects|project <key|all> (v6 18762 primary + 18761 fallback + local Godot SHM)",
         "reset-forecast status|refresh|config [--mode auto|custom|public|off] [--url <https-url|none>] [--poll-minutes <1-60>] [--alerts on|off] [--enable|--disable]",
         "accounts list|preview|import|verify|remove|subscription|mail-sync (see accounts help)",
         "codex-accounts list|preview|sync|import|remove|quota|strategy|tiers|open (see codex-accounts help)",
@@ -1061,20 +1061,43 @@ async fn cmd_mini_tiers(args: &[String], opts: &CliOpts) -> i32 {
 async fn cmd_router(args: &[String], opts: &CliOpts) -> i32 {
     let action = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "show".into());
     if matches!(action.as_str(), "help" | "--help" | "-h" | "h" | "?") {
-        let usage = "router show|hide|verify|history|details|projects|project <key|all>";
+        let usage = "router show|hide|verify|godot|history|details|projects|project <key|all>";
         let clocks = "router verify  Prefers v6 Verify Pool (127.0.0.1:18762, fallback 18761): slots[].currentLease reports occupiedSeconds and prior queueSeconds, plus hostLabel/canCheckin/revisionLabel, liveActive vs blockedSummary, and computeAdmission.";
+        let godot = "router godot   Read-only snapshot of local godot_review admission coordinator (active GPU/CPU leases, queued waiters, fair level).";
         let clear = "router project all  Clear the project filter and keep the date range and detail mode.";
         return emit_ok(
             opts.json,
             "router help",
-            json!({ "title": "ZGSTokenBar Router", "commands": [usage, clocks, clear] }),
-            Some(&format!("{usage}\n{clocks}\n{clear}")),
+            json!({ "title": "ZGSTokenBar Router", "commands": [usage, clocks, godot, clear] }),
+            Some(&format!("{usage}\n{clocks}\n{godot}\n{clear}")),
         );
     }
     if action.starts_with('-') {
         return emit_err(opts.json, "router", "invalid_arguments", "Unknown router option.", false, 2);
     }
     match action.as_str() {
+        "godot" => {
+            if args.len() > 1 {
+                return emit_err(opts.json, "router godot", "invalid_arguments", "router godot takes no arguments.", false, 2);
+            }
+            let overview = match zgs_core::router::resolved_godot_admission_scope() {
+                Some(scope) => zgs_core::router::read_local_godot_admission_scope(&scope).unwrap_or_else(|| {
+                    zgs_core::router::GodotAdmissionOverview {
+                        available: false,
+                        scope,
+                        ..Default::default()
+                    }
+                }),
+                None => zgs_core::router::GodotAdmissionOverview {
+                    available: false,
+                    scope: "off".into(),
+                    ..Default::default()
+                },
+            };
+            let text = format_godot_admission_text(&overview);
+            let payload = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
+            emit_ok(opts.json, "router godot", payload, Some(&text))
+        }
         "verify" => {
             if args.len() > 1 {
                 return emit_err(opts.json, "router verify", "invalid_arguments", "router verify takes no arguments.", false, 2);
@@ -1130,6 +1153,51 @@ async fn cmd_router(args: &[String], opts: &CliOpts) -> i32 {
         }
         _ => emit_err(opts.json, &format!("router {action}"), "unknown_command", "Unknown router subcommand.", false, 2),
     }
+}
+
+fn format_godot_admission_text(ov: &zgs_core::router::GodotAdmissionOverview) -> String {
+    if !ov.available {
+        return format!("Godot Scheduler (scope={})  idle / no active coordinator", ov.scope);
+    }
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let mut lines = vec![format!(
+        "Godot Scheduler (scope={})  running={} (gpu={} ex={} cpu={})  queued={} (gpu={} ex={} legacy={})",
+        ov.scope,
+        ov.active_count,
+        ov.active_gpu_count,
+        ov.active_exclusive_count,
+        ov.active_cpu_count,
+        ov.queued_count,
+        ov.queued_gpu_count,
+        ov.queued_exclusive_count,
+        ov.legacy_waiter_count
+    )];
+    for a in &ov.active {
+        let lane = if a.exclusive { "GPU-EX" } else if a.gpu { "GPU" } else { "CPU" };
+        let proj = a.project.as_deref().unwrap_or("-");
+        let dur = a
+            .since_unix
+            .map(|t| format!(" {:.0}s", (now - t).max(0.0)))
+            .unwrap_or_default();
+        lines.push(format!("  RUN  [{lane}] {}  proj={proj}  pid={}{dur}", a.mode, a.pid));
+    }
+    for q in &ov.queued {
+        let lane = if q.exclusive { "GPU-EX" } else if q.gpu { "GPU" } else { "CPU" };
+        let proj = q.project.as_deref().unwrap_or("-");
+        let seq = q.seq.map(|s| format!("#{s}")).unwrap_or_else(|| "#?".into());
+        let fair = match q.fair_level {
+            0 => "legacy",
+            1 => "fair-v1",
+            2 => "fair-v2",
+            _ => "fair",
+        };
+        let wait = q
+            .since_unix
+            .map(|t| format!(" wait={:.0}s", (now - t).max(0.0)))
+            .unwrap_or_default();
+        lines.push(format!("  WAIT {seq} [{lane}] {}  proj={proj}  pid={}  {fair}{wait}", q.mode, q.pid));
+    }
+    lines.join("\n")
 }
 
 fn format_verify_overview_text(payload: &Value) -> String {

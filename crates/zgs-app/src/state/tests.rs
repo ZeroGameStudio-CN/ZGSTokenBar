@@ -82,6 +82,106 @@ fn fresh_router_polls_replace_running_state_and_recover_after_loss() {
 }
 
 #[test]
+fn router_godot_only_exit_clears_state_and_contended_preserves_counts() {
+    use zgs_core::router::GodotAdmissionOverview;
+
+    let g = GodotAdmissionOverview {
+        available: true,
+        scope: "v1".into(),
+        active_count: 1,
+        active_gpu_count: 1,
+        queued_count: 2,
+        queued_gpu_count: 2,
+        ..Default::default()
+    };
+    let mut state = RouterOverview::default();
+    // 1) Godot-only mode while Unity is offline.
+    apply_router_poll(
+        &mut state,
+        RouterOverview {
+            available: true,
+            instance_id: "godot:v1".into(),
+            observed_at: Some(Utc::now()),
+            state: "running".into(),
+            running_count: 1,
+            queued_count: 2,
+            godot_admission: Some(g.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(state.available && state.running_count == 1 && state.queued_count == 2);
+
+    // 2) Transient mutex contention keeps last-good Godot-only state (stale) without dropping it.
+    apply_router_poll(
+        &mut state,
+        RouterOverview {
+            available: false,
+            state: "unavailable".into(),
+            godot_contended: true,
+            ..Default::default()
+        },
+    );
+    assert!(state.stale && state.godot_admission.is_some() && state.running_count == 1);
+
+    // 3) Clean Godot exit (godot_contended == false) clears zombie state cleanly to unavailable.
+    apply_router_poll(
+        &mut state,
+        RouterOverview {
+            available: false,
+            state: "unavailable".into(),
+            godot_contended: false,
+            ..Default::default()
+        },
+    );
+    assert!(!state.available && !state.stale && state.godot_admission.is_none());
+    assert_eq!((state.running_count, state.queued_count), (0, 0));
+
+    // 4) Unity online + Godot active: contended poll preserves Godot counts; clean Godot exit does not resurrect on partial Unity poll.
+    apply_router_poll(
+        &mut state,
+        RouterOverview {
+            available: true,
+            instance_id: "v6:1".into(),
+            observed_at: Some(Utc::now()),
+            state: "running".into(),
+            running_count: 2,
+            queued_count: 3,
+            godot_admission: Some(g),
+            ..Default::default()
+        },
+    );
+    apply_router_poll(
+        &mut state,
+        RouterOverview {
+            available: true,
+            instance_id: "v6:1".into(),
+            observed_at: Some(Utc::now()),
+            state: "idle".into(),
+            running_count: 0,
+            queued_count: 0,
+            godot_contended: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!((state.running_count, state.queued_count), (1, 2));
+    assert_eq!(state.state, "running");
+
+    apply_router_poll(
+        &mut state,
+        RouterOverview {
+            available: true,
+            stale: true,
+            instance_id: "v6:1".into(),
+            queued_count: 0,
+            godot_contended: false,
+            ..Default::default()
+        },
+    );
+    assert!(state.godot_admission.is_none());
+    assert_eq!((state.running_count, state.queued_count), (0, 0));
+}
+
+#[test]
 fn observed_capacity_updates_only_with_usage_and_resets_with_window() {
     let mut sample = WindowSample::default();
     sample.record("a".into(), 25., 0);

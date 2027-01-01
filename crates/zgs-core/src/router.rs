@@ -9,12 +9,397 @@ use serde_json::Value;
 pub const ROUTER_BASE_URL: &str = "http://127.0.0.1:18761";
 pub const VERIFY_V6_BASE_URL: &str = "http://127.0.0.1:18762";
 
-/// Direct Core (`18761`) + v6 Verify Pool (`18762`) dual-source Router client.
+/// Direct Core (`18761`) + v6 Verify Pool (`18762`) + optional local Godot admission SHM client.
 #[derive(Clone)]
 pub struct RouterClient {
     http: Client,
     base_url: String,
     verify_base_url: Option<String>,
+    include_local_godot: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GodotLeaseEntry {
+    pub lease_id: String,
+    pub pid: u32,
+    pub gpu: bool,
+    pub exclusive: bool,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub fair_level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_unix: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GodotAdmissionOverview {
+    pub available: bool,
+    pub scope: String,
+    pub active_count: usize,
+    pub active_gpu_count: usize,
+    pub active_exclusive_count: usize,
+    pub active_cpu_count: usize,
+    pub queued_count: usize,
+    pub queued_gpu_count: usize,
+    pub queued_exclusive_count: usize,
+    pub legacy_waiter_count: usize,
+    #[serde(default)]
+    pub active: Vec<GodotLeaseEntry>,
+    #[serde(default)]
+    pub queued: Vec<GodotLeaseEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GodotReadOutcome {
+    Snapshot(GodotAdmissionOverview),
+    Absent,
+    Contended,
+}
+
+pub const GODOT_ADMISSION_STATE_BYTES: usize = 65536;
+const GODOT_SCOPE_MAX_LEN: usize = 48;
+const WIN_FILETIME_UNIX_DIFF_SECS: f64 = 11_644_473_600.0;
+
+fn parse_godot_fair_level(v: Option<&Value>) -> u8 {
+    match v {
+        Some(Value::Bool(true)) => 1,
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                u.min(255) as u8
+            } else if let Some(f) = n.as_f64()
+                && f.is_finite()
+                && f >= 0.0
+                && f.fract() == 0.0
+            {
+                (f.min(255.0)) as u8
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn godot_entry_since_unix(obj: &serde_json::Map<String, Value>) -> Option<f64> {
+    if let Some(ts) = obj.get("ts").and_then(Value::as_f64)
+        && ts.is_finite()
+        && (1_500_000_000.0..=4_102_444_800.0).contains(&ts)
+    {
+        return Some(ts);
+    }
+    let ct = obj.get("ct").and_then(Value::as_u64)?;
+    if ct == 0 {
+        return None;
+    }
+    let secs = (ct as f64 / 10_000_000.0) - WIN_FILETIME_UNIX_DIFF_SECS;
+    (1_500_000_000.0..=4_102_444_800.0).contains(&secs).then_some(secs)
+}
+
+fn parse_godot_lease_entry<F>(
+    lease_id: &str,
+    val: &Value,
+    include_seq: bool,
+    is_alive: &mut F,
+) -> Option<GodotLeaseEntry>
+where
+    F: FnMut(u32, u64) -> bool,
+{
+    let obj = val.as_object()?;
+    let pid = obj.get("pid").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+    let ct = obj.get("ct").and_then(Value::as_u64).unwrap_or(0);
+    if pid == 0 || !is_alive(pid, ct) {
+        return None;
+    }
+    let gpu = obj.get("gpu").and_then(Value::as_bool).unwrap_or(false);
+    let exclusive = obj.get("ex").and_then(Value::as_bool).unwrap_or(false) && gpu;
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| if gpu { "play".into() } else { "test".into() });
+    let project = obj
+        .get("proj")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Some(GodotLeaseEntry {
+        lease_id: lease_id.to_string(),
+        pid,
+        gpu,
+        exclusive,
+        mode,
+        project,
+        seq: include_seq.then(|| obj.get("seq").and_then(Value::as_u64)).flatten(),
+        fair_level: parse_godot_fair_level(obj.get("fair")),
+        since_unix: godot_entry_since_unix(obj),
+    })
+}
+
+/// Pure parser for the 4-byte big-endian length-prefixed JSON payload in
+/// `Local\ZeroGodotReviewState_<scope>`. Filters out dead processes via `is_alive(pid, ct)`.
+pub fn parse_godot_admission_bytes<F>(
+    raw: &[u8],
+    scope: &str,
+    mut is_alive: F,
+) -> Option<GodotAdmissionOverview>
+where
+    F: FnMut(u32, u64) -> bool,
+{
+    if raw.len() < 4 {
+        return None;
+    }
+    let payload_len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if payload_len == 0 || payload_len > raw.len().saturating_sub(4) || payload_len > GODOT_ADMISSION_STATE_BYTES - 4 {
+        return None;
+    }
+    let parsed: Value = serde_json::from_slice(&raw[4..4 + payload_len]).ok()?;
+    let root = parsed.as_object()?;
+    let mut active: Vec<GodotLeaseEntry> = root
+        .get("active")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, val)| parse_godot_lease_entry(id, val, false, &mut is_alive))
+        .collect();
+    active.sort_by(|a, b| {
+        b.exclusive
+            .cmp(&a.exclusive)
+            .then_with(|| b.gpu.cmp(&a.gpu))
+            .then_with(|| {
+                a.since_unix
+                    .unwrap_or(f64::MAX)
+                    .total_cmp(&b.since_unix.unwrap_or(f64::MAX))
+            })
+            .then_with(|| a.pid.cmp(&b.pid))
+            .then_with(|| a.lease_id.cmp(&b.lease_id))
+    });
+
+    let mut queued: Vec<GodotLeaseEntry> = root
+        .get("waiters")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, val)| parse_godot_lease_entry(id, val, true, &mut is_alive))
+        .collect();
+    queued.sort_by(|a, b| {
+        a.seq
+            .unwrap_or(u64::MAX)
+            .cmp(&b.seq.unwrap_or(u64::MAX))
+            .then_with(|| a.lease_id.cmp(&b.lease_id))
+    });
+
+    let active_gpu_count = active.iter().filter(|e| e.gpu).count();
+    let active_exclusive_count = active.iter().filter(|e| e.exclusive).count();
+    let active_cpu_count = active.len().saturating_sub(active_gpu_count);
+    let queued_gpu_count = queued.iter().filter(|e| e.gpu).count();
+    let queued_exclusive_count = queued.iter().filter(|e| e.exclusive).count();
+    let legacy_waiter_count = queued.iter().filter(|e| e.gpu && e.fair_level == 0).count();
+
+    Some(GodotAdmissionOverview {
+        available: true,
+        scope: scope.to_string(),
+        active_count: active.len(),
+        active_gpu_count,
+        active_exclusive_count,
+        active_cpu_count,
+        queued_count: queued.len(),
+        queued_gpu_count,
+        queued_exclusive_count,
+        legacy_waiter_count,
+        active,
+        queued,
+    })
+}
+
+pub fn sanitize_godot_scope(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > GODOT_SCOPE_MAX_LEN
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .then(|| trimmed.to_string())
+}
+
+pub fn resolved_godot_admission_scope() -> Option<String> {
+    match std::env::var("ZGS_GODOT_ADMISSION_SCOPE") {
+        Ok(raw) => sanitize_godot_scope(&raw),
+        Err(_) => Some("v1".into()),
+    }
+}
+
+#[cfg(windows)]
+struct WinHandleGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for WinHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct MapViewGuard(windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS);
+
+#[cfg(windows)]
+impl Drop for MapViewGuard {
+    fn drop(&mut self) {
+        if !self.0.Value.is_null() {
+            unsafe {
+                let _ = windows::Win32::System::Memory::UnmapViewOfFile(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_win_process_alive(pid: u32, expected_ct: u64) -> bool {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, FILETIME, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(raw_handle) => {
+                let handle = WinHandleGuard(raw_handle);
+                let mut exit_code = 0u32;
+                let ok_exit = GetExitCodeProcess(handle.0, &mut exit_code).is_ok();
+                if !ok_exit || exit_code != STILL_ACTIVE.0 as u32 {
+                    return false;
+                }
+                if expected_ct == 0 {
+                    return true;
+                }
+                let mut created = FILETIME::default();
+                let mut exited = FILETIME::default();
+                let mut kernel = FILETIME::default();
+                let mut user = FILETIME::default();
+                if GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user).is_err() {
+                    return false;
+                }
+                let actual = ((created.dwHighDateTime as u64) << 32) | (created.dwLowDateTime as u64);
+                actual == expected_ct
+            }
+            Err(err) => err.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+}
+
+/// Strictly read-only snapshot of the local `godot_review` Win32 shared-memory coordinator.
+/// Never creates or modifies the shared mapping, never performs unsynchronized reads, and
+/// distinguishes absent coordinator from transient mutex contention.
+#[cfg(windows)]
+pub fn read_local_godot_admission_outcome(scope: &str) -> GodotReadOutcome {
+    use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile, OpenFileMappingW};
+    use windows::Win32::System::Threading::{
+        OpenMutexW, ReleaseMutex, SYNCHRONIZATION_ACCESS_RIGHTS, WaitForSingleObject,
+    };
+    use windows::core::PCWSTR;
+
+    let Some(safe_scope) = sanitize_godot_scope(scope) else {
+        return GodotReadOutcome::Absent;
+    };
+    let shm_wide: Vec<u16> = format!("Local\\ZeroGodotReviewState_{safe_scope}\0")
+        .encode_utf16()
+        .collect();
+    let mtx_wide: Vec<u16> = format!("Local\\ZeroGodotReviewCoord_{safe_scope}\0")
+        .encode_utf16()
+        .collect();
+
+    let buf = unsafe {
+        let Ok(raw_map) = OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(shm_wide.as_ptr())) else {
+            return GodotReadOutcome::Absent;
+        };
+        let map_handle = WinHandleGuard(raw_map);
+        let raw_view = MapViewOfFile(map_handle.0, FILE_MAP_READ, 0, 0, GODOT_ADMISSION_STATE_BYTES);
+        if raw_view.Value.is_null() {
+            return GodotReadOutcome::Contended;
+        }
+        let view = MapViewGuard(raw_view);
+
+        // Require the coordinator mutex before reading shared memory (no lockless torn reads).
+        let Ok(raw_mtx) =
+            OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, PCWSTR(mtx_wide.as_ptr()))
+        else {
+            return GodotReadOutcome::Contended;
+        };
+        let mtx_handle = WinHandleGuard(raw_mtx);
+        let rc = WaitForSingleObject(mtx_handle.0, 150);
+        if rc != WAIT_OBJECT_0 && rc != WAIT_ABANDONED {
+            return GodotReadOutcome::Contended;
+        }
+
+        // Win32 transfers mutex ownership on both WAIT_OBJECT_0 and WAIT_ABANDONED, so ReleaseMutex
+        // is mandatory to avoid leaking ownership. godot_review's admission.py accepts both and
+        // prunes dead entries via PID+ct on every lock acquisition.
+        let base = view.0.Value as *const u8;
+        let header = std::slice::from_raw_parts(base, 4);
+        let payload_len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let copied = if payload_len > 0 && payload_len <= GODOT_ADMISSION_STATE_BYTES - 4 {
+            Some(std::slice::from_raw_parts(base, 4 + payload_len).to_vec())
+        } else {
+            None
+        };
+        let _ = ReleaseMutex(mtx_handle.0);
+        match copied {
+            Some(bytes) => bytes,
+            None => return GodotReadOutcome::Contended,
+        }
+    };
+
+    match parse_godot_admission_bytes(&buf, &safe_scope, is_win_process_alive) {
+        Some(ov) => GodotReadOutcome::Snapshot(ov),
+        None => GodotReadOutcome::Contended,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_local_godot_admission_outcome(_scope: &str) -> GodotReadOutcome {
+    GodotReadOutcome::Absent
+}
+
+pub fn read_local_godot_admission_scope(scope: &str) -> Option<GodotAdmissionOverview> {
+    match read_local_godot_admission_outcome(scope) {
+        GodotReadOutcome::Snapshot(ov) => Some(ov),
+        GodotReadOutcome::Absent | GodotReadOutcome::Contended => None,
+    }
+}
+
+pub fn read_local_godot_admission_default_outcome() -> GodotReadOutcome {
+    let Some(scope) = resolved_godot_admission_scope() else {
+        return GodotReadOutcome::Absent;
+    };
+    read_local_godot_admission_outcome(&scope)
+}
+
+pub fn read_local_godot_admission() -> Option<GodotAdmissionOverview> {
+    match read_local_godot_admission_default_outcome() {
+        GodotReadOutcome::Snapshot(ov) => Some(ov),
+        GodotReadOutcome::Absent | GodotReadOutcome::Contended => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -397,6 +782,10 @@ pub struct RouterOverview {
     pub verify_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_admission: Option<ComputeAdmissionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub godot_admission: Option<GodotAdmissionOverview>,
+    #[serde(skip)]
+    pub godot_contended: bool,
     pub projects: Vec<Value>,
     pub active_views: Vec<Value>,
     #[serde(default)]
@@ -1379,7 +1768,7 @@ pub fn verify_running_count(v: &Value) -> i64 {
 
 impl Default for RouterClient {
     fn default() -> Self {
-        Self::with_urls(ROUTER_BASE_URL, VERIFY_V6_BASE_URL)
+        Self::with_urls(ROUTER_BASE_URL, VERIFY_V6_BASE_URL).with_local_godot(true)
     }
 }
 
@@ -1400,6 +1789,7 @@ impl RouterClient {
             http: Self::build_http(),
             base_url: base_url.trim_end_matches('/').to_string(),
             verify_base_url: None,
+            include_local_godot: false,
         }
     }
 
@@ -1412,7 +1802,13 @@ impl RouterClient {
             http: Self::build_http(),
             verify_base_url: (!verify.is_empty() && verify != base).then_some(verify),
             base_url: base,
+            include_local_godot: false,
         }
+    }
+
+    pub fn with_local_godot(mut self, enabled: bool) -> Self {
+        self.include_local_godot = enabled;
+        self
     }
 
     async fn read_body_bounded(
@@ -1989,13 +2385,23 @@ impl RouterClient {
     /// transparently to Direct Core (`18761`), and keeps Direct Core unmanaged project polling intact.
     pub async fn poll_overview(&self) -> RouterOverview {
         let now = Utc::now().timestamp_millis() as f64 / 1000.;
-        let (dc_health_res, v6_snap) = tokio::join!(
+        let include_godot = self.include_local_godot;
+        let (dc_health_res, v6_snap, godot_outcome) = tokio::join!(
             self.get_json("health"),
             async {
                 if self.verify_base_url.is_some() {
                     self.read_v6_verify_snapshot().await
                 } else {
                     None
+                }
+            },
+            async move {
+                if include_godot {
+                    tokio::task::spawn_blocking(read_local_godot_admission_default_outcome)
+                        .await
+                        .unwrap_or(GodotReadOutcome::Contended)
+                } else {
+                    GodotReadOutcome::Absent
                 }
             }
         );
@@ -2045,10 +2451,36 @@ impl RouterClient {
             None
         };
 
+        let (godot_admission, godot_contended) = match godot_outcome {
+            GodotReadOutcome::Snapshot(ov) => (Some(ov), false),
+            GodotReadOutcome::Absent => (None, false),
+            GodotReadOutcome::Contended => (None, true),
+        };
+        let godot_running = godot_admission.as_ref().map_or(0, |g| g.active_count as i64);
+        let godot_queued = godot_admission.as_ref().map_or(0, |g| g.queued_count as i64);
+
         let (projects, dc_available) = match projects_res {
             Ok(p) => (p, true),
             Err(e) => {
                 if verify_res.is_none() {
+                    if godot_running > 0 || godot_queued > 0 {
+                        let g_state = if godot_running > 0 { "running" } else { "queued" };
+                        return RouterOverview {
+                            available: true,
+                            stale: false,
+                            instance_id: format!(
+                                "godot:{}",
+                                godot_admission.as_ref().map_or("v1", |g| g.scope.as_str())
+                            ),
+                            observed_at: Some(Utc::now()),
+                            state: g_state.into(),
+                            queued_count: godot_queued,
+                            running_count: godot_running,
+                            godot_admission,
+                            godot_contended: false,
+                            ..Default::default()
+                        };
+                    }
                     return RouterOverview {
                         available: false,
                         instance_id: dc_health_res
@@ -2059,6 +2491,8 @@ impl RouterClient {
                             .unwrap_or("")
                             .to_string(),
                         state: "unavailable".into(),
+                        godot_admission,
+                        godot_contended,
                         error: Some(e),
                         ..Default::default()
                     };
@@ -2232,8 +2666,8 @@ impl RouterClient {
             || primary_alerts > 0
             || compute_attention;
 
-        let total_queued = editor_queued + verify_queued;
-        let total_running = running_count + verify_running;
+        let total_queued = editor_queued + verify_queued + godot_queued;
+        let total_running = running_count + verify_running + godot_running;
         let state = if total_running > 0 {
             "running"
         } else if verify_cleanup_slots > 0 {
@@ -2257,6 +2691,8 @@ impl RouterClient {
             verify_blocked_count: verify_blocked,
             verify_source,
             compute_admission,
+            godot_admission,
+            godot_contended,
             projects,
             active_views,
             direct_queued,
@@ -2802,5 +3238,98 @@ mod tests {
         let ze_proj = filter_verify_history_items(&rows, "project:zeroengine", "all", "all", "all", "");
         let ze_ids: Vec<&str> = ze_proj.iter().filter_map(|r| r["id"].as_str()).collect();
         assert_eq!(ze_ids, vec!["ze-1"]);
+    }
+
+    #[test]
+    fn parse_godot_admission_filters_dead_pids_classifies_fair_and_derives_filetime_clock() {
+        // 2027-01-01T12:00:00Z in Win32 FILETIME (100ns ticks since 1601-01-01)
+        let unix_2027 = 1_798_804_800u64;
+        let ct_2027 = (unix_2027 + 11_644_473_600) * 10_000_000;
+        let payload = serde_json::to_vec(&json!({
+            "active": {
+                "dead_a": {"pid": 9999, "ct": ct_2027, "gpu": true, "ex": true, "mode": "play"},
+                "cpu_1":  {"pid": 100, "ct": ct_2027, "gpu": false, "ex": false, "mode": "test", "proj": "zeroengine-godot", "ts": 1798804810.0},
+                "gpu_ex": {"pid": 200, "ct": ct_2027, "gpu": true, "ex": true, "mode": "play", "proj": "zgs-project-5", "fair": 2, "ts": 1798804805.0}
+            },
+            "waiters": {
+                "dead_w": {"pid": 8888, "ct": ct_2027, "gpu": true, "ex": false, "seq": 1},
+                "fair2_w": {"pid": 302, "ct": ct_2027, "gpu": true, "ex": false, "seq": 20, "fair": 2, "mode": "record", "proj": "zgs-project-5", "ts": 1798804820.0},
+                "legacy_w": {"pid": 301, "ct": ct_2027, "gpu": true, "ex": false, "seq": 10},
+                "fair1_ex": {"pid": 303, "ct": ct_2027, "gpu": true, "ex": true, "seq": 15, "fair": true}
+            },
+            "next_seq": 21
+        }))
+        .unwrap();
+        let mut raw = (payload.len() as u32).to_be_bytes().to_vec();
+        raw.extend_from_slice(&payload);
+
+        let ov = parse_godot_admission_bytes(&raw, "v1", |pid, _| pid < 1000).expect("valid snapshot");
+        assert!(ov.available);
+        assert_eq!(ov.scope, "v1");
+        assert_eq!(ov.active_count, 2);
+        assert_eq!(ov.active_gpu_count, 1);
+        assert_eq!(ov.active_exclusive_count, 1);
+        assert_eq!(ov.active_cpu_count, 1);
+        assert_eq!(ov.queued_count, 3);
+        assert_eq!(ov.queued_gpu_count, 3);
+        assert_eq!(ov.queued_exclusive_count, 1);
+        assert_eq!(ov.legacy_waiter_count, 1);
+
+        // Active sorted: exclusive GPU first, then CPU.
+        assert_eq!(ov.active[0].lease_id, "gpu_ex");
+        assert_eq!(ov.active[0].fair_level, 2);
+        assert_eq!(ov.active[0].project.as_deref(), Some("zgs-project-5"));
+        assert_eq!(ov.active[1].lease_id, "cpu_1");
+
+        // Queued sorted strictly by seq (10 < 15 < 20).
+        assert_eq!(ov.queued.iter().map(|q| q.seq).collect::<Vec<_>>(), vec![Some(10), Some(15), Some(20)]);
+        assert_eq!(ov.queued[0].fair_level, 0);
+        assert!((ov.queued[0].since_unix.unwrap() - unix_2027 as f64).abs() < 1.0);
+        assert_eq!(ov.queued[1].fair_level, 1);
+        assert!(ov.queued[1].exclusive);
+        assert_eq!(ov.queued[2].fair_level, 2);
+        assert_eq!(ov.queued[2].mode, "record");
+
+        // Corrupt / empty / oversized / invalid UTF-8 buffers return None safely.
+        assert!(parse_godot_admission_bytes(&[], "v1", |_, _| true).is_none());
+        assert!(parse_godot_admission_bytes(&[0, 0, 0, 0], "v1", |_, _| true).is_none());
+        assert!(parse_godot_admission_bytes(&[0, 1, 0, 0, b'{', b'}'], "v1", |_, _| true).is_none());
+        let bad_utf8 = [0, 0, 0, 2, 0xFF, 0xFE];
+        assert!(parse_godot_admission_bytes(&bad_utf8, "v1", |_, _| true).is_none());
+        let bad_json = [0, 0, 0, 3, b'{', b'x', b'!'];
+        assert!(parse_godot_admission_bytes(&bad_json, "v1", |_, _| true).is_none());
+
+        // Edge cases: pid==0, pid>u32::MAX, ct==0, out-of-range ts, fair float/bool/overflow, ex without gpu.
+        let edge_payload = serde_json::to_vec(&json!({
+            "active": {
+                "zero_pid": {"pid": 0, "ct": ct_2027, "gpu": true, "ex": true},
+                "huge_pid": {"pid": 5_000_000_000u64, "ct": ct_2027, "gpu": true, "ex": true},
+                "cpu_ex":   {"pid": 42, "ct": 0, "gpu": false, "ex": true, "ts": 999.0, "fair": 2.0}
+            },
+            "waiters": {
+                "f_false": {"pid": 43, "ct": 0, "gpu": true, "ex": false, "seq": 1, "fair": false, "ts": 9e12},
+                "f_float": {"pid": 44, "ct": 0, "gpu": true, "ex": false, "seq": 2, "fair": 2.0},
+                "f_clamp": {"pid": 45, "ct": 0, "gpu": true, "ex": false, "seq": 3, "fair": 300}
+            }
+        }))
+        .unwrap();
+        let mut edge_raw = (edge_payload.len() as u32).to_be_bytes().to_vec();
+        edge_raw.extend_from_slice(&edge_payload);
+        let edge_ov = parse_godot_admission_bytes(&edge_raw, "v1", |_, _| true).expect("edge snapshot");
+        assert_eq!(edge_ov.active_count, 1);
+        assert!(!edge_ov.active[0].exclusive);
+        assert_eq!(edge_ov.active[0].fair_level, 2);
+        assert_eq!(edge_ov.active[0].since_unix, None);
+        assert_eq!(edge_ov.queued.iter().map(|q| q.fair_level).collect::<Vec<_>>(), vec![0, 2, 255]);
+        assert_eq!(edge_ov.queued[0].since_unix, None);
+
+        // Strict scope sanitization rejects path traversal, special chars, and overlong names.
+        assert_eq!(sanitize_godot_scope("v1"), Some("v1".into()));
+        assert_eq!(sanitize_godot_scope("custom_scope-2"), Some("custom_scope-2".into()));
+        assert_eq!(sanitize_godot_scope("off"), None);
+        assert_eq!(sanitize_godot_scope("NONE"), None);
+        assert_eq!(sanitize_godot_scope("../foo"), None);
+        assert_eq!(sanitize_godot_scope("$$$"), None);
+        assert_eq!(sanitize_godot_scope(&"a".repeat(49)), None);
     }
 }

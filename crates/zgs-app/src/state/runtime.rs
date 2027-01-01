@@ -576,11 +576,44 @@ pub(super) fn merge_codex_local_telemetry_into_quota(
 
 pub(super) fn apply_router_poll(current: &mut RouterOverview, mut next: RouterOverview) {
     let same_instance = next.instance_id.is_empty() || current.instance_id == next.instance_id;
+    let was_godot_only = current.instance_id.starts_with("godot:");
     if !next.available && same_instance && current.observed_at.is_some() {
+        if was_godot_only && !next.godot_contended {
+            // Godot-only session ended cleanly while Unity remains offline: transition cleanly
+            // to unavailable instead of freezing finished Godot tasks forever.
+            *current = next;
+            return;
+        }
         current.available = false;
         current.stale = true;
         current.error = next.error;
+        if !next.godot_contended {
+            if let Some(old_g) = current.godot_admission.take() {
+                current.running_count = (current.running_count - old_g.active_count as i64).max(0);
+                current.queued_count = (current.queued_count - old_g.queued_count as i64).max(0);
+            }
+            if let Some(new_g) = next.godot_admission {
+                current.running_count += new_g.active_count as i64;
+                current.queued_count += new_g.queued_count as i64;
+                current.godot_admission = Some(new_g);
+            }
+        }
         return;
+    }
+    if next.godot_contended
+        && next.godot_admission.is_none()
+        && let Some(g) = current.godot_admission.take()
+    {
+        next.running_count += g.active_count as i64;
+        next.queued_count += g.queued_count as i64;
+        if !next.stale && next.state == "idle" {
+            if g.active_count > 0 {
+                next.state = "running".into();
+            } else if g.queued_count > 0 {
+                next.state = "queued".into();
+            }
+        }
+        next.godot_admission = Some(g);
     }
     if next.stale && same_instance {
         next.observed_at = current.observed_at;
@@ -926,7 +959,7 @@ pub fn spawn_background_runtime(
                     continue;
                 }
                 let mut hist_changed = false;
-                if ov.available && !ov.stale {
+                if ov.available && !ov.stale && !ov.instance_id.starts_with("godot:") {
                     if let Some(job) = days_task.take_if(|j| j.is_finished()) {
                         if let Ok((instance, days)) = job.await {
                             if instance == ov.instance_id {
