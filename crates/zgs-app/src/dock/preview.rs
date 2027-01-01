@@ -2366,6 +2366,7 @@ impl PreviewCard {
             };
             for a in &g.active {
                 let lane = lane_tag(a.gpu, a.exclusive);
+                let host_prefix = a.host.as_deref().map(|h| format!("[{h}] ")).unwrap_or_default();
                 let dur = a
                     .since_unix
                     .map(|t| fmt_elapsed_short((now - t).max(0.0)))
@@ -2374,11 +2375,11 @@ impl PreviewCard {
                     Some(p) if !p.eq_ignore_ascii_case(&a.mode) => format!("{p} · {}", a.mode),
                     _ => a.mode.clone(),
                 };
-                let left = format!("[{lane}] {name}");
+                let left = format!("{host_prefix}[{lane}] {name}");
                 let detail = if zh {
-                    format!("Godot 运行 {dur} · [{lane}] {name} · PID {}", a.pid)
+                    format!("Godot 运行 {dur} · {host_prefix}[{lane}] {name} · PID {}", a.pid)
                 } else {
-                    format!("Godot running {dur} · [{lane}] {name} · PID {}", a.pid)
+                    format!("Godot running {dur} · {host_prefix}[{lane}] {name} · PID {}", a.pid)
                 };
                 row(left, dur, if a.exclusive { BLUE } else { MINT }, false, Some(detail));
             }

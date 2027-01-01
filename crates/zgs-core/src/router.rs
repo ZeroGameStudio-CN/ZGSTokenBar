@@ -29,6 +29,8 @@ pub struct GodotLeaseEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
     #[serde(default)]
     pub fair_level: u8,
@@ -131,6 +133,12 @@ where
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    let host = obj
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     Some(GodotLeaseEntry {
         lease_id: lease_id.to_string(),
         pid,
@@ -138,10 +146,26 @@ where
         exclusive,
         mode,
         project,
+        host,
         seq: include_seq.then(|| obj.get("seq").and_then(Value::as_u64)).flatten(),
         fair_level: parse_godot_fair_level(obj.get("fair")),
         since_unix: godot_entry_since_unix(obj),
     })
+}
+
+fn sort_godot_active(active: &mut [GodotLeaseEntry]) {
+    active.sort_by(|a, b| {
+        b.exclusive
+            .cmp(&a.exclusive)
+            .then_with(|| b.gpu.cmp(&a.gpu))
+            .then_with(|| {
+                a.since_unix
+                    .unwrap_or(f64::MAX)
+                    .total_cmp(&b.since_unix.unwrap_or(f64::MAX))
+            })
+            .then_with(|| a.pid.cmp(&b.pid))
+            .then_with(|| a.lease_id.cmp(&b.lease_id))
+    });
 }
 
 /// Pure parser for the 4-byte big-endian length-prefixed JSON payload in
@@ -170,18 +194,7 @@ where
         .flatten()
         .filter_map(|(id, val)| parse_godot_lease_entry(id, val, false, &mut is_alive))
         .collect();
-    active.sort_by(|a, b| {
-        b.exclusive
-            .cmp(&a.exclusive)
-            .then_with(|| b.gpu.cmp(&a.gpu))
-            .then_with(|| {
-                a.since_unix
-                    .unwrap_or(f64::MAX)
-                    .total_cmp(&b.since_unix.unwrap_or(f64::MAX))
-            })
-            .then_with(|| a.pid.cmp(&b.pid))
-            .then_with(|| a.lease_id.cmp(&b.lease_id))
-    });
+    sort_godot_active(&mut active);
 
     let mut queued: Vec<GodotLeaseEntry> = root
         .get("waiters")
@@ -307,11 +320,8 @@ fn is_win_process_alive(pid: u32, expected_ct: u64) -> bool {
     }
 }
 
-/// Strictly read-only snapshot of the local `godot_review` Win32 shared-memory coordinator.
-/// Never creates or modifies the shared mapping, never performs unsynchronized reads, and
-/// distinguishes absent coordinator from transient mutex contention.
 #[cfg(windows)]
-pub fn read_local_godot_admission_outcome(scope: &str) -> GodotReadOutcome {
+fn read_godot_shm_raw(shm_suffix: &str, display_scope: &str) -> GodotReadOutcome {
     use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
     use windows::Win32::System::Memory::{FILE_MAP_READ, MapViewOfFile, OpenFileMappingW};
     use windows::Win32::System::Threading::{
@@ -319,13 +329,10 @@ pub fn read_local_godot_admission_outcome(scope: &str) -> GodotReadOutcome {
     };
     use windows::core::PCWSTR;
 
-    let Some(safe_scope) = sanitize_godot_scope(scope) else {
-        return GodotReadOutcome::Absent;
-    };
-    let shm_wide: Vec<u16> = format!("Local\\ZeroGodotReviewState_{safe_scope}\0")
+    let shm_wide: Vec<u16> = format!("Local\\ZeroGodotReviewState_{shm_suffix}\0")
         .encode_utf16()
         .collect();
-    let mtx_wide: Vec<u16> = format!("Local\\ZeroGodotReviewCoord_{safe_scope}\0")
+    let mtx_wide: Vec<u16> = format!("Local\\ZeroGodotReviewCoord_{shm_suffix}\0")
         .encode_utf16()
         .collect();
 
@@ -370,10 +377,26 @@ pub fn read_local_godot_admission_outcome(scope: &str) -> GodotReadOutcome {
         }
     };
 
-    match parse_godot_admission_bytes(&buf, &safe_scope, is_win_process_alive) {
+    match parse_godot_admission_bytes(&buf, display_scope, is_win_process_alive) {
         Some(ov) => GodotReadOutcome::Snapshot(ov),
         None => GodotReadOutcome::Contended,
     }
+}
+
+/// Strictly read-only snapshot of the local `godot_review` Win32 shared-memory coordinator.
+/// Never creates or modifies the shared mapping, never performs unsynchronized reads, and
+/// distinguishes absent coordinator from transient mutex contention.
+#[cfg(windows)]
+pub fn read_local_godot_admission_outcome(scope: &str) -> GodotReadOutcome {
+    let Some(safe_scope) = sanitize_godot_scope(scope) else {
+        return GodotReadOutcome::Absent;
+    };
+    read_godot_shm_raw(&safe_scope, &safe_scope)
+}
+
+#[cfg(not(windows))]
+fn read_godot_shm_raw(_shm_suffix: &str, _display_scope: &str) -> GodotReadOutcome {
+    GodotReadOutcome::Absent
 }
 
 #[cfg(not(windows))]
@@ -381,8 +404,52 @@ pub fn read_local_godot_admission_outcome(_scope: &str) -> GodotReadOutcome {
     GodotReadOutcome::Absent
 }
 
+pub fn merge_godot_admission_remote(
+    primary: GodotReadOutcome,
+    remote: GodotReadOutcome,
+    scope: &str,
+) -> GodotReadOutcome {
+    match (primary, remote) {
+        (GodotReadOutcome::Snapshot(mut main_ov), GodotReadOutcome::Snapshot(rem_ov)) => {
+            for mut e in rem_ov.active {
+                if e.host.is_none() {
+                    e.host = Some("M5".into());
+                }
+                main_ov.active.push(e);
+            }
+            sort_godot_active(&mut main_ov.active);
+            main_ov.active_count = main_ov.active.len();
+            main_ov.active_gpu_count = main_ov.active.iter().filter(|e| e.gpu).count();
+            main_ov.active_exclusive_count = main_ov.active.iter().filter(|e| e.exclusive).count();
+            main_ov.active_cpu_count = main_ov.active_count.saturating_sub(main_ov.active_gpu_count);
+            GodotReadOutcome::Snapshot(main_ov)
+        }
+        (GodotReadOutcome::Snapshot(main_ov), _) => GodotReadOutcome::Snapshot(main_ov),
+        (GodotReadOutcome::Absent, GodotReadOutcome::Snapshot(mut rem_ov)) => {
+            rem_ov.scope = scope.to_string();
+            for e in &mut rem_ov.active {
+                if e.host.is_none() {
+                    e.host = Some("M5".into());
+                }
+            }
+            GodotReadOutcome::Snapshot(rem_ov)
+        }
+        (GodotReadOutcome::Contended, _) | (_, GodotReadOutcome::Contended) => GodotReadOutcome::Contended,
+        (GodotReadOutcome::Absent, GodotReadOutcome::Absent) => GodotReadOutcome::Absent,
+    }
+}
+
+fn read_combined_godot_outcome(scope: &str) -> GodotReadOutcome {
+    let Some(safe_scope) = sanitize_godot_scope(scope) else {
+        return GodotReadOutcome::Absent;
+    };
+    let primary = read_godot_shm_raw(&safe_scope, &safe_scope);
+    let remote = read_godot_shm_raw(&format!("{safe_scope}_remote"), &safe_scope);
+    merge_godot_admission_remote(primary, remote, &safe_scope)
+}
+
 pub fn read_local_godot_admission_scope(scope: &str) -> Option<GodotAdmissionOverview> {
-    match read_local_godot_admission_outcome(scope) {
+    match read_combined_godot_outcome(scope) {
         GodotReadOutcome::Snapshot(ov) => Some(ov),
         GodotReadOutcome::Absent | GodotReadOutcome::Contended => None,
     }
@@ -392,7 +459,7 @@ pub fn read_local_godot_admission_default_outcome() -> GodotReadOutcome {
     let Some(scope) = resolved_godot_admission_scope() else {
         return GodotReadOutcome::Absent;
     };
-    read_local_godot_admission_outcome(&scope)
+    read_combined_godot_outcome(&scope)
 }
 
 pub fn read_local_godot_admission() -> Option<GodotAdmissionOverview> {
@@ -3331,5 +3398,27 @@ mod tests {
         assert_eq!(sanitize_godot_scope("../foo"), None);
         assert_eq!(sanitize_godot_scope("$$$"), None);
         assert_eq!(sanitize_godot_scope(&"a".repeat(49)), None);
+
+        // Remote M5 SHM merges cleanly into local overview with host badge.
+        let rem_payload = serde_json::to_vec(&json!({
+            "active": {
+                "m5_job": {"pid": 500, "ct": ct_2027, "gpu": true, "ex": false, "mode": "play", "host": "M5", "proj": "zgs-project-5", "ts": 1798804815.0}
+            },
+            "waiters": {}
+        }))
+        .unwrap();
+        let mut rem_raw = (rem_payload.len() as u32).to_be_bytes().to_vec();
+        rem_raw.extend_from_slice(&rem_payload);
+        let rem_ov = parse_godot_admission_bytes(&rem_raw, "v1_remote", |_, _| true).unwrap();
+        assert_eq!(rem_ov.active[0].host.as_deref(), Some("M5"));
+        let merged = merge_godot_admission_remote(
+            GodotReadOutcome::Snapshot(ov),
+            GodotReadOutcome::Snapshot(rem_ov),
+            "v1",
+        );
+        let GodotReadOutcome::Snapshot(m_ov) = merged else { panic!("expected merged snapshot") };
+        assert_eq!(m_ov.active_count, 3);
+        assert_eq!(m_ov.active_gpu_count, 2);
+        assert!(m_ov.active.iter().any(|e| e.host.as_deref() == Some("M5")));
     }
 }

@@ -731,7 +731,7 @@ test('router panel renders local Godot scheduler active/queued rows, escapes HTM
         legacyWaiterCount: 1,
         active: [
           {leaseId:'a1', pid:4100, gpu:true, exclusive:true, mode:'play', project:'<img src=x onerror=1>', fairLevel:2, sinceUnix:1700000000},
-          {leaseId:'a2', pid:4101, gpu:false, exclusive:false, mode:'test', project:'zeroengine-godot', fairLevel:2, sinceUnix:1700000010},
+          {leaseId:'a2', pid:4101, gpu:false, exclusive:false, mode:'test', host:'M5', project:'zeroengine-godot', fairLevel:2, sinceUnix:1700000010},
         ],
         queued: [
           {leaseId:'q1', pid:4200, gpu:true, exclusive:false, mode:'play', seq:199, fairLevel:0, sinceUnix:1699999900},
@@ -748,6 +748,8 @@ test('router panel renders local Godot scheduler active/queued rows, escapes HTM
   assert.match(html, /Godot 本地调度器 \(2 \/ 2\)/);
   assert.match(html, /旧副本 1/);
   assert.match(html, /GPU 独占/);
+  assert.match(html, /9950/);
+  assert.match(html, />M5</);
   assert.match(html, /&lt;img src=x onerror=1&gt;/);
   assert.doesNotMatch(html, /<img src=x/);
   assert.doesNotMatch(html, /play\s*·\s*play/);

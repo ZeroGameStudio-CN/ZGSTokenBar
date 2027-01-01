@@ -1173,13 +1173,14 @@ fn format_godot_admission_text(ov: &zgs_core::router::GodotAdmissionOverview) ->
         ov.legacy_waiter_count
     )];
     for a in &ov.active {
+        let host = a.host.as_deref().unwrap_or("9950");
         let lane = if a.exclusive { "GPU-EX" } else if a.gpu { "GPU" } else { "CPU" };
         let proj = a.project.as_deref().unwrap_or("-");
         let dur = a
             .since_unix
             .map(|t| format!(" {:.0}s", (now - t).max(0.0)))
             .unwrap_or_default();
-        lines.push(format!("  RUN  [{lane}] {}  proj={proj}  pid={}{dur}", a.mode, a.pid));
+        lines.push(format!("  RUN  [{host}/{lane}] {}  proj={proj}  pid={}{dur}", a.mode, a.pid));
     }
     for q in &ov.queued {
         let lane = if q.exclusive { "GPU-EX" } else if q.gpu { "GPU" } else { "CPU" };

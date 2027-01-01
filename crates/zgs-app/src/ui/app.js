@@ -2297,8 +2297,9 @@
         const gRows = [
           ...gActive.map(it => {
             const tsMs = toEpochMs(it.sinceUnix);
+            const hostChip = `<span class="badge">${esc(it.host || '9950')}</span> `;
             return `<tr>
-              <td><span class="badge gen">${t('运行', 'Run')}</span> <span class="badge ${laneCls(it)}">${esc(laneText(it))}</span></td>
+              <td>${hostChip}<span class="badge gen">${t('运行', 'Run')}</span> <span class="badge ${laneCls(it)}">${esc(laneText(it))}</span></td>
               <td class="trunc">${labelHtml(it, true)}</td>
               <td class="muted tnum">PID ${esc(it.pid)}</td>
               <td><span class="badge">${t('活跃', 'active')}</span></td>

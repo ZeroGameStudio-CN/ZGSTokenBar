@@ -219,6 +219,7 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
                     exclusive: true,
                     mode: "play".into(),
                     project: Some("zgs-project-5".into()),
+                    host: None,
                     seq: None,
                     fair_level: 2,
                     since_unix: Some(now - 35.0),
@@ -230,6 +231,7 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
                     exclusive: false,
                     mode: "test".into(),
                     project: Some("zeroengine-godot".into()),
+                    host: Some("M5".into()),
                     seq: None,
                     fair_level: 2,
                     since_unix: Some(now - 12.0),
@@ -243,6 +245,7 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
                     exclusive: false,
                     mode: "play".into(),
                     project: None,
+                    host: None,
                     seq: Some(199),
                     fair_level: 0,
                     since_unix: Some(now - 120.0),
@@ -254,6 +257,7 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
                     exclusive: false,
                     mode: "record".into(),
                     project: Some("zgs-project-5".into()),
+                    host: None,
                     seq: Some(235),
                     fair_level: 2,
                     since_unix: Some(now - 15.0),
@@ -267,7 +271,7 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
     assert!(zh.contains_text("Godot 调度 (2/2)"));
     assert!(zh.contains_text("旧副本 1"));
     assert!(zh.contains_text("[GPU独占] zgs-project-5 · play"));
-    assert!(zh.contains_text("[CPU] zeroengine-godot · test"));
+    assert!(zh.contains_text("[M5] [CPU] zeroengine-godot · test"));
     assert!(zh.contains_text("#199 [GPU] play [旧版]"));
     assert!(zh.contains_text("#235 [GPU] zgs-project-5"));
     assert!(!zh.contains_text("当前无运行或排队任务"));
