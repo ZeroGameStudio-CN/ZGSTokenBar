@@ -362,8 +362,15 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
         record_runs: 5,
     });
     let today_zh = PreviewCard::router(&with_today, "today", &PreviewState::default(), true);
-    assert!(today_zh.contains_text("Godot (0/0) · 今日 25 条 · 快 5.0x (M5 80%)"));
+    assert!(today_zh.contains_text("Godot (0/0) · 25条 · 快 5.0x (M5 80%)"));
     assert!(today_zh.contains_text("今日占 10m · 验测中位 20s · 通过 23/25"));
+    let mut rec_only = with_today.clone();
+    rec_only.godot_today.as_mut().unwrap().verify_runs = 0;
+    rec_only.godot_today.as_mut().unwrap().verify_median_exec_seconds = None;
+    rec_only.godot_today.as_mut().unwrap().record_runs = 5;
+    let rec_only_zh = PreviewCard::router(&rec_only, "today", &PreviewState::default(), true);
+    assert!(rec_only_zh.contains_text("Godot (0/0) · 今日 25 条 (M5 80%)"));
+    assert!(!rec_only_zh.contains_text("快 "));
     assert_ne!(
         idle_zh.signature(620, 412, 96, "dark"),
         today_zh.signature(620, 412, 96, "dark"),

@@ -1908,26 +1908,36 @@
       const gRuns = Math.max(0, Number(gt?.runs) || 0);
       const gM5Pct = gRuns > 0 ? Math.round(((Number(gt.m5Runs) || 0) / gRuns) * 100) : null;
       const gVerifyRuns = Math.max(0, Number(gt?.verifyRuns) || 0);
-      const gVerifyMed = gVerifyRuns > 0 && Number.isFinite(Number(gt?.verifyMedianExecSeconds))
+      const gRecordRuns = Math.max(0, Number(gt?.recordRuns) || 0);
+      const gVerifyMed = gVerifyRuns > 0 && gt?.verifyMedianExecSeconds != null && Number.isFinite(Number(gt.verifyMedianExecSeconds))
         ? Number(gt.verifyMedianExecSeconds)
-        : (gRuns > 0 ? Number(gt?.medianExecSeconds) : null);
-      const gM5Med = (Number(gt?.m5VerifyRuns) || 0) > 0 && Number.isFinite(Number(gt?.m5VerifyMedianSeconds))
+        : (gRuns > 0 && gt?.medianExecSeconds != null && Number.isFinite(Number(gt.medianExecSeconds)) ? Number(gt.medianExecSeconds) : null);
+      const gCompareMed = gVerifyRuns > 0 ? gVerifyMed : (gRecordRuns === 0 ? gVerifyMed : null);
+      const gM5Med = (Number(gt?.m5VerifyRuns) || 0) > 0 && gt?.m5VerifyMedianSeconds != null && Number.isFinite(Number(gt.m5VerifyMedianSeconds))
         ? Number(gt.m5VerifyMedianSeconds) : null;
-      const gExclRec = (Number(gt?.recordRuns) || 0) > 0 && gVerifyRuns > 0;
+      const gExclRec = gRecordRuns > 0 && gVerifyRuns > 0;
       const fmtSpeed = (uSec, gSec, pfx) => {
-        if (!Number.isFinite(uSec) || !Number.isFinite(gSec) || uSec < 0.1 || gSec < 0.1) return '';
+        if (!Number.isFinite(uSec) || !Number.isFinite(gSec) || uSec < 0.1 || gSec < 0.1) return null;
         const ratio = uSec / gSec;
-        if (!Number.isFinite(ratio)) return '';
-        if (ratio >= 1.15) return `${pfx}${t('快', 'faster')} ${ratio >= 10 ? Math.round(ratio) : ratio.toFixed(1)}x`;
-        if (ratio <= 0.85) { const inv = 1 / ratio; return `Unity ${t('快', 'faster')} ${inv >= 10 ? Math.round(inv) : inv.toFixed(1)}x`; }
-        return t('持平', 'Parity');
+        if (!Number.isFinite(ratio)) return null;
+        if (ratio >= 1.15) {
+          const r = ratio >= 10 ? Math.round(ratio) : ratio.toFixed(1);
+          return { text: zh() ? `${pfx}快 ${r}x` : `${pfx}${r}x faster`, faster: true };
+        }
+        if (ratio <= 0.85) {
+          const inv = 1 / ratio;
+          const r = inv >= 10 ? Math.round(inv) : inv.toFixed(1);
+          return { text: zh() ? `Unity 快 ${r}x` : `Unity ${r}x faster`, faster: false };
+        }
+        return { text: t('持平', 'Parity'), faster: false };
       };
-      const speedMain = uToday.total > 0 && gRuns > 0 ? fmtSpeed(uToday.avg, gVerifyMed, 'Godot ') : '';
-      const speedM5 = uToday.total > 0 && gM5Med != null ? fmtSpeed(uToday.avg, gM5Med, 'M5 ') : '';
-      const speedBadges = [
-        speedMain ? `<span class="badge gen">${esc(speedMain)}</span>` : '',
-        speedM5 && speedM5 !== speedMain ? `<span class="badge gen">${esc(speedM5)}</span>` : '',
-      ].filter(Boolean).join(' ');
+      const speedMain = uToday.total > 0 && gCompareMed != null ? fmtSpeed(uToday.avg, gCompareMed, 'Godot ') : null;
+      const speedM5Raw = uToday.total > 0 && gM5Med != null ? fmtSpeed(uToday.avg, gM5Med, 'M5 ') : null;
+      const speedM5 = speedM5Raw && speedM5Raw.faster && speedM5Raw.text !== speedMain?.text ? speedM5Raw : null;
+      const speedBadges = [speedMain, speedM5]
+        .filter(Boolean)
+        .map(b => `<span class="badge${b.faster ? ' gen' : ''}">${esc(b.text)}</span>`)
+        .join(' ');
       setHtml(occCard, `<div class="card-head">
         <span class="card-title">${t('今日执行概览', 'Today Summary')} · ${esc(todayDate)}${speedBadges ? ` ${speedBadges}` : ''}</span>
         <button class="tiny-btn" data-act="openComputeCenter">${t('历史与详细对比 → 算力中心 ↗', 'Full History → Compute ↗')}</button>

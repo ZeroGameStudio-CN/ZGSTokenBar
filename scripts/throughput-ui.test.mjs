@@ -773,3 +773,48 @@ test('router panel renders local Godot scheduler active/queued rows, escapes HTM
   patchRouter();
   assert.equal(elements.get('r-godot-section').innerHTML, '');
 });
+
+test('router today summary card shows apples-to-apples speed ratio and skips record-only or duplicate Unity-faster badges', () => {
+  const {S, patchRouter, elements} = panelHarness('r-occ-card');
+  S.mountedView = 'router';
+  const today = new Date();
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+  S.parts.router = {
+    todayLocalDate: todayStr,
+    router: {
+      available: true,
+      historyDays: [{date: todayStr, total: 10, dispatchedCount: 10, measuredCount: 10, occupiedSeconds: 1200}],
+      godotToday: {
+        day: todayStr, runs: 12, passed: 12, failed: 0, m5Runs: 10, localRuns: 2,
+        occupiedSeconds: 600, avgExecSeconds: 50, medianExecSeconds: 45, avgWaitSeconds: 0.2,
+        verifyRuns: 10, verifyMedianExecSeconds: 40, m5VerifyRuns: 8, m5VerifyMedianSeconds: 30, recordRuns: 2,
+      },
+    },
+  };
+  patchRouter();
+  const html = elements.get('r-occ-card').innerHTML;
+  assert.match(html, /badge gen">Godot 快 3\.0x</);
+  assert.match(html, /badge gen">M5 快 4\.0x</);
+  assert.match(html, /不含录屏/);
+
+  // Record-only day must NOT emit apples-to-oranges speed ratio against record duration.
+  S.parts.router.router.godotToday = {
+    day: todayStr, runs: 4, passed: 4, failed: 0, m5Runs: 4, localRuns: 0,
+    occupiedSeconds: 480, avgExecSeconds: 120, medianExecSeconds: 120, avgWaitSeconds: 0.1,
+    verifyRuns: 0, verifyMedianExecSeconds: null, m5VerifyRuns: 0, m5VerifyMedianSeconds: null, recordRuns: 4,
+  };
+  patchRouter();
+  const recHtml = elements.get('r-occ-card').innerHTML;
+  assert.doesNotMatch(recHtml, /快 \d|持平|faster|Parity/);
+
+  // Both Godot overall and M5 slower than Unity -> only single neutral Unity-faster badge, no duplicate.
+  S.parts.router.router.godotToday = {
+    day: todayStr, runs: 6, passed: 6, failed: 0, m5Runs: 4, localRuns: 2,
+    occupiedSeconds: 1080, avgExecSeconds: 180, medianExecSeconds: 180, avgWaitSeconds: 0.1,
+    verifyRuns: 6, verifyMedianExecSeconds: 180, m5VerifyRuns: 4, m5VerifyMedianSeconds: 160, recordRuns: 0,
+  };
+  patchRouter();
+  const slowHtml = elements.get('r-occ-card').innerHTML;
+  assert.match(slowHtml, /<span class="badge">Unity 快 1\.5x<\/span>/);
+  assert.equal((slowHtml.match(/Unity 快/g) || []).length, 1);
+});

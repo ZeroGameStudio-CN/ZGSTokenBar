@@ -541,7 +541,7 @@ pub fn parse_godot_today_jsonl_window(
         if is_m5 {
             m5_runs += 1;
         }
-        if mode.eq_ignore_ascii_case("record") {
+        if mode.trim().eq_ignore_ascii_case("record") {
             record_runs += 1;
         } else {
             verify_execs.push(exec);

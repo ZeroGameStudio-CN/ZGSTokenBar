@@ -2383,13 +2383,23 @@ impl PreviewCard {
                 .avg_occupied_seconds
                 .filter(|&v| v.is_finite() && v >= 0.1);
             let g_verify_med = godot_today.and_then(|gt| {
-                if gt.verify_runs > 0 { gt.verify_median_exec_seconds } else { Some(gt.median_exec_seconds) }
+                if gt.verify_runs > 0 {
+                    gt.verify_median_exec_seconds
+                } else if gt.record_runs == 0 {
+                    Some(gt.median_exec_seconds)
+                } else {
+                    None
+                }
             });
             let speed_tag = match (unity_today_avg, g_verify_med.filter(|&v| v.is_finite() && v >= 0.1)) {
-                (Some(u), Some(gd)) if u / gd >= 1.15 => {
+                (Some(u), Some(gd)) => {
                     let ratio = u / gd;
-                    let fmt_r = if ratio >= 10.0 { format!("{:.0}x", ratio) } else { format!("{:.1}x", ratio) };
-                    Some(if zh { format!("快 {fmt_r}") } else { format!("{fmt_r} faster") })
+                    if ratio.is_finite() && ratio >= 1.15 {
+                        let fmt_r = if ratio >= 10.0 { format!("{:.0}x", ratio) } else { format!("{:.1}x", ratio) };
+                        Some(if zh { format!("快 {fmt_r}") } else { format!("{fmt_r} faster") })
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             };
@@ -2397,9 +2407,9 @@ impl PreviewCard {
                 let m5_pct = ((gt.m5_runs as f64 / gt.runs as f64) * 100.0).round() as i64;
                 if let Some(tag) = speed_tag.as_deref() {
                     if zh {
-                        format!("Godot ({}/{}) · 今日 {} 条 · {tag} (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
+                        format!("Godot ({}/{}) · {}条 · {tag} (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
                     } else {
-                        format!("Godot ({}/{}) · {} today · {tag} (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
+                        format!("Godot ({}/{}) · {} · {tag} (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
                     }
                 } else if zh {
                     format!("Godot ({}/{}) · 今日 {} 条 (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
