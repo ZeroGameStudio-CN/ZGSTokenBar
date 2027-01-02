@@ -2378,7 +2378,8 @@ impl PreviewCard {
         }
         if let Some(g) = r.godot_admission.as_ref() {
             let has_godot_work = g.active_count > 0 || g.queued_count > 0;
-            let title = if let Some(gt) = r.godot_today.as_ref().filter(|d| d.runs > 0) {
+            let godot_today = r.godot_today.as_ref().filter(|d| d.runs > 0 && d.day == date);
+            let title = if let Some(gt) = godot_today {
                 let m5_pct = ((gt.m5_runs as f64 / gt.runs as f64) * 100.0).round() as i64;
                 if zh {
                     format!("Godot ({}/{}) · 今日 {} 条 (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
@@ -2413,7 +2414,7 @@ impl PreviewCard {
                 None,
             );
             if !has_godot_work {
-                let (left, right, detail) = if let Some(gt) = r.godot_today.as_ref().filter(|d| d.runs > 0) {
+                let (left, right, detail) = if let Some(gt) = godot_today {
                     let occ = fmt_slot_duration(gt.occupied_seconds);
                     let med = fmt_slot_duration(gt.median_exec_seconds);
                     let left = if zh {

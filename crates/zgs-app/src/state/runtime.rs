@@ -576,6 +576,7 @@ pub(super) fn apply_router_poll(current: &mut RouterOverview, mut next: RouterOv
         current.available = false;
         current.stale = true;
         current.error = next.error;
+        current.godot_today = next.godot_today;
         if !next.godot_contended {
             if let Some(old_g) = current.godot_admission.take() {
                 current.running_count = (current.running_count - old_g.active_count as i64).max(0);
@@ -616,9 +617,6 @@ pub(super) fn apply_router_poll(current: &mut RouterOverview, mut next: RouterOv
             next.running_count += next.verify_overview.as_ref().map_or(0, zgs_core::router::verify_running_count);
         }
         next.history_days = std::mem::take(&mut current.history_days);
-        if next.godot_today.is_none() {
-            next.godot_today = current.godot_today.take();
-        }
     }
     // Always publish a successful poll, including after a cached or partial response.
     *current = next;
@@ -875,7 +873,9 @@ pub fn spawn_background_runtime(
                 {
                     continue;
                 }
-                if last_godot_today_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                let today_local = Local::now().format("%Y-%m-%d").to_string();
+                let godot_day_stale = cached_godot_today.as_ref().is_some_and(|d| d.day != today_local);
+                if godot_day_stale || last_godot_today_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
                     cached_godot_today = tokio::task::spawn_blocking(zgs_core::router::read_godot_today_summary)
                         .await
                         .ok()

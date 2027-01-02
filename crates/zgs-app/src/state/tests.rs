@@ -179,6 +179,58 @@ fn router_godot_only_exit_clears_state_and_contended_preserves_counts() {
     );
     assert!(state.godot_admission.is_none());
     assert_eq!((state.running_count, state.queued_count), (0, 0));
+
+    // 5) godot_today updates while Unity is offline (!available) and does NOT resurrect stale yesterday totals on partial Unity poll.
+    let make_today = |day: &str, runs: i64| zgs_core::router::GodotDailySummary {
+        day: day.into(),
+        runs,
+        passed: runs,
+        failed: 0,
+        m5_runs: runs,
+        local_runs: 0,
+        occupied_seconds: 60.0,
+        avg_exec_seconds: 10.0,
+        median_exec_seconds: 10.0,
+        avg_wait_seconds: 0.0,
+    };
+    apply_router_poll(
+        &mut state,
+        RouterOverview {
+            available: true,
+            instance_id: "v6:1".into(),
+            observed_at: Some(Utc::now()),
+            state: "idle".into(),
+            godot_today: Some(make_today("2027-01-01", 10)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(state.godot_today.as_ref().map(|d| d.runs), Some(10));
+
+    // Unity drops offline (!available): godot_today must still update from local JSONL!
+    apply_router_poll(
+        &mut state,
+        RouterOverview {
+            available: false,
+            instance_id: "v6:1".into(),
+            state: "unavailable".into(),
+            godot_today: Some(make_today("2027-01-02", 14)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(state.godot_today.as_ref().map(|d| (d.day.as_str(), d.runs)), Some(("2027-01-02", 14)));
+
+    // Across midnight with partial Unity outage (stale + godot_today: None): yesterday's summary must NOT resurrect!
+    apply_router_poll(
+        &mut state,
+        RouterOverview {
+            available: true,
+            stale: true,
+            instance_id: "v6:1".into(),
+            godot_today: None,
+            ..Default::default()
+        },
+    );
+    assert!(state.godot_today.is_none());
 }
 
 #[test]
@@ -885,6 +937,18 @@ fn mail_sync_commit_and_url_validation_and_ipc_guards() {
     assert!(
         !paths.settings_path().exists(),
         "invalid URL must not invoke save_settings_bg"
+    );
+
+    // 1b) openComputeCenter returns the pinned Zero OS Compute Center URL ignoring untrusted payload fields.
+    let cmd = handle_webview_message(
+        &state,
+        0,
+        rt.handle(),
+        r#"{"action":"openComputeCenter","url":"https://evil.example/"}"#,
+    );
+    assert!(
+        matches!(cmd, Some(UiCommand::OpenUrl(ref u)) if u == "https://ops.zerogamestudio.com/#/compute-dashboard"),
+        "expected pinned Compute Center URL, got {cmd:?}"
     );
 
     // 2) commit_mail_sync_subscriptions commits cleanly under SETTINGS_WRITER, bumps app_settings_rev,

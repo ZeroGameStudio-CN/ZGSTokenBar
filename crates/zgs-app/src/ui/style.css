@@ -594,22 +594,10 @@ body.light .sess-row:hover { background: rgba(15,23,42,0.03); }
 .strat-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; }
 .q-win { display: flex; flex-direction: column; gap: 2px; }
 .win-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10px; }
-.slot-card { background: var(--tile); padding: 7px 9px; cursor: pointer; transition: border-color .12s; }
-.slot-card:hover { border-color: var(--border-hi); }
-.slot-active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.slot-card { background: var(--tile); padding: 7px 9px; }
 .slot-alert { border-color: var(--danger-border); }
 .occ-kpi-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; font-size: 11px; font-variant-numeric: tabular-nums; }
 .occ-kpi { display: inline-flex; align-items: baseline; gap: 4px; }
-.occ-kpi-hero { font-size: 15px; font-weight: 700; color: var(--accent); }
-.occ-days-strip { display: flex; flex-wrap: wrap; gap: 5px; padding-top: 2px; }
-.occ-day-chip {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 2px 7px; border-radius: 6px;
-  background: var(--tile); border: 1px solid var(--border);
-  font-size: 10px; color: var(--secondary); font-variant-numeric: tabular-nums;
-}
-.occ-day-chip.today { border-color: var(--accent-border); color: var(--hero); }
-.occ-day-chip b { color: var(--hero); font-weight: 600; }
 
 /* Settings */
 .setting-row {

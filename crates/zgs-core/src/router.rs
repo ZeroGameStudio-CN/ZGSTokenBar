@@ -478,9 +478,22 @@ pub struct GodotDailySummary {
 }
 
 const GODOT_HISTORY_MAX_READ_BYTES: u64 = 5 * 1024 * 1024;
+const GODOT_HISTORY_MAX_DURATION_SECS: f64 = 86_400.0 * 7.0;
 
-pub fn parse_godot_today_jsonl(content: &str, day_start_unix: f64, day: &str) -> Option<GodotDailySummary> {
-    let day_end_unix = day_start_unix + 86_400.0;
+fn round_two_decimals(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let r = (v * 100.0).round() / 100.0;
+    if r.is_finite() { r } else { 0.0 }
+}
+
+pub fn parse_godot_today_jsonl_window(
+    content: &str,
+    day_start_unix: f64,
+    day_end_unix: f64,
+    day: &str,
+) -> Option<GodotDailySummary> {
     let mut execs: Vec<f64> = Vec::new();
     let mut waits: Vec<f64> = Vec::new();
     let mut passed = 0i64;
@@ -498,19 +511,19 @@ pub fn parse_godot_today_jsonl(content: &str, day_start_unix: f64, day: &str) ->
         let exec = v
             .get("exec_seconds")
             .and_then(Value::as_f64)
-            .filter(|f| f.is_finite() && *f >= 0.0)
+            .filter(|f| f.is_finite() && *f >= 0.0 && *f <= GODOT_HISTORY_MAX_DURATION_SECS)
             .unwrap_or(0.0);
         let wait = v
             .get("wait_seconds")
             .and_then(Value::as_f64)
-            .filter(|f| f.is_finite() && *f >= 0.0)
+            .filter(|f| f.is_finite() && *f >= 0.0 && *f <= GODOT_HISTORY_MAX_DURATION_SECS)
             .unwrap_or(0.0);
         execs.push(exec);
         waits.push(wait);
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
             passed += 1;
         }
-        if v.get("host").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case("m5")) {
+        if v.get("host").and_then(Value::as_str).is_some_and(|h| format_host_label(h) == "M5") {
             m5_runs += 1;
         }
     }
@@ -534,11 +547,55 @@ pub fn parse_godot_today_jsonl(content: &str, day_start_unix: f64, day: &str) ->
         failed: runs - passed,
         m5_runs,
         local_runs: runs - m5_runs,
-        occupied_seconds: (occupied * 100.0).round() / 100.0,
-        avg_exec_seconds: ((occupied / runs as f64) * 100.0).round() / 100.0,
-        median_exec_seconds: (median * 100.0).round() / 100.0,
-        avg_wait_seconds: ((wait_sum / runs as f64) * 100.0).round() / 100.0,
+        occupied_seconds: round_two_decimals(occupied),
+        avg_exec_seconds: round_two_decimals(occupied / runs as f64),
+        median_exec_seconds: round_two_decimals(median),
+        avg_wait_seconds: round_two_decimals(wait_sum / runs as f64),
     })
+}
+
+pub fn parse_godot_today_jsonl(content: &str, day_start_unix: f64, day: &str) -> Option<GodotDailySummary> {
+    parse_godot_today_jsonl_window(content, day_start_unix, day_start_unix + 86_400.0, day)
+}
+
+pub fn read_godot_today_summary_from_path(
+    path: &std::path::Path,
+    now_local: chrono::DateTime<chrono::Local>,
+) -> Option<GodotDailySummary> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let seeked = meta.len() > GODOT_HISTORY_MAX_READ_BYTES;
+    if seeked {
+        file.seek(SeekFrom::End(-(GODOT_HISTORY_MAX_READ_BYTES as i64))).ok()?;
+    }
+    let mut buf = Vec::new();
+    file.take(GODOT_HISTORY_MAX_READ_BYTES).read_to_end(&mut buf).ok()?;
+    let slice = if seeked {
+        let nl = buf.iter().position(|&b| b == b'\n')?;
+        &buf[nl + 1..]
+    } else {
+        &buf[..]
+    };
+    let content = String::from_utf8_lossy(slice);
+    let day = now_local.format("%Y-%m-%d").to_string();
+    let midnight = now_local.date_naive().and_hms_opt(0, 0, 0)?;
+    let day_start = midnight
+        .and_local_timezone(chrono::Local)
+        .earliest()
+        .map(|dt| dt.timestamp() as f64)?;
+    let day_end = now_local
+        .date_naive()
+        .succ_opt()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .and_then(|dt| dt.and_local_timezone(chrono::Local).earliest())
+        .map(|dt| dt.timestamp() as f64)
+        .filter(|&end| end > day_start)
+        .unwrap_or(day_start + 86_400.0);
+    parse_godot_today_jsonl_window(&content, day_start, day_end, &day)
 }
 
 pub fn read_godot_today_summary() -> Option<GodotDailySummary> {
@@ -559,19 +616,7 @@ pub fn read_godot_today_summary() -> Option<GodotDailySummary> {
             .map(std::path::PathBuf::from)
             .map(|p| p.join("ZeroGodotReview").join("history.jsonl"))
     })?;
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > GODOT_HISTORY_MAX_READ_BYTES {
-        return None;
-    }
-    let content = std::fs::read_to_string(&path).ok()?;
-    let now_local = chrono::Local::now();
-    let day = now_local.format("%Y-%m-%d").to_string();
-    let midnight = now_local.date_naive().and_hms_opt(0, 0, 0)?;
-    let day_start = midnight
-        .and_local_timezone(chrono::Local)
-        .earliest()
-        .map(|dt| dt.timestamp() as f64)?;
-    parse_godot_today_jsonl(&content, day_start, &day)
+    read_godot_today_summary_from_path(&path, chrono::Local::now())
 }
 
 pub fn read_local_godot_admission() -> Option<GodotAdmissionOverview> {
@@ -2443,22 +2488,63 @@ mod tests {
     fn parse_godot_today_jsonl_aggregates_today_m5_share_and_median() {
         let day_start = 1_798_800_000.0;
         let content = [
+            "not-valid-json".to_string(),
             json!({"ts": day_start - 10.0, "host": "M5", "ok": true, "exec_seconds": 5.0, "wait_seconds": 0.0}).to_string(),
-            json!({"ts": day_start + 100.0, "host": "M5", "ok": true, "exec_seconds": 10.0, "wait_seconds": 0.0}).to_string(),
-            json!({"ts": day_start + 200.0, "host": "M5", "ok": true, "exec_seconds": 30.0, "wait_seconds": 1.0}).to_string(),
+            json!({"ts": day_start, "host": "zgs-dev-macos-01", "ok": true, "exec_seconds": 10.0, "wait_seconds": -5.0}).to_string(),
+            json!({"ts": day_start + 200.0, "host": " m5 ", "ok": true, "exec_seconds": 30.0, "wait_seconds": 1.0}).to_string(),
             json!({"ts": day_start + 300.0, "host": "9950", "ok": false, "exec_seconds": 50.0, "wait_seconds": 5.0}).to_string(),
+            json!({"ts": day_start + 400.0, "host": "9950", "ok": true, "exec_seconds": 1e307, "wait_seconds": 2.0}).to_string(),
+            json!({"ts": day_start + 86_400.0, "host": "M5", "ok": true, "exec_seconds": 99.0, "wait_seconds": 0.0}).to_string(),
         ]
         .join("\n");
         let summary = parse_godot_today_jsonl(&content, day_start, "2027-01-02").unwrap();
-        assert_eq!(summary.runs, 3);
-        assert_eq!(summary.passed, 2);
+        // 4 valid today lines: execs = [0.0 (1e307 rejected), 10.0, 30.0, 50.0] -> even median = (10+30)/2 = 20.0
+        assert_eq!(summary.runs, 4);
+        assert_eq!(summary.passed, 3);
         assert_eq!(summary.failed, 1);
         assert_eq!(summary.m5_runs, 2);
-        assert_eq!(summary.local_runs, 1);
+        assert_eq!(summary.local_runs, 2);
         assert!((summary.occupied_seconds - 90.0).abs() < 0.01);
-        assert!((summary.avg_exec_seconds - 30.0).abs() < 0.01);
-        assert!((summary.median_exec_seconds - 30.0).abs() < 0.01);
+        assert!((summary.avg_exec_seconds - 22.5).abs() < 0.01);
+        assert!((summary.median_exec_seconds - 20.0).abs() < 0.01);
         assert!((summary.avg_wait_seconds - 2.0).abs() < 0.01);
+        assert!(parse_godot_today_jsonl("", day_start, "2027-01-02").is_none());
+        assert!(
+            parse_godot_today_jsonl(
+                &json!({"ts": day_start - 1.0, "host": "M5", "ok": true, "exec_seconds": 5.0}).to_string(),
+                day_start,
+                "2027-01-02"
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn read_godot_today_summary_from_path_reads_tail_past_5mb_and_tolerates_invalid_utf8() {
+        use std::io::Write;
+        let tmp = std::env::temp_dir().join(format!("zgs-godot-hist-tail-{}.jsonl", uuid::Uuid::new_v4().simple()));
+        let now = chrono::Local::now();
+        let now_ts = now.timestamp() as f64;
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            // Write >5 MiB of old lines + invalid UTF-8 bytes in historical prefix
+            let old_line = b"{\"ts\":1000,\"host\":\"9950\",\"ok\":true,\"exec_seconds\":1.0}\xFF\n";
+            let repeats = (GODOT_HISTORY_MAX_READ_BYTES as usize / old_line.len()) + 64;
+            for _ in 0..repeats {
+                f.write_all(old_line).unwrap();
+            }
+            writeln!(
+                f,
+                "{}",
+                json!({"ts": now_ts, "host": "zgs-dev-macos-01", "ok": true, "exec_seconds": 12.5, "wait_seconds": 0.5})
+            )
+            .unwrap();
+        }
+        let summary = read_godot_today_summary_from_path(&tmp, now).expect("must read tail beyond 5 MiB");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(summary.runs, 1);
+        assert_eq!(summary.m5_runs, 1);
+        assert!((summary.median_exec_seconds - 12.5).abs() < 0.01);
     }
 
     #[test]

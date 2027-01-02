@@ -323,6 +323,37 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
     );
     assert_eq!(idle_hover.detail(), "task");
     assert!(idle_hover.contains_text("Godot 调度空闲 · scope v1 · 当前无运行或排队任务"));
+
+    // Godot today summary renders on today's date, invalidates PreviewCard signature, and suppresses stale days.
+    let today_str = Local::now().format("%Y-%m-%d").to_string();
+    let mut with_today = idle_r.clone();
+    with_today.godot_today = Some(zgs_core::router::GodotDailySummary {
+        day: today_str.clone(),
+        runs: 25,
+        passed: 23,
+        failed: 2,
+        m5_runs: 20,
+        local_runs: 5,
+        occupied_seconds: 600.0,
+        avg_exec_seconds: 24.0,
+        median_exec_seconds: 18.0,
+        avg_wait_seconds: 0.4,
+    });
+    let today_zh = PreviewCard::router(&with_today, "today", &PreviewState::default(), true);
+    assert!(today_zh.contains_text("Godot (0/0) · 今日 25 条 (M5 80%)"));
+    assert!(today_zh.contains_text("今日占 10m · 中位 18s · 通过 23/25"));
+    assert_ne!(
+        idle_zh.signature(620, 412, 96, "dark"),
+        today_zh.signature(620, 412, 96, "dark"),
+        "updating godot_today must invalidate PreviewCard signature"
+    );
+
+    let mut stale_day = with_today.clone();
+    stale_day.godot_today.as_mut().unwrap().day = "2020-01-01".into();
+    let stale_zh = PreviewCard::router(&stale_day, "today", &PreviewState::default(), true);
+    assert!(stale_zh.contains_text("Godot 调度 (0/0)"));
+    assert!(stale_zh.contains_text("动态并发池 · GPU / CPU"));
+    assert!(!stale_zh.contains_text("今日 25 条"));
 }
 
 #[test]

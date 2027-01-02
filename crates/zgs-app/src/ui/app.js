@@ -42,9 +42,7 @@
     quotaFilter: 'all',
     strategyExpanded: false,
     forecastExpanded: false,
-    routerScope: 'today',
     routerProject: 'all',
-    routerSlot: '',
     routerHistoryMode: false,
     subEdit: null,
     confirmRemoveId: '',
@@ -1766,8 +1764,6 @@
       if (secs == null) return;
       if (kind === 'slotrun') {
         setText(el, `${t('占槽', 'Occupied')} ${fmtDur(secs)}`);
-      } else if (kind === 'hb') {
-        setText(el, ` · ${t('心跳', 'hb')} ${fmtDur(secs)}${t('前', ' ago')}`);
       } else if (kind === 'wait') {
         setText(el, fmtDur(secs));
         el.classList.toggle('amber', secs >= 600);
@@ -1874,7 +1870,7 @@
     if (bannerEl) {
       const parts = [];
       if (rd.detailsMode) {
-        parts.push(uiBanner('info', esc(`${t('实时详情', 'Live details')} · ${r.instanceId || '—'} · ${fmtClockTs(r.observedAt)}`)));
+        parts.push(uiBanner('info', `${esc(`${t('实时详情', 'Live details')} · ${r.instanceId || '—'} · ${fmtClockTs(r.observedAt)}`)} <button class="tiny-btn" data-act="routerHideDetails">${t('关闭详情', 'Dismiss')}</button>`));
       }
       if (r.stale) {
         parts.push(uiBanner('danger', `⚠ ${t('Router 服务暂时断连，以下为最后有效只读状态', 'Router offline — showing last-good read-only state')}`));
@@ -1908,15 +1904,16 @@
     const occCard = $('r-occ-card');
     if (occCard) {
       const uToday = summarizeRouterDays(r.historyDays || [], 'today', todayDate);
-      const gt = r.godotToday || null;
-      const gM5Pct = gt && gt.runs > 0 ? Math.round(((Number(gt.m5Runs) || 0) / gt.runs) * 100) : null;
+      const gt = r.godotToday && r.godotToday.day === todayDate ? r.godotToday : null;
+      const gRuns = Math.max(0, Number(gt?.runs) || 0);
+      const gM5Pct = gRuns > 0 ? Math.round(((Number(gt.m5Runs) || 0) / gRuns) * 100) : null;
       setHtml(occCard, `<div class="card-head">
         <span class="card-title">${t('今日执行概览', 'Today Summary')} · ${esc(todayDate)}</span>
         <button class="tiny-btn" data-act="openComputeCenter">${t('历史与详细对比 → 算力中心 ↗', 'Full History → Compute ↗')}</button>
       </div>
       <div class="occ-kpi-row">
-        <span class="occ-kpi"><span class="badge">Unity</span><b>${uToday.total} ${t('条', 'runs')}</b><span class="muted">${t('占', 'occ')} ${fmtSlotDur(uToday.occupied)}${uToday.avg != null ? ` · ${t('均', 'avg')} ${fmtSlotDur(uToday.avg)}` : ''}</span></span>
-        <span class="occ-kpi"><span class="badge gen">Godot</span><b>${gt ? `${gt.runs} ${t('条', 'runs')}` : t('0 条', '0 runs')}</b><span class="muted">${gt && gt.runs > 0 ? `${t('占', 'occ')} ${fmtSlotDur(gt.occupiedSeconds)} · ${t('中位', 'med')} ${fmtSlotDur(gt.medianExecSeconds)} · M5 ${gM5Pct}%` : t('今日暂无记录', 'No runs today')}</span></span>
+        <span class="occ-kpi"><span class="badge">Unity</span><b>${esc(uToday.total)} ${t('条', 'runs')}</b><span class="muted">${t('占', 'occ')} ${fmtSlotDur(uToday.occupied)}${uToday.avg != null ? ` · ${t('均', 'avg')} ${fmtSlotDur(uToday.avg)}` : ''}</span></span>
+        <span class="occ-kpi"><span class="badge gen">Godot</span><b>${esc(gRuns)} ${t('条', 'runs')}</b><span class="muted">${gRuns > 0 ? `${t('占', 'occ')} ${fmtSlotDur(gt.occupiedSeconds)} · ${t('中位', 'med')} ${fmtSlotDur(gt.medianExecSeconds)} · M5 ${esc(gM5Pct)}%` : t('今日暂无记录', 'No runs today')}</span></span>
       </div>`);
     }
 
@@ -1988,9 +1985,10 @@
         const gRows = [
           ...gActive.map(it => {
             const tsMs = toEpochMs(it.sinceUnix);
+            const showMode = it.project && it.mode && it.project.toLowerCase() !== it.mode.toLowerCase();
             return `<tr>
               <td><span class="badge">${esc(it.host || '9950')}</span> <span class="badge gen">${t('运行', 'Run')}</span> <span class="badge ${laneCls(it)}">${esc(laneText(it))}</span></td>
-              <td class="trunc"><b>${esc(it.project || it.mode || 'godot')}</b>${it.project && it.mode ? ` <span class="muted">· ${esc(it.mode)}</span>` : ''}</td>
+              <td class="trunc"><b>${esc(it.project || it.mode || 'godot')}</b>${showMode ? ` <span class="muted">· ${esc(it.mode)}</span>` : ''}</td>
               <td class="muted tnum">PID ${esc(it.pid)}</td>
               <td class="num accent val"${tsMs != null ? ` data-rts="${tsMs}" data-rkind="run"` : ''}>—</td>
             </tr>`;
@@ -2090,7 +2088,10 @@
       setHtml(hCard, S.routerHistoryMode ? `<div class="card">
         <div class="card-head">
           <span class="card-title">${t('详细历史与双机对比已收敛至 Zero OS 算力中心', 'History & Comparison moved to Zero OS Compute Center')}</span>
-          <button class="btn primary" data-act="openComputeCenter">${t('打开算力中心 ↗', 'Open Compute ↗')}</button>
+          <div class="row-sm">
+            <button class="btn" data-act="routerLive">${t('返回实时', 'Back to Live')}</button>
+            <button class="btn primary" data-act="openComputeCenter">${t('打开算力中心 ↗', 'Open Compute ↗')}</button>
+          </div>
         </div>
         <div class="card-sub">${t('ZGSTokenBar 专注轻量实时预览；完整 Unity / Godot 历史记录、M5 分流统计与趋势请在算力中心查看。', 'ZGSTokenBar focuses on fast live previews; full Unity/Godot history and M5 analytics live in Compute Center.')}</div>
       </div>` : '');
@@ -2442,7 +2443,6 @@
     if (parts.router && S.parts.router) {
       const rd = S.parts.router;
       if (rd.projectKey) S.routerProject = rd.projectKey;
-      if (typeof rd.slotId === 'string') S.routerSlot = rd.slotId;
       if (typeof rd.historyMode === 'boolean') S.routerHistoryMode = rd.historyMode;
     }
 
@@ -2454,7 +2454,6 @@
       S.noAnim = s.enableAnimations === false;
       if (s.usageBreakdownPeriod) S.period = s.usageBreakdownPeriod;
       if (s.usageActivityGrain) S.grain = s.usageActivityGrain;
-      if (s.routerHistoryScope) S.routerScope = s.routerHistoryScope;
       if ('usageSelectedProvider' in s) {
         if (S.selectedProvider !== (s.usageSelectedProvider || '')) S.modelFilter = '';
         S.selectedProvider = s.usageSelectedProvider || '';
@@ -2646,6 +2645,18 @@
       }
       else if (a === 'dismissToast') { S.toast = null; renderToast(); }
       else if (a === 'openComputeCenter') { post('openComputeCenter'); }
+      else if (a === 'routerLive') {
+        S.routerHistoryMode = false;
+        post('setRouterViewMode', { historyMode: false });
+        S.dirty.add('router');
+        scheduleFlush();
+      }
+      else if (a === 'routerHideDetails') {
+        if (S.parts.router) S.parts.router.detailsMode = false;
+        post('setRouterViewMode', { detailsMode: false });
+        S.dirty.add('router');
+        scheduleFlush();
+      }
       else if (a === 'closeModal') { S.modalRecord = null; S.modalJson = null; S.copyStatus = ''; renderModal(); }
       else if (a === 'copyModal') {
         if (S.modalJson && navigator.clipboard) {

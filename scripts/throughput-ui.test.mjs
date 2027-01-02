@@ -176,6 +176,17 @@ test('router renders live queue rows, stale banner, Unity vs Godot today card, a
   S.routerHistoryMode = true;
   patchRouter();
   assert.match(elements.get('r-history-card').innerHTML, /openComputeCenter/);
+  assert.match(elements.get('r-history-card').innerHTML, /routerLive/);
+  assert.match(elements.get('r-history-card').innerHTML, /返回实时/);
+  // Stale-day godotToday must NOT render under today's heading, and null/0 renders clean fallback.
+  S.parts.router.router.godotToday = {day: '2020-01-01', runs: 99, passed: 99, failed: 0, m5Runs: 99, localRuns: 0, occupiedSeconds: 999, avgExecSeconds: 10, medianExecSeconds: 10, avgWaitSeconds: 0};
+  patchRouter();
+  assert.doesNotMatch(elements.get('r-occ-card').innerHTML, /99 条/);
+  assert.match(elements.get('r-occ-card').innerHTML, /0 条/);
+  assert.match(elements.get('r-occ-card').innerHTML, /今日暂无记录/);
+  S.parts.router.router.godotToday = null;
+  patchRouter();
+  assert.match(elements.get('r-occ-card').innerHTML, /0 条/);
   S.parts.router.router.stale = true;
   patchRouter();
   assert.match(elements.get('r-banner').innerHTML, /只读/);
