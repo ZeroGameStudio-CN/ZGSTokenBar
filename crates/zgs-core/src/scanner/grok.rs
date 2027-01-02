@@ -75,37 +75,37 @@ pub(super) fn parse_grok_dir(
     let mut samples: Vec<ResponseSample> = Vec::new();
     let mut sample_idx_by_key: HashMap<String, usize> = HashMap::new();
 
-    if let Ok(raw) = read_to_string_bounded(&dir.join("summary.json"), 4 * 1024 * 1024) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            title = v.get("generated_title").and_then(|x| x.as_str()).and_then(sanitize_title);
-            project = v.get("info").and_then(|i| i.get("cwd")).and_then(|x| x.as_str()).and_then(dir_basename);
-            model = non_empty_str(&v, "current_model_id").map(str::to_string);
-            effort = non_empty_str(&v, "reasoning_effort").map(str::to_string);
-        }
+    if let Ok(raw) = read_to_string_bounded(&dir.join("summary.json"), 4 * 1024 * 1024)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+    {
+        title = v.get("generated_title").and_then(|x| x.as_str()).and_then(sanitize_title);
+        project = v.get("info").and_then(|i| i.get("cwd")).and_then(|x| x.as_str()).and_then(dir_basename);
+        model = non_empty_str(&v, "current_model_id").map(str::to_string);
+        effort = non_empty_str(&v, "reasoning_effort").map(str::to_string);
     }
-    if let Ok(raw) = read_to_string_bounded(&dir.join("usage.json"), 16 * 1024 * 1024) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            let target =
-                v.get("turns").and_then(|t| t.as_array()).and_then(|a| a.last()).or_else(|| v.get("session"));
-            if let Some(node) = target {
-                usage_turn_number = json_i64(node, "turnNumber");
-                usage_turn_id =
-                    non_empty_str(node, "turnId").or_else(|| non_empty_str(node, "id")).map(str::to_string);
-                if let Some(n) = usage_turn_number {
-                    turn_id = format!("turn-{n}");
-                } else if let Some(ref tid) = usage_turn_id {
-                    turn_id = tid.clone();
-                }
-                if let Some(m) = non_empty_str(node, "primaryModelId") {
-                    model = Some(m.to_string());
-                }
-                input = json_i64(node, "inputTokens").unwrap_or(0);
-                cache_read = json_i64(node, "cachedReadTokens").unwrap_or(0);
-                cache_write = json_i64(node, "cacheCreationTokens").unwrap_or(0);
-                output = json_i64(node, "outputTokens").unwrap_or(0);
-                started_at = parse_ts(node.get("startedAt"));
-                ended_at = parse_ts(node.get("endedAt"));
+    if let Ok(raw) = read_to_string_bounded(&dir.join("usage.json"), 16 * 1024 * 1024)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+    {
+        let target =
+            v.get("turns").and_then(|t| t.as_array()).and_then(|a| a.last()).or_else(|| v.get("session"));
+        if let Some(node) = target {
+            usage_turn_number = json_i64(node, "turnNumber");
+            usage_turn_id =
+                non_empty_str(node, "turnId").or_else(|| non_empty_str(node, "id")).map(str::to_string);
+            if let Some(n) = usage_turn_number {
+                turn_id = format!("turn-{n}");
+            } else if let Some(ref tid) = usage_turn_id {
+                turn_id = tid.clone();
             }
+            if let Some(m) = non_empty_str(node, "primaryModelId") {
+                model = Some(m.to_string());
+            }
+            input = json_i64(node, "inputTokens").unwrap_or(0);
+            cache_read = json_i64(node, "cachedReadTokens").unwrap_or(0);
+            cache_write = json_i64(node, "cacheCreationTokens").unwrap_or(0);
+            output = json_i64(node, "outputTokens").unwrap_or(0);
+            started_at = parse_ts(node.get("startedAt"));
+            ended_at = parse_ts(node.get("endedAt"));
         }
     }
 
@@ -115,164 +115,165 @@ pub(super) fn parse_grok_dir(
     let mut stream_phase_started_at: Option<DateTime<Utc>> = None;
     let mut saw_other_phase_since_prev_start = false;
     let mut completed_seq = 0u64;
-    if let Ok(mut f) = File::open(dir.join("updates.jsonl")) {
-        if let Ok(len) = f.seek(SeekFrom::End(0)) {
-            const GROK_TAIL_BYTES: u64 = 256 * 1024;
-            let start_off = len.saturating_sub(GROK_TAIL_BYTES);
-            // When `start_off > 0`, read 1 byte before `start_off` so an exact line boundary (`prev == '\n'`)
-            // preserves the complete first line instead of discarding it, while still aligning byte-safely
-            // across multi-byte UTF-8 cuts!
-            let read_from = start_off.saturating_sub(1);
-            let max_read = (len - read_from).min(GROK_TAIL_BYTES + 1);
-            if f.seek(SeekFrom::Start(read_from)).is_ok() {
-                let mut raw_bytes = Vec::new();
-                if raw_bytes.try_reserve_exact(max_read as usize).is_ok()
-                    && f.take(max_read).read_to_end(&mut raw_bytes).is_ok()
-                {
-                    let slice = if start_off > 0 {
-                        if raw_bytes.first() == Some(&b'\n') {
-                            &raw_bytes[1..]
-                        } else {
-                            let body = raw_bytes.get(1..).unwrap_or(&[]);
-                            match body.iter().position(|&b| b == b'\n') {
-                                Some(pos) => &body[pos + 1..],
-                                None => &[][..],
-                            }
-                        }
+    if let Ok(mut f) = File::open(dir.join("updates.jsonl"))
+        && let Ok(len) = f.seek(SeekFrom::End(0))
+    {
+        const GROK_TAIL_BYTES: u64 = 256 * 1024;
+        let start_off = len.saturating_sub(GROK_TAIL_BYTES);
+        // When `start_off > 0`, read 1 byte before `start_off` so an exact line boundary (`prev == '\n'`)
+        // preserves the complete first line instead of discarding it, while still aligning byte-safely
+        // across multi-byte UTF-8 cuts!
+        let read_from = start_off.saturating_sub(1);
+        let max_read = (len - read_from).min(GROK_TAIL_BYTES + 1);
+        if f.seek(SeekFrom::Start(read_from)).is_ok() {
+            let mut raw_bytes = Vec::new();
+            if raw_bytes.try_reserve_exact(max_read as usize).is_ok()
+                && f.take(max_read).read_to_end(&mut raw_bytes).is_ok()
+            {
+                let slice = if start_off > 0 {
+                    if raw_bytes.first() == Some(&b'\n') {
+                        &raw_bytes[1..]
                     } else {
-                        &raw_bytes[..]
-                    };
-                    for raw_line in slice.split(|&b| b == b'\n') {
-                        let line = strip_utf8_bom(raw_line);
-                        if line.is_empty() {
-                            continue;
+                        let body = raw_bytes.get(1..).unwrap_or(&[]);
+                        match body.iter().position(|&b| b == b'\n') {
+                            Some(pos) => &body[pos + 1..],
+                            None => &[][..],
                         }
-                        let Ok(v) = serde_json::from_slice::<Value>(line) else {
-                            continue;
-                        };
-                        let ts = parse_ts(v.get("timestamp"))
-                            .or_else(|| v.get("_meta").and_then(|m| parse_ts(m.get("agentTimestampMs"))));
-                        let Some(upd) = v.get("params").and_then(|p| p.get("update")) else {
-                            continue;
-                        };
-                        if let Some(su) = upd.get("sessionUpdate").and_then(|x| x.as_str()) {
-                            let ev_turn_number = json_i64(upd, "turnNumber");
-                            let ev_turn_id_str = non_empty_str(upd, "turnId").map(str::to_string);
-                            let explicit_match =
-                                usage_turn_number.zip(ev_turn_number).map(|(u, e)| u == e).or_else(|| {
-                                    usage_turn_id.as_ref().zip(ev_turn_id_str.as_ref()).map(|(u, e)| u == e)
-                                });
-                            // A completion ending exactly at the new turn's start belongs to
-                            // the prior turn unless an explicit identity disambiguates it.
-                            let matches_cur_turn = explicit_match.unwrap_or_else(|| {
-                                ts.is_some_and(|t| {
-                                    started_at.is_none_or(|st| t > st || (t == st && su != "turn_completed"))
-                                        && ended_at.is_none_or(|end| t <= end)
-                                }) || (ts.is_none() && started_at.is_none())
+                    }
+                } else {
+                    &raw_bytes[..]
+                };
+                for raw_line in slice.split(|&b| b == b'\n') {
+                    let line = strip_utf8_bom(raw_line);
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+                        continue;
+                    };
+                    let ts = parse_ts(v.get("timestamp"))
+                        .or_else(|| v.get("_meta").and_then(|m| parse_ts(m.get("agentTimestampMs"))));
+                    let Some(upd) = v.get("params").and_then(|p| p.get("update")) else {
+                        continue;
+                    };
+                    if let Some(su) = upd.get("sessionUpdate").and_then(|x| x.as_str()) {
+                        let ev_turn_number = json_i64(upd, "turnNumber");
+                        let ev_turn_id_str = non_empty_str(upd, "turnId").map(str::to_string);
+                        let explicit_match =
+                            usage_turn_number.zip(ev_turn_number).map(|(u, e)| u == e).or_else(|| {
+                                usage_turn_id.as_ref().zip(ev_turn_id_str.as_ref()).map(|(u, e)| u == e)
                             });
-                            if matches_cur_turn
-                                && ts.is_none_or(|t| {
-                                    t <= now + Duration::seconds(5) && last_upd_at.is_none_or(|p| t >= p)
-                                })
+                        // A completion ending exactly at the new turn's start belongs to
+                        // the prior turn unless an explicit identity disambiguates it.
+                        let matches_cur_turn = explicit_match.unwrap_or_else(|| {
+                            ts.is_some_and(|t| {
+                                started_at.is_none_or(|st| t > st || (t == st && su != "turn_completed"))
+                                    && ended_at.is_none_or(|end| t <= end)
+                            }) || (ts.is_none() && started_at.is_none())
+                        });
+                        if matches_cur_turn
+                            && ts.is_none_or(|t| {
+                                t <= now + Duration::seconds(5) && last_upd_at.is_none_or(|p| t >= p)
+                            })
+                        {
+                            last_upd_at = ts.or(last_upd_at);
+                            last_su = Some(su.to_string());
+                            let next_ph = if su == "turn_completed" {
+                                "completed"
+                            } else if matches!(su, "tool_call" | "tool_call_update") {
+                                "tools"
+                            } else {
+                                "generating"
+                            };
+                            if let Some((ref prev_ph, prev_start, _)) = prev_phase_hint
+                                && next_ph != prev_ph.as_str()
+                                && ts.is_none_or(|t| t >= prev_start)
                             {
-                                last_upd_at = ts.or(last_upd_at);
-                                last_su = Some(su.to_string());
-                                let next_ph = if su == "turn_completed" {
-                                    "completed"
-                                } else if matches!(su, "tool_call" | "tool_call_update") {
-                                    "tools"
-                                } else {
-                                    "generating"
-                                };
-                                if let Some((ref prev_ph, prev_start, _)) = prev_phase_hint {
-                                    if next_ph != prev_ph.as_str() && ts.is_none_or(|t| t >= prev_start) {
-                                        saw_other_phase_since_prev_start = true;
-                                    }
-                                }
-                                if stream_phase.as_deref() != Some(next_ph) {
-                                    stream_phase = Some(next_ph.to_string());
-                                    stream_phase_started_at = ts;
-                                }
+                                saw_other_phase_since_prev_start = true;
                             }
-                            if su == "turn_completed" {
-                                completed_seq += 1;
-                                if let Some(u) = upd.get("usage") {
-                                    let lo = json_i64(u, "outputTokens").unwrap_or(0);
-                                    // Prefer strictly positive pure API duration; fall back to elapsed_ms only if missing/zero,
-                                    // marking `is_pure_llm_duration` so wall-clock fallbacks never pollute pure-LLM model tables!
-                                    let api_ms = u
-                                        .get("apiDurationMs")
+                            if stream_phase.as_deref() != Some(next_ph) {
+                                stream_phase = Some(next_ph.to_string());
+                                stream_phase_started_at = ts;
+                            }
+                        }
+                        if su == "turn_completed" {
+                            completed_seq += 1;
+                            if let Some(u) = upd.get("usage") {
+                                let lo = json_i64(u, "outputTokens").unwrap_or(0);
+                                // Prefer strictly positive pure API duration; fall back to elapsed_ms only if missing/zero,
+                                // marking `is_pure_llm_duration` so wall-clock fallbacks never pollute pure-LLM model tables!
+                                let api_ms = u
+                                    .get("apiDurationMs")
+                                    .and_then(|x| x.as_f64())
+                                    .filter(|ms| ms.is_finite() && *ms > 0.0);
+                                let is_pure_llm_duration = api_ms.is_some();
+                                let dur_ms = api_ms.or_else(|| {
+                                    upd.get("elapsed_ms")
                                         .and_then(|x| x.as_f64())
-                                        .filter(|ms| ms.is_finite() && *ms > 0.0);
-                                    let is_pure_llm_duration = api_ms.is_some();
-                                    let dur_ms = api_ms.or_else(|| {
-                                        upd.get("elapsed_ms")
-                                            .and_then(|x| x.as_f64())
-                                            .filter(|ms| ms.is_finite() && *ms > 0.0)
-                                    });
-                                    let ev_model = non_empty_str(upd, "modelId")
-                                        .or_else(|| non_empty_str(upd, "model"))
-                                        .map(str::to_string)
-                                        .or_else(|| model.clone());
-                                    // Validate each explicit ID candidate independently so `responseId: null` or `""`
-                                    // falls back cleanly to `turnId` / `id` / `turnNumber`.
-                                    let explicit_id = non_empty_str(upd, "responseId")
-                                        .or_else(|| non_empty_str(upd, "turnId"))
-                                        .or_else(|| non_empty_str(upd, "id"))
-                                        .or_else(|| non_empty_str(&v, "id"))
-                                        .map(str::to_string)
-                                        .or_else(|| ev_turn_number.map(|n| format!("turn-{n}")));
-                                    if lo > 0 {
-                                        if let (Some(end), Some(ms)) = (ts, dur_ms) {
-                                            // Validate and normalize raw start/end BEFORE any 500ms expansion!
-                                            let raw_start = match Duration::try_milliseconds(ms.round() as i64)
-                                                .and_then(|d| end.checked_sub_signed(d))
+                                        .filter(|ms| ms.is_finite() && *ms > 0.0)
+                                });
+                                let ev_model = non_empty_str(upd, "modelId")
+                                    .or_else(|| non_empty_str(upd, "model"))
+                                    .map(str::to_string)
+                                    .or_else(|| model.clone());
+                                // Validate each explicit ID candidate independently so `responseId: null` or `""`
+                                // falls back cleanly to `turnId` / `id` / `turnNumber`.
+                                let explicit_id = non_empty_str(upd, "responseId")
+                                    .or_else(|| non_empty_str(upd, "turnId"))
+                                    .or_else(|| non_empty_str(upd, "id"))
+                                    .or_else(|| non_empty_str(&v, "id"))
+                                    .map(str::to_string)
+                                    .or_else(|| ev_turn_number.map(|n| format!("turn-{n}")));
+                                if lo > 0
+                                    && let (Some(end), Some(ms)) = (ts, dur_ms)
+                                {
+                                    // Validate and normalize raw start/end BEFORE any 500ms expansion!
+                                    let raw_start = match Duration::try_milliseconds(ms.round() as i64)
+                                        .and_then(|d| end.checked_sub_signed(d))
+                                    {
+                                        Some(start) => start,
+                                        None => continue,
+                                    };
+                                    if let Some((norm_start, norm_end)) =
+                                        normalize_sample_window(raw_start, end, lo, now)
+                                    {
+                                        // Never stamp an explicitly non-matching turn-less sample with the current turn_id!
+                                        let canonical_tid: Option<String> = if matches_cur_turn {
+                                            Some(turn_id.clone())
+                                        } else if let Some(n) = ev_turn_number {
+                                            Some(format!("turn-{n}"))
+                                        } else {
+                                            ev_turn_id_str
+                                        };
+                                        let skey = match explicit_id {
+                                            Some(id) => format!("grok-{id}"),
+                                            None => format!(
+                                                "grok-seq{completed_seq}-{}-{lo}",
+                                                norm_end.timestamp_millis()
+                                            ),
+                                        };
+                                        let sample = ResponseSample {
+                                            provider_id: PROVIDER_GROK.into(),
+                                            session_id: sid.to_string(),
+                                            turn_id: canonical_tid,
+                                            model: ev_model,
+                                            start: norm_start,
+                                            end: norm_end,
+                                            output_tokens: lo,
+                                            sample_key: Some(skey.clone()),
+                                            is_pure_llm_duration,
+                                        };
+                                        if let Some(&idx) = sample_idx_by_key.get(&skey) {
+                                            let prev = &mut samples[idx];
+                                            if sample.end > prev.end
+                                                || (sample.end == prev.end
+                                                    && sample.output_tokens >= prev.output_tokens)
                                             {
-                                                Some(start) => start,
-                                                None => continue,
-                                            };
-                                            if let Some((norm_start, norm_end)) =
-                                                normalize_sample_window(raw_start, end, lo, now)
-                                            {
-                                                // Never stamp an explicitly non-matching turn-less sample with the current turn_id!
-                                                let canonical_tid: Option<String> = if matches_cur_turn {
-                                                    Some(turn_id.clone())
-                                                } else if let Some(n) = ev_turn_number {
-                                                    Some(format!("turn-{n}"))
-                                                } else {
-                                                    ev_turn_id_str
-                                                };
-                                                let skey = match explicit_id {
-                                                    Some(id) => format!("grok-{id}"),
-                                                    None => format!(
-                                                        "grok-seq{completed_seq}-{}-{lo}",
-                                                        norm_end.timestamp_millis()
-                                                    ),
-                                                };
-                                                let sample = ResponseSample {
-                                                    provider_id: PROVIDER_GROK.into(),
-                                                    session_id: sid.to_string(),
-                                                    turn_id: canonical_tid,
-                                                    model: ev_model,
-                                                    start: norm_start,
-                                                    end: norm_end,
-                                                    output_tokens: lo,
-                                                    sample_key: Some(skey.clone()),
-                                                    is_pure_llm_duration,
-                                                };
-                                                if let Some(&idx) = sample_idx_by_key.get(&skey) {
-                                                    let prev = &mut samples[idx];
-                                                    if sample.end > prev.end
-                                                        || (sample.end == prev.end
-                                                            && sample.output_tokens >= prev.output_tokens)
-                                                    {
-                                                        *prev = sample;
-                                                    }
-                                                } else {
-                                                    sample_idx_by_key.insert(skey, samples.len());
-                                                    samples.push(sample);
-                                                }
+                                                *prev = sample;
                                             }
+                                        } else {
+                                            sample_idx_by_key.insert(skey, samples.len());
+                                            samples.push(sample);
                                         }
                                     }
                                 }

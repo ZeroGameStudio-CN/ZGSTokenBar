@@ -142,14 +142,13 @@ pub struct WindowInspection {
 }
 
 pub fn current_session_pipe_name() -> String {
-    use crate::paths::{AppPaths, normalize_cmp, sha256_hex};
+    use crate::paths::{AppPaths, normalize_abs_cmp, sha256_hex};
     let sid = current_windows_session_id();
     let base = format!(r"\\.\pipe\ZGSTokenBar.v1.s{sid}");
     let paths = AppPaths::resolve();
     if paths.isolated_data_root {
         // Never fall back to the desktop pipe for a different data root.
-        let root = std::path::absolute(&paths.data_dir).unwrap_or(paths.data_dir);
-        let id = sha256_hex(normalize_cmp(&root).as_bytes());
+        let id = sha256_hex(normalize_abs_cmp(&paths.data_dir).as_bytes());
         format!("{base}.data.{}", &id[..24])
     } else {
         base
@@ -384,6 +383,58 @@ pub async fn invoke_pipe(
     }
 }
 
+fn spawn_pipe_request_handler<F, Fut>(
+    mut server: tokio::net::windows::named_pipe::NamedPipeServer,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    handler: Arc<F>,
+) where
+    F: Fn(ApiRequestEnvelope) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ApiResponseEnvelope> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _permit = permit;
+        let Ok(Ok(Some(bytes))) =
+            tokio::time::timeout(Duration::from_secs(5), read_frame(&mut server)).await
+        else {
+            return;
+        };
+        let resp = match serde_json::from_slice::<ApiRequestEnvelope>(&bytes) {
+            Ok(req) if req.schema_version == API_SCHEMA_VERSION => handler(req).await,
+            Ok(req) => ApiResponseEnvelope::err(
+                req.request_id,
+                "api_version_unsupported",
+                "Unsupported API schema version.",
+                false,
+            ),
+            Err(_) => ApiResponseEnvelope::err(
+                "invalid".into(),
+                "invalid_request",
+                "Request frame is invalid.",
+                false,
+            ),
+        };
+        if let Ok(out) = serde_json::to_vec(&resp) {
+            let _ = tokio::time::timeout(Duration::from_secs(5), write_frame(&mut server, &out)).await;
+        }
+    });
+}
+
+async fn acquire_pipe_server(
+    pipe_name: &str,
+    sd: Option<&OwnedSecurityDescriptor>,
+    sem: &tokio::sync::Semaphore,
+) -> tokio::net::windows::named_pipe::NamedPipeServer {
+    loop {
+        // Require `first_pipe_instance(true)` whenever no in-flight handler holds an instance
+        // so we never attach to a pre-existing attacker-created pipe with a permissive DACL.
+        let first = sem.available_permits() == MAX_CONCURRENT_PIPE_HANDLERS;
+        match create_secured_pipe_server(pipe_name, first, sd) {
+            Ok(s) => return s,
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
 /// Start async Named Pipe server dispatching each JSON request to `handler`.
 pub fn spawn_pipe_server<F, Fut>(pipe_name: String, handler: F)
 where
@@ -394,55 +445,44 @@ where
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PIPE_HANDLERS));
     tokio::spawn(async move {
         let sd = build_owner_only_pipe_sd();
-        let mut first = true;
+        let mut server = acquire_pipe_server(&pipe_name, sd.as_ref(), &sem).await;
         loop {
-            let server = create_secured_pipe_server(&pipe_name, first, sd.as_ref());
-            let mut server = match server {
-                Ok(s) => {
-                    first = false;
-                    s
+            let connected = server.connect().await;
+            // Create the next listening instance BEFORE spawning or dropping the current one
+            // so the OS pipe instance count never drops to 0 (preventing spurious
+            // ERROR_FILE_NOT_FOUND -> `app_not_running` on concurrent CLI clients).
+            let next = create_secured_pipe_server(&pipe_name, false, sd.as_ref()).ok();
+            match (connected, next) {
+                (Ok(()), Some(next_server)) => {
+                    let current = std::mem::replace(&mut server, next_server);
+                    if let Ok(permit) = sem.clone().try_acquire_owned() {
+                        spawn_pipe_request_handler(current, permit, handler.clone());
+                    } else {
+                        drop(current);
+                    }
                 }
-                Err(_) => {
-                    // Never clear `first` after an initial creation failure; joining a pre-existing
-                    // pipe could attach to an attacker-created instance with a permissive DACL.
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
+                (Err(_), Some(next_server)) => {
+                    let current = std::mem::replace(&mut server, next_server);
+                    drop(current);
                 }
-            };
-            if server.connect().await.is_err() {
-                continue;
+                (Err(_), None) => {
+                    if server.disconnect().is_ok() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    drop(server);
+                    server = acquire_pipe_server(&pipe_name, sd.as_ref(), &sem).await;
+                }
+                (Ok(()), None) => {
+                    if let Ok(permit) = sem.clone().try_acquire_owned() {
+                        spawn_pipe_request_handler(server, permit, handler.clone());
+                    } else {
+                        drop(server);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    server = acquire_pipe_server(&pipe_name, sd.as_ref(), &sem).await;
+                }
             }
-            let Ok(permit) = sem.clone().try_acquire_owned() else {
-                drop(server);
-                continue;
-            };
-            let h = handler.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let Ok(Ok(Some(bytes))) =
-                    tokio::time::timeout(Duration::from_secs(5), read_frame(&mut server)).await
-                else {
-                    return;
-                };
-                let resp = match serde_json::from_slice::<ApiRequestEnvelope>(&bytes) {
-                    Ok(req) if req.schema_version == API_SCHEMA_VERSION => h(req).await,
-                    Ok(req) => ApiResponseEnvelope::err(
-                        req.request_id,
-                        "api_version_unsupported",
-                        "Unsupported API schema version.",
-                        false,
-                    ),
-                    Err(_) => ApiResponseEnvelope::err(
-                        "invalid".into(),
-                        "invalid_request",
-                        "Request frame is invalid.",
-                        false,
-                    ),
-                };
-                if let Ok(out) = serde_json::to_vec(&resp) {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), write_frame(&mut server, &out)).await;
-                }
-            });
         }
     });
 }
@@ -480,5 +520,35 @@ mod tests {
             ok_count += 1;
         }
         assert_eq!(ok_count, 8);
+    }
+
+    #[tokio::test]
+    async fn rapid_fast_pipe_calls_never_hit_zero_instance_gap() {
+        let pipe = format!(r"\\.\pipe\ZGSTokenBar.test.fast.{}", uuid::Uuid::new_v4().simple());
+        spawn_pipe_server(pipe.clone(), |req| async move {
+            ApiResponseEnvelope::ok(req.request_id, serde_json::json!({ "ok": true }))
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Rapid back-to-back calls (plus brief disconnects) would expose any 0-instance gap as `app_not_running`.
+        for round in 0..4 {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..10 {
+                let p = pipe.clone();
+                set.spawn(async move {
+                    let req = ApiRequestEnvelope {
+                        schema_version: API_SCHEMA_VERSION,
+                        request_id: format!("fast-{round}-{i}"),
+                        method: "window.inspect".into(),
+                        params: None,
+                    };
+                    invoke_pipe(&p, &req, Duration::from_secs(3)).await
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                let env = res.expect("join");
+                assert!(env.ok, "unexpected IPC error on round {round}: {:?}", env.error);
+            }
+        }
     }
 }

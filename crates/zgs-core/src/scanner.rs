@@ -63,11 +63,69 @@ fn try_extend_bounded(buf: &mut Vec<u8>, bytes: &[u8], max_bytes: usize) -> bool
     true
 }
 
+const FINGERPRINT_SLICE_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    head_hash: [u8; 32],
+    mid_hash: [u8; 32],
+    tail_hash: [u8; 32],
+    len: u64,
+}
+
+fn hash_slice_at(file: &mut File, pos: u64, count: usize) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    file.seek(SeekFrom::Start(pos)).ok()?;
+    let mut buf = [0u8; FINGERPRINT_SLICE_BYTES];
+    let target = count.min(buf.len());
+    let mut filled = 0usize;
+    while filled < target {
+        match file.read(&mut buf[filled..target]) {
+            Ok(0) => return None,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&buf[..filled]);
+    Some(hasher.finalize().into())
+}
+
+fn compute_file_fingerprint(file: &mut File, len: u64) -> Option<FileFingerprint> {
+    if len == 0 {
+        return None;
+    }
+    let slice = len.min(FINGERPRINT_SLICE_BYTES as u64) as usize;
+    let head_hash = hash_slice_at(file, 0, slice)?;
+    let tail_pos = len.saturating_sub(slice as u64);
+    let tail_hash = if tail_pos == 0 {
+        head_hash
+    } else {
+        hash_slice_at(file, tail_pos, slice)?
+    };
+    let mid_pos = (len / 2).saturating_sub((slice / 2) as u64);
+    let mid_hash = if mid_pos == 0 {
+        head_hash
+    } else if mid_pos == tail_pos {
+        tail_hash
+    } else {
+        hash_slice_at(file, mid_pos, slice)?
+    };
+    Some(FileFingerprint {
+        head_hash,
+        mid_hash,
+        tail_hash,
+        len,
+    })
+}
+
 /// Shared byte cursor for all append-only logs. An overlong, allocation-failed,
 /// or truncated first line stays discarded until its newline, including across polling ticks.
 #[derive(Default)]
 struct JsonlCursor {
     modified: Option<std::time::SystemTime>,
+    fingerprint: Option<FileFingerprint>,
     full_history: bool,
     offset: u64,
     partial: Vec<u8>,
@@ -86,6 +144,27 @@ impl JsonlCursor {
         // The stream length can be newer than the NTFS directory entry.
         let len = file.seek(SeekFrom::End(0)).ok()?;
         Some((file, len))
+    }
+
+    /// Return `true` if the underlying file was truncated or overwritten in-place
+    /// and the parser state must be reset before reading. When `len == offset` and
+    /// only NTFS `LastWriteTime` caught up without modifying `0..offset`, refreshes
+    /// `modified` in place and returns `false`.
+    fn needs_reset(&mut self, file: &mut File, len: u64, stamp: Option<std::time::SystemTime>) -> bool {
+        if len < self.offset {
+            return true;
+        }
+        if len == self.offset && self.offset > 0 && self.modified != stamp {
+            if let Some(prev) = self.fingerprint
+                && let Some(curr) = compute_file_fingerprint(file, len)
+                && prev == curr
+            {
+                self.modified = stamp;
+                return false;
+            }
+            return true;
+        }
+        false
     }
 
     fn read(&mut self, file: File, len: u64, mut line: impl FnMut(&[u8])) -> u64 {
@@ -119,7 +198,7 @@ impl JsonlCursor {
             return 0;
         }
         let initial = self.offset;
-        let mut reader = file.take(len - initial);
+        let mut reader = (&mut file).take(len - initial);
         let mut buf = [0u8; 64 * 1024];
         while let Ok(n) = reader.read(&mut buf) {
             if n == 0 {
@@ -165,6 +244,9 @@ impl JsonlCursor {
             // The final chunk can contain a whole large event followed by
             // the prefix of the next one. Keep that prefix, not the old slab.
             self.partial.shrink_to_fit();
+        }
+        if self.offset > 0 && (self.offset > initial || self.fingerprint.is_none()) {
+            self.fingerprint = compute_file_fingerprint(&mut file, self.offset);
         }
         self.offset - initial
     }
@@ -495,12 +577,12 @@ fn record_sample_opt(
         return false;
     };
     let mut sample = ResponseSample { start, end, ..sample };
-    if let Some(key) = &sample.sample_key {
-        if let Some(pos) = samples.iter().rposition(|s| s.sample_key.as_ref() == Some(key)) {
-            let old = samples.remove(pos);
-            sample.output_tokens = sample.output_tokens.max(old.output_tokens);
-            sample.model = sample.model.or(old.model);
-        }
+    if let Some(key) = &sample.sample_key
+        && let Some(pos) = samples.iter().rposition(|s| s.sample_key.as_ref() == Some(key))
+    {
+        let old = samples.remove(pos);
+        sample.output_tokens = sample.output_tokens.max(old.output_tokens);
+        sample.model = sample.model.or(old.model);
     }
     if let Some(tracker) = tracker {
         tracker.record(
@@ -522,6 +604,13 @@ fn record_sample_opt(
     }
     true
 }
+
+type GrokDirStamp = (u64, u64, u64);
+type GrokCachedCandidate = (String, PathBuf, DateTime<Utc>, Option<GrokDirStamp>);
+type GrokDiscoveredDir = (String, PathBuf, DateTime<Utc>, GrokDirStamp);
+type AgyStepModelList = Vec<(i64, String)>;
+type AgyDonorEntry = (Option<DateTime<Utc>>, String, PathBuf, AgyStepModelList);
+type AgyDeferredDonor = (String, PathBuf, AgyStepModelList);
 
 /// Unified, bounded, incremental session log scanner for Codex, AGY, Claude Code, and Grok.
 /// Reads each active log incrementally from its byte offset (zero full-file rescans, tiny memory),
@@ -572,7 +661,7 @@ pub struct UnifiedConversationScanner {
     grok_root_key: Option<PathBuf>,
     grok_discovery_at: Option<DateTime<Utc>>,
     grok_watch_stamps: Vec<(PathBuf, Option<std::time::SystemTime>)>,
-    grok_cached_candidates: Vec<(String, PathBuf, DateTime<Utc>, Option<(u64, u64, u64)>)>,
+    grok_cached_candidates: Vec<GrokCachedCandidate>,
     last_recorded_response_at: Option<DateTime<Utc>>,
     pub total_scanned_bytes: u64,
 }
@@ -812,7 +901,7 @@ impl UnifiedConversationScanner {
                 });
             }
             // Sort newest first; prioritize active tracked sessions so idle completed files never starve them!
-            candidates.sort_by(|a, b| b.2.cmp(&a.2));
+            candidates.sort_by_key(|c| std::cmp::Reverse(c.2));
             let mut selected: Vec<(PathBuf, PathBuf)> = Vec::new();
             let mut seen = HashSet::new();
             for (home, path, _, _) in &candidates {
@@ -1139,7 +1228,7 @@ impl UnifiedConversationScanner {
                 self.agy_cold_cursor = 0;
             }
             self.agy_cold_dirs.retain(|k, _| seen_brain_dirs.contains(k));
-            next_pending_newborn.sort_by(|a, b| b.0.cmp(&a.0));
+            next_pending_newborn.sort_by_key(|item| std::cmp::Reverse(item.0));
             self.agy_pending_newborn = next_pending_newborn
                 .into_iter()
                 .take(AGY_MAX_PENDING_NEWBORN)
@@ -1159,7 +1248,7 @@ impl UnifiedConversationScanner {
                 .into_iter()
                 .map(|(cid, (cdir, tr, _, mt))| (cid, cdir, tr, mt))
                 .collect();
-            candidates.sort_by(|a, b| b.3.cmp(&a.3));
+            candidates.sort_by_key(|c| std::cmp::Reverse(c.3));
             self.agy_cached_overflow = candidates
                 .iter()
                 .skip(MAX_SESSIONS_PER_PROVIDER)
@@ -1266,7 +1355,7 @@ impl UnifiedConversationScanner {
         const MAX_DONOR_DB_OPENS: usize = 16;
         const MAX_OVERFLOW_DONOR_OPENS: usize = 8;
 
-        let mut donors: Vec<(Option<DateTime<Utc>>, String, PathBuf, Vec<(i64, String)>)> = self
+        let mut donors: Vec<AgyDonorEntry> = self
             .agy
             .values()
             .filter_map(|st| {
@@ -1290,10 +1379,10 @@ impl UnifiedConversationScanner {
                 ))
             })
             .collect();
-        donors.sort_by(|a, b| b.0.cmp(&a.0));
+        donors.sort_by_key(|d| std::cmp::Reverse(d.0));
 
         let mut opens = 0usize;
-        let mut deferred: Vec<(String, PathBuf, Vec<(i64, String)>)> = Vec::new();
+        let mut deferred: Vec<AgyDeferredDonor> = Vec::new();
         let all_mapped = |map: &HashMap<u64, String>| target_enums.iter().all(|id| map.contains_key(id));
 
         // Pass 1: dynamically skip donors whose models are already represented in `agy_learned_model_names`
@@ -1307,8 +1396,9 @@ impl UnifiedConversationScanner {
                 deferred.push((conv_id, convs_dir, step_models));
                 continue;
             }
-            self.learn_agy_donor_db(&convs_dir, &conv_id, &step_models);
-            self.agy_db_learned_counts.insert(conv_id, step_models.len());
+            if self.learn_agy_donor_db(&convs_dir, &conv_id, &step_models) {
+                self.agy_db_learned_counts.insert(conv_id, step_models.len());
+            }
             opens += 1;
         }
 
@@ -1318,8 +1408,9 @@ impl UnifiedConversationScanner {
             if opens >= MAX_DONOR_DB_OPENS || all_mapped(&self.agy_enum_models) {
                 return;
             }
-            self.learn_agy_donor_db(&convs_dir, &conv_id, &step_models);
-            self.agy_db_learned_counts.insert(conv_id, step_models.len());
+            if self.learn_agy_donor_db(&convs_dir, &conv_id, &step_models) {
+                self.agy_db_learned_counts.insert(conv_id, step_models.len());
+            }
             opens += 1;
         }
 
@@ -1339,30 +1430,43 @@ impl UnifiedConversationScanner {
             if self.agy_overflow_donor_checked.contains(conv_id) {
                 continue;
             }
-            if self.agy_overflow_donor_checked.len() >= 512 {
-                self.agy_overflow_donor_checked.clear();
-            }
-            self.agy_overflow_donor_checked.insert(conv_id.clone());
             let step_models = extract_agy_transcript_step_models(transcript_path);
             if step_models.is_empty() {
+                if self.agy_overflow_donor_checked.len() >= 512 {
+                    self.agy_overflow_donor_checked.clear();
+                }
+                self.agy_overflow_donor_checked.insert(conv_id.clone());
                 continue;
             }
-            self.learn_agy_donor_db(convs_dir, conv_id, &step_models);
+            if self.learn_agy_donor_db(convs_dir, conv_id, &step_models) {
+                if self.agy_overflow_donor_checked.len() >= 512 {
+                    self.agy_overflow_donor_checked.clear();
+                }
+                self.agy_overflow_donor_checked.insert(conv_id.clone());
+            }
             opens += 1;
             overflow_opens += 1;
         }
     }
 
-    fn learn_agy_donor_db(&mut self, convs_dir: &Path, conv_id: &str, step_models: &[(i64, String)]) {
+    fn learn_agy_donor_db(
+        &mut self,
+        convs_dir: &Path,
+        conv_id: &str,
+        step_models: &[(i64, String)],
+    ) -> bool {
         let db_path = convs_dir.join(format!("{conv_id}.db"));
         let indices: Vec<i64> = step_models.iter().map(|(idx, _)| *idx).collect();
-        let resolved = crate::agy_db::read_step_model_enums(&db_path, &indices);
+        let Some(resolved) = crate::agy_db::read_step_model_enums(&db_path, &indices) else {
+            return false;
+        };
         for (idx, enum_id) in resolved {
             if let Some((_, model_name)) = step_models.iter().find(|(s, _)| *s == idx) {
                 self.agy_enum_models.insert(enum_id, model_name.clone());
                 self.agy_learned_model_names.insert(model_name.clone());
             }
         }
+        true
     }
 
     // ─────────────────────────── CLAUDE ───────────────────────────
@@ -1401,7 +1505,7 @@ impl UnifiedConversationScanner {
             collect_recent_jsonl(&projects, cutoff, None, 3, &mut |p, mt, _| {
                 candidates.push((p, mt));
             });
-            candidates.sort_by(|a, b| b.1.cmp(&a.1));
+            candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
             candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
 
             let paths_only: Vec<PathBuf> = candidates.into_iter().map(|(p, _)| p).collect();
@@ -1478,12 +1582,12 @@ impl UnifiedConversationScanner {
 
         if need_discovery {
             let cutoff = now - Duration::days(14);
-            let mut candidates: Vec<(String, PathBuf, DateTime<Utc>, (u64, u64, u64))> = Vec::new();
+            let mut candidates: Vec<GrokDiscoveredDir> = Vec::new();
             fn collect_grok_dirs(
                 dir: &Path,
                 cutoff: DateTime<Utc>,
                 depth: usize,
-                out: &mut Vec<(String, PathBuf, DateTime<Utc>, (u64, u64, u64))>,
+                out: &mut Vec<GrokDiscoveredDir>,
             ) {
                 let Ok(entries) = fs::read_dir(dir) else { return };
                 for entry in entries.flatten() {
@@ -1504,7 +1608,7 @@ impl UnifiedConversationScanner {
                 }
             }
             collect_grok_dirs(&sessions_dir, cutoff, 3, &mut candidates);
-            candidates.sort_by(|a, b| b.2.cmp(&a.2));
+            candidates.sort_by_key(|c| std::cmp::Reverse(c.2));
             candidates.truncate(MAX_SESSIONS_PER_PROVIDER);
 
             let keep: HashSet<PathBuf> = candidates.iter().map(|(_, p, _, _)| p.clone()).collect();
@@ -1565,10 +1669,10 @@ impl UnifiedConversationScanner {
                     }
                     turns.push(t);
                 }
-                if let Some(ls) = &c.live {
-                    if (now - ls.last_activity).num_seconds() <= LIVE_HISTORY_RETENTION_SECONDS {
-                        live_sessions.push(ls.clone());
-                    }
+                if let Some(ls) = &c.live
+                    && (now - ls.last_activity).num_seconds() <= LIVE_HISTORY_RETENTION_SECONDS
+                {
+                    live_sessions.push(ls.clone());
                 }
                 let retain_from = now - Duration::minutes(30);
                 for s in &c.samples {

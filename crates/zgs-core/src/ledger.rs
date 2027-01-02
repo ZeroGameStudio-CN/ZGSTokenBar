@@ -387,10 +387,10 @@ impl UnifiedTokenSummary {
                 continue;
             };
             let priced = row.tokens.saturating_sub(row.unpriced_tokens);
-            if priced > 0 {
-                if let Some(usd) = row.usd_estimate.filter(|v| v.is_finite() && *v > 0.0) {
-                    return Some(usd / priced as f64);
-                }
+            if priced > 0
+                && let Some(usd) = row.usd_estimate.filter(|v| v.is_finite() && *v > 0.0)
+            {
+                return Some(usd / priced as f64);
             }
         }
         None
@@ -569,16 +569,19 @@ impl ExtLedgerOverlay {
     }
 }
 
+type DiskFileStamp = (u64, i64);
+type CachedCodexSummary = (CodexSummaryIndex, Option<DiskFileStamp>, NaiveDate);
+
 pub struct UnifiedTokenLedger {
     paths: AppPaths,
     codex_write_protected: bool,
     ext_write_protected: bool,
     cached_summary: UnifiedTokenSummary,
     last_summary_day: Option<NaiveDate>,
-    last_codex_sig: Option<(u64, i64)>,
-    last_ext_sig: Option<(u64, i64)>,
-    cached_codex_summary: Option<(CodexSummaryIndex, Option<(u64, i64)>, NaiveDate)>,
-    cached_ext_rollup: Option<(ExtRollup, Option<(u64, i64)>)>,
+    last_codex_sig: Option<DiskFileStamp>,
+    last_ext_sig: Option<DiskFileStamp>,
+    cached_codex_summary: Option<CachedCodexSummary>,
+    cached_ext_rollup: Option<(ExtRollup, Option<DiskFileStamp>)>,
     codex_overlay: Option<CodexLedgerOverlay>,
     ext_overlay: Option<ExtLedgerOverlay>,
     journals: HashMap<PathBuf, UsageJournal>,
@@ -1078,20 +1081,20 @@ impl UnifiedTokenLedger {
             // Reconcile any accidental lowercase-hashed duplicate from earlier build.
             if name.bytes().any(|b| b.is_ascii_uppercase()) {
                 let lower_key = sha256_hex(name.to_ascii_lowercase().as_bytes());
-                if let Some(&pos) = by_key.get(&lower_key) {
-                    if files[pos].spend_accounting_version.is_none() {
-                        by_key.remove(&lower_key);
-                        if by_key.contains_key(key) {
-                            files.swap_remove(pos);
-                            if let Some(moved) = files.get(pos) {
-                                by_key.insert(moved.key.clone(), pos);
-                            }
-                        } else {
-                            files[pos].key.clone_from(key);
-                            by_key.insert(key.clone(), pos);
+                if let Some(&pos) = by_key.get(&lower_key)
+                    && files[pos].spend_accounting_version.is_none()
+                {
+                    by_key.remove(&lower_key);
+                    if by_key.contains_key(key) {
+                        files.swap_remove(pos);
+                        if let Some(moved) = files.get(pos) {
+                            by_key.insert(moved.key.clone(), pos);
                         }
-                        changed = true;
+                    } else {
+                        files[pos].key.clone_from(key);
+                        by_key.insert(key.clone(), pos);
                     }
+                    changed = true;
                 }
             }
 
@@ -1148,7 +1151,7 @@ impl UnifiedTokenLedger {
             .filter(|(k, _)| !hot_keys.contains(*k))
             .map(|(k, (_, _, mt, _))| (*mt, k))
             .collect();
-        recent_keys.sort_by(|a, b| b.0.cmp(&a.0));
+        recent_keys.sort_by_key(|item| std::cmp::Reverse(item.0));
         for (_, k) in recent_keys {
             if hot_keys.len() >= HOT_LEDGER_SEED_LIMIT {
                 break;
@@ -1239,7 +1242,7 @@ impl UnifiedTokenLedger {
                         .filter(|(k, _)| !keys.contains(*k))
                         .map(|(k, v)| (v.last_write_time_utc_ticks, k))
                         .collect();
-                    rest.sort_by(|a, b| b.0.cmp(&a.0));
+                    rest.sort_by_key(|item| std::cmp::Reverse(item.0));
                     for (_, k) in rest {
                         if keys.len() >= HOT_LEDGER_SEED_LIMIT {
                             break;
@@ -1682,7 +1685,7 @@ impl UnifiedTokenLedger {
                     hot_keys.insert(k);
                 }
             }
-            hot_candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            hot_candidates.sort_by_key(|item| std::cmp::Reverse(item.0));
             for (_, k) in hot_candidates {
                 if hot_keys.len() >= HOT_LEDGER_SEED_LIMIT {
                     break;
@@ -1763,7 +1766,7 @@ impl UnifiedTokenLedger {
                         .filter(|(k, _)| !keys.contains(*k))
                         .map(|(k, v)| (v.last_write_utc_ticks, k))
                         .collect();
-                    rest.sort_by(|a, b| b.0.cmp(&a.0));
+                    rest.sort_by_key(|item| std::cmp::Reverse(item.0));
                     for (_, k) in rest {
                         if keys.len() >= HOT_LEDGER_SEED_LIMIT {
                             break;

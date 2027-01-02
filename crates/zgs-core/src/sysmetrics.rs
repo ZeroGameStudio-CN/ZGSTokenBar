@@ -8,6 +8,14 @@ use serde::{Deserialize, Serialize};
 use crate::paths::{AppPaths, FileLock, atomic_write_unlocked, read_to_string_bounded};
 
 const MAX_NET_HISTORY_BYTES: usize = 1024 * 1024;
+const FOREIGN_WRITER_QUIESCENCE_SECS: i64 = 35;
+const MAX_UNSAVED_NET_DELTAS: usize = 256;
+
+type NicSnapshotMap = HashMap<u64, (u64, u64, u64)>;
+
+fn clamp_u64_to_i64(v: u64) -> i64 {
+    v.min(i64::MAX as u64) as i64
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -76,7 +84,7 @@ pub struct SystemMetricsSampler {
     prev_proc_times: Option<(Instant, HashMap<u32, u64>)>,
     proc_info_buf: Vec<u64>,
     logical_cpus: usize,
-    prev_net: Option<(Instant, HashMap<u64, (u64, u64, u64)>)>,
+    prev_net: Option<(Instant, NicSnapshotMap)>,
     net_history: NetworkHistoryState,
     net_history_path: PathBuf,
     net_history_write_protected: bool,
@@ -85,6 +93,7 @@ pub struct SystemMetricsSampler {
     net_save_failed: bool,
     writer_id: String,
     last_net_save: Instant,
+    unsaved_net_deltas: Vec<(DateTime<Utc>, i64, i64)>,
     pdh_disk: Option<PdhDiskSampler>,
     pdh_gpu: Option<PdhGpuSampler>,
 }
@@ -94,12 +103,20 @@ impl SystemMetricsSampler {
         let hist_path = paths.network_history_path();
         let writer_id = uuid::Uuid::new_v4().simple().to_string();
         let now = Utc::now();
-        let (net_history, write_protected) = if hist_path.exists() {
+        let (net_history, write_protected, last_saved) = if hist_path.exists() {
             match read_to_string_bounded(&hist_path, MAX_NET_HISTORY_BYTES)
                 .ok()
                 .and_then(|s| serde_json::from_str::<NetworkHistoryState>(&s).ok())
             {
-                Some(h) if h.schema_version == 1 && h.received_bytes >= 0 && h.sent_bytes >= 0 => (h, false),
+                Some(mut h)
+                    if h.schema_version == 1 && h.received_bytes >= 0 && h.sent_bytes >= 0 =>
+                {
+                    let saved_at = h.saved_at;
+                    h.writer = writer_id.clone();
+                    h.writer_received_bytes = 0;
+                    h.writer_sent_bytes = 0;
+                    (h, false, Some(saved_at))
+                }
                 // Protect unreadable/corrupt existing history file rather than overwriting with zeros!
                 _ => (
                     NetworkHistoryState {
@@ -113,6 +130,7 @@ impl SystemMetricsSampler {
                         writer_sent_bytes: 0,
                     },
                     true,
+                    None,
                 ),
             }
         } else {
@@ -128,6 +146,7 @@ impl SystemMetricsSampler {
                     writer_sent_bytes: 0,
                 },
                 false,
+                None,
             )
         };
         let prev_net = read_nic_readings().map(|list| {
@@ -146,7 +165,7 @@ impl SystemMetricsSampler {
             proc_info_buf: Vec::new(),
             logical_cpus,
             prev_net,
-            last_saved: (!write_protected && hist_path.is_file()).then_some(net_history.saved_at),
+            last_saved,
             net_save_failed: write_protected,
             net_dirty: false,
             net_history,
@@ -154,9 +173,58 @@ impl SystemMetricsSampler {
             net_history_write_protected: write_protected,
             writer_id,
             last_net_save: Instant::now(),
+            unsaved_net_deltas: Vec::new(),
             pdh_disk: PdhDiskSampler::new(),
             pdh_gpu: PdhGpuSampler::new(),
         }
+    }
+
+    fn record_net_delta(&mut self, at: DateTime<Utc>, total_drx: u64, total_dtx: u64) {
+        if self.net_history_write_protected || (total_drx == 0 && total_dtx == 0) {
+            return;
+        }
+        let drx = clamp_u64_to_i64(total_drx);
+        let dtx = clamp_u64_to_i64(total_dtx);
+        self.net_history.received_bytes = self.net_history.received_bytes.saturating_add(drx);
+        self.net_history.sent_bytes = self.net_history.sent_bytes.saturating_add(dtx);
+        self.net_history.writer_received_bytes =
+            self.net_history.writer_received_bytes.saturating_add(drx);
+        self.net_history.writer_sent_bytes = self.net_history.writer_sent_bytes.saturating_add(dtx);
+        self.net_history.saved_at = at;
+        self.net_history.writer = self.writer_id.clone();
+        self.net_dirty = true;
+
+        if let Some(last) = self.unsaved_net_deltas.last_mut()
+            && last.0.timestamp() == at.timestamp()
+        {
+            last.0 = last.0.max(at);
+            last.1 = last.1.saturating_add(drx);
+            last.2 = last.2.saturating_add(dtx);
+        } else {
+            if self.unsaved_net_deltas.len() >= MAX_UNSAVED_NET_DELTAS {
+                let oldest = self.unsaved_net_deltas.remove(0);
+                if let Some(first) = self.unsaved_net_deltas.first_mut() {
+                    // Preserve the earlier timestamp so pre-foreign-flush bytes are never
+                    // misattributed as post-flush traffic.
+                    first.0 = first.0.min(oldest.0);
+                    first.1 = first.1.saturating_add(oldest.1);
+                    first.2 = first.2.saturating_add(oldest.2);
+                }
+            }
+            self.unsaved_net_deltas.push((at, drx, dtx));
+        }
+    }
+
+    fn unsaved_deltas_after(&self, cutoff: DateTime<Utc>) -> (i64, i64) {
+        let mut rx = 0i64;
+        let mut tx = 0i64;
+        for &(ts, drx, dtx) in &self.unsaved_net_deltas {
+            if ts > cutoff {
+                rx = rx.saturating_add(drx);
+                tx = tx.saturating_add(dtx);
+            }
+        }
+        (rx, tx)
     }
 
     /// Clear delta baselines after system sleep/resume so post-wake samples never spike.
@@ -226,18 +294,19 @@ impl SystemMetricsSampler {
                     let mut total_dtx = 0u64;
                     let mut max_iface_util: Option<f64> = None;
                     for (&luid, &(rx, tx, link_bps)) in &cur_map {
-                        if let Some(&(prx, ptx, _)) = prev_map.get(&luid) {
-                            if rx >= prx && tx >= ptx {
-                                let drx = rx - prx;
-                                let dtx = tx - ptx;
-                                total_drx = total_drx.saturating_add(drx);
-                                total_dtx = total_dtx.saturating_add(dtx);
-                                if link_bps > 0 {
-                                    // Legacy spec: busiest direction per adapter.
-                                    let peak_bits_s = (drx.max(dtx) as f64 / dt) * 8.0;
-                                    let u = (peak_bits_s / link_bps as f64 * 100.0).clamp(0.0, 100.0);
-                                    max_iface_util = Some(max_iface_util.map_or(u, |m| m.max(u)));
-                                }
+                        if let Some(&(prx, ptx, _)) = prev_map.get(&luid)
+                            && rx >= prx
+                            && tx >= ptx
+                        {
+                            let drx = rx - prx;
+                            let dtx = tx - ptx;
+                            total_drx = total_drx.saturating_add(drx);
+                            total_dtx = total_dtx.saturating_add(dtx);
+                            if link_bps > 0 {
+                                // Legacy spec: busiest direction per adapter.
+                                let peak_bits_s = (drx.max(dtx) as f64 / dt) * 8.0;
+                                let u = (peak_bits_s / link_bps as f64 * 100.0).clamp(0.0, 100.0);
+                                max_iface_util = Some(max_iface_util.map_or(u, |m| m.max(u)));
                             }
                         }
                     }
@@ -246,25 +315,7 @@ impl SystemMetricsSampler {
                     net_util = max_iface_util;
 
                     if !self.net_history_write_protected {
-                        if total_drx > 0 || total_dtx > 0 {
-                            self.net_history.received_bytes = self
-                                .net_history
-                                .received_bytes
-                                .saturating_add(total_drx as i64);
-                            self.net_history.sent_bytes =
-                                self.net_history.sent_bytes.saturating_add(total_dtx as i64);
-                            self.net_history.writer_received_bytes = self
-                                .net_history
-                                .writer_received_bytes
-                                .saturating_add(total_drx as i64);
-                            self.net_history.writer_sent_bytes = self
-                                .net_history
-                                .writer_sent_bytes
-                                .saturating_add(total_dtx as i64);
-                            self.net_history.saved_at = now;
-                            self.net_history.writer = self.writer_id.clone();
-                            self.net_dirty = true;
-                        }
+                        self.record_net_delta(now, total_drx, total_dtx);
 
                         if (self.net_dirty || self.last_saved.is_none())
                             && self.last_net_save.elapsed().as_secs() >= 30
@@ -305,45 +356,96 @@ impl SystemMetricsSampler {
 
     /// Lock-protected read-modify-write flush preventing concurrent regression of cumulative totals.
     pub fn flush(&mut self) {
+        self.flush_at(Utc::now(), false);
+    }
+
+    fn flush_at(&mut self, now: DateTime<Utc>, is_drop: bool) {
         if self.net_history_write_protected || (!self.net_dirty && self.last_saved.is_some()) {
             return;
         }
         self.last_net_save = Instant::now();
         self.net_save_failed = true;
-        let Ok(_lock) = FileLock::acquire(&self.net_history_path, Duration::from_secs(2)) else { return };
+        let Ok(_lock) = FileLock::acquire(&self.net_history_path, Duration::from_secs(2)) else {
+            return;
+        };
         match read_to_string_bounded(&self.net_history_path, MAX_NET_HISTORY_BYTES) {
             Ok(raw) => {
-                let Ok(disk) = serde_json::from_str::<NetworkHistoryState>(&raw) else { return };
+                let Ok(disk) = serde_json::from_str::<NetworkHistoryState>(&raw) else {
+                    return;
+                };
                 if disk.schema_version != 1 || disk.received_bytes < 0 || disk.sent_bytes < 0 {
                     return;
                 }
-                // A second writer observes the same system-wide NIC counters.
-                // Refuse to replace a newer writer rather than adding the same traffic twice.
-                if disk.writer != self.writer_id && self.last_saved.is_none_or(|ts| disk.saved_at > ts) {
-                    return;
+                let is_foreign_newer = disk.writer != self.writer_id
+                    && self.last_saved.is_none_or(|ts| disk.saved_at > ts);
+                if is_foreign_newer {
+                    // A second writer observes the same system-wide NIC counters.
+                    // Fold only traffic observed strictly after `disk.saved_at` on top of
+                    // disk totals so overlapping windows are never double-counted.
+                    let (post_rx, post_tx) = self.unsaved_deltas_after(disk.saved_at);
+                    let merged_since = self.net_history.since.min(disk.since);
+                    let merged_rx = self
+                        .net_history
+                        .received_bytes
+                        .max(disk.received_bytes.saturating_add(post_rx));
+                    let merged_tx = self
+                        .net_history
+                        .sent_bytes
+                        .max(disk.sent_bytes.saturating_add(post_tx));
+                    self.net_history.since = merged_since;
+                    self.net_history.received_bytes = merged_rx;
+                    self.net_history.sent_bytes = merged_tx;
+                    self.unsaved_net_deltas.retain(|(ts, _, _)| *ts > disk.saved_at);
+
+                    let has_unpersisted = merged_rx > disk.received_bytes
+                        || merged_tx > disk.sent_bytes
+                        || merged_since < disk.since;
+                    let quiescent = (now - disk.saved_at).num_seconds()
+                        >= FOREIGN_WRITER_QUIESCENCE_SECS;
+
+                    if !has_unpersisted {
+                        self.last_saved = Some(disk.saved_at);
+                        self.net_save_failed = false;
+                        self.net_dirty = false;
+                        self.unsaved_net_deltas.clear();
+                        return;
+                    }
+                    if !quiescent && !is_drop {
+                        // Adopt the fresher writer's snapshot and advance `last_saved` so we do
+                        // not ping-pong with an active peer, while taking over seamlessly on the
+                        // next flush once that writer becomes quiescent (e.g., after restart Drop).
+                        self.last_saved = Some(disk.saved_at);
+                        self.net_save_failed = false;
+                        self.net_dirty = true;
+                        return;
+                    }
+                } else {
+                    self.net_history.since = self.net_history.since.min(disk.since);
+                    self.net_history.received_bytes =
+                        self.net_history.received_bytes.max(disk.received_bytes);
+                    self.net_history.sent_bytes =
+                        self.net_history.sent_bytes.max(disk.sent_bytes);
                 }
-                self.net_history.since = self.net_history.since.min(disk.since);
-                self.net_history.received_bytes = self.net_history.received_bytes.max(disk.received_bytes);
-                self.net_history.sent_bytes = self.net_history.sent_bytes.max(disk.sent_bytes);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.last_saved.is_none() => {}
             Err(_) => return,
         }
         self.net_history.writer = self.writer_id.clone();
-        self.net_history.saved_at = Utc::now();
-        if let Ok(bytes) = serde_json::to_vec_pretty(&self.net_history) {
-            if atomic_write_unlocked(&self.net_history_path, &bytes).is_ok() {
-                self.last_saved = Some(self.net_history.saved_at);
-                self.net_save_failed = false;
-                self.net_dirty = false;
-            }
+        self.net_history.saved_at = now;
+        if let Ok(bytes) = serde_json::to_vec_pretty(&self.net_history)
+            && atomic_write_unlocked(&self.net_history_path, &bytes).is_ok()
+        {
+            self.last_saved = Some(self.net_history.saved_at);
+            self.net_save_failed = false;
+            self.net_dirty = false;
+            self.unsaved_net_deltas.clear();
         }
     }
 }
 
 impl Drop for SystemMetricsSampler {
     fn drop(&mut self) {
-        self.flush();
+        self.flush_at(Utc::now(), true);
     }
 }
 
@@ -559,7 +661,7 @@ fn sample_top_grouped_processes(
     let dt_100ns = prev_times
         .as_ref()
         .map(|(tp, _)| t_now.duration_since(*tp).as_secs_f64() * 10_000_000.0)
-        .filter(|&dt| dt >= 2_500_000.0 && dt <= 100_000_000.0);
+        .filter(|dt| (2_500_000.0..=100_000_000.0).contains(dt));
     let denom = dt_100ns.map(|dt| dt * (logical_cpus.max(1) as f64));
     let prev_map = prev_times.as_ref().map(|(_, m)| m);
 
@@ -947,5 +1049,136 @@ mod tests {
         if buf.capacity() == cap_after_first {
             assert_eq!(buf.as_ptr(), ptr_after_first, "steady-state sampling must reuse buffer without reallocating");
         }
+    }
+
+    fn write_net_history(path: &std::path::Path, state: &NetworkHistoryState) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec_pretty(state).unwrap()).unwrap();
+    }
+
+    fn read_net_history(path: &std::path::Path) -> NetworkHistoryState {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn flush_adopts_exiting_writer_without_double_counting_or_stranding_save_failed() {
+        let dir = std::env::temp_dir().join(format!("zgs-sysm-overlap-{}", uuid::Uuid::new_v4().simple()));
+        let paths = AppPaths::for_data_dir(dir.clone());
+        let hist_path = paths.network_history_path();
+        let t0 = DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z").unwrap().with_timezone(&Utc);
+        let t1 = t0 + chrono::Duration::seconds(60);
+        let t2 = t1 + chrono::Duration::seconds(2);
+
+        write_net_history(
+            &hist_path,
+            &NetworkHistoryState {
+                schema_version: 1,
+                since: t0,
+                received_bytes: 1_000,
+                sent_bytes: 400,
+                saved_at: t1,
+                writer: "old-instance".into(),
+                writer_received_bytes: 200,
+                writer_sent_bytes: 100,
+            },
+        );
+
+        let mut sampler = SystemMetricsSampler::new(&paths);
+        assert_eq!(sampler.last_saved, Some(t1));
+        assert!(!sampler.net_save_failed);
+
+        // Old instance exits at T2 > T1 with +100 rx / +50 tx (overlapping +50/+20 with new sampler).
+        write_net_history(
+            &hist_path,
+            &NetworkHistoryState {
+                schema_version: 1,
+                since: t0,
+                received_bytes: 1_100,
+                sent_bytes: 450,
+                saved_at: t2,
+                writer: "old-instance".into(),
+                writer_received_bytes: 300,
+                writer_sent_bytes: 150,
+            },
+        );
+
+        // New sampler observed +50/+20 before T2 (overlaps old) and +500/+250 strictly after T2.
+        sampler.record_net_delta(t1 + chrono::Duration::seconds(1), 50, 20);
+        sampler.record_net_delta(t2 + chrono::Duration::seconds(15), 500, 250);
+
+        // First flush at T2 + 28s (< 35s quiescence): adopts disk + post-T2 delta without double-counting
+        // and advances `last_saved` to T2 without marking `net_save_failed`.
+        sampler.flush_at(t2 + chrono::Duration::seconds(28), false);
+        assert!(!sampler.net_save_failed);
+        assert_eq!(sampler.last_saved, Some(t2));
+        assert_eq!(sampler.net_history.received_bytes, 1_600);
+        assert_eq!(sampler.net_history.sent_bytes, 700);
+        assert!(sampler.net_dirty);
+
+        // Next flush at T2 + 58s: old writer stayed quiescent (disk.saved_at == T2 <= last_saved),
+        // so new sampler seamlessly takes over persistence and writes exact merged totals.
+        sampler.record_net_delta(t2 + chrono::Duration::seconds(45), 100, 50);
+        let t_takeover = t2 + chrono::Duration::seconds(58);
+        sampler.flush_at(t_takeover, false);
+        assert!(!sampler.net_save_failed);
+        assert!(!sampler.net_dirty);
+        assert_eq!(sampler.last_saved, Some(t_takeover));
+
+        let on_disk = read_net_history(&hist_path);
+        assert_eq!(on_disk.writer, sampler.writer_id);
+        assert_eq!(on_disk.received_bytes, 1_700);
+        assert_eq!(on_disk.sent_bytes, 750);
+        assert_eq!(on_disk.since, t0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_recovers_when_file_was_absent_at_startup_and_created_by_another_writer() {
+        let dir = std::env::temp_dir().join(format!("zgs-sysm-absent-{}", uuid::Uuid::new_v4().simple()));
+        let paths = AppPaths::for_data_dir(dir.clone());
+        let hist_path = paths.network_history_path();
+        let t0 = DateTime::parse_from_rfc3339("2027-01-01T01:00:00Z").unwrap().with_timezone(&Utc);
+        let t_other = t0 + chrono::Duration::seconds(5);
+
+        let mut sampler = SystemMetricsSampler::new(&paths);
+        assert_eq!(sampler.last_saved, None);
+
+        // Another writer creates the file and exits.
+        write_net_history(
+            &hist_path,
+            &NetworkHistoryState {
+                schema_version: 1,
+                since: t0,
+                received_bytes: 300,
+                sent_bytes: 120,
+                saved_at: t_other,
+                writer: "other-writer".into(),
+                writer_received_bytes: 300,
+                writer_sent_bytes: 120,
+            },
+        );
+        sampler.record_net_delta(t_other + chrono::Duration::seconds(20), 200, 80);
+
+        // After quiescence (>= 35s), first flush adopts and persists immediately!
+        let t_flush = t_other + chrono::Duration::seconds(40);
+        sampler.flush_at(t_flush, false);
+        assert!(!sampler.net_save_failed);
+        assert!(!sampler.net_dirty);
+        assert_eq!(sampler.last_saved, Some(t_flush));
+        let on_disk = read_net_history(&hist_path);
+        assert_eq!(on_disk.writer, sampler.writer_id);
+        assert_eq!(on_disk.received_bytes, 500);
+        assert_eq!(on_disk.sent_bytes, 200);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clamp_u64_deltas_never_wraps_negative() {
+        assert_eq!(clamp_u64_to_i64(0), 0);
+        assert_eq!(clamp_u64_to_i64(42), 42);
+        assert_eq!(clamp_u64_to_i64(u64::MAX), i64::MAX);
+        assert_eq!(clamp_u64_to_i64((i64::MAX as u64) + 1), i64::MAX);
     }
 }

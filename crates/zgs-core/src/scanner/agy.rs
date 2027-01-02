@@ -20,6 +20,8 @@ const DB_TIMING_RETRY_WINDOW_SECS: i64 = 12;
 const MAX_COMPLETED_TOOL_STEPS: usize = 128;
 const MAX_VALID_RESPONSE_SECS: f64 = 900.0;
 
+type ResolvedPlannerStep = (i64, String, DateTime<Utc>, DateTime<Utc>, i64, Option<String>);
+
 // ═══════════════════════════════════════════════════════════════════════
 // AGY INCREMENTAL PARSER (authoritative SQLite step timings + multi-tool barrier!)
 // ═══════════════════════════════════════════════════════════════════════
@@ -290,11 +292,11 @@ impl AgyFileState {
         }
         self.provisional_probe_stamp = Some(stamp);
         self.provisional_probe_at = Some(now);
-        if let Some(enum_id) = crate::agy_db::read_conversation_model_enum(&db_path) {
-            if self.provisional_model_enum != Some(enum_id) {
-                self.provisional_model_enum = Some(enum_id);
-                self.provisional_model = None;
-            }
+        if let Some(enum_id) = crate::agy_db::read_conversation_model_enum(&db_path)
+            && self.provisional_model_enum != Some(enum_id)
+        {
+            self.provisional_model_enum = Some(enum_id);
+            self.provisional_model = None;
         }
     }
 
@@ -310,7 +312,7 @@ impl AgyFileState {
     pub(super) fn poll_file(&mut self, path: &Path, now: DateTime<Utc>) -> u64 {
         let Some((mut file, len)) = JsonlCursor::open(path) else { return 0 };
         let stamp = file.metadata().and_then(|m| m.modified()).ok();
-        if len < self.cursor.offset || (len == self.cursor.offset && self.cursor.modified != stamp) {
+        if self.cursor.needs_reset(&mut file, len, stamp) {
             self.reset_state();
         }
         self.cursor.modified = stamp;
@@ -323,17 +325,14 @@ impl AgyFileState {
             if let Ok(n) = file.read(&mut head) {
                 for raw_line in head[..n].split(|&b| b == b'\n') {
                     let line = strip_utf8_bom(raw_line);
-                    if contains_bytes(line, b"\"USER_INPUT\"") {
-                        if let Ok(v) = serde_json::from_slice::<Value>(line) {
-                            if v.get("type").and_then(|x| x.as_str()) == Some("USER_INPUT") {
-                                if let Some(t) =
-                                    v.get("content").and_then(|x| x.as_str()).and_then(sanitize_title)
-                                {
-                                    self.title = Some(t);
-                                    break;
-                                }
-                            }
-                        }
+                    if contains_bytes(line, b"\"USER_INPUT\"")
+                        && let Ok(v) = serde_json::from_slice::<Value>(line)
+                        && v.get("type").and_then(|x| x.as_str()) == Some("USER_INPUT")
+                        && let Some(t) =
+                            v.get("content").and_then(|x| x.as_str()).and_then(sanitize_title)
+                    {
+                        self.title = Some(t);
+                        break;
                     }
                 }
             }
@@ -534,7 +533,8 @@ impl AgyFileState {
         if !self.pending_tool_end_steps.is_empty() {
             let max_completed = tool_timings
                 .iter()
-                .filter_map(|&(_, completed_at)| (completed_at <= skew_cap).then(|| completed_at.min(now)))
+                .filter(|&&(_, completed_at)| completed_at <= skew_cap)
+                .map(|&(_, completed_at)| completed_at.min(now))
                 .max();
             let resolved_all = tool_timings.len() >= self.pending_tool_end_steps.len();
             if let Some(eff) = max_completed
@@ -577,7 +577,7 @@ impl AgyFileState {
     }
 
     pub(super) fn flush_pending_planner(&mut self, file_mtime: DateTime<Utc>, now: DateTime<Utc>) {
-        let mut resolved: Option<(i64, String, DateTime<Utc>, DateTime<Utc>, i64, Option<String>)> = None;
+        let mut resolved: Option<ResolvedPlannerStep> = None;
         let mut rejected_step: Option<i64> = None;
         if let Some(ref mut p) = self.pending_planner {
             if p.settled {
@@ -769,7 +769,7 @@ impl AgyFileState {
                 && is_tool_event(ev_type)
         });
         if is_tool_followup {
-            let mut finalized: Option<(i64, String, DateTime<Utc>, DateTime<Utc>, i64, Option<String>)> = None;
+            let mut finalized: Option<ResolvedPlannerStep> = None;
             let mut clear_pending = false;
             if let Some(p) = self.pending_planner.as_mut() {
                 if let Some(ts) = created {
@@ -971,7 +971,7 @@ impl AgyFileState {
             }
             let cold_gap = ((output as f64) / 10.0).clamp(60.0, 600.0) as i64;
             let mut tools = has_tools;
-            let mut finalized_same_step: Option<(i64, String, DateTime<Utc>, DateTime<Utc>, i64, Option<String>)> = None;
+            let mut finalized_same_step: Option<ResolvedPlannerStep> = None;
             let mut clear_same_step = false;
             if let Some(p) = self.pending_planner.as_mut() {
                 p.output = output;
@@ -1136,6 +1136,7 @@ impl AgyFileState {
         self.upsert_sample_for_turn(step, &tid, start, end, output, model, now);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upsert_sample_for_turn(
         &mut self,
         step: i64,

@@ -2277,10 +2277,10 @@ impl RouterClient {
                     .and_then(|x| x.as_f64())
                     .filter(|f| f.is_finite() && *f >= 0.0);
             }
-            if meta.groups.is_empty() {
-                if let Some(arr) = v.get("groups").and_then(|g| g.as_array()) {
-                    meta.groups = arr.clone();
-                }
+            if meta.groups.is_empty()
+                && let Some(arr) = v.get("groups").and_then(|g| g.as_array())
+            {
+                meta.groups = arr.clone();
             }
         };
 
@@ -2373,11 +2373,11 @@ impl RouterClient {
             let Some(row) = cursors[idx].rows.pop_front() else {
                 break;
             };
-            if let Some(id) = row["id"].as_str().or_else(|| row["requestId"].as_str()).filter(|x| !x.is_empty()) {
-                if !seen.insert((idx, id.to_owned())) {
-                    total = total.saturating_sub(1);
-                    continue;
-                }
+            if let Some(id) = row["id"].as_str().or_else(|| row["requestId"].as_str()).filter(|x| !x.is_empty())
+                && !seen.insert((idx, id.to_owned()))
+            {
+                total = total.saturating_sub(1);
+                continue;
             }
             if emitted >= offset {
                 items.push(row);
@@ -2405,6 +2405,7 @@ impl RouterClient {
         String::from_utf8(bytes).map_err(|e| e.to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn send_qualified_control(
         &self,
         instance_id: &str,
@@ -2436,7 +2437,24 @@ impl RouterClient {
             .send()
             .await
             .map_err(|e| format!("Control failed: {e}"))?;
-        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let bytes =
+            Self::read_body_bounded(resp, 4 * 1024 * 1024, "Router control response too large")
+                .await?;
+        if !status.is_success() {
+            let msg = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .or_else(|| v.get("detail"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| format!("Control returned HTTP {}", status.as_u16()));
+            return Err(msg);
+        }
+        let val: Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Router control JSON: {e}"))?;
         if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
             return Err(val
                 .get("error")
@@ -2623,14 +2641,13 @@ impl RouterClient {
                 if let Some(obj) = view.as_object_mut() {
                     obj.entry("projectKey")
                         .or_insert_with(|| Value::String(key.clone()));
-                    if !obj.contains_key("projectName") {
-                        if let Some(pname) = projects
+                    if !obj.contains_key("projectName")
+                        && let Some(pname) = projects
                             .iter()
                             .find(|p| p.get("key").and_then(|v| v.as_str()) == Some(key.as_str()))
                             .and_then(|p| p.get("name").and_then(|v| v.as_str()))
-                        {
-                            obj.insert("projectName".into(), Value::String(pname.to_string()));
-                        }
+                    {
+                        obj.insert("projectName".into(), Value::String(pname.to_string()));
                     }
                 }
                 let qcnt = view.get("queuedCount").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -3431,5 +3448,43 @@ mod tests {
         assert_eq!(m_ov.active_count, 3);
         assert_eq!(m_ov.active_gpu_count, 2);
         assert!(m_ov.active.iter().any(|e| e.host.as_deref() == Some("M5")));
+    }
+
+    #[tokio::test]
+    async fn send_qualified_control_checks_http_status_and_bounds_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (status, body) in [
+                ("500 Internal Server Error", r#"{"ok":true,"error":"backend down"}"#),
+                ("200 OK", r#"{"ok":true,"accepted":true}"#),
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = RouterClient::new(&format!("http://{addr}"));
+        let err = client
+            .send_qualified_control("inst", "proj", "req1", "cancel", None, None, false, None)
+            .await
+            .expect_err("HTTP 500 must fail even if body has ok=true");
+        assert!(err.contains("backend down"), "unexpected error: {err}");
+
+        let ok = client
+            .send_qualified_control("inst", "proj", "req2", "cancel", None, None, false, None)
+            .await
+            .expect("HTTP 200 ok=true must succeed");
+        assert_eq!(ok["accepted"], true);
+        server.await.unwrap();
     }
 }

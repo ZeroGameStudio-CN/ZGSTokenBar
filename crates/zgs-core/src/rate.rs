@@ -308,7 +308,7 @@ pub fn short_model_label_opt(raw: Option<&str>) -> Option<String> {
     }
     let low = tail.to_ascii_lowercase();
     let tokens: Vec<&str> = low
-        .split(|c: char| matches!(c, '-' | '_' | ' ' | '(' | ')' | ':' | '/'))
+        .split(['-', '_', ' ', '(', ')', ':', '/'])
         .filter(|s| !s.is_empty())
         .collect();
     if tokens.is_empty() {
@@ -386,13 +386,12 @@ pub fn short_model_label_opt(raw: Option<&str>) -> Option<String> {
     if tokens[0] == "gpt" {
         if let Some(ver_idx) = tokens.iter().skip(1).position(|t| is_version_token(t)).map(|i| i + 1) {
             let ver = tokens[ver_idx];
-            if let Some(&cand) = tokens.get(ver_idx + 1) {
-                if cand.bytes().all(|b| b.is_ascii_alphabetic())
-                    && !is_noise_suffix(cand)
-                    && !matches!(cand, "codex" | "chat" | "turbo" | "mini" | "nano" | "pro")
-                {
-                    return Some(capitalize_word(cand));
-                }
+            if let Some(&cand) = tokens.get(ver_idx + 1)
+                && cand.bytes().all(|b| b.is_ascii_alphabetic())
+                && !is_noise_suffix(cand)
+                && !matches!(cand, "codex" | "chat" | "turbo" | "mini" | "nano" | "pro")
+            {
+                return Some(capitalize_word(cand));
             }
             if has("mini") {
                 return Some(format!("{ver}-Mini"));
@@ -421,13 +420,12 @@ pub fn short_model_label_opt(raw: Option<&str>) -> Option<String> {
     if tokens[0] == "gemini" {
         if let Some(ver_idx) = tokens.iter().skip(1).position(|t| is_version_token(t)).map(|i| i + 1) {
             let ver = tokens[ver_idx];
-            if let Some(&cand) = tokens.get(ver_idx + 1) {
-                if cand.bytes().all(|b| b.is_ascii_alphabetic())
-                    && !is_noise_suffix(cand)
-                    && !matches!(cand, "pro" | "flash" | "lite" | "ultra" | "nano")
-                {
-                    return Some(capitalize_word(cand));
-                }
+            if let Some(&cand) = tokens.get(ver_idx + 1)
+                && cand.bytes().all(|b| b.is_ascii_alphabetic())
+                && !is_noise_suffix(cand)
+                && !matches!(cand, "pro" | "flash" | "lite" | "ultra" | "nano")
+            {
+                return Some(capitalize_word(cand));
             }
             if has("flash") && has("lite") {
                 return Some(format!("G{ver}-Lite"));
@@ -656,7 +654,7 @@ pub(crate) fn compute_rate_with_history(
     // Only confirmed pure-LLM duration samples feed reference speed estimation.
     let mut samples_desc: Vec<&ResponseSample> =
         samples.iter().filter(|s| s.output_tokens > 0 && s.is_pure_llm_duration).collect();
-    samples_desc.sort_by(|a, b| b.end.cmp(&a.end));
+    samples_desc.sort_by_key(|s| std::cmp::Reverse(s.end));
 
     // Deduplicate sessions by (provider, session_id), keeping freshest activity.
     let mut sess_map: HashMap<(&str, &str), &LiveSessionState> = HashMap::new();
@@ -750,11 +748,13 @@ pub(crate) fn compute_rate_with_history(
     let mut provider_latest_at: HashMap<String, DateTime<Utc>> = HashMap::new();
     let mut provider_latest_speed: HashMap<String, (DateTime<Utc>, f64)> = HashMap::new();
     let mut in_flight_intervals: Vec<InFlightInterval> = Vec::new();
+    type ModelBucketKey = (bool, String);
+    type GlobalModelCounts = BTreeMap<ModelBucketKey, (usize, usize, BTreeMap<String, usize>)>;
+    type ProviderModelCounts = HashMap<String, BTreeMap<ModelBucketKey, (usize, usize)>>;
+
     // Active (generating + tools) session counts grouped by `(pending, short_label)` globally and per provider.
-    let mut global_model_counts: BTreeMap<(bool, String), (usize, usize, BTreeMap<String, usize>)> =
-        BTreeMap::new();
-    let mut provider_model_counts: HashMap<String, BTreeMap<(bool, String), (usize, usize)>> =
-        HashMap::new();
+    let mut global_model_counts: GlobalModelCounts = BTreeMap::new();
+    let mut provider_model_counts: ProviderModelCounts = HashMap::new();
 
     for key in all_keys {
         let acc = per_session.get(&key);

@@ -167,7 +167,7 @@ impl CodexFileState {
     pub(super) fn poll_file(&mut self, path: &Path, now: DateTime<Utc>) -> u64 {
         let Some((mut file, len)) = JsonlCursor::open(path) else { return 0 };
         let stamp = file.metadata().and_then(|m| m.modified()).ok();
-        if len < self.cursor.offset || (len == self.cursor.offset && self.cursor.modified != stamp) {
+        if self.cursor.needs_reset(&mut file, len, stamp) {
             self.reset_state();
         }
         self.cursor.modified = stamp;
@@ -197,12 +197,10 @@ impl CodexFileState {
         let removed_pending = call_id.is_some_and(|cid| self.pending_tool_calls.remove(cid));
         self.last_activity = self.last_activity.max(at);
         // Only transition to `generating` once ALL parallel blocking tool calls have returned,
-        // and never overwrite an already-started next LLM call on a late/untracked async output.
+        // and never overwrite an already-started next LLM call or resurrect a completed/aborted turn.
         let waiting_for_tools = self.phase == "tools"
             || removed_pending
-            || (self.llm_call_start.is_none()
-                && self.phase != "completed"
-                && self.phase != "interrupted");
+            || (self.llm_call_start.is_none() && self.ended_at.is_none());
         if waiting_for_tools && self.pending_tool_calls.is_empty() && self.first_item_start.is_none() {
             self.awaiting_tool_outputs = false;
             self.llm_call_start = Some(at);
@@ -271,10 +269,10 @@ impl CodexFileState {
             return;
         };
         let payload = v.get("payload").unwrap_or(&v);
-        if v.get("type").and_then(|x| x.as_str()) == Some("session_meta") {
-            if let Some(cwd) = payload.get("cwd").and_then(|x| x.as_str()) {
-                self.project_name = dir_basename(cwd);
-            }
+        if v.get("type").and_then(|x| x.as_str()) == Some("session_meta")
+            && let Some(cwd) = payload.get("cwd").and_then(|x| x.as_str())
+        {
+            self.project_name = dir_basename(cwd);
         }
     }
 
@@ -343,12 +341,13 @@ impl CodexFileState {
                             prev.inp = new_in;
                             prev.cached = new_cached;
                             prev.cw = new_cw;
-                            if deltas.0 > 0 && is_immediate_open_tail {
-                                if prev.start.is_some_and(|st| {
+                            if deltas.0 > 0
+                                && is_immediate_open_tail
+                                && prev.start.is_some_and(|st| {
                                     normalize_sample_window(st, at.max(prev.end), new_out, now).is_some()
-                                }) {
-                                    prev.end = prev.end.max(at);
-                                }
+                                })
+                            {
+                                prev.end = prev.end.max(at);
                             }
                             let had_sample = prev.has_sample;
                             let info = (deltas.0 > 0).then(|| {
@@ -376,44 +375,42 @@ impl CodexFileState {
                             orig_effort,
                             had_sample,
                         )) = update_sample_info
-                        {
-                            if let Some((norm_start, norm_end)) =
+                            && let Some((norm_start, norm_end)) =
                                 normalize_sample_window(orig_start, orig_end, new_out, now)
-                            {
-                                if !had_sample {
-                                    // Initial record had 0 output_tokens; materialize the sample now!
-                                    self.push_sample(
-                                        orig_start,
-                                        orig_end,
-                                        new_out,
-                                        orig_model,
-                                        orig_effort,
-                                        Some(rid.clone()),
-                                        now,
-                                    );
-                                    if let Some(prev) = self.applied_response_usage.get_mut(rid) {
-                                        prev.has_sample = true;
-                                    }
-                                } else {
-                                    let dur = ((norm_end - norm_start).num_milliseconds() as f64 / 1000.0)
-                                        .clamp(0.5, 900.0);
-                                    if let Some(existing) = self
-                                        .samples
-                                        .iter_mut()
-                                        .find(|s| s.sample_key.as_deref() == Some(rid.as_str()))
-                                    {
-                                        existing.start = norm_start;
-                                        existing.end = norm_end;
-                                        existing.output_tokens = existing.output_tokens.max(new_out);
-                                    }
-                                    self.turn_llm.record(
-                                        Some(rid.as_str()),
-                                        orig_model.as_deref(),
-                                        orig_effort.as_deref(),
-                                        new_out,
-                                        dur,
-                                    );
+                        {
+                            if !had_sample {
+                                // Initial record had 0 output_tokens; materialize the sample now!
+                                self.push_sample(
+                                    orig_start,
+                                    orig_end,
+                                    new_out,
+                                    orig_model,
+                                    orig_effort,
+                                    Some(rid.clone()),
+                                    now,
+                                );
+                                if let Some(prev) = self.applied_response_usage.get_mut(rid) {
+                                    prev.has_sample = true;
                                 }
+                            } else {
+                                let dur = ((norm_end - norm_start).num_milliseconds() as f64 / 1000.0)
+                                    .clamp(0.5, 900.0);
+                                if let Some(existing) = self
+                                    .samples
+                                    .iter_mut()
+                                    .find(|s| s.sample_key.as_deref() == Some(rid.as_str()))
+                                {
+                                    existing.start = norm_start;
+                                    existing.end = norm_end;
+                                    existing.output_tokens = existing.output_tokens.max(new_out);
+                                }
+                                self.turn_llm.record(
+                                    Some(rid.as_str()),
+                                    orig_model.as_deref(),
+                                    orig_effort.as_deref(),
+                                    new_out,
+                                    dur,
+                                );
                             }
                         }
                     }
@@ -441,10 +438,10 @@ impl CodexFileState {
                     self.turn_id = Some("bootstrap-turn".to_string());
                 }
                 self.started_at = Some(effective_call_start.unwrap_or(at));
-            } else if let Some(cs) = effective_call_start {
-                if self.started_at.is_some_and(|s| cs < s) {
-                    self.started_at = Some(cs);
-                }
+            } else if let Some(cs) = effective_call_start
+                && self.started_at.is_some_and(|s| cs < s)
+            {
+                self.started_at = Some(cs);
             }
 
             if let Some(usage) = payload.get("usage") {
@@ -520,10 +517,10 @@ impl CodexFileState {
         }
 
         if rtype == "session_meta" || rtype == "turn_context" {
-            if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str()) {
-                if let Some(name) = dir_basename(cwd) {
-                    self.project_name = Some(name);
-                }
+            if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str())
+                && let Some(name) = dir_basename(cwd)
+            {
+                self.project_name = Some(name);
             }
             if rtype == "turn_context" {
                 if let Some(m) = payload.get("model").and_then(|v| v.as_str()) {
@@ -717,18 +714,18 @@ impl CodexFileState {
                     };
                     if let Some(d) = delta_out {
                         self.turn_output = self.turn_output.saturating_add(d);
-                        if d > 0 {
-                            if let Some(start) = self.llm_call_start {
-                                self.push_sample(
-                                    start,
-                                    at,
-                                    d,
-                                    self.model.clone(),
-                                    self.effort.clone(),
-                                    None,
-                                    now,
-                                );
-                            }
+                        if d > 0
+                            && let Some(start) = self.llm_call_start
+                        {
+                            self.push_sample(
+                                start,
+                                at,
+                                d,
+                                self.model.clone(),
+                                self.effort.clone(),
+                                None,
+                                now,
+                            );
                         }
                     }
                     if let Some(di) = delta_in {
@@ -753,11 +750,16 @@ impl CodexFileState {
                     self.first_item_start = None;
                     self.last_activity = self.last_activity.max(at);
                 } else if self.saw_usage_record && changed {
-                    // Post-tool token_count only starts the next LLM call if no blocking tool calls remain
+                    // Post-tool token_count only starts the next LLM call if the turn is still active,
+                    // no LLM call is already in progress, no blocking tool calls remain,
                     // and the next call hasn't already begun emitting reasoning/messages.
                     self.observed_at = Some(self.observed_at.map_or(at, |p| p.max(at)));
                     self.last_activity = self.last_activity.max(at);
-                    if self.pending_tool_calls.is_empty() && self.first_item_start.is_none() {
+                    if self.ended_at.is_none()
+                        && self.llm_call_start.is_none()
+                        && self.pending_tool_calls.is_empty()
+                        && self.first_item_start.is_none()
+                    {
                         self.awaiting_tool_outputs = false;
                         self.llm_call_start = Some(at);
                         self.llm_call_start_inferred = false;
@@ -790,16 +792,18 @@ impl CodexFileState {
                 self.awaiting_tool_outputs = false;
                 self.last_completed_response_id = None;
                 self.last_activity = self.last_activity.max(at);
-                if let Some(ms) = payload.get("time_to_first_token_ms").and_then(|v| v.as_f64()) {
-                    if ms.is_finite() && ms >= 0.0 {
-                        self.first_token_secs = Some(ms / 1000.0);
-                    }
+                if let Some(ms) = payload.get("time_to_first_token_ms").and_then(|v| v.as_f64())
+                    && ms.is_finite()
+                    && ms >= 0.0
+                {
+                    self.first_token_secs = Some(ms / 1000.0);
                 }
             }
             _ => {}
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_sample(
         &mut self,
         start: DateTime<Utc>,

@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -65,17 +66,96 @@ pub struct AppPaths {
     pub bridge_registry: PathBuf,
 }
 
+/// Query the true OS Roaming AppData folder via Win32 `SHGetKnownFolderPath(FOLDERID_RoamingAppData)`,
+/// immune to process `$APPDATA` overrides from sandboxes or test harnesses.
+#[cfg(windows)]
+pub fn os_roaming_appdata_dir() -> Option<PathBuf> {
+    static CACHED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED.get_or_init(query_win32_roaming_appdata_dir).clone()
+}
+
+#[cfg(not(windows))]
+pub fn os_roaming_appdata_dir() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+fn query_win32_roaming_appdata_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::GUID;
+
+    // FOLDERID_RoamingAppData = {3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}
+    const FOLDERID_ROAMING_APPDATA: GUID =
+        GUID::from_u128(0x3EB685DB_65F9_4CF6_A03A_E3EF65729F3D);
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const GUID,
+            dw_flags: u32,
+            h_token: *mut core::ffi::c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *const core::ffi::c_void);
+    }
+
+    unsafe {
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(
+            &FOLDERID_ROAMING_APPDATA,
+            0,
+            std::ptr::null_mut(),
+            &mut raw,
+        );
+        let result = if hr >= 0 && !raw.is_null() {
+            let mut len = 0usize;
+            while len < 32_768 && *raw.add(len) != 0 {
+                len += 1;
+            }
+            if len > 0 {
+                Some(PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw, len))))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if !raw.is_null() {
+            CoTaskMemFree(raw.cast());
+        }
+        result
+    }
+}
+
+fn resolve_data_root(
+    env_override: Option<&str>,
+    env_roaming: &Path,
+    os_roaming: Option<&Path>,
+) -> (PathBuf, bool) {
+    let env_default_data = env_roaming.join("ZGSTokenBar");
+    let data_dir = match env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => PathBuf::from(v),
+        None => env_default_data.clone(),
+    };
+    let production_data = os_roaming
+        .map(|p| p.join("ZGSTokenBar"))
+        .unwrap_or(env_default_data);
+    let same = normalize_abs_cmp(&data_dir) == normalize_abs_cmp(&production_data);
+    (data_dir, !same)
+}
+
 impl AppPaths {
     pub fn resolve() -> Self {
-        let default_data = appdata_roaming().join("ZGSTokenBar");
-        let (data_dir, isolated_data_root) = match std::env::var("ZGSTOKENBAR_DATA_DIRECTORY") {
-            Ok(v) if !v.trim().is_empty() => {
-                let p = PathBuf::from(v.trim());
-                let same = normalize_cmp(&p) == normalize_cmp(&default_data);
-                (p, !same)
-            }
-            _ => (default_data, false),
-        };
+        let env_override = std::env::var("ZGSTOKENBAR_DATA_DIRECTORY").ok();
+        let env_roaming = appdata_roaming();
+        let os_roaming = os_roaming_appdata_dir();
+        let (data_dir, isolated_data_root) =
+            resolve_data_root(env_override.as_deref(), &env_roaming, os_roaming.as_deref());
         let home = user_home();
         let cockpit_dir = env_path("COCKPIT_TOOLS_DATA_DIR")
             .unwrap_or_else(|| home.join(".antigravity_cockpit"));
@@ -86,12 +166,13 @@ impl AppPaths {
             .unwrap_or_else(|| home.join(".gemini").join("antigravity"));
         let local_appdata = appdata_local();
         let cockpit_agy_root = env_path("COCKPIT_ANTIGRAVITY_ROOT").unwrap_or_else(|| {
-            if isolated_data_root && explicit_agy.is_some() {
-                if let Some(real_prof) = crate::env_hygiene::os_user_profile_dir() {
-                    let host_local = real_prof.join("AppData").join("Local");
-                    if normalize_cmp(&local_appdata) == normalize_cmp(&host_local) {
-                        return data_dir.join("cockpit-tools-antigravity");
-                    }
+            if isolated_data_root
+                && explicit_agy.is_some()
+                && let Some(real_prof) = crate::env_hygiene::os_user_profile_dir()
+            {
+                let host_local = real_prof.join("AppData").join("Local");
+                if normalize_abs_cmp(&local_appdata) == normalize_abs_cmp(&host_local) {
+                    return data_dir.join("cockpit-tools-antigravity");
                 }
             }
             local_appdata.join("CockpitTools-Antigravity")
@@ -415,6 +496,48 @@ pub fn normalize_cmp(p: &Path) -> String {
     s.trim_end_matches('\\').to_ascii_lowercase()
 }
 
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn lexical_normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Normalize a path via `std::path::absolute()` (stripping Windows `\\?\` verbatim prefixes
+/// and collapsing `.` / `..` segments) for reliable canonical path comparison.
+pub(crate) fn normalize_abs_cmp(p: &Path) -> String {
+    let stripped = strip_verbatim_prefix(p);
+    let abs = std::path::absolute(&stripped).unwrap_or(stripped);
+    let abs_stripped = strip_verbatim_prefix(&abs);
+    let norm = lexical_normalize(&abs_stripped);
+    normalize_cmp(&norm)
+}
+
 /// Cross-process lock file matching existing `.wmt.lock` convention.
 pub struct FileLock {
     _file: File,
@@ -438,10 +561,9 @@ impl FileLock {
                 .read(true)
                 .write(true)
                 .open(&lock_path)
+                && try_lock_exclusive(&file)
             {
-                if try_lock_exclusive(&file) {
-                    return Ok(Self { _file: file });
-                }
+                return Ok(Self { _file: file });
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
@@ -737,5 +859,60 @@ mod tests {
             BoundedLine::Skipped { bytes_read: 300, ended_nl: false }
         );
         assert_eq!(read_bounded_line(&mut reader, &mut buf, 128, 64).unwrap(), BoundedLine::Eof);
+    }
+
+    #[test]
+    fn resolve_data_root_isolates_overridden_appdata_and_canonicalizes_real_root() {
+        let os_roaming = Path::new(r"C:\Users\alice\AppData\Roaming");
+
+        // Normal desktop launch: matches OS Roaming AppData -> not isolated.
+        let (dir, iso) = resolve_data_root(None, os_roaming, Some(os_roaming));
+        assert_eq!(dir, PathBuf::from(r"C:\Users\alice\AppData\Roaming\ZGSTokenBar"));
+        assert!(!iso);
+
+        // Sandbox overrides $APPDATA without ZGSTOKENBAR_DATA_DIRECTORY -> MUST be isolated!
+        let sandbox_roaming = Path::new(r"C:\Temp\sandbox\Roaming");
+        let (dir, iso) = resolve_data_root(None, sandbox_roaming, Some(os_roaming));
+        assert_eq!(dir, PathBuf::from(r"C:\Temp\sandbox\Roaming\ZGSTokenBar"));
+        assert!(iso);
+
+        // Sandbox overrides $APPDATA and sets ZGSTOKENBAR_DATA_DIRECTORY=%APPDATA%\ZGSTokenBar -> isolated!
+        let (_, iso) = resolve_data_root(
+            Some(r"C:\Temp\sandbox\Roaming\ZGSTokenBar"),
+            sandbox_roaming,
+            Some(os_roaming),
+        );
+        assert!(iso);
+
+        // Non-canonical paths targeting the real OS Roaming AppData -> NOT isolated!
+        for raw in [
+            r"\\?\C:\Users\alice\AppData\Roaming\ZGSTokenBar\",
+            r"C:/Users/alice/AppData/Roaming/./other/../ZGSTokenBar/.",
+            r"\\?\C:\Users\ALICE\AppData\Roaming\foo\..\ZGSTokenBar",
+        ] {
+            let (_, iso) = resolve_data_root(Some(raw), os_roaming, Some(os_roaming));
+            assert!(!iso, "expected non-canonical production path `{raw}` not to be isolated");
+        }
+
+        // Fallback when Win32 SHGetKnownFolderPath is unavailable: compares against env_roaming.
+        let (_, iso_same) = resolve_data_root(
+            Some(r"\\?\C:\Temp\sandbox\Roaming\.\ZGSTokenBar"),
+            sandbox_roaming,
+            None,
+        );
+        assert!(!iso_same);
+        let (_, iso_diff) = resolve_data_root(
+            Some(r"C:\Temp\other\ZGSTokenBar"),
+            sandbox_roaming,
+            None,
+        );
+        assert!(iso_diff);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn os_roaming_appdata_dir_returns_existing_directory() {
+        let dir = os_roaming_appdata_dir().expect("SHGetKnownFolderPath(FOLDERID_RoamingAppData) must succeed");
+        assert!(dir.is_dir(), "expected existing directory: {}", dir.display());
     }
 }

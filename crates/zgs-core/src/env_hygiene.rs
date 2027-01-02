@@ -124,10 +124,10 @@ pub fn is_isolated_agent_home(
     if cand_norm.is_empty() {
         return false;
     }
-    if let Some(real) = os_profile_dir {
-        if cand_norm == normalize_path_key(&real.to_string_lossy()) {
-            return false;
-        }
+    if let Some(real) = os_profile_dir
+        && cand_norm == normalize_path_key(&real.to_string_lossy())
+    {
+        return false;
     }
     if has_known_isolated_agent_segment(candidate) {
         return true;
@@ -171,10 +171,11 @@ fn is_antigravity_shim_path_entry(entry: &str, explicit_shim_dir_norm: Option<&s
     if norm.is_empty() {
         return false;
     }
-    if let Some(shim) = explicit_shim_dir_norm {
-        if !shim.is_empty() && norm == shim {
-            return true;
-        }
+    if let Some(shim) = explicit_shim_dir_norm
+        && !shim.is_empty()
+        && norm == shim
+    {
+        return true;
     }
     norm.contains("\\plugin_cli_shims\\agy-plugin-cli-")
 }
@@ -245,10 +246,10 @@ pub fn resolve_user_home_from_env(
     match raw {
         Some(val) => {
             let candidate = PathBuf::from(val);
-            if is_isolated_agent_home(&candidate, os_profile_dir, vars) {
-                if let Some(real) = os_profile_dir {
-                    return real.to_path_buf();
-                }
+            if is_isolated_agent_home(&candidate, os_profile_dir, vars)
+                && let Some(real) = os_profile_dir
+            {
+                return real.to_path_buf();
             }
             candidate
         }
@@ -274,15 +275,15 @@ pub fn sanitize_detached_app_env_with_profile(
 
     if let Some(real) = os_profile_dir {
         let real_str = real.to_string_lossy().to_string();
-        if let Some(up) = lookup_env_ci(vars, "USERPROFILE").map(str::to_string) {
-            if is_isolated_agent_home(Path::new(&up), Some(real), vars) {
-                polluted_home_norms.push(normalize_path_key(&up));
-                let orig_key = vars
-                    .get("USERPROFILE")
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_else(|| "USERPROFILE".to_string());
-                vars.insert("USERPROFILE".to_string(), (orig_key, real_str.clone()));
-            }
+        if let Some(up) = lookup_env_ci(vars, "USERPROFILE").map(str::to_string)
+            && is_isolated_agent_home(Path::new(&up), Some(real), vars)
+        {
+            polluted_home_norms.push(normalize_path_key(&up));
+            let orig_key = vars
+                .get("USERPROFILE")
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| "USERPROFILE".to_string());
+            vars.insert("USERPROFILE".to_string(), (orig_key, real_str.clone()));
         }
         if let Some(home) = lookup_env_ci(vars, "HOME").map(str::to_string) {
             let home_norm = normalize_path_key(&home);
@@ -298,18 +299,17 @@ pub fn sanitize_detached_app_env_with_profile(
         }
     }
 
-    if let Some((path_key, path_val)) = vars.get("PATH").cloned() {
-        if let Some(cleaned) =
+    if let Some((path_key, path_val)) = vars.get("PATH").cloned()
+        && let Some(cleaned) =
             strip_antigravity_shims_from_path(&path_val, explicit_shim_dir.as_deref())
-        {
-            vars.insert("PATH".to_string(), (path_key, cleaned));
-        }
+    {
+        vars.insert("PATH".to_string(), (path_key, cleaned));
     }
 
-    if let Some(gemini_home) = lookup_env_ci(vars, "GEMINI_HOME_DIR") {
-        if is_polluted_gemini_home(gemini_home, &polluted_home_norms) {
-            vars.remove("GEMINI_HOME_DIR");
-        }
+    if let Some(gemini_home) = lookup_env_ci(vars, "GEMINI_HOME_DIR")
+        && is_polluted_gemini_home(gemini_home, &polluted_home_norms)
+    {
+        vars.remove("GEMINI_HOME_DIR");
     }
 
     vars.retain(|_, (k, _)| !is_detached_app_strip_var(k));
@@ -326,7 +326,7 @@ pub fn compute_agy_cli_env_plan(
     let mut set_vars = Vec::new();
     let mut polluted_home_norms = Vec::new();
 
-    for (_, (k, _)) in vars {
+    for (k, _) in vars.values() {
         if is_agy_child_strip_var(k) {
             remove_keys.push(k.clone());
         }
@@ -334,15 +334,15 @@ pub fn compute_agy_cli_env_plan(
 
     if let Some(real) = os_profile_dir {
         let real_str = real.to_string_lossy().to_string();
-        if let Some(up) = lookup_env_ci(vars, "USERPROFILE") {
-            if is_isolated_agent_home(Path::new(up), Some(real), vars) {
-                polluted_home_norms.push(normalize_path_key(up));
-                let orig_key = vars
-                    .get("USERPROFILE")
-                    .map(|(k, _)| k.clone())
-                    .unwrap_or_else(|| "USERPROFILE".to_string());
-                set_vars.push((orig_key, real_str.clone()));
-            }
+        if let Some(up) = lookup_env_ci(vars, "USERPROFILE")
+            && is_isolated_agent_home(Path::new(up), Some(real), vars)
+        {
+            polluted_home_norms.push(normalize_path_key(up));
+            let orig_key = vars
+                .get("USERPROFILE")
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| "USERPROFILE".to_string());
+            set_vars.push((orig_key, real_str.clone()));
         }
         if let Some(home) = lookup_env_ci(vars, "HOME") {
             let home_norm = normalize_path_key(home);
@@ -358,18 +358,17 @@ pub fn compute_agy_cli_env_plan(
         }
     }
 
-    if let Some((gemini_key, gemini_val)) = vars.get("GEMINI_HOME_DIR") {
-        if is_polluted_gemini_home(gemini_val, &polluted_home_norms) {
-            remove_keys.push(gemini_key.clone());
-        }
+    if let Some((gemini_key, gemini_val)) = vars.get("GEMINI_HOME_DIR")
+        && is_polluted_gemini_home(gemini_val, &polluted_home_norms)
+    {
+        remove_keys.push(gemini_key.clone());
     }
 
-    if let Some((path_key, path_val)) = vars.get("PATH") {
-        if let Some(cleaned) =
+    if let Some((path_key, path_val)) = vars.get("PATH")
+        && let Some(cleaned) =
             strip_antigravity_shims_from_path(path_val, explicit_shim_dir.as_deref())
-        {
-            set_vars.push((path_key.clone(), cleaned));
-        }
+    {
+        set_vars.push((path_key.clone(), cleaned));
     }
 
     AgyCliEnvPlan {

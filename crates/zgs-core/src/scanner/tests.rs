@@ -351,12 +351,12 @@ fn codex_rotating_sweep_discovers_frozen_file_beyond_88_and_evicts_idle_extra() 
 
     let mut scanner = UnifiedConversationScanner::new();
     // Pre-fill all 16 extra tracked slots with idle (completed) sessions outside top-24 so eviction is exercised too!
-    for i in 24..40usize {
+    for (i, fp) in file_paths.iter().enumerate().take(40).skip(24) {
         let mut idle = CodexFileState::new(format!("sid{i:03}"), paths.codex_home.clone(), "Codex".into());
         idle.phase = "completed".into();
         idle.ended_at = Some(now - Duration::seconds(60));
         idle.last_activity = now - Duration::seconds(60);
-        scanner.codex.insert(file_paths[i].clone(), idle);
+        scanner.codex.insert(fp.clone(), idle);
     }
 
     // Sweep 1 probes first 64 tail candidates (indices 24..87); sweep 2 (11s later) rotates into indices 88..109 and discovers #105!
@@ -682,26 +682,23 @@ fn scanner_refresh_preserves_in_flight_sparkline_history_between_180s_and_240s()
         let cdir = dynamic_sessions_dir(&paths.codex_home, now);
         fs::create_dir_all(&cdir).unwrap();
         let cfile = cdir.join("rollout-2026-12-26T00-00-00-c_hist.jsonl");
+        let ref_start_s = ref_start.to_rfc3339();
+        let ref_end_s = ref_end.to_rfc3339();
+        let gen_start_s = gen_start.to_rfc3339();
         fs::write(
             &cfile,
             format!(
-                "{}\n{}\n{}\n{}\n",
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t1"}}}}"#,
-                    ref_start.to_rfc3339()
+                concat!(
+                    r#"{{"timestamp":"{0}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t1"}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":"{1}","type":"token_usage_record","payload":{{"response_id":"r1","model":"gpt-6.3-astra","usage":{{"output_tokens":500}}}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":"{1}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t1"}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":"{2}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t2"}}}}"#,
+                    "\n",
                 ),
-                format!(
-                    r#"{{"timestamp":"{}","type":"token_usage_record","payload":{{"response_id":"r1","model":"gpt-6.3-astra","usage":{{"output_tokens":500}}}}}}"#,
-                    ref_end.to_rfc3339()
-                ),
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t1"}}}}"#,
-                    ref_end.to_rfc3339()
-                ),
-                format!(
-                    r#"{{"timestamp":"{}","type":"event_msg","payload":{{"type":"task_started","turn_id":"t2"}}}}"#,
-                    gen_start.to_rfc3339()
-                ),
+                ref_start_s, ref_end_s, gen_start_s,
             ),
         )
         .unwrap();
@@ -713,19 +710,15 @@ fn scanner_refresh_preserves_in_flight_sparkline_history_between_180s_and_240s()
         fs::write(
             &afile,
             format!(
-                "{}\n{}\n{}\n",
-                format!(
-                    r#"{{"step_index":1,"type":"USER_INPUT","status":"DONE","created_at":"{}","content":"q1"}}"#,
-                    ref_start.to_rfc3339()
+                concat!(
+                    r#"{{"step_index":1,"type":"USER_INPUT","status":"DONE","created_at":"{0}","content":"q1"}}"#,
+                    "\n",
+                    r#"{{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{0}","model":"gemini-4-neon","output_tokens":500,"tool_calls":[]}}"#,
+                    "\n",
+                    r#"{{"step_index":3,"type":"USER_INPUT","status":"DONE","created_at":"{1}","content":"q2"}}"#,
+                    "\n",
                 ),
-                format!(
-                    r#"{{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"gemini-4-neon","output_tokens":500,"tool_calls":[]}}"#,
-                    ref_start.to_rfc3339()
-                ),
-                format!(
-                    r#"{{"step_index":3,"type":"USER_INPUT","status":"DONE","created_at":"{}","content":"q2"}}"#,
-                    gen_start.to_rfc3339()
-                ),
+                ref_start_s, gen_start_s,
             ),
         )
         .unwrap();
@@ -739,19 +732,15 @@ fn scanner_refresh_preserves_in_flight_sparkline_history_between_180s_and_240s()
         fs::write(
             &clfile,
             format!(
-                "{}\n{}\n{}\n",
-                format!(
-                    r#"{{"timestamp":"{}","type":"user","message":{{"content":"q1"}}}}"#,
-                    ref_start.to_rfc3339()
+                concat!(
+                    r#"{{"timestamp":"{0}","type":"user","message":{{"content":"q1"}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":"{1}","type":"assistant","message":{{"id":"m1","model":"claude-opus","stop_reason":"end_turn","usage":{{"output_tokens":500}}}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":"{2}","type":"user","message":{{"content":"q2"}}}}"#,
+                    "\n",
                 ),
-                format!(
-                    r#"{{"timestamp":"{}","type":"assistant","message":{{"id":"m1","model":"claude-opus","stop_reason":"end_turn","usage":{{"output_tokens":500}}}}}}"#,
-                    ref_end.to_rfc3339()
-                ),
-                format!(
-                    r#"{{"timestamp":"{}","type":"user","message":{{"content":"q2"}}}}"#,
-                    gen_start.to_rfc3339()
-                ),
+                ref_start_s, ref_end_s, gen_start_s,
             ),
         )
         .unwrap();
@@ -764,23 +753,20 @@ fn scanner_refresh_preserves_in_flight_sparkline_history_between_180s_and_240s()
         fs::write(
             gdir.join("usage.json"),
             format!(
-                r#"{{"turns":[{{"turnNumber":2,"primaryModelId":"grok-4","outputTokens":0,"startedAt":"{}"}}]}}"#,
-                gen_start.to_rfc3339()
+                r#"{{"turns":[{{"turnNumber":2,"primaryModelId":"grok-4","outputTokens":0,"startedAt":"{gen_start_s}"}}]}}"#,
             ),
         )
         .unwrap();
         fs::write(
             gdir.join("updates.jsonl"),
             format!(
-                "{}\n{}\n",
-                format!(
-                    r#"{{"timestamp":"{}","params":{{"update":{{"sessionUpdate":"turn_completed","turnNumber":1,"modelId":"grok-4","usage":{{"outputTokens":500,"apiDurationMs":10000}}}}}}}}"#,
-                    ref_end.to_rfc3339()
+                concat!(
+                    r#"{{"timestamp":"{0}","params":{{"update":{{"sessionUpdate":"turn_completed","turnNumber":1,"modelId":"grok-4","usage":{{"outputTokens":500,"apiDurationMs":10000}}}}}}}}"#,
+                    "\n",
+                    r#"{{"timestamp":"{1}","params":{{"update":{{"sessionUpdate":"agent_message_chunk","text":"thinking"}}}}}}"#,
+                    "\n",
                 ),
-                format!(
-                    r#"{{"timestamp":"{}","params":{{"update":{{"sessionUpdate":"agent_message_chunk","text":"thinking"}}}}}}"#,
-                    gen_start.to_rfc3339()
-                ),
+                ref_end_s, gen_start_s,
             ),
         )
         .unwrap();
@@ -3042,6 +3028,277 @@ fn agy_replay_stale_tool_partial_db_finish_ttft_and_zombie_rejection_guards() {
         true,
     );
     assert_eq!(r2_fin.phase, "completed", "finish RUNNING->DONE replay must stay completed");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn claude_late_usage_only_replay_never_resurrects_system_ended_turn() {
+    let now = Utc::now();
+
+    // Case 1: assistant with stop_reason="tool_use" ended by system:turn_duration, followed by late usage replay
+    let mut st = ClaudeFileState::new("c-late-tool".into());
+    st.process_line(
+        json!({"timestamp": now - Duration::seconds(20), "type": "user", "message": {"content": "run"}})
+            .to_string()
+            .as_bytes(),
+        now,
+    );
+    st.process_line(
+        json!({"timestamp": now - Duration::seconds(14), "type": "assistant", "message": {"id": "m_tool", "model": "claude-opus", "stop_reason": "tool_use", "usage": {"output_tokens": 120}}})
+            .to_string()
+            .as_bytes(),
+        now,
+    );
+    st.process_line(
+        json!({"timestamp": now - Duration::seconds(10), "type": "system", "subtype": "turn_duration", "durationMs": 10000})
+            .to_string()
+            .as_bytes(),
+        now,
+    );
+    assert!(st.is_completed());
+    assert!(st.to_live_session(now).is_none());
+
+    // Late usage-only replay for m_tool must update output tokens WITHOUT clearing turn_ended_by_system!
+    st.process_line(
+        json!({"timestamp": now - Duration::seconds(2), "type": "assistant", "message": {"id": "m_tool", "usage": {"output_tokens": 200}}})
+            .to_string()
+            .as_bytes(),
+        now,
+    );
+    assert!(st.is_completed(), "late replay of completed tool_use message must not resurrect turn");
+    assert!(st.to_live_session(now).is_none());
+    assert_eq!(st.to_turn(now).unwrap().output_tokens, 200);
+
+    // Case 2: assistant with stop_reason=null ended by system:api_error, followed by late usage replay of same id
+    let mut st_err = ClaudeFileState::new("c-late-err".into());
+    st_err.process_line(
+        json!({"timestamp": now - Duration::seconds(15), "type": "user", "message": {"content": "hi"}})
+            .to_string()
+            .as_bytes(),
+        now,
+    );
+    st_err.process_line(
+        json!({"timestamp": now - Duration::seconds(12), "type": "assistant", "message": {"id": "m_err", "model": "claude-opus", "stop_reason": null, "usage": {"output_tokens": 40}}})
+            .to_string()
+            .as_bytes(),
+        now,
+    );
+    st_err.process_line(
+        json!({"timestamp": now - Duration::seconds(10), "type": "system", "subtype": "api_error"})
+            .to_string()
+            .as_bytes(),
+        now,
+    );
+    assert!(st_err.is_completed());
+    st_err.process_line(
+        json!({"timestamp": now - Duration::seconds(3), "type": "assistant", "message": {"id": "m_err", "usage": {"output_tokens": 55}}})
+            .to_string()
+            .as_bytes(),
+        now,
+    );
+    assert!(st_err.is_completed(), "late usage replay after api_error must not resurrect turn");
+    assert!(st_err.to_live_session(now).is_none());
+}
+
+#[test]
+fn codex_delayed_token_count_preserves_call_start_and_late_output_does_not_resurrect_ended_turn() {
+    let now = DateTime::parse_from_rfc3339("2026-12-26T10:01:00Z").unwrap().with_timezone(&Utc);
+    let mut st = CodexFileState::new("c-delay".into(), PathBuf::from("."), "Codex".into());
+
+    // Call 1 finishes with tool call at t=10s; tool returns at t=20s starting Call 2;
+    // delayed token_count arrives at t=28s; Call 2 finishes at t=30s (true duration = 10s, NOT 2s!).
+    for line in [
+        r#"{"timestamp":"2026-12-26T10:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}"#,
+        r#"{"timestamp":"2026-12-26T10:00:10.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call_1"}}"#,
+        r#"{"timestamp":"2026-12-26T10:00:10.000Z","type":"token_usage_record","payload":{"response_id":"r1","model":"gpt-6.3-astra","usage":{"output_tokens":200}}}"#,
+        r#"{"timestamp":"2026-12-26T10:00:20.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1"}}"#,
+        // Delayed token_count arrives 8 seconds AFTER Call 2 already started!
+        r#"{"timestamp":"2026-12-26T10:00:28.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":500,"input_tokens":300,"output_tokens":200}}}}"#,
+    ] {
+        st.process_line(line.as_bytes(), now);
+    }
+    let expected_start =
+        DateTime::parse_from_rfc3339("2026-12-26T10:00:20.000Z").unwrap().with_timezone(&Utc);
+    assert_eq!(
+        st.llm_call_start,
+        Some(expected_start),
+        "delayed token_count must not overwrite active llm_call_start"
+    );
+    assert_eq!(
+        st.to_live_session(now).unwrap().phase_started_at,
+        Some(expected_start),
+        "delayed token_count must not overwrite active phase_started_at"
+    );
+
+    // Call 2 completes at t=30s -> 10s duration for 500 tok = 50 tok/s (not 250 tok/s!)
+    st.process_line(
+        br#"{"timestamp":"2026-12-26T10:00:30.000Z","type":"token_usage_record","payload":{"response_id":"r2","model":"gpt-6.3-astra","usage":{"output_tokens":500}}}"#,
+        now,
+    );
+    assert!((st.samples.last().unwrap().duration_secs() - 10.0).abs() < 0.05);
+
+    // Turn ends via task_complete (or turn_aborted); late function_call_output & token_count must NOT resurrect it!
+    st.process_line(
+        br#"{"timestamp":"2026-12-26T10:00:31.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}"#,
+        now,
+    );
+    assert!(st.to_live_session(now).is_none());
+    st.process_line(
+        br#"{"timestamp":"2026-12-26T10:00:35.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"late_untracked"}}"#,
+        now,
+    );
+    assert!(
+        st.to_live_session(now).is_none(),
+        "late function_call_output after task_complete must not resurrect finished turn"
+    );
+    st.process_line(
+        br#"{"timestamp":"2026-12-26T10:00:36.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":1000,"input_tokens":300,"output_tokens":700}}}}"#,
+        now,
+    );
+    assert!(
+        st.to_live_session(now).is_none(),
+        "late token_count after task_complete must not resurrect finished turn"
+    );
+}
+
+#[test]
+fn equal_length_mtime_catchup_preserves_state_while_content_rewrite_resets() {
+    let tmp = std::env::temp_dir().join(format!("zgs-mtime-fp-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&tmp).unwrap();
+    let now = Utc::now();
+    let t_start = (now - Duration::seconds(15)).to_rfc3339();
+    let t_end = (now - Duration::seconds(5)).to_rfc3339();
+    let mtime_old = std::time::SystemTime::from(now - Duration::seconds(5));
+    let mtime_new = std::time::SystemTime::from(now - Duration::seconds(1));
+
+    // 1) Codex
+    let codex_path = tmp.join("codex.jsonl");
+    let codex_body = format!(
+        "{}\n{}\n",
+        json!({"timestamp": t_start, "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+        json!({"timestamp": t_end, "type": "token_usage_record", "payload": {"response_id": "r1", "model": "gpt-6.3-astra", "usage": {"output_tokens": 200}}}),
+    );
+    fs::write(&codex_path, &codex_body).unwrap();
+    fs::OpenOptions::new().write(true).open(&codex_path).unwrap().set_modified(mtime_old).unwrap();
+
+    let mut codex = CodexFileState::new("c-fp".into(), tmp.clone(), "Codex".into());
+    assert!(codex.poll_file(&codex_path, now) > 0);
+    assert_eq!(codex.samples.len(), 1);
+    let orig_sample = codex.samples[0].clone();
+
+    // Bump LastWriteTime without changing bytes -> must preserve samples and return 0 scanned bytes!
+    fs::OpenOptions::new().write(true).open(&codex_path).unwrap().set_modified(mtime_new).unwrap();
+    assert_eq!(codex.poll_file(&codex_path, now), 0);
+    assert_eq!(codex.samples.len(), 1);
+    assert_eq!(codex.samples[0].output_tokens, orig_sample.output_tokens);
+
+    // Equal-length content replacement (change 200 -> 450, exact same byte length) + mtime bump -> MUST reset!
+    let codex_body_replaced = codex_body.replacen("200", "450", 1);
+    assert_eq!(codex_body_replaced.len(), codex_body.len());
+    fs::write(&codex_path, &codex_body_replaced).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&codex_path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::from(now))
+        .unwrap();
+    assert!(codex.poll_file(&codex_path, now) > 0);
+    assert_eq!(codex.samples[0].output_tokens, 450);
+
+    // 2) Claude
+    let claude_path = tmp.join("claude.jsonl");
+    let claude_body = format!(
+        "{}\n{}\n",
+        json!({"timestamp": t_start, "type": "user", "message": {"content": "hello"}}),
+        json!({"timestamp": t_end, "type": "assistant", "message": {"id": "m1", "model": "claude-opus", "stop_reason": "end_turn", "usage": {"output_tokens": 300}}}),
+    );
+    fs::write(&claude_path, &claude_body).unwrap();
+    fs::OpenOptions::new().write(true).open(&claude_path).unwrap().set_modified(mtime_old).unwrap();
+
+    let mut claude = ClaudeFileState::new("cl-fp".into());
+    assert!(claude.poll_file(&claude_path, now) > 0);
+    assert_eq!(claude.samples.len(), 1);
+    fs::OpenOptions::new().write(true).open(&claude_path).unwrap().set_modified(mtime_new).unwrap();
+    assert_eq!(claude.poll_file(&claude_path, now), 0);
+    assert_eq!(claude.samples.len(), 1);
+
+    // 3) AGY: equal-length mtime bump preserves samples & resolved end without re-running cold replay!
+    let agy_path = tmp.join("transcript.jsonl");
+    let agy_body = format!(
+        "{}\n{}\n",
+        json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": t_start, "content": "hi"}),
+        json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": t_start, "model": "gemini-4-neon", "output_tokens": 400, "tool_calls": []}),
+    );
+    fs::write(&agy_path, &agy_body).unwrap();
+    fs::OpenOptions::new().write(true).open(&agy_path).unwrap().set_modified(mtime_old).unwrap();
+
+    let mut agy = AgyFileState::new("agy-fp".into());
+    assert!(agy.poll_file(&agy_path, now) > 0);
+    assert_eq!(agy.samples.len(), 1);
+    let agy_end_before = agy.samples[0].end;
+    // NTFS catch-up advances mtime without changing bytes -> must NOT reset or shift resolved end!
+    fs::OpenOptions::new().write(true).open(&agy_path).unwrap().set_modified(mtime_new).unwrap();
+    assert_eq!(agy.poll_file(&agy_path, now), 0);
+    assert_eq!(agy.samples.len(), 1);
+    assert_eq!(agy.samples[0].end, agy_end_before);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn agy_donor_learning_retries_after_transient_sqlite_busy() {
+    use crate::agy_db::test_helpers::{create_agy_test_db, open_exclusive_lock_db, step_meta_with_enum};
+
+    let tmp = std::env::temp_dir().join(format!("zgs-agy-busy-retry-{}", uuid::Uuid::new_v4().simple()));
+    let paths = isolated_paths(&tmp);
+    let convs_dir = paths.agy_dir.join("conversations");
+    fs::create_dir_all(&convs_dir).unwrap();
+
+    let now = Utc::now();
+    let ts_donor = (now - Duration::seconds(40)).to_rfc3339();
+    let ts_fresh = (now - Duration::seconds(3)).to_rfc3339();
+
+    let donor_dir = paths.agy_dir.join("brain").join("donor-busy").join(".system_generated").join("logs");
+    fs::create_dir_all(&donor_dir).unwrap();
+    fs::write(
+        donor_dir.join("transcript.jsonl"),
+        format!(
+            "{}\n{}\n",
+            json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts_donor}),
+            json!({"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts_donor, "model": "gemini-4-neon-xhigh", "output_tokens": 50, "tool_calls": []}),
+        ),
+    )
+    .unwrap();
+    let neon_meta = step_meta_with_enum(1535);
+    let donor_db = convs_dir.join("donor-busy.db");
+    assert!(create_agy_test_db(&donor_db, false, &[(1, 15, &neon_meta)], None));
+
+    let fresh_dir = paths.agy_dir.join("brain").join("fresh-busy").join(".system_generated").join("logs");
+    fs::create_dir_all(&fresh_dir).unwrap();
+    fs::write(
+        fresh_dir.join("transcript.jsonl"),
+        format!("{}\n", json!({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts_fresh})),
+    )
+    .unwrap();
+    assert!(create_agy_test_db(&convs_dir.join("fresh-busy.db"), false, &[(1, 15, &neon_meta)], None));
+
+    // Lock the donor DB exclusively so tick 1 encounters SQLITE_BUSY (`None`).
+    let lock = open_exclusive_lock_db(&donor_db).expect("lock donor db");
+    let mut scanner = UnifiedConversationScanner::new();
+    let snap1 = scanner.refresh(&paths, now);
+    assert!(snap1.live_rate.active_models[0].pending, "enum should remain unresolved while donor is busy");
+    assert!(
+        !scanner.agy_db_learned_counts.contains_key("donor-busy"),
+        "busy donor must NOT be permanently marked learned"
+    );
+    drop(lock);
+
+    // Tick 2 after lock release MUST retry the donor and resolve Neon!
+    let snap2 = scanner.refresh(&paths, now + Duration::seconds(2));
+    assert_eq!(snap2.live_rate.active_models[0].label, "Neon");
+    assert!(!snap2.live_rate.active_models[0].pending);
+    assert_eq!(scanner.agy_db_learned_counts.get("donor-busy"), Some(&1));
 
     let _ = fs::remove_dir_all(&tmp);
 }

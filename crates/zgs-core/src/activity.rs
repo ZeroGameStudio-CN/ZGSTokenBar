@@ -123,14 +123,14 @@ impl UsageActivitySnapshot {
 
         match prov {
             "antigravity" => {
-                if let Some(active_ids) = &self.active_antigravity_identities {
-                    if !active_ids.is_empty() {
-                        return card
-                            .identity_hash
-                            .as_deref()
-                            .and_then(normalize_identity_hash)
-                            .is_some_and(|h| active_ids.contains(&h));
-                    }
+                if let Some(active_ids) = &self.active_antigravity_identities
+                    && !active_ids.is_empty()
+                {
+                    return card
+                        .identity_hash
+                        .as_deref()
+                        .and_then(normalize_identity_hash)
+                        .is_some_and(|h| active_ids.contains(&h));
                 }
                 !matches!(card.source.as_str(), "cockpit-cache" | "agy-vault" | "vault")
             }
@@ -247,10 +247,10 @@ where
         };
 
     let mut active_grok_identities = HashSet::new();
-    if provider_active.get("grok").copied().flatten() == Some(true) {
-        if let Some(h) = read_local_grok_identity_hash(paths) {
-            active_grok_identities.insert(h);
-        }
+    if provider_active.get("grok").copied().flatten() == Some(true)
+        && let Some(h) = read_local_grok_identity_hash(paths)
+    {
+        active_grok_identities.insert(h);
     }
 
     UsageActivitySnapshot {
@@ -351,15 +351,13 @@ where
             active_hashes.insert(h);
         }
     }
-    if cli_running {
-        if let Some(email) = read_cli_account() {
-            if let Some(h) = hash_usage_identity(Some(&email))
-                .as_deref()
-                .and_then(normalize_identity_hash)
-            {
-                active_hashes.insert(h);
-            }
-        }
+    if cli_running
+        && let Some(email) = read_cli_account()
+        && let Some(h) = hash_usage_identity(Some(&email))
+            .as_deref()
+            .and_then(normalize_identity_hash)
+    {
+        active_hashes.insert(h);
     }
     active_hashes
 }
@@ -392,10 +390,10 @@ where
             && visible_trees.is_none_or(|vt| vt.contains(&proc.pid));
         if is_cli || is_gui {
             codex_procs.insert(proc.pid, proc);
-            if let Some(cmd) = read_cmdline(proc.pid) {
-                if !cmd.trim().is_empty() {
-                    cmdlines.push(cmd);
-                }
+            if let Some(cmd) = read_cmdline(proc.pid)
+                && !cmd.trim().is_empty()
+            {
+                cmdlines.push(cmd);
             }
         }
     }
@@ -457,10 +455,10 @@ where
             let user_dir = inst.user_data_dir.as_deref();
 
             let pid_alive = last_pid.is_some_and(|p| codex_procs.contains_key(&p));
-            if pid_alive {
-                if let Some(p) = last_pid {
-                    active_managed_pids.insert(p);
-                }
+            if pid_alive
+                && let Some(p) = last_pid
+            {
+                active_managed_pids.insert(p);
             }
             let dir_active = !pid_alive
                 && user_dir.is_some_and(|d| {
@@ -475,12 +473,11 @@ where
                 let resolved_from_auth = user_dir.is_some_and(|d| {
                     resolve_home_auth(Path::new(d), &mut active_selectors, &mut active_identities)
                 });
-                if !resolved_from_auth {
-                    if let Some(bid) = bind_id {
-                        if let Some(h) = lookup_cockpit_email(bid) {
-                            active_identities.insert(h);
-                        }
-                    }
+                if !resolved_from_auth
+                    && let Some(bid) = bind_id
+                    && let Some(h) = lookup_cockpit_email(bid)
+                {
+                    active_identities.insert(h);
                 }
             }
         }
@@ -505,12 +502,11 @@ where
                         &mut active_selectors,
                         &mut active_identities,
                     );
-                    if !resolved_from_auth {
-                        if let Some(bid) = default_bind.as_deref() {
-                            if let Some(h) = lookup_cockpit_email(bid) {
-                                active_identities.insert(h);
-                            }
-                        }
+                    if !resolved_from_auth
+                        && let Some(bid) = default_bind.as_deref()
+                        && let Some(h) = lookup_cockpit_email(bid)
+                    {
+                        active_identities.insert(h);
                     }
                 }
             }
@@ -854,10 +850,10 @@ fn read_local_grok_identity_hash(paths: &AppPaths) -> Option<String> {
 fn find_email_recursive(val: &Value) -> Option<String> {
     match val {
         Value::Object(map) => {
-            if let Some(s) = map.get("email").and_then(|v| v.as_str()) {
-                if s.contains('@') {
-                    return Some(s.trim().to_string());
-                }
+            if let Some(s) = map.get("email").and_then(|v| v.as_str())
+                && s.contains('@')
+            {
+                return Some(s.trim().to_string());
             }
             for (k, v) in map {
                 if k.contains('@') {
@@ -1110,10 +1106,10 @@ pub fn collect_visible_process_tree(
                 trees.insert(current);
                 break;
             };
-            if let Some(on) = owner_name {
-                if !entry.name.eq_ignore_ascii_case(on) {
-                    break;
-                }
+            if let Some(on) = owner_name
+                && !entry.name.eq_ignore_ascii_case(on)
+            {
+                break;
             }
             if !trees.insert(current) {
                 break;

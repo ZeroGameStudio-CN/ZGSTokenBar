@@ -165,11 +165,11 @@ fn lookup_model_rate(model_raw: &str) -> Option<ModelRate> {
         if m.contains("carbon") || m.contains("2.5-pro") {
             return Some(rate(1.25, 0.125, None, 10.0, true));
         }
-        if m.contains("hydrogen") || m.contains("helium") || m.contains("3-flash") || m.contains("3.1-flash") {
-            return Some(rate(0.50, 0.05, None, 3.00, false));
-        }
         if m.contains("flash-lite") {
             return Some(rate(0.10, 0.01, None, 0.40, false));
+        }
+        if m.contains("hydrogen") || m.contains("helium") || m.contains("3-flash") || m.contains("3.1-flash") {
+            return Some(rate(0.50, 0.05, None, 3.00, false));
         }
         if m.contains("2.5-flash") {
             return Some(rate(0.30, 0.03, None, 2.50, false));

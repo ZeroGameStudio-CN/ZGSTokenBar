@@ -349,7 +349,7 @@ impl AppSettings {
                 }
                 (Self::default(), true)
             }
-            Err(_) => (Self::default(), paths.settings_path().exists()),
+            Err(_) => (Self::default(), true),
         }
     }
 
@@ -379,6 +379,19 @@ impl AppSettings {
         }
         // Merge only fields modified since this client read the settings. A stale
         // snapshot must not replace unrelated CLI updates, including legacy keys.
+        fn merge_added(next: &Value, disk: &mut Value) {
+            if let (Some(b), Some(d)) = (next.as_object(), disk.as_object_mut()) {
+                for (k, v) in b {
+                    if let Some(existing) = d.get_mut(k) {
+                        merge_added(v, existing);
+                    } else {
+                        d.insert(k.clone(), v.clone());
+                    }
+                }
+            } else {
+                *disk = next.clone();
+            }
+        }
         fn apply(base: &Value, next: &Value, disk: &mut Value) {
             if base == next {
                 return;
@@ -392,6 +405,11 @@ impl AppSettings {
                         if old != v {
                             apply(old, v, d.entry(k).or_insert(Value::Null));
                         }
+                    } else if let Some(existing) = d.get_mut(k)
+                        && existing.is_object()
+                        && v.is_object()
+                    {
+                        merge_added(v, existing);
                     } else {
                         d.insert(k.clone(), v.clone());
                     }
@@ -996,10 +1014,10 @@ pub fn normalize_dock_block_id(raw: &str) -> Option<&'static str> {
 pub fn normalize_dock_block_order(items: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for item in items {
-        if let Some(norm) = normalize_dock_block_id(item) {
-            if !out.iter().any(|x| x == norm) {
-                out.push(norm.to_string());
-            }
+        if let Some(norm) = normalize_dock_block_id(item)
+            && !out.iter().any(|x| x == norm)
+        {
+            out.push(norm.to_string());
         }
     }
     for &def in DEFAULT_DOCK_BLOCK_ORDER {
@@ -1042,10 +1060,10 @@ pub fn normalize_selected_provider(v: &str) -> String {
 pub fn normalize_provider_list(items: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for item in items {
-        if let Some(norm) = normalize_provider_token(item) {
-            if !out.iter().any(|x| x == norm) {
-                out.push(norm.to_string());
-            }
+        if let Some(norm) = normalize_provider_token(item)
+            && !out.iter().any(|x| x == norm)
+        {
+            out.push(norm.to_string());
         }
     }
     out
@@ -1451,5 +1469,59 @@ mod tests {
 
         assert!(s.clear_manual_subscription("antigravity:id:deadbeef12345678", &[]));
         assert!(s.account_subscriptions.is_empty());
+    }
+
+    #[test]
+    fn load_or_default_always_write_protects_on_io_or_schema_errors() {
+        let dir = std::env::temp_dir().join(format!("zgs-settings-wp-{}", uuid::Uuid::new_v4().simple()));
+        let paths = AppPaths::for_data_dir(dir.clone());
+        // Place a directory at settings.json path to trigger SettingsError::Io on read.
+        fs::create_dir_all(paths.settings_path()).unwrap();
+        let (_, write_protected) = AppSettings::load_or_default(&paths);
+        assert!(write_protected, "I/O error must unconditionally set write_protected = true");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Missing file is NOT an error and must not set write_protected.
+        let dir2 = std::env::temp_dir().join(format!("zgs-settings-new-{}", uuid::Uuid::new_v4().simple()));
+        let paths2 = AppPaths::for_data_dir(dir2.clone());
+        let (_, wp2) = AppSettings::load_or_default(&paths2);
+        assert!(!wp2);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn save_merged_recursively_merges_concurrently_added_extra_objects() {
+        let dir = std::env::temp_dir().join(format!("zgs-settings-merge-{}", uuid::Uuid::new_v4().simple()));
+        let paths = AppPaths::for_data_dir(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(paths.settings_path(), r#"{"schemaVersion":2,"locale":"zh-CN"}"#).unwrap();
+
+        let mut writer_a = AppSettings::load_checked(&paths).unwrap();
+        let mut writer_b = AppSettings::load_checked(&paths).unwrap();
+
+        // Both clients start without `miniAreaLayouts` in `base`, then add distinct nested subkeys.
+        writer_a
+            .set_mini_area(&serde_json::json!({"areaId": "accounts", "collapsed": true}))
+            .unwrap();
+        writer_a
+            .set_mini_area(&serde_json::json!({"areaId": "accounts", "width": 110}))
+            .unwrap();
+        writer_a.save_merged(&paths).unwrap();
+
+        writer_b
+            .set_mini_area(&serde_json::json!({"areaId": "router", "collapsed": false}))
+            .unwrap();
+        writer_b
+            .set_mini_area(&serde_json::json!({"areaId": "router", "width": 88}))
+            .unwrap();
+        let merged = writer_b.save_merged(&paths).unwrap();
+
+        assert_eq!(merged.mini_area("accounts"), (true, Some(110)));
+        assert_eq!(merged.mini_area("router"), (false, Some(88)));
+
+        let reloaded = AppSettings::load_checked(&paths).unwrap();
+        assert_eq!(reloaded.mini_area("accounts"), (true, Some(110)));
+        assert_eq!(reloaded.mini_area("router"), (false, Some(88)));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

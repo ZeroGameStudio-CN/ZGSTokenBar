@@ -359,15 +359,15 @@ pub(super) fn codex_tail_event(file: &mut File, live_len: u64) -> (Option<(DateT
             if line.is_empty() || !contains_bytes(line, b"\"timestamp\"") {
                 continue;
             }
-            if let Ok(v) = serde_json::from_slice::<Value>(line) {
-                if let Some(ts) = parse_ts(v.get("timestamp")) {
-                    let finished = v.get("type").and_then(Value::as_str) == Some("event_msg")
-                        && matches!(
-                            v.pointer("/payload/type").and_then(Value::as_str),
-                            Some("task_complete" | "turn_aborted")
-                        );
-                    return (Some((ts, finished)), total_read);
-                }
+            if let Ok(v) = serde_json::from_slice::<Value>(line)
+                && let Some(ts) = parse_ts(v.get("timestamp"))
+            {
+                let finished = v.get("type").and_then(Value::as_str) == Some("event_msg")
+                    && matches!(
+                        v.pointer("/payload/type").and_then(Value::as_str),
+                        Some("task_complete" | "turn_aborted")
+                    );
+                return (Some((ts, finished)), total_read);
             }
         }
         if tail_len as u64 >= live_len {
@@ -505,10 +505,10 @@ pub(crate) fn parse_ts(val: Option<&Value>) -> Option<DateTime<Utc>> {
         if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
             return Some(dt.with_timezone(&Utc));
         }
-        if trimmed.len() == 10 {
-            if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-                return d.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
-            }
+        if trimmed.len() == 10
+            && let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        {
+            return d.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
         }
         return None;
     }
@@ -618,10 +618,10 @@ pub(super) fn extract_claude_user_text(root: &Value) -> Option<String> {
         return sanitize_title(s);
     }
     for item in content.as_array()? {
-        if item.get("type").and_then(|v| v.as_str()) == Some("text") {
-            if let Some(t) = item.get("text").and_then(|v| v.as_str()).and_then(sanitize_title) {
-                return Some(t);
-            }
+        if item.get("type").and_then(|v| v.as_str()) == Some("text")
+            && let Some(t) = item.get("text").and_then(|v| v.as_str()).and_then(sanitize_title)
+        {
+            return Some(t);
         }
     }
     None

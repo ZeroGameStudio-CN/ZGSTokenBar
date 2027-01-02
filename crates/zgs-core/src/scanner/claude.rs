@@ -105,9 +105,9 @@ impl ClaudeFileState {
     }
 
     pub(super) fn poll_file(&mut self, path: &Path, now: DateTime<Utc>) -> u64 {
-        let Some((file, len)) = JsonlCursor::open(path) else { return 0 };
+        let Some((mut file, len)) = JsonlCursor::open(path) else { return 0 };
         let stamp = file.metadata().and_then(|m| m.modified()).ok();
-        if len < self.cursor.offset || (len == self.cursor.offset && self.cursor.modified != stamp) {
+        if self.cursor.needs_reset(&mut file, len, stamp) {
             self.reset_state();
         }
         self.cursor.modified = stamp;
@@ -129,10 +129,10 @@ impl ClaudeFileState {
         if let Some(cwd) = root.get("cwd").and_then(|v| v.as_str()).and_then(dir_basename) {
             self.project_name = Some(cwd);
         }
-        if let Some(eff) = root.get("perTurnEffort").or_else(|| root.get("effort")).and_then(|v| v.as_str()) {
-            if !eff.is_empty() {
-                self.effort = Some(eff.to_string());
-            }
+        if let Some(eff) = root.get("perTurnEffort").or_else(|| root.get("effort")).and_then(|v| v.as_str())
+            && !eff.is_empty()
+        {
+            self.effort = Some(eff.to_string());
         }
         if ev_type == "last-prompt" {
             if let Some(t) = root.get("lastPrompt").and_then(|v| v.as_str()).and_then(sanitize_title) {
@@ -148,10 +148,10 @@ impl ClaudeFileState {
             return;
         }
         let ts = parse_ts(root.get("timestamp")).filter(|&t| t <= now + Duration::minutes(5));
-        if let Some(t) = ts {
-            if self.last_event_at.is_none_or(|p| t > p) {
-                self.last_event_at = Some(t);
-            }
+        if let Some(t) = ts
+            && self.last_event_at.is_none_or(|p| t > p)
+        {
+            self.last_event_at = Some(t);
         }
 
         if ev_type == "user" {
@@ -186,23 +186,24 @@ impl ClaudeFileState {
         } else if ev_type == "system" {
             let subtype = root.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
             if subtype == "turn_duration" {
-                if let Some(ms) = root.get("durationMs").and_then(|v| v.as_f64()) {
-                    if ms.is_finite() && ms >= 0.0 {
-                        self.turn_duration_ms = Some(ms);
-                    }
+                if let Some(ms) = root.get("durationMs").and_then(|v| v.as_f64())
+                    && ms.is_finite()
+                    && ms >= 0.0
+                {
+                    self.turn_duration_ms = Some(ms);
                 }
                 self.turn_ended_by_system = true;
             } else if matches!(subtype, "stop_hook_summary" | "api_error") {
                 self.turn_ended_by_system = true;
             }
         } else if ev_type == "assistant" {
-            self.turn_ended_by_system = false;
             let Some(msg) = root.get("message") else { return };
             let key = self.message_key(non_empty_str(msg, "id"), non_empty_str(&root, "requestId"));
             let usage = msg.get("usage").unwrap_or(&Value::Null);
             let counters = claude_usage(usage);
 
-            if !self.messages.contains_key(&key) {
+            let is_existing = self.messages.contains_key(&key);
+            if !is_existing {
                 // Usage and duration have different retention budgets. A folded
                 // receipt still owns this output even after the message left the map.
                 if let Some(call) = self.turn_llm.folded_receipts.get(&key) {
@@ -218,11 +219,11 @@ impl ClaudeFileState {
                     return;
                 }
                 self.message_order.push_back(key.clone());
-                if self.message_order.len() > MAX_USAGE_TRACK_ENTRIES {
-                    if let Some(old) = self.message_order.pop_front().and_then(|k| self.messages.remove(&k)) {
-                        for (total, value) in self.folded_turn_usage.iter_mut().zip(old.usage) {
-                            *total = total.saturating_add(value);
-                        }
+                if self.message_order.len() > MAX_USAGE_TRACK_ENTRIES
+                    && let Some(old) = self.message_order.pop_front().and_then(|k| self.messages.remove(&k))
+                {
+                    for (total, value) in self.folded_turn_usage.iter_mut().zip(old.usage) {
+                        *total = total.saturating_add(value);
                     }
                 }
             }
@@ -230,6 +231,9 @@ impl ClaudeFileState {
             let already_done = entry.stop.is_some();
             entry.merge_usage(counters);
             if !already_done {
+                if !is_existing {
+                    self.turn_ended_by_system = false;
+                }
                 if let Some(t) = ts {
                     if entry.end.is_none() {
                         entry.start = self.last_boundary_ts.filter(|&b| b <= t);
@@ -252,11 +256,12 @@ impl ClaudeFileState {
             }
             // A late usage-only block updates its own sample. It must not move
             // the finish line or restore a prior message's phase/model.
-            if entry.stop.is_some() && entry.usage[3] > 0 {
-                if let (Some(start), Some(end)) = (entry.start, entry.end) {
-                    let (output, model, effort) = (entry.usage[3], entry.model.clone(), entry.effort.clone());
-                    self.upsert_sample(key, start, end, output, model, effort, now);
-                }
+            if entry.stop.is_some()
+                && entry.usage[3] > 0
+                && let (Some(start), Some(end)) = (entry.start, entry.end)
+            {
+                let (output, model, effort) = (entry.usage[3], entry.model.clone(), entry.effort.clone());
+                self.upsert_sample(key, start, end, output, model, effort, now);
             }
         }
     }
@@ -277,10 +282,10 @@ impl ClaudeFileState {
             self.migrate_claude_key(&old, &key);
         } else {
             self.req_alias_order.push_back(rid.to_string());
-            if self.req_alias_order.len() > MAX_USAGE_TRACK_ENTRIES {
-                if let Some(old) = self.req_alias_order.pop_front() {
-                    self.req_to_msg_key.remove(&old);
-                }
+            if self.req_alias_order.len() > MAX_USAGE_TRACK_ENTRIES
+                && let Some(old) = self.req_alias_order.pop_front()
+            {
+                self.req_to_msg_key.remove(&old);
             }
         }
         self.req_to_msg_key.insert(rid.to_string(), key.clone());
@@ -313,6 +318,7 @@ impl ClaudeFileState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn upsert_sample(
         &mut self,
         msg_key: String,

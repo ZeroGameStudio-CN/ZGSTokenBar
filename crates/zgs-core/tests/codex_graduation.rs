@@ -502,7 +502,7 @@ fn codex_graduation_baseline_regime_purity_and_idle_flood_hygiene() {
 
     // 3) Plan aliases NEVER wipe calibration, while real cross-window tier switch (`pro 7d` -> `free 1d`) DOES.
     let alias_card = mk_codex_card("codex.g1", "ChatGPT_Pro", 52.0, locked, now);
-    assert!(tracker.record_known_resets_from_cards(&[alias_card.clone()])); // persists dirty_on_load once
+    assert!(tracker.record_known_resets_from_cards(std::slice::from_ref(&alias_card))); // persists dirty_on_load once
     assert!(!tracker.record_known_resets_from_cards(&[alias_card])); // idempotent
     assert_eq!(
         tracker
@@ -632,7 +632,7 @@ fn codex_graduation_pace_and_stabilizer_chaos_invariants() {
 
     // 2) Persisted QuotaRateHistory self-heals BOTH downward dips AND upward spikes on load.
     let mut rh = QuotaRateHistory::default();
-    rh.series.insert("codex.g1\07d".into(), polluted);
+    rh.series.insert("codex.g1\x007d".into(), polluted);
     rh.save(&paths);
     let reloaded = QuotaRateHistory::load(&paths);
     let healed = reloaded.samples_for("codex.g1", "7d");

@@ -25,6 +25,7 @@ const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 const SQLITE_OPEN_URI: c_int = 0x0000_0040;
 const BUSY_TIMEOUT_MS: c_int = 50;
 
+type FarProc = unsafe extern "system" fn() -> isize;
 type OpenV2Fn =
     unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
 type BusyTimeoutFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
@@ -43,6 +44,10 @@ type ColumnBlobFn = unsafe extern "system" fn(*mut c_void, c_int) -> *const c_vo
 type ColumnBytesFn = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
 type FinalizeFn = unsafe extern "system" fn(*mut c_void) -> c_int;
 type CloseV2Fn = unsafe extern "system" fn(*mut c_void) -> c_int;
+
+pub(crate) type TextRow = Vec<Option<String>>;
+pub(crate) type MultiTextQueryResults = Vec<Option<Vec<TextRow>>>;
+pub(crate) type StepTimingBatch = (Vec<(i64, AgyStepTiming)>, Vec<(i64, DateTime<Utc>)>);
 
 struct WinSqlite {
     open_v2: OpenV2Fn,
@@ -72,7 +77,7 @@ fn sqlite() -> Option<&'static WinSqlite> {
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {{
                     let ptr = GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr()))?;
-                    std::mem::transmute::<_, $ty>(ptr)
+                    std::mem::transmute::<FarProc, $ty>(ptr)
                 }};
             }
             Some(WinSqlite {
@@ -277,7 +282,7 @@ pub(crate) fn query_readonly_text_rows(
     db_path: &Path,
     sql: &str,
     col_count: usize,
-) -> Option<Vec<Vec<Option<String>>>> {
+) -> Option<Vec<TextRow>> {
     let db = ReadonlyDb::open(db_path)?;
     query_stmt_text_rows(&db, sql, col_count)
 }
@@ -287,7 +292,7 @@ pub(crate) fn query_readonly_text_rows(
 pub(crate) fn query_readonly_multi_text_rows(
     db_path: &Path,
     queries: &[(&str, usize)],
-) -> Option<Vec<Option<Vec<Vec<Option<String>>>>>> {
+) -> Option<MultiTextQueryResults> {
     let db = ReadonlyDb::open(db_path)?;
     let mut results = Vec::with_capacity(queries.len());
     for &(sql, col_count) in queries {
@@ -300,15 +305,21 @@ fn query_stmt_text_rows(
     db: &ReadonlyDb,
     sql: &str,
     col_count: usize,
-) -> Option<Vec<Vec<Option<String>>>> {
+) -> Option<Vec<TextRow>> {
     let mut stmt = db.prepare(sql)?;
     let mut rows = Vec::new();
-    while stmt.step_row() {
-        let mut row = Vec::with_capacity(col_count);
-        for c in 0..col_count {
-            row.push(stmt.col_text(c as c_int));
+    loop {
+        match stmt.step_checked() {
+            Ok(true) => {
+                let mut row = Vec::with_capacity(col_count);
+                for c in 0..col_count {
+                    row.push(stmt.col_text(c as c_int));
+                }
+                rows.push(row);
+            }
+            Ok(false) => break,
+            Err(_) => return None,
         }
-        rows.push(row);
     }
     Some(rows)
 }
@@ -550,16 +561,15 @@ pub(crate) fn read_conversation_model_enum(db_path: &Path) -> Option<u64> {
 
 /// Read `(step_index, model_enum)` pairs for specific `PLANNER_RESPONSE` step indices
 /// from a donor AGY conversation DB so `enum_id -> model_name` can be learned dynamically.
-pub(crate) fn read_step_model_enums(db_path: &Path, step_indices: &[i64]) -> Vec<(i64, u64)> {
+/// Returns `None` on open/prepare/`SQLITE_BUSY` errors so callers do not cache transient misses.
+pub(crate) fn read_step_model_enums(db_path: &Path, step_indices: &[i64]) -> Option<Vec<(i64, u64)>> {
     let mut ids: Vec<i64> = step_indices.iter().copied().filter(|&i| i >= 0).collect();
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let Some(db) = ReadonlyDb::open(db_path) else {
-        return Vec::new();
-    };
+    let db = ReadonlyDb::open(db_path)?;
     let mut sql = String::from(
         "SELECT idx, metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL AND idx IN (",
     );
@@ -570,17 +580,21 @@ pub(crate) fn read_step_model_enums(db_path: &Path, step_indices: &[i64]) -> Vec
         sql.push_str(&id.to_string());
     }
     sql.push(')');
-    let Some(mut stmt) = db.prepare(&sql) else {
-        return Vec::new();
-    };
+    let mut stmt = db.prepare(&sql)?;
     let mut out = Vec::new();
-    while stmt.step_row() {
-        let idx = stmt.col_i64(0);
-        if let Some(enum_id) = extract_step_metadata_model_enum(stmt.col_blob(1)) {
-            out.push((idx, enum_id));
+    loop {
+        match stmt.step_checked() {
+            Ok(true) => {
+                let idx = stmt.col_i64(0);
+                if let Some(enum_id) = extract_step_metadata_model_enum(stmt.col_blob(1)) {
+                    out.push((idx, enum_id));
+                }
+            }
+            Ok(false) => break,
+            Err(_) => return None,
         }
     }
-    out
+    Some(out)
 }
 
 /// Batch-read authoritative millisecond completion timings for completed (`status = 3`)
@@ -592,7 +606,7 @@ pub(crate) fn read_step_timings(
     db_path: &Path,
     planner_indices: &[i64],
     tool_indices: &[i64],
-) -> Option<(Vec<(i64, AgyStepTiming)>, Vec<(i64, DateTime<Utc>)>)> {
+) -> Option<StepTimingBatch> {
     let mut ids: Vec<i64> = planner_indices
         .iter()
         .chain(tool_indices.iter())
@@ -681,7 +695,7 @@ pub(crate) mod test_helpers {
     }
 
     pub(crate) fn encode_pb_varint(field: u32, v: u64, out: &mut Vec<u8>) {
-        encode_varint(((field as u64) << 3) | 0, out);
+        encode_varint((field as u64) << 3, out);
         encode_varint(v, out);
     }
 
@@ -765,19 +779,19 @@ pub(crate) mod test_helpers {
             else {
                 return false;
             };
-            let Some(e) = GetProcAddress(module, PCSTR(b"sqlite3_exec\0".as_ptr())) else {
+            let Some(e) = GetProcAddress(module, PCSTR(c"sqlite3_exec".as_ptr().cast())) else {
                 return false;
             };
-            let Some(bi) = GetProcAddress(module, PCSTR(b"sqlite3_bind_int64\0".as_ptr())) else {
+            let Some(bi) = GetProcAddress(module, PCSTR(c"sqlite3_bind_int64".as_ptr().cast())) else {
                 return false;
             };
-            let Some(bb) = GetProcAddress(module, PCSTR(b"sqlite3_bind_blob\0".as_ptr())) else {
+            let Some(bb) = GetProcAddress(module, PCSTR(c"sqlite3_bind_blob".as_ptr().cast())) else {
                 return false;
             };
             (
-                std::mem::transmute::<_, ExecFn>(e),
-                std::mem::transmute::<_, BindInt64Fn>(bi),
-                std::mem::transmute::<_, BindBlobFn>(bb),
+                std::mem::transmute::<FarProc, ExecFn>(e),
+                std::mem::transmute::<FarProc, BindInt64Fn>(bi),
+                std::mem::transmute::<FarProc, BindBlobFn>(bb),
             )
         };
         let cpath = CString::new(path.to_str().unwrap()).unwrap();
@@ -868,13 +882,13 @@ pub(crate) mod test_helpers {
         let (exec_fn, bind_i64, bind_blob) = unsafe {
             let module =
                 LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-            let e = GetProcAddress(module, PCSTR(b"sqlite3_exec\0".as_ptr()))?;
-            let bi = GetProcAddress(module, PCSTR(b"sqlite3_bind_int64\0".as_ptr()))?;
-            let bb = GetProcAddress(module, PCSTR(b"sqlite3_bind_blob\0".as_ptr()))?;
+            let e = GetProcAddress(module, PCSTR(c"sqlite3_exec".as_ptr().cast()))?;
+            let bi = GetProcAddress(module, PCSTR(c"sqlite3_bind_int64".as_ptr().cast()))?;
+            let bb = GetProcAddress(module, PCSTR(c"sqlite3_bind_blob".as_ptr().cast()))?;
             (
-                std::mem::transmute::<_, ExecFn>(e),
-                std::mem::transmute::<_, BindInt64Fn>(bi),
-                std::mem::transmute::<_, BindBlobFn>(bb),
+                std::mem::transmute::<FarProc, ExecFn>(e),
+                std::mem::transmute::<FarProc, BindInt64Fn>(bi),
+                std::mem::transmute::<FarProc, BindBlobFn>(bb),
             )
         };
 
@@ -959,10 +973,10 @@ pub(crate) mod test_helpers {
             else {
                 return false;
             };
-            let Some(e) = GetProcAddress(module, PCSTR(b"sqlite3_exec\0".as_ptr())) else {
+            let Some(e) = GetProcAddress(module, PCSTR(c"sqlite3_exec".as_ptr().cast())) else {
                 return false;
             };
-            std::mem::transmute::<_, ExecFn>(e)
+            std::mem::transmute::<FarProc, ExecFn>(e)
         };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1002,6 +1016,46 @@ pub(crate) mod test_helpers {
             )
         };
         rc == SQLITE_OK
+    }
+
+    pub(crate) fn open_exclusive_lock_db(path: &Path) -> Option<LiveTestDb> {
+        let api = sqlite()?;
+        let exec_fn = unsafe {
+            let module =
+                LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let e = GetProcAddress(module, PCSTR(c"sqlite3_exec".as_ptr().cast()))?;
+            std::mem::transmute::<FarProc, ExecFn>(e)
+        };
+        let cpath = CString::new(path.to_str()?).ok()?;
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (api.open_v2)(cpath.as_ptr(), &mut raw, SQLITE_OPEN_READWRITE, std::ptr::null())
+        };
+        if rc != SQLITE_OK || raw.is_null() {
+            if !raw.is_null() {
+                unsafe {
+                    (api.close_v2)(raw);
+                }
+            }
+            return None;
+        }
+        let db = ReadonlyDb { api, raw };
+        // Start an uncommitted exclusive write so SQLite creates a live rollback journal
+        // and holds an EXCLUSIVE OS lock (forcing `ReadonlyDb::open` into `mode=ro` -> SQLITE_BUSY).
+        let rc = unsafe {
+            exec_fn(
+                db.raw,
+                c"BEGIN EXCLUSIVE; INSERT INTO steps (idx, step_type, status, metadata) VALUES (9999, 0, 0, X'00');"
+                    .as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != SQLITE_OK {
+            return None;
+        }
+        Some(LiveTestDb { _inner: db })
     }
 }
 
@@ -1043,7 +1097,7 @@ mod tests {
         );
         // Latest planner step wins over earlier step and over tmb
         assert_eq!(read_conversation_model_enum(&db1), Some(1427));
-        assert_eq!(read_step_model_enums(&db1, &[1, 5, 99, -1]), vec![(1, 1535), (5, 1427)]);
+        assert_eq!(read_step_model_enums(&db1, &[1, 5, 99, -1]), Some(vec![(1, 1535), (5, 1427)]));
         // Reading a cleanly closed WAL DB MUST NOT create stray `-wal` or `-shm` sidecar files!
         assert!(!tmp.join("conv-1.db-wal").exists(), "closed WAL read must not create -wal");
         assert!(!tmp.join("conv-1.db-shm").exists(), "closed WAL read must not create -shm");
@@ -1117,6 +1171,33 @@ mod tests {
         );
         assert_eq!(extract_pb_timestamp(&[0x08, 0x80, 0x80, 0x80, 0x80, 0x06, 0x10, 0x80]), None);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sqlite_busy_returns_none_for_step_model_enums_and_text_rows() {
+        let tmp = std::env::temp_dir()
+            .join(format!("zgs-agy-db-busy-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("locked.db");
+        let meta = step_meta_with_enum(1535);
+        assert!(create_agy_test_db(&db_path, false, &[(1, 15, &meta)], None));
+
+        // Hold an exclusive transaction so read-only readers hit SQLITE_BUSY.
+        let lock = open_exclusive_lock_db(&db_path).expect("acquire exclusive SQLite lock");
+        assert_eq!(read_step_model_enums(&db_path, &[1]), None);
+        assert_eq!(
+            query_readonly_text_rows(&db_path, "SELECT CAST(idx AS TEXT) FROM steps", 1),
+            None
+        );
+        drop(lock);
+
+        // Once unlocked, both readers succeed cleanly.
+        assert_eq!(read_step_model_enums(&db_path, &[1]), Some(vec![(1, 1535)]));
+        assert_eq!(
+            query_readonly_text_rows(&db_path, "SELECT CAST(idx AS TEXT) FROM steps", 1),
+            Some(vec![vec![Some("1".to_string())]])
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

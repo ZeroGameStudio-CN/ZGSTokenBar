@@ -373,14 +373,14 @@ fn ledger_coalesces_active_disk_flushes_keeps_live_summary_and_flushes_on_drop()
         fs::write(&codex_file, &line1).unwrap();
         let s1 = ledger.refresh(now);
         assert_eq!(s1.codex_total, 1000);
-        let disk_after_1 = fs::read(&paths.codex_ledger_path()).unwrap();
+        let disk_after_1 = fs::read(paths.codex_ledger_path()).unwrap();
 
         // Tick 2 (+30s, inside 5m throttle): live summary updates immediately WITHOUT rewriting disk JSON!
         let line2 = format!("{line1}{}\n", mk_tc(1800));
         fs::write(&codex_file, &line2).unwrap();
         let s2 = ledger.refresh(now + Duration::seconds(30));
         assert_eq!(s2.codex_total, 1800);
-        let disk_after_2 = fs::read(&paths.codex_ledger_path()).unwrap();
+        let disk_after_2 = fs::read(paths.codex_ledger_path()).unwrap();
         assert_eq!(disk_after_1, disk_after_2, "active update within 5m must coalesce disk writes");
         // Drop triggers automatic flush of pending 1800 total!
     }
@@ -508,11 +508,11 @@ fn unchanged_no_token_cold_codex_file_does_not_bypass_coalescing_and_rescans_on_
 
     // 2) Active session grows within 5m: unchanged cold `has_token_data == false` file MUST NOT
     //    bust `can_fast_update` or trigger a disk rewrite!
-    let disk_before = fs::read(&paths.codex_ledger_path()).unwrap();
+    let disk_before = fs::read(paths.codex_ledger_path()).unwrap();
     let active_2 = format!("{active_1}{}\n", mk_tc(1750));
     fs::write(&active_rollout, &active_2).unwrap();
     assert_eq!(ledger.refresh(now + Duration::seconds(30)).codex_total, 1750);
-    let disk_after = fs::read(&paths.codex_ledger_path()).unwrap();
+    let disk_after = fs::read(paths.codex_ledger_path()).unwrap();
     assert_eq!(
         disk_before, disk_after,
         "unchanged cold has_token_data=false file must not bypass 5m disk write coalescing"
@@ -634,7 +634,7 @@ fn external_ledger_coalesces_with_cold_grok_shadowed_and_empty_entries() {
     }
 
     // Tick 2 (+30s): AGY grows -> must update live summary WITHOUT rewriting external ledger JSON!
-    let disk_before = fs::read(&paths.external_ledger_path()).unwrap();
+    let disk_before = fs::read(paths.external_ledger_path()).unwrap();
     let agy2 = serde_json::json!({
         "created_at": now.to_rfc3339(),
         "type": "PLANNER_RESPONSE",
@@ -646,7 +646,7 @@ fn external_ledger_coalesces_with_cold_grok_shadowed_and_empty_entries() {
     fs::write(&agy_p, format!("{agy1}\n{agy2}\n")).unwrap();
     let s2 = ledger.refresh(now + Duration::seconds(30));
     assert_eq!(s2.all_time_total, 500 + 250 + 400);
-    let disk_after = fs::read(&paths.external_ledger_path()).unwrap();
+    let disk_after = fs::read(paths.external_ledger_path()).unwrap();
     assert_eq!(
         disk_before, disk_after,
         "cold shadowed Grok updates.jsonl and unchanged empty Grok rows must not bust 5m coalescing"
@@ -739,16 +739,85 @@ fn frozen_mtime_active_codex_file_stays_pinned_hot_after_promotion() {
 
     // Tick 3 (+60s): frozen-mtime file grows again with frozen mtime -> MUST coalesce in RAM
     // with ZERO disk rewrite!
-    let disk_before = fs::read(&paths.codex_ledger_path()).unwrap();
+    let disk_before = fs::read(paths.codex_ledger_path()).unwrap();
     let frozen_3 = format!("{frozen_2}{}\n", mk_tc(2400));
     fs::write(&frozen_path, &frozen_3).unwrap();
     File::options().write(true).open(&frozen_path).unwrap().set_modified(old_time).unwrap();
     assert_eq!(ledger.refresh(now + Duration::seconds(60)).codex_total, idle_total + 2400);
-    let disk_after = fs::read(&paths.codex_ledger_path()).unwrap();
+    let disk_after = fs::read(paths.codex_ledger_path()).unwrap();
     assert_eq!(
         disk_before, disk_after,
         "subsequent writes to promoted frozen-mtime Codex file must coalesce in RAM"
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn agy_usage_journal_merges_step_counters_monotonically() {
+    let root = std::env::temp_dir().join(format!("zgs-agy-journal-mono-{}", uuid::Uuid::new_v4().simple()));
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("transcript.jsonl");
+    let ts = Utc::now().to_rfc3339();
+    // Initial full record followed by a partial replay omitting input_tokens/cache_read_tokens.
+    let content = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "created_at": ts,
+            "type": "PLANNER_RESPONSE",
+            "step_index": 7,
+            "model": "gemini-3.1-flash-lite",
+            "input_tokens": 1000,
+            "cache_read_tokens": 800,
+            "cache_creation_tokens": 200,
+            "output_tokens": 150
+        }),
+        serde_json::json!({
+            "created_at": ts,
+            "type": "PLANNER_RESPONSE",
+            "step_index": 7,
+            "output_tokens": 300
+        }),
+    );
+    fs::write(&path, &content).unwrap();
+    let mut journal = UsageJournal::default();
+    let (by_day, by_cache, by_model) = journal.read(&path, true, content.len() as u64).unwrap();
+    let total_day: i64 = by_day.values().sum();
+    assert_eq!(total_day, 1000 + 800 + 200 + 300);
+    let cache = by_cache.values().next().unwrap();
+    assert_eq!(cache.input, 2000);
+    assert_eq!(cache.cached_read, 800);
+    assert_eq!(cache.cache_write, 200);
+    assert_eq!(by_model.len(), 1);
+    assert_eq!(by_model[0].output_tokens, 300);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn gemini_3_1_flash_lite_uses_flash_lite_pricing_not_3_1_flash() {
+    let lite_usd = estimate_usage_usd(
+        Some("gemini-3.1-flash-lite"),
+        "standard",
+        false,
+        1_000_000,
+        0,
+        0,
+        1_000_000,
+        None,
+    )
+    .expect("flash-lite pricing");
+    let flash_usd = estimate_usage_usd(
+        Some("gemini-3.1-flash"),
+        "standard",
+        false,
+        1_000_000,
+        0,
+        0,
+        1_000_000,
+        None,
+    )
+    .expect("3.1-flash pricing");
+    // flash-lite = $0.10 in + $0.40 out = $0.50; 3.1-flash = $0.50 in + $3.00 out = $3.50.
+    assert!((lite_usd - 0.50).abs() < 1e-6, "got {lite_usd}");
+    assert!((flash_usd - 3.50).abs() < 1e-6, "got {flash_usd}");
 }

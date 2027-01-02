@@ -69,15 +69,15 @@ impl Query {
                 if days > 0 && !(0..days).contains(&age) {
                     return false;
                 }
-                if let Some(mf) = &model_f {
-                    if !t.model.as_deref().unwrap_or("").to_ascii_lowercase().contains(mf) {
-                        return false;
-                    }
+                if let Some(mf) = &model_f
+                    && !t.model.as_deref().unwrap_or("").to_ascii_lowercase().contains(mf)
+                {
+                    return false;
                 }
-                if let Some(pf) = &project_f {
-                    if !t.project_name.as_deref().unwrap_or("").to_ascii_lowercase().contains(pf) {
-                        return false;
-                    }
+                if let Some(pf) = &project_f
+                    && !t.project_name.as_deref().unwrap_or("").to_ascii_lowercase().contains(pf)
+                {
+                    return false;
                 }
                 if let Some(sf) = &search_f {
                     let hay = format!(
@@ -118,8 +118,11 @@ impl Query {
                 "first" => {
                     a.first_token_seconds.partial_cmp(&b.first_token_seconds).unwrap_or(std::cmp::Ordering::Equal)
                 }
-                "tokens" => (a.input_tokens.unwrap_or(0) + a.output_tokens)
-                    .cmp(&(b.input_tokens.unwrap_or(0) + b.output_tokens)),
+                "tokens" => a
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(a.output_tokens)
+                    .cmp(&b.input_tokens.unwrap_or(0).saturating_add(b.output_tokens)),
                 "speed" => a.last_response_tok_s.unwrap_or(0.0).total_cmp(&b.last_response_tok_s.unwrap_or(0.0)),
                 _ => a.observed_at.cmp(&b.observed_at),
             };
@@ -226,4 +229,51 @@ fn retained_chunk_rejects_mixed_snapshots_and_offsets() {
     assert_eq!(result["snapshot"].as_str().unwrap().len(), 64);
     assert_eq!(retained_chunk(&json!({"offset":1,"snapshot":"wrong"}), vec![], now), Err("data_changed"));
     assert_eq!(retained_chunk(&json!({"offset":-1}), vec![], now), Err("invalid_request"));
+}
+
+#[test]
+fn tokens_sort_uses_saturating_addition_without_overflow() {
+    let now = Utc::now();
+    let make_turn = |id: &str, inp: i64, out: i64| ConversationTurn {
+        provider_id: "codex".into(),
+        instance_label: "Codex".into(),
+        session_id: id.into(),
+        turn_id: "t1".into(),
+        model: None,
+        effort: None,
+        service_tier: None,
+        project_name: None,
+        title: None,
+        instance_remaining_percent: None,
+        codex_home: None,
+        started_at: now,
+        observed_at: now,
+        input_tokens: Some(inp),
+        cached_input_tokens: None,
+        cache_write_tokens: None,
+        output_tokens: out,
+        elapsed_seconds: 1.0,
+        completed: true,
+        interrupted: false,
+        stale: false,
+        first_token_seconds: None,
+        turn_avg_tok_s: None,
+        last_response_tok_s: None,
+        window_tok_s: 0.0,
+        confirmed_tok_s: 0.0,
+        estimated_tok_s: 0.0,
+        turn_llm_output_tokens: 0,
+        turn_llm_duration_secs: 0.0,
+        turn_model_buckets: Vec::new(),
+        phase: "completed".into(),
+        cache_hit_percent: None,
+    };
+    let q = Query::new("all", "tokens", false, None, None, None).unwrap();
+    let exp = q.export(
+        vec![make_turn("small", 10, 5), make_turn("huge", i64::MAX, 100)],
+        now,
+    );
+    assert_eq!(exp.rows, 2);
+    let first_data_row = exp.csv.lines().nth(1).unwrap();
+    assert!(first_data_row.contains(",huge,"), "expected saturated huge row first: {first_data_row}");
 }

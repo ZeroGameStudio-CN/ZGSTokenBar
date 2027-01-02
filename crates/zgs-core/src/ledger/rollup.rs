@@ -34,31 +34,31 @@ impl ExtRollup {
 
     pub(super) fn record_entry(&mut self, entry: &ExternalFileEntry) {
         let mut has_model_rows = false;
-        if let Some(models) = &entry.by_day_model {
-            if !models.is_empty() {
-                has_model_rows = true;
-                for m in models {
-                    let tok = m.input_tokens.saturating_add(m.output_tokens);
-                    if tok <= 0 {
-                        continue;
-                    }
-                    let cost = estimate_external_model_usd(&entry.provider, m);
-                    let ac = self.by_prov_all_cost.entry(entry.provider.clone()).or_default();
+        if let Some(models) = &entry.by_day_model
+            && !models.is_empty()
+        {
+            has_model_rows = true;
+            for m in models {
+                let tok = m.input_tokens.saturating_add(m.output_tokens);
+                if tok <= 0 {
+                    continue;
+                }
+                let cost = estimate_external_model_usd(&entry.provider, m);
+                let ac = self.by_prov_all_cost.entry(entry.provider.clone()).or_default();
+                match cost {
+                    Some(usd) => ac.add_priced(usd, tok),
+                    None => ac.add_unpriced(tok),
+                }
+                if let Ok(nd) = NaiveDate::parse_from_str(&m.local_date, "%Y-%m-%d") {
+                    let dc = self
+                        .by_prov_day_cost
+                        .entry(entry.provider.clone())
+                        .or_default()
+                        .entry(nd)
+                        .or_default();
                     match cost {
-                        Some(usd) => ac.add_priced(usd, tok),
-                        None => ac.add_unpriced(tok),
-                    }
-                    if let Ok(nd) = NaiveDate::parse_from_str(&m.local_date, "%Y-%m-%d") {
-                        let dc = self
-                            .by_prov_day_cost
-                            .entry(entry.provider.clone())
-                            .or_default()
-                            .entry(nd)
-                            .or_default();
-                        match cost {
-                            Some(usd) => dc.add_priced(usd, tok),
-                            None => dc.add_unpriced(tok),
-                        }
+                        Some(usd) => dc.add_priced(usd, tok),
+                        None => dc.add_unpriced(tok),
                     }
                 }
             }
@@ -439,11 +439,11 @@ pub(super) fn build_summary_from_rollups(
         let mut by_p = BTreeMap::new();
         let mut day_tot = 0i64;
         for (pid, map) in &by_prov_day {
-            if let Some(&v) = map.get(&d) {
-                if v > 0 {
-                    by_p.insert(pid.clone(), v);
-                    day_tot = day_tot.saturating_add(v);
-                }
+            if let Some(&v) = map.get(&d)
+                && v > 0
+            {
+                by_p.insert(pid.clone(), v);
+                day_tot = day_tot.saturating_add(v);
             }
         }
         heat_sum = heat_sum.saturating_add(day_tot);

@@ -14,6 +14,13 @@ use super::{
     ExternalDayCache, IDLE_LEDGER_LINE_CAP, MAX_LEDGER_LINE_BYTES,
 };
 
+type CodexBucketKey = (String, Option<String>, String, bool);
+type CodexBucketTotals = (i64, i64, i64, i64, i64);
+type ExternalBucketKey = (String, Option<String>, bool);
+type ExternalBucketTotals = (i64, i64, i64, i64);
+type GrokBucketKey = (String, Option<String>);
+type GrokBucketTotals = (i64, i64, i64, i64, f64, bool);
+
 pub(crate) fn session_id_from_filename(file_name: &str) -> Option<&str> {
     let stem = Path::new(file_name).file_stem()?.to_str()?;
     if stem.len() < 36 {
@@ -163,8 +170,7 @@ pub(super) fn scan_codex_file_totals(
     let mut current_model: Option<String> = None;
     let mut current_tier = "standard".to_string();
     // Keyed by (day, model, pricing_tier, is_long_context) -> (in, cached, cw, out, unattr)
-    let mut by_bucket: BTreeMap<(String, Option<String>, String, bool), (i64, i64, i64, i64, i64)> =
-        BTreeMap::new();
+    let mut by_bucket: BTreeMap<CodexBucketKey, CodexBucketTotals> = BTreeMap::new();
     let mut by_day_totals: BTreeMap<String, (i64, i64, i64)> = BTreeMap::new(); // (tot, in, cached)
     let mut has_data = parent_inherited.is_some();
     let mut saw_any_token_event = false;
@@ -319,15 +325,15 @@ pub(super) fn scan_codex_file_totals(
         if !fork_replay_cleared {
             replay = Some((t_all, t_in, t_cached, t_cw));
         }
-        if let Some((p_all, _, _, _)) = parent_inherited.filter(|_| !fork_replay_cleared) {
-            if t_all <= p_all {
-                saw_any_token_event = true;
-                last_total = last_total.max(t_all);
-                last_input = last_input.max(t_in);
-                last_cached = last_cached.max(t_cached);
-                last_cw = last_cw.max(t_cw);
-                continue;
-            }
+        if let Some((p_all, _, _, _)) = parent_inherited.filter(|_| !fork_replay_cleared)
+            && t_all <= p_all
+        {
+            saw_any_token_event = true;
+            last_total = last_total.max(t_all);
+            last_input = last_input.max(t_in);
+            last_cached = last_cached.max(t_cached);
+            last_cw = last_cw.max(t_cw);
+            continue;
         }
 
         let delta_all = if has_data && t_all >= last_total {
@@ -363,10 +369,10 @@ pub(super) fn scan_codex_file_totals(
             input_tokens = input_tokens.saturating_add(delta_in);
             cached_tokens = cached_tokens.saturating_add(delta_cached);
             if let Some(ts) = parse_ts(v.get("timestamp")) {
-                if let Some(cutoff) = historical_baseline_at {
-                    if ts <= cutoff {
-                        tokens_before_cutoff = tokens_before_cutoff.saturating_add(delta_all);
-                    }
+                if let Some(cutoff) = historical_baseline_at
+                    && ts <= cutoff
+                {
+                    tokens_before_cutoff = tokens_before_cutoff.saturating_add(delta_all);
                 }
                 let day = ts.with_timezone(&Local).format("%Y-%m-%d").to_string();
                 let dt = by_day_totals.entry(day.clone()).or_default();
@@ -584,11 +590,11 @@ impl UsageJournal {
                 if let Some(r) = rid {
                     self.aliases.insert(r.into(), key.clone());
                 }
-                if let Some(old) = prior.filter(|p| p != &key) {
-                    if let Some(row) = self.entries.remove(&old) {
-                        let to = self.entries.entry(key.clone()).or_insert_with(|| row.clone());
-                        merge_counters(&mut to.2, row.2);
-                    }
+                if let Some(old) = prior.filter(|p| p != &key)
+                    && let Some(row) = self.entries.remove(&old)
+                {
+                    let to = self.entries.entry(key.clone()).or_insert_with(|| row.clone());
+                    merge_counters(&mut to.2, row.2);
                 }
                 (key, msg, v.get("timestamp"), crate::scanner::claude_usage(usage))
             };
@@ -602,11 +608,7 @@ impl UsageJournal {
             if let Some(m) = model {
                 entry.1 = Some(m.into());
             }
-            if agy {
-                entry.2 = values.map(|n| n.max(0));
-            } else {
-                merge_counters(&mut entry.2, values);
-            }
+            merge_counters(&mut entry.2, values);
         }
         if self.length != length && !saw_partial_trailing {
             return None;
@@ -616,7 +618,7 @@ impl UsageJournal {
     fn totals(&self) -> ExternalParsedLedger {
         let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
         let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
-        let mut by_bucket: BTreeMap<(String, Option<String>, bool), (i64, i64, i64, i64)> = BTreeMap::new();
+        let mut by_bucket: BTreeMap<ExternalBucketKey, ExternalBucketTotals> = BTreeMap::new();
         for (day, model, [raw_in, cc, cr, out]) in self.entries.values().cloned() {
             let tot_in = raw_in.saturating_add(cc).saturating_add(cr);
             let tot = tot_in.saturating_add(out);
@@ -672,8 +674,7 @@ fn grok_totals<'a>(
     let mut by_day: BTreeMap<String, i64> = BTreeMap::new();
     let mut by_cache: BTreeMap<String, ExternalDayCache> = BTreeMap::new();
     // (day, model) -> (in, cr, cc, out, direct_usd_sum, has_direct_usd)
-    let mut by_bucket: BTreeMap<(String, Option<String>), (i64, i64, i64, i64, f64, bool)> =
-        BTreeMap::new();
+    let mut by_bucket: BTreeMap<GrokBucketKey, GrokBucketTotals> = BTreeMap::new();
 
     let mut add_node = |node: &Value, stamp: Option<DateTime<Utc>>| {
         let inp = json_i64(node, "inputTokens").unwrap_or(0);
