@@ -965,8 +965,10 @@ pub(crate) fn decode_bytes_with_charset(bytes: &[u8], charset: Option<&str>) -> 
             (norm == "utf-16be", bytes)
         };
         let units: Vec<u16> = slice
-            .chunks_exact(2)
-            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| if be { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) })
             .collect();
         return String::from_utf16_lossy(&units);
     }

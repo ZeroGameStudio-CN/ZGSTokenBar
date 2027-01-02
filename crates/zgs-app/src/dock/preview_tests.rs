@@ -29,11 +29,11 @@ fn check_frame(renderer: &PreviewRenderer, name: &str) {
     assert_ne!(renderer.last_sig, 0, "{name}");
     let surface = &renderer.surface;
     let mut data = pixels(renderer);
-    assert!(data.chunks_exact(4).filter(|p| p[1] >= 140).count() > 250);
+    assert!(data.as_chunks::<4>().0.iter().filter(|p| p[1] >= 140).count() > 250);
     let Some(dir) = std::env::var_os("ZGSTOKENBAR_PREVIEW_DIR") else {
         return;
     };
-    for p in data.chunks_exact_mut(4) {
+    for p in data.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
         let a = p[3];
         if a != 0 {
