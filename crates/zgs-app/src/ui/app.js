@@ -1907,13 +1907,34 @@
       const gt = r.godotToday && r.godotToday.day === todayDate ? r.godotToday : null;
       const gRuns = Math.max(0, Number(gt?.runs) || 0);
       const gM5Pct = gRuns > 0 ? Math.round(((Number(gt.m5Runs) || 0) / gRuns) * 100) : null;
+      const gVerifyRuns = Math.max(0, Number(gt?.verifyRuns) || 0);
+      const gVerifyMed = gVerifyRuns > 0 && Number.isFinite(Number(gt?.verifyMedianExecSeconds))
+        ? Number(gt.verifyMedianExecSeconds)
+        : (gRuns > 0 ? Number(gt?.medianExecSeconds) : null);
+      const gM5Med = (Number(gt?.m5VerifyRuns) || 0) > 0 && Number.isFinite(Number(gt?.m5VerifyMedianSeconds))
+        ? Number(gt.m5VerifyMedianSeconds) : null;
+      const gExclRec = (Number(gt?.recordRuns) || 0) > 0 && gVerifyRuns > 0;
+      const fmtSpeed = (uSec, gSec, pfx) => {
+        if (!Number.isFinite(uSec) || !Number.isFinite(gSec) || uSec < 0.1 || gSec < 0.1) return '';
+        const ratio = uSec / gSec;
+        if (!Number.isFinite(ratio)) return '';
+        if (ratio >= 1.15) return `${pfx}${t('快', 'faster')} ${ratio >= 10 ? Math.round(ratio) : ratio.toFixed(1)}x`;
+        if (ratio <= 0.85) { const inv = 1 / ratio; return `Unity ${t('快', 'faster')} ${inv >= 10 ? Math.round(inv) : inv.toFixed(1)}x`; }
+        return t('持平', 'Parity');
+      };
+      const speedMain = uToday.total > 0 && gRuns > 0 ? fmtSpeed(uToday.avg, gVerifyMed, 'Godot ') : '';
+      const speedM5 = uToday.total > 0 && gM5Med != null ? fmtSpeed(uToday.avg, gM5Med, 'M5 ') : '';
+      const speedBadges = [
+        speedMain ? `<span class="badge gen">${esc(speedMain)}</span>` : '',
+        speedM5 && speedM5 !== speedMain ? `<span class="badge gen">${esc(speedM5)}</span>` : '',
+      ].filter(Boolean).join(' ');
       setHtml(occCard, `<div class="card-head">
-        <span class="card-title">${t('今日执行概览', 'Today Summary')} · ${esc(todayDate)}</span>
+        <span class="card-title">${t('今日执行概览', 'Today Summary')} · ${esc(todayDate)}${speedBadges ? ` ${speedBadges}` : ''}</span>
         <button class="tiny-btn" data-act="openComputeCenter">${t('历史与详细对比 → 算力中心 ↗', 'Full History → Compute ↗')}</button>
       </div>
       <div class="occ-kpi-row">
         <span class="occ-kpi"><span class="badge">Unity</span><b>${esc(uToday.total)} ${t('条', 'runs')}</b><span class="muted">${t('占', 'occ')} ${fmtSlotDur(uToday.occupied)}${uToday.avg != null ? ` · ${t('均', 'avg')} ${fmtSlotDur(uToday.avg)}` : ''}</span></span>
-        <span class="occ-kpi"><span class="badge gen">Godot</span><b>${esc(gRuns)} ${t('条', 'runs')}</b><span class="muted">${gRuns > 0 ? `${t('占', 'occ')} ${fmtSlotDur(gt.occupiedSeconds)} · ${t('中位', 'med')} ${fmtSlotDur(gt.medianExecSeconds)} · M5 ${esc(gM5Pct)}%` : t('今日暂无记录', 'No runs today')}</span></span>
+        <span class="occ-kpi"><span class="badge gen">Godot</span><b>${esc(gRuns)} ${t('条', 'runs')}</b><span class="muted">${gRuns > 0 ? `${t('占', 'occ')} ${fmtSlotDur(gt.occupiedSeconds)} · ${gExclRec ? t('验测中位', 'verify') : t('中位', 'med')} ${fmtSlotDur(gVerifyMed)}${gM5Med != null ? ` (M5 ${fmtSlotDur(gM5Med)})` : ''} · M5 ${esc(gM5Pct)}%${gExclRec ? ` · ${t('不含录屏', 'excl. rec')}` : ''}` : t('今日暂无记录', 'No runs today')}</span></span>
       </div>`);
     }
 

@@ -192,6 +192,7 @@ fn router_godot_only_exit_clears_state_and_contended_preserves_counts() {
         avg_exec_seconds: 10.0,
         median_exec_seconds: 10.0,
         avg_wait_seconds: 0.0,
+        ..Default::default()
     };
     apply_router_poll(
         &mut state,

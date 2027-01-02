@@ -327,6 +327,23 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
     // Godot today summary renders on today's date, invalidates PreviewCard signature, and suppresses stale days.
     let today_str = Local::now().format("%Y-%m-%d").to_string();
     let mut with_today = idle_r.clone();
+    with_today.history_days = vec![zgs_core::router::RouterDayBucket {
+        date: today_str.clone(),
+        total: 10,
+        completed: 10,
+        failed: 0,
+        cancelled: 0,
+        dispatched_count: 10,
+        measured_count: 10,
+        occupied_seconds: 1000.0,
+        execution_seconds: 800.0,
+        cleanup_seconds: 100.0,
+        editor_active_seconds: 800.0,
+        router_overhead_seconds: 100.0,
+        non_editor_script_seconds: 0.0,
+        unmeasured_seconds: 0.0,
+        zero_editor_script_count: 0,
+    }];
     with_today.godot_today = Some(zgs_core::router::GodotDailySummary {
         day: today_str.clone(),
         runs: 25,
@@ -336,12 +353,17 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
         local_runs: 5,
         occupied_seconds: 600.0,
         avg_exec_seconds: 24.0,
-        median_exec_seconds: 18.0,
+        median_exec_seconds: 30.0,
         avg_wait_seconds: 0.4,
+        verify_runs: 20,
+        verify_median_exec_seconds: Some(20.0),
+        m5_verify_runs: 16,
+        m5_verify_median_seconds: Some(15.0),
+        record_runs: 5,
     });
     let today_zh = PreviewCard::router(&with_today, "today", &PreviewState::default(), true);
-    assert!(today_zh.contains_text("Godot (0/0) · 今日 25 条 (M5 80%)"));
-    assert!(today_zh.contains_text("今日占 10m · 中位 18s · 通过 23/25"));
+    assert!(today_zh.contains_text("Godot (0/0) · 今日 25 条 · 快 5.0x (M5 80%)"));
+    assert!(today_zh.contains_text("今日占 10m · 验测中位 20s · 通过 23/25"));
     assert_ne!(
         idle_zh.signature(620, 412, 96, "dark"),
         today_zh.signature(620, 412, 96, "dark"),

@@ -2379,9 +2379,29 @@ impl PreviewCard {
         if let Some(g) = r.godot_admission.as_ref() {
             let has_godot_work = g.active_count > 0 || g.queued_count > 0;
             let godot_today = r.godot_today.as_ref().filter(|d| d.runs > 0 && d.day == date);
+            let unity_today_avg = RouterDurationSummary::from_days(&r.history_days, "today", &date)
+                .avg_occupied_seconds
+                .filter(|&v| v.is_finite() && v >= 0.1);
+            let g_verify_med = godot_today.and_then(|gt| {
+                if gt.verify_runs > 0 { gt.verify_median_exec_seconds } else { Some(gt.median_exec_seconds) }
+            });
+            let speed_tag = match (unity_today_avg, g_verify_med.filter(|&v| v.is_finite() && v >= 0.1)) {
+                (Some(u), Some(gd)) if u / gd >= 1.15 => {
+                    let ratio = u / gd;
+                    let fmt_r = if ratio >= 10.0 { format!("{:.0}x", ratio) } else { format!("{:.1}x", ratio) };
+                    Some(if zh { format!("快 {fmt_r}") } else { format!("{fmt_r} faster") })
+                }
+                _ => None,
+            };
             let title = if let Some(gt) = godot_today {
                 let m5_pct = ((gt.m5_runs as f64 / gt.runs as f64) * 100.0).round() as i64;
-                if zh {
+                if let Some(tag) = speed_tag.as_deref() {
+                    if zh {
+                        format!("Godot ({}/{}) · 今日 {} 条 · {tag} (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
+                    } else {
+                        format!("Godot ({}/{}) · {} today · {tag} (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
+                    }
+                } else if zh {
                     format!("Godot ({}/{}) · 今日 {} 条 (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
                 } else {
                     format!("Godot ({}/{}) · {} today (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
@@ -2416,17 +2436,37 @@ impl PreviewCard {
             if !has_godot_work {
                 let (left, right, detail) = if let Some(gt) = godot_today {
                     let occ = fmt_slot_duration(gt.occupied_seconds);
-                    let med = fmt_slot_duration(gt.median_exec_seconds);
+                    let med = fmt_slot_duration(g_verify_med.unwrap_or(gt.median_exec_seconds));
+                    let exclude_note = gt.record_runs > 0 && gt.verify_runs > 0;
                     let left = if zh {
-                        format!("今日占 {occ} · 中位 {med} · 通过 {}/{}", gt.passed, gt.runs)
+                        if exclude_note {
+                            format!("今日占 {occ} · 验测中位 {med} · 通过 {}/{}", gt.passed, gt.runs)
+                        } else {
+                            format!("今日占 {occ} · 中位 {med} · 通过 {}/{}", gt.passed, gt.runs)
+                        }
+                    } else if exclude_note {
+                        format!("Today {occ} · verify {med} · {}/{} pass", gt.passed, gt.runs)
                     } else {
                         format!("Today {occ} · med {med} · {}/{} pass", gt.passed, gt.runs)
                     };
                     let right = if zh { "空闲" } else { "Idle" }.into();
                     let detail = if zh {
-                        format!("Godot 今日 {} 条（M5 {} / 9950 {}）· 占 {occ} · 中位 {med} · 详细历史见 Zero OS 算力中心", gt.runs, gt.m5_runs, gt.local_runs)
+                        format!(
+                            "Godot 今日 {} 条（M5 {} / 9950 {}）· 占 {occ} · {}中位 {med}{} · 详细见 Zero OS 算力中心",
+                            gt.runs,
+                            gt.m5_runs,
+                            gt.local_runs,
+                            if exclude_note { "验测" } else { "" },
+                            if exclude_note { "（不含录屏）" } else { "" },
+                        )
                     } else {
-                        format!("Godot {} today (M5 {} / 9950 {}) · {occ} · med {med} · details in Zero OS Compute Center", gt.runs, gt.m5_runs, gt.local_runs)
+                        format!(
+                            "Godot {} today (M5 {} / 9950 {}) · {occ} · med {med}{} · details in Zero OS Compute Center",
+                            gt.runs,
+                            gt.m5_runs,
+                            gt.local_runs,
+                            if exclude_note { " (excl. record)" } else { "" },
+                        )
                     };
                     (left, right, detail)
                 } else {

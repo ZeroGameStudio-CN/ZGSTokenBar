@@ -164,7 +164,7 @@ test('router renders live queue rows, stale banner, Unity vs Godot today card, a
       verifyOverview: {queued},
       historyDays: [{date: '2027-01-02', total: 12, completed: 10, failed: 2, dispatchedCount: 12, occupiedSeconds: 600}],
       godotAdmission: {available: false, scope: 'v1', activeCount: 0, queuedCount: 0, active: [], queued: []},
-      godotToday: {day: '2027-01-02', runs: 20, passed: 19, failed: 1, m5Runs: 16, localRuns: 4, occupiedSeconds: 240, avgExecSeconds: 12, medianExecSeconds: 9, avgWaitSeconds: 0.2},
+      godotToday: {day: '2027-01-02', runs: 20, passed: 19, failed: 1, m5Runs: 16, localRuns: 4, occupiedSeconds: 240, avgExecSeconds: 12, medianExecSeconds: 18, verifyRuns: 15, verifyMedianExecSeconds: 10, m5VerifyRuns: 12, m5VerifyMedianSeconds: 8, recordRuns: 5, avgWaitSeconds: 0.2},
     },
   };
   patchRouter();
@@ -172,6 +172,9 @@ test('router renders live queue rows, stale banner, Unity vs Godot today card, a
   assert.match(elements.get('r-occ-card').innerHTML, /12 条/);
   assert.match(elements.get('r-occ-card').innerHTML, /20 条/);
   assert.match(elements.get('r-occ-card').innerHTML, /M5 80%/);
+  assert.match(elements.get('r-occ-card').innerHTML, /Godot 快 5\.0x/);
+  assert.match(elements.get('r-occ-card').innerHTML, /M5 快 6\.3x/);
+  assert.match(elements.get('r-occ-card').innerHTML, /不含录屏/);
   assert.match(elements.get('r-godot-section').innerHTML, /Godot 调度器.*空闲/);
   S.routerHistoryMode = true;
   patchRouter();

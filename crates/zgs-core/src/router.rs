@@ -475,6 +475,16 @@ pub struct GodotDailySummary {
     pub avg_exec_seconds: f64,
     pub median_exec_seconds: f64,
     pub avg_wait_seconds: f64,
+    #[serde(default)]
+    pub verify_runs: i64,
+    #[serde(default)]
+    pub verify_median_exec_seconds: Option<f64>,
+    #[serde(default)]
+    pub m5_verify_runs: i64,
+    #[serde(default)]
+    pub m5_verify_median_seconds: Option<f64>,
+    #[serde(default)]
+    pub record_runs: i64,
 }
 
 const GODOT_HISTORY_MAX_READ_BYTES: u64 = 5 * 1024 * 1024;
@@ -495,9 +505,12 @@ pub fn parse_godot_today_jsonl_window(
     day: &str,
 ) -> Option<GodotDailySummary> {
     let mut execs: Vec<f64> = Vec::new();
+    let mut verify_execs: Vec<f64> = Vec::new();
+    let mut m5_verify_execs: Vec<f64> = Vec::new();
     let mut waits: Vec<f64> = Vec::new();
     let mut passed = 0i64;
     let mut m5_runs = 0i64;
+    let mut record_runs = 0i64;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -518,28 +531,43 @@ pub fn parse_godot_today_jsonl_window(
             .and_then(Value::as_f64)
             .filter(|f| f.is_finite() && *f >= 0.0 && *f <= GODOT_HISTORY_MAX_DURATION_SECS)
             .unwrap_or(0.0);
+        let is_m5 = v.get("host").and_then(Value::as_str).is_some_and(|h| format_host_label(h) == "M5");
+        let mode = v.get("mode").and_then(Value::as_str).unwrap_or("");
         execs.push(exec);
         waits.push(wait);
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
             passed += 1;
         }
-        if v.get("host").and_then(Value::as_str).is_some_and(|h| format_host_label(h) == "M5") {
+        if is_m5 {
             m5_runs += 1;
+        }
+        if mode.eq_ignore_ascii_case("record") {
+            record_runs += 1;
+        } else {
+            verify_execs.push(exec);
+            if is_m5 {
+                m5_verify_execs.push(exec);
+            }
         }
     }
     if execs.is_empty() {
         return None;
     }
-    execs.sort_by(f64::total_cmp);
+    let median_of = |vals: &mut Vec<f64>| -> Option<f64> {
+        if vals.is_empty() {
+            return None;
+        }
+        vals.sort_by(f64::total_cmp);
+        let mid = vals.len() / 2;
+        let m = if vals.len() % 2 == 1 { vals[mid] } else { (vals[mid - 1] + vals[mid]) * 0.5 };
+        Some(round_two_decimals(m))
+    };
+    let median = median_of(&mut execs).unwrap_or(0.0);
+    let verify_median = median_of(&mut verify_execs);
+    let m5_verify_median = median_of(&mut m5_verify_execs);
     let runs = execs.len() as i64;
     let occupied: f64 = execs.iter().sum();
     let wait_sum: f64 = waits.iter().sum();
-    let mid = execs.len() / 2;
-    let median = if execs.len() % 2 == 1 {
-        execs[mid]
-    } else {
-        (execs[mid - 1] + execs[mid]) * 0.5
-    };
     Some(GodotDailySummary {
         day: day.to_string(),
         runs,
@@ -549,8 +577,13 @@ pub fn parse_godot_today_jsonl_window(
         local_runs: runs - m5_runs,
         occupied_seconds: round_two_decimals(occupied),
         avg_exec_seconds: round_two_decimals(occupied / runs as f64),
-        median_exec_seconds: round_two_decimals(median),
+        median_exec_seconds: median,
         avg_wait_seconds: round_two_decimals(wait_sum / runs as f64),
+        verify_runs: verify_execs.len() as i64,
+        verify_median_exec_seconds: verify_median,
+        m5_verify_runs: m5_verify_execs.len() as i64,
+        m5_verify_median_seconds: m5_verify_median,
+        record_runs,
     })
 }
 
@@ -2490,16 +2523,22 @@ mod tests {
         let content = [
             "not-valid-json".to_string(),
             json!({"ts": day_start - 10.0, "host": "M5", "ok": true, "exec_seconds": 5.0, "wait_seconds": 0.0}).to_string(),
-            json!({"ts": day_start, "host": "zgs-dev-macos-01", "ok": true, "exec_seconds": 10.0, "wait_seconds": -5.0}).to_string(),
-            json!({"ts": day_start + 200.0, "host": " m5 ", "ok": true, "exec_seconds": 30.0, "wait_seconds": 1.0}).to_string(),
-            json!({"ts": day_start + 300.0, "host": "9950", "ok": false, "exec_seconds": 50.0, "wait_seconds": 5.0}).to_string(),
-            json!({"ts": day_start + 400.0, "host": "9950", "ok": true, "exec_seconds": 1e307, "wait_seconds": 2.0}).to_string(),
-            json!({"ts": day_start + 86_400.0, "host": "M5", "ok": true, "exec_seconds": 99.0, "wait_seconds": 0.0}).to_string(),
+            json!({"ts": day_start, "mode": "test", "host": "zgs-dev-macos-01", "ok": true, "exec_seconds": 10.0, "wait_seconds": -5.0}).to_string(),
+            json!({"ts": day_start + 200.0, "mode": "play", "host": " m5 ", "ok": true, "exec_seconds": 30.0, "wait_seconds": 1.0}).to_string(),
+            json!({"ts": day_start + 300.0, "mode": "record", "host": "9950", "ok": false, "exec_seconds": 50.0, "wait_seconds": 5.0}).to_string(),
+            json!({"ts": day_start + 400.0, "mode": "test", "host": "9950", "ok": true, "exec_seconds": 1e307, "wait_seconds": 2.0}).to_string(),
+            json!({"ts": day_start + 86_400.0, "mode": "test", "host": "M5", "ok": true, "exec_seconds": 99.0, "wait_seconds": 0.0}).to_string(),
         ]
         .join("\n");
         let summary = parse_godot_today_jsonl(&content, day_start, "2027-01-02").unwrap();
         // 4 valid today lines: execs = [0.0 (1e307 rejected), 10.0, 30.0, 50.0] -> even median = (10+30)/2 = 20.0
+        // verify (non-record) = [0.0, 10.0, 30.0] -> median 10.0; M5 verify = [10.0, 30.0] -> median 20.0
         assert_eq!(summary.runs, 4);
+        assert_eq!(summary.verify_runs, 3);
+        assert_eq!(summary.record_runs, 1);
+        assert_eq!(summary.m5_verify_runs, 2);
+        assert!((summary.verify_median_exec_seconds.unwrap() - 10.0).abs() < 0.01);
+        assert!((summary.m5_verify_median_seconds.unwrap() - 20.0).abs() < 0.01);
         assert_eq!(summary.passed, 3);
         assert_eq!(summary.failed, 1);
         assert_eq!(summary.m5_runs, 2);
