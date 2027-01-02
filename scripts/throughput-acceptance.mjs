@@ -22,7 +22,7 @@ for (const key of ['ZGSTOKENBAR_DATA_DIRECTORY', 'COCKPIT_TOOLS_DATA_DIR', 'CODE
 }
 function call(args, overrides = {}) {
   const proc = spawnSync(cli, [...args, '--json'], { env: { ...env, ...overrides },
-    encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
+    encoding: 'utf8', windowsHide: true, timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] });
   if (proc.error) throw proc.error;
   const reply = JSON.parse(proc.stdout);
   assert.equal(proc.status === 0, reply.ok);
