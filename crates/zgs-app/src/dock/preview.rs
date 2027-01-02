@@ -1291,11 +1291,11 @@ impl PreviewCard {
 
         // Preserve the user's primary ring choice but expose every reported group.
         let count = card.windows.len();
-        let has_avg_data = card
+        let fallback_avg_est = card
             .windows
             .iter()
-            .any(|w| w.token_estimate.as_ref().is_some_and(|e| resolve_calibrated_averages(e).is_some()));
-        let multi_avg_band = count == 2 && has_avg_data;
+            .find_map(|w| w.token_estimate.as_ref().filter(|e| resolve_calibrated_averages(e).is_some()));
+        let multi_avg_band = count == 2 && fallback_avg_est.is_some();
         let offset = c.list(ui, count, 4, 99, 268);
         let rows = count.clamp(2, 4) as i32;
         let pitch = if multi_avg_band { 98 } else { 268 / rows };
@@ -1311,11 +1311,7 @@ impl PreviewCard {
         let avg_est = shown
             .and_then(|w| w.token_estimate.as_ref())
             .filter(|e| resolve_calibrated_averages(e).is_some())
-            .or_else(|| {
-                card.windows
-                    .iter()
-                    .find_map(|w| w.token_estimate.as_ref().filter(|e| resolve_calibrated_averages(e).is_some()))
-            });
+            .or(fallback_avg_est);
         let remaining = shown.and_then(QuotaWindow::remaining_percent);
         let color = if expired || blocked { ROSE } else { quota_ink(remaining, tint) };
         let (header_title, header_sub) = match card.account_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1790,26 +1786,22 @@ impl PreviewCard {
                 card.error.as_deref().unwrap_or(if zh { "暂无配额读数" } else { "No quota reading" }),
             );
         }
+        let (base_y, hl_dy, hl_dh, bar_dy, bar_h, reset_dy, pace_dy) = if multi_avg_band {
+            (108, 10, 2, 11, 5, 23, 36)
+        } else if rows >= 4 {
+            (111, 12, 3, 12, 5, 26, 42)
+        } else {
+            (113, 12, 3, 14, 6, 33, 51)
+        };
         for (i, w) in card.windows.iter().skip(offset).take(c.2.capacity).enumerate() {
-            let compact = rows >= 4;
-            let y = (if multi_avg_band {
-                108
-            } else if compact {
-                111
-            } else {
-                113
-            }) + i as i32 * pitch;
+            let y = base_y + i as i32 * pitch;
             let rem = w.remaining_percent();
             let chosen = selected.is_some_and(|s| std::ptr::eq(s, w));
             let main = primary.is_some_and(|s| std::ptr::eq(s, w));
             let col = quota_ink(rem, tint);
             let resolved = resolve_window_estimate(w, zh);
             if chosen {
-                if multi_avg_band {
-                    c.highlight(310, y - 10, 312, pitch - 2, col);
-                } else {
-                    c.highlight(310, y - 12, 312, pitch - 3, col);
-                }
+                c.highlight(310, y - hl_dy, 312, pitch - hl_dh, col);
                 let prior = w
                     .previous_reset
                     .as_ref()
@@ -1855,28 +1847,8 @@ impl PreviewCard {
                 84,
                 if w.unlimited { "∞".into() } else { rem.map(quota_percent).unwrap_or_else(|| "—".into()) },
             );
-            let bar_y = if multi_avg_band {
-                y + 11
-            } else if compact {
-                y + 12
-            } else {
-                y + 14
-            };
-            c.bar(
-                320,
-                bar_y,
-                295,
-                if compact || multi_avg_band { 5 } else { 6 },
-                rem,
-                col,
-            );
-            let reset_y = if multi_avg_band {
-                y + 23
-            } else if compact {
-                y + 26
-            } else {
-                y + 33
-            };
+            c.bar(320, y + bar_dy, 295, bar_h, rem, col);
+            let reset_y = y + reset_dy;
             let idle_unstarted =
                 w.resets_at.is_none() && !w.unlimited && w.used_percent.is_some_and(|u| u < 0.5);
             if w.resets_at.is_some() {
@@ -1915,13 +1887,7 @@ impl PreviewCard {
                 _ => DIM,
             };
             let warning = pace.is_some_and(|p| p.status != "safe");
-            let pace_y = if multi_avg_band {
-                y + 36
-            } else if compact {
-                y + 42
-            } else {
-                y + 51
-            };
+            let pace_y = y + pace_dy;
             if rows > 2
                 && let Some(pr) = w.previous_reset.as_ref()
             {
@@ -2009,14 +1975,12 @@ impl PreviewCard {
                 }
             }
         }
-        if count == 1
-            && let Some(est) = avg_est
-        {
-            draw_quota_averages_band(&mut c, ui, est, tint, zh, 241, false);
-        } else if multi_avg_band
-            && let Some(est) = avg_est
-        {
-            draw_quota_averages_band(&mut c, ui, est, tint, zh, 298, true);
+        if let Some(est) = avg_est {
+            if count == 1 {
+                draw_quota_averages_band(&mut c, ui, est, tint, zh, 241, false);
+            } else if multi_avg_band {
+                draw_quota_averages_band(&mut c, ui, est, tint, zh, 298, true);
+            }
         }
         c
     }

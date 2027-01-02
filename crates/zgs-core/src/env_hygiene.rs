@@ -157,7 +157,7 @@ fn is_agy_child_strip_var(key: &str) -> bool {
     upper.starts_with("ANTIGRAVITY_") || upper.starts_with("AGY_") || upper.starts_with("JETSKI_")
 }
 
-fn is_detached_app_strip_var(key: &str) -> bool {
+pub fn is_detached_app_strip_var(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     if upper == "ANTIGRAVITY_DATA_DIR" {
         // Explicit ZGSTokenBar data-root override used by tests and custom setups.

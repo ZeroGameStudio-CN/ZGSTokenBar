@@ -1292,7 +1292,25 @@ pub fn backfill_agy_previous_reset_from_rate_history(
     card: &QuotaCard,
     w: &QuotaWindow,
 ) -> Option<PreviousResetInfo> {
-    if card.provider != "antigravity" || w.unlimited {
+    backfill_agy_previous_reset_for_card_fields(
+        rate_history,
+        &card.provider,
+        &card.key,
+        card.selector.as_deref(),
+        card.captured_at,
+        w,
+    )
+}
+
+pub(super) fn backfill_agy_previous_reset_for_card_fields(
+    rate_history: &QuotaRateHistory,
+    provider: &str,
+    card_key: &str,
+    selector: Option<&str>,
+    card_captured_at: Option<DateTime<Utc>>,
+    w: &QuotaWindow,
+) -> Option<PreviousResetInfo> {
+    if provider != "antigravity" || w.unlimited {
         return None;
     }
     let target_canon = canonical_reset_window_label("antigravity", &w.label);
@@ -1306,8 +1324,7 @@ pub fn backfill_agy_previous_reset_from_rate_history(
         let Some((series_card, series_label)) = series_key.split_once('\0') else {
             continue;
         };
-        let card_match = series_card == card.key
-            || card.selector.as_deref() == Some(series_card);
+        let card_match = series_card == card_key || selector == Some(series_card);
         if !card_match
             || canonical_reset_window_label("antigravity", series_label) != target_canon
         {
@@ -1339,7 +1356,7 @@ pub fn backfill_agy_previous_reset_from_rate_history(
     for i in 0..deduped.len() - 1 {
         let prev = &deduped[i];
         let curr = &deduped[i + 1];
-        if card.captured_at.is_some_and(|cap| prev.captured_at >= cap) {
+        if card_captured_at.is_some_and(|cap| prev.captured_at >= cap) {
             continue;
         }
         if !is_agy_reset_edge(

@@ -14,7 +14,7 @@ use crate::paths::{
 };
 use crate::providers::quota_tokens::CodexQuotaTokenTracker;
 use crate::providers::strategy::{
-    CodexResetCards, QuotaRateHistory, backfill_agy_previous_reset_from_rate_history,
+    CodexResetCards, QuotaRateHistory, backfill_agy_previous_reset_for_card_fields,
     compute_pace_info_observed, lookup_codex_previous_reset_checked,
     lookup_provider_previous_reset, window_duration_ticks,
 };
@@ -2038,7 +2038,7 @@ pub(super) fn enrich_cards_with_map(
     now: DateTime<Utc>,
 ) {
     for card in cards.iter_mut() {
-        let sel = card.selector.as_deref().unwrap_or(&card.key).to_string();
+        let sel = card.selector.as_deref().unwrap_or(&card.key);
         let cap_ref = card.captured_at.unwrap_or(now);
         for w in &mut card.windows {
             if w.duration_seconds <= 0 {
@@ -2047,11 +2047,6 @@ pub(super) fn enrich_cards_with_map(
             }
         }
         let siblings = card.windows.clone();
-        // Prepare a read-only card snapshot for AGY `QuotaRateHistory` backfill without borrow conflict.
-        let card_for_backfill = (card.provider == "antigravity"
-            && rate_history.is_some()
-            && card.windows.iter().any(|w| w.previous_reset.is_none()))
-        .then(|| card.clone());
 
         for w in &mut card.windows {
             if w.previous_reset.is_none() {
@@ -2059,7 +2054,7 @@ pub(super) fn enrich_cards_with_map(
                 if card.provider == "codex" {
                     w.previous_reset = lookup_codex_previous_reset_checked(
                         codex_reset_history,
-                        &sel,
+                        sel,
                         &w.label,
                         ticks,
                         card.badge.as_deref(),
@@ -2071,17 +2066,22 @@ pub(super) fn enrich_cards_with_map(
                             lookup_provider_previous_reset(
                                 prh,
                                 &card.provider,
-                                &sel,
+                                sel,
                                 &w.label,
                                 ticks,
                                 card.captured_at,
                             )
                         })
                         .or_else(|| {
-                            card_for_backfill.as_ref().and_then(|snap_card| {
-                                rate_history.and_then(|rh| {
-                                    backfill_agy_previous_reset_from_rate_history(rh, snap_card, w)
-                                })
+                            rate_history.and_then(|rh| {
+                                backfill_agy_previous_reset_for_card_fields(
+                                    rh,
+                                    &card.provider,
+                                    &card.key,
+                                    card.selector.as_deref(),
+                                    card.captured_at,
+                                    w,
+                                )
                             })
                         });
                 }

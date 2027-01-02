@@ -739,9 +739,30 @@ fn update_width_animation(
     effective_lw
 }
 
+fn is_valid_window(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+fn handle_webview_recover(ctx: &UiThreadContext) {
+    let action = ctx.panel.handle_process_failed_recovery();
+    if action.reset
+        && let Ok(mut inter) = ctx.interaction.try_borrow_mut()
+    {
+        inter.sent_revs = DomainRevs::default();
+    }
+    if let Some((view, pinned)) = action.reopen {
+        let focus = if view == "quota" {
+            read_state(&ctx.state).focus_card_key.clone()
+        } else {
+            None
+        };
+        open_panel(ctx, &view, pinned, false, focus);
+    }
+}
+
 fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
     let dock_hwnd = ctx.dock();
-    if dock_hwnd.0.is_null() || !unsafe { IsWindow(Some(dock_hwnd)).as_bool() } {
+    if !is_valid_window(dock_hwnd) {
         return;
     }
     let (hovered, pressed, drag_blk, guide_x, drag_win, is_dragging) = ctx
@@ -917,7 +938,7 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
 
 fn push_dock_frame(ctx: &UiThreadContext) {
     let dock_hwnd = ctx.dock();
-    if dock_hwnd.0.is_null() || !unsafe { IsWindow(Some(dock_hwnd)).as_bool() } {
+    if !is_valid_window(dock_hwnd) {
         return;
     }
     let (hovered, pressed, drag_blk, guide_x, drag_win) = ctx
@@ -1691,50 +1712,30 @@ fn handle_webview_messages(ctx: &UiThreadContext) {
     }
 }
 
+fn try_dispatch_app_message(msg: u32) -> bool {
+    let handler: fn(&UiThreadContext) = match msg {
+        WM_STATE_UPDATED => handle_state_updated,
+        WM_UI_COMMAND => handle_ui_commands,
+        WM_WEBVIEW_MESSAGE => handle_webview_messages,
+        WM_WEBVIEW_RECOVER => handle_webview_recover,
+        _ => return false,
+    };
+    if let Some(ctx) = current_ctx() {
+        handler(&ctx);
+    }
+    true
+}
+
 unsafe extern "system" fn broadcast_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if try_dispatch_app_message(msg) {
+        return LRESULT(0);
+    }
     match msg {
-        WM_STATE_UPDATED => {
-            if let Some(ctx) = current_ctx() {
-                handle_state_updated(&ctx);
-            }
-            LRESULT(0)
-        }
-        WM_UI_COMMAND => {
-            if let Some(ctx) = current_ctx() {
-                handle_ui_commands(&ctx);
-            }
-            LRESULT(0)
-        }
-        WM_WEBVIEW_MESSAGE => {
-            if let Some(ctx) = current_ctx() {
-                handle_webview_messages(&ctx);
-            }
-            LRESULT(0)
-        }
-        WM_WEBVIEW_RECOVER => {
-            if let Some(ctx) = current_ctx() {
-                let action = ctx.panel.handle_process_failed_recovery();
-                if action.reset
-                    && let Ok(mut inter) = ctx.interaction.try_borrow_mut()
-                {
-                    inter.sent_revs = DomainRevs::default();
-                }
-                if let Some((view, pinned)) = action.reopen {
-                    let focus = if view == "quota" {
-                        read_state(&ctx.state).focus_card_key.clone()
-                    } else {
-                        None
-                    };
-                    open_panel(&ctx, &view, pinned, false, focus);
-                }
-            }
-            LRESULT(0)
-        }
         WM_APP_ACTIVATE => {
             if let Some(ctx) = current_ctx() {
                 sync_placement(&ctx, false);
@@ -1814,7 +1815,7 @@ unsafe extern "system" fn broadcast_wnd_proc(
                 let _ = KillTimer(Some(hwnd), TIMER_RECOVER_DOCK);
             }
             if let Some(ctx) = current_ctx()
-                && (ctx.dock().0.is_null() || !unsafe { IsWindow(Some(ctx.dock())).as_bool() })
+                && !is_valid_window(ctx.dock())
             {
                 recover_destroyed_dock(&ctx);
             }
@@ -1861,7 +1862,7 @@ unsafe extern "system" fn broadcast_wnd_proc(
                 {
                     tray.ensure_installed();
                 }
-                if ctx.dock().0.is_null() || !unsafe { IsWindow(Some(ctx.dock())).as_bool() } {
+                if !is_valid_window(ctx.dock()) {
                     recover_destroyed_dock(&ctx);
                 }
                 // Watchdog safety net: never allow a stranded visible preview window when no target is active.
@@ -2065,7 +2066,7 @@ unsafe extern "system" fn broadcast_wnd_proc(
                 {
                     tray.reinstall();
                 }
-                if ctx.dock().0.is_null() || !unsafe { IsWindow(Some(ctx.dock())).as_bool() } {
+                if !is_valid_window(ctx.dock()) {
                     recover_destroyed_dock(&ctx);
                 } else {
                     sync_placement(&ctx, false);
@@ -2083,6 +2084,9 @@ unsafe extern "system" fn dock_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if try_dispatch_app_message(msg) {
+        return LRESULT(0);
+    }
     match msg {
         WM_CREATE => LRESULT(0),
         WM_ERASEBKGND => LRESULT(1),
@@ -2125,43 +2129,6 @@ unsafe extern "system" fn dock_wnd_proc(
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_STATE_UPDATED => {
-            if let Some(ctx) = current_ctx() {
-                handle_state_updated(&ctx);
-            }
-            LRESULT(0)
-        }
-        WM_UI_COMMAND => {
-            if let Some(ctx) = current_ctx() {
-                handle_ui_commands(&ctx);
-            }
-            LRESULT(0)
-        }
-        WM_WEBVIEW_MESSAGE => {
-            if let Some(ctx) = current_ctx() {
-                handle_webview_messages(&ctx);
-            }
-            LRESULT(0)
-        }
-        WM_WEBVIEW_RECOVER => {
-            if let Some(ctx) = current_ctx() {
-                let action = ctx.panel.handle_process_failed_recovery();
-                if action.reset
-                    && let Ok(mut inter) = ctx.interaction.try_borrow_mut()
-                {
-                    inter.sent_revs = DomainRevs::default();
-                }
-                if let Some((view, pinned)) = action.reopen {
-                    let focus = if view == "quota" {
-                        read_state(&ctx.state).focus_card_key.clone()
-                    } else {
-                        None
-                    };
-                    open_panel(&ctx, &view, pinned, false, focus);
-                }
-            }
-            LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             if let Some(ctx) = current_ctx() {

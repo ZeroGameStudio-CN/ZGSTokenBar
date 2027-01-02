@@ -300,12 +300,7 @@ impl WebPanelHost {
             };
             (ctrl, WebViewRecoveryAction { reset: true, reopen })
         };
-        if let Some(ctrl) = stale_ctrl {
-            unsafe {
-                let _ = ctrl.SetIsVisible(false);
-                let _ = ctrl.Close();
-            }
-        }
+        close_controller(stale_ctrl);
         action
     }
 
@@ -356,12 +351,7 @@ impl WebPanelHost {
             )
         };
 
-        if let Some(ctrl) = stale_ctrl {
-            unsafe {
-                let _ = ctrl.SetIsVisible(false);
-                let _ = ctrl.Close();
-            }
-        }
+        close_controller(stale_ctrl);
 
         if let Some(wv) = wv_opt.as_ref() {
             if was_suspended {
@@ -872,6 +862,15 @@ fn resume_webview(wv: &ICoreWebView2) {
     }
 }
 
+fn close_controller(ctrl: Option<ICoreWebView2Controller>) {
+    if let Some(ctrl) = ctrl {
+        unsafe {
+            let _ = ctrl.SetIsVisible(false);
+            let _ = ctrl.Close();
+        }
+    }
+}
+
 impl Drop for WebPanelHost {
     fn drop(&mut self) {
         let ctrl = self
@@ -879,12 +878,7 @@ impl Drop for WebPanelHost {
             .try_borrow_mut()
             .ok()
             .and_then(|mut inner| inner.teardown_controller());
-        if let Some(ctrl) = ctrl {
-            unsafe {
-                let _ = ctrl.SetIsVisible(false);
-                let _ = ctrl.Close();
-            }
-        }
+        close_controller(ctrl);
     }
 }
 

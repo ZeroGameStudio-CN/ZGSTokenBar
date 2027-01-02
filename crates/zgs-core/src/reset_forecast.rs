@@ -1660,10 +1660,6 @@ pub fn parse_custom_payload(val: &Value, now: DateTime<Utc>) -> Option<ResetFore
     None
 }
 
-fn build_direct_http_client(timeout: Duration) -> reqwest::Client {
-    build_direct_http_client_with_timeout(timeout)
-}
-
 fn is_loopback_url(url: &str) -> bool {
     let rest = url
         .strip_prefix("http://")
@@ -1697,7 +1693,7 @@ async fn send_json_request(client: &reqwest::Client, url: &str) -> Result<Value,
 
 async fn fetch_json_bounded(url: &str) -> Result<Value, String> {
     if is_loopback_url(url) {
-        let direct = build_direct_http_client(Duration::from_secs(8));
+        let direct = build_direct_http_client_with_timeout(Duration::from_secs(8));
         return send_json_request(&direct, url).await.map_err(|(e, _)| e);
     }
     let client = build_http_client_with_timeout(Duration::from_secs(10));
@@ -1705,7 +1701,7 @@ async fn fetch_json_bounded(url: &str) -> Result<Value, String> {
         Ok(v) => Ok(v),
         Err((first_err, true)) => {
             // If system proxy fails to reach a private/LAN/mesh endpoint, retry once direct.
-            let direct = build_direct_http_client(Duration::from_secs(6));
+            let direct = build_direct_http_client_with_timeout(Duration::from_secs(6));
             send_json_request(&direct, url)
                 .await
                 .map_err(|_| first_err)

@@ -313,6 +313,23 @@ pub(crate) struct ImapResponseItem {
     pub(crate) literals: Vec<ImapLiteral>,
 }
 
+async fn timed_io<T, Fut>(desynced: &mut bool, op: &str, fut: Fut) -> Result<T, String>
+where
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    match tokio::time::timeout(CMD_TIMEOUT, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => {
+            *desynced = true;
+            Err(format!("{op} error: {e}"))
+        }
+        Err(_) => {
+            *desynced = true;
+            Err(format!("{op} timed out."))
+        }
+    }
+}
+
 struct ImapReadOnlyClient {
     io: BufReader<TlsStream<ProxyStream>>,
     next_tag: u32,
@@ -398,17 +415,8 @@ impl ImapReadOnlyClient {
             return Err(format!("IMAP literal too large ({len} bytes)."));
         }
         let mut buf = vec![0u8; len];
-        match tokio::time::timeout(CMD_TIMEOUT, self.io.read_exact(&mut buf)).await {
-            Ok(Ok(_)) => Ok(buf),
-            Ok(Err(e)) => {
-                self.desynced = true;
-                Err(format!("IMAP literal read error: {e}"))
-            }
-            Err(_) => {
-                self.desynced = true;
-                Err("IMAP literal read timed out.".to_string())
-            }
-        }
+        timed_io(&mut self.desynced, "IMAP literal read", self.io.read_exact(&mut buf)).await?;
+        Ok(buf)
     }
 
     async fn read_item(&mut self) -> Result<ImapResponseItem, String> {
@@ -436,29 +444,8 @@ impl ImapReadOnlyClient {
     }
 
     async fn write_all_timed(&mut self, data: &[u8]) -> Result<(), String> {
-        let write_res = tokio::time::timeout(CMD_TIMEOUT, self.io.get_mut().write_all(data)).await;
-        match write_res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                self.desynced = true;
-                return Err(format!("IMAP write error: {e}"));
-            }
-            Err(_) => {
-                self.desynced = true;
-                return Err("IMAP write timed out.".to_string());
-            }
-        }
-        match tokio::time::timeout(CMD_TIMEOUT, self.io.get_mut().flush()).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                self.desynced = true;
-                Err(format!("IMAP flush error: {e}"))
-            }
-            Err(_) => {
-                self.desynced = true;
-                Err("IMAP flush timed out.".to_string())
-            }
-        }
+        timed_io(&mut self.desynced, "IMAP write", self.io.get_mut().write_all(data)).await?;
+        timed_io(&mut self.desynced, "IMAP flush", self.io.get_mut().flush()).await
     }
 
     async fn read_until_tagged(&mut self, tag: &str) -> Result<(String, Vec<ImapResponseItem>), String> {

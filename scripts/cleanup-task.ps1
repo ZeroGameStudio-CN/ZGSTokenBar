@@ -47,6 +47,15 @@ function Hash-Bytes([byte[]] $Bytes) {
   finally { $hasher.Dispose() }
 }
 
+function Remove-EmptyDirectory([string] $Path) {
+  Assert-NoLinks $Path
+  $attrs = [IO.File]::GetAttributes($Path)
+  if ($attrs -band [IO.FileAttributes]::ReadOnly) {
+    [IO.File]::SetAttributes($Path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
+  }
+  [IO.Directory]::Delete($Path, $false)
+}
+
 function Read-FileState([string] $Path, [string] $RelativePath) {
   # An exclusive read detects an open producer/consumer instead of forcing its files away.
   $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
@@ -222,20 +231,9 @@ try {
         }
         # Delete only empty directories: a newly created, unregistered file is never swept up.
         foreach ($relative in @($root.directories | Sort-Object Length -Descending)) {
-          $path = Join-Path $root.path $relative
-          Assert-NoLinks $path
-          $attrs = [IO.File]::GetAttributes($path)
-          if ($attrs -band [IO.FileAttributes]::ReadOnly) {
-            [IO.File]::SetAttributes($path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
-          }
-          [IO.Directory]::Delete($path, $false)
+          Remove-EmptyDirectory (Join-Path $root.path $relative)
         }
-        Assert-NoLinks $root.path
-        $rootAttrs = [IO.File]::GetAttributes($root.path)
-        if ($rootAttrs -band [IO.FileAttributes]::ReadOnly) {
-          [IO.File]::SetAttributes($root.path, ($rootAttrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
-        }
-        [IO.Directory]::Delete($root.path, $false)
+        Remove-EmptyDirectory $root.path
         $result.status = 'removed'
       } catch { $result.status = 'failed'; $report.errors += $_.Exception.Message }
     }

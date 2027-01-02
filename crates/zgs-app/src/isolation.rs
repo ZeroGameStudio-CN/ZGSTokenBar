@@ -181,12 +181,7 @@ fn build_unicode_env_block(token: &str) -> Vec<u16> {
         RELAUNCH_ENV.to_ascii_uppercase(),
         (RELAUNCH_ENV.to_string(), token.to_string()),
     );
-    non_utf8.retain(|upper, _| {
-        upper == "ANTIGRAVITY_DATA_DIR"
-            || !(upper.starts_with("ANTIGRAVITY_")
-                || upper.starts_with("AGY_")
-                || upper.starts_with("JETSKI_"))
-    });
+    non_utf8.retain(|upper, _| !zgs_core::env_hygiene::is_detached_app_strip_var(upper));
     for (upper, (k, v)) in vars {
         non_utf8.insert(
             upper,
