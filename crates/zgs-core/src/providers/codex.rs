@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -14,7 +14,9 @@ use crate::paths::{
 use crate::providers::quota_tokens::{
     CodexQuotaTokenTracker, QuotaTokenEstimate, normalize_codex_plan,
 };
-use crate::providers::strategy::{CodexResetCards, QuotaRateHistory, update_codex_reset_history};
+use crate::providers::strategy::{
+    CodexResetCards, QuotaRateHistory, update_codex_reset_history, update_provider_reset_history,
+};
 use crate::scanner::parse_ts;
 
 use super::http::{
@@ -50,8 +52,12 @@ pub(super) fn save_and_enrich_quota_cache(
         enrich_cards_with_history_and_pace(paths, cards, now);
         return;
     };
-    let (mut reset_hist, cache_write_protected): (Map<String, Value>, bool) = if !path.exists() {
-        (Map::new(), false)
+    let (mut codex_reset_hist, mut provider_reset_hist, cache_write_protected): (
+        Map<String, Value>,
+        Map<String, Value>,
+        bool,
+    ) = if !path.exists() {
+        (Map::new(), Map::new(), false)
     } else {
         match read_file_to_string_bounded(&path, MAX_STORE_FILE_BYTES)
             .ok()
@@ -62,9 +68,13 @@ pub(super) fn save_and_enrich_quota_cache(
                     .and_then(|h| h.as_object())
                     .cloned()
                     .unwrap_or_default(),
+                v.get("resetHistory")
+                    .and_then(|h| h.as_object())
+                    .cloned()
+                    .unwrap_or_default(),
                 false,
             ),
-            None => (Map::new(), true),
+            None => (Map::new(), Map::new(), true),
         }
     };
 
@@ -78,7 +88,7 @@ pub(super) fn save_and_enrich_quota_cache(
             snap,
             cards,
             &mut token_tracker,
-            &reset_hist,
+            &codex_reset_hist,
             now,
         );
     }
@@ -86,14 +96,23 @@ pub(super) fn save_and_enrich_quota_cache(
         token_tracker.save(paths);
     }
 
-    update_codex_reset_history(&mut reset_hist, cards, now);
-    enrich_cards_with_map(cards, &reset_hist, Some(&rate_hist), Some(&token_tracker), now);
+    update_codex_reset_history(&mut codex_reset_hist, cards, now);
+    update_provider_reset_history(&mut provider_reset_hist, cards, Some(&rate_hist), now);
+    enrich_cards_with_map(
+        cards,
+        &codex_reset_hist,
+        Some(&provider_reset_hist),
+        Some(&rate_hist),
+        Some(&token_tracker),
+        now,
+    );
 
     if !cache_write_protected {
         let root = serde_json::json!({
             "cards": cards,
             "capturedAt": now,
-            "codexResetHistory": reset_hist,
+            "codexResetHistory": codex_reset_hist,
+            "resetHistory": provider_reset_hist,
         });
         if let Ok(bytes) = serde_json::to_vec(&root) {
             let _ = atomic_write_unlocked(&path, &bytes);
@@ -155,8 +174,9 @@ pub fn refresh_codex_local_telemetry(
     // When `quota-cache.json` exists on disk, always calibrate against its authoritative on-disk
     // `"cards"` array and patch ONLY Codex `accountToday*` and matching `windows[].tokenEstimate`
     // in-place — never overwriting fresher HTTP readings across any provider.
-    if let Some(root_val) = cached_root.as_mut() {
-        if let Some(arr) = root_val.get("cards").and_then(|c| c.as_array()) {
+    if let Some(root_val) = cached_root.as_mut()
+        && let Some(arr) = root_val.get("cards").and_then(|c| c.as_array())
+    {
             let mut disk_cards: Vec<QuotaCard> = arr
                 .iter()
                 .filter_map(|item| {
@@ -251,10 +271,10 @@ pub fn refresh_codex_local_telemetry(
                         }
                     }
                 }
-                if disk_patched {
-                    if let Ok(bytes) = serde_json::to_vec(root_val) {
-                        let _ = atomic_write_unlocked(&path, &bytes);
-                    }
+                if disk_patched
+                    && let Ok(bytes) = serde_json::to_vec(root_val)
+                {
+                    let _ = atomic_write_unlocked(&path, &bytes);
                 }
 
                 // Propagate updated Codex telemetry onto the caller's in-memory cards slice.
@@ -284,22 +304,25 @@ pub fn refresh_codex_local_telemetry(
                     for w in &mut card.windows {
                         if let Some(dw) = dc.windows.iter().find(|dw| {
                             dw.label == w.label && same_window_cycle(dw.resets_at, w.resets_at)
-                        }) {
-                            if w.token_estimate != dw.token_estimate {
-                                w.token_estimate = dw.token_estimate.clone();
-                                caller_changed = true;
-                            }
+                        }) && w.token_estimate != dw.token_estimate
+                        {
+                            w.token_estimate = dw.token_estimate.clone();
+                            caller_changed = true;
                         }
                     }
                 }
                 return caller_changed;
             }
-        }
     }
 
     // Fallback when `quota-cache.json` does not yet exist on disk: update caller cards & tracker only.
-    let before: Vec<(Option<i64>, Option<String>, Option<String>, Vec<Option<QuotaTokenEstimate>>)> =
-        cards
+    type CardTelemetryState = (
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Vec<Option<QuotaTokenEstimate>>,
+    );
+    let before: Vec<CardTelemetryState> = cards
             .iter()
             .map(|c| {
                 (
@@ -379,19 +402,19 @@ pub(super) fn collect_codex_credentials(paths: &AppPaths) -> Vec<CodexCred> {
         if let Some(mut c) = read_codex_auth_file(&auth_path, true) {
             let dedup = c.account_id.clone().unwrap_or_else(|| c.key.clone());
             if seen_ids.insert(dedup) {
-                if let Some(aid) = c.account_id.as_deref() {
-                    if let Some(snap) = cockpit_snaps.remove(aid) {
-                        if c.plan.is_none() {
-                            c.plan = snap.plan.clone();
-                        }
-                        if c.email.is_none() {
-                            c.email = snap.email.clone();
-                        }
-                        if is_token_fresher(&snap.access_token, &c.access_token) {
-                            c.access_token = snap.access_token.clone();
-                        }
-                        c.cockpit_snapshot = Some(snap);
+                if let Some(aid) = c.account_id.as_deref()
+                    && let Some(snap) = cockpit_snaps.remove(aid)
+                {
+                    if c.plan.is_none() {
+                        c.plan = snap.plan.clone();
                     }
+                    if c.email.is_none() {
+                        c.email = snap.email.clone();
+                    }
+                    if is_token_fresher(&snap.access_token, &c.access_token) {
+                        c.access_token = snap.access_token.clone();
+                    }
+                    c.cockpit_snapshot = Some(snap);
                 }
                 c.plan = normalize_codex_plan(c.plan.as_deref());
                 out.push(c);
@@ -451,7 +474,7 @@ pub(super) fn collect_codex_credentials(paths: &AppPaths) -> Vec<CodexCred> {
     out
 }
 
-fn read_codex_auth_file(path: &PathBuf, active: bool) -> Option<CodexCred> {
+fn read_codex_auth_file(path: &Path, active: bool) -> Option<CodexCred> {
     let raw = read_file_to_string_bounded(path, MAX_SMALL_JSON_BYTES).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let tokens = v.get("tokens").unwrap_or(&v);
@@ -506,7 +529,7 @@ fn read_codex_auth_file(path: &PathBuf, active: bool) -> Option<CodexCred> {
         access_token: access,
         refresh_token: refresh,
         client_id: "app_EMoamEEZ73f0CkXaXp7hrann".into(),
-        auth_file: Some(path.clone()),
+        auth_file: Some(path.to_path_buf()),
         imported: false,
         cockpit_linked: false,
         cockpit_snapshot: None,
@@ -519,21 +542,25 @@ pub(super) fn load_cached_cards_with_creds(
     paths: &AppPaths,
     creds: &[CodexCred],
     _now: DateTime<Utc>,
-) -> (Vec<QuotaCard>, Map<String, Value>) {
+) -> (Vec<QuotaCard>, Map<String, Value>, Map<String, Value>) {
     let mut cards = Vec::new();
-    let mut reset_history = Map::new();
-    if let Ok(raw) = read_file_to_string_bounded(&paths.quota_cache_path(), MAX_STORE_FILE_BYTES) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(arr) = v.get("cards").and_then(|c| c.as_array()) {
-                for item in arr {
-                    if let Some(card) = parse_cached_card(item) {
-                        cards.push(card);
-                    }
+    let mut codex_reset_history = Map::new();
+    let mut provider_reset_history = Map::new();
+    if let Ok(raw) = read_file_to_string_bounded(&paths.quota_cache_path(), MAX_STORE_FILE_BYTES)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+    {
+        if let Some(arr) = v.get("cards").and_then(|c| c.as_array()) {
+            for item in arr {
+                if let Some(card) = parse_cached_card(item) {
+                    cards.push(card);
                 }
             }
-            if let Some(rh) = v.get("codexResetHistory").and_then(|h| h.as_object()) {
-                reset_history = rh.clone();
-            }
+        }
+        if let Some(rh) = v.get("codexResetHistory").and_then(|h| h.as_object()) {
+            codex_reset_history = rh.clone();
+        }
+        if let Some(rh) = v.get("resetHistory").and_then(|h| h.as_object()) {
+            provider_reset_history = rh.clone();
         }
     }
     let codex_hashes: HashMap<&str, String> = creds
@@ -557,15 +584,15 @@ pub(super) fn load_cached_cards_with_creds(
             }
             c.identity_hash = hash_usage_identity(Some(&email));
         }
-        if c.provider == "codex" && c.identity_hash.is_none() {
-            if let Some(sel) = c.selector.as_deref() {
-                if let Some(h) = codex_hashes.get(sel) {
-                    c.identity_hash = Some(h.clone());
-                }
-            }
+        if c.provider == "codex"
+            && c.identity_hash.is_none()
+            && let Some(sel) = c.selector.as_deref()
+            && let Some(h) = codex_hashes.get(sel)
+        {
+            c.identity_hash = Some(h.clone());
         }
     }
-    (cards, reset_history)
+    (cards, codex_reset_history, provider_reset_history)
 }
 
 pub(super) async fn fetch_single_codex(
@@ -600,14 +627,45 @@ pub(super) async fn fetch_single_codex(
     };
 
     let mut resp_res = send_usage(&cred).await;
-    if let Ok(r) = &resp_res {
-        if r.status().as_u16() == 401 && can_refresh && !tried_refresh {
-            let (updated, _) = refresh_codex_cred(client, paths, &mut cred).await;
-            if updated {
-                resp_res = send_usage(&cred).await;
-            }
+    if let Ok(r) = &resp_res
+        && r.status().as_u16() == 401
+        && can_refresh
+        && !tried_refresh
+    {
+        let (updated, _) = refresh_codex_cred(client, paths, &mut cred).await;
+        if updated {
+            resp_res = send_usage(&cred).await;
         }
     }
+
+    let make_fallback_or_error = |cred: CodexCred, err_msg: String| -> QuotaCard {
+        // Fallback to fresh local Cockpit decrypted Codex quota snapshot (within 7 days)
+        // so Cockpit-managed / expired-token accounts still show accurate quota windows —
+        // unless this is a transient non-auth error and `prev_card` is already fresher than
+        // Cockpit's snapshot (preventing hours-old Cockpit snapshots from overwriting live data).
+        if let Some(card) = build_codex_card_from_cockpit_snapshot(&cred, now) {
+            let prev_is_fresher = !super::http::is_auth_error_text(&err_msg)
+                && prev_card.is_some_and(|prev| {
+                    !prev.windows.is_empty()
+                        && prev.selector.as_deref() == Some(cred.selector.as_str())
+                        && prev
+                            .captured_at
+                            .is_some_and(|pt| card.captured_at.is_none_or(|ct| pt >= ct))
+                });
+            if !prev_is_fresher {
+                return card;
+            }
+        }
+        let mut c = QuotaCard::new_base(cred.key, "codex", "Codex", "#45bfa3", cred.source);
+        c.badge = normalize_codex_plan(cred.plan.as_deref());
+        c.active = cred.active;
+        c.account_hint = cred.email.as_deref().map(mask_email);
+        c.selector = Some(cred.selector);
+        c.identity_hash = hash_usage_identity(cred.email.as_deref());
+        c.attempted_at = Some(now);
+        c.error = Some(err_msg);
+        c
+    };
 
     let resp = match resp_res {
         Ok(r) if r.status().is_success() => r,
@@ -616,41 +674,20 @@ pub(super) async fn fetch_single_codex(
                 Ok(r) => format!("HTTP {}", r.status().as_u16()),
                 Err(e) => sanitize_network_error(&e),
             };
-            // Fallback to fresh local Cockpit decrypted Codex quota snapshot (within 7 days)
-            // so Cockpit-managed / expired-token accounts still show accurate quota windows —
-            // unless this is a transient non-auth error and `prev_card` is already fresher than
-            // Cockpit's snapshot (preventing hours-old Cockpit snapshots from overwriting live data).
-            if let Some(card) = build_codex_card_from_cockpit_snapshot(&cred, now) {
-                let prev_is_fresher = !super::http::is_auth_error_text(&err_msg)
-                    && prev_card.is_some_and(|prev| {
-                        !prev.windows.is_empty()
-                            && prev.selector.as_deref() == Some(cred.selector.as_str())
-                            && prev.captured_at.is_some_and(|pt| {
-                                card.captured_at.is_none_or(|ct| pt >= ct)
-                            })
-                    });
-                if !prev_is_fresher {
-                    return Some(card);
-                }
-            }
-            let mut c = QuotaCard::new_base(cred.key, "codex", "Codex", "#45bfa3", cred.source);
-            c.badge = normalize_codex_plan(cred.plan.as_deref());
-            c.active = cred.active;
-            c.account_hint = cred.email.as_deref().map(mask_email);
-            c.selector = Some(cred.selector);
-            c.identity_hash = hash_usage_identity(cred.email.as_deref());
-            c.attempted_at = Some(now);
-            c.error = Some(err_msg);
-            return Some(c);
+            return Some(make_fallback_or_error(cred, err_msg));
         }
     };
-    let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
+    let Some(body) = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await else {
+        return Some(make_fallback_or_error(cred, "decode error".to_string()));
+    };
     let (plan, mut reset_cards, windows, credits_balance, sub_until) =
         parse_codex_usage_payload(&body, cred.plan.clone());
-    if reset_cards.as_ref().is_some_and(|rc| rc.available_count > 0 && rc.next_expiry.is_none()) {
-        if let Some(detail) = fetch_codex_reset_credits_detail(client, &cred).await {
-            reset_cards = Some(detail);
-        }
+    if reset_cards
+        .as_ref()
+        .is_some_and(|rc| rc.available_count > 0 && rc.next_expiry.is_none())
+        && let Some(detail) = fetch_codex_reset_credits_detail(client, &cred).await
+    {
+        reset_cards = Some(detail);
     }
     let (profile_stats, sub_fetch) = tokio::join!(
         fetch_codex_profile_stats(client, &cred),
@@ -832,16 +869,18 @@ pub(super) fn parse_codex_profile_stats(body: &Value) -> Option<CodexProfileStat
     Some(CodexProfileStats { lifetime_tokens })
 }
 
-pub(super) fn parse_codex_usage_payload(
-    body: &Value,
-    fallback_plan: Option<String>,
-) -> (
+pub(super) type ParsedCodexUsagePayload = (
     Option<String>,
     Option<CodexResetCards>,
     Vec<QuotaWindow>,
     Option<f64>,
     Option<DateTime<Utc>>,
-) {
+);
+
+pub(super) fn parse_codex_usage_payload(
+    body: &Value,
+    fallback_plan: Option<String>,
+) -> ParsedCodexUsagePayload {
     let source = body.get("rate_limit_status").unwrap_or(body);
     let rl = source.get("rate_limit").unwrap_or(source);
     let plan = source
@@ -857,12 +896,11 @@ pub(super) fn parse_codex_usage_payload(
     let sub_until = subscription_until(body);
     let mut windows = Vec::new();
     for key in ["primary_window", "primary", "secondary_window", "secondary"] {
-        if let Some(w) = rl.get(key) {
-            if let Some(parsed) = parse_codex_window(w) {
-                if !windows.iter().any(|x: &QuotaWindow| x.label == parsed.label) {
-                    windows.push(parsed);
-                }
-            }
+        if let Some(w) = rl.get(key)
+            && let Some(parsed) = parse_codex_window(w)
+            && !windows.iter().any(|x: &QuotaWindow| x.label == parsed.label)
+        {
+            windows.push(parsed);
         }
     }
     windows.sort_by_key(|w| w.duration_seconds);
@@ -880,10 +918,10 @@ pub(super) fn build_codex_card_from_cockpit_snapshot(
         return None;
     }
     let raw = snap.raw_quota_data.as_ref()?;
-    if let Some(raw_aid) = raw.get("account_id").and_then(|v| v.as_str()) {
-        if raw_aid != snap.account_id {
-            return None;
-        }
+    if let Some(raw_aid) = raw.get("account_id").and_then(|v| v.as_str())
+        && raw_aid != snap.account_id
+    {
+        return None;
     }
     let (plan, mut reset_cards, mut windows, credits_balance, sub_until) =
         parse_codex_usage_payload(raw, cred.plan.clone().or_else(|| snap.plan.clone()));
@@ -897,16 +935,16 @@ pub(super) fn build_codex_card_from_cockpit_snapshot(
             w.resets_at = None;
         }
     }
-    if reset_cards.is_none() {
-        if let Some(avail) = snap.reset_credits_available {
-            reset_cards = Some(CodexResetCards {
-                available_count: avail,
-                applicable_count: None,
-                next_expiry: snap
-                    .reset_credits_next_expiry
-                    .filter(|&e| e > now && avail > 0),
-            });
-        }
+    if reset_cards.is_none()
+        && let Some(avail) = snap.reset_credits_available
+    {
+        reset_cards = Some(CodexResetCards {
+            available_count: avail,
+            applicable_count: None,
+            next_expiry: snap
+                .reset_credits_next_expiry
+                .filter(|&e| e > now && avail > 0),
+        });
     }
     let mut c = QuotaCard::new_base(cred.key.clone(), "codex", "Codex", "#45bfa3", "cockpit-snapshot");
     c.badge = normalize_codex_plan(plan.as_deref());
@@ -1001,21 +1039,20 @@ async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexC
                     adopted = Some((disk_cred.access_token, disk_cred.refresh_token));
                 }
             }
-        } else if imported {
-            if let (Some(aid), Ok(rows)) = (account_id_bg.as_deref(), accounts::read_imported_codex(&paths_bg)) {
-                if let Some(disk) = rows.get(aid) {
-                    let refresh_rotated =
-                        !disk.refresh_token.is_empty() && disk.refresh_token != prev_ref_bg;
-                    if refresh_rotated
-                        || (disk.access_token != prev_acc_bg
-                            && is_token_fresher(&disk.access_token, &prev_acc_bg))
-                    {
-                        adopted = Some((
-                            disk.access_token.clone(),
-                            (!disk.refresh_token.is_empty()).then(|| disk.refresh_token.clone()),
-                        ));
-                    }
-                }
+        } else if imported
+            && let (Some(aid), Ok(rows)) = (account_id_bg.as_deref(), accounts::read_imported_codex(&paths_bg))
+            && let Some(disk) = rows.get(aid)
+        {
+            let refresh_rotated =
+                !disk.refresh_token.is_empty() && disk.refresh_token != prev_ref_bg;
+            if refresh_rotated
+                || (disk.access_token != prev_acc_bg
+                    && is_token_fresher(&disk.access_token, &prev_acc_bg))
+            {
+                adopted = Some((
+                    disk.access_token.clone(),
+                    (!disk.refresh_token.is_empty()).then(|| disk.refresh_token.clone()),
+                ));
             }
         }
         Some((lock, adopted))
@@ -1114,7 +1151,7 @@ async fn refresh_codex_cred(client: &Client, paths: &AppPaths, cred: &mut CodexC
 
 #[cfg(test)]
 pub(super) fn persist_local_codex_auth_rotation(
-    auth_path: &PathBuf,
+    auth_path: &Path,
     prev_access: &str,
     prev_refresh: &str,
     new_access: &str,
@@ -1135,7 +1172,7 @@ pub(super) fn persist_local_codex_auth_rotation(
 }
 
 fn persist_local_codex_auth_rotation_unlocked(
-    auth_path: &PathBuf,
+    auth_path: &Path,
     prev_access: &str,
     prev_refresh: &str,
     new_access: &str,
@@ -1193,19 +1230,19 @@ fn persist_local_codex_auth_rotation_unlocked(
         root.as_object_mut()
     } {
         obj.insert(acc_key.into(), Value::String(new_access.to_string()));
-        if !root_refresh_only {
-            if let Some(nr) = new_refresh {
-                obj.insert(ref_key.into(), Value::String(nr.to_string()));
-            }
+        if !root_refresh_only
+            && let Some(nr) = new_refresh
+        {
+            obj.insert(ref_key.into(), Value::String(nr.to_string()));
         }
         if let Some(id) = new_id {
             obj.insert("id_token".into(), Value::String(id.to_string()));
         }
     }
-    if root_refresh_only {
-        if let (Some(nr), Some(root_obj)) = (new_refresh, root.as_object_mut()) {
-            root_obj.insert("refresh_token".into(), Value::String(nr.to_string()));
-        }
+    if root_refresh_only
+        && let (Some(nr), Some(root_obj)) = (new_refresh, root.as_object_mut())
+    {
+        root_obj.insert("refresh_token".into(), Value::String(nr.to_string()));
     }
     if let Some(root_obj) = root.as_object_mut() {
         root_obj.insert("last_refresh".into(), Value::String(Utc::now().to_rfc3339()));
@@ -1271,10 +1308,11 @@ async fn fetch_codex_reset_credits_detail(client: &Client, cred: &CodexCred) -> 
             if b.get("redeemed_at").is_some_and(|v| !v.is_null()) {
                 continue;
             }
-            if let Some(st) = b.get("status").and_then(|v| v.as_str()) {
-                if !st.eq_ignore_ascii_case("available") && !st.eq_ignore_ascii_case("active") {
-                    continue;
-                }
+            if let Some(st) = b.get("status").and_then(|v| v.as_str())
+                && !st.eq_ignore_ascii_case("available")
+                && !st.eq_ignore_ascii_case("active")
+            {
+                continue;
             }
             let rem = b
                 .get("remaining_count")

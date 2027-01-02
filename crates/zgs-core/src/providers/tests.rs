@@ -262,7 +262,7 @@ fn cockpit_legacy_per_model_agy_and_copilot_infer_durations_and_pace() {
     };
     let mut cards = Vec::new();
     merge_cockpit_cards(&mut cards, Some(&saved), &HashSet::new(), now);
-    enrich_cards_with_map(&mut cards, &Map::new(), None, None, now);
+    enrich_cards_with_map(&mut cards, &Map::new(), None, None, None, now);
 
     let agy = cards.iter().find(|c| c.provider == "antigravity").unwrap();
     assert_eq!(agy.windows[0].duration_seconds, 18_000);
@@ -405,7 +405,9 @@ fn proxy_normalization_and_codex_profile_stats_parsing() {
     assert!(merged.contains("127.0.0.1"));
     assert!(merged.contains("10.*"));
     assert!(merged.contains("192.168.*"));
-    assert!(!merged.contains("<local>"));
+    assert!(merged.contains("<local>"));
+    assert!(host_matches_no_proxy("intranet", &merged));
+    assert!(!host_matches_no_proxy("imap.gmail.com", &merged));
 
     let payload = serde_json::json!({
         "stats": {
@@ -1219,4 +1221,495 @@ fn parse_codex_subscription_handles_active_inactive_and_manual_precedence() {
         projected_free.subscription_active_until.unwrap().with_timezone(&Local).format("%Y-%m-%d").to_string(),
         "2026-12-15"
     );
+}
+
+#[test]
+fn agy_reset_history_handles_none_same_deadline_stabilizer_aliases_idle_5h_and_backfill() {
+    use crate::providers::strategy::{
+        QuotaRateSample, backfill_agy_previous_reset_from_rate_history,
+        canonical_reset_window_label, lookup_codex_previous_reset_checked,
+        lookup_previous_reset, lookup_provider_previous_reset, update_codex_reset_history,
+        update_provider_reset_history, window_duration_ticks,
+    };
+
+    let now = Utc::now();
+    let sel = "antigravity.a1b2c3d4e5";
+    let t_7d = now + ChronoDuration::days(4);
+    let t_5h = now + ChronoDuration::hours(5);
+
+    // 1) Canonical AGY window labels normalize across sources.
+    assert_eq!(
+        canonical_reset_window_label("antigravity", "Gemini · 7d"),
+        canonical_reset_window_label("antigravity", "Gemini Models · 7d")
+    );
+    assert_eq!(
+        canonical_reset_window_label("antigravity", "Claude/GPT · 7d"),
+        canonical_reset_window_label("antigravity", "Claude and GPT models · 7d")
+    );
+    assert_eq!(
+        canonical_reset_window_label("antigravity", "Claude / GPT · 5h"),
+        canonical_reset_window_label("antigravity", "Claude and GPT models · 5h")
+    );
+
+    let mk_agy_card = |cap: DateTime<Utc>,
+                       badge: Option<&str>,
+                       wins: Vec<QuotaWindow>|
+     -> QuotaCard {
+        let mut c = QuotaCard::new_base(sel, "antigravity", "u***@gmail.com", "#739df5", "agy-vault");
+        c.selector = Some(sel.into());
+        c.badge = badge.map(String::from);
+        c.windows = wins;
+        c.captured_at = Some(cap);
+        c.attempted_at = Some(cap);
+        c
+    };
+
+    // 2) QuotaSnapshotStabilizer must pass AGY official same-resets_at reset (77.3% -> 0%)
+    //    immediately on poll #1 without 3-poll / 15-45m cooldown reversion (both exact & alias labels)!
+    let mut stab = QuotaSnapshotStabilizer::default();
+    let mut s1 = vec![mk_agy_card(
+        now - ChronoDuration::minutes(20),
+        Some("g1-ultra-tier"),
+        vec![QuotaWindow::new("Gemini Models · 7d", Some(77.3), Some(t_7d), 604_800)],
+    )];
+    stab.stabilize(&mut s1, now - ChronoDuration::minutes(20));
+    assert_eq!(s1[0].windows[0].used_percent, Some(77.3));
+
+    // Same label, same resets_at, sharp drop to 0.25% -> passes immediately on poll #1!
+    let mut s2_same = vec![mk_agy_card(
+        now - ChronoDuration::minutes(10),
+        Some("Google AI Ultra"),
+        vec![QuotaWindow::new("Gemini Models · 7d", Some(0.25), Some(t_7d), 604_800)],
+    )];
+    stab.stabilize(&mut s2_same, now - ChronoDuration::minutes(10));
+    assert_eq!(
+        s2_same[0].windows[0].used_percent,
+        Some(0.25),
+        "AGY official same-deadline reset must not be held/reverted by stabilizer"
+    );
+
+    // Seed high usage again, then drop across label alias (`Gemini Models · 7d` -> `Gemini · 7d`).
+    let mut s3 = vec![mk_agy_card(
+        now - ChronoDuration::minutes(5),
+        Some("g1-ultra-tier"),
+        vec![QuotaWindow::new("Gemini Models · 7d", Some(50.0), Some(t_7d), 604_800)],
+    )];
+    stab.stabilize(&mut s3, now - ChronoDuration::minutes(5));
+    let mut s4_alias = vec![mk_agy_card(
+        now,
+        Some("Google AI Ultra"),
+        vec![QuotaWindow::new("Gemini · 7d", Some(0.0), Some(t_7d), 604_800)],
+    )];
+    stab.stabilize(&mut s4_alias, now);
+    assert_eq!(s4_alias[0].windows[0].used_percent, Some(0.0));
+
+    // 3) AGY reset history captures:
+    //    - same-resets_at official reset across 20m cooldown lag & label/badge variance (`77.3% -> 0.25%`)
+    //    - `resets_at: Some -> None` (`Claude and GPT models · 7d` `100% -> 0%`, `resetsAt: null`)
+    //    - guards idle rolling `5h` (`0% -> 0%` with rolling `resets_at = now + 5h`) against false resets
+    let mut prov_hist = Map::new();
+    let cap1 = now - ChronoDuration::minutes(20);
+    let c_before = mk_agy_card(
+        cap1,
+        Some("g1-ultra-tier"),
+        vec![
+            QuotaWindow::new("Gemini · 7d", Some(77.3), Some(t_7d), 604_800),
+            QuotaWindow::new("Claude/GPT · 7d", Some(100.0), Some(t_7d), 604_800),
+            QuotaWindow::new("Gemini Models · 5h", Some(0.0), Some(t_5h - ChronoDuration::minutes(20)), 18_000),
+        ],
+    );
+    update_provider_reset_history(&mut prov_hist, &[c_before], None, cap1);
+
+    let c_after = mk_agy_card(
+        now,
+        Some("Google AI Ultra"), // badge variance must NOT invalidate AGY history!
+        vec![
+            // Label variance (`Gemini · 7d` -> `Gemini Models · 7d`), same resets_at, post-reset 0.25% usage!
+            QuotaWindow::new("Gemini Models · 7d", Some(0.25), Some(t_7d), 604_800),
+            // resets_at cleared to None upon reset!
+            QuotaWindow::new("Claude and GPT models · 7d", Some(0.0), None, 604_800),
+            // Idle 5h rolling resets_at +20m at 0% -> 0%: MUST NOT create a false reset!
+            QuotaWindow::new("Gemini Models · 5h", Some(0.0), Some(t_5h), 18_000),
+        ],
+    );
+    update_provider_reset_history(&mut prov_hist, &[c_after], None, now);
+
+    let ticks_7d = window_duration_ticks("Gemini Models · 7d", 604_800);
+    let ticks_5h = window_duration_ticks("Gemini Models · 5h", 18_000);
+    let pr_gem = lookup_provider_previous_reset(
+        &prov_hist,
+        "antigravity",
+        sel,
+        "Gemini Models · 7d",
+        ticks_7d,
+        Some(now),
+    )
+    .expect("AGY Gemini official mid-cycle reset captured");
+    assert!((pr_gem.remaining_percent - 22.7).abs() < 0.05);
+    assert_eq!(pr_gem.captured_at, cap1);
+
+    let pr_claude = lookup_provider_previous_reset(
+        &prov_hist,
+        "antigravity",
+        sel,
+        "Claude and GPT models · 7d",
+        ticks_7d,
+        Some(now),
+    )
+    .expect("AGY Claude/GPT resets_at->None reset captured");
+    assert!((pr_claude.remaining_percent - 0.0).abs() < 0.05);
+    assert_eq!(pr_claude.captured_at, cap1);
+
+    assert!(
+        lookup_provider_previous_reset(
+            &prov_hist,
+            "antigravity",
+            sel,
+            "Gemini Models · 5h",
+            ticks_5h,
+            Some(now),
+        )
+        .is_none(),
+        "idle 0% -> 0% rolling 5h window must NEVER create false previousReset"
+    );
+
+    // 4) Offline gap > window_duration retains existing valid previousReset for BOTH Codex and AGY!
+    let mut codex_hist = Map::new();
+    let t0 = now - ChronoDuration::hours(12);
+    let t1 = now - ChronoDuration::hours(9);
+    let mk_codex = |cap: DateTime<Utc>, used_5h: f64, reset_5h: DateTime<Utc>, badge: &str| {
+        let mut c = QuotaCard::new_base("codex.off", "codex", "Codex", "#45bfa3", "local");
+        c.selector = Some("codex.off".into());
+        c.badge = Some(badge.into());
+        c.windows = vec![QuotaWindow::new("5h", Some(used_5h), Some(reset_5h), 18_000)];
+        c.captured_at = Some(cap);
+        c
+    };
+    update_codex_reset_history(
+        &mut codex_hist,
+        &[mk_codex(t0, 60.0, t0 + ChronoDuration::hours(2), "Pro")],
+        t0,
+    );
+    update_codex_reset_history(
+        &mut codex_hist,
+        &[mk_codex(t1, 5.0, t1 + ChronoDuration::hours(5), "Pro")],
+        t1,
+    );
+    assert_eq!(
+        lookup_previous_reset(&codex_hist, "codex.off", "5h", ticks_5h)
+            .unwrap()
+            .remaining_percent,
+        40.0
+    );
+    // 9h offline gap (> 5h window!) must NOT wipe the recorded 40% previousReset!
+    update_codex_reset_history(
+        &mut codex_hist,
+        &[mk_codex(now, 10.0, now + ChronoDuration::hours(4), "Pro")],
+        now,
+    );
+    assert_eq!(
+        lookup_previous_reset(&codex_hist, "codex.off", "5h", ticks_5h)
+            .expect("Codex previousReset must survive >5h offline gap")
+            .remaining_percent,
+        40.0
+    );
+    // Harmonized checked lookup enforces plan-match & `pr.captured_at < card.captured_at`.
+    assert!(
+        lookup_codex_previous_reset_checked(
+            &codex_hist,
+            "codex.off",
+            "5h",
+            ticks_5h,
+            Some("plus"),
+            Some(now),
+        )
+        .is_none(),
+        "plan mismatch must reject Codex previousReset"
+    );
+    assert!(
+        lookup_codex_previous_reset_checked(
+            &codex_hist,
+            "codex.off",
+            "5h",
+            ticks_5h,
+            Some("chatgptpro"),
+            Some(t0),
+        )
+        .is_none(),
+        "pr.captured_at >= card.captured_at must reject Codex previousReset"
+    );
+    assert_eq!(
+        lookup_codex_previous_reset_checked(
+            &codex_hist,
+            "codex.off",
+            "5h",
+            ticks_5h,
+            Some("chatgptpro"),
+            Some(now),
+        )
+        .unwrap()
+        .remaining_percent,
+        40.0
+    );
+
+    // 5) Idle AGY 5h rolling 0% -> 0% does NOT defeat QuotaRateHistory compaction!
+    let mut idle_rh = QuotaRateHistory::default();
+    let start = now - ChronoDuration::hours(120);
+    for step in 0..=480 {
+        let t = start + ChronoDuration::minutes(step * 15);
+        let c = mk_agy_card(
+            t,
+            Some("Google AI Ultra"),
+            vec![QuotaWindow::new(
+                "Gemini Models · 5h",
+                Some(0.0),
+                Some(t + ChronoDuration::hours(5)),
+                18_000,
+            )],
+        );
+        idle_rh.record(&[c], t);
+    }
+    let compacted_5h = idle_rh.samples_for(sel, "Gemini Models · 5h");
+    assert!(
+        compacted_5h.len() < 150,
+        "idle rolling 5h 0% points must compact instead of piling up: len={}",
+        compacted_5h.len()
+    );
+
+    // 6) Non-destructive backfill from `quota-rate-history.json` populates AGY previousReset
+    //    even when `quota-cache.json` has no `resetHistory` yet!
+    let mut rate_hist = QuotaRateHistory::default();
+    rate_hist.series.insert(
+        format!("{sel}\0Gemini · 7d"),
+        vec![
+            QuotaRateSample {
+                captured_at: now - ChronoDuration::hours(5),
+                used_percent: 45.92,
+                resets_at: Some(now - ChronoDuration::hours(4)),
+            },
+            QuotaRateSample {
+                captured_at: now - ChronoDuration::hours(3),
+                used_percent: 0.006,
+                resets_at: Some(now + ChronoDuration::days(7) - ChronoDuration::hours(3)),
+            },
+            QuotaRateSample {
+                captured_at: now - ChronoDuration::hours(1),
+                used_percent: 12.0,
+                resets_at: Some(now + ChronoDuration::days(7) - ChronoDuration::hours(3)),
+            },
+        ],
+    );
+    let agy_upgrade_card = mk_agy_card(
+        now,
+        Some("Google AI Ultra"),
+        vec![QuotaWindow::new(
+            "Gemini Models · 7d",
+            Some(15.0),
+            Some(now + ChronoDuration::days(7) - ChronoDuration::hours(3)),
+            604_800,
+        )],
+    );
+    let bf = backfill_agy_previous_reset_from_rate_history(
+        &rate_hist,
+        &agy_upgrade_card,
+        &agy_upgrade_card.windows[0],
+    )
+    .expect("read-only backfill must derive 54.1% from quota-rate-history.json");
+    assert!((bf.remaining_percent - 54.1).abs() < 0.05);
+    assert_eq!(bf.captured_at, now - ChronoDuration::hours(5));
+
+    // Verify `enrich_cards_with_map` applies the backfill automatically when resetHistory is empty.
+    let mut upgrade_cards = vec![agy_upgrade_card.clone()];
+    enrich_cards_with_map(&mut upgrade_cards, &Map::new(), None, Some(&rate_hist), None, now);
+    let enriched_pr = upgrade_cards[0].windows[0]
+        .previous_reset
+        .as_ref()
+        .expect("enrich_cards_with_map backfills AGY previousReset");
+    assert!((enriched_pr.remaining_percent - 54.1).abs() < 0.05);
+
+    // 7) Full disk round-trip: legacy `quota-cache.json` (only `codexResetHistory`, no `resetHistory`)
+    //    + `quota-rate-history.json` immediately surfaces AGY `previousReset` on `load_cached()`
+    //    without mutating disk, and `save_and_enrich_quota_cache` persists BOTH `codexResetHistory`
+    //    and `resetHistory` compatibly!
+    let tmp = std::env::temp_dir().join(format!(
+        "ztb-agy-cache-rt-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    let paths = AppPaths::for_data_dir(tmp.clone());
+    let codex_key = format!("codex.legacy\x007d\0{}", 604_800_i64 * 10_000_000);
+    let legacy_cache = serde_json::json!({
+        "capturedAt": now,
+        "cards": [
+            {
+                "key": "codex.legacy",
+                "provider": "codex",
+                "label": "Codex",
+                "badge": "pro",
+                "accent": "#45bfa3",
+                "active": true,
+                "selector": "codex.legacy",
+                "source": "local",
+                "windows": [{
+                    "label": "7d",
+                    "usedPercent": 10.0,
+                    "resetsAt": now + ChronoDuration::days(6),
+                    "durationSeconds": 604_800
+                }],
+                "capturedAt": now
+            },
+            {
+                "key": sel,
+                "provider": "antigravity",
+                "label": "u***@gmail.com",
+                "badge": "Google AI Ultra",
+                "accent": "#739df5",
+                "active": false,
+                "selector": sel,
+                "source": "agy-vault",
+                "windows": [{
+                    "label": "Gemini Models · 7d",
+                    "usedPercent": 15.0,
+                    "resetsAt": now + ChronoDuration::days(7) - ChronoDuration::hours(3),
+                    "durationSeconds": 604_800
+                }],
+                "capturedAt": now
+            }
+        ],
+        "codexResetHistory": {
+            codex_key: {
+                "plan": "pro",
+                "remainingPercent": 90.0,
+                "resetsAt": now + ChronoDuration::days(6),
+                "capturedAt": now,
+                "previousReset": {
+                    "remainingPercent": 33.5,
+                    "capturedAt": now - ChronoDuration::days(1)
+                }
+            }
+        }
+    });
+    let legacy_bytes = serde_json::to_vec(&legacy_cache).unwrap();
+    fs::write(paths.quota_cache_path(), &legacy_bytes).unwrap();
+    rate_hist.save(&paths);
+
+    // Cold read-only `load_cached()` derives AGY previousReset from rate history without modifying disk.
+    let engine = QuotaEngine::new(paths.clone());
+    let loaded = engine.load_cached();
+    assert_eq!(fs::read(paths.quota_cache_path()).unwrap(), legacy_bytes);
+    let loaded_codex = loaded.cards.iter().find(|c| c.key == "codex.legacy").unwrap();
+    assert_eq!(
+        loaded_codex.windows[0].previous_reset.as_ref().unwrap().remaining_percent,
+        33.5
+    );
+    let loaded_agy = loaded.cards.iter().find(|c| c.key == sel).unwrap();
+    assert_eq!(loaded_agy.source, "agy-vault");
+    assert!(
+        (loaded_agy.windows[0].previous_reset.as_ref().unwrap().remaining_percent - 54.1).abs()
+            < 0.05
+    );
+
+    // `save_and_enrich_quota_cache` persists BOTH `codexResetHistory` AND `resetHistory`!
+    let mut fresh_cards = vec![loaded_codex.clone(), agy_upgrade_card];
+    save_and_enrich_quota_cache(&paths, &mut fresh_cards, false, now);
+    let persisted: Value =
+        serde_json::from_str(&fs::read_to_string(paths.quota_cache_path()).unwrap()).unwrap();
+    assert!(persisted.get("codexResetHistory").and_then(|v| v.as_object()).is_some_and(|m| !m.is_empty()));
+    assert!(persisted.get("resetHistory").and_then(|v| v.as_object()).is_some_and(|m| !m.is_empty()));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn parse_cached_card_preserves_source_auth_errors_and_cockpit_agy_reimport_guard() {
+    // 1) `parse_cached_card` preserves original `source` instead of downgrading to `"cache"`.
+    let live_agy = parse_cached_card(&serde_json::json!({
+        "key": "antigravity.abc",
+        "provider": "antigravity",
+        "label": "AGY",
+        "source": "agy-vault",
+        "windows": []
+    }))
+    .unwrap();
+    assert_eq!(live_agy.source, "agy-vault");
+    let legacy_cockpit = parse_cached_card(&serde_json::json!({
+        "key": "cockpit:antigravity:u1",
+        "provider": "antigravity",
+        "label": "AGY",
+        "source": "cockpit-cache",
+        "windows": []
+    }))
+    .unwrap();
+    assert_eq!(legacy_cockpit.source, "cockpit-cache");
+    let missing_source = parse_cached_card(&serde_json::json!({
+        "key": "codex.legacy",
+        "provider": "codex",
+        "label": "Codex",
+        "windows": []
+    }))
+    .unwrap();
+    assert_eq!(missing_source.source, "cache");
+
+    // 2) `is_auth_error_text` recognizes AGY `auth_required` and `ineligible`.
+    assert!(is_auth_error_text("auth_required"));
+    assert!(is_auth_error_text("ineligible"));
+    assert!(!is_auth_error_text("network timeout"));
+    assert!(!is_auth_error_text("decode error"));
+
+    // 3) Cockpit re-import with `expires_at: None` must NOT clobber freshly rotated opaque `ya29.*` AGY token.
+    let tmp = std::env::temp_dir().join(format!(
+        "ztb-agy-reimport-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    let paths = AppPaths::for_data_dir(tmp.clone());
+    let now = Utc::now();
+    let rotated = accounts::ImportedProviderAccount {
+        account_id: "antigravity.deadbeef01".into(),
+        provider: "antigravity".into(),
+        label: "a***e@gmail.com".into(),
+        email: Some("alice@gmail.com".into()),
+        login: None,
+        plan: Some("Google AI Ultra".into()),
+        access_token: "ya29.fresh-rotated-token".into(),
+        refresh_token: "1//fresh-rotated-refresh".into(),
+        token_type: Some("Bearer".into()),
+        expires_at: Some(now + ChronoDuration::minutes(50)),
+        oauth_client_key: Some("antigravity_unified".into()),
+        token_endpoint: None,
+        client_id: None,
+        subscription_active_until: None,
+        import_source: "cockpit".into(),
+        imported_at: Some(now - ChronoDuration::hours(2)),
+        verified_at: Some(now),
+        updated_at: Some(now),
+    };
+    accounts::save_provider_account_selection(&paths, &[], &[rotated]).unwrap();
+
+    let stale_reimport = accounts::ImportedProviderAccount {
+        account_id: "antigravity.deadbeef01".into(),
+        provider: "antigravity".into(),
+        label: "a***e@gmail.com".into(),
+        email: Some("alice@gmail.com".into()),
+        login: None,
+        plan: Some("g1-ultra-tier".into()),
+        access_token: "ya29.stale-cockpit-token".into(),
+        refresh_token: "1//stale-cockpit-refresh".into(),
+        token_type: Some("Bearer".into()),
+        expires_at: None, // Cockpit envelope omitted expiry!
+        oauth_client_key: Some("antigravity_unified".into()),
+        token_endpoint: None,
+        client_id: None,
+        subscription_active_until: None,
+        import_source: "cockpit".into(),
+        imported_at: Some(now),
+        verified_at: None,
+        updated_at: Some(now),
+    };
+    let (_, rows) =
+        accounts::save_provider_account_selection(&paths, &[], &[stale_reimport]).unwrap();
+    let stored = rows.get("antigravity.deadbeef01").unwrap();
+    assert_eq!(stored.access_token, "ya29.fresh-rotated-token");
+    assert_eq!(stored.refresh_token, "1//fresh-rotated-refresh");
+    assert!(stored.expires_at.is_some());
+    let _ = fs::remove_dir_all(&tmp);
 }

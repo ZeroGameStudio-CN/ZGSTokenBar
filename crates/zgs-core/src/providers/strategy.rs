@@ -54,6 +54,11 @@ impl Default for QuotaRateHistory {
 }
 
 fn is_rate_cycle_edge(a: &QuotaRateSample, b: &QuotaRateSample) -> bool {
+    // Idle 0% -> 0% rolling timestamps (e.g. AGY 5h rolling `resets_at = now + 5h`) are NOT
+    // real consumption cycle boundaries and must not defeat multi-resolution compaction.
+    if a.used_percent < 1.0 && b.used_percent < 1.0 {
+        return false;
+    }
     match (a.resets_at, b.resets_at) {
         (Some(ar), Some(br)) => {
             (br - ar).num_minutes().abs() >= 20 || b.used_percent + 5.0 < a.used_percent
@@ -124,6 +129,7 @@ fn same_rate_cycle_reset(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> 
 ///    to `>= prev - 5%` via a `>= 5%` upward jump within `<= 45m`).
 /// 2) Transient upward snap-back spikes (`1..=2` samples jumping `> prev + 5%` and snapping back
 ///    to `<= prev + 5%` within `<= 15m`).
+///
 /// Preserves genuine mid-cycle refills that stay low and climb gradually.
 fn strip_same_cycle_glitches_samples(vec: &mut Vec<QuotaRateSample>) {
     if vec.len() < 3 {
@@ -279,10 +285,10 @@ impl QuotaRateHistory {
         };
         let mut h = Self::load(paths);
         h.record(cards, now);
-        if !h.write_protected {
-            if let Ok(bytes) = serde_json::to_vec(&h) {
-                let _ = crate::paths::atomic_write_unlocked(&p, &bytes);
-            }
+        if !h.write_protected
+            && let Ok(bytes) = serde_json::to_vec(&h)
+        {
+            let _ = crate::paths::atomic_write_unlocked(&p, &bytes);
         }
         h
     }
@@ -378,7 +384,11 @@ impl QuotaSnapshotStabilizer {
                 let Some(used) = w.used_percent else {
                     continue;
                 };
-                let key = format!("{}\0{}", card.key, w.label);
+                let key = format!(
+                    "{}\0{}",
+                    card.key,
+                    canonical_reset_window_label(&card.provider, &w.label)
+                );
                 self.state.entry(key).or_insert(StabilizerEntry {
                     prev_used: used,
                     prev_reset: w.resets_at,
@@ -402,7 +412,11 @@ impl QuotaSnapshotStabilizer {
                 let Some(new_used) = w.used_percent else {
                     continue;
                 };
-                let key = format!("{}\0{}", card.key, w.label);
+                let key = format!(
+                    "{}\0{}",
+                    card.key,
+                    canonical_reset_window_label(&card.provider, &w.label)
+                );
                 let far_from_reset = w
                     .resets_at
                     .is_none_or(|r| r > now + Duration::minutes(2));
@@ -420,6 +434,21 @@ impl QuotaSnapshotStabilizer {
                         );
                     }
                     Some(entry) => {
+                        // Antigravity official mid-cycle resets genuinely drop usage to ~0% (<1%)
+                        // on the exact same `resets_at` (or clear `resets_at` to None). Pass these
+                        // through immediately so AGY's 5m/15m polling cooldown never delays or
+                        // reverts a real official reset for 15-45m.
+                        if card.provider == "antigravity"
+                            && entry.prev_used >= 10.0
+                            && new_used < 1.0
+                        {
+                            entry.prev_used = new_used;
+                            entry.prev_reset = w.resets_at;
+                            entry.pending_up = None;
+                            entry.pending_down = None;
+                            entry.pending_back_reset = None;
+                            continue;
+                        }
                         if let (Some(pr), Some(nr)) = (entry.prev_reset, w.resets_at) {
                             let diff_min = (nr - pr).num_minutes();
                             if diff_min >= 20 || (diff_min <= -20 && pr <= now + Duration::minutes(2)) {
@@ -863,11 +892,11 @@ pub fn compute_pace_info_observed(
     let mut pts: Vec<(f64, f64)> = Vec::with_capacity(valid.len() + 2);
     for s in &valid {
         let ts = to_secs(s.captured_at).min(obs_secs);
-        if let Some(last) = pts.last_mut() {
-            if ts <= last.0 + 0.5 {
-                last.1 = s.used_percent;
-                continue;
-            }
+        if let Some(last) = pts.last_mut()
+            && ts <= last.0 + 0.5
+        {
+            last.1 = s.used_percent;
+            continue;
         }
         pts.push((ts, s.used_percent));
     }
@@ -952,24 +981,24 @@ pub fn compute_pace_info_observed(
     }
 
     let mut had_mid_cycle_drop = false;
-    if pts.len() >= 2 {
-        if let Some(pos) = pts.windows(2).rposition(|pair| pair[1].1 + 5.0 < pair[0].1) {
-            pts.drain(0..=pos);
-            had_mid_cycle_drop = true;
-        }
+    if pts.len() >= 2
+        && let Some(pos) = pts.windows(2).rposition(|pair| pair[1].1 + 5.0 < pair[0].1)
+    {
+        pts.drain(0..=pos);
+        had_mid_cycle_drop = true;
     }
 
     // Prepend exact cycle-start anchor (t_start, 0%) when known and no mid-cycle refill occurred.
     let mut anchored = false;
-    if !had_mid_cycle_drop {
-        if let (Some(resets_at), dur) = (w.resets_at, w.duration_seconds) {
-            if dur > 0 && !pts.is_empty() {
-                let t_start = to_secs(resets_at - Duration::seconds(dur));
-                if pts[0].0 > t_start + 60.0 && pts[0].1 >= 0.0 {
-                    pts.insert(0, (t_start, 0.0));
-                    anchored = true;
-                }
-            }
+    if !had_mid_cycle_drop
+        && let (Some(resets_at), dur) = (w.resets_at, w.duration_seconds)
+        && dur > 0
+        && !pts.is_empty()
+    {
+        let t_start = to_secs(resets_at - Duration::seconds(dur));
+        if pts[0].0 > t_start + 60.0 && pts[0].1 >= 0.0 {
+            pts.insert(0, (t_start, 0.0));
+            anchored = true;
         }
     }
     if pts.len() < 2 {
@@ -1088,18 +1117,87 @@ pub fn reset_history_key(selector: &str, label: &str, duration_ticks: i64) -> St
     format!("{selector}\0{label}\0{duration_ticks}")
 }
 
+/// Canonicalize provider window labels across sources so label text variance (e.g. AGY
+/// `"Gemini · 7d"` vs `"Gemini Models · 7d"` or `"Claude/GPT · 7d"` vs `"Claude and GPT models · 7d"`)
+/// maps to a single stable reset-history key.
+pub fn canonical_reset_window_label(provider: &str, label: &str) -> String {
+    let trimmed = label.trim();
+    if provider == "antigravity" {
+        let (raw_group, raw_win) = match trimmed.split_once('·') {
+            Some((g, w)) => (g.trim(), w.trim()),
+            None => (trimmed, ""),
+        };
+        let g_low = raw_group.to_ascii_lowercase();
+        let norm_group = if g_low.contains("claude") || g_low.contains("gpt") || g_low == "3p" {
+            "claude/gpt".to_string()
+        } else if g_low.contains("argon") {
+            "argon".to_string()
+        } else if matches!(g_low.as_str(), "gemini" | "gemini models" | "gemini model") {
+            "gemini".to_string()
+        } else {
+            g_low
+                .strip_suffix(" models")
+                .or_else(|| g_low.strip_suffix(" model"))
+                .unwrap_or(&g_low)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let w_low = raw_win.to_ascii_lowercase();
+        let norm_win = if w_low.is_empty() {
+            ""
+        } else if w_low.contains("5h") || w_low.contains("5_hour") || w_low.contains("five") {
+            "5h"
+        } else if w_low.contains("7d") || w_low.contains("1w") || w_low.contains("week") {
+            "7d"
+        } else if w_low.contains("30d") || w_low.contains("month") {
+            "30d"
+        } else if w_low.contains("24h") || w_low.contains("1d") || w_low.contains("day") {
+            "1d"
+        } else {
+            w_low.as_str()
+        };
+        if norm_win.is_empty() {
+            return norm_group;
+        }
+        return format!("{norm_group} · {norm_win}");
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Canonical provider-agnostic `resetHistory` key (`{provider}\0{selector}\0{canonical_label}\0{ticks}`).
+pub fn provider_reset_history_key(
+    provider: &str,
+    selector: &str,
+    label: &str,
+    duration_ticks: i64,
+) -> String {
+    let canon = canonical_reset_window_label(provider, label);
+    format!("{provider}\0{selector}\0{canon}\0{duration_ticks}")
+}
+
 pub fn window_duration_ticks(label: &str, duration_seconds: i64) -> i64 {
     let secs = if duration_seconds > 0 {
         duration_seconds
     } else {
-        match label {
-            "5h" => 5 * 3600,
-            "7d" | "1w" => 7 * 86_400,
-            "30d" => 30 * 86_400,
-            _ => 0,
-        }
+        super::vault_fetch::infer_window_duration_secs(label)
     };
     secs.saturating_mul(10_000_000)
+}
+
+fn parse_previous_reset_from_entry(entry: &Value) -> Option<PreviousResetInfo> {
+    let pr = entry.get("previousReset")?;
+    let remaining_percent = pr.get("remainingPercent")?.as_f64()?;
+    let captured_at = parse_ts(pr.get("capturedAt"))?;
+    if !(0.0..=100.0).contains(&remaining_percent)
+        || parse_ts(entry.get("capturedAt")).is_some_and(|ts| captured_at >= ts)
+    {
+        return None;
+    }
+    Some(PreviousResetInfo {
+        remaining_percent,
+        captured_at,
+    })
 }
 
 /// Unified lookup for `previousReset` from `codexResetHistory` JSON map (shared by UI and CLI).
@@ -1111,15 +1209,167 @@ pub fn lookup_previous_reset(
 ) -> Option<PreviousResetInfo> {
     let exact = reset_history_key(selector, label, duration_ticks);
     let entry = history.get(&exact)?;
-    let pr = entry.get("previousReset")?;
-    let remaining_percent = pr.get("remainingPercent")?.as_f64()?;
-    let captured_at = parse_ts(pr.get("capturedAt"))?;
-    if !(0.0..=100.0).contains(&remaining_percent)
-        || parse_ts(entry.get("capturedAt")).is_some_and(|ts| captured_at >= ts)
-    {
+    parse_previous_reset_from_entry(entry)
+}
+
+/// Harmonized Codex `previousReset` lookup enforcing plan-match and `pr.captured_at < card.captured_at`
+/// across both UI enrichment and CLI `codex-accounts quota`.
+pub fn lookup_codex_previous_reset_checked(
+    history: &Map<String, Value>,
+    selector: &str,
+    label: &str,
+    duration_ticks: i64,
+    card_badge: Option<&str>,
+    card_captured_at: Option<DateTime<Utc>>,
+) -> Option<PreviousResetInfo> {
+    let exact = reset_history_key(selector, label, duration_ticks);
+    let entry = history.get(&exact)?;
+    let plan_matches = entry.get("plan").and_then(|v| v.as_str()).is_none_or(|plan| {
+        crate::providers::quota_tokens::normalize_codex_plan(Some(plan))
+            == crate::providers::quota_tokens::normalize_codex_plan(card_badge)
+    });
+    if !plan_matches {
         return None;
     }
-    Some(PreviousResetInfo { remaining_percent, captured_at })
+    parse_previous_reset_from_entry(entry)
+        .filter(|pr| card_captured_at.is_none_or(|ts| pr.captured_at < ts))
+}
+
+/// Provider-agnostic `previousReset` lookup from `resetHistory` JSON map.
+pub fn lookup_provider_previous_reset(
+    history: &Map<String, Value>,
+    provider: &str,
+    selector: &str,
+    label: &str,
+    duration_ticks: i64,
+    card_captured_at: Option<DateTime<Utc>>,
+) -> Option<PreviousResetInfo> {
+    let exact = provider_reset_history_key(provider, selector, label, duration_ticks);
+    let entry = history.get(&exact)?;
+    parse_previous_reset_from_entry(entry)
+        .filter(|pr| card_captured_at.is_none_or(|ts| pr.captured_at < ts))
+}
+
+fn is_agy_reset_edge(
+    prev_used: f64,
+    prev_resets: Option<DateTime<Utc>>,
+    prev_cap: DateTime<Utc>,
+    curr_used: f64,
+    curr_resets: Option<DateTime<Utc>>,
+    curr_cap: DateTime<Utc>,
+    window_secs: i64,
+) -> bool {
+    if curr_cap <= prev_cap || prev_used < 1.0 {
+        return false;
+    }
+    if window_secs > 0 && curr_cap - prev_cap > Duration::seconds(window_secs) {
+        return false;
+    }
+    // Official AGY mid-cycle resets drop usage sharply to ~0% (<1%) even on the same `resets_at`
+    // (or across `resets_at: Some -> None` / `None -> Some`).
+    if prev_used >= 10.0 && curr_used < 1.0 {
+        return true;
+    }
+    match (prev_resets, curr_resets) {
+        (Some(pr), Some(nr)) => {
+            let rolled_forward = nr > pr + Duration::minutes(20);
+            let passed_deadline = curr_cap >= pr - Duration::minutes(5);
+            (rolled_forward && passed_deadline)
+                || (curr_used < 1.0 && (nr > pr + Duration::minutes(5) || passed_deadline))
+        }
+        // AGY windows such as `Claude and GPT models · 7d/5h` clear `resetsAt` to `null` upon reset.
+        (Some(_), None) => curr_used < 1.0,
+        // Starting a fresh timed cycle from a previously untimed consumed reading with usage reset to ~0%.
+        (None, Some(_)) => curr_used < 1.0,
+        (None, None) => false,
+    }
+}
+
+/// Non-destructive read-only backfill of AGY `previousReset` from `quota-rate-history.json`.
+/// Derives the most recent confirmed reset edge for `card` + `w` across canonical AGY label aliases.
+pub fn backfill_agy_previous_reset_from_rate_history(
+    rate_history: &QuotaRateHistory,
+    card: &QuotaCard,
+    w: &QuotaWindow,
+) -> Option<PreviousResetInfo> {
+    if card.provider != "antigravity" || w.unlimited {
+        return None;
+    }
+    let target_canon = canonical_reset_window_label("antigravity", &w.label);
+    let window_secs = if w.duration_seconds > 0 {
+        w.duration_seconds
+    } else {
+        super::vault_fetch::infer_window_duration_secs(&w.label)
+    };
+    let mut merged: Vec<QuotaRateSample> = Vec::new();
+    for (series_key, samples) in &rate_history.series {
+        let Some((series_card, series_label)) = series_key.split_once('\0') else {
+            continue;
+        };
+        let card_match = series_card == card.key
+            || card.selector.as_deref() == Some(series_card);
+        if !card_match
+            || canonical_reset_window_label("antigravity", series_label) != target_canon
+        {
+            continue;
+        }
+        merged.extend(samples.iter().cloned());
+    }
+    if merged.len() < 2 {
+        return None;
+    }
+    merged.sort_by_key(|s| s.captured_at);
+    // Keep latest reading for identical timestamps.
+    let mut deduped: Vec<QuotaRateSample> = Vec::with_capacity(merged.len());
+    for s in merged {
+        if let Some(last) = deduped.last_mut()
+            && last.captured_at == s.captured_at
+        {
+            *last = s;
+        } else {
+            deduped.push(s);
+        }
+    }
+    strip_same_cycle_glitches_samples(&mut deduped);
+    if deduped.len() < 2 {
+        return None;
+    }
+
+    let mut latest: Option<PreviousResetInfo> = None;
+    for i in 0..deduped.len() - 1 {
+        let prev = &deduped[i];
+        let curr = &deduped[i + 1];
+        if card.captured_at.is_some_and(|cap| prev.captured_at >= cap) {
+            continue;
+        }
+        if !is_agy_reset_edge(
+            prev.used_percent,
+            prev.resets_at,
+            prev.captured_at,
+            curr.used_percent,
+            curr.resets_at,
+            curr.captured_at,
+            window_secs,
+        ) {
+            continue;
+        }
+        // Guard against any same-cycle transient drop that later reverted within 45 minutes.
+        let reverted = same_rate_cycle_reset(prev.resets_at, curr.resets_at)
+            && deduped[i + 2..].iter().any(|after| {
+                after.captured_at <= curr.captured_at + Duration::minutes(45)
+                    && same_rate_cycle_reset(prev.resets_at, after.resets_at)
+                    && after.used_percent >= prev.used_percent - 5.0
+            });
+        if reverted {
+            continue;
+        }
+        let prev_rem = (100.0 - prev.used_percent).clamp(0.0, 100.0);
+        latest = Some(PreviousResetInfo {
+            remaining_percent: (prev_rem * 10.0).round() / 10.0,
+            captured_at: prev.captured_at,
+        });
+    }
+    latest
 }
 
 /// Update `codexResetHistory` in place from valid live Codex quota cards.
@@ -1156,11 +1406,14 @@ pub fn update_codex_reset_history(
 
             let plan = crate::providers::quota_tokens::normalize_codex_plan(card.badge.as_deref())
                 .unwrap_or_default();
-            let prev_entry = history.get(&key);
-            if prev_entry.and_then(|v| parse_ts(v.get("capturedAt"))).is_some_and(|ts| ts >= captured_at) {
+            let raw_prev = history.get(&key);
+            if raw_prev
+                .and_then(|v| parse_ts(v.get("capturedAt")))
+                .is_some_and(|ts| ts >= captured_at)
+            {
                 continue;
             }
-            let prev_entry = prev_entry
+            let plan_matched_prev = raw_prev
                 .filter(|v| {
                     v["plan"].as_str().is_none_or(|p| {
                         crate::providers::quota_tokens::normalize_codex_plan(Some(p))
@@ -1168,13 +1421,14 @@ pub fn update_codex_reset_history(
                             == plan
                     })
                 })
-                .filter(|v| {
-                    parse_ts(v.get("capturedAt"))
-                        .is_some_and(|ts| captured_at - ts <= Duration::seconds(ticks / 10_000_000))
-                })
                 .cloned();
-            let mut next_prev_reset =
-                prev_entry.as_ref().and_then(|e| e.get("previousReset")).cloned().or_else(|| {
+            // Retain existing valid `previousReset` across offline gaps > window_duration as long as
+            // the account's plan has not changed; only gate NEW transition synthesis on cycle recency.
+            let mut next_prev_reset = plan_matched_prev
+                .as_ref()
+                .and_then(|e| e.get("previousReset"))
+                .cloned()
+                .or_else(|| {
                     w.previous_reset
                         .as_ref()
                         .filter(|pr| {
@@ -1184,37 +1438,40 @@ pub fn update_codex_reset_history(
                         })
                         .map(|pr| json!(pr))
                 });
+            let prev_entry = plan_matched_prev.as_ref().filter(|v| {
+                parse_ts(v.get("capturedAt"))
+                    .is_some_and(|ts| captured_at - ts <= Duration::seconds(ticks / 10_000_000))
+            });
             let mut refill = prev_entry
-                .as_ref()
                 .and_then(|v| v.get("recentRefill"))
                 .filter(|v| parse_ts(v.get("at")).is_some_and(|ts| now - ts <= Duration::minutes(5)))
                 .cloned();
 
-            if let Some(prev) = &prev_entry {
-                if let (Some(prev_resets), Some(prev_rem), Some(prev_cap)) = (
+            if let Some(prev) = prev_entry
+                && let (Some(prev_resets), Some(prev_rem), Some(prev_cap)) = (
                     parse_ts(prev.get("resetsAt")),
                     prev.get("remainingPercent").and_then(|v| v.as_f64()),
                     parse_ts(prev.get("capturedAt")),
-                ) {
-                    let prev_used = 100.0 - prev_rem;
-                    // Window rolled to a newer cycle (>= 20 min later than old reset) after real usage.
-                    let rolled_forward = resets_at > prev_resets + Duration::minutes(20);
-                    let passed_deadline = captured_at >= prev_resets - Duration::minutes(5);
-                    let refilled = used == 0.
-                        && prev_used >= 1.
-                        && captured_at - prev_cap <= Duration::minutes(15)
-                        && (resets_at > prev_resets || passed_deadline);
-                    if used == 0. && prev_used >= 1. && captured_at - prev_cap <= Duration::minutes(15) {
-                        refill = Some(
-                            json!({"at":captured_at,"before":{"remainingPercent":prev_rem,"capturedAt":prev_cap}}),
-                        );
-                    }
-                    if (rolled_forward && passed_deadline && prev_used >= 1.0) || refilled {
-                        next_prev_reset = Some(json!({
-                            "remainingPercent": (prev_rem * 10.0).round() / 10.0,
-                            "capturedAt": prev_cap,
-                        }));
-                    }
+                )
+            {
+                let prev_used = 100.0 - prev_rem;
+                // Window rolled to a newer cycle (>= 20 min later than old reset) after real usage.
+                let rolled_forward = resets_at > prev_resets + Duration::minutes(20);
+                let passed_deadline = captured_at >= prev_resets - Duration::minutes(5);
+                let refilled = used == 0.
+                    && prev_used >= 1.
+                    && captured_at - prev_cap <= Duration::minutes(15)
+                    && (resets_at > prev_resets || passed_deadline);
+                if used == 0. && prev_used >= 1. && captured_at - prev_cap <= Duration::minutes(15) {
+                    refill = Some(
+                        json!({"at":captured_at,"before":{"remainingPercent":prev_rem,"capturedAt":prev_cap}}),
+                    );
+                }
+                if (rolled_forward && passed_deadline && prev_used >= 1.0) || refilled {
+                    next_prev_reset = Some(json!({
+                        "remainingPercent": (prev_rem * 10.0).round() / 10.0,
+                        "capturedAt": prev_cap,
+                    }));
                 }
             }
 
@@ -1248,16 +1505,165 @@ pub fn update_codex_reset_history(
         .collect();
     let matches: Vec<_> = candidates
         .iter()
-        .filter_map(|&(account, window, start, at, key, before)| {
+        .filter(|&&(account, window, start, at, _, _)| {
             candidates
                 .iter()
                 .any(|&(other, label, x, y, _, _)| account != other && window == label && start < y && x < at)
-                .then(|| (key.clone(), before.clone()))
         })
+        .map(|&(_, _, _, _, key, before)| (key.clone(), before.clone()))
         .collect();
     for (key, before) in matches {
         if let Some(Value::Object(obj)) = history.get_mut(&key) {
             obj.insert("previousReset".into(), before);
+        }
+    }
+}
+
+/// Update provider-agnostic `resetHistory` in place for non-Codex providers (notably Antigravity,
+/// plus Claude/Grok/Copilot/Cursor/OpenCode).
+/// Handles AGY `resets_at: None` transitions, official same-`resets_at` mid-cycle resets, 5m/15m
+/// cooldown lag, idle `0% -> 0%` rolling `5h` filtering, canonical window-label normalization,
+/// offline retention of existing `previousReset`, and read-only backfill from `QuotaRateHistory`.
+pub fn update_provider_reset_history(
+    history: &mut Map<String, Value>,
+    cards: &[QuotaCard],
+    rate_history: Option<&QuotaRateHistory>,
+    now: DateTime<Utc>,
+) {
+    for card in cards {
+        if card.provider == "codex" || card.error.is_some() {
+            continue;
+        }
+        let Some(captured_at) = card.captured_at else {
+            continue;
+        };
+        if captured_at > now + Duration::minutes(5) || (now - captured_at) > Duration::hours(6) {
+            continue;
+        }
+        let sel = card.selector.as_deref().unwrap_or(&card.key);
+        let is_agy = card.provider == "antigravity";
+
+        for w in &card.windows {
+            if w.unlimited {
+                continue;
+            }
+            let Some(used) = w.used_percent else { continue };
+            let rem = (100.0 - used).clamp(0.0, 100.0);
+            let dur_secs = if w.duration_seconds > 0 {
+                w.duration_seconds
+            } else {
+                super::vault_fetch::infer_window_duration_for(
+                    &card.provider,
+                    &w.label,
+                    w.resets_at,
+                    captured_at,
+                )
+            };
+            let ticks = dur_secs.saturating_mul(10_000_000);
+            if ticks <= 0 && !is_agy {
+                continue;
+            }
+            let key = provider_reset_history_key(&card.provider, sel, &w.label, ticks);
+
+            let raw_prev = history.get(&key);
+            if let Some(prev_val) = raw_prev
+                && parse_ts(prev_val.get("capturedAt")).is_some_and(|ts| ts >= captured_at)
+            {
+                // Entry already up to date (e.g. AGY card reused during cooldown); backfill
+                // missing `previousReset` from `QuotaRateHistory` if available.
+                if is_agy
+                    && prev_val.get("previousReset").is_none()
+                    && let Some(bf) = rate_history
+                        .and_then(|rh| backfill_agy_previous_reset_from_rate_history(rh, card, w))
+                    && let Some(Value::Object(obj)) = history.get_mut(&key)
+                {
+                    obj.insert("previousReset".into(), json!(bf));
+                }
+                continue;
+            }
+
+            let prev_cloned = raw_prev.cloned();
+            let mut next_prev_reset = prev_cloned
+                .as_ref()
+                .and_then(|e| e.get("previousReset"))
+                .cloned()
+                .or_else(|| {
+                    w.previous_reset
+                        .as_ref()
+                        .filter(|pr| {
+                            !history.contains_key(&key)
+                                && (0.0..=100.0).contains(&pr.remaining_percent)
+                                && pr.captured_at < captured_at
+                        })
+                        .map(|pr| json!(pr))
+                })
+                .or_else(|| {
+                    is_agy
+                        .then(|| {
+                            rate_history.and_then(|rh| {
+                                backfill_agy_previous_reset_from_rate_history(rh, card, w)
+                            })
+                        })
+                        .flatten()
+                        .map(|pr| json!(pr))
+                });
+
+            if let Some(prev) = &prev_cloned
+                && let (Some(prev_rem), Some(prev_cap)) = (
+                    prev.get("remainingPercent").and_then(|v| v.as_f64()),
+                    parse_ts(prev.get("capturedAt")),
+                )
+            {
+                let prev_used = (100.0 - prev_rem).clamp(0.0, 100.0);
+                let prev_resets = parse_ts(prev.get("resetsAt"));
+                let is_reset = if is_agy {
+                    is_agy_reset_edge(
+                        prev_used,
+                        prev_resets,
+                        prev_cap,
+                        used,
+                        w.resets_at,
+                        captured_at,
+                        dur_secs,
+                    )
+                } else {
+                    let within_cycle =
+                        dur_secs <= 0 || captured_at - prev_cap <= Duration::seconds(dur_secs);
+                    within_cycle
+                        && prev_used >= 1.0
+                        && captured_at > prev_cap
+                        && match (prev_resets, w.resets_at) {
+                            (Some(pr), Some(nr)) => {
+                                nr > pr + Duration::minutes(20)
+                                    && captured_at >= pr - Duration::minutes(5)
+                            }
+                            (Some(_), None) => used < 1.0,
+                            _ => false,
+                        }
+                };
+                if is_reset {
+                    next_prev_reset = Some(json!({
+                        "remainingPercent": (prev_rem * 10.0).round() / 10.0,
+                        "capturedAt": prev_cap,
+                    }));
+                }
+            }
+
+            let mut obj = Map::new();
+            obj.insert("provider".into(), json!(card.provider));
+            obj.insert(
+                "window".into(),
+                json!(canonical_reset_window_label(&card.provider, &w.label)),
+            );
+            obj.insert("remainingPercent".into(), json!((rem * 10.0).round() / 10.0));
+            if let Some(ra) = w.resets_at {
+                obj.insert("resetsAt".into(), json!(ra));
+            }
+            obj.insert("capturedAt".into(), json!(captured_at));
+            if let Some(pr) = next_prev_reset {
+                obj.insert("previousReset".into(), pr);
+            }
+            history.insert(key, Value::Object(obj));
         }
     }
 }
@@ -1360,21 +1766,21 @@ pub fn recommend_codex_accounts(cards: &[QuotaCard], now: DateTime<Utc>) -> Vec<
         } else {
             let mut parts_zh = Vec::new();
             let mut parts_en = Vec::new();
-            if let Some(rc) = &card.reset_cards {
-                if rc.available_count > 0 {
-                    if let Some(exp) = rc.next_expiry {
-                        if exp > now {
-                            let d = fmt_dur_short(exp - now);
-                            parts_zh.push(format!("{} 张重置卡 {d} 后到期", rc.available_count));
-                            parts_en.push(format!("{} reset card(s) expire in {d}", rc.available_count));
-                        } else {
-                            parts_zh.push(format!("{} 张重置卡已过到期时间 · 待刷新", rc.available_count));
-                            parts_en.push(format!("{} reset card(s) expired · refresh", rc.available_count));
-                        }
+            if let Some(rc) = &card.reset_cards
+                && rc.available_count > 0
+            {
+                if let Some(exp) = rc.next_expiry {
+                    if exp > now {
+                        let d = fmt_dur_short(exp - now);
+                        parts_zh.push(format!("{} 张重置卡 {d} 后到期", rc.available_count));
+                        parts_en.push(format!("{} reset card(s) expire in {d}", rc.available_count));
                     } else {
-                        parts_zh.push(format!("可用 {} 张重置卡", rc.available_count));
-                        parts_en.push(format!("{} reset card(s) available", rc.available_count));
+                        parts_zh.push(format!("{} 张重置卡已过到期时间 · 待刷新", rc.available_count));
+                        parts_en.push(format!("{} reset card(s) expired · refresh", rc.available_count));
                     }
+                } else {
+                    parts_zh.push(format!("可用 {} 张重置卡", rc.available_count));
+                    parts_en.push(format!("{} reset card(s) available", rc.available_count));
                 }
             }
             if let Some(re) = reset_deadline {
@@ -1544,7 +1950,7 @@ impl QuotaMilestoneTracker {
         if !enabled || triggers.is_empty() {
             return None;
         }
-        triggers.sort_by(|a, b| b.0.cmp(&a.0));
+        triggers.sort_by_key(|t| std::cmp::Reverse(t.0));
         let max_level = triggers[0].0;
         let warning = max_level >= 90;
         let title = if zh {
@@ -1698,7 +2104,7 @@ mod tests {
         assert!(tracker.evaluate(&[c1], true, true).is_none());
         // Jump to 92% -> warning alert fires once
         let c2 = mk_codex_card("a1", 92.0, 40.0, now + Duration::days(4), now + Duration::minutes(5));
-        let alert = tracker.evaluate(&[c2.clone()], true, true).unwrap();
+        let alert = tracker.evaluate(std::slice::from_ref(&c2), true, true).unwrap();
         assert!(alert.warning);
         assert!(alert.body.contains("90%"));
         // Same reading again -> deduplicated!
@@ -2106,7 +2512,7 @@ mod tests {
         let paths = AppPaths::for_data_dir(tmp.clone());
         let legacy_json = json!({
             "series": {
-                "stale\07d": [{
+                "stale\x007d": [{
                     "capturedAt": Utc::now(),
                     "usedPercent": 40.0,
                     "resetsAt": reset,

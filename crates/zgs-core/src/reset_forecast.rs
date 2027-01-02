@@ -7,7 +7,10 @@ use serde_json::Value;
 
 use crate::paths::{AppPaths, FileLock, atomic_write_unlocked, read_to_string_bounded};
 use crate::providers::strategy::{QuotaAlertEvent, QuotaRateHistory, QuotaRateSample};
-use crate::providers::{MAX_SMALL_JSON_BYTES, build_http_client_with_timeout, read_bytes_bounded};
+use crate::providers::{
+    MAX_SMALL_JSON_BYTES, build_direct_http_client_with_timeout, build_http_client_with_timeout,
+    read_bytes_bounded,
+};
 use crate::scanner::parse_ts;
 use crate::settings::{AppSettings, MODULE_RESET_FORECAST};
 
@@ -362,10 +365,10 @@ impl ProviderResetForecast {
         if let Some(ev) = &self.active_forecast {
             all.push(ev.clone());
         }
-        if let Some(ev) = &self.latest_reset {
-            if !all.iter().any(|x| x.event_id == ev.event_id) {
-                all.push(ev.clone());
-            }
+        if let Some(ev) = &self.latest_reset
+            && !all.iter().any(|x| x.event_id == ev.event_id)
+        {
+            all.push(ev.clone());
         }
         for ev in &self.recent_events {
             if !all.iter().any(|x| x.event_id == ev.event_id) {
@@ -537,10 +540,10 @@ impl ResetForecastSnapshot {
             p.recompute_status(now);
         }
         let max_age = self.stale_after_seconds.clamp(120, 86_400);
-        if let Some(ref_ts) = self.generated_at.or(self.captured_at) {
-            if (now - ref_ts).num_seconds() > max_age {
-                self.stale = true;
-            }
+        if let Some(ref_ts) = self.generated_at.or(self.captured_at)
+            && (now - ref_ts).num_seconds() > max_age
+        {
+            self.stale = true;
         }
     }
 
@@ -625,27 +628,55 @@ pub struct ResetForecastCache {
     pub notified_event_ids: Vec<String>,
     #[serde(default)]
     pub primed: bool,
+    #[serde(skip)]
+    write_protected: bool,
 }
 
 impl ResetForecastCache {
-    pub fn load(paths: &AppPaths) -> Self {
-        let p = paths.reset_forecast_cache_path();
-        if !p.exists() {
-            return Self::default();
+    pub fn is_write_protected(&self) -> bool {
+        self.write_protected
+    }
+
+    fn read_checked(path: &std::path::Path) -> (Self, bool) {
+        if !path.exists() {
+            return (Self::default(), false);
         }
-        let mut cache = read_to_string_bounded(&p, MAX_CACHE_BYTES)
+        match read_to_string_bounded(path, MAX_CACHE_BYTES)
             .ok()
             .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-            .unwrap_or_default();
+        {
+            Some(mut cache) if cache.schema_version <= CACHE_SCHEMA_VERSION => {
+                cache.write_protected = false;
+                (cache, false)
+            }
+            _ => (
+                Self {
+                    write_protected: true,
+                    ..Self::default()
+                },
+                true,
+            ),
+        }
+    }
+
+    pub fn load(paths: &AppPaths) -> Self {
+        let p = paths.reset_forecast_cache_path();
+        let (mut cache, _) = Self::read_checked(&p);
         cache.snapshot.recompute_all(Utc::now());
         cache
     }
 
     pub fn save(&self, paths: &AppPaths) {
+        if self.write_protected {
+            return;
+        }
         let p = paths.reset_forecast_cache_path();
         let Ok(_lock) = FileLock::acquire(&p, Duration::from_secs(2)) else {
             return;
         };
+        if p.exists() && Self::read_checked(&p).1 {
+            return;
+        }
         let mut to_save = self.clone();
         to_save.schema_version = CACHE_SCHEMA_VERSION;
         if let Ok(bytes) = serde_json::to_vec_pretty(&to_save) {
@@ -659,14 +690,10 @@ impl ResetForecastCache {
         let Ok(_lock) = FileLock::acquire(&p, Duration::from_secs(2)) else {
             return;
         };
-        let mut cache = if p.exists() {
-            read_to_string_bounded(&p, MAX_CACHE_BYTES)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
-                .unwrap_or_default()
-        } else {
-            Self::default()
-        };
+        let (mut cache, write_protected) = Self::read_checked(&p);
+        if write_protected {
+            return;
+        }
         cache.schema_version = CACHE_SCHEMA_VERSION;
         cache.snapshot = snap.clone();
         if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
@@ -759,10 +786,10 @@ pub fn merge_provider_forecast(
         }
     }
 
-    if let Some(sup_ts) = supplement.last_checked_at {
-        if primary.last_checked_at.is_none_or(|t| sup_ts > t) {
-            primary.last_checked_at = Some(sup_ts);
-        }
+    if let Some(sup_ts) = supplement.last_checked_at
+        && primary.last_checked_at.is_none_or(|t| sup_ts > t)
+    {
+        primary.last_checked_at = Some(sup_ts);
     }
     primary.active_forecast = None;
     primary.latest_reset = None;
@@ -788,7 +815,11 @@ pub fn merge_supplement_snapshot(
 }
 
 fn provider_for_card_key(card_key: &str) -> &str {
-    let prefix = card_key.split('.').next().unwrap_or(card_key);
+    if let Some(rest) = card_key.strip_prefix("cockpit:") {
+        let prov = rest.split(':').next().unwrap_or(rest);
+        return canonical_provider(prov);
+    }
+    let prefix = card_key.split(['.', ':']).next().unwrap_or(card_key);
     canonical_provider(prefix)
 }
 
@@ -1630,14 +1661,7 @@ pub fn parse_custom_payload(val: &Value, now: DateTime<Utc>) -> Option<ResetFore
 }
 
 fn build_direct_http_client(timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .connect_timeout(Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("ZGSTokenBar/3.0")
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    build_direct_http_client_with_timeout(timeout)
 }
 
 fn is_loopback_url(url: &str) -> bool {
@@ -2491,7 +2515,7 @@ mod tests {
         let mut snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
         let mut hist = QuotaRateHistory::default();
         hist.series.insert(
-            "codex.acct1\07d".into(),
+            "codex.acct1\x007d".into(),
             vec![
                 sample("2026-12-30T01:42:49Z", 100.0, Some("2027-01-04T23:42:56Z")),
                 sample("2026-12-30T01:47:49Z", 0.0, Some("2027-01-06T01:47:49Z")),
@@ -2499,7 +2523,7 @@ mod tests {
             ],
         );
         hist.series.insert(
-            "codex.acct2\07d".into(),
+            "codex.acct2\x007d".into(),
             vec![
                 sample("2026-12-30T01:42:49Z", 100.0, Some("2027-01-05T02:43:38Z")),
                 sample("2026-12-30T01:47:49Z", 0.0, Some("2027-01-06T01:47:49Z")),
@@ -2531,7 +2555,7 @@ mod tests {
         let mut nat_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
         let mut nat_hist = QuotaRateHistory::default();
         nat_hist.series.insert(
-            "codex.acct1\07d".into(),
+            "codex.acct1\x007d".into(),
             vec![
                 sample("2026-12-30T01:40:00Z", 100.0, Some("2026-12-30T01:45:00Z")),
                 sample("2026-12-30T01:47:00Z", 0.0, Some("2027-01-06T01:47:00Z")),
@@ -2544,7 +2568,7 @@ mod tests {
         let mut glitch_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
         let mut glitch_hist = QuotaRateHistory::default();
         glitch_hist.series.insert(
-            "codex.acct1\07d".into(),
+            "codex.acct1\x007d".into(),
             vec![
                 sample("2026-12-30T01:40:00Z", 80.0, Some("2027-01-04T23:42:56Z")),
                 sample("2026-12-30T01:45:00Z", 0.0, Some("2027-01-04T23:42:56Z")),
@@ -2558,14 +2582,14 @@ mod tests {
         let mut card_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
         let mut card_hist = QuotaRateHistory::default();
         card_hist.series.insert(
-            "codex.acct1\07d".into(),
+            "codex.acct1\x007d".into(),
             vec![
                 sample("2026-12-30T01:42:00Z", 100.0, Some("2027-01-04T23:42:56Z")),
                 sample("2026-12-30T01:47:00Z", 0.0, Some("2027-01-06T01:47:00Z")),
             ],
         );
         card_hist.series.insert(
-            "codex.acct2\07d".into(),
+            "codex.acct2\x007d".into(),
             vec![
                 sample("2026-12-30T01:42:00Z", 70.0, Some("2027-01-05T02:43:38Z")),
                 sample("2026-12-30T02:00:00Z", 72.0, Some("2027-01-05T02:43:38Z")),
@@ -2578,7 +2602,7 @@ mod tests {
         let mut old_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
         let mut old_hist = QuotaRateHistory::default();
         old_hist.series.insert(
-            "codex.acct1\07d".into(),
+            "codex.acct1\x007d".into(),
             vec![
                 sample("2026-12-28T10:00:00Z", 95.0, Some("2027-01-03T10:00:00Z")),
                 sample("2026-12-29T02:00:00Z", 0.0, Some("2027-01-05T02:00:00Z")),
@@ -2698,7 +2722,7 @@ mod tests {
         let mut light_snap = pending_codex_snap("2026-12-29T00:58:05Z", "2026-12-30T08:00:00Z");
         let mut light_hist = QuotaRateHistory::default();
         light_hist.series.insert(
-            "codex.light1\07d".into(),
+            "codex.light1\x007d".into(),
             vec![
                 sample("2026-12-30T01:42:00Z", 3.0, Some("2027-01-05T02:00:00Z")),
                 sample("2026-12-30T01:47:00Z", 0.0, Some("2027-01-06T01:47:00Z")),
@@ -2710,5 +2734,75 @@ mod tests {
             ts("2026-12-30T05:35:00Z")
         ));
         assert_eq!(light_snap.providers["codex"].status, "quiet");
+    }
+
+    #[test]
+    fn provider_for_card_key_handles_cockpit_and_cache_write_protects_corrupt_or_future_schema() {
+        assert_eq!(provider_for_card_key("cockpit:antigravity:u1"), "antigravity");
+        assert_eq!(provider_for_card_key("cockpit:codex:acct-1"), "codex");
+        assert_eq!(provider_for_card_key("antigravity.local"), "antigravity");
+        assert_eq!(provider_for_card_key("codex:acc-1"), "codex");
+
+        let now = ts("2026-12-30T05:35:00Z");
+        let ev = ResetForecastEvent {
+            event_id: "2139000000000000099".into(),
+            signal: "imminent".into(),
+            announced_at: Some(ts("2026-12-29T20:00:00Z")),
+            expected_at: Some(ts("2026-12-30T08:00:00Z")),
+            model_scope: vec!["Gemini".into()],
+            ..Default::default()
+        };
+        let mut prov = ProviderResetForecast {
+            provider: "antigravity".into(),
+            product: "AGY".into(),
+            status: "imminent".into(),
+            active_forecast: Some(ev.clone()),
+            recent_events: vec![ev],
+            ..Default::default()
+        };
+        prov.recompute_status(now);
+        let mut providers = BTreeMap::new();
+        providers.insert("antigravity".into(), prov);
+        let mut snap = ResetForecastSnapshot {
+            enabled: true,
+            providers,
+            ..Default::default()
+        };
+        let mut hist = QuotaRateHistory::default();
+        hist.series.insert(
+            "cockpit:antigravity:legacy-u1\0Gemini · 7d".into(),
+            vec![
+                sample("2026-12-30T01:00:00Z", 70.0, Some("2027-01-04T00:00:00Z")),
+                sample("2026-12-30T01:10:00Z", 0.0, Some("2027-01-04T00:00:00Z")),
+            ],
+        );
+        assert!(reconcile_with_quota_history(&mut snap, &hist, now));
+        assert_eq!(snap.providers["antigravity"].status, "quiet");
+
+        let dir = std::env::temp_dir().join(format!(
+            "ztb-rf-wp-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths::for_data_dir(dir.clone());
+        let cache_path = paths.reset_forecast_cache_path();
+
+        let corrupt = "{not valid json";
+        std::fs::write(&cache_path, corrupt).unwrap();
+        let loaded_corrupt = ResetForecastCache::load(&paths);
+        assert!(loaded_corrupt.is_write_protected());
+        loaded_corrupt.save(&paths);
+        ResetForecastCache::update_snapshot(&paths, &snap);
+        assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), corrupt);
+
+        let future = r#"{"schemaVersion":99,"snapshot":{},"notifiedEventIds":["keep"],"primed":true}"#;
+        std::fs::write(&cache_path, future).unwrap();
+        let loaded_future = ResetForecastCache::load(&paths);
+        assert!(loaded_future.is_write_protected());
+        loaded_future.save(&paths);
+        ResetForecastCache::update_snapshot(&paths, &snap);
+        assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), future);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

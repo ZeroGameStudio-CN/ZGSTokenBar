@@ -1,17 +1,18 @@
 use chrono::{NaiveDate, TimeZone, Utc};
 
 use super::imap::{
-    format_imap_since_date, parse_http_proxy_endpoint, parse_search_uids,
-    parse_trailing_literal_len, parse_uidvalidity,
+    ImapLiteral, ImapResponseItem, format_imap_since_date, parse_fetch_item,
+    parse_http_proxy_endpoint, parse_proxy_endpoint, parse_search_uids,
+    parse_trailing_literal_len, parse_uidvalidity, sanitize_imap_err,
 };
 use super::parser::{
-    decode_mime_body, decode_rfc2047_words, extract_all_dates, parse_email_timestamp,
-    parse_google_billing_email,
+    decode_bytes_with_charset, decode_mime_body, decode_rfc2047_words, extract_all_dates,
+    is_trusted_google_sender, parse_email_timestamp, parse_google_billing_email,
 };
 use super::{
     MailSyncConfigureInput, apply_mail_sync_events, configure_mail_sync_account, infer_imap_host,
-    normalize_proxy_setting, read_mail_sync_accounts, remove_mail_sync_accounts,
-    run_mail_sync_from_fixture,
+    normalize_proxy_setting, read_mail_sync_accounts, redact_proxy_userinfo,
+    remove_mail_sync_accounts, run_mail_sync_from_fixture,
 };
 use crate::paths::{AppPaths, hash_usage_identity};
 use crate::providers::accounts::SubscriptionTargetInfo;
@@ -299,4 +300,133 @@ fn dpapi_vault_and_fixture_sync_round_trip() {
     assert!(!paths.mail_sync_vault_path().exists());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mail_sync_security_redaction_dedup_imap_sections_and_charsets() {
+    // 1) Proxy credential redaction in summary() and HTTPS proxy parsing.
+    assert_eq!(
+        redact_proxy_userinfo("http://alice:s3cr3t@127.0.0.1:7897"),
+        "http://***@127.0.0.1:7897"
+    );
+    assert_eq!(
+        redact_proxy_userinfo("https://user:pass@proxy.corp.local:8443/path"),
+        "https://***@proxy.corp.local:8443/path"
+    );
+    assert_eq!(redact_proxy_userinfo("http://127.0.0.1:7897"), "http://127.0.0.1:7897");
+    assert_eq!(redact_proxy_userinfo("auto"), "auto");
+
+    let https_ep = parse_proxy_endpoint("https://proxy.corp.local:8443").unwrap();
+    assert!(https_ep.use_tls);
+    assert_eq!(https_ep.port, 8443);
+    assert_eq!(parse_proxy_endpoint("https://proxy.corp.local").unwrap().port, 443);
+    assert!(parse_proxy_endpoint("socks5://127.0.0.1:1080").is_err());
+
+    // 2) Duplicate ID prevention on `--id <A> --email <B>` collision + redacted proxy summary.
+    let dir = std::env::temp_dir().join(format!(
+        "ztb-mail-sync-sec-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = AppPaths::for_data_dir(dir.clone());
+    let now = Utc.with_ymd_and_hms(2026, 12, 30, 12, 0, 0).unwrap();
+    let acc_a = configure_mail_sync_account(
+        &paths,
+        MailSyncConfigureInput {
+            email: Some("first@gmail.com".into()),
+            password: Some("pw-a".into()),
+            proxy: Some("http://user:topsecret@127.0.0.1:7897".into()),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    assert_eq!(acc_a.proxy, "http://***@127.0.0.1:7897");
+    assert!(!acc_a.proxy.contains("topsecret"));
+    let _acc_b = configure_mail_sync_account(
+        &paths,
+        MailSyncConfigureInput {
+            email: Some("second@gmail.com".into()),
+            password: Some("pw-b".into()),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap();
+    let err = configure_mail_sync_account(
+        &paths,
+        MailSyncConfigureInput {
+            id: Some(acc_a.id.clone()),
+            email: Some("second@gmail.com".into()),
+            ..Default::default()
+        },
+        now,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "duplicate_account");
+    assert_eq!(read_mail_sync_accounts(&paths).unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 3) UTF-8 safe truncation in `sanitize_imap_err` (Chinese characters crossing byte 160).
+    let long_zh = format!("A0001 NO {}", "邮箱认证失败请检查应用专用密码".repeat(12));
+    let sanitized = sanitize_imap_err(&long_zh);
+    assert!(sanitized.ends_with("..."));
+    assert!(sanitized.len() <= 163);
+
+    // 4) Strict RFC-5322 From: sender verification rejects display-name, suffix-domain, & body spoofs.
+    assert!(is_trusted_google_sender("Google Play <googleplay-noreply@google.com>"));
+    assert!(is_trusted_google_sender("payments-noreply@google.com"));
+    assert!(!is_trusted_google_sender("\"googleplay-noreply@google.com\" <attacker@evil.com>"));
+    assert!(!is_trusted_google_sender("billing@google.com.evil.tld"));
+    assert!(!is_trusted_google_sender("googleplay-noreply@notgoogle.com"));
+    assert!(!is_trusted_google_sender("Google <legit@google.com>, Attacker <x@evil.com>"));
+
+    let target = make_agy_target("victim@gmail.com", "antigravity.9999999999", "Google AI Ultra");
+    let spoof_hdr = b"From: \"googleplay-noreply@google.com\" <phish@evil.com>\r\nTo: victim@gmail.com\r\nSubject: Your Google Play subscription has been canceled\r\nDate: Tue, 22 Dec 2026 10:00:00 +0000\r\n";
+    let spoof_body = b"googleplay-noreply@google.com\nYour Google AI Ultra subscription has been canceled. Access until Jan 01, 2027.\n";
+    assert!(
+        parse_google_billing_email(
+            spoof_hdr,
+            spoof_body,
+            None,
+            99,
+            Some("victim@gmail.com"),
+            std::slice::from_ref(&target),
+        )
+        .is_none()
+    );
+
+    // 5) FETCH literal section matching: single BODY[TEXT] literal when HEADER is NIL stays in raw_body!
+    let fetch_only_body = ImapResponseItem {
+        line: "* 1 FETCH (UID 42 INTERNALDATE \"30-Dec-2026 14:20:00 +0800\" BODY[HEADER.FIELDS (FROM)] NIL BODY[TEXT]<0> {11} )".into(),
+        literals: vec![ImapLiteral {
+            prefix: "* 1 FETCH (UID 42 INTERNALDATE \"30-Dec-2026 14:20:00 +0800\" BODY[HEADER.FIELDS (FROM)] NIL BODY[TEXT]<0> {11}".into(),
+            data: b"hello world".to_vec(),
+        }],
+    };
+    let parsed_msg = parse_fetch_item(fetch_only_body).unwrap();
+    assert_eq!(parsed_msg.uid, 42);
+    assert!(parsed_msg.raw_headers.is_empty());
+    assert_eq!(parsed_msg.raw_body, b"hello world");
+
+    // 6) Multipart stub `text/plain` falls back to `text/html` billing dates.
+    let mp = concat!(
+        "--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nView this receipt in HTML.\r\n",
+        "--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "<div>Google AI Ultra</div><p>Auto-renews on Jan 28, 2027</p>\r\n",
+        "--b1--\r\n"
+    );
+    let mp_hdr = b"From: Google Play <googleplay-noreply@google.com>\r\nTo: victim@gmail.com\r\nSubject: Your Google Play Order Receipt\r\nDate: Tue, 22 Dec 2026 10:00:00 +0000\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n";
+    let ev = parse_google_billing_email(mp_hdr, mp.as_bytes(), None, 7, Some("victim@gmail.com"), &[target])
+        .expect("multipart html fallback");
+    assert_eq!(ev.active_until, NaiveDate::from_ymd_opt(2027, 1, 28).unwrap());
+
+    // 7) Non-UTF-8 charsets (GBK & ISO-8859-1) decode without mojibake.
+    // GBK bytes for "您的订单": 0xC4 0xFA 0xB5 0xC4 0xB6 0xA9 0xB5 0xA5
+    let gbk_bytes = [0xC4u8, 0xFA, 0xB5, 0xC4, 0xB6, 0xA9, 0xB5, 0xA5];
+    assert_eq!(decode_bytes_with_charset(&gbk_bytes, Some("gbk")), "您的订单");
+    // ISO-8859-1 "café"
+    assert_eq!(decode_bytes_with_charset(&[b'c', b'a', b'f', 0xE9], Some("iso-8859-1")), "café");
+    // RFC 2047 GBK base64 encoded word
+    assert_eq!(decode_rfc2047_words("=?GBK?B?xPq1xLaptaU=?= Google"), "您的订单 Google");
 }

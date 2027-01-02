@@ -186,24 +186,24 @@ pub fn read_cockpit_storage_key(cockpit_dir: &Path) -> Option<ZeroizingBytes> {
     if raw.len() == 32 {
         return Some(raw);
     }
-    if let Ok(text) = std::str::from_utf8(&raw) {
-        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(text.trim()) {
-            let decoded = ZeroizingBytes::new(decoded);
-            if decoded.len() == 32 {
-                return Some(decoded);
-            }
+    if let Ok(text) = std::str::from_utf8(&raw)
+        && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(text.trim())
+    {
+        let decoded = ZeroizingBytes::new(decoded);
+        if decoded.len() == 32 {
+            return Some(decoded);
         }
     }
     if let Ok(unprotected) = dpapi_unprotect(&raw) {
         if unprotected.len() == 32 {
             return Some(unprotected);
         }
-        if let Ok(text) = std::str::from_utf8(&unprotected) {
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(text.trim()) {
-                let decoded = ZeroizingBytes::new(decoded);
-                if decoded.len() == 32 {
-                    return Some(decoded);
-                }
+        if let Ok(text) = std::str::from_utf8(&unprotected)
+            && let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(text.trim())
+        {
+            let decoded = ZeroizingBytes::new(decoded);
+            if decoded.len() == 32 {
+                return Some(decoded);
             }
         }
     }

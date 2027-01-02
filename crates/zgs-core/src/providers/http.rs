@@ -75,9 +75,9 @@ pub(super) fn parse_windows_proxy_server(raw: &str) -> ParsedProxyConfig {
 pub(super) fn merge_no_proxy_csv(extra: &[Option<String>]) -> String {
     let mut entries: Vec<String> = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
     for raw in extra.iter().flatten() {
-        for part in raw.split(|c| c == ',' || c == ';') {
+        for part in raw.split([',', ';']) {
             let t = part.trim();
-            if t.is_empty() || t.eq_ignore_ascii_case("<local>") {
+            if t.is_empty() {
                 continue;
             }
             if !entries.iter().any(|e| e.eq_ignore_ascii_case(t)) {
@@ -86,6 +86,15 @@ pub(super) fn merge_no_proxy_csv(extra: &[Option<String>]) -> String {
         }
     }
     entries.join(",")
+}
+
+fn no_proxy_csv_for_reqwest(no_proxy_csv: &str) -> String {
+    no_proxy_csv
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("<local>"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn read_windows_system_proxy() -> (ParsedProxyConfig, Option<String>) {
@@ -131,10 +140,10 @@ fn read_windows_system_proxy() -> (ParsedProxyConfig, Option<String>) {
             )
             .is_ok()
         };
-        if !query_ok || bytes < 2 || bytes > 16_384 {
+        if !query_ok || !(2..=16_384).contains(&bytes) {
             return None;
         }
-        let mut buf = vec![0u16; (bytes as usize + 1) / 2];
+        let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
         let read_ok = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
@@ -214,7 +223,7 @@ pub(crate) fn host_matches_no_proxy(host: &str, no_proxy_csv: &str) -> bool {
     if target.is_empty() {
         return false;
     }
-    for raw in no_proxy_csv.split(|c| c == ',' || c == ';') {
+    for raw in no_proxy_csv.split([',', ';']) {
         let pat = raw.trim().to_ascii_lowercase();
         if pat.is_empty() {
             continue;
@@ -278,7 +287,26 @@ pub(crate) fn resolve_system_http_proxy_for_host(target_host: &str) -> Option<St
     if host_matches_no_proxy(target_host, &no_proxy_csv) {
         return None;
     }
-    cfg.https.or(cfg.all).or(cfg.http)
+    // Prefer an explicit `http://` proxy when available to avoid redundant TLS-in-TLS on IMAP
+    // CONNECT tunnels; fall back to `https://` if that is the only configured proxy.
+    let candidates = [cfg.https, cfg.all, cfg.http];
+    candidates
+        .iter()
+        .flatten()
+        .find(|u| u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://"))
+        .cloned()
+        .or_else(|| candidates.into_iter().flatten().next())
+}
+
+pub(crate) fn build_direct_http_client_with_timeout(timeout: Duration) -> Client {
+    Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("ZGSTokenBar/3.0")
+        .no_proxy()
+        .build()
+        .expect("failed to construct bounded HTTP client")
 }
 
 pub(crate) fn build_http_client_with_timeout(timeout: Duration) -> Client {
@@ -299,28 +327,30 @@ pub(crate) fn build_http_client_with_timeout(timeout: Duration) -> Client {
         } else {
             read_windows_system_proxy()
         };
-        let no_proxy_csv = merge_no_proxy_csv(&[env_no, win_no]);
+        let reqwest_no_proxy = no_proxy_csv_for_reqwest(&merge_no_proxy_csv(&[env_no, win_no]));
         let attach_no_proxy = |p: reqwest::Proxy| {
-            p.no_proxy(reqwest::NoProxy::from_string(&no_proxy_csv))
+            p.no_proxy(reqwest::NoProxy::from_string(&reqwest_no_proxy))
         };
-        if let Some(url) = cfg.http {
-            if let Ok(p) = reqwest::Proxy::http(&url) {
-                builder = builder.proxy(attach_no_proxy(p));
-            }
+        if let Some(url) = cfg.http
+            && let Ok(p) = reqwest::Proxy::http(&url)
+        {
+            builder = builder.proxy(attach_no_proxy(p));
         }
-        if let Some(url) = cfg.https {
-            if let Ok(p) = reqwest::Proxy::https(&url) {
-                builder = builder.proxy(attach_no_proxy(p));
-            }
+        if let Some(url) = cfg.https
+            && let Ok(p) = reqwest::Proxy::https(&url)
+        {
+            builder = builder.proxy(attach_no_proxy(p));
         }
-        if let Some(url) = cfg.all {
-            if let Ok(p) = reqwest::Proxy::all(&url) {
-                builder = builder.proxy(attach_no_proxy(p));
-            }
+        if let Some(url) = cfg.all
+            && let Ok(p) = reqwest::Proxy::all(&url)
+        {
+            builder = builder.proxy(attach_no_proxy(p));
         }
     }
 
-    builder.build().unwrap_or_else(|_| Client::new())
+    builder
+        .build()
+        .unwrap_or_else(|_| build_direct_http_client_with_timeout(timeout))
 }
 
 pub(super) fn build_http_client() -> Client {
@@ -383,6 +413,8 @@ pub(super) fn is_auth_error_text(err: &str) -> bool {
         || l.contains("revoked")
         || l.contains("invalid_grant")
         || l.contains("expired")
+        || l.contains("auth_required")
+        || l.contains("ineligible")
 }
 
 pub(super) struct TempDirGuard(pub(super) PathBuf);

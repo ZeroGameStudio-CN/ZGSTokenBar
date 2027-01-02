@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine;
 use chrono::{Datelike, NaiveDate};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_native_tls::TlsStream;
 
@@ -34,39 +37,65 @@ pub(crate) struct ImapFetchOutcome {
     pub messages: Vec<RawImapMessage>,
 }
 
-pub(crate) fn parse_http_proxy_endpoint(
-    proxy_url: &str,
-) -> Result<(String, u16, Option<String>), String> {
+pub(crate) struct ImapFetchRequest<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub proxy_mode: &'a str,
+    pub email: &'a str,
+    pub password: &'a str,
+    pub mailbox: &'a str,
+    pub since: NaiveDate,
+    pub prev_uidvalidity: Option<u32>,
+    pub prev_last_uid: u32,
+    pub force_full_window: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProxyEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub auth_header: Option<String>,
+    pub use_tls: bool,
+}
+
+pub(crate) fn parse_proxy_endpoint(proxy_url: &str) -> Result<ProxyEndpoint, String> {
     let trimmed = proxy_url.trim().trim_end_matches('/');
-    let rest = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        &trimmed[7..]
+    let (use_tls, rest) = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        (false, &trimmed[7..])
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        (true, &trimmed[8..])
     } else if trimmed.contains("://") {
-        return Err("Only http:// proxy URLs are supported for IMAP CONNECT tunneling.".into());
+        return Err("Only http:// or https:// proxy URLs are supported for IMAP CONNECT tunneling.".into());
     } else {
-        trimmed
+        (false, trimmed)
     };
     let rest = rest.split('/').next().unwrap_or(rest);
     let (auth_opt, hostport) = match rest.rsplit_once('@') {
         Some((creds, hp)) => (Some(creds), hp),
         None => (None, rest),
     };
+    let default_port = if use_tls { Some(443u16) } else { None };
     let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
         let Some((h, port_part)) = bracketed.split_once(']') else {
             return Err("Invalid IPv6 proxy host.".into());
         };
-        let p = port_part
-            .strip_prefix(':')
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(8080);
-        (h.to_string(), p)
-    } else {
-        let Some((h, p_str)) = hostport.rsplit_once(':') else {
-            return Err("Proxy address must include :port (e.g. http://127.0.0.1:7897).".into());
+        let p = match port_part.strip_prefix(':') {
+            Some(s) => s
+                .parse::<u16>()
+                .map_err(|_| "Invalid proxy port number.".to_string())?,
+            None if port_part.is_empty() => default_port.unwrap_or(8080),
+            None => return Err("Invalid IPv6 proxy host or port.".into()),
         };
+        (h.to_string(), p)
+    } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
         let p = p_str
             .parse::<u16>()
             .map_err(|_| "Invalid proxy port number.".to_string())?;
         (h.to_string(), p)
+    } else if let Some(p) = default_port {
+        (hostport.to_string(), p)
+    } else {
+        return Err("Proxy address must include :port (e.g. http://127.0.0.1:7897).".into());
     };
     if host.is_empty()
         || host.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -78,7 +107,68 @@ pub(crate) fn parse_http_proxy_endpoint(
         let encoded = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
         format!("Basic {encoded}")
     });
-    Ok((host, port, auth_header))
+    Ok(ProxyEndpoint {
+        host,
+        port,
+        auth_header,
+        use_tls,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn parse_http_proxy_endpoint(
+    proxy_url: &str,
+) -> Result<(String, u16, Option<String>), String> {
+    let ep = parse_proxy_endpoint(proxy_url)?;
+    if ep.use_tls {
+        return Err("Expected http:// proxy endpoint.".into());
+    }
+    Ok((ep.host, ep.port, ep.auth_header))
+}
+
+enum ProxyStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ProxyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ProxyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
 }
 
 fn validate_imap_host(host: &str) -> Result<(), String> {
@@ -97,20 +187,33 @@ async fn connect_via_http_proxy(
     proxy_url: &str,
     target_host: &str,
     target_port: u16,
-) -> Result<TcpStream, String> {
-    let (proxy_host, proxy_port, auth_hdr) = parse_http_proxy_endpoint(proxy_url)?;
-    let mut stream = tokio::time::timeout(
+) -> Result<ProxyStream, String> {
+    let ep = parse_proxy_endpoint(proxy_url)?;
+    let tcp = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        TcpStream::connect((proxy_host.as_str(), proxy_port)),
+        TcpStream::connect((ep.host.as_str(), ep.port)),
     )
     .await
-    .map_err(|_| format!("Timed out connecting to proxy {proxy_host}:{proxy_port}"))?
-    .map_err(|e| format!("Failed connecting to proxy {proxy_host}:{proxy_port}: {e}"))?;
+    .map_err(|_| format!("Timed out connecting to proxy {}:{}", ep.host, ep.port))?
+    .map_err(|e| format!("Failed connecting to proxy {}:{}: {e}", ep.host, ep.port))?;
+
+    let mut stream = if ep.use_tls {
+        let native_connector = native_tls::TlsConnector::new()
+            .map_err(|e| format!("Proxy TLS initialization failed: {e}"))?;
+        let connector = tokio_native_tls::TlsConnector::from(native_connector);
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(&ep.host, tcp))
+            .await
+            .map_err(|_| format!("Proxy TLS handshake timed out for {}:{}", ep.host, ep.port))?
+            .map_err(|e| format!("Proxy TLS handshake failed for {}:{}: {e}", ep.host, ep.port))?;
+        ProxyStream::Tls(Box::new(tls))
+    } else {
+        ProxyStream::Plain(tcp)
+    };
 
     let mut req = format!(
         "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n"
     );
-    if let Some(auth) = auth_hdr {
+    if let Some(auth) = ep.auth_header {
         req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
     }
     req.push_str("\r\n");
@@ -119,6 +222,10 @@ async fn connect_via_http_proxy(
         .await
         .map_err(|_| "Timed out sending proxy CONNECT request.".to_string())?
         .map_err(|e| format!("Failed sending proxy CONNECT request: {e}"))?;
+    tokio::time::timeout(CONNECT_TIMEOUT, stream.flush())
+        .await
+        .map_err(|_| "Timed out flushing proxy CONNECT request.".to_string())?
+        .map_err(|e| format!("Failed flushing proxy CONNECT request: {e}"))?;
 
     let mut resp = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
@@ -165,7 +272,7 @@ async fn connect_imaps(
     host: &str,
     port: u16,
     proxy_mode: &str,
-) -> Result<BufReader<TlsStream<TcpStream>>, String> {
+) -> Result<BufReader<TlsStream<ProxyStream>>, String> {
     validate_imap_host(host)?;
     let chosen_proxy = match proxy_mode.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => resolve_system_http_proxy_for_host(host),
@@ -173,19 +280,20 @@ async fn connect_imaps(
         _ => Some(proxy_mode.trim().to_string()),
     };
 
-    let tcp = if let Some(proxy_url) = chosen_proxy {
+    let transport = if let Some(proxy_url) = chosen_proxy {
         connect_via_http_proxy(&proxy_url, host, port).await?
     } else {
-        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        let tcp = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
             .await
             .map_err(|_| format!("Timed out connecting to {host}:{port}"))?
-            .map_err(|e| format!("Failed connecting to {host}:{port}: {e}"))?
+            .map_err(|e| format!("Failed connecting to {host}:{port}: {e}"))?;
+        ProxyStream::Plain(tcp)
     };
 
     let native_connector = native_tls::TlsConnector::new()
         .map_err(|e| format!("TLS initialization failed: {e}"))?;
     let connector = tokio_native_tls::TlsConnector::from(native_connector);
-    let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(host, tcp))
+    let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(host, transport))
         .await
         .map_err(|_| format!("TLS handshake timed out for {host}:{port}"))?
         .map_err(|e| format!("TLS handshake failed for {host}:{port}: {e}"))?;
@@ -194,23 +302,34 @@ async fn connect_imaps(
 }
 
 #[derive(Debug)]
-struct ImapResponseItem {
-    line: String,
-    literals: Vec<Vec<u8>>,
+pub(crate) struct ImapLiteral {
+    pub(crate) prefix: String,
+    pub(crate) data: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ImapResponseItem {
+    pub(crate) line: String,
+    pub(crate) literals: Vec<ImapLiteral>,
 }
 
 struct ImapReadOnlyClient {
-    io: BufReader<TlsStream<TcpStream>>,
+    io: BufReader<TlsStream<ProxyStream>>,
     next_tag: u32,
+    desynced: bool,
 }
 
 impl ImapReadOnlyClient {
     async fn connect(host: &str, port: u16, proxy_mode: &str) -> Result<Self, String> {
         let io = connect_imaps(host, port, proxy_mode).await?;
-        let mut client = Self { io, next_tag: 1 };
+        let mut client = Self {
+            io,
+            next_tag: 1,
+            desynced: false,
+        };
         let greeting = client.read_line_bounded().await?;
         if !greeting.starts_with("* OK") && !greeting.starts_with("* PREAUTH") {
-            return Err(format!("Unexpected IMAP greeting: {}", greeting.trim()));
+            return Err(format!("Unexpected IMAP greeting: {}", sanitize_imap_err(&greeting)));
         }
         Ok(client)
     }
@@ -223,7 +342,7 @@ impl ImapReadOnlyClient {
 
     async fn read_line_bounded(&mut self) -> Result<String, String> {
         let mut buf = Vec::with_capacity(256);
-        tokio::time::timeout(CMD_TIMEOUT, async {
+        let res = tokio::time::timeout(CMD_TIMEOUT, async {
             loop {
                 let avail = self
                     .io
@@ -254,8 +373,18 @@ impl ImapReadOnlyClient {
             }
             Ok::<(), String>(())
         })
-        .await
-        .map_err(|_| "IMAP read timed out.".to_string())??;
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.desynced = true;
+                return Err(e);
+            }
+            Err(_) => {
+                self.desynced = true;
+                return Err("IMAP read timed out.".to_string());
+            }
+        }
 
         let s = String::from_utf8_lossy(&buf)
             .trim_end_matches(&['\r', '\n'][..])
@@ -265,25 +394,37 @@ impl ImapReadOnlyClient {
 
     async fn read_exact_bounded(&mut self, len: usize) -> Result<Vec<u8>, String> {
         if len > MAX_LITERAL_BYTES {
+            self.desynced = true;
             return Err(format!("IMAP literal too large ({len} bytes)."));
         }
         let mut buf = vec![0u8; len];
-        tokio::time::timeout(CMD_TIMEOUT, self.io.read_exact(&mut buf))
-            .await
-            .map_err(|_| "IMAP literal read timed out.".to_string())?
-            .map_err(|e| format!("IMAP literal read error: {e}"))?;
-        Ok(buf)
+        match tokio::time::timeout(CMD_TIMEOUT, self.io.read_exact(&mut buf)).await {
+            Ok(Ok(_)) => Ok(buf),
+            Ok(Err(e)) => {
+                self.desynced = true;
+                Err(format!("IMAP literal read error: {e}"))
+            }
+            Err(_) => {
+                self.desynced = true;
+                Err("IMAP literal read timed out.".to_string())
+            }
+        }
     }
 
     async fn read_item(&mut self) -> Result<ImapResponseItem, String> {
         let mut full_line = self.read_line_bounded().await?;
+        let mut current_prefix = full_line.clone();
         let mut literals = Vec::new();
-        while let Some(lit_len) = parse_trailing_literal_len(&full_line) {
+        while let Some(lit_len) = parse_trailing_literal_len(&current_prefix) {
             let data = self.read_exact_bounded(lit_len).await?;
-            literals.push(data);
+            literals.push(ImapLiteral {
+                prefix: current_prefix,
+                data,
+            });
             let cont = self.read_line_bounded().await?;
             full_line.push(' ');
             full_line.push_str(&cont);
+            current_prefix = cont;
             if literals.len() >= 16 {
                 break;
             }
@@ -295,14 +436,29 @@ impl ImapReadOnlyClient {
     }
 
     async fn write_all_timed(&mut self, data: &[u8]) -> Result<(), String> {
-        tokio::time::timeout(CMD_TIMEOUT, self.io.get_mut().write_all(data))
-            .await
-            .map_err(|_| "IMAP write timed out.".to_string())?
-            .map_err(|e| format!("IMAP write error: {e}"))?;
-        tokio::time::timeout(CMD_TIMEOUT, self.io.get_mut().flush())
-            .await
-            .map_err(|_| "IMAP flush timed out.".to_string())?
-            .map_err(|e| format!("IMAP flush error: {e}"))
+        let write_res = tokio::time::timeout(CMD_TIMEOUT, self.io.get_mut().write_all(data)).await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                self.desynced = true;
+                return Err(format!("IMAP write error: {e}"));
+            }
+            Err(_) => {
+                self.desynced = true;
+                return Err("IMAP write timed out.".to_string());
+            }
+        }
+        match tokio::time::timeout(CMD_TIMEOUT, self.io.get_mut().flush()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                self.desynced = true;
+                Err(format!("IMAP flush error: {e}"))
+            }
+            Err(_) => {
+                self.desynced = true;
+                Err("IMAP flush timed out.".to_string())
+            }
+        }
     }
 
     async fn read_until_tagged(&mut self, tag: &str) -> Result<(String, Vec<ImapResponseItem>), String> {
@@ -315,10 +471,14 @@ impl ImapReadOnlyClient {
             }
             items.push(item);
         }
+        self.desynced = true;
         Err("IMAP response exceeded maximum line count.".into())
     }
 
     async fn run_cmd(&mut self, cmd: &str) -> Result<(String, Vec<ImapResponseItem>), String> {
+        if self.desynced {
+            return Err("IMAP connection aborted after prior transport or timeout error.".into());
+        }
         let tag = self.alloc_tag();
         let raw = format!("{tag} {cmd}\r\n");
         self.write_all_timed(raw.as_bytes()).await?;
@@ -354,10 +514,13 @@ impl ImapReadOnlyClient {
         Ok(())
     }
 
-    async fn send_client_id_best_effort(&mut self) {
+    async fn send_client_id_best_effort(&mut self) -> Result<(), String> {
+        // RFC 2971 ID is optional: ignore tagged NO/BAD, but propagate transport/timeout failures
+        // so a desynced stream is aborted immediately.
         let _ = self
             .run_cmd("ID (\"name\" \"ZGSTokenBar\" \"version\" \"3.0.0\")")
-            .await;
+            .await?;
+        Ok(())
     }
 
     async fn examine_mailbox(&mut self, requested: &str) -> Result<(String, Option<u32>), String> {
@@ -403,12 +566,10 @@ impl ImapReadOnlyClient {
         ];
         let mut uids = BTreeSet::new();
         for q in &queries {
-            let Ok((done, items)) = self.run_cmd(q).await else {
-                continue;
-            };
+            let (done, items) = self.run_cmd(q).await?;
             let tag = done.split_whitespace().next().unwrap_or("");
             if !is_tagged_ok(&done, tag) {
-                continue;
+                return Err(format!("IMAP UID SEARCH failed: {}", sanitize_imap_err(&done)));
             }
             for it in &items {
                 for uid in parse_search_uids(&it.line) {
@@ -451,35 +612,28 @@ impl ImapReadOnlyClient {
     }
 
     async fn logout(mut self) {
-        let _ = self.run_cmd("LOGOUT").await;
+        if !self.desynced {
+            let _ = self.run_cmd("LOGOUT").await;
+        }
     }
 }
 
 pub(crate) async fn fetch_billing_messages_readonly(
-    host: &str,
-    port: u16,
-    proxy_mode: &str,
-    email: &str,
-    password: &str,
-    mailbox: &str,
-    since: NaiveDate,
-    prev_uidvalidity: Option<u32>,
-    prev_last_uid: u32,
-    force_full_window: bool,
+    req: ImapFetchRequest<'_>,
 ) -> Result<ImapFetchOutcome, String> {
-    let mut client = ImapReadOnlyClient::connect(host, port, proxy_mode).await?;
-    client.login(email, password).await?;
-    client.send_client_id_best_effort().await;
-    let (opened_mailbox, uidvalidity) = client.examine_mailbox(mailbox).await?;
+    let mut client = ImapReadOnlyClient::connect(req.host, req.port, req.proxy_mode).await?;
+    client.login(req.email, req.password).await?;
+    client.send_client_id_best_effort().await?;
+    let (opened_mailbox, uidvalidity) = client.examine_mailbox(req.mailbox).await?;
 
-    let use_incremental = !force_full_window
-        && prev_last_uid > 0
+    let use_incremental = !req.force_full_window
+        && req.prev_last_uid > 0
         && uidvalidity.is_some()
-        && uidvalidity == prev_uidvalidity;
-    let min_uid_exclusive = if use_incremental { prev_last_uid } else { 0 };
+        && uidvalidity == req.prev_uidvalidity;
+    let min_uid_exclusive = if use_incremental { req.prev_last_uid } else { 0 };
 
-    let uids = client.search_billing_uids(since, min_uid_exclusive).await?;
-    let mut highest_uid = if use_incremental { prev_last_uid } else { 0 };
+    let uids = client.search_billing_uids(req.since, min_uid_exclusive).await?;
+    let mut highest_uid = if use_incremental { req.prev_last_uid } else { 0 };
     if let Some(&max_u) = uids.last() {
         highest_uid = highest_uid.max(max_u);
     }
@@ -531,7 +685,42 @@ pub(crate) fn parse_search_uids(line: &str) -> Vec<u32> {
         .collect()
 }
 
-fn parse_fetch_item(item: ImapResponseItem) -> Option<RawImapMessage> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchLiteralSection {
+    Headers,
+    Body,
+}
+
+fn classify_fetch_literal_section(prefix: &str) -> Option<FetchLiteralSection> {
+    let trimmed = prefix.trim_end();
+    let open_brace = trimmed.rfind('{')?;
+    let mut before = trimmed[..open_brace].trim_end();
+    // Strip optional IMAP partial origin suffix `<offset>` (e.g. `BODY[TEXT]<0>`).
+    if let Some(without_gt) = before.strip_suffix('>')
+        && let Some(lt) = without_gt.rfind('<')
+        && !without_gt[lt + 1..].is_empty()
+        && without_gt[lt + 1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        before = without_gt[..lt].trim_end();
+    }
+    let upper = before.to_ascii_uppercase();
+    if upper.ends_with("BODY[TEXT]") || upper.ends_with("BODY.PEEK[TEXT]") {
+        return Some(FetchLiteralSection::Body);
+    }
+    if upper.ends_with(']') {
+        let body_start = upper
+            .rfind("BODY.PEEK[")
+            .or_else(|| upper.rfind("BODY["))?;
+        let bracket_open = upper[body_start..].find('[')? + body_start;
+        let inner = &upper[bracket_open + 1..upper.len() - 1];
+        if !inner.contains(']') && inner.starts_with("HEADER") {
+            return Some(FetchLiteralSection::Headers);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_fetch_item(item: ImapResponseItem) -> Option<RawImapMessage> {
     let upper = item.line.to_ascii_uppercase();
     if !upper.starts_with("* ") || !upper.contains(" FETCH ") {
         return None;
@@ -539,22 +728,15 @@ fn parse_fetch_item(item: ImapResponseItem) -> Option<RawImapMessage> {
     let uid = extract_uid_from_fetch(&item.line)?;
     let internal_date = extract_quoted_field(&item.line, "INTERNALDATE ");
 
-    let hdr_pos = upper.find("BODY[HEADER");
-    let txt_pos = upper.find("BODY[TEXT]");
-    let (raw_headers, raw_body) = match (hdr_pos, txt_pos, item.literals.len()) {
-        (Some(hp), Some(tp), n) if n >= 2 => {
-            if hp < tp {
-                (item.literals[0].clone(), item.literals[1].clone())
-            } else {
-                (item.literals[1].clone(), item.literals[0].clone())
-            }
+    let mut raw_headers = Vec::new();
+    let mut raw_body = Vec::new();
+    for lit in item.literals {
+        match classify_fetch_literal_section(&lit.prefix) {
+            Some(FetchLiteralSection::Headers) => raw_headers = lit.data,
+            Some(FetchLiteralSection::Body) => raw_body = lit.data,
+            None => {}
         }
-        (Some(_), None, n) if n >= 1 => (item.literals[0].clone(), Vec::new()),
-        (None, Some(_), n) if n >= 1 => (Vec::new(), item.literals[0].clone()),
-        (_, _, n) if n >= 2 => (item.literals[0].clone(), item.literals[1].clone()),
-        (_, _, 1) => (item.literals[0].clone(), Vec::new()),
-        _ => (Vec::new(), Vec::new()),
-    };
+    }
 
     Some(RawImapMessage {
         uid,
@@ -607,10 +789,14 @@ fn imap_quote(s: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn sanitize_imap_err(line: &str) -> String {
+pub(crate) fn sanitize_imap_err(line: &str) -> String {
     let trimmed = line.trim();
     if trimmed.len() > 160 {
-        format!("{}...", &trimmed[..160])
+        let mut end = 160;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &trimmed[..end])
     } else {
         trimmed.to_string()
     }

@@ -14,8 +14,9 @@ use crate::paths::{
 };
 use crate::providers::quota_tokens::CodexQuotaTokenTracker;
 use crate::providers::strategy::{
-    CodexResetCards, QuotaRateHistory, compute_pace_info_observed, lookup_previous_reset,
-    window_duration_ticks,
+    CodexResetCards, QuotaRateHistory, backfill_agy_previous_reset_from_rate_history,
+    compute_pace_info_observed, lookup_codex_previous_reset_checked,
+    lookup_provider_previous_reset, window_duration_ticks,
 };
 use crate::scanner::parse_ts;
 
@@ -25,7 +26,7 @@ use super::http::{
     run_command_output_bounded, scrub_and_remove_file,
 };
 use super::{
-    QuotaBenefits, QuotaCard, QuotaWindow, accounts, credit_amount, strategy, subscription_until,
+    QuotaBenefits, QuotaCard, QuotaWindow, accounts, credit_amount, subscription_until,
 };
 
 fn reconcile_local_card_with_vault(
@@ -336,7 +337,7 @@ pub(super) fn parse_agy_cli_json(stdout_str: &str) -> Option<Value> {
 
 pub(super) async fn refresh_claude_oauth(
     client: &Client,
-    cred_path: &PathBuf,
+    cred_path: &Path,
     prev_access: &str,
     prev_refresh: &str,
 ) -> Option<(String, Option<String>)> {
@@ -346,7 +347,7 @@ pub(super) async fn refresh_claude_oauth(
     let async_key = format!("claude-auth:{}", normalize_cmp(cred_path));
     let _async_guard = oauth_refresh_lock(&async_key).lock_owned().await;
 
-    let path_bg = cred_path.clone();
+    let path_bg = cred_path.to_path_buf();
     let prev_acc_bg = prev_access.to_string();
     let prev_ref_bg = prev_refresh.to_string();
     let (_lock, adopted) = tokio::task::spawn_blocking(move || {
@@ -354,22 +355,22 @@ pub(super) async fn refresh_claude_oauth(
             return None;
         };
         let mut adopted = None;
-        if let Ok(raw) = read_file_to_string_bounded(&path_bg, MAX_SMALL_JSON_BYTES) {
-            if let Ok(root) = serde_json::from_str::<Value>(&raw) {
-                let oauth = root.get("claudeAiOauth").unwrap_or(&root);
-                let cur_acc = oauth
-                    .get("accessToken")
-                    .or_else(|| oauth.get("access_token"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let cur_ref = oauth
-                    .get("refreshToken")
-                    .or_else(|| oauth.get("refresh_token"))
-                    .and_then(|v| v.as_str());
-                let refresh_rotated = cur_ref.is_some_and(|r| !r.is_empty() && r != prev_ref_bg);
-                if (!cur_acc.is_empty() && cur_acc != prev_acc_bg) || refresh_rotated {
-                    adopted = Some((cur_acc.to_string(), cur_ref.map(String::from)));
-                }
+        if let Ok(raw) = read_file_to_string_bounded(&path_bg, MAX_SMALL_JSON_BYTES)
+            && let Ok(root) = serde_json::from_str::<Value>(&raw)
+        {
+            let oauth = root.get("claudeAiOauth").unwrap_or(&root);
+            let cur_acc = oauth
+                .get("accessToken")
+                .or_else(|| oauth.get("access_token"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let cur_ref = oauth
+                .get("refreshToken")
+                .or_else(|| oauth.get("refresh_token"))
+                .and_then(|v| v.as_str());
+            let refresh_rotated = cur_ref.is_some_and(|r| !r.is_empty() && r != prev_ref_bg);
+            if (!cur_acc.is_empty() && cur_acc != prev_acc_bg) || refresh_rotated {
+                adopted = Some((cur_acc.to_string(), cur_ref.map(String::from)));
             }
         }
         Some((lock, adopted))
@@ -412,50 +413,50 @@ pub(super) async fn refresh_claude_oauth(
         .map(String::from);
     let expires_in = body.get("expires_in").and_then(|v| v.as_i64());
 
-    let path_save = cred_path.clone();
+    let path_save = cred_path.to_path_buf();
     let prev_acc_s = prev_access.to_string();
     let prev_ref_s = prev_refresh.to_string();
     let new_acc_s = new_access.clone();
     let new_ref_s = new_refresh.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(raw) = read_file_to_string_bounded(&path_save, MAX_SMALL_JSON_BYTES) {
-            if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
-                let target = if root.get("claudeAiOauth").is_some_and(|v| v.is_object()) {
-                    root.get_mut("claudeAiOauth").and_then(|v| v.as_object_mut())
+        if let Ok(raw) = read_file_to_string_bounded(&path_save, MAX_SMALL_JSON_BYTES)
+            && let Ok(mut root) = serde_json::from_str::<Value>(&raw)
+        {
+            let target = if root.get("claudeAiOauth").is_some_and(|v| v.is_object()) {
+                root.get_mut("claudeAiOauth").and_then(|v| v.as_object_mut())
+            } else {
+                root.as_object_mut()
+            };
+            if let Some(oauth) = target {
+                let ak = if oauth.contains_key("access_token") && !oauth.contains_key("accessToken") {
+                    "access_token"
                 } else {
-                    root.as_object_mut()
+                    "accessToken"
                 };
-                if let Some(oauth) = target {
-                    let ak = if oauth.contains_key("access_token") && !oauth.contains_key("accessToken") {
-                        "access_token"
-                    } else {
-                        "accessToken"
-                    };
-                    let rk = if oauth.contains_key("refresh_token") && !oauth.contains_key("refreshToken") {
-                        "refresh_token"
-                    } else {
-                        "refreshToken"
-                    };
-                    let ek = if oauth.contains_key("expires_at") && !oauth.contains_key("expiresAt") {
-                        "expires_at"
-                    } else {
-                        "expiresAt"
-                    };
-                    let cur_acc = oauth.get(ak).and_then(|v| v.as_str()).unwrap_or("");
-                    let cur_ref = oauth.get(rk).and_then(|v| v.as_str()).unwrap_or("");
-                    if cur_acc == prev_acc_s && cur_ref == prev_ref_s {
-                        oauth.insert(ak.into(), Value::String(new_acc_s));
-                        if let Some(nr) = new_ref_s {
-                            oauth.insert(rk.into(), Value::String(nr));
-                        }
-                        if let Some(secs) = expires_in.filter(|&s| s > 0) {
-                            let exp_ms =
-                                (Utc::now() + chrono::Duration::seconds(secs)).timestamp_millis();
-                            oauth.insert(ek.into(), Value::Number(exp_ms.into()));
-                        }
-                        if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
-                            let _ = atomic_write_unlocked(&path_save, &bytes);
-                        }
+                let rk = if oauth.contains_key("refresh_token") && !oauth.contains_key("refreshToken") {
+                    "refresh_token"
+                } else {
+                    "refreshToken"
+                };
+                let ek = if oauth.contains_key("expires_at") && !oauth.contains_key("expiresAt") {
+                    "expires_at"
+                } else {
+                    "expiresAt"
+                };
+                let cur_acc = oauth.get(ak).and_then(|v| v.as_str()).unwrap_or("");
+                let cur_ref = oauth.get(rk).and_then(|v| v.as_str()).unwrap_or("");
+                if cur_acc == prev_acc_s && cur_ref == prev_ref_s {
+                    oauth.insert(ak.into(), Value::String(new_acc_s));
+                    if let Some(nr) = new_ref_s {
+                        oauth.insert(rk.into(), Value::String(nr));
+                    }
+                    if let Some(secs) = expires_in.filter(|&s| s > 0) {
+                        let exp_ms =
+                            (Utc::now() + chrono::Duration::seconds(secs)).timestamp_millis();
+                        oauth.insert(ek.into(), Value::Number(exp_ms.into()));
+                    }
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
+                        let _ = atomic_write_unlocked(&path_save, &bytes);
                     }
                 }
             }
@@ -510,7 +511,7 @@ pub(super) fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
                     let dur = w
                         .get("durationSeconds")
                         .and_then(|v| v.as_i64())
-                        .unwrap_or_else(|| match lbl.as_str() {
+                        .unwrap_or(match lbl.as_str() {
                             "5h" => 18_000,
                             "7d" | "1w" => 604_800,
                             _ => 0,
@@ -541,6 +542,13 @@ pub(super) fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
             })
         })
     });
+    let source = item
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cache")
+        .to_string();
     Some(QuotaCard {
         key,
         provider,
@@ -554,7 +562,7 @@ pub(super) fn parse_cached_card(item: &Value) -> Option<QuotaCard> {
             .get("identityHash")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
-        source: "cache".into(),
+        source,
         windows,
         balance_text: item.get("balanceText").and_then(|v| v.as_str()).map(|s| s.to_string()),
         credits_balance: item.get("creditsBalance").and_then(credit_amount)
@@ -722,29 +730,56 @@ pub(super) async fn fetch_single_imported_antigravity(
     let Some(exe) = find_agy_executable() else {
         return error_vault_card(acc, "agy_cli_unavailable", now);
     };
+    let allow_refresh = !paths.isolated_data_root && !oauth_refresh_disabled();
     let _async_guard = oauth_refresh_lock(&format!("vault-agy:{}", acc.account_id))
         .lock_owned()
         .await;
 
-    // Reload freshest stored token inside the per-account lock so concurrent refreshes never
-    // re-stage a stale pre-rotation refresh token.
+    // Acquire per-account cross-process FileLock before reloading stored credentials and hold it
+    // through `agy.exe` + rotated-token persistence so App & CLI never race on single-use grants.
+    let lock_hash = &sha256_hex(acc.account_id.as_bytes())[..16];
+    let lock_target = paths.data_dir.join(format!("vault-agy-oauth-{lock_hash}.lock"));
     let paths_reload = paths.clone();
     let aid_reload = acc.account_id.clone();
-    let live_acc = tokio::task::spawn_blocking(move || {
-        accounts::read_imported_provider_accounts(&paths_reload)
-            .ok()
-            .and_then(|mut m| m.remove(&aid_reload))
-    })
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| acc.clone());
+    let (_refresh_lock, live_acc) = if allow_refresh {
+        let Some((lock, reloaded)) = tokio::task::spawn_blocking(move || {
+            let Ok(lock) = FileLock::acquire(&lock_target, Duration::from_secs(5)) else {
+                return None;
+            };
+            let reloaded = accounts::read_imported_provider_accounts(&paths_reload)
+                .ok()
+                .and_then(|mut m| m.remove(&aid_reload));
+            Some((lock, reloaded))
+        })
+        .await
+        .ok()
+        .flatten()
+        else {
+            return error_vault_card(acc, "refresh_busy", now);
+        };
+        (Some(lock), reloaded.unwrap_or_else(|| acc.clone()))
+    } else {
+        let reloaded = tokio::task::spawn_blocking(move || {
+            accounts::read_imported_provider_accounts(&paths_reload)
+                .ok()
+                .and_then(|mut m| m.remove(&aid_reload))
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| acc.clone());
+        (None, reloaded)
+    };
 
     let tmp_dir = std::env::temp_dir()
         .join(format!("ztb-agy-quota-{}", uuid::Uuid::new_v4().simple()));
     let _guard = TempDirGuard(tmp_dir.clone());
     let tmp_stage = tmp_dir.clone();
-    let acc_stage = live_acc.clone();
+    let mut acc_stage = live_acc.clone();
+    if !allow_refresh {
+        // Prevent `agy.exe` from consuming or rotating a live refresh_token in isolated mode.
+        acc_stage.refresh_token.clear();
+    }
     let Ok(Ok(token_path)) =
         tokio::task::spawn_blocking(move || build_agy_isolated_token_files(&tmp_stage, &acc_stage))
             .await
@@ -770,16 +805,15 @@ pub(super) async fn fetch_single_imported_antigravity(
 
     let output = run_command_output_bounded(&mut cmd, Duration::from_secs(20)).await;
 
-    // Persist any access/refresh token rotated by `agy.exe` back into our own DPAPI vault,
-    // and immediately scrub the staged plaintext token file from `%TEMP%`.
+    // Persist any access/refresh token rotated by `agy.exe` back into our own DPAPI vault
+    // while still holding `_refresh_lock`, and immediately scrub the staged plaintext token file.
     let tok_after = token_path.clone();
     let paths_rot = paths.clone();
     let aid_rot = live_acc.account_id.clone();
     let prev_at = live_acc.access_token.clone();
     let prev_rt = live_acc.refresh_token.clone();
-    let allow_persist = !oauth_refresh_disabled();
     let _ = tokio::task::spawn_blocking(move || {
-        if allow_persist
+        if allow_refresh
             && let Ok(raw_after) = read_file_to_string_bounded(&tok_after, MAX_SMALL_JSON_BYTES)
             && let Ok(val_after) = serde_json::from_str::<Value>(&raw_after)
         {
@@ -820,7 +854,7 @@ pub(super) async fn fetch_single_imported_antigravity(
         let stderr_l = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
         let err_tag = if stderr_l.contains("sign in") || stderr_l.contains("not logged") {
             "auth_required"
-        } else if stderr_l.contains("eligibility") {
+        } else if stderr_l.contains("eligibility") || stderr_l.contains("ineligible") {
             "ineligible"
         } else {
             "unavailable"
@@ -1042,87 +1076,98 @@ pub(super) async fn fetch_single_imported_grok(
         let _async_guard = oauth_refresh_lock(&format!("vault-grok:{}", acc.account_id))
             .lock_owned()
             .await;
-        // Adopt already-rotated token from disk if a peer task/process refreshed first.
+        // Acquire cross-process per-account FileLock before checking for already-rotated tokens
+        // and hold it across token exchange + vault commit so App & CLI never double-consume grants.
+        let lock_hash = &sha256_hex(acc.account_id.as_bytes())[..16];
+        let lock_target = paths.data_dir.join(format!("vault-grok-oauth-{lock_hash}.lock"));
         let paths_chk = paths.clone();
         let aid_chk = acc.account_id.clone();
         let prev_at = acc.access_token.clone();
         let prev_rt = acc.refresh_token.clone();
-        let adopted = tokio::task::spawn_blocking(move || {
-            let disk = accounts::read_imported_provider_accounts(&paths_chk)
-                .ok()?
-                .remove(&aid_chk)?;
-            if !disk.access_token.is_empty()
-                && (disk.access_token != prev_at || disk.refresh_token != prev_rt)
-            {
-                Some(disk.access_token)
-            } else {
-                None
-            }
+        let pre_res = tokio::task::spawn_blocking(move || {
+            let Ok(lock) = FileLock::acquire(&lock_target, Duration::from_secs(5)) else {
+                return None;
+            };
+            let adopted = accounts::read_imported_provider_accounts(&paths_chk)
+                .ok()
+                .and_then(|mut m| m.remove(&aid_chk))
+                .and_then(|disk| {
+                    if !disk.access_token.is_empty()
+                        && (disk.access_token != prev_at || disk.refresh_token != prev_rt)
+                    {
+                        Some(disk.access_token)
+                    } else {
+                        None
+                    }
+                });
+            Some((lock, adopted))
         })
         .await
         .ok()
         .flatten();
-        if let Some(new_at) = adopted {
-            token = new_at;
-            resp_res = send_billing(&token).await;
-        } else {
-            let endpoint = acc
-                .token_endpoint
-                .as_deref()
-                .filter(|s| is_allowed_grok_token_endpoint(s))
-                .unwrap_or("https://auth.x.ai/oauth2/token");
-            let mut form: Vec<(&str, &str)> = vec![
-                ("grant_type", "refresh_token"),
-                ("refresh_token", acc.refresh_token.as_str()),
-            ];
-            if let Some(cid) = acc.client_id.as_deref().filter(|s| !s.is_empty()) {
-                form.push(("client_id", cid));
-            }
-            if let Ok(rr) = client
-                .post(endpoint)
-                .header("Accept", "application/json")
-                .form(&form)
-                .send()
-                .await
-                && rr.status().is_success()
-                && let Some(body) = read_json_bounded(rr, MAX_PROVIDER_JSON_BYTES).await
-                && let Some(new_at) = body
-                    .get("access_token")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                let new_rt = body
-                    .get("refresh_token")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                let new_exp = body
-                    .get("expires_in")
-                    .and_then(|v| v.as_i64())
-                    .filter(|&s| s > 0)
-                    .map(|s| now + chrono::Duration::seconds(s));
-                let paths_c = paths.clone();
-                let aid = acc.account_id.clone();
-                let prev_at = acc.access_token.clone();
-                let prev_rt = acc.refresh_token.clone();
-                let nat_s = new_at.to_string();
-                let nrt_s = new_rt.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    accounts::save_provider_token_rotation(
-                        &paths_c,
-                        &aid,
-                        &prev_at,
-                        &prev_rt,
-                        &nat_s,
-                        nrt_s.as_deref(),
-                        new_exp,
-                    );
-                })
-                .await;
-                token = new_at.to_string();
+        if let Some((_refresh_lock, adopted)) = pre_res {
+            if let Some(new_at) = adopted {
+                token = new_at;
                 resp_res = send_billing(&token).await;
+            } else {
+                let endpoint = acc
+                    .token_endpoint
+                    .as_deref()
+                    .filter(|s| is_allowed_grok_token_endpoint(s))
+                    .unwrap_or("https://auth.x.ai/oauth2/token");
+                let mut form: Vec<(&str, &str)> = vec![
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", acc.refresh_token.as_str()),
+                ];
+                if let Some(cid) = acc.client_id.as_deref().filter(|s| !s.is_empty()) {
+                    form.push(("client_id", cid));
+                }
+                if let Ok(rr) = client
+                    .post(endpoint)
+                    .header("Accept", "application/json")
+                    .form(&form)
+                    .send()
+                    .await
+                    && rr.status().is_success()
+                    && let Some(body) = read_json_bounded(rr, MAX_PROVIDER_JSON_BYTES).await
+                    && let Some(new_at) = body
+                        .get("access_token")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    let new_rt = body
+                        .get("refresh_token")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let new_exp = body
+                        .get("expires_in")
+                        .and_then(|v| v.as_i64())
+                        .filter(|&s| s > 0)
+                        .map(|s| now + chrono::Duration::seconds(s));
+                    let paths_c = paths.clone();
+                    let aid = acc.account_id.clone();
+                    let prev_at = acc.access_token.clone();
+                    let prev_rt = acc.refresh_token.clone();
+                    let nat_s = new_at.to_string();
+                    let nrt_s = new_rt.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        accounts::save_provider_token_rotation(
+                            &paths_c,
+                            &aid,
+                            &prev_at,
+                            &prev_rt,
+                            &nat_s,
+                            nrt_s.as_deref(),
+                            new_exp,
+                        );
+                    })
+                    .await;
+                    token = new_at.to_string();
+                    resp_res = send_billing(&token).await;
+                }
             }
         }
     }
@@ -1553,20 +1598,20 @@ pub(super) fn find_grok_executable(grok_dir: &Path) -> Option<PathBuf> {
 
 pub(super) fn read_grok_cached_plan(grok_dir: &Path) -> Option<String> {
     for name in ["settings_cache.json", "settings.json"] {
-        if let Ok(raw) = read_file_to_string_bounded(&grok_dir.join(name), MAX_SMALL_JSON_BYTES) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(p) = find_string_recursive(&v, &["plan", "planName", "tier", "subscriptionTier"]) {
-                    return Some(p);
-                }
-            }
+        if let Ok(raw) = read_file_to_string_bounded(&grok_dir.join(name), MAX_SMALL_JSON_BYTES)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(p) = find_string_recursive(&v, &["plan", "planName", "tier", "subscriptionTier"])
+        {
+            return Some(p);
         }
     }
     None
 }
 
 pub(super) fn read_grok_auth_token(auth_path: &Path) -> (Option<String>, Option<String>, Option<String>) {
-    if let Ok(raw) = read_file_to_string_bounded(auth_path, MAX_SMALL_JSON_BYTES) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+    if let Ok(raw) = read_file_to_string_bounded(auth_path, MAX_SMALL_JSON_BYTES)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+    {
             let tok = find_string_recursive(&val, &["key", "access_token", "accessToken", "token"]);
             let rt = find_string_recursive(&val, &["refresh_token", "refreshToken"]);
             let sel = find_string_recursive(&val, &["email", "account", "user"]).or_else(|| {
@@ -1602,7 +1647,6 @@ pub(super) fn read_grok_auth_token(auth_path: &Path) -> (Option<String>, Option<
             if tok.is_some() {
                 return (tok, rt, sel);
             }
-        }
     }
     let env_tok = std::env::var("GROK_OAUTH_TOKEN")
         .ok()
@@ -1676,37 +1720,37 @@ pub(super) async fn refresh_grok_token(
     let prev_tok_s = prev_tok.to_string();
     let new_tok_s = new_tok.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(raw) = read_file_to_string_bounded(&path_save, MAX_SMALL_JSON_BYTES) {
-            if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
-                fn patch_obj(v: &mut Value, prev: &str, next: &str, next_rt: Option<&str>) -> bool {
-                    if let Some(map) = v.as_object_mut() {
-                        for k in ["key", "access_token", "accessToken", "token"] {
-                            if map.get(k).and_then(|x| x.as_str()) == Some(prev) {
-                                map.insert(k.into(), Value::String(next.to_string()));
-                                if let Some(rt) = next_rt {
-                                    let rk = if map.contains_key("refreshToken") {
-                                        "refreshToken"
-                                    } else {
-                                        "refresh_token"
-                                    };
-                                    map.insert(rk.into(), Value::String(rt.to_string()));
-                                }
-                                return true;
+        if let Ok(raw) = read_file_to_string_bounded(&path_save, MAX_SMALL_JSON_BYTES)
+            && let Ok(mut root) = serde_json::from_str::<Value>(&raw)
+        {
+            fn patch_obj(v: &mut Value, prev: &str, next: &str, next_rt: Option<&str>) -> bool {
+                if let Some(map) = v.as_object_mut() {
+                    for k in ["key", "access_token", "accessToken", "token"] {
+                        if map.get(k).and_then(|x| x.as_str()) == Some(prev) {
+                            map.insert(k.into(), Value::String(next.to_string()));
+                            if let Some(rt) = next_rt {
+                                let rk = if map.contains_key("refreshToken") {
+                                    "refreshToken"
+                                } else {
+                                    "refresh_token"
+                                };
+                                map.insert(rk.into(), Value::String(rt.to_string()));
                             }
-                        }
-                        for val in map.values_mut() {
-                            if patch_obj(val, prev, next, next_rt) {
-                                return true;
-                            }
+                            return true;
                         }
                     }
-                    false
-                }
-                if patch_obj(&mut root, &prev_tok_s, &new_tok_s, new_rt.as_deref()) {
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
-                        let _ = atomic_write_unlocked(&path_save, &bytes);
+                    for val in map.values_mut() {
+                        if patch_obj(val, prev, next, next_rt) {
+                            return true;
+                        }
                     }
                 }
+                false
+            }
+            if patch_obj(&mut root, &prev_tok_s, &new_tok_s, new_rt.as_deref())
+                && let Ok(bytes) = serde_json::to_vec_pretty(&root)
+            {
+                let _ = atomic_write_unlocked(&path_save, &bytes);
             }
         }
     })
@@ -1796,34 +1840,32 @@ pub(super) fn read_copilot_oauth_token() -> Option<String> {
         user_home().join(".config").join("github-copilot").join("apps.json"),
     ];
     for p in candidates {
-        if let Ok(raw) = read_file_to_string_bounded(&p, MAX_SMALL_JSON_BYTES) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(tok) = find_string_recursive(&v, &["oauth_token", "token"]) {
-                    return Some(tok);
-                }
-            }
+        if let Ok(raw) = read_file_to_string_bounded(&p, MAX_SMALL_JSON_BYTES)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(tok) = find_string_recursive(&v, &["oauth_token", "token"])
+        {
+            return Some(tok);
         }
     }
     None
 }
 
 pub(super) fn read_provider_api_key(paths: &AppPaths, provider: &str, env_var: &str) -> Option<String> {
-    if let Ok(v) = std::env::var(env_var) {
-        if !v.trim().is_empty() {
-            return Some(v.trim().to_string());
-        }
+    if let Ok(v) = std::env::var(env_var)
+        && !v.trim().is_empty()
+    {
+        return Some(v.trim().to_string());
     }
     let acc_p = paths
         .data_dir
         .join("providers")
         .join(provider)
         .join("accounts.json");
-    if let Ok(raw) = read_file_to_string_bounded(&acc_p, MAX_SMALL_JSON_BYTES) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(k) = find_string_recursive(&v, &["apiKey", "api_key", "key", "token"]) {
-                return Some(k);
-            }
-        }
+    if let Ok(raw) = read_file_to_string_bounded(&acc_p, MAX_SMALL_JSON_BYTES)
+        && let Ok(v) = serde_json::from_str::<Value>(&raw)
+        && let Some(k) = find_string_recursive(&v, &["apiKey", "api_key", "key", "token"])
+    {
+        return Some(k);
     }
     if provider == "opencode" {
         let oc_p = user_home()
@@ -1831,12 +1873,11 @@ pub(super) fn read_provider_api_key(paths: &AppPaths, provider: &str, env_var: &
             .join("share")
             .join("opencode")
             .join("auth.json");
-        if let Ok(raw) = read_file_to_string_bounded(&oc_p, MAX_SMALL_JSON_BYTES) {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                if let Some(k) = find_string_recursive(&v, &["key", "apiKey", "access_token"]) {
-                    return Some(k);
-                }
-            }
+        if let Ok(raw) = read_file_to_string_bounded(&oc_p, MAX_SMALL_JSON_BYTES)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && let Some(k) = find_string_recursive(&v, &["key", "apiKey", "access_token"])
+        {
+            return Some(k);
         }
     }
     None
@@ -1901,10 +1942,10 @@ pub(super) fn resolve_deepseek_api_key(paths: &AppPaths) -> Option<String> {
             }
         }
     }
-    if let Ok(v) = std::env::var(&env_name) {
-        if !v.trim().is_empty() {
-            return Some(v.trim().to_string());
-        }
+    if let Ok(v) = std::env::var(&env_name)
+        && !v.trim().is_empty()
+    {
+        return Some(v.trim().to_string());
     }
     for fname in [".credentials.yaml", ".env"] {
         if let Ok(raw) = read_file_to_string_bounded(&dsh_home.join(fname), MAX_SMALL_JSON_BYTES) {
@@ -1945,10 +1986,10 @@ pub(super) fn find_string_recursive(val: &Value, keys: &[&str]) -> Option<String
     match val {
         Value::Object(map) => {
             for &k in keys {
-                if let Some(s) = map.get(k).and_then(|v| v.as_str()) {
-                    if !s.trim().is_empty() {
-                        return Some(s.trim().to_string());
-                    }
+                if let Some(s) = map.get(k).and_then(|v| v.as_str())
+                    && !s.trim().is_empty()
+                {
+                    return Some(s.trim().to_string());
                 }
             }
             for v in map.values() {
@@ -1965,26 +2006,39 @@ pub(super) fn find_string_recursive(val: &Value, keys: &[&str]) -> Option<String
 /// Enrich quota windows with recorded `previousReset` from `quota-cache.json` and structured pace forecasts,
 /// and sort Codex accounts Pro -> Plus -> Free -> remaining descending.
 pub(super) fn enrich_cards_with_history_and_pace(paths: &AppPaths, cards: &mut [QuotaCard], now: DateTime<Utc>) {
-    let reset_history: Map<String, Value> =
-        read_file_to_string_bounded(&paths.quota_cache_path(), MAX_STORE_FILE_BYTES)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
-            .unwrap_or_default();
+    let parsed_cache = read_file_to_string_bounded(&paths.quota_cache_path(), MAX_STORE_FILE_BYTES)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let codex_reset_history: Map<String, Value> = parsed_cache
+        .as_ref()
+        .and_then(|v| v.get("codexResetHistory").and_then(|h| h.as_object()).cloned())
+        .unwrap_or_default();
+    let provider_reset_history: Map<String, Value> = parsed_cache
+        .as_ref()
+        .and_then(|v| v.get("resetHistory").and_then(|h| h.as_object()).cloned())
+        .unwrap_or_default();
     let rate_hist = QuotaRateHistory::load(paths);
     let token_tracker = CodexQuotaTokenTracker::load(paths);
-    enrich_cards_with_map(cards, &reset_history, Some(&rate_hist), Some(&token_tracker), now);
+    enrich_cards_with_map(
+        cards,
+        &codex_reset_history,
+        Some(&provider_reset_history),
+        Some(&rate_hist),
+        Some(&token_tracker),
+        now,
+    );
 }
 
 pub(super) fn enrich_cards_with_map(
     cards: &mut [QuotaCard],
-    reset_history: &Map<String, Value>,
+    codex_reset_history: &Map<String, Value>,
+    provider_reset_history: Option<&Map<String, Value>>,
     rate_history: Option<&QuotaRateHistory>,
     token_tracker: Option<&CodexQuotaTokenTracker>,
     now: DateTime<Utc>,
 ) {
     for card in cards.iter_mut() {
-        let sel = card.selector.as_deref().unwrap_or(&card.key);
+        let sel = card.selector.as_deref().unwrap_or(&card.key).to_string();
         let cap_ref = card.captured_at.unwrap_or(now);
         for w in &mut card.windows {
             if w.duration_seconds <= 0 {
@@ -1993,34 +2047,55 @@ pub(super) fn enrich_cards_with_map(
             }
         }
         let siblings = card.windows.clone();
+        // Prepare a read-only card snapshot for AGY `QuotaRateHistory` backfill without borrow conflict.
+        let card_for_backfill = (card.provider == "antigravity"
+            && rate_history.is_some()
+            && card.windows.iter().any(|w| w.previous_reset.is_none()))
+        .then(|| card.clone());
+
         for w in &mut card.windows {
-            if card.provider == "codex" && w.previous_reset.is_none() {
+            if w.previous_reset.is_none() {
                 let ticks = window_duration_ticks(&w.label, w.duration_seconds);
-                let key = strategy::reset_history_key(sel, &w.label, ticks);
-                if reset_history
-                    .get(&key)
-                    .and_then(|v| v["plan"].as_str())
-                    .is_none_or(|plan| {
-                        crate::providers::quota_tokens::normalize_codex_plan(Some(plan))
-                            == crate::providers::quota_tokens::normalize_codex_plan(
-                                card.badge.as_deref(),
+                if card.provider == "codex" {
+                    w.previous_reset = lookup_codex_previous_reset_checked(
+                        codex_reset_history,
+                        &sel,
+                        &w.label,
+                        ticks,
+                        card.badge.as_deref(),
+                        card.captured_at,
+                    );
+                } else {
+                    w.previous_reset = provider_reset_history
+                        .and_then(|prh| {
+                            lookup_provider_previous_reset(
+                                prh,
+                                &card.provider,
+                                &sel,
+                                &w.label,
+                                ticks,
+                                card.captured_at,
                             )
-                    })
-                {
-                    w.previous_reset = lookup_previous_reset(reset_history, sel, &w.label, ticks)
-                        .filter(|pr| card.captured_at.is_none_or(|ts| pr.captured_at < ts));
+                        })
+                        .or_else(|| {
+                            card_for_backfill.as_ref().and_then(|snap_card| {
+                                rate_history.and_then(|rh| {
+                                    backfill_agy_previous_reset_from_rate_history(rh, snap_card, w)
+                                })
+                            })
+                        });
                 }
             }
-            if card.provider == "codex" {
-                if let Some(tracker) = token_tracker {
-                    w.token_estimate = tracker.estimate_for(
-                        &card.key,
-                        card.selector.as_deref(),
-                        &w.label,
-                        w.duration_seconds,
-                        w.resets_at,
-                    );
-                }
+            if card.provider == "codex"
+                && let Some(tracker) = token_tracker
+            {
+                w.token_estimate = tracker.estimate_for(
+                    &card.key,
+                    card.selector.as_deref(),
+                    &w.label,
+                    w.duration_seconds,
+                    w.resets_at,
+                );
             }
             let samples = rate_history
                 .map(|rh| rh.samples_for(&card.key, &w.label))
@@ -2076,7 +2151,7 @@ pub(super) fn infer_window_duration_secs(label: &str) -> i64 {
     }
 }
 
-fn infer_window_duration_for(
+pub(super) fn infer_window_duration_for(
     provider: &str,
     label: &str,
     resets_at: Option<DateTime<Utc>>,

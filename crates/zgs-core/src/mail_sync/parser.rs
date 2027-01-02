@@ -102,17 +102,9 @@ pub(crate) fn parse_google_billing_email(
     let combined = format!("{subject}\n{body_text}");
     let combined_lower = combined.to_ascii_lowercase();
 
-    // 1) Require Google billing origin or unmistakable Google One / Google AI billing context.
-    let from_lower = from.to_ascii_lowercase();
-    let trusted_sender = from_lower.contains("googleplay-noreply@google.com")
-        || from_lower.contains("payments-noreply@google.com")
-        || from_lower.contains("googleone-noreply@google.com")
-        || from_lower.contains("noreply-payments@google.com")
-        || from_lower.contains("@google.com")
-        || combined_lower.contains("googleplay-noreply@google.com")
-        || combined_lower.contains("payments-noreply@google.com")
-        || combined_lower.contains("googleone-noreply@google.com");
-    if !trusted_sender {
+    // 1) Require verified RFC-5322 `From:` mailbox domain at `google.com` (or subdomain).
+    // Never trust display names, suffix domains like `google.com.evil.tld`, or body-quoted strings.
+    if !is_trusted_google_sender(from) {
         return None;
     }
 
@@ -252,6 +244,127 @@ pub(crate) fn parse_google_billing_email(
         email_date,
         uid,
     })
+}
+
+fn strip_rfc5322_quoted_and_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut in_quote = false;
+    let mut comment_depth = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_quote {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_quote = false;
+            }
+            i += 1;
+            continue;
+        }
+        if comment_depth > 0 {
+            if ch == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if ch == '(' {
+                comment_depth += 1;
+            } else if ch == ')' {
+                comment_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_quote = true;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if ch == '(' {
+            comment_depth = 1;
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn valid_addr_spec(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let (local, domain) = t.split_once('@')?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return None;
+    }
+    if local
+        .bytes()
+        .any(|b| !b.is_ascii_graphic() || matches!(b, b'<' | b'>' | b',' | b'"' | b'(' | b')'))
+    {
+        return None;
+    }
+    if !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.starts_with('-')
+        || domain.ends_with('-')
+        || domain.contains("..")
+        || !domain.bytes().all(is_email_domain_byte)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}@{}",
+        local.to_ascii_lowercase(),
+        domain.to_ascii_lowercase()
+    ))
+}
+
+pub(crate) fn extract_from_addr_specs(from_header: &str) -> Vec<String> {
+    let cleaned = strip_rfc5322_quoted_and_comments(from_header);
+    let mut out = Vec::new();
+    for part in cleaned.split(',') {
+        let piece = part.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let candidate = if piece.contains('<') || piece.contains('>') {
+            let Some(lt) = piece.find('<') else {
+                return Vec::new();
+            };
+            let rest = &piece[lt + 1..];
+            let Some(gt) = rest.find('>') else {
+                return Vec::new();
+            };
+            if rest[gt + 1..].contains('<') || rest[gt + 1..].contains('>') {
+                return Vec::new();
+            }
+            // Strip optional RFC-5322 obsolete source-route `@route1,@route2:addr@domain`.
+            let inside = rest[..gt].trim();
+            inside.rsplit_once(':').map_or(inside, |(_, addr)| addr.trim())
+        } else {
+            piece
+        };
+        match valid_addr_spec(candidate) {
+            Some(addr) => out.push(addr),
+            None => return Vec::new(),
+        }
+    }
+    out
+}
+
+pub(crate) fn is_trusted_google_sender(from_header: &str) -> bool {
+    let addrs = extract_from_addr_specs(from_header);
+    !addrs.is_empty()
+        && addrs.iter().all(|addr| {
+            addr.rsplit_once('@')
+                .is_some_and(|(_, domain)| domain == "google.com" || domain.ends_with(".google.com"))
+        })
 }
 
 fn is_google_ai_subscription_email(text: &str, lower: &str) -> bool {
@@ -563,28 +676,29 @@ pub(crate) fn extract_all_dates(text: &str) -> Vec<NaiveDate> {
     let mut i = 0;
     while i < n {
         // 1) YYYY-MM-DD / YYYY/MM/DD / YYYY.MM.DD / YYYY年M月D日
-        if i + 6 <= n && chars[i].is_ascii_digit() {
-            if let Some((d, adv)) = parse_ymd_at(&chars, i) {
-                out.push(d);
-                i += adv;
-                continue;
-            }
+        if i + 6 <= n
+            && chars[i].is_ascii_digit()
+            && let Some((d, adv)) = parse_ymd_at(&chars, i)
+        {
+            out.push(d);
+            i += adv;
+            continue;
         }
         // 2) Month D, YYYY (e.g., Jan 22, 2027 / January 22, 2027)
-        if chars[i].is_ascii_alphabetic() {
-            if let Some((d, adv)) = parse_en_mdy_at(&chars, i) {
-                out.push(d);
-                i += adv;
-                continue;
-            }
+        if chars[i].is_ascii_alphabetic()
+            && let Some((d, adv)) = parse_en_mdy_at(&chars, i)
+        {
+            out.push(d);
+            i += adv;
+            continue;
         }
         // 3) D Month YYYY (e.g., 22 Jan 2027 / 22 January 2027)
-        if chars[i].is_ascii_digit() {
-            if let Some((d, adv)) = parse_en_dmy_at(&chars, i) {
-                out.push(d);
-                i += adv;
-                continue;
-            }
+        if chars[i].is_ascii_digit()
+            && let Some((d, adv)) = parse_en_dmy_at(&chars, i)
+        {
+            out.push(d);
+            i += adv;
+            continue;
         }
         i += 1;
     }
@@ -795,6 +909,8 @@ pub(crate) fn decode_rfc2047_words(input: &str) -> String {
             out.push_str(&rest[start..]);
             return out;
         };
+        let raw_charset = &after_start[..q1];
+        let charset = raw_charset.split('*').next().unwrap_or(raw_charset).trim();
         let encoding = &after_q1[..q2];
         let payload_rest = &after_q1[q2 + 1..];
         let Some(end) = payload_rest.find("?=") else {
@@ -807,9 +923,12 @@ pub(crate) fn decode_rfc2047_words(input: &str) -> String {
             base64::engine::general_purpose::STANDARD
                 .decode(compact.as_bytes())
                 .ok()
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .map(|b| decode_bytes_with_charset(&b, Some(charset)))
         } else if encoding.eq_ignore_ascii_case("Q") {
-            Some(String::from_utf8_lossy(&decode_quoted_printable(payload.as_bytes(), true)).into_owned())
+            Some(decode_bytes_with_charset(
+                &decode_quoted_printable(payload.as_bytes(), true),
+                Some(charset),
+            ))
         } else {
             None
         };
@@ -824,6 +943,115 @@ pub(crate) fn decode_rfc2047_words(input: &str) -> String {
     out
 }
 
+pub(crate) fn decode_bytes_with_charset(bytes: &[u8], charset: Option<&str>) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let norm = charset
+        .map(|c| c.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase())
+        .unwrap_or_default();
+    if norm.is_empty() || matches!(norm.as_str(), "utf-8" | "utf8" | "us-ascii" | "ascii") {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if matches!(norm.as_str(), "iso-8859-1" | "latin1" | "latin-1" | "iso_8859-1") {
+        return bytes.iter().map(|&b| b as char).collect();
+    }
+    if matches!(norm.as_str(), "utf-16" | "utf-16le" | "utf-16be") {
+        let (be, slice) = if bytes.starts_with(&[0xFE, 0xFF]) {
+            (true, &bytes[2..])
+        } else if bytes.starts_with(&[0xFF, 0xFE]) {
+            (false, &bytes[2..])
+        } else {
+            (norm == "utf-16be", bytes)
+        };
+        let units: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) })
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let code_page = match norm.as_str() {
+        "gbk" | "gb2312" | "gb_2312-80" | "cp936" | "ms936" | "csgb2312" => Some(936u32),
+        "gb18030" => Some(54936u32),
+        "big5" | "cp950" | "csbig5" => Some(950u32),
+        "shift_jis" | "shift-jis" | "sjis" | "cp932" | "windows-31j" | "x-sjis" => Some(932u32),
+        "euc-jp" | "x-euc-jp" => Some(51932u32),
+        "iso-2022-jp" | "csiso2022jp" => Some(50220u32),
+        "euc-kr" | "ks_c_5601-1987" | "cp949" | "korean" => Some(949u32),
+        "windows-1252" | "cp1252" | "x-cp1252" => Some(1252u32),
+        "iso-8859-15" | "latin9" => Some(28605u32),
+        _ => None,
+    };
+    if let Some(cp) = code_page
+        && let Some(decoded) = decode_windows_codepage(bytes, cp)
+    {
+        return decoded;
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn decode_windows_codepage(bytes: &[u8], code_page: u32) -> Option<String> {
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    let needed = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    let written = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+fn extract_mime_charset(content_type: &str) -> Option<String> {
+    let lower = content_type.to_ascii_lowercase();
+    let idx = lower.find("charset=")?;
+    let rest = content_type[idx + 8..].trim_start();
+    let val = if let Some(inner) = rest.strip_prefix('"') {
+        inner.split('"').next().unwrap_or("")
+    } else if let Some(inner) = rest.strip_prefix('\'') {
+        inner.split('\'').next().unwrap_or("")
+    } else {
+        rest.split(|c: char| c == ';' || c.is_whitespace())
+            .next()
+            .unwrap_or("")
+    };
+    let clean = val.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
 pub(crate) fn decode_mime_body(raw: &[u8], content_type: &str, transfer_encoding: &str) -> String {
     let ct_lower = content_type.to_ascii_lowercase();
     if ct_lower.contains("multipart/")
@@ -831,62 +1059,101 @@ pub(crate) fn decode_mime_body(raw: &[u8], content_type: &str, transfer_encoding
     {
         return decode_multipart(raw, &boundary, 0);
     }
+    let charset = extract_mime_charset(content_type);
     let decoded_bytes = decode_transfer(raw, transfer_encoding);
-    let text = String::from_utf8_lossy(&decoded_bytes);
+    let text = decode_bytes_with_charset(&decoded_bytes, charset.as_deref());
     if ct_lower.contains("text/html") || text.trim_start().starts_with('<') {
         strip_html_to_text(&text)
     } else {
-        text.into_owned()
+        text
     }
+}
+
+fn split_bytes_delim<'a>(haystack: &'a [u8], needle: &[u8]) -> Vec<&'a [u8]> {
+    if needle.is_empty() {
+        return vec![haystack];
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= haystack.len() {
+        if &haystack[i..i + needle.len()] == needle {
+            parts.push(&haystack[start..i]);
+            i += needle.len();
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    parts.push(&haystack[start..]);
+    parts
+}
+
+fn split_part_headers_and_body(part: &[u8]) -> (&[u8], &[u8]) {
+    if let Some(pos) = part.windows(4).position(|w| w == b"\r\n\r\n") {
+        return (&part[..pos], &part[pos + 4..]);
+    }
+    if let Some(pos) = part.windows(2).position(|w| w == b"\n\n") {
+        return (&part[..pos], &part[pos + 2..]);
+    }
+    (&[], part)
 }
 
 fn decode_multipart(raw: &[u8], boundary: &str, depth: u8) -> String {
     if depth >= 4 {
         return String::new();
     }
-    let text = String::from_utf8_lossy(raw);
     let delim = format!("--{boundary}");
     let mut plain_parts = Vec::new();
     let mut html_parts = Vec::new();
 
-    for chunk in text.split(&delim).skip(1) {
-        if chunk.starts_with("--") {
+    for chunk in split_bytes_delim(raw, delim.as_bytes()).into_iter().skip(1) {
+        if chunk.starts_with(b"--") {
             break;
         }
-        let trimmed = chunk.strip_prefix("\r\n").or_else(|| chunk.strip_prefix('\n')).unwrap_or(chunk);
-        let (hdr_str, body_str) = if let Some(idx) = trimmed.find("\r\n\r\n") {
-            (&trimmed[..idx], &trimmed[idx + 4..])
-        } else if let Some(idx) = trimmed.find("\n\n") {
-            (&trimmed[..idx], &trimmed[idx + 2..])
-        } else {
-            ("", trimmed)
-        };
-        let hdrs = ParsedHeaders::parse(hdr_str.as_bytes());
+        let trimmed = chunk
+            .strip_prefix(b"\r\n")
+            .or_else(|| chunk.strip_prefix(b"\n"))
+            .unwrap_or(chunk);
+        let (hdr_bytes, body_bytes) = split_part_headers_and_body(trimmed);
+        let hdrs = ParsedHeaders::parse(hdr_bytes);
         let ct = hdrs.first("content-type").unwrap_or("text/plain");
         let cte = hdrs.first("content-transfer-encoding").unwrap_or("");
+        let charset = extract_mime_charset(ct);
         let ct_low = ct.to_ascii_lowercase();
         if ct_low.contains("multipart/")
             && let Some(sub_boundary) = extract_mime_boundary(ct)
         {
-            let nested = decode_multipart(body_str.as_bytes(), &sub_boundary, depth + 1);
+            let nested = decode_multipart(body_bytes, &sub_boundary, depth + 1);
             if !nested.trim().is_empty() {
                 plain_parts.push(nested);
             }
         } else if ct_low.contains("text/plain") {
-            let bytes = decode_transfer(body_str.as_bytes(), cte);
-            plain_parts.push(String::from_utf8_lossy(&bytes).into_owned());
+            let bytes = decode_transfer(body_bytes, cte);
+            let decoded = decode_bytes_with_charset(&bytes, charset.as_deref());
+            if !decoded.trim().is_empty() {
+                plain_parts.push(decoded);
+            }
         } else if ct_low.contains("text/html") {
-            let bytes = decode_transfer(body_str.as_bytes(), cte);
-            html_parts.push(strip_html_to_text(&String::from_utf8_lossy(&bytes)));
+            let bytes = decode_transfer(body_bytes, cte);
+            let decoded = decode_bytes_with_charset(&bytes, charset.as_deref());
+            let stripped = strip_html_to_text(&decoded);
+            if !stripped.trim().is_empty() {
+                html_parts.push(stripped);
+            }
         }
     }
 
-    if !plain_parts.is_empty() {
+    // Keep `plain_parts` first so explicit plain-text lines retain priority, while preserving
+    // `html_parts` fallback whenever `plain_parts` is a stub lacking billing details/dates.
+    if !plain_parts.is_empty() && !html_parts.is_empty() {
+        format!("{}\n{}", plain_parts.join("\n"), html_parts.join("\n"))
+    } else if !plain_parts.is_empty() {
         plain_parts.join("\n")
     } else if !html_parts.is_empty() {
         html_parts.join("\n")
     } else {
-        strip_html_to_text(&text)
+        strip_html_to_text(&String::from_utf8_lossy(raw))
     }
 }
 

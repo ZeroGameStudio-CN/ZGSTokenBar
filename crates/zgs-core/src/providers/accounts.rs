@@ -729,6 +729,10 @@ pub fn manage_codex_accounts(
                 if let Some(card) = matched {
                     let active = card.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
                     let cap = parse_ts(card.get("capturedAt"));
+                    let card_badge = card
+                        .get("badge")
+                        .and_then(|v| v.as_str())
+                        .or(login.plan.as_deref());
                     let card_key = card
                         .get("key")
                         .and_then(|v| v.as_str())
@@ -749,7 +753,11 @@ pub fn manage_codex_accounts(
                                         &label,
                                     );
                                     let prev_reset = reset_history
-                                        .and_then(|h| super::strategy::lookup_previous_reset(h, &sel, &label, ticks))
+                                        .and_then(|h| {
+                                            super::strategy::lookup_codex_previous_reset_checked(
+                                                h, &sel, &label, ticks, card_badge, cap,
+                                            )
+                                        })
                                         .map(|pr| CodexResetReading {
                                             remaining_percent: pr.remaining_percent,
                                             captured_at: pr.captured_at,
@@ -1002,10 +1010,10 @@ pub fn list_cockpit_accounts(
             if !seen_plats.insert(canon_id) {
                 continue;
             }
-            if let Some(filter) = platform {
-                if canon_id != canon_cockpit_platform(filter) {
-                    continue;
-                }
+            if let Some(filter) = platform
+                && canon_id != canon_cockpit_platform(filter)
+            {
+                continue;
             }
             let avail = g
                 .accounts
@@ -1298,12 +1306,21 @@ pub fn save_provider_account_selection(
             if prev.imported_at.is_some() {
                 merged.imported_at = prev.imported_at;
             }
-            // Do not let an older Cockpit snapshot regress freshly rotated tokens already in the vault.
+            // Do not let an older Cockpit snapshot regress freshly rotated tokens already in the vault
+            // (including opaque Google `ya29.*` AGY tokens where Cockpit omits `expires_at`).
             let prev_tokens_fresher = acc.import_source == "cockpit"
+                && !prev.access_token.is_empty()
                 && (prev
                     .expires_at
                     .zip(acc.expires_at)
                     .is_some_and(|(p_exp, a_exp)| p_exp > a_exp)
+                    || (acc.expires_at.is_none()
+                        && prev.expires_at.is_some_and(|p_exp| p_exp > Utc::now()))
+                    || (acc.expires_at.is_none()
+                        && prev.expires_at.is_some()
+                        && !prev.refresh_token.is_empty()
+                        && (acc.refresh_token.is_empty()
+                            || acc.refresh_token == prev.refresh_token))
                     || super::is_token_fresher(&prev.access_token, &acc.access_token));
             if prev_tokens_fresher {
                 merged.access_token = prev.access_token.clone();

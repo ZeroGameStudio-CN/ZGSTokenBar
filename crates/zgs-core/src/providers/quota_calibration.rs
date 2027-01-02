@@ -711,28 +711,28 @@ fn disambiguate_card_matches(
     if best_diff <= TIGHT_RESET_TOLERANCE_SECS && second_diff > DISAMBIGUATION_GAP_SECS {
         return MatchResolution::Unique(best_mi);
     }
-    if allow_home_owner_tiebreak && !homes.is_empty() {
-        if let Some(owner_sel) = home_owner.get(homes[0]).map(String::as_str)
-            && homes
-                .iter()
-                .all(|h| home_owner.get(*h).map(String::as_str) == Some(owner_sel))
-            && let Some(&(owner_mi, owner_diff)) = ranked
-                .iter()
-                .find(|&&(mi, _)| card_metas[mi].canonical_id == owner_sel)
-            && owner_diff <= TIGHT_RESET_TOLERANCE_SECS
-        {
-            let others_separated = ranked.iter().all(|&(other_mi, other_diff)| {
-                if other_mi == owner_mi || other_diff > TIGHT_RESET_TOLERANCE_SECS {
-                    return true;
-                }
-                let other_sel = card_metas[other_mi].canonical_id.as_str();
-                home_owner
-                    .iter()
-                    .any(|(hh, sel)| sel == other_sel && !homes.contains(&hh.as_str()))
-            });
-            if others_separated {
-                return MatchResolution::Unique(owner_mi);
+    if allow_home_owner_tiebreak
+        && !homes.is_empty()
+        && let Some(owner_sel) = home_owner.get(homes[0]).map(String::as_str)
+        && homes
+            .iter()
+            .all(|h| home_owner.get(*h).map(String::as_str) == Some(owner_sel))
+        && let Some(&(owner_mi, owner_diff)) = ranked
+            .iter()
+            .find(|&&(mi, _)| card_metas[mi].canonical_id == owner_sel)
+        && owner_diff <= TIGHT_RESET_TOLERANCE_SECS
+    {
+        let others_separated = ranked.iter().all(|&(other_mi, other_diff)| {
+            if other_mi == owner_mi || other_diff > TIGHT_RESET_TOLERANCE_SECS {
+                return true;
             }
+            let other_sel = card_metas[other_mi].canonical_id.as_str();
+            home_owner
+                .iter()
+                .any(|(hh, sel)| sel == other_sel && !homes.contains(&hh.as_str()))
+        });
+        if others_separated {
+            return MatchResolution::Unique(owner_mi);
         }
     }
     MatchResolution::Ambiguous(matches.iter().map(|&(mi, _)| mi).collect())
@@ -1036,18 +1036,18 @@ pub fn collect_calibration_snapshot(paths: &AppPaths, now: DateTime<Utc>) -> Cal
         };
         let ft = collect_file_telemetry(&st.doc, &today_local);
         drop(guard);
-        if let Some((snap_gen, doc_to_write)) = flush_job {
-            if save_calibration_cache(&cache_path, &doc_to_write) {
-                let mut guard2 = prod_calibration_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(st2) = guard2.as_mut().filter(|s| s.cache_path_key == path_key) {
-                    if snap_gen >= st2.saved_generation {
-                        st2.saved_generation = snap_gen;
-                        st2.force_flush = false;
-                        st2.last_saved_at = Some(Instant::now());
-                    }
-                }
+        if let Some((snap_gen, doc_to_write)) = flush_job
+            && save_calibration_cache(&cache_path, &doc_to_write)
+        {
+            let mut guard2 = prod_calibration_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(st2) = guard2.as_mut().filter(|s| s.cache_path_key == path_key)
+                && snap_gen >= st2.saved_generation
+            {
+                st2.saved_generation = snap_gen;
+                st2.force_flush = false;
+                st2.last_saved_at = Some(Instant::now());
             }
         }
         ft
@@ -1561,10 +1561,10 @@ pub fn apply_calibration_snapshot(
     for (hh, seen) in &home_seen_selectors {
         if seen.len() >= 2 {
             mixed_homes.insert(hh.clone());
-        } else if let (Some(owner), Some(only)) = (home_owner.get(hh), seen.iter().next()) {
-            if owner != only {
-                mixed_homes.insert(hh.clone());
-            }
+        } else if let (Some(owner), Some(only)) = (home_owner.get(hh), seen.iter().next())
+            && owner != only
+        {
+            mixed_homes.insert(hh.clone());
         }
     }
     for (hh, plans) in &home_seen_plans {
@@ -1749,27 +1749,25 @@ pub fn apply_calibration_snapshot(
         if is_current
             && eval.closed_span_percent as usize >= MULTI_DEVICE_CHECK_MIN_BUCKETS
             && eval.closed_tokens > 0
-        {
-            if let Some(profile_rate) =
+            && let Some(profile_rate) =
                 tracker.profile_rate_for(&cm.canonical_id, &label, ticks, resets_dt)
-            {
-                let local_rate = eval.closed_tokens as f64 / (eval.closed_span_percent as f64);
-                let ratio = (local_rate / profile_rate).clamp(0.0, 1.0);
-                if ratio < MULTI_DEVICE_COVERAGE_THRESHOLD {
-                    multi_device_partial = true;
-                    local_coverage_percent = Some((ratio * 100.0).round().clamp(1.0, 99.0) as i32);
-                    if tracker.mark_multi_device_cycle(
-                        &cm.canonical_id,
-                        &label,
-                        ticks,
-                        plan_ref,
-                        resets_dt,
-                    ) {
-                        tracker_changed = true;
-                    }
-                } else if multi_device_partial {
-                    local_coverage_percent = Some((ratio * 100.0).round().clamp(1.0, 99.0) as i32);
+        {
+            let local_rate = eval.closed_tokens as f64 / (eval.closed_span_percent as f64);
+            let ratio = (local_rate / profile_rate).clamp(0.0, 1.0);
+            if ratio < MULTI_DEVICE_COVERAGE_THRESHOLD {
+                multi_device_partial = true;
+                local_coverage_percent = Some((ratio * 100.0).round().clamp(1.0, 99.0) as i32);
+                if tracker.mark_multi_device_cycle(
+                    &cm.canonical_id,
+                    &label,
+                    ticks,
+                    plan_ref,
+                    resets_dt,
+                ) {
+                    tracker_changed = true;
                 }
+            } else if multi_device_partial {
+                local_coverage_percent = Some((ratio * 100.0).round().clamp(1.0, 99.0) as i32);
             }
         }
         if multi_device_partial && local_coverage_percent.is_none() {
@@ -1795,8 +1793,10 @@ pub fn apply_calibration_snapshot(
             })
             .collect();
 
-        if eval.archivable && cycle_fully_in_window && !multi_device_partial {
-            if tracker.record_calibrated_cycle_with_models(
+        if eval.archivable
+            && cycle_fully_in_window
+            && !multi_device_partial
+            && tracker.record_calibrated_cycle_with_models(
                 &cm.canonical_id,
                 &label,
                 ticks,
@@ -1807,9 +1807,9 @@ pub fn apply_calibration_snapshot(
                 eval.current_capacity_usd,
                 archived_models,
                 now,
-            ) {
-                tracker_changed = true;
-            }
+            )
+        {
+            tracker_changed = true;
         }
         if is_current {
             let current_models: Vec<ModelCapacitySample> = eval
@@ -2053,20 +2053,20 @@ fn resolve_daily_anchor(
     }
 
     // Priority 3: non-mixed single-owner home fallback.
-    if !mixed_homes.contains(entry_home_hash) {
-        if let Some(owner_sel) = home_owner.get(entry_home_hash) {
-            let plan = anchor.and_then(|a| a.plan.as_deref());
-            let matches: Vec<usize> = card_metas
-                .iter()
-                .enumerate()
-                .filter(|(_, cm)| {
-                    cm.canonical_id == *owner_sel && plans_compatible(cm.plan.as_deref(), plan)
-                })
-                .map(|(mi, _)| mi)
-                .collect();
-            if matches.len() == 1 {
-                return DailyResolve::Card(matches[0]);
-            }
+    if !mixed_homes.contains(entry_home_hash)
+        && let Some(owner_sel) = home_owner.get(entry_home_hash)
+    {
+        let plan = anchor.and_then(|a| a.plan.as_deref());
+        let matches: Vec<usize> = card_metas
+            .iter()
+            .enumerate()
+            .filter(|(_, cm)| {
+                cm.canonical_id == *owner_sel && plans_compatible(cm.plan.as_deref(), plan)
+            })
+            .map(|(mi, _)| mi)
+            .collect();
+        if matches.len() == 1 {
+            return DailyResolve::Card(matches[0]);
         }
     }
     DailyResolve::Unresolved
@@ -2245,12 +2245,12 @@ fn scan_codex_calibration_file(
     });
 
     let mut start = 0i64;
-    if let Some(p) = prior {
-        if file.seek(SeekFrom::Start((p.length - 1) as u64)).is_ok() {
-            let mut last = [0u8];
-            if file.read_exact(&mut last).is_ok() && last[0] == b'\n' {
-                start = p.length;
-            }
+    if let Some(p) = prior
+        && file.seek(SeekFrom::Start((p.length - 1) as u64)).is_ok()
+    {
+        let mut last = [0u8];
+        if file.read_exact(&mut last).is_ok() && last[0] == b'\n' {
+            start = p.length;
         }
     }
     let prior = prior.filter(|_| start != 0);
@@ -2276,12 +2276,12 @@ fn scan_codex_calibration_file(
             for home in homes {
                 for folder in ["sessions", "archived_sessions"] {
                     collect_recent_jsonl(&home.join(folder), ext_cut, None, 4, &mut |p, _, len| {
-                        if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
-                            if let Some(sid) = session_id_from_filename(&name) {
-                                let sid_l = sid.to_ascii_lowercase();
-                                if map.get(&sid_l).is_none_or(|(_, pl)| len > *pl) {
-                                    map.insert(sid_l, (p, len));
-                                }
+                        if let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string())
+                            && let Some(sid) = session_id_from_filename(&name)
+                        {
+                            let sid_l = sid.to_ascii_lowercase();
+                            if map.get(&sid_l).is_none_or(|(_, pl)| len > *pl) {
+                                map.insert(sid_l, (p, len));
                             }
                         }
                     });
@@ -2297,7 +2297,7 @@ fn scan_codex_calibration_file(
     let mut fork_replay_cleared = prior.map_or(!is_fork, |p| p.fork_replay_cleared);
     let mut inter_agent_cleared = prior.map_or(!is_fork, |p| p.inter_agent_cleared);
     let mut has_data = prior.map_or(parent_inherited.is_some(), |p| p.has_data);
-    let mut saw_token_event = prior.map_or(false, |p| p.saw_token_event);
+    let mut saw_token_event = prior.is_some_and(|p| p.saw_token_event);
     let mut last_total = prior.map_or(parent_inherited.map(|x| x.0).unwrap_or(0), |p| p.last_total);
     let mut last_input = prior.map_or(parent_inherited.map(|x| x.1).unwrap_or(0), |p| p.last_input);
     let mut last_cached = prior.map_or(parent_inherited.map(|x| x.2).unwrap_or(0), |p| p.last_cached);
@@ -2325,7 +2325,7 @@ fn scan_codex_calibration_file(
         let mut total_read = 0usize;
         loop {
             let chunk = match reader.fill_buf() {
-                Ok(b) if b.is_empty() => break,
+                Ok([]) => break,
                 Ok(b) => b,
                 Err(_) => {
                     total_read = 0;
@@ -2523,10 +2523,10 @@ fn scan_codex_calibration_file(
                 let plan = normalize_plan(rl.get("plan_type").and_then(|x| x.as_str()));
                 let mut parsed_wins: Vec<(i64, i64, u8)> = Vec::with_capacity(2);
                 for key in ["primary", "secondary"] {
-                    if let Some(w) = parse_rl_window(rl.get(key)) {
-                        if !parsed_wins.iter().any(|x| x.0 == w.0) {
-                            parsed_wins.push(w);
-                        }
+                    if let Some(w) = parse_rl_window(rl.get(key))
+                        && !parsed_wins.iter().any(|x| x.0 == w.0)
+                    {
+                        parsed_wins.push(w);
                     }
                 }
                 let mut canonical_wins: Vec<(i64, i64)> = Vec::with_capacity(parsed_wins.len());
@@ -2650,12 +2650,13 @@ fn scan_codex_calibration_file(
             }
         }
 
-        if in_window && delta_all > 0 {
-            if let Some(ts) = event_ts {
-                let day = ts.with_timezone(&Local).format("%Y-%m-%d").to_string();
-                let anc = event_anchor.or_else(|| last_main_anchor.clone());
-                add_daily_row(&mut daily_rows, day, anc, delta_all);
-            }
+        if in_window
+            && delta_all > 0
+            && let Some(ts) = event_ts
+        {
+            let day = ts.with_timezone(&Local).format("%Y-%m-%d").to_string();
+            let anc = event_anchor.or_else(|| last_main_anchor.clone());
+            add_daily_row(&mut daily_rows, day, anc, delta_all);
         }
     }
 
@@ -3203,7 +3204,7 @@ mod tests {
         fs::write(home_a.join("sessions").join("rollout-a.jsonl"), a_lines.join("\n") + "\n").unwrap();
 
         // Home B rollout (MIXED HOME: ran acct-a's prev reset 200M + acct-a's cur reset 30M + acct-b's cur reset 300M today!)
-        let b_lines = vec![
+        let b_lines = [
             serde_json::json!({
                 "timestamp": today_noon.to_rfc3339(),
                 "type": "turn_context",

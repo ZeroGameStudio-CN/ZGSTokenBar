@@ -13,15 +13,15 @@ pub use self::codex::refresh_codex_local_telemetry;
 #[cfg(test)]
 pub(crate) use self::http::host_matches_no_proxy;
 pub(crate) use self::http::{
-    MAX_SMALL_JSON_BYTES, MAX_STORE_FILE_BYTES, build_http_client_with_timeout,
-    read_bytes_bounded, read_file_bytes_bounded, read_file_to_string_bounded,
-    resolve_system_http_proxy_for_host,
+    MAX_SMALL_JSON_BYTES, MAX_STORE_FILE_BYTES, build_direct_http_client_with_timeout,
+    build_http_client_with_timeout, read_bytes_bounded, read_file_bytes_bounded,
+    read_file_to_string_bounded, resolve_system_http_proxy_for_host,
 };
 pub use quota_tokens::QuotaTokenEstimate;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -446,7 +446,8 @@ impl QuotaEngine {
     pub fn load_cached(&self) -> QuotaSnapshot {
         let now = Utc::now();
         let creds = collect_codex_credentials(&self.paths);
-        let (mut cards, reset_history) = load_cached_cards_with_creds(&self.paths, &creds, now);
+        let (mut cards, codex_reset_history, provider_reset_history) =
+            load_cached_cards_with_creds(&self.paths, &creds, now);
         let vault_accounts: Vec<accounts::ImportedProviderAccount> =
             accounts::read_imported_provider_accounts(&self.paths)
                 .map(|m| m.into_values().collect())
@@ -459,7 +460,8 @@ impl QuotaEngine {
         let token_tracker = CodexQuotaTokenTracker::load(&self.paths);
         enrich_cards_with_map(
             &mut cards,
-            &reset_history,
+            &codex_reset_history,
+            Some(&provider_reset_history),
             Some(&rate_hist),
             Some(&token_tracker),
             now,
@@ -507,7 +509,7 @@ impl QuotaEngine {
                     .unwrap_or_default();
             let vault_provs: HashSet<String> =
                 vault_accounts.iter().map(|a| a.provider.clone()).collect();
-            let (mut cached_cards, _) = load_cached_cards_with_creds(&paths_pre, &creds, now);
+            let (mut cached_cards, _, _) = load_cached_cards_with_creds(&paths_pre, &creds, now);
             reconcile_cached_cards_with_vault(&mut cached_cards, &vault_accounts, now);
             merge_or_strip_cockpit_cards(&paths_pre, &mut cached_cards, &vault_provs, now);
             let prev = cached_cards
@@ -649,11 +651,7 @@ impl QuotaEngine {
         cards.extend(grok_cards);
         cards.extend(copilot_cards);
         cards.extend(cursor_cards);
-        for opt in [opencode_card, xai_card, openrouter_card] {
-            if let Some(c) = opt {
-                cards.push(c);
-            }
-        }
+        cards.extend([opencode_card, xai_card, openrouter_card].into_iter().flatten());
         let deepseek_bal = deepseek_card.as_ref().and_then(|c| c.balance_text.clone());
         if let Some(dc) = deepseek_card {
             cards.push(dc);
@@ -676,33 +674,34 @@ impl QuotaEngine {
                     card.account_today_source = prev.account_today_source.clone();
                 }
             }
-            if let Some(err) = card.error.as_deref() {
-                if card.windows.is_empty() && !is_auth_error_text(err) {
-                    if let Some(prev) = prev_cards.get(&card.key) {
-                        if !prev.windows.is_empty() {
-                            card.windows = prev.windows.clone();
-                            card.captured_at = prev.captured_at;
-                            if card.selector == prev.selector && card.identity_hash == prev.identity_hash {
-                                if prev.badge.is_some() {
-                                    card.badge = prev.badge.clone();
-                                }
-                                card.subscription_active_until = card.subscription_active_until.or(prev.subscription_active_until);
-                                card.credits_balance = card.credits_balance.or(prev.credits_balance);
-                                if card.benefits.is_empty() {card.benefits.clone_from(&prev.benefits);}
-                                if card.account_today_tokens.is_none() && is_fresh_local_today(prev) {
-                                    card.account_today_tokens = prev.account_today_tokens;
-                                    card.account_today_date = prev.account_today_date.clone();
-                                    card.account_today_source = prev.account_today_source.clone();
-                                }
-                                if card.account_lifetime_tokens.is_none() {
-                                    card.account_lifetime_tokens = prev.account_lifetime_tokens;
-                                }
-                            }
-                            if card.reset_cards.is_none() {
-                                card.reset_cards = prev.reset_cards.clone();
-                            }
-                        }
+            if let Some(err) = card.error.as_deref()
+                && card.windows.is_empty()
+                && !is_auth_error_text(err)
+                && let Some(prev) = prev_cards.get(&card.key)
+                && !prev.windows.is_empty()
+            {
+                card.windows = prev.windows.clone();
+                card.captured_at = prev.captured_at;
+                if card.selector == prev.selector && card.identity_hash == prev.identity_hash {
+                    if prev.badge.is_some() {
+                        card.badge = prev.badge.clone();
                     }
+                    card.subscription_active_until = card.subscription_active_until.or(prev.subscription_active_until);
+                    card.credits_balance = card.credits_balance.or(prev.credits_balance);
+                    if card.benefits.is_empty() {
+                        card.benefits.clone_from(&prev.benefits);
+                    }
+                    if card.account_today_tokens.is_none() && is_fresh_local_today(prev) {
+                        card.account_today_tokens = prev.account_today_tokens;
+                        card.account_today_date = prev.account_today_date.clone();
+                        card.account_today_source = prev.account_today_source.clone();
+                    }
+                    if card.account_lifetime_tokens.is_none() {
+                        card.account_lifetime_tokens = prev.account_lifetime_tokens;
+                    }
+                }
+                if card.reset_cards.is_none() {
+                    card.reset_cards = prev.reset_cards.clone();
                 }
             }
         }
@@ -826,10 +825,10 @@ impl QuotaEngine {
             else {
                 continue;
             };
-            if let Some(h) = card.identity_hash.as_deref() {
-                if !seen_hashes.insert(h.to_string()) {
-                    continue;
-                }
+            if let Some(h) = card.identity_hash.as_deref()
+                && !seen_hashes.insert(h.to_string())
+            {
+                continue;
             }
             let mut c = card;
             if idx > 0 && c.label == "Claude" {
@@ -843,7 +842,7 @@ impl QuotaEngine {
     async fn fetch_single_claude_account(
         &self,
         card_key: &str,
-        cred_path: &PathBuf,
+        cred_path: &Path,
         is_primary: bool,
         fallback_email: Option<&str>,
         settings: &AppSettings,
@@ -914,14 +913,13 @@ impl QuotaEngine {
             && expires_at.is_some_and(|exp| exp <= now + chrono::Duration::seconds(60))
         {
             tried_refresh = true;
-            if let Some(rt) = refresh_tok.as_deref() {
-                if let Some((new_acc, new_rt)) =
+            if let Some(rt) = refresh_tok.as_deref()
+                && let Some((new_acc, new_rt)) =
                     refresh_claude_oauth(&self.client, cred_path, &token, rt).await
-                {
-                    token = new_acc;
-                    if new_rt.is_some() {
-                        refresh_tok = new_rt;
-                    }
+            {
+                token = new_acc;
+                if new_rt.is_some() {
+                    refresh_tok = new_rt;
                 }
             }
         }
@@ -936,17 +934,24 @@ impl QuotaEngine {
                 .send()
         };
 
-        let mut resp = send_usage(&token).await.ok()?;
-        if resp.status().as_u16() == 401 && refresh_allowed && !tried_refresh {
-            if let Some(rt) = refresh_tok.as_deref() {
-                if let Some((new_acc, _)) =
-                    refresh_claude_oauth(&self.client, cred_path, &token, rt).await
-                {
-                    token = new_acc;
-                    if let Ok(r2) = send_usage(&token).await {
-                        resp = r2;
-                    }
-                }
+        let mut resp = match send_usage(&token).await {
+            Ok(r) => r,
+            Err(e) => {
+                let mut c = make_claude_card(plan, email, id_hash);
+                c.error = Some(sanitize_network_error(&e));
+                return Some(c);
+            }
+        };
+        if resp.status().as_u16() == 401
+            && refresh_allowed
+            && !tried_refresh
+            && let Some(rt) = refresh_tok.as_deref()
+            && let Some((new_acc, _)) =
+                refresh_claude_oauth(&self.client, cred_path, &token, rt).await
+        {
+            token = new_acc;
+            if let Ok(r2) = send_usage(&token).await {
+                resp = r2;
             }
         }
         if resp.status().as_u16() == 429 {
@@ -970,7 +975,11 @@ impl QuotaEngine {
             c.error = Some(format!("HTTP {}", resp.status().as_u16()));
             return Some(c);
         }
-        let body: Value = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await?;
+        let Some(body) = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await else {
+            let mut c = make_claude_card(plan, email, id_hash);
+            c.error = Some("decode error".into());
+            return Some(c);
+        };
         let mut windows = Vec::new();
         let push_win = |wins: &mut Vec<QuotaWindow>, node: Option<&Value>, label: &str, dur: i64| {
             if let Some(obj) = node.filter(|v| v.is_object()) {
@@ -1136,33 +1145,29 @@ impl QuotaEngine {
                     .send()
             };
             let mut resp_res = send_billing(tok).await;
-            if let Ok(r) = &resp_res {
-                if r.status().as_u16() == 401 && refresh_allowed {
-                    if let Some(rt) = refresh_tok.as_deref() {
-                        if let Some(new_tok) =
-                            refresh_grok_token(&self.client, &auth_path, tok, rt).await
-                        {
-                            token = Some(new_tok);
-                            if let Some(nt) = token.as_deref() {
-                                resp_res = send_billing(nt).await;
-                            }
-                        }
-                    }
+            if let Ok(r) = &resp_res
+                && r.status().as_u16() == 401
+                && refresh_allowed
+                && let Some(rt) = refresh_tok.as_deref()
+                && let Some(new_tok) =
+                    refresh_grok_token(&self.client, &auth_path, tok, rt).await
+            {
+                token = Some(new_tok);
+                if let Some(nt) = token.as_deref() {
+                    resp_res = send_billing(nt).await;
                 }
             }
-            if let Ok(resp) = resp_res {
-                if resp.status().is_success() {
-                    if let Some(body) = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await {
-                        if let Some(card) = parse_grok_billing_card(
-                            &body,
-                            local_selector.clone(),
-                            plan_badge.clone(),
-                            now,
-                        ) {
-                            return Some(card);
-                        }
-                    }
-                }
+            if let Ok(resp) = resp_res
+                && resp.status().is_success()
+                && let Some(body) = read_json_bounded(resp, MAX_PROVIDER_JSON_BYTES).await
+                && let Some(card) = parse_grok_billing_card(
+                    &body,
+                    local_selector.clone(),
+                    plan_badge.clone(),
+                    now,
+                )
+            {
+                return Some(card);
             }
         }
 

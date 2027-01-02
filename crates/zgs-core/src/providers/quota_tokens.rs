@@ -137,10 +137,10 @@ impl QuotaTokenEstimate {
     /// observation over calibrated historical median. Legacy `average_capacity_tokens` is never
     /// promoted as primary, and `multi_device_partial` current readings never override a clean median.
     pub fn effective_capacity(&self) -> Option<(i64, bool)> {
-        if !self.multi_device_partial {
-            if let Some(cur) = self.current_capacity_tokens.filter(|&v| v > 0) {
-                return Some((cur, true));
-            }
+        if !self.multi_device_partial
+            && let Some(cur) = self.current_capacity_tokens.filter(|&v| v > 0)
+        {
+            return Some((cur, true));
         }
         self.median_capacity_tokens
             .filter(|&v| v > 0)
@@ -151,13 +151,12 @@ impl QuotaTokenEstimate {
     /// inside closed buckets (never multiplied by platform-wide USD/token averages, and never promoting
     /// `multi_device_partial` current readings over a clean median).
     pub fn effective_usd(&self) -> Option<(f64, bool)> {
-        if !self.multi_device_partial {
-            if let Some(cur) = self
+        if !self.multi_device_partial
+            && let Some(cur) = self
                 .current_capacity_usd
                 .filter(|v| v.is_finite() && *v > 0.0)
-            {
-                return Some((cur, true));
-            }
+        {
+            return Some((cur, true));
         }
         self.median_capacity_usd
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -879,10 +878,10 @@ impl SeriesState {
                 // Upgrade v1 -> v2: keep known resets, discard boundary-truncated v1 samples so v2
                 // cleanly re-bootstraps complete cycles inside the 21-day window.
                 let mut known = std::mem::take(&mut c.known_resets);
-                if let Some(cur) = &c.current {
-                    if !known.iter().any(|&r| same_cycle(r, cur.resets_at)) {
-                        known.push(cur.resets_at);
-                    }
+                if let Some(cur) = &c.current
+                    && !known.iter().any(|&r| same_cycle(r, cur.resets_at))
+                {
+                    known.push(cur.resets_at);
                 }
                 known.sort();
                 Some(CodexCalibrationHistory {
@@ -1879,18 +1878,18 @@ impl CodexQuotaTokenTracker {
             .calibration
             .get_or_insert_with(|| CodexCalibrationHistory::new(plan));
         let mut changed = cal.sync_plan(plan);
-        if let Some(prev) = cal.current.as_ref() {
-            if same_cycle(prev.resets_at, snapshot.resets_at) {
-                // Never clear multi-device flagging on the same cycle, and never let an older
-                // lock-free scan regress a newer snapshot unless promoting false -> true multi-device.
-                if prev.multi_device_partial && !snapshot.multi_device_partial {
-                    return changed;
-                }
-                if snapshot.updated_at < prev.updated_at
-                    && !(!prev.multi_device_partial && snapshot.multi_device_partial)
-                {
-                    return changed;
-                }
+        if let Some(prev) = cal.current.as_ref()
+            && same_cycle(prev.resets_at, snapshot.resets_at)
+        {
+            // Never clear multi-device flagging on the same cycle, and never let an older
+            // lock-free scan regress a newer snapshot unless promoting false -> true multi-device.
+            if prev.multi_device_partial && !snapshot.multi_device_partial {
+                return changed;
+            }
+            if snapshot.updated_at < prev.updated_at
+                && !(!prev.multi_device_partial && snapshot.multi_device_partial)
+            {
+                return changed;
             }
         }
         if cal
@@ -1967,9 +1966,7 @@ impl CodexQuotaTokenTracker {
         norm_label: &str,
         duration_ticks: i64,
     ) -> Option<PlanQuotaBaseline> {
-        let Some(plan_norm) = normalize_codex_plan(Some(plan)) else {
-            return None;
-        };
+        let plan_norm = normalize_codex_plan(Some(plan))?;
         if duration_ticks <= 0 {
             return None;
         }
@@ -2117,15 +2114,15 @@ impl CodexQuotaTokenTracker {
                 window_label: norm_label.clone(),
                 duration_ticks: ticks,
             };
-            if let Some(st) = self.states.get(&key) {
-                if let Some(mut est) = st.to_estimate(resets_at) {
-                    if est.source == JSONL_CLOSED_BUCKET_SOURCE_KEY
-                        && let Some(plan) = st.calibration.as_ref().and_then(|c| c.plan.as_deref())
-                    {
-                        est.plan_baseline = self.plan_baseline_for(plan, &norm_label, ticks);
-                    }
-                    return Some(est);
+            if let Some(st) = self.states.get(&key)
+                && let Some(mut est) = st.to_estimate(resets_at)
+            {
+                if est.source == JSONL_CLOSED_BUCKET_SOURCE_KEY
+                    && let Some(plan) = st.calibration.as_ref().and_then(|c| c.plan.as_deref())
+                {
+                    est.plan_baseline = self.plan_baseline_for(plan, &norm_label, ticks);
                 }
+                return Some(est);
             }
         }
         None
@@ -2533,7 +2530,7 @@ mod tests {
         let r0 = sample_card("codex.remote", 10.0, reset, now - Duration::minutes(30), 50_000_000_000);
         let r1 = sample_card("codex.remote", 25.0, reset, now, 50_750_000_000); // +750M / 15% = 5.0B
         assert!(tracker.observe_cards(&[r0], now));
-        assert!(tracker.observe_cards(&[r1.clone()], now));
+        assert!(tracker.observe_cards(std::slice::from_ref(&r1), now));
         assert!(tracker.record_known_resets_from_cards(&[r1]));
         let remote_est = tracker
             .estimate_for("codex.remote", Some("codex.remote"), "7d", 604_800, Some(reset))
@@ -2912,9 +2909,9 @@ mod tests {
 
         // `dirty_on_load` propagates through `record_known_resets_from_cards` even for an unchanged card.
         let same_card = sample_card("codex.q", 50.0, locked, now, 1_000_000);
-        assert!(tracker.record_known_resets_from_cards(&[same_card.clone()]));
+        assert!(tracker.record_known_resets_from_cards(std::slice::from_ref(&same_card)));
         // Subsequent identical call is clean (no write storm).
-        assert!(!tracker.record_known_resets_from_cards(&[same_card.clone()]));
+        assert!(!tracker.record_known_resets_from_cards(std::slice::from_ref(&same_card)));
         // JWT/Cockpit `"chatgptpro"` alias MUST normalize to `"pro"` and NEVER wipe calibrated samples.
         let mut jwt_pro = same_card;
         jwt_pro.badge = Some("chatgptpro".into());

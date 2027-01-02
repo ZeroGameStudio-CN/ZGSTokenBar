@@ -20,7 +20,7 @@ use crate::providers::accounts::collect_known_subscription_accounts;
 use crate::providers::{MAX_STORE_FILE_BYTES, read_file_bytes_bounded, read_file_to_string_bounded};
 use crate::settings::{AppSettings, SUBSCRIPTION_SOURCE_MANUAL, SUBSCRIPTION_SOURCE_MAIL_SYNC};
 
-use self::imap::fetch_billing_messages_readonly;
+use self::imap::{ImapFetchRequest, fetch_billing_messages_readonly};
 use self::parser::{ParsedSubscriptionEvent, parse_google_billing_email};
 
 pub const MAIL_SYNC_MAX_ACCOUNTS: usize = 16;
@@ -65,12 +65,36 @@ impl MailSyncAccount {
             host: self.host.clone(),
             port: self.port,
             mailbox: self.mailbox.clone(),
-            proxy: self.proxy.clone(),
+            proxy: redact_proxy_userinfo(&self.proxy),
             enabled: self.enabled,
             has_password: !self.password.is_empty(),
             updated_at: self.updated_at.clone(),
         }
     }
+}
+
+pub(crate) fn redact_proxy_userinfo(proxy: &str) -> String {
+    let trimmed = proxy.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("direct")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return trimmed.to_string();
+    }
+    let (scheme_prefix, rest) = if let Some(idx) = trimmed.find("://") {
+        (&trimmed[..idx + 3], &trimmed[idx + 3..])
+    } else {
+        ("", trimmed)
+    };
+    let (authority, tail) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let Some((_, hostport)) = authority.rsplit_once('@') else {
+        return trimmed.to_string();
+    };
+    format!("{scheme_prefix}***@{hostport}{tail}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,8 +219,8 @@ pub fn normalize_proxy_setting(raw: &str) -> Result<String, &'static str> {
     } else {
         format!("http://{t}")
     };
-    imap::parse_http_proxy_endpoint(&normalized)
-        .map_err(|_| "Expected proxy auto, direct, or http://host:port.")?;
+    imap::parse_proxy_endpoint(&normalized)
+        .map_err(|_| "Expected proxy auto, direct, or http(s)://host:port.")?;
     Ok(normalized)
 }
 
@@ -375,6 +399,17 @@ pub fn configure_mail_sync_account(
 
     let summary = acc.summary();
     if let Some(idx) = existing_idx {
+        let collides = accounts.iter().enumerate().any(|(i, other)| {
+            i != idx
+                && (other.id.eq_ignore_ascii_case(&acc.id)
+                    || other.email.eq_ignore_ascii_case(&acc.email))
+        });
+        if collides {
+            return Err(MailSyncError::new(
+                "duplicate_account",
+                "Another mail-sync account with this email already exists.",
+            ));
+        }
         accounts[idx] = acc;
     } else {
         if accounts.len() >= MAIL_SYNC_MAX_ACCOUNTS {
@@ -486,18 +521,18 @@ pub async fn run_mail_sync(
         let prev_uv = prev_wm.as_ref().and_then(|w| w.uidvalidity);
         let prev_uid = prev_wm.as_ref().map_or(0, |w| w.last_uid);
 
-        match fetch_billing_messages_readonly(
-            &acc.host,
-            acc.port,
-            &acc.proxy,
-            &acc.email,
-            &acc.password,
-            &acc.mailbox,
-            since_date,
-            prev_uv,
-            prev_uid,
-            force,
-        )
+        match fetch_billing_messages_readonly(ImapFetchRequest {
+            host: &acc.host,
+            port: acc.port,
+            proxy_mode: &acc.proxy,
+            email: &acc.email,
+            password: &acc.password,
+            mailbox: &acc.mailbox,
+            since: since_date,
+            prev_uidvalidity: prev_uv,
+            prev_last_uid: prev_uid,
+            force_full_window: force,
+        })
         .await
         {
             Ok(outcome) => {
