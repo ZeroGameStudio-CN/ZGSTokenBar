@@ -24,7 +24,7 @@ use super::{
     SETTINGS_WRITER, SharedAppState, UiCommand, WM_UI_COMMAND, notify_main_raw, notify_state_dirty,
     push_ui_command, read_state, refresh_codex_accounts_cache, refresh_mail_sync_status_cache,
     trigger_quota_refresh, trigger_quota_refresh_with_options, trigger_reset_forecast_refresh,
-    trigger_router_history_fetch, write_state,
+    write_state,
 };
 
 /// Persist settings for IPC handlers on the blocking pool with strict lock order
@@ -396,7 +396,6 @@ pub(super) async fn handle_ipc_request(
                 let mut s = write_state(&state);
                 if let Some(pk) = params.get("projectKey").and_then(|v| v.as_str()) {
                     s.router_slot_id.clear();
-                    s.reset_history_page();
                     s.router_project_key = if pk.trim().is_empty() { "all".into() } else { pk.to_string() };
                 }
                 if visible && params.get("projectKey").is_none() {
@@ -406,7 +405,6 @@ pub(super) async fn handle_ipc_request(
                 s.revs.router += 1;
             }
             if visible {
-                trigger_router_history_fetch(state.clone(), main_hwnd, &rt);
                 push_ui_command(
                     &state,
                     main_hwnd,

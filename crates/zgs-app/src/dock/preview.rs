@@ -2378,7 +2378,14 @@ impl PreviewCard {
         }
         if let Some(g) = r.godot_admission.as_ref() {
             let has_godot_work = g.active_count > 0 || g.queued_count > 0;
-            let title = if zh {
+            let title = if let Some(gt) = r.godot_today.as_ref().filter(|d| d.runs > 0) {
+                let m5_pct = ((gt.m5_runs as f64 / gt.runs as f64) * 100.0).round() as i64;
+                if zh {
+                    format!("Godot ({}/{}) · 今日 {} 条 (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
+                } else {
+                    format!("Godot ({}/{}) · {} today (M5 {}%)", g.active_count, g.queued_count, gt.runs, m5_pct)
+                }
+            } else if zh {
                 format!("Godot 调度 ({}/{})", g.active_count, g.queued_count)
             } else {
                 format!("Godot ({}/{})", g.active_count, g.queued_count)
@@ -2406,17 +2413,35 @@ impl PreviewCard {
                 None,
             );
             if !has_godot_work {
-                let left = if zh {
-                    "动态并发池 · GPU / CPU"
+                let (left, right, detail) = if let Some(gt) = r.godot_today.as_ref().filter(|d| d.runs > 0) {
+                    let occ = fmt_slot_duration(gt.occupied_seconds);
+                    let med = fmt_slot_duration(gt.median_exec_seconds);
+                    let left = if zh {
+                        format!("今日占 {occ} · 中位 {med} · 通过 {}/{}", gt.passed, gt.runs)
+                    } else {
+                        format!("Today {occ} · med {med} · {}/{} pass", gt.passed, gt.runs)
+                    };
+                    let right = if zh { "空闲" } else { "Idle" }.into();
+                    let detail = if zh {
+                        format!("Godot 今日 {} 条（M5 {} / 9950 {}）· 占 {occ} · 中位 {med} · 详细历史见 Zero OS 算力中心", gt.runs, gt.m5_runs, gt.local_runs)
+                    } else {
+                        format!("Godot {} today (M5 {} / 9950 {}) · {occ} · med {med} · details in Zero OS Compute Center", gt.runs, gt.m5_runs, gt.local_runs)
+                    };
+                    (left, right, detail)
                 } else {
-                    "Dynamic pool · GPU / CPU"
-                }
-                .into();
-                let right = if zh { "空闲" } else { "Idle" }.into();
-                let detail = if zh {
-                    format!("Godot 调度空闲 · scope {} · 当前无运行或排队任务", g.scope)
-                } else {
-                    format!("Godot scheduler idle · scope {} · No active or queued jobs", g.scope)
+                    let left = if zh {
+                        "动态并发池 · GPU / CPU"
+                    } else {
+                        "Dynamic pool · GPU / CPU"
+                    }
+                    .into();
+                    let right = if zh { "空闲" } else { "Idle" }.into();
+                    let detail = if zh {
+                        format!("Godot 调度空闲 · scope {} · 当前无运行或排队任务", g.scope)
+                    } else {
+                        format!("Godot scheduler idle · scope {} · No active or queued jobs", g.scope)
+                    };
+                    (left, right, detail)
                 };
                 row(left, right, DIM, false, Some(detail));
             }

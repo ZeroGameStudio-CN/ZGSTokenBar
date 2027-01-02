@@ -544,33 +544,14 @@ async fn all_sources_merge_before_paging_and_never_report_failed_verify_as_idle(
 
     let c = RouterClient::new(&base);
     let ov = c.poll_overview().await;
-    assert_eq!(ov.direct_queued.len(), 65);
     assert_eq!((ov.running_count, ov.verify_queued_count), (1, 6));
     let view = ov.verify_overview.as_ref().unwrap();
     assert_eq!(view["slots"][0]["currentLease"]["occupiedSince"], 180.);
     assert_eq!(view["slots"][0]["currentLease"]["queueSeconds"], 80.);
     assert!(view["slots"][1]["currentLease"].is_null());
     assert!(ov.available && !ov.stale);
-    for (scope, verify, total) in [("all", false, 60), ("all", true, 120), ("p", true, 120)] {
-        let mut ids = std::collections::HashSet::new();
-        for off in [0, 50, 100] {
-            let (items, reported, _, meta) = c
-                .fetch_scoped_history_filtered(&ov.projects, verify, scope, None, "all", "all", "all", "", off, 50)
-                .await;
-            assert!(!meta.incomplete);
-            assert_eq!(reported, total);
-            for row in items {
-                assert!(ids.insert(row["id"].as_str().unwrap().to_owned()));
-            }
-        }
-        assert_eq!(ids.len(), total);
-    }
-    let projects = (0..19).map(|n| json!({"key":format!("project-{n}"),"recorded":1})).collect::<Vec<_>>();
-    let days = c.fetch_all_history_days(&projects, false).await;
-    assert_eq!(days[0].total, 19);
-    let (items, total, days, _) =
-        c.fetch_scoped_history_filtered(&projects, false, "all", None, "all", "all", "all", "", 0, 50).await;
-    assert_eq!((items.len(), total, days[0].total), (19, 19, 19));
+    let days = c.fetch_history_days(true).await;
+    assert_eq!(days[0].total, 60);
     fail.store(true, Ordering::SeqCst);
     let down = c.poll_overview().await;
     assert!(down.stale && down.attention && down.error.is_some());
@@ -789,12 +770,12 @@ async fn dual_source_v6_primary_merges_direct_projects_days_and_falls_back_clean
     assert_eq!(ca.target_seq, Some(1441));
     assert_eq!(ca.summary_zh, "9950 0/1 内存受限 · M5 3/3 可派单");
 
-    // 18762 history omits `days` -> merged cleanly from 18761 verify + Direct Core project days!
-    let days = c.fetch_all_history_days(&ov.projects, true).await;
+    // 18762 history omits `days` -> reads pre-aggregated `days` from Direct Core 18761 cleanly!
+    let days = c.fetch_history_days(true).await;
     assert_eq!(days.len(), 1);
-    assert_eq!(days[0].total, 12); // 10 verify + 2 direct
-    assert!((days[0].occupied_seconds - 1500.0).abs() < 0.01);
-    assert!((days[0].editor_active_seconds - 900.0).abs() < 0.01);
+    assert_eq!(days[0].total, 10);
+    assert!((days[0].occupied_seconds - 1200.0).abs() < 0.01);
+    assert!((days[0].editor_active_seconds - 700.0).abs() < 0.01);
 
     // 2) v6 down -> transparent fallback to Direct Core 18761!
     v6_down.store(true, Ordering::SeqCst);
@@ -802,30 +783,16 @@ async fn dual_source_v6_primary_merges_direct_projects_days_and_falls_back_clean
     assert!(fb.available && !fb.stale);
     assert_eq!(fb.verify_source.as_deref(), Some("direct-core-fallback"));
     assert_eq!(fb.verify_overview.as_ref().unwrap()["slots"][0]["slotId"], "POB_Headless");
-    let hist_fb = c.read_verify_history("all", "all", "", 0, 5).await.unwrap();
-    assert_eq!(hist_fb["items"][0]["slotLabel"], "POB_M5_Verify_03");
-    assert_eq!(hist_fb["items"][0]["hostLabel"], "M5");
 
-    // 3) Direct Core down, v6 up -> stays available, derives non-zero days, and filters v6-only projects cleanly!
+    // 3) Direct Core down, v6 up -> stays available and derives non-zero days from v6 items!
     v6_down.store(false, Ordering::SeqCst);
     dc_down.store(true, Ordering::SeqCst);
     let v6_only = c.poll_overview().await;
     assert!(v6_only.available && !v6_only.stale);
     assert_eq!(v6_only.verify_source.as_deref(), Some("v6-direct"));
     assert!(v6_only.projects.is_empty());
-    let derived_days = c.fetch_all_history_days(&[], true).await;
+    let derived_days = c.fetch_history_days(true).await;
     assert_eq!(derived_days.len(), 1);
     assert_eq!(derived_days[0].date, "2026-12-30");
     assert!((derived_days[0].occupied_seconds - 95.0).abs() < 0.01);
-
-    let (p5_items, p5_total, p5_days, p5_meta) = c
-        .fetch_scoped_history_filtered(&[], true, "ZGSProject_5", None, "all", "all", "all", "", 0, 50)
-        .await;
-    assert!(!p5_meta.incomplete);
-    assert_eq!(p5_total, 1);
-    assert_eq!(p5_items.len(), 1);
-    assert_eq!(p5_items[0]["id"], "verify:v6-p5-1");
-    assert_eq!(p5_items[0]["hostLabel"], "9950");
-    assert_eq!(p5_days.len(), 1);
-    assert!((p5_days[0].occupied_seconds - 40.0).abs() < 0.01);
 }

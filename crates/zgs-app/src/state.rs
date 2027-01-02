@@ -26,7 +26,7 @@ use zgs_core::providers::strategy::{
 use zgs_core::providers::{QuotaEngine, QuotaSnapshot, dock_account_counts};
 use zgs_core::rate::LiveOutputRate;
 use zgs_core::reset_forecast::{ResetForecastSnapshot, load_cached_reset_forecast};
-use zgs_core::router::{RouterDayBucket, RouterHistoryMeta, RouterOverview};
+use zgs_core::router::RouterOverview;
 use zgs_core::scanner::ConversationTurn;
 use zgs_core::settings::{
     AppSettings, MODULE_ROUTER, MODULE_SYSTEM_METRICS, apply_startup_registration,
@@ -40,7 +40,6 @@ pub use runtime::{
     refresh_codex_accounts_cache, refresh_mail_sync_status_cache, save_settings_bg,
     shutdown_background_runtime, spawn_background_runtime, trigger_mail_sync_refresh,
     trigger_quota_refresh, trigger_quota_refresh_with_options, trigger_reset_forecast_refresh,
-    trigger_router_history_fetch,
 };
 pub use webview_bridge::handle_webview_message;
 #[cfg(test)]
@@ -73,7 +72,6 @@ pub enum UiCommand {
     SyncPlacement,
     ShowBalloon(QuotaAlertEvent),
     PickCodexImportFiles,
-    ExportRouterCsv(String),
     OpenUrl(String),
     Quit,
 }
@@ -193,7 +191,6 @@ pub struct RuntimeCoords {
     pub mail_sync_pending_rerun: AtomicBool,
     pub mail_sync_user_initiated: AtomicBool,
     pub mail_sync_force: AtomicBool,
-    pub router_hist_seq: AtomicU64,
     pub op_seq: AtomicU64,
     pub quota_wake: tokio::sync::Notify,
     pub forecast_wake: tokio::sync::Notify,
@@ -226,7 +223,6 @@ impl Default for RuntimeCoords {
             mail_sync_pending_rerun: AtomicBool::new(false),
             mail_sync_user_initiated: AtomicBool::new(false),
             mail_sync_force: AtomicBool::new(false),
-            router_hist_seq: AtomicU64::new(0),
             op_seq: AtomicU64::new(0),
             quota_wake: tokio::sync::Notify::new(),
             forecast_wake: tokio::sync::Notify::new(),
@@ -266,17 +262,8 @@ pub struct SharedAppState {
     pub router: RouterOverview,
     pub router_project_key: String,
     pub router_slot_id: String,
-    pub router_scoped_days: Vec<RouterDayBucket>,
     pub router_history_mode: bool,
     pub router_details_mode: bool,
-    pub router_history_category: String,
-    pub router_history_outcome: String,
-    pub router_history_query: String,
-    pub router_history_offset: usize,
-    pub router_history_items: Vec<Value>,
-    pub router_history_total: usize,
-    pub router_history_meta: RouterHistoryMeta,
-    pub router_history_loading: bool,
     pub focus_card_key: Option<String>,
     pub import_preview: ImportPreviewState,
     pub operation: OperationStatus,
@@ -446,17 +433,8 @@ impl SharedAppState {
             router: RouterOverview::default(),
             router_project_key: "all".into(),
             router_slot_id: String::new(),
-            router_scoped_days: Vec::new(),
             router_history_mode: false,
             router_details_mode: false,
-            router_history_category: "all".into(),
-            router_history_outcome: "all".into(),
-            router_history_query: String::new(),
-            router_history_offset: 0,
-            router_history_items: Vec::new(),
-            router_history_total: 0,
-            router_history_meta: RouterHistoryMeta::default(),
-            router_history_loading: false,
             focus_card_key: None,
             import_preview: ImportPreviewState::default(),
             operation: initial_op,
@@ -1066,17 +1044,8 @@ impl SharedAppState {
                         "todayDate": today_date,
                         "projectKey": self.router_project_key,
                         "slotId": self.router_slot_id,
-                        "scopedDays": self.router_scoped_days,
                         "historyMode": self.router_history_mode,
                         "detailsMode": self.router_details_mode,
-                        "historyCategory": self.router_history_category,
-                        "historyOutcome": self.router_history_outcome,
-                        "historyQuery": self.router_history_query,
-                        "historyOffset": self.router_history_offset,
-                        "historyItems": self.router_history_items,
-                        "historyTotal": self.router_history_total,
-                        "historyMeta": self.router_history_meta,
-                        "historyLoading": self.router_history_loading,
                     }
                 }),
             );
@@ -1154,16 +1123,6 @@ impl SharedAppState {
             "parts": parts,
         });
         serde_json::to_string(&msg).ok()
-    }
-
-    pub(super) fn reset_history_page(&mut self) {
-        self.coords.router_hist_seq.fetch_add(1, Ordering::AcqRel);
-        self.router_history_offset = 0;
-        self.router_history_total = 0;
-        self.router_history_items.clear();
-        self.router_scoped_days.clear();
-        self.router_history_loading = false;
-        self.router_history_meta = Default::default();
     }
 
     pub fn preview_target(&self, zone: DockHitZone) -> Option<PreviewTarget> {
@@ -1458,9 +1417,6 @@ impl SharedAppState {
         if self.router.stale {
             health.push("router_stale");
         }
-        if self.router_history_meta.incomplete {
-            health.push("router_history_incomplete");
-        }
         if self.settings.taskbar_docked
             && self.settings.embed_in_taskbar
             && !self.window.embedded
@@ -1501,11 +1457,11 @@ impl SharedAppState {
             "networkHistorySaveFailed":self.system.net_save_failed,
             "estimatedOutputRateWindowSeconds":self.live_rate.window_seconds,
             "routerObservedAt":self.router.observed_at,"routerSelectedSlot":self.router_slot_id,
-            "routerVerifyQueuedCount":self.router.verify_queued_count,"routerRecentCount":self.router_history_total,
+            "routerVerifyQueuedCount":self.router.verify_queued_count,"routerRecentCount":0usize,
             "routerRunningCount":self.router.running_count,
             "routerDetailsVisible":self.window.panel_visible && self.window.panel_view=="router" && self.router_details_mode,
             "routerPage":if self.router_history_mode {"history"} else {"live"},
-            "routerHistoryOffset":self.router_history_offset,"routerHistoryIncomplete":self.router_history_meta.incomplete,
+            "routerHistoryOffset":0usize,"routerHistoryIncomplete":false,
             "routerAvailable":self.router.available,"routerStale":self.router.stale,"codexImportVisible":self.import_preview.open,
             "resetForecastEnabled":self.settings.is_reset_forecast_enabled(),
             "resetForecastSource":rf_now.source_kind,

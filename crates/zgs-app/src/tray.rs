@@ -374,75 +374,12 @@ struct OpenFileNameW {
 #[link(name = "comdlg32")]
 unsafe extern "system" {
     fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
-    fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
 }
 
 const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
 const OFN_EXPLORER: u32 = 0x0008_0000;
 const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
 const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
-const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
-
-/// Native Save-As dialog for Router CSV exports (call on a background worker thread).
-pub fn pick_save_csv_path(
-    anchor_rect: Option<(i32, i32, i32, i32)>,
-    default_name: &str,
-    zh: bool,
-) -> Option<String> {
-    let _com = StaComGuard::init();
-    let owner = SameThreadDialogOwner::new(anchor_rect);
-    let filter: Vec<u16> = if zh {
-        "CSV 表格 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*\0\0"
-    } else {
-        "CSV Files (*.csv)\0*.csv\0All Files (*.*)\0*.*\0\0"
-    }
-    .encode_utf16()
-    .collect();
-    let title: Vec<u16> = if zh {
-        "导出 Router 历史记录 CSV\0"
-    } else {
-        "Export Router History CSV\0"
-    }
-    .encode_utf16()
-    .collect();
-    let def_ext: Vec<u16> = "csv\0".encode_utf16().collect();
-    let mut buf: Vec<u16> = vec![0u16; 4096];
-    let def_u16: Vec<u16> = default_name.encode_utf16().collect();
-    let n = def_u16.len().min(buf.len() - 1);
-    buf[..n].copy_from_slice(&def_u16[..n]);
-    let mut ofn = OpenFileNameW {
-        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwnd_owner: owner.raw(),
-        h_instance: 0,
-        lpstr_filter: filter.as_ptr(),
-        lpstr_custom_filter: std::ptr::null_mut(),
-        n_max_cust_filter: 0,
-        n_filter_index: 1,
-        lpstr_file: buf.as_mut_ptr(),
-        n_max_file: buf.len() as u32,
-        lpstr_file_title: std::ptr::null_mut(),
-        n_max_file_title: 0,
-        lpstr_initial_dir: std::ptr::null(),
-        lpstr_title: title.as_ptr(),
-        flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
-        n_file_offset: 0,
-        n_file_extension: 0,
-        lpstr_def_ext: def_ext.as_ptr(),
-        l_cust_data: 0,
-        lpfn_hook: 0,
-        lp_template_name: std::ptr::null(),
-        pv_reserved: std::ptr::null_mut(),
-        dw_reserved: 0,
-        flags_ex: 0,
-    };
-    if unsafe { GetSaveFileNameW(&mut ofn) != 0 } {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        if end > 0 {
-            return Some(String::from_utf16_lossy(&buf[..end]));
-        }
-    }
-    None
-}
 
 /// Opens a native Windows multi-select dialog for Codex JSON backup files.
 /// Call on a dedicated worker thread so the Win32 Dock message loop never blocks.

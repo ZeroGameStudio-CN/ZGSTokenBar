@@ -153,30 +153,32 @@ function panelHarness(...ids) {
   return { ...page.window.panel, elements, document: page.document };
 }
 
-test('router renders every queue row, matches slot IDs exactly and refreshes changed history rows', () => {
-  const {S, patchRouter, elements} = panelHarness('r-history-card','r-queue-card','r-banner');
+test('router renders live queue rows, stale banner, Unity vs Godot today card, and Compute Center CTA in history mode', () => {
+  const {S, patchRouter, elements} = panelHarness('r-history-card','r-queue-card','r-banner','r-occ-card','r-godot-section');
   S.mountedView = 'router';
   const queued = Array.from({length: 55}, (_, i) => ({slotId: i%2 ? 'v1':'v10', displayName: 'task-'+i}));
-  S.parts.router = {router: {available:true, verifyOverview:{queued}}, historyItems:queued.map((q,i)=>({...q,id:i}))};
+  S.parts.router = {
+    todayDate: '2027-01-02',
+    router: {
+      available: true,
+      verifyOverview: {queued},
+      historyDays: [{date: '2027-01-02', total: 12, completed: 10, failed: 2, dispatchedCount: 12, occupiedSeconds: 600}],
+      godotAdmission: {available: false, scope: 'v1', activeCount: 0, queuedCount: 0, active: [], queued: []},
+      godotToday: {day: '2027-01-02', runs: 20, passed: 19, failed: 1, m5Runs: 16, localRuns: 4, occupiedSeconds: 240, avgExecSeconds: 12, medianExecSeconds: 9, avgWaitSeconds: 0.2},
+    },
+  };
   patchRouter();
-  const card = elements.get('r-queue-card');
-  assert.match(card.innerHTML, /task-54/);
-  S.routerSlot = 'v1';
-  patchRouter();
-  assert.equal((card.innerHTML.match(/data-rjson/g)||[]).length,27);
-  S.routerSlot = '';
+  assert.match(elements.get('r-queue-card').innerHTML, /task-54/);
+  assert.match(elements.get('r-occ-card').innerHTML, /12 条/);
+  assert.match(elements.get('r-occ-card').innerHTML, /20 条/);
+  assert.match(elements.get('r-occ-card').innerHTML, /M5 80%/);
+  assert.match(elements.get('r-godot-section').innerHTML, /Godot 调度器.*空闲/);
   S.routerHistoryMode = true;
   patchRouter();
-  S.parts.router.historyItems[5].displayName = 'corrected-6';
-  S.parts.router.historyItems[5].outcome = 'failed';
-  patchRouter();
-  const html = elements.get('r-history-card').innerHTML;
-  assert.match(html, /corrected-6/);
-  assert.match(html, /failed/);
-  assert.equal(S._lastRouterRecords[5].displayName,'corrected-6');
+  assert.match(elements.get('r-history-card').innerHTML, /openComputeCenter/);
   S.parts.router.router.stale = true;
   patchRouter();
-  assert.match(elements.get('r-banner').innerHTML,/只读/);
+  assert.match(elements.get('r-banner').innerHTML, /只读/);
 });
 
 test('router slots, live table and details follow the same lease and never time a blocked or idle slot', () => {
@@ -277,15 +279,6 @@ test('router v6 panel surfaces M5/9950 hosts, checkin badges, compute admission,
   assert.match(running, /POB_M5_Verify_03/);
   assert.match(running, /land:pob-m5-live/);
   assert.doesNotMatch(running, /old-blocked-0/);
-
-  S.routerHistoryMode = true;
-  patchRouter();
-  const hist = elements.get('r-history-card').innerHTML;
-  assert.match(hist, /M5/);
-  assert.match(hist, /POB_M5_Verify_03/);
-  assert.match(hist, /签入 cs21189/);
-  assert.match(hist, /仅验/);
-  assert.doesNotMatch(hist, /POB 无头/);
 });
 
 test('router multi-project chips merge v6 repo prefixes, filter slots/jobs by repoBranchKey prefix, and infer P5 hosts', () => {
@@ -357,14 +350,6 @@ test('router multi-project chips merge v6 repo prefixes, filter slots/jobs by re
   assert.match(p5Queue, /queue:p5-job/);
   assert.doesNotMatch(p5Queue, /queue:pob-job|queue:ze-job/);
 
-  // Selecting a slot card inside ZGSProject_5 keeps ZGSProject_5 slots visible while narrowing active/queue to that slot.
-  S.routerSlot = 'P5_Headless_01';
-  patchRouter();
-  assert.match(elements.get('r-slots-grid').innerHTML, /P5_Headless_01/);
-  assert.match(elements.get('r-slots-grid').innerHTML, /P5_M5_Verify_01/);
-  assert.equal(elements.get('r-active-section').innerHTML, '');
-  S.routerSlot = '';
-
   // Prefix isolation: POB must NOT match POB_Tools:/main!
   S.routerProject = 'dc-pob-key';
   patchRouter();
@@ -382,14 +367,6 @@ test('router multi-project chips merge v6 repo prefixes, filter slots/jobs by re
   assert.match(pureV6Chips, /data-rproj="zeroengine">zeroengine<\/button>/);
   assert.match(elements.get('r-slots-grid').innerHTML, /P5_Headless_01/);
   assert.doesNotMatch(elements.get('r-slots-grid').innerHTML, /POB_M5_Verify_01|ZE_Host_01/);
-  assert.match(elements.get('r-occ-card').innerHTML, /ZGSProject_5/);
-
-  // History rows lacking hostId also resolve P5_Headless_01 -> 9950 and P5_M5_Verify_01 -> M5.
-  S.routerHistoryMode = true;
-  patchRouter();
-  const histHtml = elements.get('r-history-card').innerHTML;
-  assert.match(histHtml, /<span class="badge">9950<\/span> P5_Headless_01/);
-  assert.match(histHtml, /<span class="badge">M5<\/span> P5_M5_Verify_01/);
 });
 
 test('thirty day weekly and daily activity cover the same dates', () => {

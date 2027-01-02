@@ -616,85 +616,12 @@ pub(super) fn apply_router_poll(current: &mut RouterOverview, mut next: RouterOv
             next.running_count += next.verify_overview.as_ref().map_or(0, zgs_core::router::verify_running_count);
         }
         next.history_days = std::mem::take(&mut current.history_days);
+        if next.godot_today.is_none() {
+            next.godot_today = current.godot_today.take();
+        }
     }
     // Always publish a successful poll, including after a cached or partial response.
     *current = next;
-}
-
-/// On-demand async Router history & scoped occupation fetch with sequence cancellation
-/// (never stalls 2s overview loop!).
-pub fn trigger_router_history_fetch(
-    state: Arc<RwLock<SharedAppState>>,
-    main_hwnd: isize,
-    rt: &tokio::runtime::Handle,
-) {
-    let (coords, seq, scope, project_key, slot_id, projects, supports_verify, category, outcome, query, offset) = {
-        let mut s = write_state(&state);
-        s.router_history_loading = true;
-        s.revs.router += 1;
-        (
-            s.coords.clone(),
-            s.coords.router_hist_seq.fetch_add(1, Ordering::AcqRel) + 1,
-            s.settings.router_history_scope.clone(),
-            s.router_project_key.clone(),
-            s.router_slot_id.clone(),
-            s.router.projects.clone(),
-            s.router.verify_overview.is_some(),
-            s.router_history_category.clone(),
-            s.router_history_outcome.clone(),
-            s.router_history_query.clone(),
-            s.router_history_offset,
-        )
-    };
-    notify_state_dirty(&state, main_hwnd);
-
-    rt.spawn(async move {
-        let client = RouterClient::default();
-        let day = if scope == "today" {
-            Local::now().format("%Y-%m-%d").to_string()
-        } else {
-            "all".to_string()
-        };
-        let slot_opt = (!slot_id.trim().is_empty()).then_some(slot_id.as_str());
-        let (items, total, merged_days, meta) = client
-            .fetch_scoped_history_filtered(
-                &projects,
-                supports_verify,
-                &project_key,
-                slot_opt,
-                &day,
-                &category,
-                &outcome,
-                &query,
-                offset,
-                50,
-            )
-            .await;
-        if coords.router_hist_seq.load(Ordering::Acquire) != seq {
-            return; // superseded by newer query!
-        }
-        if let Ok(mut s) = state.write() {
-            if coords.router_hist_seq.load(Ordering::Acquire) != seq {
-                return;
-            }
-            s.router_history_loading = false;
-            s.router_history_items = items;
-            s.router_history_total = total;
-            s.router_history_meta = meta;
-            let is_filtered =
-                !s.router_slot_id.trim().is_empty() || s.router_project_key != "all";
-            if is_filtered {
-                s.router_scoped_days = merged_days;
-            } else {
-                s.router_scoped_days.clear();
-                if !merged_days.is_empty() {
-                    s.router.history_days = merged_days;
-                }
-            }
-            s.revs.router += 1;
-        }
-        notify_state_dirty(&state, main_hwnd);
-    });
 }
 
 const ACTIVITY_PROBE_INTERVAL: Duration = Duration::from_secs(7);
@@ -913,14 +840,15 @@ pub fn spawn_background_runtime(
 
     // 3) Router monitor loop (every 2s when enabled; caches daily occupied-time buckets by revision)
     let router_state = state.clone();
-    let rt_router = rt.handle().clone();
     rt.spawn(async move {
         let coords = read_state(&router_state).coords.clone();
         let client = RouterClient::default();
         let mut was_enabled = false;
         let mut cached_days: Vec<RouterDayBucket> = Vec::new();
+        let mut cached_godot_today: Option<zgs_core::router::GodotDailySummary> = None;
         let mut last_hist_sig = String::new();
         let mut last_days_at: Option<Instant> = None;
+        let mut last_godot_today_at: Option<Instant> = None;
         let mut days_task: Option<tokio::task::JoinHandle<(String, Vec<RouterDayBucket>)>> = None;
         loop {
             if coords.shutdown.load(Ordering::Acquire) {
@@ -947,7 +875,14 @@ pub fn spawn_background_runtime(
                 {
                     continue;
                 }
-                let mut hist_changed = false;
+                if last_godot_today_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                    cached_godot_today = tokio::task::spawn_blocking(zgs_core::router::read_godot_today_summary)
+                        .await
+                        .ok()
+                        .flatten();
+                    last_godot_today_at = Some(Instant::now());
+                }
+                ov.godot_today = cached_godot_today.clone();
                 if ov.available && !ov.stale && !ov.instance_id.starts_with("godot:") {
                     if let Some(job) = days_task.take_if(|j| j.is_finished())
                         && let Ok((instance, days)) = job.await
@@ -961,23 +896,16 @@ pub fn spawn_background_runtime(
                         .and_then(|v| v.get("historyRevision"))
                         .map(|x| x.to_string())
                         .unwrap_or_default();
-                    let recorded_sum: i64 = ov
-                        .projects
-                        .iter()
-                        .filter_map(|p| p.get("recorded").and_then(|v| v.as_i64()))
-                        .sum();
                     let today = Local::now().format("%Y-%m-%d").to_string();
-                    let sig = format!("{verify_rev}|{recorded_sum}|{today}");
+                    let sig = format!("{verify_rev}|{today}");
                     let stale_days = last_days_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
                     if (sig != last_hist_sig || stale_days) && days_task.is_none() {
                         let c = client.clone();
                         let instance = ov.instance_id.clone();
-                        let projects = ov.projects.clone();
                         let verify = ov.verify_overview.is_some();
                         days_task = Some(tokio::spawn(async move {
-                            (instance, c.fetch_all_history_days(&projects, verify).await)
+                            (instance, c.fetch_history_days(verify).await)
                         }));
-                        hist_changed = sig != last_hist_sig;
                         last_hist_sig = sig;
                         last_days_at = Some(Instant::now());
                     }
@@ -987,19 +915,10 @@ pub fn spawn_background_runtime(
                     last_hist_sig.clear();
                     last_days_at = None;
                 }
-                let need_scoped_refresh = {
+                {
                     let mut s = write_state(&router_state);
                     apply_router_poll(&mut s.router, ov);
                     s.revs.router += 1;
-                    hist_changed
-                        && s.window.panel_visible
-                        && s.window.panel_view == "router"
-                        && (s.router_history_mode
-                            || !s.router_slot_id.is_empty()
-                            || s.router_project_key != "all")
-                };
-                if need_scoped_refresh {
-                    trigger_router_history_fetch(router_state.clone(), main_hwnd_raw, &rt_router);
                 }
                 notify_state_dirty(&router_state, main_hwnd_raw);
             } else if was_enabled {
@@ -1008,15 +927,14 @@ pub fn spawn_background_runtime(
                     job.abort();
                 }
                 cached_days.clear();
+                cached_godot_today = None;
                 last_hist_sig.clear();
                 last_days_at = None;
+                last_godot_today_at = None;
                 {
                     let mut s = write_state(&router_state);
                     s.router = RouterOverview::default();
                     s.router_slot_id.clear();
-                    s.router_scoped_days.clear();
-                    s.router_history_items.clear();
-                    s.router_history_total = 0;
                     s.revs.router += 1;
                 }
                 notify_state_dirty(&router_state, main_hwnd_raw);

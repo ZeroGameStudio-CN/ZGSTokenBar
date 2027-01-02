@@ -53,7 +53,7 @@ use crate::state::{
     DomainRevs, ImportPreviewState, SharedAppState, UiCommand, WM_STATE_UPDATED, WM_UI_COMMAND,
     handle_webview_message, notify_state_dirty, read_state, save_settings_bg,
     shutdown_background_runtime, spawn_background_runtime, trigger_quota_refresh,
-    trigger_router_history_fetch, write_state,
+    write_state,
 };
 use crate::taskbar::{
     TaskbarHostState, detach_child, display_topology_key, find_taskbar_near_rect,
@@ -64,7 +64,7 @@ use crate::tray::{
     CMD_MOVE_BLOCK_LEFT, CMD_MOVE_BLOCK_RIGHT, CMD_OPEN_UPDATE, CMD_QUIT, CMD_QUOTA, CMD_REFRESH,
     CMD_RING_5H, CMD_RING_7D, CMD_RING_CLEAR_OVERRIDES, CMD_RING_SMART, CMD_ROUTER, CMD_SETTINGS,
     CMD_STRATEGY, CMD_TOGGLE_COLLAPSE, CMD_TOGGLE_DOCK, CMD_TOGGLE_OVERFLOW, CMD_USAGE,
-    NIN_BALLOONUSERCLICK, TrayIcon, WM_TRAY_CALLBACK, pick_codex_json_files, pick_save_csv_path,
+    NIN_BALLOONUSERCLICK, TrayIcon, WM_TRAY_CALLBACK, pick_codex_json_files,
 };
 use crate::webview::{
     WM_WEBVIEW_MESSAGE, WM_WEBVIEW_RECOVER, WebPanelHost, disable_dwm_transitions,
@@ -227,7 +227,6 @@ struct UiThreadContext {
     preview_hwnd: HWND,
     explicit_quit: AtomicBool,
     import_picker_in_flight: Arc<AtomicBool>,
-    csv_export_in_flight: Arc<AtomicBool>,
     renderer: RefCell<DockRenderer>,
     preview_renderer: RefCell<PreviewRenderer>,
     taskbar: RefCell<TaskbarHostState>,
@@ -574,7 +573,6 @@ fn main() {
             preview_hwnd,
             explicit_quit: AtomicBool::new(false),
             import_picker_in_flight: Arc::new(AtomicBool::new(false)),
-            csv_export_in_flight: Arc::new(AtomicBool::new(false)),
             renderer: RefCell::new(renderer),
             preview_renderer: RefCell::new(preview_renderer),
             taskbar: RefCell::new(TaskbarHostState::default()),
@@ -671,7 +669,8 @@ fn main() {
 }
 
 fn open_trusted_release_url(url: &str) {
-    let allowed = url.starts_with("https://github.com/ZeroGameStudio-CN/ZGSTokenBar/releases/")
+    let allowed = url == "https://ops.zerogamestudio.com/#/compute-dashboard"
+        || url.starts_with("https://github.com/ZeroGameStudio-CN/ZGSTokenBar/releases/")
         || zgs_core::reset_forecast::is_trusted_notice_url(url);
     if !allowed {
         return;
@@ -1152,17 +1151,13 @@ fn open_panel(
     } else {
         DomainRevs::default()
     };
-    let (payload, light, need_router_hist) = {
+    let (payload, light) = {
         let mut s = write_state(&ctx.state);
         if focus_card_key.is_some() || view != "quota" {
             s.focus_card_key = focus_card_key;
             s.revs.quota += 1;
         }
         let light = s.settings.usage_board_light_theme;
-        let need_rh = view == "router"
-            && (s.router_history_mode
-                || (!s.router_slot_id.is_empty() && s.router_scoped_days.is_empty())
-                || (s.router_project_key != "all" && s.router_scoped_days.is_empty()));
         let json = s
             .build_webview_patch(view, pin, &mut sent, true)
             .unwrap_or_else(|| "{}".into());
@@ -1170,15 +1165,8 @@ fn open_panel(
             inter.sent_revs = sent;
             inter.leave_started = None;
         }
-        (json, light, need_rh)
+        (json, light)
     };
-    if need_router_hist {
-        trigger_router_history_fetch(
-            ctx.state.clone(),
-            ctx.broadcast_hwnd.0 as isize,
-            &ctx.rt_handle,
-        );
-    }
     let anchor = get_window_screen_bounds(ctx.dock());
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     ctx.panel.show(view, anchor, dpi, payload, pin, activate, light);
@@ -1539,7 +1527,6 @@ fn dispatch_ui_command(ctx: &UiThreadContext, cmd: UiCommand, from_webview: bool
             TrayIcon::show_balloon(ctx.broadcast_hwnd, &ev.title, &ev.body, ev.warning);
         }
         UiCommand::PickCodexImportFiles => spawn_codex_import_picker(ctx),
-        UiCommand::ExportRouterCsv(pk) => spawn_router_csv_export(ctx, pk),
         UiCommand::OpenUrl(url) => open_trusted_release_url(&url),
         UiCommand::Quit => request_clean_quit(ctx),
     }
@@ -1553,113 +1540,6 @@ fn handle_ui_commands(ctx: &UiThreadContext) {
     for cmd in cmds {
         dispatch_ui_command(ctx, cmd, false);
     }
-}
-
-fn spawn_router_csv_export(ctx: &UiThreadContext, project_key: String) {
-    if ctx.csv_export_in_flight.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    ctx.panel.set_pinned(true);
-    let flag = ctx.csv_export_in_flight.clone();
-    let state = ctx.state.clone();
-    let rt = ctx.rt_handle.clone();
-    let main_hwnd_raw = ctx.broadcast_hwnd.0 as isize;
-    let anchor_rect = ctx
-        .panel
-        .screen_bounds()
-        .map(|b| (b.x, b.y, b.width, b.height));
-    let (zh, resolved_key) = {
-        let s = read_state(&state);
-        let zh = s.is_zh();
-        let pk = if project_key.is_empty() || project_key.eq_ignore_ascii_case("all") {
-            s.router
-                .projects
-                .first()
-                .and_then(|p| p.get("key").and_then(|v| v.as_str()))
-                .unwrap_or("")
-                .to_string()
-        } else {
-            project_key
-        };
-        (zh, pk)
-    };
-    if resolved_key.is_empty() {
-        flag.store(false, Ordering::Release);
-        if let Ok(mut s) = state.write() {
-            s.set_operation(
-                "exportRouterCsv",
-                "error",
-                if zh { "当前无可用 Router 项目可导出" } else { "No Router project to export" },
-            );
-        }
-        notify_state_dirty(&state, main_hwnd_raw);
-        return;
-    }
-    let default_name = format!(
-        "router-history-{}.csv",
-        chrono::Local::now().format("%Y%m%d-%H%M")
-    );
-    std::thread::spawn(move || {
-        let guard = AtomicFlagReset(flag);
-        let Some(path) = pick_save_csv_path(anchor_rect, &default_name, zh) else {
-            return;
-        };
-        rt.spawn(async move {
-            let _guard = guard;
-            let client = zgs_core::router::RouterClient::default();
-            match client.export_csv(&resolved_key).await {
-                Ok(csv) => {
-                    let mut out = String::with_capacity(csv.len() + 3);
-                    if !csv.starts_with('\u{FEFF}') {
-                        out.push('\u{FEFF}');
-                    }
-                    out.push_str(&csv);
-                    let path_w = path.clone();
-                    let write_res = tokio::task::spawn_blocking(move || {
-                        std::fs::write(&path_w, out.as_bytes())
-                    })
-                    .await
-                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
-                    if let Ok(mut s) = state.write() {
-                        match write_res {
-                            Ok(_) => s.set_operation(
-                                "exportRouterCsv",
-                                "success",
-                                if zh {
-                                    format!("已导出 CSV：{path}")
-                                } else {
-                                    format!("Exported CSV: {path}")
-                                },
-                            ),
-                            Err(e) => s.set_operation(
-                                "exportRouterCsv",
-                                "error",
-                                if zh {
-                                    format!("写入 CSV 失败：{e}")
-                                } else {
-                                    format!("Failed to write CSV: {e}")
-                                },
-                            ),
-                        }
-                    }
-                }
-                Err(e) => {
-                    if let Ok(mut s) = state.write() {
-                        s.set_operation(
-                            "exportRouterCsv",
-                            "error",
-                            if zh {
-                                format!("导出失败：{e}")
-                            } else {
-                                format!("Export failed: {e}")
-                            },
-                        );
-                    }
-                }
-            }
-            notify_state_dirty(&state, main_hwnd_raw);
-        });
-    });
 }
 
 fn handle_webview_messages(ctx: &UiThreadContext) {
@@ -1683,19 +1563,6 @@ fn handle_webview_messages(ctx: &UiThreadContext) {
                         ctx.panel.set_pinned(p);
                         push_panel_incremental_patch(ctx);
                     }
-                }
-                Some("routerControl") if !ctx.panel.is_pinned() => {
-                    let zh = read_state(&ctx.state).is_zh();
-                    write_state(&ctx.state).set_operation(
-                        "routerControl",
-                        "error",
-                        if zh {
-                            "请先固定面板（点击右上角「固定」）后再执行 Router 控制操作"
-                        } else {
-                            "Pin the panel before issuing Router control actions"
-                        },
-                    );
-                    notify_state_dirty(&ctx.state, ctx.broadcast_hwnd.0 as isize);
                 }
                 _ => {
                     if let Some(cmd) = handle_webview_message(

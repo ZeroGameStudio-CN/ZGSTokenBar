@@ -8,7 +8,6 @@ use zgs_core::mail_sync::{
 };
 use zgs_core::providers::accounts::{manage_codex_accounts, sync_cockpit_accounts};
 use zgs_core::reset_forecast::{ResetForecastSnapshot, is_trusted_notice_url};
-use zgs_core::router::RouterClient;
 use zgs_core::settings::{
     MODULE_RESET_FORECAST, canonical_subscription_key, normalize_reset_forecast_mode,
     provider_module_id, validate_reset_forecast_url,
@@ -18,7 +17,7 @@ use super::{
     ImportPreviewState, SharedAppState, UiCommand, notify_state_dirty, read_state,
     refresh_codex_accounts_cache, refresh_mail_sync_status_cache, save_settings_bg,
     trigger_mail_sync_refresh, trigger_quota_refresh, trigger_quota_refresh_with_options,
-    trigger_reset_forecast_refresh, trigger_router_history_fetch, write_state,
+    trigger_reset_forecast_refresh, write_state,
 };
 
 fn subscription_target_from_msg(v: &Value) -> (Option<String>, Vec<String>) {
@@ -553,46 +552,22 @@ pub fn handle_webview_message(
                 }
             }
         }
+        "openComputeCenter" => {
+            return Some(UiCommand::OpenUrl(
+                "https://ops.zerogamestudio.com/#/compute-dashboard".into(),
+            ));
+        }
         "selectRouterProject" => {
             if let Some(pk) = v.get("projectKey").and_then(|x| x.as_str()) {
                 let is_all = pk.trim().is_empty() || pk.eq_ignore_ascii_case("all");
-                let need_fetch = {
+                {
                     let mut s = write_state(state);
-                    s.reset_history_page();
                     s.router_slot_id.clear();
                     s.router_project_key = if is_all { "all".into() } else { pk.to_string() };
-                    if is_all && s.router_slot_id.is_empty() {
-                        s.router_scoped_days.clear();
-                    }
                     s.revs.router += 1;
-                    !is_all || !s.router_slot_id.is_empty() || s.router_history_mode
-                };
-                if need_fetch {
-                    trigger_router_history_fetch(state.clone(), main_hwnd, rt);
                 }
                 notify_state_dirty(state, main_hwnd);
             }
-        }
-        "selectRouterSlot" => {
-            let sid = v
-                .get("slotId")
-                .and_then(|x| x.as_str())
-                .map(str::trim)
-                .unwrap_or("");
-            let need_fetch = {
-                let mut s = write_state(state);
-                s.reset_history_page();
-                s.router_slot_id = sid.to_string();
-                if sid.is_empty() && s.router_project_key == "all" {
-                    s.router_scoped_days.clear();
-                }
-                s.revs.router += 1;
-                !sid.is_empty() || s.router_project_key != "all" || s.router_history_mode
-            };
-            if need_fetch {
-                trigger_router_history_fetch(state.clone(), main_hwnd, rt);
-            }
-            notify_state_dirty(state, main_hwnd);
         }
         "setRouterViewMode" => {
             {
@@ -605,181 +580,7 @@ pub fn handle_webview_message(
                 }
                 s.revs.router += 1;
             }
-            trigger_router_history_fetch(state.clone(), main_hwnd, rt);
             notify_state_dirty(state, main_hwnd);
-        }
-        "setRouterFilters" => {
-            {
-                let mut s = write_state(state);
-                if let Some(cat) = v.get("category").and_then(|x| x.as_str()) {
-                    s.router_history_category = cat.to_string();
-                }
-                if let Some(out) = v.get("outcome").and_then(|x| x.as_str()) {
-                    s.router_history_outcome = out.to_string();
-                }
-                if let Some(q) = v.get("query").and_then(|x| x.as_str()) {
-                    s.router_history_query = q.to_string();
-                }
-                if let Some(off) = v.get("offset").and_then(|x| x.as_u64()) {
-                    let offset = off as usize;
-                    s.reset_history_page();
-                    s.router_history_offset = offset;
-                }
-                s.revs.router += 1;
-            }
-            trigger_router_history_fetch(state.clone(), main_hwnd, rt);
-            notify_state_dirty(state, main_hwnd);
-        }
-        "exportRouterCsv" => {
-            let pk = v
-                .get("projectKey")
-                .and_then(|x| x.as_str())
-                .map(String::from)
-                .unwrap_or_else(|| read_state(state).router_project_key.clone());
-            return Some(UiCommand::ExportRouterCsv(pk));
-        }
-        "routerControl" => {
-            let project_key = v
-                .get("projectKey")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            let request_id = v
-                .get("requestId")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            let ctrl_action = v
-                .get("controlAction")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            let queue_version = v
-                .get("queueVersion")
-                .and_then(|x| x.as_str())
-                .map(String::from);
-            let position = v.get("position").and_then(|x| x.as_i64());
-            let queued_only = v.get("queuedOnly").and_then(|x| x.as_bool()).unwrap_or(false);
-            let (instance_id, stale, zh, action, native_stop) = {
-                let s = read_state(state);
-                let router = &s.router;
-                let mut action = ctrl_action.clone();
-                let mut stop = None;
-                let valid = if queued_only || ctrl_action == "move" {
-                    s.router_project_key == project_key
-                        && queue_version.as_ref().is_some_and(|v| !v.is_empty())
-                        && router.direct_queued.iter().any(|item| {
-                            item["projectKey"] == project_key
-                                && item["requestId"].as_str().or_else(|| item["id"].as_str())
-                                    == Some(request_id.as_str())
-                                && item["version"].as_str().or_else(|| item["queueVersion"].as_str())
-                                    == queue_version.as_deref()
-                                && match ctrl_action.as_str() {
-                                    "cancel" => queued_only && position.is_none(),
-                                    "move" => {
-                                        !queued_only
-                                            && position.is_some_and(|n| {
-                                                n > 0
-                                                    && (n == 1
-                                                        || item["rank"]
-                                                            .as_i64()
-                                                            .is_some_and(|rank| rank.abs_diff(n) == 1))
-                                            })
-                                    }
-                                    _ => false,
-                                }
-                        })
-                } else {
-                    position.is_none()
-                        && queue_version.is_none()
-                        && router.active_views.iter().any(|view| {
-                            if view["projectKey"] != project_key
-                                || !zgs_core::router::direct_view_active_request(view)
-                                    .is_some_and(|a| a["requestId"] == request_id)
-                            {
-                                return false;
-                            }
-                            match ctrl_action.as_str() {
-                                "cancel" | "release" => true,
-                                "stop" => {
-                                    let primary = &view["resourceRecovery"]["primary"];
-                                    let Some(qualified) = primary["action"].as_str().filter(|x| !x.is_empty())
-                                    else {
-                                        return false;
-                                    };
-                                    action = qualified.into();
-                                    stop =
-                                        primary["nativeStop"].as_str().filter(|n| !n.is_empty()).map(String::from);
-                                    stop.is_some()
-                                }
-                                _ => false,
-                            }
-                        })
-                };
-                let fresh =
-                    router.observed_at.is_some_and(|ts| (0..=10).contains(&(Utc::now() - ts).num_seconds()));
-                (
-                    router.instance_id.clone(),
-                    !router.available || router.stale || !valid || !fresh || v["instanceId"] != router.instance_id,
-                    s.settings.locale.to_ascii_lowercase().starts_with("zh"),
-                    action,
-                    stop,
-                )
-            };
-            if stale || instance_id.is_empty() || project_key.is_empty() || request_id.is_empty() || ctrl_action.is_empty() {
-                if let Ok(mut s) = state.write() {
-                    s.set_operation(
-                        "routerControl",
-                        "error",
-                        if zh {
-                            "Router 离线或目标状态已过期，无法执行控制操作"
-                        } else {
-                            "Router offline or stale; control rejected"
-                        },
-                    );
-                }
-                notify_state_dirty(state, main_hwnd);
-                return None;
-            }
-            let st2 = state.clone();
-            rt.spawn(async move {
-                let client = RouterClient::default();
-                let res = client
-                    .send_qualified_control(
-                        &instance_id,
-                        &project_key,
-                        &request_id,
-                        &action,
-                        queue_version.as_deref(),
-                        position,
-                        queued_only,
-                        native_stop.as_deref(),
-                    )
-                    .await;
-                if let Ok(mut s) = st2.write() {
-                    match res {
-                        Ok(_) => s.set_operation(
-                            "routerControl",
-                            "success",
-                            if zh {
-                                format!("Router 控制指令已提交：{ctrl_action}")
-                            } else {
-                                format!("Router control sent: {ctrl_action}")
-                            },
-                        ),
-                        Err(e) => s.set_operation(
-                            "routerControl",
-                            "error",
-                            if zh {
-                                format!("Router 控制失败：{e}")
-                            } else {
-                                format!("Router control failed: {e}")
-                            },
-                        ),
-                    }
-                }
-                notify_state_dirty(&st2, main_hwnd);
-            });
         }
         "clearFocusCard" => {
             if let Ok(mut s) = state.write() {
@@ -819,7 +620,6 @@ pub fn handle_webview_message(
             let mut wake_quota = false;
             let mut wake_forecast = false;
             let mut wake_mail_sync = false;
-            let mut reload_router_hist = false;
             let mut should_save = true;
             {
                 let mut s = write_state(state);
@@ -859,9 +659,7 @@ pub fn handle_webview_message(
                     }
                     "routerHistoryScope" => {
                         if let Some(x) = val.as_str() {
-                            s.reset_history_page();
                             s.settings.router_history_scope = x.to_string();
-                            reload_router_hist = true;
                         }
                     }
                     "locale" => {
@@ -1040,9 +838,6 @@ pub fn handle_webview_message(
                 let st_m = state.clone();
                 rt.spawn_blocking(move || refresh_mail_sync_status_cache(&st_m, main_hwnd));
                 read_state(state).coords.mail_sync_wake.notify_one();
-            }
-            if reload_router_hist {
-                trigger_router_history_fetch(state.clone(), main_hwnd, rt);
             }
             save_settings_bg(state, rt, main_hwnd);
             notify_state_dirty(state, main_hwnd);

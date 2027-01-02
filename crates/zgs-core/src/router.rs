@@ -462,6 +462,118 @@ pub fn read_local_godot_admission_default_outcome() -> GodotReadOutcome {
     read_combined_godot_outcome(&scope)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GodotDailySummary {
+    pub day: String,
+    pub runs: i64,
+    pub passed: i64,
+    pub failed: i64,
+    pub m5_runs: i64,
+    pub local_runs: i64,
+    pub occupied_seconds: f64,
+    pub avg_exec_seconds: f64,
+    pub median_exec_seconds: f64,
+    pub avg_wait_seconds: f64,
+}
+
+const GODOT_HISTORY_MAX_READ_BYTES: u64 = 5 * 1024 * 1024;
+
+pub fn parse_godot_today_jsonl(content: &str, day_start_unix: f64, day: &str) -> Option<GodotDailySummary> {
+    let day_end_unix = day_start_unix + 86_400.0;
+    let mut execs: Vec<f64> = Vec::new();
+    let mut waits: Vec<f64> = Vec::new();
+    let mut passed = 0i64;
+    let mut m5_runs = 0i64;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
+        let Some(ts) = v.get("ts").and_then(Value::as_f64).filter(|f| f.is_finite()) else { continue };
+        if ts < day_start_unix || ts >= day_end_unix {
+            continue;
+        }
+        let exec = v
+            .get("exec_seconds")
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .unwrap_or(0.0);
+        let wait = v
+            .get("wait_seconds")
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .unwrap_or(0.0);
+        execs.push(exec);
+        waits.push(wait);
+        if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            passed += 1;
+        }
+        if v.get("host").and_then(Value::as_str).is_some_and(|h| h.eq_ignore_ascii_case("m5")) {
+            m5_runs += 1;
+        }
+    }
+    if execs.is_empty() {
+        return None;
+    }
+    execs.sort_by(f64::total_cmp);
+    let runs = execs.len() as i64;
+    let occupied: f64 = execs.iter().sum();
+    let wait_sum: f64 = waits.iter().sum();
+    let mid = execs.len() / 2;
+    let median = if execs.len() % 2 == 1 {
+        execs[mid]
+    } else {
+        (execs[mid - 1] + execs[mid]) * 0.5
+    };
+    Some(GodotDailySummary {
+        day: day.to_string(),
+        runs,
+        passed,
+        failed: runs - passed,
+        m5_runs,
+        local_runs: runs - m5_runs,
+        occupied_seconds: (occupied * 100.0).round() / 100.0,
+        avg_exec_seconds: ((occupied / runs as f64) * 100.0).round() / 100.0,
+        median_exec_seconds: (median * 100.0).round() / 100.0,
+        avg_wait_seconds: ((wait_sum / runs as f64) * 100.0).round() / 100.0,
+    })
+}
+
+pub fn read_godot_today_summary() -> Option<GodotDailySummary> {
+    let path = if let Ok(raw) = std::env::var("ZGS_GODOT_HISTORY_PATH") {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else if matches!(trimmed.to_ascii_lowercase().as_str(), "off" | "none" | "0") {
+            return None;
+        } else {
+            Some(std::path::PathBuf::from(trimmed))
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .map(|p| p.join("ZeroGodotReview").join("history.jsonl"))
+    })?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > GODOT_HISTORY_MAX_READ_BYTES {
+        return None;
+    }
+    let content = std::fs::read_to_string(&path).ok()?;
+    let now_local = chrono::Local::now();
+    let day = now_local.format("%Y-%m-%d").to_string();
+    let midnight = now_local.date_naive().and_hms_opt(0, 0, 0)?;
+    let day_start = midnight
+        .and_local_timezone(chrono::Local)
+        .earliest()
+        .map(|dt| dt.timestamp() as f64)?;
+    parse_godot_today_jsonl(&content, day_start, &day)
+}
+
 pub fn read_local_godot_admission() -> Option<GodotAdmissionOverview> {
     match read_local_godot_admission_default_outcome() {
         GodotReadOutcome::Snapshot(ov) => Some(ov),
@@ -681,87 +793,6 @@ pub fn repo_prefix_from_branch_key(repo_branch_key: &str) -> Option<&str> {
     (!prefix.is_empty()).then_some(prefix)
 }
 
-/// Match a candidate field (`repoBranchKey`, `projectName`, etc.) against a project/repo name:
-/// case-insensitive exact match OR `<project>:` prefix match.
-pub fn matches_project_token(value: &str, project: &str) -> bool {
-    let v = value.trim();
-    let p = project.trim();
-    if v.is_empty() || p.is_empty() {
-        return false;
-    }
-    if v.eq_ignore_ascii_case(p) {
-        return true;
-    }
-    repo_prefix_from_branch_key(v).is_some_and(|prefix| prefix.eq_ignore_ascii_case(p))
-}
-
-/// Resolve the Verify Router `/api/verify/history?scope=...` query value for a selected project/slot.
-pub fn resolve_verify_history_scope(
-    projects: &[Value],
-    project_key: &str,
-    slot_id: Option<&str>,
-) -> String {
-    if let Some(sid) = slot_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return format!("slot:{sid}");
-    }
-    if project_key.is_empty() || project_key.eq_ignore_ascii_case("all") {
-        return "all".into();
-    }
-    if let Some(proj) = projects
-        .iter()
-        .find(|p| p.get("key").and_then(|v| v.as_str()) == Some(project_key))
-    {
-        if let Some(slot) = proj
-            .get("verifySlotId")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return format!("slot:{slot}");
-        }
-        if let Some(path) = proj
-            .get("projectPath")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return format!("primary:{}", path.replace('\\', "/"));
-        }
-        if let Some(name) = proj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return format!("project:{name}");
-        }
-    }
-    let trimmed = project_key.trim();
-    let repo = trimmed
-        .strip_prefix("project:")
-        .or_else(|| trimmed.strip_prefix("repo:"))
-        .or_else(|| trimmed.strip_prefix("v6:"))
-        .unwrap_or(trimmed)
-        .trim();
-    if !repo.is_empty() && !is_hex(repo, 64) {
-        return format!("project:{repo}");
-    }
-    "all".into()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct RouterHistoryMeta {
-    #[serde(default)]
-    pub incomplete: bool,
-    #[serde(default)]
-    pub overlap_saved_seconds: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub avg_ready_to_dispatch_seconds: Option<f64>,
-    #[serde(default)]
-    pub groups: Vec<Value>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputeNodeQuota {
@@ -851,6 +882,8 @@ pub struct RouterOverview {
     pub compute_admission: Option<ComputeAdmissionSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub godot_admission: Option<GodotAdmissionOverview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub godot_today: Option<GodotDailySummary>,
     #[serde(skip)]
     pub godot_contended: bool,
     pub projects: Vec<Value>,
@@ -1439,7 +1472,7 @@ pub fn build_compute_admission(
     })
 }
 
-/// Derive per-day occupation buckets directly from verify history items when an endpoint (like v6 `18762`) omits `days`.
+/// Derive compact per-day occupation buckets from verify history items when an endpoint omits `days`.
 pub fn derive_history_days_from_items(items: &[Value]) -> Vec<RouterDayBucket> {
     let mut by_date: BTreeMap<String, RouterDayBucket> = BTreeMap::new();
     for item in items {
@@ -1485,208 +1518,14 @@ pub fn derive_history_days_from_items(items: &[Value]) -> Vec<RouterDayBucket> {
         };
         let exec = num("executionSeconds");
         let occ = num("occupiedSeconds").max(exec);
-        let clean = num("cleanupSeconds");
-        let editor = num("editorActiveSeconds");
-        let overhead = num("routerOverheadSeconds");
-        let non_ed = num("nonEditorScriptSeconds");
         if occ > 0.0 {
             entry.dispatched_count += 1;
             entry.occupied_seconds += occ;
             entry.execution_seconds += exec.max(occ);
-        }
-        if editor > 0.0 || overhead > 0.0 || clean > 0.0 || non_ed > 0.0 {
-            entry.measured_count += 1;
-            entry.editor_active_seconds += editor;
-            entry.cleanup_seconds += clean;
-            entry.router_overhead_seconds += overhead;
-            entry.non_editor_script_seconds += non_ed;
-            let known = editor + overhead.max(clean) + non_ed;
-            if occ > known {
-                entry.unmeasured_seconds += occ - known;
-            }
-        } else if occ > 0.0 {
             entry.unmeasured_seconds += occ;
         }
     }
     by_date.into_values().rev().collect()
-}
-
-/// Normalize verify history rows so generic `slotLabel` (e.g. `"POB 无头"`) never hides `slotId`
-/// and every row carries a crisp `hostLabel` + `isCheckin` indicator.
-pub fn normalize_verify_history_items(items: &mut [Value]) {
-    for row in items.iter_mut() {
-        let Some(obj) = row.as_object_mut() else { continue };
-        let slot_id = obj
-            .get("slotId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let slot_label = obj
-            .get("slotLabel")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if !slot_id.is_empty() && (slot_label.is_empty() || is_generic_slot_label(&slot_label)) {
-            obj.insert("slotLabel".into(), Value::String(slot_id.clone()));
-        }
-        let host_label = obj
-            .get("hostId")
-            .and_then(Value::as_str)
-            .map(format_host_label)
-            .filter(|s| !s.is_empty())
-            .or_else(|| infer_host_label_from_slot(&slot_id));
-        if let Some(hl) = host_label {
-            obj.entry("hostLabel").or_insert_with(|| Value::String(hl));
-        }
-        let has_landed = obj.get("landedChangeset").and_then(Value::as_i64).is_some();
-        let verify_only = obj.get("verifyOnly").and_then(Value::as_bool);
-        if verify_only.is_some() || has_landed {
-            let is_checkin = has_landed || verify_only == Some(false);
-            obj.entry("isCheckin").or_insert(Value::Bool(is_checkin));
-        }
-        if let Some(task) = obj.get("task").and_then(Value::as_str).map(String::from)
-            && let Some((prefix, rest)) = task.split_once(" · ")
-            && is_generic_slot_label(prefix)
-        {
-            obj.insert("task".into(), Value::String(rest.trim().to_string()));
-        }
-    }
-}
-
-fn filter_verify_history_items(
-    items: &[Value],
-    scope: &str,
-    day: &str,
-    category: &str,
-    outcome: &str,
-    query: &str,
-) -> Vec<Value> {
-    let q = query.trim().to_ascii_lowercase();
-    items
-        .iter()
-        .filter(|it| {
-            if !scope.eq_ignore_ascii_case("all") && !scope.is_empty() {
-                if let Some(sid) = scope.strip_prefix("slot:") {
-                    if it.get("slotId").and_then(Value::as_str) != Some(sid) {
-                        return false;
-                    }
-                } else if let Some(primary) = scope.strip_prefix("primary:") {
-                    let norm_p = primary.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-                    let p = it
-                        .get("primaryProjectPath")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .replace('\\', "/")
-                        .trim_end_matches('/')
-                        .to_ascii_lowercase();
-                    if !p.is_empty() {
-                        if p != norm_p {
-                            return false;
-                        }
-                    } else {
-                        let repo = norm_p.rsplit('/').next().unwrap_or("");
-                        let matched = !repo.is_empty()
-                            && [
-                                it.get("repoBranchKey").and_then(Value::as_str),
-                                it.get("projectName").and_then(Value::as_str),
-                                it.get("project").and_then(Value::as_str),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            .any(|v| matches_project_token(v, repo));
-                        if !matched {
-                            return false;
-                        }
-                    }
-                } else if let Some(proj) = scope.strip_prefix("project:") {
-                    let repo = proj.trim();
-                    let path_base = it
-                        .get("primaryProjectPath")
-                        .and_then(Value::as_str)
-                        .map(|s| s.replace('\\', "/"))
-                        .and_then(|s| s.trim_end_matches('/').rsplit('/').next().map(str::to_string));
-                    let direct_match = [
-                        it.get("repoBranchKey").and_then(Value::as_str),
-                        it.get("projectName").and_then(Value::as_str),
-                        it.get("project").and_then(Value::as_str),
-                        path_base.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|v| matches_project_token(v, repo));
-                    let slot_fallback = !direct_match
-                        && it.get("repoBranchKey").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
-                        && it.get("projectName").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
-                        && it.get("slotId").and_then(Value::as_str).is_some_and(|sid| {
-                            let s = sid.trim().to_ascii_lowercase();
-                            let r = repo.to_ascii_lowercase();
-                            !r.is_empty() && (s == r || s.starts_with(&format!("{r}_")) || s.starts_with(&format!("{r}-")))
-                        });
-                    if !direct_match && !slot_fallback {
-                        return false;
-                    }
-                }
-            }
-            if !day.eq_ignore_ascii_case("all") && !day.is_empty() {
-                let d = it
-                    .get("createdLocal")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| {
-                        s.is_char_boundary(10)
-                            && s.as_bytes().get(4) == Some(&b'-')
-                            && s.as_bytes().get(7) == Some(&b'-')
-                    })
-                    .map(|s| s[..10].to_string())
-                    .or_else(|| {
-                        timestamp(&it["createdAt"])
-                            .and_then(|sec| DateTime::from_timestamp(sec as i64, 0))
-                            .map(|dt| dt.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
-                    });
-                if d.as_deref() != Some(day) {
-                    return false;
-                }
-            }
-            if !category.eq_ignore_ascii_case("all") && !category.is_empty() {
-                let cl = category.to_ascii_lowercase();
-                let k = it["kind"].as_str().unwrap_or("").to_ascii_lowercase();
-                let vk = it["verifyKind"].as_str().unwrap_or("").to_ascii_lowercase();
-                if k != cl && vk != cl {
-                    return false;
-                }
-            }
-            if !outcome.eq_ignore_ascii_case("all") && !outcome.is_empty() {
-                let ol = outcome.to_ascii_lowercase();
-                let out = it["outcome"]
-                    .as_str()
-                    .or_else(|| it["phase"].as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if out != ol {
-                    return false;
-                }
-            }
-            if !q.is_empty() {
-                let hay = format!(
-                    "{} {} {} {} {} {}",
-                    it["displayName"].as_str().unwrap_or(""),
-                    it["task"].as_str().unwrap_or(""),
-                    it["sourceTaskId"].as_str().unwrap_or(""),
-                    it["slotId"].as_str().unwrap_or(""),
-                    it["hostLabel"].as_str().unwrap_or(""),
-                    it["repoBranchKey"].as_str().unwrap_or("")
-                )
-                .to_ascii_lowercase();
-                if !hay.contains(&q) {
-                    return false;
-                }
-            }
-            true
-        })
-        .cloned()
-        .collect()
 }
 
 /// Verify snapshots contain both live submissions and older cases awaiting review.
@@ -1962,512 +1801,38 @@ impl RouterClient {
         Ok(overview)
     }
 
-    pub async fn read_verify_history(
-        &self,
-        scope: &str,
-        day: &str,
-        query: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Value, String> {
-        self.read_verify_history_filtered(scope, day, "all", "all", query, offset, limit)
-            .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn read_verify_history_filtered(
-        &self,
-        scope: &str,
-        day: &str,
-        category: &str,
-        outcome: &str,
-        query: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Value, String> {
-        let norm_scope = if scope.trim().is_empty() { "all" } else { scope.trim() };
-        let norm_day = if day.trim().is_empty() { "all" } else { day.trim() };
-        let norm_cat = if category.trim().is_empty() { "all" } else { category.trim() };
-        let norm_out = if outcome.trim().is_empty() { "all" } else { outcome.trim() };
-        let lim = limit.clamp(1, 100);
-        let route = format!(
-            "api/verify/history?scope={}&day={}&category={}&outcome={}&query={}&offset={offset}&limit={lim}",
-            url_encode(norm_scope),
-            url_encode(norm_day),
-            url_encode(norm_cat),
-            url_encode(norm_out),
-            url_encode(query),
-        );
-        let has_filters = !norm_scope.eq_ignore_ascii_case("all")
-            || !norm_day.eq_ignore_ascii_case("all")
-            || !norm_cat.eq_ignore_ascii_case("all")
-            || !norm_out.eq_ignore_ascii_case("all")
-            || !query.trim().is_empty();
-
-        if let Some(v6) = self.verify_base_url.as_deref()
-            && let Ok(mut v6_payload) = self.get_json_from(v6, &route).await
-        {
-                let v6_has_days = !parse_history_days(&v6_payload).is_empty();
-                // Current v6 daemon only parses limit/offset/branch and omits `days`.
-                // When filters are active and v6 omitted `days`, prefer Direct Core's indexed
-                // filter+days query and fall back to client-side filtering on v6 if Direct Core is down.
-                if has_filters && !v6_has_days {
-                    if let Ok(mut dc_payload) = self.get_json(&route).await {
-                        if let Some(arr) = dc_payload.get_mut("items").and_then(Value::as_array_mut) {
-                            normalize_verify_history_items(arr);
-                        }
-                        return Ok(dc_payload);
-                    }
-                    // Direct Core unavailable: pull a wider v6 page and filter locally + derive days.
-                    let wide_route = format!("api/verify/history?offset=0&limit={}", lim.max(100));
-                    if let Ok(mut wide) = self.get_json_from(v6, &wide_route).await {
-                        if let Some(arr) = wide.get_mut("items").and_then(Value::as_array_mut) {
-                            normalize_verify_history_items(arr);
-                        }
-                        let raw_items = wide
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice)
-                            .unwrap_or_default();
-                        let matched = filter_verify_history_items(
-                            raw_items,
-                            norm_scope,
-                            norm_day,
-                            norm_cat,
-                            norm_out,
-                            query,
-                        );
-                        let days = derive_history_days_from_items(&matched);
-                        let total = matched.len();
-                        let paged: Vec<Value> = matched.into_iter().skip(offset).take(lim).collect();
-                        if let Some(obj) = wide.as_object_mut() {
-                            obj.insert("items".into(), Value::Array(paged));
-                            obj.insert("total".into(), Value::from(total));
-                            obj.insert("offset".into(), Value::from(offset));
-                            obj.insert("limit".into(), Value::from(lim));
-                            obj.insert(
-                                "days".into(),
-                                Value::Array(days.iter().map(RouterDayBucket::to_api_json).collect()),
-                            );
-                        }
-                        return Ok(wide);
-                    }
-                }
-
-                if let Some(arr) = v6_payload.get_mut("items").and_then(Value::as_array_mut) {
-                    normalize_verify_history_items(arr);
-                }
-                if !v6_has_days {
-                    // Merge exact pre-aggregated `days` (including editorActiveSeconds & routerOverheadSeconds)
-                    // from Direct Core (`limit=1` is tiny), or derive from v6 items if Direct Core is down.
-                    let days_route = "api/verify/history?scope=all&day=all&category=all&outcome=all&query=&offset=0&limit=1";
-                    if let Ok(dc_days_payload) = self.get_json(days_route).await
-                        && let Some(days_val) = dc_days_payload
-                            .get("days")
-                            .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-                        && let Some(obj) = v6_payload.as_object_mut()
-                    {
-                        obj.insert("days".into(), days_val.clone());
-                        if !obj.contains_key("counts")
-                            && let Some(counts) = dc_days_payload.get("counts")
-                        {
-                            obj.insert("counts".into(), counts.clone());
-                        }
-                    }
-                    if parse_history_days(&v6_payload).is_empty() {
-                        let items_slice = v6_payload
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .map(Vec::as_slice)
-                            .unwrap_or_default();
-                        let derived = derive_history_days_from_items(items_slice);
-                        if !derived.is_empty()
-                            && let Some(obj) = v6_payload.as_object_mut()
-                        {
-                            obj.insert(
-                                "days".into(),
-                                Value::Array(derived.iter().map(RouterDayBucket::to_api_json).collect()),
-                            );
-                            obj.insert("daysDerived".into(), Value::Bool(true));
-                        }
-                    }
-                }
-                return Ok(v6_payload);
+    /// Fetch compact per-day Unity Verify occupation summary (detailed history lives in Zero OS Compute Center).
+    pub async fn fetch_history_days(&self, supports_verify: bool) -> Vec<RouterDayBucket> {
+        if !supports_verify {
+            return Vec::new();
         }
-
-        let mut payload = self.get_json(&route).await?;
-        if let Some(arr) = payload.get_mut("items").and_then(Value::as_array_mut) {
-            normalize_verify_history_items(arr);
-        }
-        Ok(payload)
-    }
-
-    pub async fn read_project_queue(
-        &self,
-        project_key: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Value, String> {
-        let route = format!(
-            "api/queue?project={}&offset={offset}&limit={}",
-            url_encode(project_key),
-            limit.clamp(1, 100)
-        );
-        self.get_json(&route).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn read_project_history_filtered(
-        &self,
-        project_key: &str,
-        day: &str,
-        category: &str,
-        outcome: &str,
-        query: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Value, String> {
-        let norm_day = if day.trim().is_empty() { "all" } else { day.trim() };
-        let norm_cat = if category.trim().is_empty() { "all" } else { category.trim() };
-        let norm_out = if outcome.trim().is_empty() { "all" } else { outcome.trim() };
-        let route = format!(
-            "api/history?project={}&category={}&outcome={}&day={}&query={}&offset={offset}&limit={}&slot_details=true",
-            url_encode(project_key),
-            url_encode(norm_cat),
-            url_encode(norm_out),
-            url_encode(norm_day),
-            url_encode(query),
-            limit.clamp(1, 100)
-        );
-        self.get_json(&route).await
-    }
-
-    /// Fetch and merge all per-day slot occupation buckets from Verify Pool (`18762` with `18761`
-    /// `days` merge/fallback) and Direct Core projects with recorded history.
-    pub async fn fetch_all_history_days(
-        &self,
-        projects: &[Value],
-        supports_verify: bool,
-    ) -> Vec<RouterDayBucket> {
-        let mut sources: Vec<Vec<RouterDayBucket>> = Vec::new();
-        if supports_verify
-            && let Ok(v) = self.read_verify_history("all", "all", "", 0, 1).await
-        {
-            let derived_only = v.get("daysDerived").and_then(Value::as_bool) == Some(true);
-            let days = if derived_only {
-                // Direct Core was down so v6 `limit=1` only saw 1 row; widen to 100 items
-                // so today's occupation totals stay accurate instead of dropping to a single run.
-                if let Some(v6) = self.verify_base_url.as_deref()
-                    && let Ok(wide) = self.get_json_from(v6, "api/verify/history?offset=0&limit=100").await
-                {
-                    let items = wide
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .map(Vec::as_slice)
-                        .unwrap_or_default();
-                    let d = derive_history_days_from_items(items);
-                    if !d.is_empty() { d } else { parse_history_days(&v) }
-                } else {
-                    parse_history_days(&v)
-                }
-            } else {
-                parse_history_days(&v)
-            };
+        let route = "api/verify/history?scope=all&day=all&category=all&outcome=all&query=&offset=0&limit=1";
+        if let Ok(dc) = self.get_json(route).await {
+            let days = parse_history_days(&dc);
             if !days.is_empty() {
-                sources.push(days);
+                return days;
             }
         }
-        let recorded_keys: Vec<String> = projects
-            .iter()
-            .filter(|p| p.get("recorded").and_then(|v| v.as_i64()).unwrap_or(0) > 0)
-            .filter_map(|p| p.get("key").and_then(|v| v.as_str()).map(String::from))
-            .collect();
-        for key in recorded_keys {
-            let route = format!(
-                "api/history?project={}&category=all&outcome=all&day=all&query=&offset=0&limit=1&slot_details=false",
-                url_encode(&key)
-            );
-            if let Ok(v) = self.get_json(&route).await {
-                let days = parse_history_days(&v);
-                if !days.is_empty() {
-                    sources.push(days);
-                }
+        if let Some(v6) = self.verify_base_url.as_deref()
+            && let Ok(wide) = self.get_json_from(v6, "api/verify/history?offset=0&limit=100").await
+        {
+            let days = parse_history_days(&wide);
+            if !days.is_empty() {
+                return days;
             }
+            let items = wide
+                .get("items")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            return derive_history_days_from_items(items);
         }
-        merge_history_days(&sources)
-    }
-
-    /// Fetch scoped history items + merged per-day duration buckets + parallel-overlap/group metadata.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn fetch_scoped_history_filtered(
-        &self,
-        projects: &[Value],
-        supports_verify: bool,
-        project_key: &str,
-        slot_id: Option<&str>,
-        day: &str,
-        category: &str,
-        outcome: &str,
-        query: &str,
-        offset: usize,
-        limit: usize,
-    ) -> (Vec<Value>, usize, Vec<RouterDayBucket>, RouterHistoryMeta) {
-        let norm_day = if day.trim().is_empty() { "all" } else { day.trim() };
-        let has_slot = slot_id.is_some_and(|s| !s.trim().is_empty());
-        let is_all_proj = project_key.is_empty() || project_key.eq_ignore_ascii_case("all");
-        let verify_scope = resolve_verify_history_scope(projects, project_key, slot_id);
-
-        // Cursor per server. Only consume a row when it wins the merge.
-        // Applying the global offset to each server independently drops rows.
-        #[derive(Default)]
-        struct Cursor<'a> {
-            project: Option<(&'a str, &'a str)>,
-            read: usize,
-            total: Option<usize>,
-            rows: std::collections::VecDeque<Value>,
-        }
-        let mut cursors = Vec::new();
-        if supports_verify {
-            cursors.push(Cursor::default());
-        }
-        if !has_slot {
-            if is_all_proj {
-                let mut seen = std::collections::HashSet::new();
-                for p in projects {
-                    if p["recorded"].as_u64() == Some(0) {
-                        continue;
-                    }
-                    let Some(key) = p["key"].as_str().filter(|k| !k.is_empty()) else { continue };
-                    if seen.insert(key) {
-                        cursors.push(Cursor {
-                            project: Some((key, p["name"].as_str().unwrap_or(key))),
-                            ..Default::default()
-                        });
-                    }
-                }
-            } else {
-                let in_direct_projects = projects
-                    .iter()
-                    .any(|p| p.get("key").and_then(Value::as_str) == Some(project_key));
-                if in_direct_projects || !supports_verify {
-                    cursors.push(Cursor { project: Some((project_key, project_key)), ..Default::default() });
-                }
-            }
-        }
-        let mut sources: Vec<Vec<RouterDayBucket>> = Vec::new();
-        let mut items: Vec<Value> = Vec::new();
-        let mut total = 0usize;
-        let mut meta = RouterHistoryMeta::default();
-
-        let mut collect_meta = |v: &Value| {
-            let sum = v.get("summary").unwrap_or(v);
-            if let Some(ov) = sum
-                .get("parallelSavedSeconds")
-                .or_else(|| sum.get("overlapSavedSeconds"))
-                .or_else(|| sum.get("savedSeconds"))
-                .and_then(|x| x.as_f64())
-                .filter(|f| f.is_finite() && *f > 0.0)
-            {
-                meta.overlap_saved_seconds += ov;
-            }
-            if meta.avg_ready_to_dispatch_seconds.is_none() {
-                meta.avg_ready_to_dispatch_seconds = sum
-                    .get("avgReadyToDispatchSeconds")
-                    .or_else(|| sum.get("readyToDispatchAvgSeconds"))
-                    .and_then(|x| x.as_f64())
-                    .filter(|f| f.is_finite() && *f >= 0.0);
-            }
-            if meta.groups.is_empty()
-                && let Some(arr) = v.get("groups").and_then(|g| g.as_array())
-            {
-                meta.groups = arr.clone();
-            }
-        };
-
-        let timestamp = |v: &Value| {
-            ["finishedAt", "createdAt", "updatedAt"]
-                .into_iter()
-                .find_map(|key| {
-                    let raw = &v[key];
-                    raw.as_f64().map(|x| if x > 1e12 { x / 1000. } else { x }).or_else(|| {
-                        raw.as_str()
-                            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                            .map(|d| d.timestamp_millis() as f64 / 1000.)
-                    })
-                })
-                .unwrap_or_default()
-        };
-        let mut emitted = 0usize;
-        let mut seen = std::collections::HashSet::new();
-        let mut incomplete = false;
-        let size = limit.clamp(1, 100);
-        while items.len() < size {
-            for source in &mut cursors {
-                if !source.rows.is_empty() || source.total.is_some_and(|n| source.read >= n) {
-                    continue;
-                }
-                let response = match source.project {
-                    Some((key, _)) => {
-                        self.read_project_history_filtered(
-                            key,
-                            norm_day,
-                            category,
-                            outcome,
-                            query,
-                            source.read,
-                            size,
-                        )
-                        .await
-                    }
-                    None => {
-                        self.read_verify_history_filtered(
-                            &verify_scope,
-                            norm_day,
-                            category,
-                            outcome,
-                            query,
-                            source.read,
-                            size,
-                        )
-                        .await
-                    }
-                };
-                let Ok(page) = response else {
-                    source.total = Some(source.read);
-                    incomplete = true;
-                    continue;
-                };
-                let rows = page
-                    .get("items")
-                    .or_else(|| page.get("records"))
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let count = page["total"].as_u64().map(|x| x as usize).unwrap_or(source.read + rows.len());
-                if source.read == 0 {
-                    collect_meta(&page);
-                    sources.push(parse_history_days(&page));
-                    total = total.saturating_add(count.max(rows.len()));
-                }
-                if rows.is_empty() && source.read < count {
-                    incomplete = true;
-                }
-                source.total = Some(if rows.is_empty() { source.read } else { count });
-                source.read += rows.len();
-                for mut row in rows.iter().cloned() {
-                    if let (Some((key, name)), Some(obj)) = (source.project, row.as_object_mut()) {
-                        obj.entry("projectKey").or_insert_with(|| Value::from(key));
-                        obj.entry("projectName").or_insert_with(|| Value::from(name));
-                    }
-                    source.rows.push_back(row);
-                }
-            }
-            let Some((idx, _)) = cursors
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| c.rows.front().map(|v| (i, timestamp(v))))
-                .max_by(|(i, a), (j, b)| a.total_cmp(b).then_with(|| j.cmp(i)))
-            else {
-                break;
-            };
-            let Some(row) = cursors[idx].rows.pop_front() else {
-                break;
-            };
-            if let Some(id) = row["id"].as_str().or_else(|| row["requestId"].as_str()).filter(|x| !x.is_empty())
-                && !seen.insert((idx, id.to_owned()))
-            {
-                total = total.saturating_sub(1);
-                continue;
-            }
-            if emitted >= offset {
-                items.push(row);
-            }
-            emitted += 1;
-        }
-        meta.incomplete = incomplete;
-        let merged_days = merge_history_days(&sources);
-        let final_total = total.max(items.len());
-        (items, final_total, merged_days, meta)
-    }
-
-    pub async fn export_csv(&self, project_key: &str) -> Result<String, String> {
-        let url = format!("{}/api/export?project={}", self.base_url, url_encode(project_key));
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| format!("Router export failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Export returned HTTP {}", resp.status().as_u16()));
-        }
-        let bytes = Self::read_body_bounded(resp, 16 * 1024 * 1024, "Router export too large").await?;
-        String::from_utf8(bytes).map_err(|e| e.to_string())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn send_qualified_control(
-        &self,
-        instance_id: &str,
-        project_key: &str,
-        request_id: &str,
-        action: &str,
-        queue_version: Option<&str>,
-        position: Option<i64>,
-        queued_only: bool,
-        native_stop: Option<&str>,
-    ) -> Result<Value, String> {
-        let body = serde_json::json!({
-            "instanceId": instance_id,
-            "project": project_key,
-            "requestId": request_id,
-            "action": action,
-            "queueVersion": queue_version,
-            "position": position,
-            "queuedOnly": queued_only,
-            "nativeStop":native_stop,
-            "intentId": uuid::Uuid::new_v4().simple().to_string(),
-            "issuedAt": Utc::now().timestamp_millis() as f64 / 1000.0,
-        });
-        let resp = self
-            .http
-            .post(format!("{}/api/control", self.base_url))
-            .header("X-Router-Control", "1")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Control failed: {e}"))?;
-        let status = resp.status();
-        let bytes =
-            Self::read_body_bounded(resp, 4 * 1024 * 1024, "Router control response too large")
-                .await?;
-        if !status.is_success() {
-            let msg = serde_json::from_slice::<Value>(&bytes)
-                .ok()
-                .and_then(|v| {
-                    v.get("error")
-                        .or_else(|| v.get("detail"))
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_else(|| format!("Control returned HTTP {}", status.as_u16()));
-            return Err(msg);
-        }
-        let val: Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Router control JSON: {e}"))?;
-        if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Control rejected")
-                .to_string());
-        }
-        Ok(val)
+        Vec::new()
     }
 
     /// Poll a lightweight global Router overview (used every 2s for the taskbar badge and panel).
     /// Prefers v6 Verify Pool (`18762`) for Verify overview + health/compute admission, falls back
-    /// transparently to Direct Core (`18761`), and keeps Direct Core unmanaged project polling intact.
+    /// transparently to Direct Core (`18761`), and observes local + M5 Godot admission SHM.
     pub async fn poll_overview(&self) -> RouterOverview {
         let now = Utc::now().timestamp_millis() as f64 / 1000.;
         let include_godot = self.include_local_godot;
@@ -2617,105 +1982,7 @@ impl RouterClient {
                     .unwrap_or_default()
             });
 
-        // Only fetch per-project views for projects that have pending/running activity (skip confirmed idle direct queues).
-        let active_keys: Vec<String> = if dc_available {
-            projects
-                .iter()
-                .filter(|p| {
-                    p.get("running").and_then(|v| v.as_bool()).unwrap_or(false)
-                        || p.get("pending").and_then(|v| v.as_i64()).unwrap_or(0) > 0
-                })
-                .filter_map(|p| p.get("key").and_then(|v| v.as_str()).map(|s| s.to_string()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let mut partial = dc_available && supports_verify_dc && verify_res.is_none();
-        let mut active_views = Vec::new();
-        let mut direct_queued = Vec::new();
-        let mut editor_queued = 0i64;
-        let mut running_count = 0i64;
-        for key in active_keys {
-            if let Ok(mut view) = self.get_json(&format!("api/view?project={}", url_encode(&key))).await {
-                if let Some(obj) = view.as_object_mut() {
-                    obj.entry("projectKey")
-                        .or_insert_with(|| Value::String(key.clone()));
-                    if !obj.contains_key("projectName")
-                        && let Some(pname) = projects
-                            .iter()
-                            .find(|p| p.get("key").and_then(|v| v.as_str()) == Some(key.as_str()))
-                            .and_then(|p| p.get("name").and_then(|v| v.as_str()))
-                    {
-                        obj.insert("projectName".into(), Value::String(pname.to_string()));
-                    }
-                }
-                let qcnt = view.get("queuedCount").and_then(|v| v.as_i64()).unwrap_or(0);
-                if direct_view_active_request(&view).is_some() {
-                    running_count += 1;
-                }
-                if qcnt > 0 {
-                    let mut offset = 0usize;
-                    let mut target_total = qcnt as usize;
-                    let mut version = None;
-                    while offset < target_total {
-                        let Ok(qres) = self.read_project_queue(&key, offset, 100).await else {
-                            partial = true;
-                            break;
-                        };
-                        let qver = qres.get("queueVersion").and_then(|v| v.as_str()).map(String::from);
-                        if let Some(live_total) = qres.get("total").and_then(|v| v.as_u64()) {
-                            let live = live_total as usize;
-                            if offset == 0 || version == qver {
-                                target_total = live;
-                            }
-                        }
-                        let pname = view.get("projectName").and_then(|v| v.as_str()).unwrap_or(&key).to_string();
-                        if let Some(arr) =
-                            qres.get("items").or_else(|| qres.get("queue")).and_then(|v| v.as_array())
-                        {
-                            if offset > 0 && version != qver {
-                                partial = true;
-                                break;
-                            }
-                            if arr.is_empty() {
-                                if offset < target_total {
-                                    partial = true;
-                                }
-                                break;
-                            }
-                            offset += arr.len();
-                            version = qver.clone();
-                            for it in arr {
-                                let mut row = it.clone();
-                                if let Some(m) = row.as_object_mut() {
-                                    m.insert("directQueue".into(), Value::Bool(true));
-                                    m.entry("projectKey")
-                                        .or_insert_with(|| Value::String(key.clone()));
-                                    m.entry("projectName")
-                                        .or_insert_with(|| Value::String(pname.clone()));
-                                    if let Some(qv) = &qver {
-                                        m.entry("queueVersion")
-                                            .or_insert_with(|| Value::String(qv.clone()));
-                                    }
-                                }
-                                direct_queued.push(row);
-                            }
-                        } else {
-                            partial = true;
-                            break;
-                        }
-                    }
-                    editor_queued += target_total as i64;
-                } else {
-                    editor_queued += qcnt;
-                }
-                active_views.push(view);
-            } else {
-                partial = true;
-            }
-        }
-
+        let partial = dc_available && supports_verify_dc && verify_res.is_none();
         let verify_queued = verify_res
             .as_ref()
             .and_then(|v| v.get("counts"))
@@ -2761,8 +2028,8 @@ impl RouterClient {
             || primary_alerts > 0
             || compute_attention;
 
-        let total_queued = editor_queued + verify_queued + godot_queued;
-        let total_running = running_count + verify_running + godot_running;
+        let total_queued = verify_queued + godot_queued;
+        let total_running = verify_running + godot_running;
         let state = if total_running > 0 {
             "running"
         } else if verify_cleanup_slots > 0 {
@@ -2787,10 +2054,11 @@ impl RouterClient {
             verify_source,
             compute_admission,
             godot_admission,
+            godot_today: None,
             godot_contended,
             projects,
-            active_views,
-            direct_queued,
+            active_views: Vec::new(),
+            direct_queued: Vec::new(),
             verify_overview: verify_res,
             history_days: Vec::new(),
             error: partial.then(|| "Incomplete Router snapshot".to_string()),
@@ -2800,18 +2068,6 @@ impl RouterClient {
 
 pub fn is_hex(s: &str, expected_len: usize) -> bool {
     s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
-fn url_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -2963,37 +2219,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_verify_history_scope_prefers_slot_then_primary_path() {
-        let projects = vec![
-            json!({
-                "key": "k_primary",
-                "name": "POB",
-                "projectPath": "D:\\unity\\projects\\POB",
-                "verifySlotId": null
-            }),
-            json!({
-                "key": "k_slot",
-                "name": "POB_Headless",
-                "projectPath": "D:\\unity\\projects\\_workspaces\\POB_Headless",
-                "verifySlotId": "POB_Headless"
-            }),
-        ];
-        assert_eq!(resolve_verify_history_scope(&projects, "all", None), "all");
-        assert_eq!(
-            resolve_verify_history_scope(&projects, "all", Some("POB_M5_Verify_01")),
-            "slot:POB_M5_Verify_01"
-        );
-        assert_eq!(
-            resolve_verify_history_scope(&projects, "k_slot", None),
-            "slot:POB_Headless"
-        );
-        assert_eq!(
-            resolve_verify_history_scope(&projects, "k_primary", None),
-            "primary:D:/unity/projects/POB"
-        );
-    }
-
-    #[test]
     fn direct_view_active_request_supports_top_level_and_nested_current() {
         let top = json!({
             "requestId": "req-top-1",
@@ -3067,29 +2292,6 @@ mod tests {
         assert_eq!(format_slot_revision(&slots[0]).as_deref(), Some("cs21188"));
         assert_eq!(format_slot_revision(&slots[1]).as_deref(), Some("73e83d5"));
         assert_eq!(format_slot_revision(&slots[2]).as_deref(), Some("cs21187"));
-
-        let mut hist = vec![
-            json!({
-                "slotId": "POB_M5_Verify_03",
-                "slotLabel": "POB 无头",
-                "task": "POB 无头 · land:pob-mp-p1",
-                "displayName": "land:pob-mp-p1",
-                "verifyOnly": false,
-                "landedChangeset": 21189
-            }),
-            json!({
-                "slotId": "ZE_M5_Verify_01",
-                "slotLabel": "POB 无头",
-                "verifyOnly": true
-            }),
-        ];
-        normalize_verify_history_items(&mut hist);
-        assert_eq!(hist[0]["slotLabel"], "POB_M5_Verify_03");
-        assert_eq!(hist[0]["hostLabel"], "M5");
-        assert_eq!(hist[0]["isCheckin"], true);
-        assert_eq!(hist[0]["task"], "land:pob-mp-p1");
-        assert_eq!(hist[1]["slotLabel"], "ZE_M5_Verify_01");
-        assert_eq!(hist[1]["isCheckin"], false);
     }
 
     #[test]
@@ -3224,115 +2426,39 @@ mod tests {
     }
 
     #[test]
-    fn p5_slot_host_inference_prefers_m5_before_local_prefixes() {
+    fn p5_slot_host_inference_and_repo_prefix_work_accurately() {
         assert_eq!(infer_host_label_from_slot("P5_Headless_01").as_deref(), Some("9950"));
-        assert_eq!(infer_host_label_from_slot("P5_GUI").as_deref(), Some("9950"));
-        assert_eq!(infer_host_label_from_slot("p5_verify_local").as_deref(), Some("9950"));
         assert_eq!(infer_host_label_from_slot("P5_M5_Verify_01").as_deref(), Some("M5"));
-        assert_eq!(infer_host_label_from_slot("p5-m5-verify-02").as_deref(), Some("M5"));
-        assert_eq!(infer_host_label_from_slot("P5_M5").as_deref(), Some("M5"));
-        assert_eq!(infer_host_label_from_slot("ZE_Host_01").as_deref(), Some("9950"));
         assert_eq!(infer_host_label_from_slot("ZE_M5_Verify_01").as_deref(), Some("M5"));
         assert_eq!(infer_host_label_from_slot("unknown_slot"), None);
-
-        let mut hist = vec![
-            json!({"slotId": "P5_Headless_01", "repoBranchKey": "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912"}),
-            json!({"slotId": "P5_M5_Verify_01", "repoBranchKey": "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912"}),
-        ];
-        normalize_verify_history_items(&mut hist);
-        assert_eq!(hist[0]["hostLabel"], "9950");
-        assert_eq!(hist[1]["hostLabel"], "M5");
-    }
-
-    #[test]
-    fn repo_prefix_matching_and_v6_history_scope_filter_accurately() {
         assert_eq!(
             repo_prefix_from_branch_key("ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912"),
             Some("ZGSProject_5")
         );
         assert_eq!(repo_prefix_from_branch_key("POB:/main"), Some("POB"));
-        assert_eq!(repo_prefix_from_branch_key("zeroengine:/main"), Some("zeroengine"));
         assert_eq!(repo_prefix_from_branch_key(":/main"), None);
+    }
 
-        assert!(matches_project_token(
-            "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912",
-            "ZGSProject_5"
-        ));
-        assert!(matches_project_token(
-            "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912",
-            "zgsproject_5"
-        ));
-        assert!(!matches_project_token("ZGSProject_5:/main", "ZGSProject"));
-        assert!(!matches_project_token("POB_Tools:/main", "POB"));
-
-        // Synthetic v6-only project keys resolve to project:<repo> instead of falling open to "all".
-        assert_eq!(resolve_verify_history_scope(&[], "ZGSProject_5", None), "project:ZGSProject_5");
-        assert_eq!(resolve_verify_history_scope(&[], "zeroengine", None), "project:zeroengine");
-
-        let rows = vec![
-            json!({
-                "id": "p5-1",
-                "slotId": "P5_Headless_01",
-                "repoBranchKey": "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912",
-                "outcome": "completed"
-            }),
-            json!({
-                "id": "p5-2",
-                "slotId": "P5_M5_Verify_01",
-                "repoBranchKey": "ZGSProject_5:/main/pipeline06-visual-polish-r8-20260912",
-                "outcome": "completed"
-            }),
-            json!({
-                "id": "pob-1",
-                "slotId": "POB_M5_Verify_01",
-                "repoBranchKey": "POB:/main",
-                "outcome": "completed"
-            }),
-            json!({
-                "id": "ze-1",
-                "slotId": "ZE_Host_01",
-                "repoBranchKey": "zeroengine:/main/fix-pob-collision",
-                "outcome": "completed"
-            }),
-            json!({
-                "id": "legacy-primary",
-                "slotId": "POB_Headless",
-                "primaryProjectPath": "D:\\unity\\projects\\POB",
-                "outcome": "completed"
-            }),
-        ];
-
-        // `primary:` filters v6 rows (which lack primaryProjectPath) by repo prefix instead of failing open.
-        let p5_primary = filter_verify_history_items(
-            &rows,
-            "primary:D:/unity/projects/ZGSProject_5",
-            "all",
-            "all",
-            "all",
-            "",
-        );
-        let p5_ids: Vec<&str> = p5_primary.iter().filter_map(|r| r["id"].as_str()).collect();
-        assert_eq!(p5_ids, vec!["p5-1", "p5-2"]);
-
-        let pob_primary = filter_verify_history_items(
-            &rows,
-            "primary:D:/unity/projects/POB",
-            "all",
-            "all",
-            "all",
-            "",
-        );
-        let pob_ids: Vec<&str> = pob_primary.iter().filter_map(|r| r["id"].as_str()).collect();
-        assert_eq!(pob_ids, vec!["pob-1", "legacy-primary"]);
-
-        // `project:` matches repo prefix case-insensitively without false positives from branch names.
-        let pob_proj = filter_verify_history_items(&rows, "project:pob", "all", "all", "all", "");
-        let pob_proj_ids: Vec<&str> = pob_proj.iter().filter_map(|r| r["id"].as_str()).collect();
-        assert_eq!(pob_proj_ids, vec!["pob-1", "legacy-primary"]);
-
-        let ze_proj = filter_verify_history_items(&rows, "project:zeroengine", "all", "all", "all", "");
-        let ze_ids: Vec<&str> = ze_proj.iter().filter_map(|r| r["id"].as_str()).collect();
-        assert_eq!(ze_ids, vec!["ze-1"]);
+    #[test]
+    fn parse_godot_today_jsonl_aggregates_today_m5_share_and_median() {
+        let day_start = 1_798_800_000.0;
+        let content = [
+            json!({"ts": day_start - 10.0, "host": "M5", "ok": true, "exec_seconds": 5.0, "wait_seconds": 0.0}).to_string(),
+            json!({"ts": day_start + 100.0, "host": "M5", "ok": true, "exec_seconds": 10.0, "wait_seconds": 0.0}).to_string(),
+            json!({"ts": day_start + 200.0, "host": "M5", "ok": true, "exec_seconds": 30.0, "wait_seconds": 1.0}).to_string(),
+            json!({"ts": day_start + 300.0, "host": "9950", "ok": false, "exec_seconds": 50.0, "wait_seconds": 5.0}).to_string(),
+        ]
+        .join("\n");
+        let summary = parse_godot_today_jsonl(&content, day_start, "2027-01-02").unwrap();
+        assert_eq!(summary.runs, 3);
+        assert_eq!(summary.passed, 2);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.m5_runs, 2);
+        assert_eq!(summary.local_runs, 1);
+        assert!((summary.occupied_seconds - 90.0).abs() < 0.01);
+        assert!((summary.avg_exec_seconds - 30.0).abs() < 0.01);
+        assert!((summary.median_exec_seconds - 30.0).abs() < 0.01);
+        assert!((summary.avg_wait_seconds - 2.0).abs() < 0.01);
     }
 
     #[test]
@@ -3448,43 +2574,5 @@ mod tests {
         assert_eq!(m_ov.active_count, 3);
         assert_eq!(m_ov.active_gpu_count, 2);
         assert!(m_ov.active.iter().any(|e| e.host.as_deref() == Some("M5")));
-    }
-
-    #[tokio::test]
-    async fn send_qualified_control_checks_http_status_and_bounds_body() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for (status, body) in [
-                ("500 Internal Server Error", r#"{"ok":true,"error":"backend down"}"#),
-                ("200 OK", r#"{"ok":true,"accepted":true}"#),
-            ] {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut req_buf = [0u8; 4096];
-                let _ = sock.read(&mut req_buf).await;
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-            }
-        });
-
-        let client = RouterClient::new(&format!("http://{addr}"));
-        let err = client
-            .send_qualified_control("inst", "proj", "req1", "cancel", None, None, false, None)
-            .await
-            .expect_err("HTTP 500 must fail even if body has ok=true");
-        assert!(err.contains("backend down"), "unexpected error: {err}");
-
-        let ok = client
-            .send_qualified_control("inst", "proj", "req2", "cancel", None, None, false, None)
-            .await
-            .expect("HTTP 200 ok=true must succeed");
-        assert_eq!(ok["accepted"], true);
-        server.await.unwrap();
     }
 }

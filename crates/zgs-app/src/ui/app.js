@@ -45,12 +45,7 @@
     routerScope: 'today',
     routerProject: 'all',
     routerSlot: '',
-    routerSearch: '',
     routerHistoryMode: false,
-    routerCategory: 'all',
-    routerOutcome: 'all',
-    routerOffset: 0,
-    routerConfirm: null,
     subEdit: null,
     confirmRemoveId: '',
     modalRecord: null,
@@ -255,35 +250,19 @@
   }
   function summarizeRouterDays(days, scope, todayDate) {
     const isToday = (scope || 'today') === 'today';
-    let total = 0, completed = 0, failed = 0, cancelled = 0;
-    let dispatched = 0, measured = 0, occupied = 0, editor = 0, cleanupRaw = 0, overhead = 0, nonEd = 0, unmeasRaw = 0, zeroCli = 0;
-    let activeDays = 0;
+    let total = 0, completed = 0, failed = 0, dispatched = 0, occupied = 0, activeDays = 0;
     for (const d of (days || [])) {
-      if (!d || !d.date) continue;
-      if (isToday && d.date !== todayDate) continue;
+      if (!d || !d.date || (isToday && d.date !== todayDate)) continue;
       if ((Number(d.total) || 0) > 0 || (Number(d.occupiedSeconds) || 0) > 0) activeDays++;
       total += Number(d.total) || 0;
       completed += Number(d.completed) || 0;
       failed += Number(d.failed) || 0;
-      cancelled += Number(d.cancelled) || 0;
       dispatched += Number(d.dispatchedCount) || 0;
-      measured += Number(d.measuredCount) || 0;
       occupied += Math.max(0, Number(d.occupiedSeconds) || 0);
-      editor += Math.max(0, Number(d.editorActiveSeconds) || 0);
-      cleanupRaw += Math.max(0, Number(d.cleanupSeconds) || 0);
-      overhead += Math.max(0, Number(d.routerOverheadSeconds) || 0);
-      nonEd += Math.max(0, Number(d.nonEditorScriptSeconds) || 0);
-      unmeasRaw += Math.max(0, Number(d.unmeasuredSeconds) || 0);
-      zeroCli += Number(d.zeroEditorScriptCount) || 0;
     }
-    const cleanup = Math.min(cleanupRaw, overhead);
-    const other = Math.max(0, overhead - cleanup) + nonEd;
-    const known = editor + cleanup + other;
-    const unmeasured = Math.max(unmeasRaw, Math.max(0, occupied - known));
-    const avg = dispatched > 0 && occupied > 0 ? occupied / dispatched : null;
     return {
-      isToday, activeDays, total, completed, failed, cancelled,
-      dispatched, measured, occupied, avg, editor, cleanup, other, unmeasured, zeroCli,
+      isToday, activeDays, total, completed, failed, occupied,
+      avg: dispatched > 0 && occupied > 0 ? occupied / dispatched : null,
     };
   }
   function toEpochMs(ts) {
@@ -489,23 +468,6 @@
       return;
     }
 
-    if (S.routerConfirm) {
-      const c = S.routerConfirm;
-      setHtml(host, uiModal({
-        bgKey: 'rconfirm',
-        title: t('确认执行 Router 控制操作', 'Confirm Router Control'),
-        compact: true,
-        headerRight: `<button class="close-btn" data-act="cancelRouterConfirm">✕</button>`,
-        body: `
-          <div class="text-body">${esc(c.summary)}</div>
-          <div class="card-sub">${t('将向本机 Router 发送控制指令，请确认目标任务无误。', 'This will send a live control request to local Router.')}</div>`,
-        footer: `
-          <button class="btn" data-act="cancelRouterConfirm">${t('取消', 'Cancel')}</button>
-          <button class="btn primary" data-act="confirmRouterControl">${t('确认执行', 'Confirm')}</button>`,
-      }));
-      return;
-    }
-
     if (S.modalJson != null) {
       const rec = S.modalRecord;
       const summaryRows = rec ? [
@@ -590,18 +552,9 @@
         ${uiViewBar(
           `<span class="title trunc" id="r-title">Router</span>`,
           `<span class="badge gen" id="r-running">${t('运行', 'Run')} 0</span>
-          <span class="badge" id="r-queued">${t('排队', 'Queue')} 0</span>
-          <div class="pills" id="r-scope-pills">
-            <button class="pill" data-rscope="today">${t('今日', 'Today')}</button>
-            <button class="pill" data-rscope="all">${t('全部', 'All')}</button>
-          </div>
-          <div class="pills" id="r-mode-pills">
-            <button class="pill" data-rmode="live">${t('实时', 'Live')}</button>
-            <button class="pill" data-rmode="history">${t('历史', 'History')}</button>
-          </div>`,
-          `<button class="tiny-btn" data-act="exportRouterCsv" title="${t('导出当前项目历史 CSV', 'Export CSV')}">CSV</button>
-          <span class="card-sub shrink-0 tnum" id="r-clock"></span>
-          <input class="search-input search-inline" id="routerSearch" placeholder="${t('筛选槽位 / 任务...', 'Filter slots / tasks...')}" value="${esc(S.routerSearch)}">`
+          <span class="badge" id="r-queued">${t('排队', 'Queue')} 0</span>`,
+          `<button class="btn primary" data-act="openComputeCenter" title="${t('在 Zero OS 算力中心查看完整历史与双机对比', 'Open Zero OS Compute Center')}">${t('算力中心 ↗', 'Compute ↗')}</button>
+          <span class="card-sub shrink-0 tnum" id="r-clock"></span>`
         )}
         <div class="body-scroll" id="r-scroll">
           <div class="col" id="r-banner"></div>
@@ -1832,15 +1785,10 @@
     const slots = v.slots || [];
     const vActive = v.active || [];
     const vQueue = v.queued || [];
-    const dQueue = r.directQueued || [];
     const projs = r.projects || [];
-    const activeViews = r.activeViews || [];
     const todayDate = rd.todayDate || localDateStr(new Date());
-    const histMeta = rd.historyMeta || {};
     const vCounts = v.counts || {};
-    const adm = v.admission || null;
     const compAdm = r.computeAdmission || v.computeAdmission || null;
-    const branchLocks = v.branchLocks || [];
     const blockedCount = v.blockedSummary?.count ?? r.verifyBlockedCount
       ?? vActive.filter(a => a && a.phase === 'blocked_needs_operator').length;
 
@@ -1854,49 +1802,28 @@
         const low = h.toLowerCase();
         if (low === 'local' || low === 'localhost') return '9950';
         if (low === 'zgs-dev-macos-01' || low.includes('macos') || low.includes('m5')) return 'M5';
-        const base = h.split('.')[0].replace(/^zgs-(?:dev-)?/i, '') || h.split('.')[0];
-        return base.slice(0, 14);
+        return (h.split('.')[0].replace(/^zgs-(?:dev-)?/i, '') || h.split('.')[0]).slice(0, 14);
       }
       const sid = String(slotId || '').trim().toLowerCase();
-      if (
-        sid.includes('_m5_')
-        || sid.includes('-m5-')
-        || sid.endsWith('_m5')
-        || sid.endsWith('-m5')
-        || sid.startsWith('m5_')
-        || sid.startsWith('m5-')
-      ) return 'M5';
-      if (
-        sid.startsWith('pob_gui')
-        || sid.startsWith('pob_headless')
-        || sid.startsWith('p5_headless')
-        || sid.startsWith('p5_gui')
-        || sid.startsWith('p5_')
-        || sid.startsWith('ze_host')
-        || sid.startsWith('local_')
-      ) return '9950';
+      if (/(?:^|[_-])m5(?:[_-]|$)/.test(sid)) return 'M5';
+      if (/^(?:pob_gui|pob_headless|p5_|ze_host|local_)/.test(sid)) return '9950';
       return '';
     };
     const repoPrefix = raw => {
       const s = String(raw || '').trim();
-      if (!s) return '';
       const idx = s.indexOf(':');
-      if (idx === 0) return '';
-      return (idx > 0 ? s.slice(0, idx) : s).trim();
+      return idx === 0 ? '' : (idx > 0 ? s.slice(0, idx) : s).trim();
     };
     const mergedProjs = (() => {
       const out = [...projs];
-      const seen = new Set();
-      for (const p of out) {
-        if (p?.key) seen.add(String(p.key).trim().toLowerCase());
-        if (p?.name) seen.add(String(p.name).trim().toLowerCase());
-      }
+      const seen = new Set(out.flatMap(p => [p?.key, p?.name].filter(Boolean).map(x => String(x).trim().toLowerCase())));
       for (const s of slots) {
         const repo = repoPrefix(s?.repoBranchKey);
         const low = repo.toLowerCase();
-        if (!repo || seen.has(low)) continue;
-        seen.add(low);
-        out.push({ key: repo, name: repo, v6Derived: true });
+        if (repo && !seen.has(low)) {
+          seen.add(low);
+          out.push({ key: repo, name: repo, v6Derived: true });
+        }
       }
       return out;
     })();
@@ -1906,39 +1833,22 @@
       const raw = String(s?.loadedRev || '').trim();
       if (!raw) return '';
       if (/^cs:/i.test(raw)) return `cs${raw.slice(3).trim()}`;
-      if (/^[0-9a-f]{10,}$/i.test(raw)) return raw.slice(0, 7);
-      return raw.slice(0, 12);
+      return /^[0-9a-f]{10,}$/i.test(raw) ? raw.slice(0, 7) : raw.slice(0, 12);
     };
-    const slotHostMap = new Map();
     const labelDupCounts = new Map();
     for (const s of slots) {
       const dl = String(s?.displayLabel || '').trim();
       if (dl) labelDupCounts.set(dl, (labelDupCounts.get(dl) || 0) + 1);
-      if (s?.slotId) {
-        const hl = s.hostLabel || fmtHostLabel(s.hostId, s.slotId);
-        if (hl) slotHostMap.set(s.slotId, hl);
-      }
     }
     const cleanSlotName = s => {
       if (s?.slotDisplayName) return String(s.slotDisplayName);
       const sid = String(s?.slotId || '').trim();
       const dl = String(s?.displayLabel || '').trim();
       if (!dl) return sid;
-      if (sid && (isGenericSlotLabel(dl) || (labelDupCounts.get(dl) || 0) > 1)) return sid;
-      return dl;
+      return sid && (isGenericSlotLabel(dl) || (labelDupCounts.get(dl) || 0) > 1) ? sid : dl;
     };
-    const slotCanCheckin = s => {
-      if (typeof s?.canCheckin === 'boolean') return s.canCheckin;
-      if (Array.isArray(s?.capabilities)) return s.capabilities.includes('checkin');
-      return null;
-    };
-    const cleanTaskText = (it) => {
-      if (it?.displayName) return String(it.displayName);
-      const raw = String(it?.task || it?.sourceTaskId || it?.id || '');
-      const idx = raw.indexOf(' · ');
-      if (idx > 0 && isGenericSlotLabel(raw.slice(0, idx))) return raw.slice(idx + 3).trim();
-      return raw;
-    };
+    const slotCanCheckin = s => typeof s?.canCheckin === 'boolean'
+      ? s.canCheckin : (Array.isArray(s?.capabilities) ? s.capabilities.includes('checkin') : null);
 
     const scrollEl = $('r-scroll');
     const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
@@ -1955,246 +1865,169 @@
       : r.state === 'running' ? t('运行中', 'Running')
       : r.state === 'cleanup' ? t('清理中', 'Reclaiming')
       : r.state === 'queued' ? t('排队中', 'Queued')
-      : r.state === 'idle' ? t('空闲', 'Idle') : (r.state || t('未知','Unknown'));
+      : r.state === 'idle' ? t('空闲', 'Idle') : (r.state || t('未知', 'Unknown'));
     setText($('r-title'), `Router · ${stateZh}`);
     setText($('r-running'), `${t('运行', 'Run')} ${r.runningCount ?? 0}`);
     setText($('r-queued'), `${t('排队', 'Queue')} ${r.queuedCount ?? 0}`);
-    document.querySelectorAll('#r-scope-pills .pill').forEach(p => {
-      p.classList.toggle('active', p.dataset.rscope === S.routerScope);
-    });
-    document.querySelectorAll('#r-mode-pills .pill').forEach(p => {
-      p.classList.toggle('active', (p.dataset.rmode === 'history') === S.routerHistoryMode);
-    });
 
-    // Offline / Stale & Verify Admission Banner (uses unified banner + chip-bar primitives)
     const bannerEl = $('r-banner');
     if (bannerEl) {
       const parts = [];
-      if (histMeta.incomplete) parts.push(uiBanner('danger', t('历史记录未完整加载，请刷新', 'History incomplete. Refresh to retry.')));
       if (rd.detailsMode) {
-        parts.push(uiBanner('info', esc(t('任务详情', 'Task details') + ' · ' + (r.instanceId || '—') + ' · ' + fmtClockTs(r.observedAt))));
+        parts.push(uiBanner('info', esc(`${t('实时详情', 'Live details')} · ${r.instanceId || '—'} · ${fmtClockTs(r.observedAt)}`)));
       }
       if (r.stale) {
-        parts.push(uiBanner('danger', `⚠ ${t('Router 服务暂时断连，以下为最后有效只读状态（控制已禁用）', 'Router offline — showing last-good read-only state')}`));
+        parts.push(uiBanner('danger', `⚠ ${t('Router 服务暂时断连，以下为最后有效只读状态', 'Router offline — showing last-good read-only state')}`));
       }
-      if (compAdm || adm || (vCounts.blockedSlots > 0) || (vCounts.gateWaiting > 0) || (branchLocks.length > 0) || blockedCount > 0) {
-        const chips = [];
-        if (compAdm) {
-          const engParts = [compAdm.engine || 'v6'];
-          if (compAdm.targetSeq != null) engParts.push(`#${compAdm.targetSeq}`);
-          if (compAdm.revision) engParts.push(String(compAdm.revision).slice(0, 7));
-          if (compAdm.source === 'direct-core-fallback') engParts.push(t('回退18761', 'fallback 18761'));
-          chips.push(`<span class="badge">${esc(engParts.join(' · '))}</span>`);
-          for (const node of (compAdm.nodes || [])) {
-            const reason = zh() ? (node.reasonZh || node.reasonCode || '') : (node.reasonEn || node.reasonCode || '');
-            const cls = node.reasonCode === 'dispatchable' ? 'gen'
-              : ['offline', 'draining', 'rollout_paused', 'plan_stale'].includes(node.reasonCode) ? 'danger' : 'amber';
-            chips.push(`<span class="badge ${cls}">${esc(`${node.hostLabel} ${node.limit}/${node.capacity} ${reason}`.trim())}</span>`);
-          }
-        }
-        if (adm) {
-          if (adm.limit != null && !compAdm) chips.push(`<span class="badge">${t('并发上限', 'Limit')} ${esc(adm.limit)}${adm.testLimit != null ? ` / Test ${esc(adm.testLimit)}` : ''}</span>`);
-          if (adm.pressure && adm.pressure !== 'normal') chips.push(`<span class="badge amber">${t('负载', 'Pressure')} ${esc(adm.pressure)}</span>`);
-          if (adm.cpuPercent != null) chips.push(`<span class="badge">CPU ${Number(adm.cpuPercent).toFixed(0)}%</span>`);
-          if (adm.availableMb != null) chips.push(`<span class="badge">${t('可用内存', 'Avail RAM')} ${(Number(adm.availableMb) / 1024).toFixed(1)}G</span>`);
-        }
-        if (vCounts.blockedSlots > 0) chips.push(`<span class="badge danger">${t('阻塞槽位', 'Blocked Slots')} ${esc(vCounts.blockedSlots)}</span>`);
-        if (blockedCount > 0) chips.push(`<span class="badge amber" title="${esc(t('历史 blocked_needs_operator 记录，与当前运行任务分离', 'Historical blocked_needs_operator records separated from live runs'))}">${t('历史阻塞', 'Hist Blocked')} ${esc(blockedCount)}</span>`);
-        if (vCounts.gateWaiting > 0) chips.push(`<span class="badge amber">${t('门禁等待', 'Gate Wait')} ${esc(vCounts.gateWaiting)}</span>`);
-        if (vCounts.cleanupWaiting > 0) chips.push(`<span class="badge amber">${t('待清理', 'Clean Wait')} ${esc(vCounts.cleanupWaiting)}</span>`);
-        if (branchLocks.length > 0) chips.push(`<span class="badge">${t('分支锁', 'Branch Locks')} ${branchLocks.length}</span>`);
-        if (chips.length) {
-          parts.push(`<div class="chip-bar">${chips.join('')}</div>`);
+      const chips = [];
+      if (compAdm) {
+        const eng = [compAdm.engine || 'v6', compAdm.targetSeq != null ? `#${compAdm.targetSeq}` : '', compAdm.revision ? String(compAdm.revision).slice(0, 7) : ''].filter(Boolean);
+        chips.push(`<span class="badge">${esc(eng.join(' · '))}</span>`);
+        for (const node of (compAdm.nodes || [])) {
+          const reason = zh() ? (node.reasonZh || node.reasonCode || '') : (node.reasonEn || node.reasonCode || '');
+          const cls = node.reasonCode === 'dispatchable' ? 'gen'
+            : ['offline', 'draining', 'rollout_paused', 'plan_stale'].includes(node.reasonCode) ? 'danger' : 'amber';
+          chips.push(`<span class="badge ${cls}">${esc(`${node.hostLabel} ${node.limit}/${node.capacity} ${reason}`.trim())}</span>`);
         }
       }
+      if (vCounts.blockedSlots > 0) chips.push(`<span class="badge danger">${t('阻塞槽位', 'Blocked Slots')} ${esc(vCounts.blockedSlots)}</span>`);
+      if (blockedCount > 0) chips.push(`<span class="badge amber">${t('历史阻塞', 'Hist Blocked')} ${esc(blockedCount)}</span>`);
+      if (chips.length) parts.push(`<div class="chip-bar">${chips.join('')}</div>`);
       setHtml(bannerEl, parts.join(''));
     }
 
     const projBar = $('r-projects');
     if (projBar) {
-      const pHtml = mergedProjs.length > 0
+      setHtml(projBar, mergedProjs.length > 0
         ? `<button class="pill ${S.routerProject === 'all' ? 'active' : ''}" data-rproj="all">${t('全部项目', 'All Projects')}</button>` +
           mergedProjs.map(p => `<button class="pill ${S.routerProject === p.key ? 'active' : ''}" data-rproj="${esc(p.key)}">${esc(p.name || p.key.slice(0, 8))}</button>`).join('')
-        : '';
-      setHtml(projBar, pHtml);
+        : '');
     }
 
-    // Slot Occupied Time Summary Card (今日 / 全部, project/slot scoped)
+    // Compact Unity vs Godot Today Summary Card (detailed history & charts live in Zero OS Compute Center)
     const occCard = $('r-occ-card');
     if (occCard) {
-      const isFiltered = S.routerProject !== 'all' || !!S.routerSlot;
-      const daysSrc = isFiltered && Array.isArray(rd.scopedDays) ? rd.scopedDays : (r.historyDays || []);
-      const sum = summarizeRouterDays(daysSrc, S.routerScope, todayDate);
-      const allSum = S.routerScope === 'today' ? summarizeRouterDays(daysSrc, 'all', todayDate) : null;
-      const scopeTag = S.routerSlot
-        ? `${t('槽位', 'Slot')} ${S.routerSlot}`
-        : (S.routerProject !== 'all'
-            ? (mergedProjs.find(p => p.key === S.routerProject)?.name || (S.routerProject.length > 24 ? S.routerProject.slice(0, 8) : S.routerProject))
-            : t('全部项目', 'All Projects'));
-      const rangeLbl = S.routerScope === 'today' ? `${t('今日', 'Today')} (${todayDate})` : `${t('全部历史', 'All-Time')} (${sum.activeDays}${t('天', 'd')})`;
-      const denom = Math.max(1, sum.editor + sum.cleanup + sum.other + sum.unmeasured, sum.occupied);
-      const pctStr = v => v > 0 ? ((v / denom) * 100).toFixed(1) + '%' : '0%';
-      const segs = [
-        { k: t('执行', 'Exec'), v: sum.editor, col: '#4cc3a8', show: sum.editor > 0.05 || sum.measured > 0 },
-        { k: t('清理', 'Clean'), v: sum.cleanup, col: '#e6b566', show: sum.cleanup > 0.05 },
-        { k: t('准备与等待', 'Overhead'), v: sum.other, col: '#7aa2f7', show: sum.other > 0.05 || sum.measured > 0 },
-        { k: t('未拆分', 'Unmeasured'), v: sum.unmeasured, col: '#64748b', show: sum.unmeasured > 0.05 },
-      ].filter(x => x.show);
-
-      const recentChips = (daysSrc || []).map(d => {
-        const isTod = d.date === todayDate;
-        const lbl = d.date.slice(5);
-        const dur = d.occupiedSeconds > 0 ? fmtSlotDur(d.occupiedSeconds) : `${d.total}${t('条', '')}`;
-        const tip = `${d.date} · ${d.total}${t('条', ' runs')} · ${t('总占用', 'Occupied')} ${fmtSlotDur(d.occupiedSeconds)} (${t('执行', 'Exec')} ${fmtSlotDur(d.editorActiveSeconds)} / ${t('准备', 'Prep')} ${fmtSlotDur(d.routerOverheadSeconds)})`;
-        return `<span class="occ-day-chip ${isTod ? 'today' : ''}" title="${esc(tip)}"><span>${esc(lbl)}</span><b>${esc(dur)}</b><span class="muted">${d.total}${t('条', '')}</span></span>`;
-      }).join('');
-
-      let occHtml;
-      if (rd.historyLoading && isFiltered && daysSrc.length === 0) {
-        occHtml = `<div class="card-head">
-          <span class="card-title">${t('槽位占用时间', 'Slot Occupancy')} · ${esc(rangeLbl)}</span>
-          <span class="card-sub">${t('读取统计中...', 'Loading...')}</span>
-        </div>`;
-      } else if (sum.occupied > 0) {
-        occHtml = `<div class="card-head">
-          <span class="card-title trunc">${t('槽位占用时间', 'Slot Occupancy')} · ${esc(rangeLbl)} <span class="badge">${esc(scopeTag)}</span></span>
-          <span class="card-sub shrink-0">${sum.total} ${t('条', 'runs')} · <span class="text-ok">${t('成功', 'OK')} ${sum.completed}</span> · <span class="${sum.failed > 0 ? 'danger' : 'muted'}">${t('失败', 'Fail')} ${sum.failed}</span>${sum.cancelled > 0 ? ` · ${t('取消', 'Cancel')} ${sum.cancelled}` : ''}</span>
-        </div>
-        <div class="occ-kpi-row">
-          <span class="occ-kpi"><span class="muted">${t('总占用', 'Total')}</span><span class="occ-kpi-hero">${fmtSlotDur(sum.occupied)}</span></span>
-          ${sum.avg != null ? `<span class="occ-kpi"><span class="muted">${t('均占', 'Avg')}</span><span class="val">${fmtSlotDur(sum.avg)}</span></span>` : ''}
-          ${histMeta.overlapSavedSeconds > 1 ? `<span class="occ-kpi"><span class="muted">${t('并行省', 'Saved')}</span><span class="val text-ok">${fmtSlotDur(histMeta.overlapSavedSeconds)}</span></span>` : ''}
-          ${histMeta.avgReadyToDispatchSeconds != null ? `<span class="occ-kpi"><span class="muted">${t('就绪→派发', 'Ready→Disp')}</span><span class="val">${fmtSlotDur(histMeta.avgReadyToDispatchSeconds)}</span></span>` : ''}
-          ${sum.zeroCli > 0 ? `<button class="tiny-btn" data-rcat="script_no_cli" title="${t('筛选未见 CLI 脚本任务', 'Filter zero-CLI script runs')}">${t('未见 CLI', 'No CLI')} ${sum.zeroCli}</button>` : ''}
-          ${segs.map(s => `<span class="occ-kpi"><span class="dot" style="background:${s.col}"></span><span class="muted">${s.k}</span><span class="val">${fmtSlotDur(s.v)}</span><span class="muted">${pctStr(s.v)}</span></span>`).join('')}
-        </div>
-        ${uiSegBar(segs.map(s => ({ pct: ((s.v / denom) * 100).toFixed(2), color: s.col, title: `${s.k} ${fmtSlotDur(s.v)} (${pctStr(s.v)})` })))}
-        ${recentChips ? `<div class="occ-days-strip">${recentChips}</div>` : ''}`;
-      } else {
-        const allHint = allSum && allSum.occupied > 0
-          ? `${t('累计总占用', 'All-time occupied')} <b>${fmtSlotDur(allSum.occupied)}</b> (${allSum.total} ${t('条', 'runs')})`
-          : t('暂无已结束任务占用统计', 'No finished slot occupancy data yet');
-        occHtml = `<div class="card-head">
-          <span class="card-title">${t('槽位占用时间', 'Slot Occupancy')} · ${esc(rangeLbl)} <span class="badge">${esc(scopeTag)}</span></span>
-          <span class="card-sub">${sum.total} ${t('条', 'runs')}</span>
-        </div>
-        <div class="card-sub">${allHint}</div>
-        ${recentChips ? `<div class="occ-days-strip">${recentChips}</div>` : ''}`;
-      }
-      setHtml(occCard, occHtml);
+      const uToday = summarizeRouterDays(r.historyDays || [], 'today', todayDate);
+      const gt = r.godotToday || null;
+      const gM5Pct = gt && gt.runs > 0 ? Math.round(((Number(gt.m5Runs) || 0) / gt.runs) * 100) : null;
+      setHtml(occCard, `<div class="card-head">
+        <span class="card-title">${t('今日执行概览', 'Today Summary')} · ${esc(todayDate)}</span>
+        <button class="tiny-btn" data-act="openComputeCenter">${t('历史与详细对比 → 算力中心 ↗', 'Full History → Compute ↗')}</button>
+      </div>
+      <div class="occ-kpi-row">
+        <span class="occ-kpi"><span class="badge">Unity</span><b>${uToday.total} ${t('条', 'runs')}</b><span class="muted">${t('占', 'occ')} ${fmtSlotDur(uToday.occupied)}${uToday.avg != null ? ` · ${t('均', 'avg')} ${fmtSlotDur(uToday.avg)}` : ''}</span></span>
+        <span class="occ-kpi"><span class="badge gen">Godot</span><b>${gt ? `${gt.runs} ${t('条', 'runs')}` : t('0 条', '0 runs')}</b><span class="muted">${gt && gt.runs > 0 ? `${t('占', 'occ')} ${fmtSlotDur(gt.occupiedSeconds)} · ${t('中位', 'med')} ${fmtSlotDur(gt.medianExecSeconds)} · M5 ${gM5Pct}%` : t('今日暂无记录', 'No runs today')}</span></span>
+      </div>`);
     }
 
-    const q = S.routerSearch.trim().toLowerCase();
-    const matchProjectValue = (val, target) => {
-      if (!val || !target) return false;
-      const v = String(val).trim().toLowerCase();
-      const tg = String(target).trim().toLowerCase();
-      if (!v || !tg) return false;
-      return v === tg || v.startsWith(`${tg}:`);
-    };
-    const activeProjObj = S.routerProject !== 'all'
-      ? mergedProjs.find(p => p.key === S.routerProject)
-      : null;
+    const activeProjObj = S.routerProject !== 'all' ? mergedProjs.find(p => p.key === S.routerProject) : null;
     const projTargets = S.routerProject !== 'all'
-      ? Array.from(new Set(
-          [S.routerProject, activeProjObj?.key, activeProjObj?.name]
-            .map(x => String(x || '').trim().toLowerCase())
-            .filter(Boolean)
-        ))
+      ? Array.from(new Set([S.routerProject, activeProjObj?.key, activeProjObj?.name].map(x => String(x || '').trim().toLowerCase()).filter(Boolean)))
       : [];
-    const matchProject = (item) => {
+    const matchProject = item => {
       if (S.routerProject === 'all') return true;
-      if (activeProjObj?.verifySlotId && item.slotId
-        && String(item.slotId).trim().toLowerCase() === String(activeProjObj.verifySlotId).trim().toLowerCase()) {
-        return true;
-      }
-      const values = [item.projectKey, item.project, item.projectName, item.repoBranchKey, item.target];
-      return values.some(v => v && projTargets.some(tg => matchProjectValue(v, tg)));
+      return [item.projectKey, item.project, item.projectName, item.repoBranchKey, item.target].some(val => {
+        if (!val) return false;
+        const low = String(val).trim().toLowerCase();
+        return projTargets.some(tg => low === tg || low.startsWith(`${tg}:`));
+      });
     };
-    const matchSearch = (item) => {
-      if (!q) return true;
-      const hl = item.hostLabel || fmtHostLabel(item.hostId, item.slotId);
-      const hay = `${item.displayName || ''} ${item.task || ''} ${item.sourceTaskId || ''} ${item.slotDisplayName || ''} ${item.displayLabel || ''} ${item.slotLabel || ''} ${item.slotId || ''} ${hl} ${item.hostId || ''} ${item.repoBranchKey || ''} ${item.phase || ''} ${item.verifyKind || ''}`.toLowerCase();
-      return hay.includes(q);
-    };
-    const matchFilter = (item) => {
-      if (!matchProject(item)) return false;
-      if (S.routerSlot && (item.slotId || item.slotLabel) !== S.routerSlot) return false;
-      return matchSearch(item);
-    };
-
-    // The native client binds these indices to this exact overview snapshot.
-    // An unresolved older attempt can share a slot name with today's lease.
-    const leaseJob = s => {
-      const i = s.currentLease?.activeIndex;
-      return Number.isInteger(i) ? vActive[i] : null;
-    };
+    const leaseJob = s => (Number.isInteger(s.currentLease?.activeIndex) ? vActive[s.currentLease.activeIndex] : null);
 
     const filteredSlots = slots.filter(s => {
       const act = leaseJob(s);
-      const ctx = act ? {
-        ...act,
-        ...s,
-        repoBranchKey: s.repoBranchKey || act.repoBranchKey,
-        hostId: s.hostId || act.hostId,
-        hostLabel: s.hostLabel || act.hostLabel,
-      } : s;
-      return matchProject(ctx) && matchSearch(ctx);
+      return matchProject(act ? { ...act, ...s, repoBranchKey: s.repoBranchKey || act.repoBranchKey } : s);
     });
-    const slotCountTxt = (S.routerProject !== 'all' || q)
-      ? `${filteredSlots.length}/${slots.length}`
-      : `${slots.length}`;
-    setText($('r-slots-title'), `${t('验证槽位池', 'Verify Slots')} (${slotCountTxt})`);
-    setText($('r-slots-sub'), S.routerSlot
-      ? `${t('已按槽位筛选', 'Filtered')}: ${S.routerSlot} (${t('再点取消', 'click to clear')})`
-      : `${mergedProjs.length} ${t('个项目 · 点击槽位筛选', 'projects · click slot')}`);
+    setText($('r-slots-title'), `${t('验证槽位池', 'Verify Slots')} (${S.routerProject !== 'all' ? `${filteredSlots.length}/${slots.length}` : slots.length})`);
+    setText($('r-slots-sub'), `${mergedProjs.length} ${t('个项目', 'projects')}`);
+
     const slotsGrid = $('r-slots-grid');
     if (slotsGrid) {
-      const slotItems = filteredSlots.map(s => {
-        const sid = s.slotId || s.displayLabel || '';
-        const selected = S.routerSlot && S.routerSlot === sid;
-        const st = s.state || 'idle';
-        const busy = !!s.currentLease;
-        const reclaiming = ['cleanup', 'reclaiming', 'recovering'].includes(st);
-        const alert = ['dirty_blocked', 'offline'].includes(st);
-        const act = leaseJob(s);
-        const startedTs = s.currentLease?.occupiedSince;
-        const taskLbl = act?.displayName || act?.sourceTaskId || (alert ? s.dirtySummary?.error || s.lastError : '') || '';
-        const ramStr = s.editorRamMb ? ` · ${(s.editorRamMb / 1024).toFixed(1)}G` : '';
-        const mode = s.editorModeActive || s.editorMode || '';
-        const rev = fmtSlotRev(s) || '—';
-        const hostLbl = s.hostLabel || fmtHostLabel(s.hostId, s.slotId);
-        const canCheckin = slotCanCheckin(s);
-        return { sid, lbl: cleanSlotName(s), hostLbl, canCheckin, selected, st, busy, reclaiming, alert, act, startedTs, hbTs: busy ? s.heartbeatAt : null, taskLbl, ramStr, mode, rev };
-      });
-      const slotsHtml = slotItems.length === 0
-        ? `<div class="muted">${slots.length > 0 ? t('当前筛选范围内无匹配槽位', 'No matching slots in filter') : t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`
-        : slotItems.map(x => {
-            const startedMs = x.busy ? toEpochMs(x.startedTs) : null;
-            const hbMs = toEpochMs(x.hbTs);
-            const badgeAttr = startedMs != null ? ` data-rts="${startedMs}" data-rkind="slotrun"` : '';
-            const hbSpan = hbMs != null ? `<span data-rts="${hbMs}" data-rkind="hb"></span>` : '';
-            const badgeCls = x.alert ? 'danger' : x.reclaiming ? 'amber' : x.busy ? 'gen' : '';
-            const stText = x.st === 'dirty_blocked' ? t('阻塞', 'blocked')
-              : x.st === 'offline' ? t('离线', 'offline')
-              : x.st === 'recovering' ? t('恢复中', 'Recovery')
-              : x.reclaiming ? t('清理中', 'Cleanup')
-              : x.busy ? t('占用中', 'Busy')
-              : ['clean', 'idle'].includes(x.st) ? t('空闲', 'Idle') : t('未知', 'Unknown');
-            const hostChip = x.hostLbl ? `<span class="badge">${esc(x.hostLbl)}</span>` : '';
-            const capChip = x.canCheckin === true
-              ? `<span class="badge gen">${t('签入', 'Checkin')}</span>`
-              : (x.canCheckin === false ? `<span class="badge">${t('仅验', 'Verify')}</span>` : '');
-            return `<div class="card slot-card ${x.selected ? 'slot-active' : ''} ${x.alert ? 'slot-alert' : ''}" data-rslot="${esc(x.sid)}">
+      setHtml(slotsGrid, filteredSlots.length === 0
+        ? `<div class="muted">${slots.length > 0 ? t('当前项目下无匹配槽位', 'No matching slots') : t('无验证槽位或服务离线', 'No slots or daemon offline')}</div>`
+        : filteredSlots.map(s => {
+            const st = s.state || 'idle';
+            const busy = !!s.currentLease;
+            const reclaiming = ['cleanup', 'reclaiming', 'recovering'].includes(st);
+            const alert = ['dirty_blocked', 'offline'].includes(st);
+            const act = leaseJob(s);
+            const startedMs = busy ? toEpochMs(s.currentLease?.occupiedSince) : null;
+            const hostLbl = s.hostLabel || fmtHostLabel(s.hostId, s.slotId);
+            const canCheckin = slotCanCheckin(s);
+            const badgeCls = alert ? 'danger' : reclaiming ? 'amber' : busy ? 'gen' : '';
+            const stText = st === 'dirty_blocked' ? t('阻塞', 'blocked')
+              : st === 'offline' ? t('离线', 'offline')
+              : st === 'recovering' ? t('恢复中', 'Recovery')
+              : reclaiming ? t('清理中', 'Cleanup')
+              : busy ? t('占用中', 'Busy')
+              : ['clean', 'idle'].includes(st) ? t('空闲', 'Idle') : t('未知', 'Unknown');
+            const taskLbl = act?.displayName || act?.sourceTaskId || (alert ? s.dirtySummary?.error || s.lastError : '') || '';
+            return `<div class="card slot-card ${alert ? 'slot-alert' : ''}">
               <div class="card-head">
-                <span class="row-sm trunc">${hostChip}<b class="trunc">${esc(x.lbl)}</b>${capChip}</span>
-                <span class="badge ${badgeCls}"${badgeAttr}>${esc(stText)}</span>
+                <span class="row-sm trunc">${hostLbl ? `<span class="badge">${esc(hostLbl)}</span>` : ''}<b class="trunc">${esc(cleanSlotName(s))}</b>${canCheckin === true ? `<span class="badge gen">${t('签入', 'Checkin')}</span>` : (canCheckin === false ? `<span class="badge">${t('仅验', 'Verify')}</span>` : '')}</span>
+                <span class="badge ${badgeCls}"${startedMs != null ? ` data-rts="${startedMs}" data-rkind="slotrun"` : ''}>${esc(stText)}</span>
               </div>
-              ${x.taskLbl ? `<div class="trunc text-body ${x.alert ? 'danger' : ''}">${esc(x.taskLbl)}${x.act?.phase ? ` <span class="muted">· ${esc(x.act.phase)}</span>` : ''}</div>` : ''}
-              <div class="card-sub trunc">${esc(x.mode)} · ${esc(x.rev)}${esc(x.ramStr)}${hbSpan}</div>
+              ${taskLbl ? `<div class="trunc text-body ${alert ? 'danger' : ''}">${esc(taskLbl)}</div>` : ''}
+              <div class="card-sub trunc">${esc(s.editorModeActive || s.editorMode || '')} · ${esc(fmtSlotRev(s) || '—')}${s.editorRamMb ? ` · ${(s.editorRamMb / 1024).toFixed(1)}G` : ''}</div>
             </div>`;
-          }).join('');
-      setHtml(slotsGrid, slotsHtml);
+          }).join(''));
+    }
+
+    const godotEl = $('r-godot-section');
+    const g = r.godotAdmission;
+    const godotHasWork = Boolean(g && ((Number(g.activeCount) || 0) > 0 || (Number(g.queuedCount) || 0) > 0));
+    const godotQueuedCount = godotHasWork ? (Number(g.queuedCount) || 0) : 0;
+    if (godotEl) {
+      if (!g || S.routerHistoryMode) {
+        setHtml(godotEl, '');
+      } else {
+        const gActive = Array.isArray(g.active) ? g.active : [];
+        const gQueued = Array.isArray(g.queued) ? g.queued : [];
+        const laneText = it => it.exclusive ? t('GPU 独占', 'GPU Excl') : (it.gpu ? 'GPU' : 'CPU');
+        const laneCls = it => it.exclusive ? 'amber' : (it.gpu ? 'gen' : '');
+        const gRows = [
+          ...gActive.map(it => {
+            const tsMs = toEpochMs(it.sinceUnix);
+            return `<tr>
+              <td><span class="badge">${esc(it.host || '9950')}</span> <span class="badge gen">${t('运行', 'Run')}</span> <span class="badge ${laneCls(it)}">${esc(laneText(it))}</span></td>
+              <td class="trunc"><b>${esc(it.project || it.mode || 'godot')}</b>${it.project && it.mode ? ` <span class="muted">· ${esc(it.mode)}</span>` : ''}</td>
+              <td class="muted tnum">PID ${esc(it.pid)}</td>
+              <td class="num accent val"${tsMs != null ? ` data-rts="${tsMs}" data-rkind="run"` : ''}>—</td>
+            </tr>`;
+          }),
+          ...gQueued.map(it => {
+            const tsMs = toEpochMs(it.sinceUnix);
+            const fl = Number(it.fairLevel);
+            const fairTag = fl === 0 ? ` <span class="badge warn">${t('旧版副本', 'Legacy')}</span>` : (fl >= 2 ? ` <span class="badge">fair v${esc(fl)}</span>` : '');
+            const label = it.project && it.mode && it.project !== it.mode
+              ? `<b>${esc(it.project)}</b> <span class="muted">· ${esc(it.mode)}</span>`
+              : esc(it.project || it.mode || 'godot');
+            return `<tr>
+              <td><span class="badge amber">${t('排队', 'Wait')} #${esc(it.seq ?? '?')}</span> <span class="badge ${laneCls(it)}">${esc(laneText(it))}</span>${fairTag}</td>
+              <td class="trunc">${label}</td>
+              <td class="muted tnum">PID ${esc(it.pid)}</td>
+              <td class="num val"${tsMs != null ? ` data-rts="${tsMs}" data-rkind="wait"` : ''}>—</td>
+            </tr>`;
+          }),
+        ].join('');
+        const bodyHtml = godotHasWork
+          ? `<table class="data-table"><thead><tr><th>${t('通道', 'Lane')}</th><th>${t('项目 / 模式', 'Project / Mode')}</th><th>PID</th><th class="num">${t('时长', 'Time')}</th></tr></thead><tbody>${gRows}</tbody></table>`
+          : uiEmpty(t('当前空闲 · 无运行或排队任务', 'Idle · No active or queued Godot jobs'));
+        const legacyCount = Number(g.legacyWaiterCount) || 0;
+        const gSubParts = [
+          `GPU ${esc(Number(g.activeGpuCount) || 0)}`,
+          `CPU ${esc(Number(g.activeCpuCount) || 0)}`,
+          `${t('排队', 'Wait')} ${esc(Number(g.queuedCount) || 0)}`,
+        ];
+        if (legacyCount > 0) gSubParts.push(`${t('旧副本', 'Legacy')} ${esc(legacyCount)}`);
+        setHtml(godotEl, `<div class="card">
+          <div class="card-head">
+            <span class="card-title">${t('Godot 调度器', 'Godot Scheduler')} (${esc(Number(g.activeCount) || 0)} / ${esc(Number(g.queuedCount) || 0)})${!godotHasWork ? ` <span class="badge">${t('空闲', 'Idle')}</span>` : ''}</span>
+            <span class="card-sub">${gSubParts.join(' · ')}</span>
+          </div>
+          ${bodyHtml}
+        </div>`);
+      }
     }
 
     const allActive = [];
@@ -2202,284 +2035,69 @@
       const lease = s.currentLease;
       if (!lease) continue;
       const a = leaseJob(s) || s;
-      const filterItem = a === s ? s : {
-        ...s,
-        ...a,
-        repoBranchKey: a.repoBranchKey || s.repoBranchKey,
-        hostId: a.hostId || s.hostId,
-        hostLabel: a.hostLabel || s.hostLabel,
-      };
-      if (!matchFilter(filterItem)) continue;
-      const hostLbl = s.hostLabel || fmtHostLabel(s.hostId, s.slotId);
-      const canCheckin = slotCanCheckin(s);
+      if (!matchProject({ ...s, ...a, repoBranchKey: a.repoBranchKey || s.repoBranchKey })) continue;
       allActive.push({
         raw: { ...a, queueSeconds: lease.queueSeconds, occupiedSeconds: lease.occupiedSeconds },
-        direct: false,
-        projectKey: a.projectKey || '',
-        requestId: lease.submissionId,
         slot: cleanSlotName(s),
-        hostLbl,
-        canCheckin,
+        hostLbl: s.hostLabel || fmtHostLabel(s.hostId, s.slotId),
         task: a.displayName || a.sourceTaskId || lease.submissionId,
         phase: a.phase || a.verifyKind || s.state,
         startedAt: lease.occupiedSince,
         queueSeconds: lease.queueSeconds,
       });
     }
-    for (const av of activeViews) {
-      const cur = (av.current && typeof av.current === 'object')
-        ? av.current
-        : ((av.requestId && String(av.requestId).trim()) ? av : null);
-      if (cur && matchFilter({ ...av, ...cur })) {
-        allActive.push({
-          raw: cur,
-          direct: true,
-          recovery: av.resourceRecovery?.primary,
-          projectKey: av.projectKey || av.project || '',
-          requestId: cur.requestId || '',
-          slot: av.projectName || av.project || 'Editor',
-          task: cur.displayName || cur.headline || cur.task || cur.requestId || '',
-          phase: cur.phase || cur.state || 'running',
-          startedAt: cur.startedAt || cur.leasedAt,
-          queueSeconds: cur.queueSeconds,
-        });
-      }
-    }
-
-    const mergedQueue = [
-      ...vQueue.map(it => ({ ...it, _direct: false })),
-      ...dQueue.map(it => ({ ...it, _direct: true })),
-    ];
-    const filteredQueue = mergedQueue.filter(matchFilter);
-    const histItems = rd.historyItems || []; // Server already applied the page filters.
-    S._lastRouterRecords = S.routerHistoryMode
-      ? histItems
-      : [...allActive.map(x => x.raw), ...filteredQueue];
-
-    const canControl = r.available && !r.stale && S.pinned;
-    const actionButton = (action, label, pk, id, name, attrs = '', disabled = false) =>
-      `<button class="tiny-btn ${action.includes('cancel') || action === 'stop' ? 'danger' : ''}" ${canControl && !disabled ? '' : 'disabled'} data-rctrl="${action}" data-rctrl-proj="${esc(pk)}" data-rctrl-req="${esc(id)}" data-rctrl-lbl="${esc(name)}" ${attrs}>${esc(label)}</button>`;
-    const activeButtons = item => {
-      if (!item.direct || !item.requestId) return '';
-      const button = (action, label) => actionButton(action, label, item.projectKey, item.requestId, item.task);
-      return [item.recovery?.action && item.recovery?.nativeStop ? button('stop', t('停止并收尾', 'Stop')) : '',
-        button('cancel', t('取消', 'Cancel')), button('release', t('复检清理', 'Recheck'))].join(' ');
-    };
-    const queueButtons = item => {
-      const id = item.requestId || item.id;
-      if (!item._direct || !id) return '';
-      const ver = item.version || item.queueVersion;
-      const rank = Number(item.rank);
-      const button = (action, label, pos, disabled) => actionButton(action, label, item.projectKey, id, item.displayName || item.task || id,
-        `data-rctrl-qv="${esc(ver || '')}" data-pos="${pos || ''}"`, disabled || !ver || S.routerProject !== item.projectKey);
-      return [button('move', t('置顶', 'Top'), 1, rank === 1), button('move', '↑', rank - 1, !(rank > 1)),
-        button('move', '↓', rank + 1, !(rank > 0)), button('cancel_queued', t('取消', 'Cancel'))].join(' ');
-    };
-    const godotEl = $('r-godot-section');
-    const godotHasWork = Boolean(
-      r.godotAdmission && ((Number(r.godotAdmission.activeCount) || 0) > 0 || (Number(r.godotAdmission.queuedCount) || 0) > 0)
-    );
-    const godotQueuedCount = godotHasWork ? (Number(r.godotAdmission.queuedCount) || 0) : 0;
-    if (godotEl) {
-      const g = r.godotAdmission;
-      const showGodot = !S.routerHistoryMode && Boolean(g);
-      if (!showGodot) {
-        setHtml(godotEl, '');
-      } else {
-        const gActive = Array.isArray(g.active) ? g.active : [];
-        const gQueued = Array.isArray(g.queued) ? g.queued : [];
-        const laneText = it => it.exclusive ? t('GPU 独占', 'GPU Excl') : (it.gpu ? 'GPU' : 'CPU');
-        const laneCls = it => it.exclusive ? 'amber' : (it.gpu ? 'gen' : '');
-        const labelHtml = (it, bold) => {
-          const proj = it.project ? String(it.project) : '';
-          const mode = it.mode ? String(it.mode) : '';
-          if (proj && mode && proj.toLowerCase() !== mode.toLowerCase()) {
-            return bold
-              ? `<b>${esc(proj)}</b> <span class="muted">· ${esc(mode)}</span>`
-              : `${esc(proj)} <span class="muted">· ${esc(mode)}</span>`;
-          }
-          const primary = proj || mode || 'godot';
-          return bold ? `<b>${esc(primary)}</b>` : esc(primary);
-        };
-        const fairBadge = it => {
-          if (!it.gpu) return '<span class="badge">CPU</span>';
-          const lv = Number(it.fairLevel || 0);
-          if (lv >= 2) return '<span class="badge gen">fair v2</span>';
-          if (lv === 1) return '<span class="badge">fair v1</span>';
-          return `<span class="badge danger">${t('旧版副本', 'legacy')}</span>`;
-        };
-        const gRows = [
-          ...gActive.map(it => {
-            const tsMs = toEpochMs(it.sinceUnix);
-            const hostChip = `<span class="badge">${esc(it.host || '9950')}</span> `;
-            return `<tr>
-              <td>${hostChip}<span class="badge gen">${t('运行', 'Run')}</span> <span class="badge ${laneCls(it)}">${esc(laneText(it))}</span></td>
-              <td class="trunc">${labelHtml(it, true)}</td>
-              <td class="muted tnum">PID ${esc(it.pid)}</td>
-              <td><span class="badge">${t('活跃', 'active')}</span></td>
-              <td class="num accent val"${tsMs != null ? ` data-rts="${tsMs}" data-rkind="run"` : ''}>—</td>
-            </tr>`;
-          }),
-          ...gQueued.map(it => {
-            const tsMs = toEpochMs(it.sinceUnix);
-            const seq = it.seq != null ? `#${it.seq}` : '#?';
-            return `<tr>
-              <td><span class="badge amber">${t('排队', 'Wait')} ${esc(seq)}</span> <span class="badge ${laneCls(it)}">${esc(laneText(it))}</span></td>
-              <td class="trunc">${labelHtml(it, false)}</td>
-              <td class="muted tnum">PID ${esc(it.pid)}</td>
-              <td>${fairBadge(it)}</td>
-              <td class="num val"${tsMs != null ? ` data-rts="${tsMs}" data-rkind="wait"` : ''}>—</td>
-            </tr>`;
-          }),
-        ].join('');
-        const actCnt = Number(g.activeCount) || 0;
-        const qCnt = Number(g.queuedCount) || 0;
-        const gpuCnt = Number(g.activeGpuCount) || 0;
-        const exCnt = Number(g.activeExclusiveCount) || 0;
-        const cpuCnt = Number(g.activeCpuCount) || 0;
-        const legacyCnt = Number(g.legacyWaiterCount) || 0;
-        const subChips = [
-          `GPU ${gpuCnt}${exCnt ? ` (${t('独占', 'excl')} ${exCnt})` : ''}`,
-          `CPU ${cpuCnt}`,
-          `${t('排队', 'Wait')} ${qCnt}`,
-        ];
-        const statusChip = legacyCnt > 0
-          ? ` <span class="badge danger">${t('旧副本', 'Legacy')} ${esc(legacyCnt)}</span>`
-          : (!godotHasWork ? ` <span class="badge">${t('空闲', 'Idle')}</span>` : '');
-        const bodyHtml = godotHasWork
-          ? `<table class="data-table"><thead><tr><th>${t('通道', 'Lane')}</th><th>${t('项目 / 模式', 'Project / Mode')}</th><th>PID</th><th>${t('协议', 'Proto')}</th><th class="num">${t('时长', 'Time')}</th></tr></thead>
-          <tbody>${gRows}</tbody></table>`
-          : uiEmpty(t('当前空闲 · 无运行或排队任务', 'Idle · No active or queued Godot jobs'));
-        setHtml(godotEl, `<div class="card">
-          <div class="card-head">
-            <span class="card-title">${t('Godot 调度器', 'Godot Scheduler')} (${esc(actCnt)} / ${esc(qCnt)})${statusChip}</span>
-            <span class="card-sub">${esc(subChips.join(' · '))}</span>
-          </div>
-          ${bodyHtml}
-        </div>`);
-      }
-    }
+    const filteredQueue = vQueue.filter(matchProject);
+    S._lastRouterRecords = [...allActive.map(x => x.raw), ...filteredQueue];
 
     const actEl = $('r-active-section');
     if (actEl) {
-      const actHtml = (!S.routerHistoryMode && allActive.length > 0) ? `<div class="card">
-        <div class="card-head">
-          <span class="card-title">${t('正在执行', 'Currently Running')} (${allActive.length})</span>
-          <span class="card-sub">${canControl ? t('已固定 · 可执行停止/取消', 'Pinned · Controls unlocked') : t('点击行查看详情 · 固定后可控制', 'Click for detail · Pin to control')}</span>
-        </div>
-        <table class="data-table"><thead><tr><th>${t('槽位/项目', 'Slot')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th><th>${t('开始', 'Start')}</th><th class="num">${t('排队', 'Waited')}</th><th class="num">${t('占用', 'Elapsed')}</th><th></th></tr></thead>
+      setHtml(actEl, allActive.length > 0 ? `<div class="card">
+        <div class="card-head"><span class="card-title">${t('正在执行', 'Currently Running')} (${allActive.length})</span><span class="card-sub">${t('点击行查看 JSON 详情', 'Click row for detail')}</span></div>
+        <table class="data-table"><thead><tr><th>${t('槽位', 'Slot')}</th><th>${t('任务', 'Task')}</th><th>${t('阶段', 'Phase')}</th><th class="num">${t('排队', 'Waited')}</th><th class="num">${t('占用', 'Elapsed')}</th></tr></thead>
         <tbody>${allActive.map((item, idx) => {
           const startedMs = toEpochMs(item.startedAt);
           return `<tr class="clickable" data-rjson="${idx}">
-            <td>${item.hostLbl ? `<span class="badge">${esc(item.hostLbl)}</span> ` : ''}<b>${esc(item.slot)}</b>${item.canCheckin === true ? ` <span class="badge gen">${t('签入', 'Checkin')}</span>` : (item.canCheckin === false ? ` <span class="badge">${t('仅验', 'Verify')}</span>` : '')}</td>
+            <td>${item.hostLbl ? `<span class="badge">${esc(item.hostLbl)}</span> ` : ''}<b>${esc(item.slot)}</b></td>
             <td class="trunc">${esc(item.task)}</td>
             <td class="muted">${esc(item.phase)}</td>
-            <td class="muted tnum">${fmtClockTs(item.startedAt)}</td>
             <td class="num val">${fmtDur(item.queueSeconds)}</td>
             <td class="num accent val"${startedMs != null ? ` data-rts="${startedMs}" data-rkind="run"` : ''}>—</td>
-            <td class="actions">${activeButtons(item)}</td>
           </tr>`;
         }).join('')}</tbody></table>
-      </div>` : '';
-      setHtml(actEl, actHtml);
+      </div>` : '');
     }
 
     const qCard = $('r-queue-card');
     if (qCard) {
       const baseIdx = allActive.length;
-      const shownQ = filteredQueue;
-      const qHtml = S.routerHistoryMode ? '' : (filteredQueue.length ? `<div class="card">
-        <div class="card-head">
-          <span class="card-title">${t('等待队列', 'Waiting Queue')} (${filteredQueue.length})</span>
-          <span class="card-sub">${t('点击行查看详情', 'Click row for detail')}</span>
-        </div>
-        <table class="data-table"><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务 / 等待原因', 'Task / Wait Reason')}</th><th>${t('入队', 'Queued')}</th><th class="num">${t('已等待', 'Wait')}</th><th></th></tr></thead>
-        <tbody>${shownQ.map((item, idx) => {
-          const ts = 'queueSince' in item ? item.queueSince : (item.queuedAt || item.createdAt || item.submittedAt);
-          const tsMs = toEpochMs(ts);
-          const reason = item.waitingReason ? ` <span class="amber text-xs">· ${esc(item.waitingReason)}</span>` : '';
+      setHtml(qCard, filteredQueue.length ? `<div class="card">
+        <div class="card-head"><span class="card-title">${t('等待队列', 'Waiting Queue')} (${filteredQueue.length})</span></div>
+        <table class="data-table"><thead><tr><th>${t('优先级', 'Prio')}</th><th>${t('分支/目标', 'Target')}</th><th>${t('任务', 'Task')}</th><th class="num">${t('已等待', 'Wait')}</th></tr></thead>
+        <tbody>${filteredQueue.map((item, idx) => {
+          const tsMs = toEpochMs('queueSince' in item ? item.queueSince : (item.queuedAt || item.createdAt));
           return `<tr class="clickable" data-rjson="${baseIdx + idx}">
-            <td><span class="badge">${esc(item.priority ?? (item._direct ? 'Dir' : ''))}</span></td>
-            <td class="muted">${esc(item.repoBranchKey || item.projectName || item.target || item.project || '')}</td>
-            <td class="trunc">${esc(item.displayName || item.task || item.sourceTaskId || '')}${reason}</td>
-            <td class="muted tnum">${fmtClockTs(ts)}</td>
+            <td><span class="badge">${esc(item.priority ?? '')}</span></td>
+            <td class="muted">${esc(item.repoBranchKey || item.projectName || '')}</td>
+            <td class="trunc">${esc(item.displayName || item.task || item.sourceTaskId || '')}</td>
             <td class="num val"${tsMs != null ? ` data-rts="${tsMs}" data-rkind="wait"` : ''}>—</td>
-            <td class="actions">${queueButtons(item)}</td>
           </tr>`;
         }).join('')}</tbody></table>
       </div>` : (godotQueuedCount > 0 ? '' : `<div class="card">${uiEmpty(t('当前无等待排队任务', 'No tasks in waiting queue'))}</div>`));
-      setHtml(qCard, qHtml);
     }
 
     const hCard = $('r-history-card');
     if (hCard) {
-      const shownH = histItems;
-      const totalH = rd.historyTotal ?? histItems.length;
-      const off = rd.historyOffset ?? S.routerOffset ?? 0;
-      const hasPrev = off > 0;
-      const hasNext = off + shownH.length < totalH;
-      const hHtml = !S.routerHistoryMode ? '' : `<div class="card">
+      setHtml(hCard, S.routerHistoryMode ? `<div class="card">
         <div class="card-head">
-          <span class="card-title">${t('历史记录', 'History')} (${totalH})</span>
-          <div class="row-sm shrink-0">
-            <select class="input-sm" data-rfilter="category">
-              <option value="all" ${S.routerCategory === 'all' ? 'selected' : ''}>${t('全部类型', 'All Types')}</option>
-              <option value="compile" ${S.routerCategory === 'compile' ? 'selected' : ''}>Compile</option>
-              <option value="editmode" ${S.routerCategory === 'editmode' ? 'selected' : ''}>EditMode</option>
-              <option value="playmode" ${S.routerCategory === 'playmode' ? 'selected' : ''}>PlayMode</option>
-              <option value="script" ${S.routerCategory === 'script' ? 'selected' : ''}>Script</option>
-              <option value="script_no_cli" ${S.routerCategory === 'script_no_cli' ? 'selected' : ''}>${t('未见 CLI', 'No CLI')}</option>
-            </select>
-            <select class="input-sm" data-rfilter="outcome">
-              <option value="all" ${S.routerOutcome === 'all' ? 'selected' : ''}>${t('全部结果', 'All Outcomes')}</option>
-              <option value="completed" ${S.routerOutcome === 'completed' ? 'selected' : ''}>${t('成功', 'Completed')}</option>
-              <option value="failed" ${S.routerOutcome === 'failed' ? 'selected' : ''}>${t('失败', 'Failed')}</option>
-              <option value="cancelled" ${S.routerOutcome === 'cancelled' ? 'selected' : ''}>${t('取消', 'Cancelled')}</option>
-            </select>
-            <button class="tiny-btn" data-rpage="prev" ${hasPrev ? '' : 'disabled'}>‹</button>
-            <span class="muted text-xs tnum">${off + 1}-${Math.min(totalH, off + shownH.length)}</span>
-            <button class="tiny-btn" data-rpage="next" ${hasNext ? '' : 'disabled'}>›</button>
-          </div>
+          <span class="card-title">${t('详细历史与双机对比已收敛至 Zero OS 算力中心', 'History & Comparison moved to Zero OS Compute Center')}</span>
+          <button class="btn primary" data-act="openComputeCenter">${t('打开算力中心 ↗', 'Open Compute ↗')}</button>
         </div>
-        ${shownH.length === 0
-          ? uiEmpty(rd.historyLoading ? t('正在读取历史记录...', 'Loading history...') : t('当前范围内暂无历史记录', 'No history records in scope'))
-          : `<table class="data-table"><thead><tr><th>${t('结果', 'Outcome')}</th><th>${t('槽位', 'Slot')}</th><th>${t('任务', 'Task')}</th><th class="num">${t('排队', 'Queue')}</th><th class="num">${t('占用', 'Occupied')}</th><th class="num">${t('时间', 'Time')}</th></tr></thead>
-            <tbody>${shownH.map((it, idx) => {
-              const out = it.outcome || it.status || '';
-              const outCls = (out === 'completed' || out === 'success') ? 'gen' : (out === 'failed' ? 'danger' : '');
-              const occ = it.occupiedSeconds != null ? Number(it.occupiedSeconds)
-                : (it.executionSeconds != null ? Number(it.executionSeconds) : null);
-              const qSec = it.queueSeconds != null ? Number(it.queueSeconds) : null;
-              const ts = it.createdLocal || it.createdAt || it.finishedAt;
-              const slotName = (it.slotId && String(it.slotId).trim())
-                ? String(it.slotId).trim()
-                : (!isGenericSlotLabel(it.slotLabel) ? String(it.slotLabel || '') : String(it.projectName || ''));
-              const hostLbl = it.hostLabel || (it.slotId && slotHostMap.get(it.slotId)) || fmtHostLabel(it.hostId, it.slotId);
-              const isCheckin = typeof it.isCheckin === 'boolean'
-                ? it.isCheckin
-                : (it.landedChangeset != null ? true : (typeof it.verifyOnly === 'boolean' ? !it.verifyOnly : null));
-              const modeBadge = isCheckin === true
-                ? `<span class="badge gen">${it.landedChangeset != null ? esc(`${t('签入', 'Land')} cs${it.landedChangeset}`) : t('签入', 'Checkin')}</span>`
-                : (isCheckin === false ? `<span class="badge">${t('仅验', 'Verify')}</span>` : '');
-              return `<tr class="clickable" data-rjson="${idx}">
-                <td><span class="badge ${outCls}">${esc(out)}</span></td>
-                <td class="muted">${hostLbl ? `<span class="badge">${esc(hostLbl)}</span> ` : ''}${esc(slotName)} ${modeBadge}</td>
-                <td class="trunc">${esc(cleanTaskText(it))}</td>
-                <td class="num muted">${qSec != null ? fmtSlotDur(qSec) : '—'}</td>
-                <td class="num accent val">${occ != null ? fmtSlotDur(occ) : '—'}</td>
-                <td class="num muted">${fmtClockTs(ts)}</td>
-              </tr>`;
-            }).join('')}</tbody></table>`}
-      </div>`;
-      setHtml(hCard, hHtml);
+        <div class="card-sub">${t('ZGSTokenBar 专注轻量实时预览；完整 Unity / Godot 历史记录、M5 分流统计与趋势请在算力中心查看。', 'ZGSTokenBar focuses on fast live previews; full Unity/Godot history and M5 analytics live in Compute Center.')}</div>
+      </div>` : '');
     }
+
     tickRouterClocks();
     if (scrollEl) scrollEl.scrollTop = prevScroll;
-    if (S.routerHistoryMode && !rd.historyLoading && S.pendingPage) {
-      if (S.pendingPage > 0) hCard?.scrollIntoView({block:'start'});
-      else if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
-      S.pendingPage = 0;
-    }
   }
 
   function patchSettings() {
@@ -2825,9 +2443,6 @@
       const rd = S.parts.router;
       if (rd.projectKey) S.routerProject = rd.projectKey;
       if (typeof rd.slotId === 'string') S.routerSlot = rd.slotId;
-      S.routerOffset = rd.historyOffset ?? 0;
-      S.routerCategory = rd.historyCategory || 'all';
-      S.routerOutcome = rd.historyOutcome || 'all';
       if (typeof rd.historyMode === 'boolean') S.routerHistoryMode = rd.historyMode;
     }
 
@@ -2857,20 +2472,6 @@
   // ═══════════════════════════════════════════════════════════════════════
   // EVENT DELEGATION (Works seamlessly across surgical DOM updates!)
   // ═══════════════════════════════════════════════════════════════════════
-
-  document.addEventListener('wheel', e => {
-    const root = e.target.closest('#r-scroll');
-    const rd = S.parts.router;
-    if (!root || !S.routerHistoryMode || !rd || rd.historyLoading || S.pendingPage || !e.deltaY) return;
-    const down = e.deltaY > 0;
-    const off = rd.historyOffset || 0;
-    if (down ? root.scrollTop + root.clientHeight < root.scrollHeight - 1 || off + 50 >= rd.historyTotal
-             : root.scrollTop > 0 || !off) return;
-    e.preventDefault();
-    S.pendingPage = down ? 1 : -1;
-    S.routerOffset = Math.max(0, off + 50 * S.pendingPage);
-    post('setRouterFilters', { offset: S.routerOffset });
-  }, { passive: false });
 
   document.addEventListener('dragstart', e => {
     const el = e.target.closest('#u-scope-pills [data-scope]');
@@ -2905,60 +2506,16 @@
     if (e.target && e.target.dataset && e.target.dataset.modalBg) {
       if (e.target.dataset.modalBg === 'import') post('cancelCodexImport');
       else if (e.target.dataset.modalBg === 'subedit') { S.subEdit = null; renderModal(); }
-      else if (e.target.dataset.modalBg === 'rconfirm') { S.routerConfirm = null; renderModal(); }
       else { S.modalRecord = null; S.modalJson = null; S.copyStatus = ''; renderModal(); }
       return;
     }
 
-    const el = e.target.closest('[data-notice-url],[data-model-key],[data-rctrl],[data-rcat],[data-rpage],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-edit-sub],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-remove-mail-acc],[data-move-blk],[data-tkey]');
+    const el = e.target.closest('[data-notice-url],[data-model-key],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-edit-sub],[data-rproj],[data-ask-remove],[data-confirm-remove],[data-remove-mail-acc],[data-move-blk],[data-tkey]');
     if (!el) return;
 
     if (el.dataset.noticeUrl) {
       e.stopPropagation();
       post('openNoticeUrl', { url: el.dataset.noticeUrl });
-      return;
-    }
-
-    if (el.dataset.rctrl) {
-      e.stopPropagation();
-      if (!S.pinned) {
-        showToast('error', t('请先固定面板后再执行控制操作', 'Pin panel before control'));
-        return;
-      }
-      const act = el.dataset.rctrl;
-      const pk = el.dataset.rctrlProj || '';
-      const reqId = el.dataset.rctrlReq || '';
-      const qv = el.dataset.rctrlQv || null;
-      const lbl = el.dataset.rctrlLbl || reqId;
-      const actName = act === 'move' ? t('调整队列至第 ', 'Move to ') + el.dataset.pos
-        : act === 'release' ? t('复检清理', 'Recheck cleanup')
-        : act === 'stop' ? t('停止并收尾', 'Stop and clean up') : t('取消任务', 'Cancel task');
-      S.routerConfirm = {
-        controlAction: act === 'cancel_queued' ? 'cancel' : act,
-        projectKey: pk,
-        requestId: reqId,
-        queueVersion: qv,
-        instanceId: S.parts.router?.router?.instanceId,
-        queuedOnly: act === 'cancel_queued',
-        position: act === 'move' ? Number(el.dataset.pos) : null,
-        summary: `${actName}：${lbl}`,
-      };
-      renderModal();
-      return;
-    } else if (el.dataset.rcat) {
-      S.routerHistoryMode = true;
-      S.routerCategory = el.dataset.rcat;
-      S.routerOffset = 0;
-      post('setRouterViewMode', { historyMode: true });
-      post('setRouterFilters', { category: S.routerCategory, offset: 0 });
-      S.dirty.add('router'); scheduleFlush();
-      return;
-    } else if (el.dataset.rpage) {
-      const nextOff = el.dataset.rpage === 'prev' ? Math.max(0, S.routerOffset - 50) : S.routerOffset + 50;
-      S.pendingPage = nextOff > S.routerOffset ? 1 : -1;
-      S.routerOffset = nextOff;
-      post('setRouterFilters', { offset: nextOff });
-      S.dirty.add('router'); scheduleFlush();
       return;
     }
 
@@ -3023,21 +2580,7 @@
       post('moveBlock', { blockId: el.dataset.moveBlk, beforeBlockId: el.dataset.moveBefore || null });
     } else if (el.dataset.rproj !== undefined) {
       S.routerProject = el.dataset.rproj;
-      S.routerSlot = '';
       post('selectRouterProject', { projectKey: S.routerProject });
-      S.dirty.add('router'); scheduleFlush();
-    } else if (el.dataset.rslot !== undefined) {
-      S.routerSlot = S.routerSlot === el.dataset.rslot ? '' : el.dataset.rslot;
-      post('selectRouterSlot', { slotId: S.routerSlot });
-      S.dirty.add('router'); scheduleFlush();
-    } else if (el.dataset.rscope) {
-      S.routerScope = el.dataset.rscope;
-      post('setPref', { key: 'routerHistoryScope', value: S.routerScope });
-      S.dirty.add('router'); scheduleFlush();
-    } else if (el.dataset.rmode) {
-      const hm = el.dataset.rmode === 'history';
-      S.routerHistoryMode = hm;
-      post('setRouterViewMode', { historyMode: hm });
       S.dirty.add('router'); scheduleFlush();
     } else if (el.dataset.nav) {
       if (S.view === el.dataset.nav) return;
@@ -3102,16 +2645,7 @@
         }
       }
       else if (a === 'dismissToast') { S.toast = null; renderToast(); }
-      else if (a === 'cancelRouterConfirm') { S.routerConfirm = null; renderModal(); }
-      else if (a === 'confirmRouterControl') {
-        if (S.routerConfirm) {
-          const payload = S.routerConfirm;
-          S.routerConfirm = null;
-          renderModal();
-          post('routerControl', payload);
-        }
-      }
-      else if (a === 'exportRouterCsv') { post('exportRouterCsv', { projectKey: S.routerProject }); }
+      else if (a === 'openComputeCenter') { post('openComputeCenter'); }
       else if (a === 'closeModal') { S.modalRecord = null; S.modalJson = null; S.copyStatus = ''; renderModal(); }
       else if (a === 'copyModal') {
         if (S.modalJson && navigator.clipboard) {
@@ -3193,11 +2727,6 @@
 
   document.addEventListener('input', e => {
     if (e.target.id === 'sessSearch') { S.search = e.target.value; S.modelFilter = ''; S.dirty.add('live'); scheduleFlush(); }
-    if (e.target.id === 'routerSearch') { S.routerSearch = e.target.value;
-      S.routerOffset = 0;
-      clearTimeout(S.searchTimer);
-      S.searchTimer = setTimeout(() => post('setRouterFilters', { query: S.routerSearch, offset: 0 }), 160);
-      S.dirty.add('router'); scheduleFlush(); }
   });
 
   document.addEventListener('change', e => {
@@ -3218,12 +2747,6 @@
       if (tgt.dataset.setBool === 'usageBoardLightTheme') { S.light = tgt.checked; syncTopbarControls(); }
       if (tgt.dataset.setBool === 'enableAnimations') { S.noAnim = !tgt.checked; syncTopbarControls(); }
       post('setSetting', { key: tgt.dataset.setBool, value: tgt.checked });
-    } else if (tgt.dataset.rfilter) {
-      if (tgt.dataset.rfilter === 'category') S.routerCategory = tgt.value;
-      if (tgt.dataset.rfilter === 'outcome') S.routerOutcome = tgt.value;
-      S.routerOffset = 0;
-      post('setRouterFilters', { category: S.routerCategory, outcome: S.routerOutcome, offset: 0 });
-      S.dirty.add('router'); scheduleFlush();
     } else if (tgt.dataset.mod) {
       post('setModule', { id: tgt.dataset.mod, enabled: tgt.checked });
     }
@@ -3234,7 +2757,6 @@
       const imp = S.parts.accounts?.importPreview;
       if (imp && imp.open) { post('cancelCodexImport'); }
       else if (S.subEdit) { S.subEdit = null; renderModal(); }
-      else if (S.routerConfirm) { S.routerConfirm = null; renderModal(); }
       else if (S.modalJson != null) { S.modalRecord = null; S.modalJson = null; S.copyStatus = ''; renderModal(); }
       else post('hide');
     }
