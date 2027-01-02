@@ -273,4 +273,94 @@ exit $LASTEXITCODE
     assert.ifError(result.error);
     await rejected({ ...result, receipt: JSON.parse(result.stdout) }, f);
   });
+
+  test('cleanup removes Hidden and ReadOnly task-owned temp files and directories cleanly', async t => {
+    const f = await fixture(t);
+    const hiddenFile = path.join(f.output, 'hidden-readonly.txt');
+    const roDir = path.join(f.output, 'ro-sub');
+    fs.mkdirSync(roDir, { recursive: true });
+    const roNested = path.join(roDir, 'nested-ro.txt');
+    fs.writeFileSync(hiddenFile, 'secret temp');
+    fs.writeFileSync(roNested, 'readonly temp');
+    const markResult = await execAsync('pwsh', ['-NoProfile', '-NonInteractive', '-Command', `
+      [IO.File]::SetAttributes('${hiddenFile.replaceAll("'", "''")}', [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::ReadOnly)
+      [IO.File]::SetAttributes('${roNested.replaceAll("'", "''")}', [IO.FileAttributes]::ReadOnly)
+      [IO.File]::SetAttributes('${roDir.replaceAll("'", "''")}', [IO.FileAttributes]::ReadOnly)
+    `], { cwd: f.repo, env: f.env, timeout: 15000 });
+    assert.equal(markResult.status, 0, markResult.stderr || markResult.stdout);
+
+    const preview = await f.invoke();
+    assert.equal(preview.status, 0, JSON.stringify(preview.receipt));
+    assert.equal(preview.receipt.temporaryRoots[0].files, 4);
+
+    const applied = await f.invoke('-Apply', '-ExpectedPlanHash', preview.receipt.planHash);
+    assert.equal(applied.status, 0, JSON.stringify(applied.receipt));
+    assert.equal(applied.receipt.ok, true);
+    assert.equal(applied.receipt.temporaryRoots[0].status, 'removed');
+    assert.equal(applied.receipt.temporaryRoots[0].filesRemoved, 4);
+    assert.equal(fs.existsSync(f.output), false);
+  });
+
+  test('cleanup deletes merged branch cleanly even when HEAD is checked out on another unrelated branch', async t => {
+    const f = await fixture(t);
+    // Create an unrelated branch with a diverged commit and switch HEAD to it
+    await f.git('switch', '-c', 'feature/unrelated-head');
+    fs.writeFileSync(path.join(f.repo, 'other-head.txt'), 'diverged');
+    await f.git('add', 'other-head.txt');
+    await f.git('commit', '-m', 'diverged head commit');
+    // Ensure main + origin/main contain a commit ahead of unrelated-head? Actually codex/cleanup-fixture
+    // is already an ancestor of main & origin/main, let's also advance codex/cleanup-fixture + main + origin/main
+    // so codex/cleanup-fixture is NOT an ancestor of HEAD (feature/unrelated-head)!
+    await f.git('switch', 'main');
+    fs.writeFileSync(path.join(f.repo, 'main-only.txt'), 'merged on main');
+    await f.git('add', 'main-only.txt');
+    await f.git('commit', '-m', 'main advance');
+    const newMainCommit = await f.git('rev-parse', 'HEAD');
+    await f.git('update-ref', 'refs/remotes/origin/main', newMainCommit);
+    await f.git('branch', '-f', f.branch, newMainCommit);
+    await f.git('switch', 'feature/unrelated-head');
+    f.scope.localBranches[0].commit = newMainCommit;
+    f.save();
+
+    const preview = await f.invoke();
+    assert.equal(preview.status, 0, JSON.stringify(preview.receipt));
+    const applied = await f.invoke('-Apply', '-ExpectedPlanHash', preview.receipt.planHash);
+    assert.equal(applied.status, 0, JSON.stringify(applied.receipt));
+    assert.equal(applied.receipt.ok, true);
+    assert.equal(applied.receipt.localBranches[0].status, 'removed');
+    assert.equal(await f.git('branch', '--list', f.branch), '');
+    assert.equal(await f.git('rev-parse', '--abbrev-ref', 'HEAD'), 'feature/unrelated-head');
+  });
+
+  test('cleanup rejects duplicate entries and >16 entry limit before deleting anything', async t => {
+    const f = await fixture(t);
+
+    // Duplicate temporaryRoots
+    f.scope.temporaryRoots = [f.output, f.output];
+    f.save();
+    await rejected(await f.invoke(), f);
+
+    // Duplicate localBranches
+    f.scope.temporaryRoots = [f.output];
+    f.scope.localBranches = [{ name: f.branch, commit: f.commit }, { name: f.branch, commit: f.commit }];
+    f.save();
+    await rejected(await f.invoke(), f);
+
+    // >16 temporaryRoots
+    f.scope.localBranches = [{ name: f.branch, commit: f.commit }];
+    f.scope.temporaryRoots = Array.from({ length: 17 }, (_, i) =>
+      path.join(os.tmpdir(), `zgstokenbar-${f.scope.taskId}-${String(i).padStart(32, '0')}`),
+    );
+    f.save();
+    await rejected(await f.invoke(), f);
+
+    // >16 localBranches
+    f.scope.temporaryRoots = [f.output];
+    f.scope.localBranches = Array.from({ length: 17 }, (_, i) => ({
+      name: `codex/extra-${i}`,
+      commit: f.commit,
+    }));
+    f.save();
+    await rejected(await f.invoke(), f);
+  });
 });

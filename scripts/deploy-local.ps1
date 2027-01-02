@@ -47,14 +47,27 @@ $targetZip = [IO.Path]::GetFullPath((Join-Path $resolvedReleaseRoot "ZGSTokenBar
 $targetChecksums = [IO.Path]::GetFullPath((Join-Path $resolvedReleaseRoot "ZGSTokenBar-v$version-SHA256.txt"))
 $backupsRoot = [IO.Path]::GetFullPath((Join-Path $resolvedReleaseRoot 'backups'))
 
-$resolvedDataDir = if (-not [string]::IsNullOrWhiteSpace($DataDirectory)) {
+$hasExplicitDataDir = -not [string]::IsNullOrWhiteSpace($DataDirectory)
+$effectiveDataDirOverride = if ($hasExplicitDataDir) {
   [IO.Path]::GetFullPath($DataDirectory)
-} elseif (-not [string]::IsNullOrWhiteSpace($env:ZGSTOKENBAR_DATA_DIRECTORY)) {
-  [IO.Path]::GetFullPath($env:ZGSTOKENBAR_DATA_DIRECTORY)
+} else {
+  $null
+}
+$resolvedDataDir = if ($hasExplicitDataDir) {
+  $effectiveDataDirOverride
 } elseif (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
   [IO.Path]::GetFullPath((Join-Path $env:APPDATA 'ZGSTokenBar'))
 } else {
   [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'ZGSTokenBar'))
+}
+
+function Test-SameFullPath([string] $Candidate, [string] $TargetFull) {
+  if ([string]::IsNullOrWhiteSpace($Candidate)) { return $false }
+  try {
+    return [string]::Equals([IO.Path]::GetFullPath($Candidate), $TargetFull, [StringComparison]::OrdinalIgnoreCase)
+  } catch {
+    return $false
+  }
 }
 
 function Get-Sha256Lower([string] $Path) {
@@ -89,9 +102,34 @@ function Inspect-PathReparse([string] $Path) {
 }
 
 function Assert-NoReparseTarget([string] $Path, [string] $Label) {
-  $info = Inspect-PathReparse $Path
-  if ($info.isReparsePoint) {
-    throw "$Label must not be a reparse point or junction: $($info.path) -> $($info.linkTarget)"
+  $cursor = [IO.Path]::GetFullPath($Path)
+  while ($cursor) {
+    try { $item = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { $item = $null }
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw "$Label must not be or reside under a reparse point or junction: $cursor -> $($item.LinkTarget)"
+    }
+    $parent = [IO.Directory]::GetParent($cursor)
+    $cursor = if ($parent) { $parent.FullName } else { $null }
+  }
+}
+
+function Assert-NoReparseTree([string] $Path, [string] $Label) {
+  Assert-NoReparseTarget $Path $Label
+  $full = [IO.Path]::GetFullPath($Path)
+  if (-not (Test-Path -LiteralPath $full -PathType Container)) { return }
+  $pending = [Collections.Generic.Stack[string]]::new()
+  $pending.Push($full)
+  while ($pending.Count -gt 0) {
+    $dir = $pending.Pop()
+    foreach ($entry in Get-ChildItem -LiteralPath $dir -Force) {
+      if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "$Label contains a reparse point or junction: $($entry.FullName) -> $($entry.LinkTarget)"
+      }
+      if ($entry.PSIsContainer) {
+        $pending.Push($entry.FullName)
+      }
+    }
   }
 }
 
@@ -125,6 +163,8 @@ function Invoke-ZtbCli([string] $CliPath, [string[]] $Arguments, [string] $DataD
   $psi.CreateNoWindow = $true
   if (-not [string]::IsNullOrWhiteSpace($DataDirOverride)) {
     $psi.Environment['ZGSTOKENBAR_DATA_DIRECTORY'] = $DataDirOverride
+  } else {
+    [void]$psi.Environment.Remove('ZGSTOKENBAR_DATA_DIRECTORY')
   }
   $proc = [Diagnostics.Process]::Start($psi)
   try {
@@ -172,19 +212,39 @@ function Wait-FileUnlocked([string] $Path, [int] $TimeoutMs = 4000) {
 function Get-RunningAppPidsForExe([string] $ExePath) {
   $normalized = [IO.Path]::GetFullPath($ExePath)
   $pids = [Collections.Generic.List[int]]::new()
+  $inaccessiblePids = [Collections.Generic.List[int]]::new()
+  $enumerationError = $null
   try {
     foreach ($p in [Diagnostics.Process]::GetProcessesByName('ZGSTokenBar')) {
+      $pidValue = $p.Id
       try {
         $modPath = $p.MainModule.FileName
         if ($modPath -and [string]::Equals([IO.Path]::GetFullPath($modPath), $normalized, [StringComparison]::OrdinalIgnoreCase)) {
-          $pids.Add([int]$p.Id)
+          $pids.Add([int]$pidValue)
         }
-      } catch {} finally {
+      } catch {
+        # Only ignore processes confirmed to have exited; treat AccessDenied or unknown errors fail-closed.
+        $stillAlive = $true
+        try {
+          $stillAlive = -not $p.HasExited
+        } catch {
+          $stillAlive = [bool](Get-Process -Id $pidValue -ErrorAction SilentlyContinue)
+        }
+        if ($stillAlive) {
+          $inaccessiblePids.Add([int]$pidValue)
+        }
+      } finally {
         $p.Dispose()
       }
     }
-  } catch {}
-  return $pids.ToArray()
+  } catch {
+    $enumerationError = $_.Exception.Message
+  }
+  return [ordered]@{
+    pids = $pids.ToArray()
+    inaccessiblePids = $inaccessiblePids.ToArray()
+    enumerationError = $enumerationError
+  }
 }
 
 function Test-ExternalProcessJob([int] $ProcessId) {
@@ -258,7 +318,18 @@ function Copy-PackageSet([string] $SrcDir, [string] $DstDir, [string] $Ver) {
 
 function Start-TargetApp([string] $ExePath, [string] $WorkDir, [string] $DataDirOverride) {
   if ([string]::IsNullOrWhiteSpace($DataDirOverride)) {
-    Start-Process -FilePath $ExePath -WorkingDirectory $WorkDir | Out-Null
+    $prevDataDir = $env:ZGSTOKENBAR_DATA_DIRECTORY
+    $hadDataDir = Test-Path -LiteralPath 'Env:ZGSTOKENBAR_DATA_DIRECTORY'
+    try {
+      if ($hadDataDir) {
+        Remove-Item -LiteralPath 'Env:ZGSTOKENBAR_DATA_DIRECTORY' -ErrorAction SilentlyContinue
+      }
+      Start-Process -FilePath $ExePath -WorkingDirectory $WorkDir | Out-Null
+    } finally {
+      if ($hadDataDir) {
+        $env:ZGSTOKENBAR_DATA_DIRECTORY = $prevDataDir
+      }
+    }
     return
   }
   $psi = [Diagnostics.ProcessStartInfo]::new()
@@ -356,6 +427,8 @@ $report = [ordered]@{
   stageDir = $null
   backupDir = $null
   prunedBackups = @()
+  warnings = @()
+  pruneError = $null
   previous = [ordered]@{
     wasRunning = $false
     pid = $null
@@ -403,7 +476,7 @@ try {
 
   # 2) Guard deployment directories against unexpected junctions/reparse points (data dir MAY be a junction and stays read-only).
   Assert-NoReparseTarget $resolvedReleaseRoot 'ReleaseRoot'
-  Assert-NoReparseTarget $targetAppDir 'TargetAppDir'
+  Assert-NoReparseTree $targetAppDir 'TargetAppDir'
   Assert-NoReparseTarget $backupsRoot 'BackupsRoot'
 
   # 3) Resolve or produce verified portable stage
@@ -437,11 +510,17 @@ try {
   $stageZip = Join-Path $resolvedStageDir "ZGSTokenBar-Portable-v$version.zip"
   $stageChecksums = Join-Path $resolvedStageDir "ZGSTokenBar-v$version-SHA256.txt"
 
+  Assert-NoReparseTarget $resolvedStageDir 'StageDir'
   if (-not (Test-Path -LiteralPath $stageAppDir -PathType Container)) {
     throw "Staged app directory missing: $stageAppDir"
   }
-  $actualFiles = @(Get-ChildItem -LiteralPath $stageAppDir -File | Sort-Object Name | Select-Object -ExpandProperty Name)
-  if (($actualFiles.Count -ne $expectedPortableFiles.Count) -or (Compare-Object $expectedPortableFiles $actualFiles)) {
+  Assert-NoReparseTree $stageAppDir 'StagedAppDir'
+  Assert-NoReparseTarget $stageZip 'StagedZip'
+  Assert-NoReparseTarget $stageChecksums 'StagedChecksums'
+  $stageEntries = @(Get-ChildItem -LiteralPath $stageAppDir -Force | Sort-Object Name)
+  $nonFileEntries = @($stageEntries | Where-Object { $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+  $actualFiles = @($stageEntries | Select-Object -ExpandProperty Name)
+  if ($nonFileEntries.Count -gt 0 -or ($actualFiles.Count -ne $expectedPortableFiles.Count) -or (Compare-Object $expectedPortableFiles $actualFiles)) {
     throw "Staged package layout mismatch in ${stageAppDir}: $($actualFiles -join ', ')"
   }
   if (-not (Test-Path -LiteralPath $stageZip -PathType Leaf) -or -not (Test-Path -LiteralPath $stageChecksums -PathType Leaf)) {
@@ -462,20 +541,32 @@ try {
 
   $verifiedMetaPath = Join-Path $resolvedStageDir 'verified-export.json'
   if (Test-Path -LiteralPath $verifiedMetaPath -PathType Leaf) {
+    Assert-NoReparseTarget $verifiedMetaPath 'VerifiedExportMetadata'
     $meta = Get-Content -LiteralPath $verifiedMetaPath -Raw | ConvertFrom-Json -AsHashtable
-    if ($meta.version -and $meta.version -ne $version) {
+    if ($meta -isnot [Collections.IDictionary]) {
+      throw 'verified-export.json must be a JSON object.'
+    }
+    foreach ($reqField in @('version', 'commit', 'appSha256', 'cliSha256', 'zipSha256')) {
+      if (-not $meta.ContainsKey($reqField) -or $meta[$reqField] -isnot [string] -or [string]::IsNullOrWhiteSpace($meta[$reqField])) {
+        throw "verified-export.json missing or empty required field: $reqField"
+      }
+    }
+    if ($meta.version.Trim() -ne $version) {
       throw "verified-export.json version mismatch: expected $version, got $($meta.version)"
     }
-    if ($meta.appSha256 -and $meta.appSha256.ToLowerInvariant() -ne $expectedAppSha256) {
+    if ($meta.appSha256.Trim().ToLowerInvariant() -ne $expectedAppSha256) {
       throw 'verified-export.json appSha256 mismatch.'
     }
-    if ($meta.cliSha256 -and $meta.cliSha256.ToLowerInvariant() -ne $expectedCliSha256) {
+    if ($meta.cliSha256.Trim().ToLowerInvariant() -ne $expectedCliSha256) {
       throw 'verified-export.json cliSha256 mismatch.'
     }
-    if ($meta.zipSha256 -and $meta.zipSha256.ToLowerInvariant() -ne $expectedZipSha256) {
+    if ($meta.zipSha256.Trim().ToLowerInvariant() -ne $expectedZipSha256) {
       throw 'verified-export.json zipSha256 mismatch.'
     }
-    if (-not $SkipGitCheck -and $meta.commit -and $meta.commit -ne $headSha) {
+    if ($meta.commit.Trim() -notmatch '^[0-9a-fA-F]{40}$') {
+      throw "verified-export.json commit is not a valid 40-character SHA: $($meta.commit)"
+    }
+    if (-not $SkipGitCheck -and -not [string]::Equals($meta.commit.Trim(), $headSha, [StringComparison]::OrdinalIgnoreCase)) {
       throw "Staged build commit ($($meta.commit)) does not match HEAD ($headSha)."
     }
   }
@@ -490,9 +581,12 @@ try {
     $previousAppSha256 = Get-Sha256Lower $targetAppExe
   }
   if (-not $SkipLaunch -and (Test-Path -LiteralPath $targetCliExe -PathType Leaf)) {
-    $inspectBefore = Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('window', 'inspect', '--json') -DataDirOverride $DataDirectory
+    $inspectBefore = Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('window', 'inspect', '--json') -DataDirOverride $effectiveDataDirOverride
     if ($inspectBefore.exitCode -eq 0 -and $inspectBefore.json -and $inspectBefore.json.ok -eq $true) {
       $r = $inspectBefore.json.result
+      if (-not (Test-SameFullPath ([string]$r.executable) $targetAppExe)) {
+        throw "Responding ZGSTokenBar instance executable ($($r.executable)) does not match target ($targetAppExe); refusing to deploy."
+      }
       $wasRunning = $true
       $previousPid = [int]$r.processId
       $previousBuildId = [string]$r.buildId
@@ -531,28 +625,43 @@ try {
 
     # 7) Gracefully quit live instance
     if (-not $SkipLaunch -and $wasRunning) {
-      $quitRes = Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('app', 'quit', '--json') -DataDirOverride $DataDirectory
+      $quitRes = Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('app', 'quit', '--json') -DataDirOverride $effectiveDataDirOverride
       if ($quitRes.exitCode -ne 0 -or -not ($quitRes.json -and $quitRes.json.ok -eq $true)) {
         throw "Graceful app quit failed: $($quitRes.stdout) $($quitRes.stderr)"
       }
       $quitDeadline = [DateTime]::UtcNow.AddSeconds(12)
+      $lastScan = $null
       while ([DateTime]::UtcNow -lt $quitDeadline) {
         $alive = $false
         if ($previousPid -and (Get-Process -Id $previousPid -ErrorAction SilentlyContinue)) { $alive = $true }
-        if ((Get-RunningAppPidsForExe $targetAppExe).Count -gt 0) { $alive = $true }
+        $lastScan = Get-RunningAppPidsForExe $targetAppExe
+        if ($lastScan.enumerationError -or $lastScan.pids.Count -gt 0 -or $lastScan.inaccessiblePids.Count -gt 0) { $alive = $true }
         if (-not $alive) { break }
         Start-Sleep -Milliseconds 150
       }
+      if ($null -eq $lastScan) { $lastScan = Get-RunningAppPidsForExe $targetAppExe }
+      if ($lastScan.enumerationError) {
+        throw "Unable to verify ZGSTokenBar process exit: $($lastScan.enumerationError)"
+      }
+      if ($lastScan.inaccessiblePids.Count -gt 0) {
+        throw "Unable to confirm ZGSTokenBar exit; inaccessible process(es): $($lastScan.inaccessiblePids -join ', ')"
+      }
       if (($previousPid -and (Get-Process -Id $previousPid -ErrorAction SilentlyContinue)) -or
-          ((Get-RunningAppPidsForExe $targetAppExe).Count -gt 0)) {
+          ($lastScan.pids.Count -gt 0)) {
         throw "Existing ZGSTokenBar instance did not exit cleanly within 12s."
       }
       Wait-FileUnlocked $targetAppExe 4000
       Wait-FileUnlocked $targetCliExe 4000
     } elseif (-not $SkipLaunch) {
-      $unresponsivePids = @(Get-RunningAppPidsForExe $targetAppExe)
-      if ($unresponsivePids.Count -gt 0) {
-        throw "Existing ZGSTokenBar process(es) ($($unresponsivePids -join ', ')) are running from $targetAppExe but did not answer window inspect; exit cleanly before deploying."
+      $scanBefore = Get-RunningAppPidsForExe $targetAppExe
+      if ($scanBefore.enumerationError) {
+        throw "Unable to inspect running ZGSTokenBar processes before swap: $($scanBefore.enumerationError)"
+      }
+      if ($scanBefore.inaccessiblePids.Count -gt 0) {
+        throw "Inaccessible ZGSTokenBar process(es) ($($scanBefore.inaccessiblePids -join ', ')) cannot be verified as unrelated to $targetAppExe; exit cleanly before deploying."
+      }
+      if ($scanBefore.pids.Count -gt 0) {
+        throw "Existing ZGSTokenBar process(es) ($($scanBefore.pids -join ', ')) are running from $targetAppExe but did not answer window inspect; exit cleanly before deploying."
       }
     }
 
@@ -565,19 +674,19 @@ try {
 
     # 9) Launch & runtime acceptance + external Win32 job-object check
     if (-not $SkipLaunch) {
-      Start-TargetApp -ExePath $targetAppExe -WorkDir $targetAppDir -DataDirOverride $DataDirectory
+      Start-TargetApp -ExePath $targetAppExe -WorkDir $targetAppDir -DataDirOverride $effectiveDataDirOverride
 
       $blockingIssues = @('settings_read_only', 'network_history_save_failed', 'taskbar_detached', 'usage_stale')
       $liveResult = $null
       $inspectDeadline = [DateTime]::UtcNow.AddSeconds(25)
       while ([DateTime]::UtcNow -lt $inspectDeadline) {
         Start-Sleep -Milliseconds 250
-        $probe = Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('window', 'inspect', '--json') -DataDirOverride $DataDirectory
+        $probe = Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('window', 'inspect', '--json') -DataDirOverride $effectiveDataDirOverride
         if ($probe.exitCode -ne 0 -or -not ($probe.json -and $probe.json.ok -eq $true)) { continue }
         $r = $probe.json.result
         if (-not $r.processId -or ($previousPid -and [int]$r.processId -eq $previousPid)) { continue }
         if (-not [string]::Equals([string]$r.buildId, $expectedAppSha256, [StringComparison]::OrdinalIgnoreCase)) { continue }
-        if (-not [string]::Equals([IO.Path]::GetFullPath([string]$r.executable), $targetAppExe, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not (Test-SameFullPath ([string]$r.executable) $targetAppExe)) { continue }
         $liveResult = $r
         $needsEmbed = (-not [bool]$r.remoteSession) -and (-not [bool]$r.embeddedInTaskbar)
         $needsTokens = ($null -ne $previousTokenTotal -and $previousTokenTotal -gt 0 -and ([long]($r.displayedTokenTotal ?? 0) -le 0))
@@ -618,7 +727,7 @@ try {
         $jobInfo = Test-ExternalProcessJob ([int]$liveResult.processId)
         if (-not $jobInfo.inJob) { break }
         Start-Sleep -Milliseconds 250
-        $recheck = Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('window', 'inspect', '--json') -DataDirOverride $DataDirectory
+        $recheck = Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('window', 'inspect', '--json') -DataDirOverride $effectiveDataDirOverride
         if ($recheck.exitCode -eq 0 -and $recheck.json -and $recheck.json.ok -eq $true) {
           $liveResult = $recheck.json.result
         }
@@ -642,24 +751,6 @@ try {
       $report.jobCheck = $jobInfo
     }
 
-    # 10) Optional opt-in backup rotation (ONLY when caller explicitly passes -KeepBackups >= 1)
-    if ($KeepBackups -ge 1 -and (Test-Path -LiteralPath $backupsRoot -PathType Container)) {
-      $allBackups = @(Get-ChildItem -LiteralPath $backupsRoot -Directory -Filter "v$version-pre-*" |
-        Sort-Object LastWriteTimeUtc -Descending)
-      $kept = [Collections.Generic.List[string]]::new()
-      if ($backupDir) { $kept.Add($backupDir) }
-      foreach ($dir in $allBackups) {
-        if ($backupDir -and [string]::Equals($dir.FullName, $backupDir, [StringComparison]::OrdinalIgnoreCase)) { continue }
-        if ($kept.Count -lt $KeepBackups) {
-          $kept.Add($dir.FullName)
-        } else {
-          Assert-NoReparseTarget $dir.FullName 'PruneBackup'
-          Remove-Item -LiteralPath $dir.FullName -Recurse -Force
-          $report.prunedBackups += $dir.FullName
-        }
-      }
-    }
-
     $report.ok = $true
   }
 } catch {
@@ -677,28 +768,40 @@ try {
         $liveConfirmedNewOrAbsent = $true
       } else {
         $probe = if (Test-Path -LiteralPath $targetCliExe -PathType Leaf) {
-          Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('window', 'inspect', '--json') -DataDirOverride $DataDirectory
+          Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('window', 'inspect', '--json') -DataDirOverride $effectiveDataDirOverride
         } else { $null }
         if ($probe -and $probe.exitCode -eq 0 -and $probe.json -and $probe.json.ok -eq $true) {
-          if ([string]::Equals([string]$probe.json.result.buildId, $expectedAppSha256, [StringComparison]::OrdinalIgnoreCase)) {
+          $exeMatches = Test-SameFullPath ([string]$probe.json.result.executable) $targetAppExe
+          if ($exeMatches -and [string]::Equals([string]$probe.json.result.buildId, $expectedAppSha256, [StringComparison]::OrdinalIgnoreCase)) {
             $liveConfirmedNewOrAbsent = $true
             $liveNeedsQuit = $true
+          } elseif (-not $exeMatches) {
+            $rollbackInfo.reason = "Live instance executable ($($probe.json.result.executable)) does not match target ($targetAppExe)."
           } else {
             $rollbackInfo.reason = "Live instance buildId ($($probe.json.result.buildId)) does not match newly deployed buildId ($expectedAppSha256)."
           }
-        } elseif ((Get-RunningAppPidsForExe $targetAppExe).Count -eq 0) {
-          $liveConfirmedNewOrAbsent = $true
         } else {
-          $rollbackInfo.reason = 'Target executable process is running but window inspect could not confirm buildId.'
+          $rbScan = Get-RunningAppPidsForExe $targetAppExe
+          if ($rbScan.enumerationError) {
+            $rollbackInfo.reason = "Unable to inspect target processes for rollback: $($rbScan.enumerationError)"
+          } elseif ($rbScan.inaccessiblePids.Count -gt 0) {
+            $rollbackInfo.reason = "Cannot confirm absence of target process; inaccessible PID(s): $($rbScan.inaccessiblePids -join ', ')"
+          } elseif ($rbScan.pids.Count -eq 0) {
+            $liveConfirmedNewOrAbsent = $true
+          } else {
+            $rollbackInfo.reason = 'Target executable process is running but window inspect could not confirm buildId.'
+          }
         }
       }
 
       if ($diskMatchesNew -and $liveConfirmedNewOrAbsent) {
         $rollbackInfo.attempted = $true
         if ($liveNeedsQuit) {
-          [void](Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('app', 'quit', '--json') -DataDirOverride $DataDirectory)
+          [void](Invoke-ZtbCli -CliPath $targetCliExe -Arguments @('app', 'quit', '--json') -DataDirOverride $effectiveDataDirOverride)
           $rbDeadline = [DateTime]::UtcNow.AddSeconds(10)
-          while ([DateTime]::UtcNow -lt $rbDeadline -and (Get-RunningAppPidsForExe $targetAppExe).Count -gt 0) {
+          while ([DateTime]::UtcNow -lt $rbDeadline) {
+            $waitScan = Get-RunningAppPidsForExe $targetAppExe
+            if (-not $waitScan.enumerationError -and $waitScan.pids.Count -eq 0 -and $waitScan.inaccessiblePids.Count -eq 0) { break }
             Start-Sleep -Milliseconds 150
           }
           Wait-FileUnlocked $targetAppExe 3000
@@ -708,7 +811,7 @@ try {
           throw 'Restored backup SHA-256 mismatch.'
         }
         if (-not $SkipLaunch -and $wasRunning) {
-          Start-TargetApp -ExePath $targetAppExe -WorkDir $targetAppDir -DataDirOverride $DataDirectory
+          Start-TargetApp -ExePath $targetAppExe -WorkDir $targetAppDir -DataDirOverride $effectiveDataDirOverride
         }
         $rollbackInfo.status = 'restored'
         $rollbackInfo.reason = "Restored recorded backup from $backupDir"
@@ -725,9 +828,34 @@ try {
   if ($ownedStageDir -and (Test-Path -LiteralPath $ownedStageDir)) {
     Remove-Item -LiteralPath $ownedStageDir -Recurse -Force -ErrorAction SilentlyContinue
   }
-  $startedAt.Stop()
-  $report.elapsedSeconds = [math]::Round($startedAt.Elapsed.TotalSeconds, 2)
 }
+
+# 10) Optional opt-in backup rotation OUTSIDE rollback try/catch (never rolls back a verified healthy deployment)
+if ($report.ok -and -not $DryRun -and $KeepBackups -ge 1 -and (Test-Path -LiteralPath $backupsRoot -PathType Container)) {
+  try {
+    Assert-NoReparseTarget $backupsRoot 'BackupsRoot'
+    $allBackups = @(Get-ChildItem -LiteralPath $backupsRoot -Directory -Filter "v$version-pre-*" -Force |
+      Sort-Object LastWriteTimeUtc -Descending)
+    $kept = [Collections.Generic.List[string]]::new()
+    if ($backupDir) { $kept.Add($backupDir) }
+    foreach ($dir in $allBackups) {
+      if ($backupDir -and [string]::Equals($dir.FullName, $backupDir, [StringComparison]::OrdinalIgnoreCase)) { continue }
+      if ($kept.Count -lt $KeepBackups) {
+        $kept.Add($dir.FullName)
+      } else {
+        Assert-NoReparseTree $dir.FullName 'PruneBackup'
+        Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+        $report.prunedBackups += $dir.FullName
+      }
+    }
+  } catch {
+    $report.pruneError = $_.Exception.Message
+    $report.warnings += "Post-deploy backup pruning failed (deployment remains active): $($_.Exception.Message)"
+  }
+}
+
+$startedAt.Stop()
+$report.elapsedSeconds = [math]::Round($startedAt.Elapsed.TotalSeconds, 2)
 
 if ($Json) {
   Write-Output ($report | ConvertTo-Json -Depth 10)
@@ -743,6 +871,9 @@ if ($Json) {
     }
     if ($report.live) {
       Write-Output "  LivePID: $($report.live.pid) | Taskbar=$($report.live.embeddedInTaskbar) | Job=$($report.jobCheck.status) (parent=$($report.jobCheck.parentName)/$($report.jobCheck.parentPid)) | Tokens=$($report.live.displayedTokenTotal)"
+    }
+    foreach ($warn in @($report.warnings)) {
+      Write-Warning $warn
     }
   } else {
     Write-Error "ZGSTokenBar local deploy failed: $($report.error)"

@@ -8,8 +8,8 @@
   },
   "scripts": {
     "build": "cargo build --release --workspace",
-    "test": "node --test \"scripts/*.test.mjs\" && cargo test --workspace",
-    "test:fast": "node scripts/graduation-static-checks.mjs && cargo test -p zgs-core",
+    "test": "node --test \"scripts/*.test.mjs\" && cargo test --workspace --locked",
+    "test:fast": "node scripts/graduation-static-checks.mjs && cargo test -p zgs-core --locked",
     "cli": "cargo run --release -p zgs-cli --",
     "dist": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/build-native-portable.ps1",
     "verify": "node scripts/graduation-gate.mjs",

@@ -19,29 +19,40 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 export function parseGateOptions(argv = process.argv.slice(2), env = process.env) {
-  const modeArg = argv.find(arg => arg.startsWith('--mode='));
-  const mode = modeArg ? modeArg.slice('--mode='.length) : 'all';
-  if (!['all', 'tests', 'package'].includes(mode)) {
-    return {
-      ok: false,
-      exitCode: 1,
-      error: `Unsupported graduation gate mode: ${mode}. Expected all, tests, or package.`,
-    };
-  }
-  const runTests = mode === 'all' || mode === 'tests';
-  const runPackage = mode === 'all' || mode === 'package';
-  const hasSmoke = argv.includes('--smoke');
-  const hasFullCaptures = argv.includes('--full-captures');
-  const requireSignature = env.ZTB_REQUIRE_SIGNATURE === '1';
-
+  let mode = null;
+  let reuseCache = false;
   let exportRelease = null;
-  let exportCount = 0;
+
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--export-release') {
-      exportCount += 1;
+    if (arg.startsWith('--mode=')) {
+      if (mode !== null) {
+        return {
+          ok: false,
+          exitCode: 2,
+          error: '--mode may only be specified once.',
+        };
+      }
+      mode = arg.slice('--mode='.length);
+    } else if (arg === '--reuse-cache') {
+      if (reuseCache) {
+        return {
+          ok: false,
+          exitCode: 2,
+          error: '--reuse-cache may only be specified once.',
+        };
+      }
+      reuseCache = true;
+    } else if (arg === '--export-release') {
+      if (exportRelease !== null) {
+        return {
+          ok: false,
+          exitCode: 2,
+          error: '--export-release may only be specified once.',
+        };
+      }
       const next = argv[i + 1];
-      if (!next || next.startsWith('--')) {
+      if (!next || next.startsWith('-')) {
         return {
           ok: false,
           exitCode: 2,
@@ -51,9 +62,15 @@ export function parseGateOptions(argv = process.argv.slice(2), env = process.env
       exportRelease = next.trim();
       i += 1;
     } else if (arg.startsWith('--export-release=')) {
-      exportCount += 1;
+      if (exportRelease !== null) {
+        return {
+          ok: false,
+          exitCode: 2,
+          error: '--export-release may only be specified once.',
+        };
+      }
       const value = arg.slice('--export-release='.length).trim();
-      if (!value) {
+      if (!value || value.startsWith('--')) {
         return {
           ok: false,
           exitCode: 2,
@@ -61,15 +78,27 @@ export function parseGateOptions(argv = process.argv.slice(2), env = process.env
         };
       }
       exportRelease = value;
+    } else {
+      return {
+        ok: false,
+        exitCode: 2,
+        error: `Unknown graduation gate option: ${arg}`,
+      };
     }
   }
-  if (exportCount > 1) {
+
+  const resolvedMode = mode ?? 'all';
+  if (!['all', 'tests', 'package'].includes(resolvedMode)) {
     return {
       ok: false,
-      exitCode: 2,
-      error: '--export-release may only be specified once.',
+      exitCode: 1,
+      error: `Unsupported graduation gate mode: ${resolvedMode}. Expected all, tests, or package.`,
     };
   }
+  const runTests = resolvedMode === 'all' || resolvedMode === 'tests';
+  const runPackage = resolvedMode === 'all' || resolvedMode === 'package';
+  const requireSignature = env.ZTB_REQUIRE_SIGNATURE === '1';
+
   if (exportRelease && !runPackage) {
     return {
       ok: false,
@@ -78,39 +107,12 @@ export function parseGateOptions(argv = process.argv.slice(2), env = process.env
     };
   }
 
-  if (hasSmoke && hasFullCaptures) {
-    return {
-      ok: false,
-      exitCode: 2,
-      error: 'Conflicting capture flags: --smoke cannot be combined with --full-captures.',
-    };
-  }
-  if (hasSmoke && requireSignature) {
-    return {
-      ok: false,
-      exitCode: 2,
-      error: 'Conflicting capture flags: --smoke cannot be used when ZTB_REQUIRE_SIGNATURE=1 requires full captures.',
-    };
-  }
-  if (hasFullCaptures && !runTests) {
-    return {
-      ok: false,
-      exitCode: 2,
-      error: '--full-captures requires --mode=all or --mode=tests.',
-    };
-  }
-
-  const smokeCaptures = !hasFullCaptures && !requireSignature;
-  const reuseCache = argv.includes('--reuse-cache');
   return {
     ok: true,
-    mode,
+    mode: resolvedMode,
     runTests,
     runPackage,
-    hasSmoke,
-    hasFullCaptures,
     requireSignature,
-    smokeCaptures,
     reuseCache,
     exportRelease,
   };
@@ -184,6 +186,25 @@ function sha256File(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
+export function parseChecksumManifestText(manifestText, manifestLabel = 'SHA256 manifest') {
+  const entries = new Map();
+  for (const rawLine of manifestText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = line.match(/^([0-9a-fA-F]{64})\s+\*(.+)$/);
+    if (!match) {
+      throw new Error(`Malformed checksum line in ${manifestLabel}: ${line}`);
+    }
+    const hash = match[1].toLowerCase();
+    const filename = match[2].trim();
+    if (!filename || entries.has(filename)) {
+      throw new Error(`Invalid or duplicate checksum entry in ${manifestLabel}: ${line}`);
+    }
+    entries.set(filename, hash);
+  }
+  return entries;
+}
+
 export function exportVerifiedRelease({
   portableOutput,
   exportDir,
@@ -205,14 +226,24 @@ export function exportVerifiedRelease({
   const cliSha256 = sha256File(join(validatedDir, appDirName, 'ZGSTokenBar.Cli.exe'));
   const zipSha256 = sha256File(join(validatedDir, zipName));
 
-  const manifestText = readFileSync(join(validatedDir, checksumName), 'utf8').toLowerCase();
-  for (const [label, expectedHash] of [
+  const manifestEntries = parseChecksumManifestText(
+    readFileSync(join(validatedDir, checksumName), 'utf8'),
+    checksumName,
+  );
+  const expectedEntries = [
     ['ZGSTokenBar.exe', appSha256],
     ['ZGSTokenBar.Cli.exe', cliSha256],
     [zipName, zipSha256],
-  ]) {
-    if (!manifestText.includes(expectedHash)) {
-      throw new Error(`Exported ${label} SHA-256 (${expectedHash}) missing from ${checksumName}`);
+  ];
+  if (manifestEntries.size !== expectedEntries.length) {
+    throw new Error(`Unexpected checksum entry count (${manifestEntries.size}) in ${checksumName}`);
+  }
+  for (const [label, expectedHash] of expectedEntries) {
+    const actualHash = manifestEntries.get(label);
+    if (actualHash !== expectedHash) {
+      throw new Error(
+        `Exported ${label} SHA-256 mismatch in ${checksumName}: expected ${expectedHash}, found ${actualHash ?? 'missing'}`,
+      );
     }
   }
 
@@ -456,6 +487,21 @@ export function acquireCacheLock(cacheDir, {
   });
 }
 
+export function terminateProcessTree(child, { platform = process.platform, runSync = spawnSync } = {}) {
+  if (!child) return;
+  if (platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+    const res = runSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 5000,
+    });
+    if (!res?.error && res?.status === 0) {
+      return;
+    }
+  }
+  try { child.kill('SIGKILL'); } catch {}
+}
+
 function readWorkspaceVersion(repoRoot) {
   const cargoToml = readFileSync(join(repoRoot, 'Cargo.toml'), 'utf8');
   const match = cargoToml.match(/\[workspace\.package\][\s\S]*?^\s*version\s*=\s*"([^"]+)"/m);
@@ -540,18 +586,34 @@ async function runGate() {
   }
 
   let terminating = false;
-  function handleSignal(signal) {
+  async function handleSignal(signal) {
     if (terminating) return;
     terminating = true;
-    for (const child of activeChildren) {
-      try { child.kill(); } catch {}
+    const children = [...activeChildren];
+    const waitExits = children
+      .filter(child => child.exitCode === null && child.signalCode === null)
+      .map(child => new Promise(resolveWait => {
+        child.once('close', resolveWait);
+        child.once('exit', resolveWait);
+      }));
+    for (const child of children) {
+      terminateProcessTree(child);
+    }
+    if (waitExits.length > 0) {
+      await Promise.race([
+        Promise.allSettled(waitExits),
+        new Promise(resolveTimer => {
+          const timer = setTimeout(resolveTimer, 3000);
+          timer.unref?.();
+        }),
+      ]);
     }
     cacheLock?.release();
     removeArtifacts();
     process.exit(signal === 'SIGINT' ? 130 : 143);
   }
-  process.once('SIGINT', () => handleSignal('SIGINT'));
-  process.once('SIGTERM', () => handleSignal('SIGTERM'));
+  process.once('SIGINT', () => { void handleSignal('SIGINT'); });
+  process.once('SIGTERM', () => { void handleSignal('SIGTERM'); });
 
   function formatDuration(ms) {
     const seconds = ms / 1000;
@@ -652,6 +714,25 @@ async function runGate() {
     );
     const canParallelTestAndPackage = mode === 'all' && availableParallelism() >= 8;
 
+    const cargoClippyArgs = (targetDir) => [
+      'clippy',
+      '--workspace',
+      '--all-targets',
+      '--locked',
+      '--target-dir', targetDir,
+      '--', '-D', 'warnings',
+    ];
+    const cargoTestArgs = (targetDir) => [
+      'test',
+      '--workspace',
+      '--locked',
+      '--target-dir', targetDir,
+    ];
+    const runRustChecks = (targetDir, buffered) => runChain([
+      ['cargo', cargoClippyArgs(targetDir)],
+      ['cargo', cargoTestArgs(targetDir)],
+    ], { buffered, envOverride: warmLocalTestEnv(targetDir) });
+
     if (failureCode === 0 && canParallelTestAndPackage) {
       // Phase 1-3 (parallel on >=8-core runs, including locked --reuse-cache): separate Cargo
       // target subdirs saturate CPU cores without contending on the same Cargo artifact directory.
@@ -662,12 +743,7 @@ async function runGate() {
         ? join(buildArtifactsPath, 'release')
         : join(artifactsPath, 'cargo-target-release');
       const parallelTasks = [
-        () => runCommand('cargo', [
-          'test',
-          '--workspace',
-          '--locked',
-          '--target-dir', testTargetDir,
-        ], { buffered: true, envOverride: warmLocalTestEnv(testTargetDir) }),
+        () => runRustChecks(testTargetDir, true),
         () => runCommand('pwsh', [
           '-NoProfile',
           '-File', 'scripts/build-native-portable.ps1',
@@ -679,15 +755,10 @@ async function runGate() {
       if (cleanupTestFiles.length > 0) parallelTasks.push(runCleanupTests);
       failureCode = await runParallel(parallelTasks);
     } else {
-      // Phase 1-2: Rust workspace unit + integration tests (isolated cargo target dir or locked reuse cache).
+      // Phase 1-2: Rust workspace clippy + unit/integration tests (isolated cargo target dir or locked reuse cache).
       if (failureCode === 0 && runTests) {
         const tasks = [
-          () => runCommand('cargo', [
-            'test',
-            '--workspace',
-            '--locked',
-            '--target-dir', buildArtifactsPath,
-          ], { buffered: mode === 'tests', envOverride: warmLocalTestEnv(buildArtifactsPath) }),
+          () => runRustChecks(buildArtifactsPath, mode === 'tests'),
         ];
         if (fastTestFiles.length > 0) tasks.push(runFastTests);
         if (mode === 'tests' && cleanupTestFiles.length > 0) tasks.push(runCleanupTests);
@@ -713,10 +784,13 @@ async function runGate() {
     // Verify exact 4-file portable layout before CLI acceptance.
     if (failureCode === 0 && runPackage) {
       const expectedPortableFiles = ['LICENSE', 'THIRD_PARTY_NOTICES.md', 'ZGSTokenBar.Cli.exe', 'ZGSTokenBar.exe'];
-      const actualPortableFiles = existsSync(cliOutput) ? readdirSync(cliOutput).sort() : [];
+      const actualEntries = existsSync(cliOutput) ? readdirSync(cliOutput, { withFileTypes: true }) : [];
+      const hasNonRegular = actualEntries.some(entry => !entry.isFile() || entry.isSymbolicLink());
+      const actualPortableFiles = actualEntries.map(entry => entry.name).sort();
       const expectedZip = join(portableOutput, `ZGSTokenBar-Portable-v${productVersion}.zip`);
       const expectedChecksums = join(portableOutput, `ZGSTokenBar-v${productVersion}-SHA256.txt`);
-      if (actualPortableFiles.length !== expectedPortableFiles.length
+      if (hasNonRegular
+          || actualPortableFiles.length !== expectedPortableFiles.length
           || expectedPortableFiles.some((file, index) => actualPortableFiles[index] !== file)) {
         console.error(`Portable package layout mismatch: ${actualPortableFiles.join(', ')}`);
         failureCode = 1;

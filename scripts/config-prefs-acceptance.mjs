@@ -75,6 +75,10 @@ const badPeriod = invoke(['--profile', 'headless', 'config', 'prefs', '--period'
 assert.equal(badPeriod.error.code, 'invalid_arguments');
 const badRefresh = invoke(['--profile', 'headless', 'config', 'prefs', '--refresh-minutes', '99'], 2);
 assert.equal(badRefresh.error.code, 'invalid_arguments');
+const badOrder = invoke(['--profile', 'headless', 'config', 'prefs', '--provider-order', 'codex,bogus'], 2);
+assert.equal(badOrder.error.code, 'invalid_arguments');
+const badCollapsed = invoke(['--profile', 'headless', 'config', 'prefs', '--usage-board-collapsed-ledgers', 'bogus'], 2);
+assert.equal(badCollapsed.error.code, 'invalid_arguments');
 
 const resetProvider = invoke(['--profile', 'headless', 'config', 'prefs', '--provider', 'all', '--usage-board-collapsed-ledgers', 'none']);
 assert.equal(resetProvider.result.usageSelectedProvider, '');
@@ -118,11 +122,77 @@ const modules = invoke(['--profile', 'headless', 'plugin', 'list']);
 assert.ok(Array.isArray(modules.result) && modules.result.some(m => m.id === 'zgstokenbar.monitor.router'));
 const enabledRouter = invoke(['--profile', 'headless', 'plugin', 'enable', 'zgstokenbar.monitor.router']);
 assert.equal(enabledRouter.result.enabled, true);
+assert.equal(enabledRouter.result.id, 'zgstokenbar.monitor.router');
+assert.equal(enabledRouter.result.pluginId, 'zgstokenbar.monitor.router');
+assert.ok(typeof enabledRouter.result.displayName === 'string' && enabledRouter.result.displayName.length > 0);
 const disabledRouter = invoke(['--profile', 'headless', 'plugin', 'disable', 'zgstokenbar.monitor.router']);
 assert.equal(disabledRouter.result.enabled, false);
+assert.equal(disabledRouter.result.id, 'zgstokenbar.monitor.router');
+assert.equal(disabledRouter.result.pluginId, 'zgstokenbar.monitor.router');
+
+// Mini preview integer argument validation & v6 router project key support
+const badHover = invoke(['mini', 'preview', 'hover', 'abc', '10'], 2);
+assert.equal(badHover.error.code, 'invalid_arguments');
+const badScroll = invoke(['mini', 'preview', 'scroll', 'nope'], 2);
+assert.equal(badScroll.error.code, 'invalid_arguments');
+const v6ProjectOffline = invoke(['router', 'project', 'ZGSProject_5'], 3);
+assert.equal(v6ProjectOffline.error.code, 'app_not_running');
+const badProjectKey = invoke(['router', 'project', '../escape'], 2);
+assert.equal(badProjectKey.error.code, 'invalid_arguments');
 
 const accountsHelp = invoke(['accounts', 'help']);
+assert.ok(accountsHelp.result.some(line => line.includes('accounts quota')));
 assert.ok(accountsHelp.result.some(line => line.includes('accounts subscription set')));
+
+// Read-only accounts quota inspection (AGY + Codex previousReset under isolated data root)
+fs.writeFileSync(
+  path.join(data, 'quota-cache.json'),
+  JSON.stringify({
+    capturedAt: '2026-12-30T10:00:00Z',
+    cards: [
+      {
+        key: 'antigravity.54cd034398',
+        provider: 'antigravity',
+        label: 'u***1@gmail.com',
+        badge: 'Google AI Ultra',
+        accent: '#739df5',
+        active: true,
+        selector: 'antigravity.54cd034398',
+        source: 'agy-vault',
+        capturedAt: '2026-12-30T10:00:00Z',
+        windows: [
+          {
+            label: 'Gemini Models · 7d',
+            usedPercent: 10,
+            resetsAt: '2027-01-06T10:00:00Z',
+            durationSeconds: 604800,
+            previousReset: { remainingPercent: 45.5, capturedAt: '2026-12-29T09:00:00Z' },
+          },
+        ],
+      },
+    ],
+  }),
+);
+const agyQuota = invoke(['--profile', 'headless', 'accounts', 'quota', '--provider', 'agy']);
+assert.equal(agyQuota.result.provider, 'antigravity');
+assert.equal(agyQuota.result.count, 1);
+assert.equal(agyQuota.result.cards[0].windows[0].remainingPercent, 90);
+assert.equal(agyQuota.result.cards[0].windows[0].previousReset.remainingPercent, 45.5);
+const badQuotaProv = invoke(['--profile', 'headless', 'accounts', 'quota', '--provider', 'bogus'], 2);
+assert.equal(badQuotaProv.error.code, 'invalid_arguments');
+
+// plugin list must stay strictly read-only even on corrupt settings.json (no .corrupt.bak side effect)
+const corruptData = path.join(fixture, 'corrupt-settings-data');
+fs.mkdirSync(corruptData, { recursive: true });
+fs.writeFileSync(path.join(corruptData, 'settings.json'), '{not-valid-json');
+const corruptListRes = spawnSync(cli, ['--profile', 'headless', 'plugin', 'list', '--json'], {
+  encoding: 'utf8',
+  env: { ...env, ZGSTOKENBAR_DATA_DIRECTORY: corruptData },
+  windowsHide: true,
+  timeout: 15000,
+});
+assert.equal(corruptListRes.status, 0);
+assert.equal(fs.existsSync(path.join(corruptData, 'settings.json.corrupt.bak')), false);
 const subHelp = invoke(['accounts', 'subscription', 'help']);
 assert.ok(subHelp.result.some(line => line.includes('--cycle none|monthly|yearly')));
 

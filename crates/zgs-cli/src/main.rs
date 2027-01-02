@@ -18,9 +18,9 @@ use zgs_core::reset_forecast::{load_cached_reset_forecast, refresh_reset_forecas
 use zgs_core::router::{RouterClient, is_hex};
 use zgs_core::settings::{
     ALL_MODULES, AppSettings, MODULE_RESET_FORECAST, SettingsError, apply_startup_registration,
-    normalize_grain, normalize_period, normalize_provider_list, normalize_reset_forecast_mode,
-    normalize_ring_window_mode, normalize_router_scope, normalize_selected_provider, parse_tiers,
-    validate_reset_forecast_url,
+    normalize_grain, normalize_period, normalize_provider_list, normalize_provider_token,
+    normalize_reset_forecast_mode, normalize_ring_window_mode, normalize_router_scope,
+    normalize_selected_provider, parse_tiers, validate_reset_forecast_url,
 };
 
 struct CliOpts {
@@ -197,7 +197,7 @@ fn cmd_help(as_json: bool) -> i32 {
         "window inspect",
         "router show|hide|verify|godot|history|details|projects|project <key|all> (v6 18762 primary + 18761 fallback + local Godot SHM)",
         "reset-forecast status|refresh|config [--mode auto|custom|public|off] [--url <https-url|none>] [--poll-minutes <1-60>] [--alerts on|off] [--enable|--disable]",
-        "accounts list|preview|import|verify|remove|subscription|mail-sync (see accounts help)",
+        "accounts list|preview|import|verify|remove|quota|subscription|mail-sync (see accounts help)",
         "codex-accounts list|preview|sync|import|remove|quota|strategy|tiers|open (see codex-accounts help)",
         "cockpit-accounts sync|list [--platform <id>] [--offset <n>]",
         "codex-usage export --output <new.csv> [--range retained|today|1d|7d|30d|all] [--sort recent|date|tokens|name|state|started|input|output|cache|cache-hit|cost|speed|first] [--ascending] [--model <model>] [--project <name>] [--search <text>] | summary",
@@ -297,6 +297,70 @@ async fn unary(command: &str, method: &str, params: Option<Value>, opts: &CliOpt
     }
 }
 
+#[derive(Debug)]
+struct StatusError {
+    code: String,
+    message: String,
+    retryable: bool,
+    exit: i32,
+}
+
+fn format_app_status_outcome<FExe, FHash>(
+    resp: zgs_core::ipc::ApiResponseEnvelope,
+    paths: &AppPaths,
+    exe_lookup: FExe,
+    hash_lookup: FHash,
+) -> Result<(Value, Option<String>), StatusError>
+where
+    FExe: FnOnce(u32) -> Option<String>,
+    FHash: FnOnce(&str) -> Option<String>,
+{
+    if resp.ok {
+        let mut res = resp.result.unwrap_or_else(|| json!({}));
+        let pid = res.get("processId").and_then(|v| v.as_u64()).map(|p| p as u32);
+        let exe = pid.and_then(exe_lookup);
+        let bid = exe.as_deref().and_then(hash_lookup);
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("running".into(), json!(true));
+            obj.insert("pid".into(), json!(pid));
+            obj.insert("apiAvailable".into(), json!(true));
+            obj.insert("dataDirectory".into(), json!(paths.data_dir));
+            obj.insert("executable".into(), json!(exe));
+            obj.insert("buildId".into(), json!(bid));
+        }
+        let msg = pid.map(|p| format!("ZGSTokenBar is running (PID {p})."));
+        return Ok((res, msg));
+    }
+    match resp.error {
+        Some(e) if e.code == "app_not_running" => Ok((
+            json!({
+                "running": false,
+                "pid": null,
+                "executable": null,
+                "apiAvailable": false,
+                "dataDirectory": paths.data_dir,
+                "buildId": null,
+            }),
+            Some("No responding instance for this data root.".into()),
+        )),
+        Some(e) => {
+            let exit = api_err_exit(&e.code);
+            Err(StatusError {
+                code: e.code,
+                message: e.message,
+                retryable: e.retryable,
+                exit,
+            })
+        }
+        None => Err(StatusError {
+            code: "internal".into(),
+            message: "Failed to query app status.".into(),
+            retryable: false,
+            exit: 4,
+        }),
+    }
+}
+
 async fn cmd_app(args: &[String], opts: &CliOpts) -> i32 {
     let sub = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "status".into());
     if matches!(sub.as_str(), "help" | "--help" | "-h") {
@@ -312,39 +376,42 @@ async fn cmd_app(args: &[String], opts: &CliOpts) -> i32 {
                 return emit_err(opts.json, "app status", "invalid_arguments", "app status takes no arguments.", false, 2);
             }
             let resp = invoke_desktop("host.describe", None, opts).await;
-            if resp.ok {
-                let mut res = resp.result.unwrap_or_else(|| json!({}));
-                let pid = res.get("processId").and_then(|v| v.as_u64()).map(|p| p as u32);
-                let exe = pid.and_then(process_executable);
-                let bid = exe.as_deref().and_then(file_sha256);
-                if let Some(obj) = res.as_object_mut() {
-                    obj.insert("executable".into(), json!(exe));
-                    obj.insert("buildId".into(), json!(bid));
-                }
-                let msg = pid.map(|p| format!("ZGSTokenBar is running (PID {p})."));
-                return emit_ok(opts.json, "app status", res, msg.as_deref());
-            }
             let paths = AppPaths::resolve();
-            emit_ok(
-                opts.json,
-                "app status",
-                json!({"running":false,"pid":null,"executable":null,
-                "apiAvailable":false,"dataDirectory":paths.data_dir,"buildId":null}),
-                Some("No responding instance for this data root."),
-            )
+            match format_app_status_outcome(resp, &paths, process_executable, file_sha256) {
+                Ok((payload, msg)) => emit_ok(opts.json, "app status", payload, msg.as_deref()),
+                Err(e) => emit_err(opts.json, "app status", &e.code, &e.message, e.retryable, e.exit),
+            }
         }
         "settings" => {
             if args.len() != 1 {
                 return emit_err(opts.json, "app settings", "invalid_arguments", "Use app settings.", false, 2);
             }
-            let resp = invoke_desktop("app.openSettings", None, opts).await;
-            let mut spawned_app = false;
-            if !resp.ok
-                && resp.error.as_ref().is_some_and(|e| e.code == "app_not_running")
+            let deadline = std::time::Instant::now() + opts.timeout;
+            let remaining = || {
+                deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|d| !d.is_zero())
+            };
+            let resp = invoke_desktop_with_timeout("app.openSettings", None, opts.timeout).await;
+            if resp.ok {
+                return emit_ok(opts.json, "app settings", resp.result.unwrap_or_else(|| json!({})), None);
+            }
+            if resp.error.as_ref().is_some_and(|e| e.code == "app_not_running")
                 && !AppPaths::resolve().isolated_data_root
+                && let Ok(exe) = std::env::current_exe()
             {
-                if let Ok(exe) = std::env::current_exe() {
-                    let app = exe.with_file_name("ZGSTokenBar.exe");
+                let app = exe.with_file_name("ZGSTokenBar.exe");
+                if app.is_file() {
+                    if remaining().is_none() {
+                        return emit_err(
+                            opts.json,
+                            "app settings",
+                            "timeout",
+                            "Timed out before launching ZGSTokenBar.",
+                            true,
+                            3,
+                        );
+                    }
                     let mut spawn_cmd = std::process::Command::new(&app);
                     spawn_cmd
                         .arg("--settings")
@@ -353,40 +420,64 @@ async fn cmd_app(args: &[String], opts: &CliOpts) -> i32 {
                         .stderr(Stdio::null());
                     #[cfg(windows)]
                     spawn_cmd.creation_flags(0x0800_0000);
-                    if app.is_file() && spawn_cmd.spawn().is_ok() {
-                        spawned_app = true;
-                        for _ in 0..30 {
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            let check = invoke_desktop("window.inspect", None, opts).await;
-                            if check.result.is_some_and(|v| v["settingsVisible"] == true) {
-                                return emit_ok(
-                                    opts.json,
-                                    "app settings",
-                                    json!({"launched":true,"settingsVisible":true}),
-                                    None,
-                                );
-                            }
+                    if let Err(e) = spawn_cmd.spawn() {
+                        return emit_err(
+                            opts.json,
+                            "app settings",
+                            "launch_failed",
+                            &format!("Failed to launch ZGSTokenBar: {e}"),
+                            false,
+                            4,
+                        );
+                    }
+                    while let Some(rem) = remaining() {
+                        tokio::time::sleep(Duration::from_millis(100).min(rem)).await;
+                        let Some(poll_rem) = remaining() else {
+                            break;
+                        };
+                        let check = invoke_desktop_with_timeout(
+                            "window.inspect",
+                            None,
+                            poll_rem.min(Duration::from_secs(2)),
+                        )
+                        .await;
+                        if check.ok && check.result.is_some_and(|v| v["settingsVisible"] == true) {
+                            return emit_ok(
+                                opts.json,
+                                "app settings",
+                                json!({"launched": true, "settingsVisible": true}),
+                                None,
+                            );
+                        }
+                        if !check.ok
+                            && let Some(err) = check.error
+                            && err.code != "app_not_running"
+                            && err.code != "timeout"
+                        {
+                            return emit_err(
+                                opts.json,
+                                "app settings",
+                                &err.code,
+                                &err.message,
+                                err.retryable,
+                                api_err_exit(&err.code),
+                            );
                         }
                     }
+                    return emit_err(
+                        opts.json,
+                        "app settings",
+                        "timeout",
+                        "Launched ZGSTokenBar, but Settings did not become visible before timeout.",
+                        true,
+                        3,
+                    );
                 }
             }
-            if spawned_app {
-                return emit_err(
-                    opts.json,
-                    "app settings",
-                    "timeout",
-                    "Launched ZGSTokenBar, but Settings did not become visible before timeout.",
-                    true,
-                    3,
-                );
-            }
-            if resp.ok {
-                return emit_ok(opts.json, "app settings", resp.result.unwrap_or_else(|| json!({})), None);
-            }
             let Some(e) = resp.error else {
-                return emit_err(opts.json, "app settings", "invalid_response", "Missing response.", false, 3);
+                return emit_err(opts.json, "app settings", "invalid_response", "Missing response.", false, 4);
             };
-            emit_err(opts.json, "app settings", &e.code, &e.message, true, 3)
+            emit_err(opts.json, "app settings", &e.code, &e.message, e.retryable, api_err_exit(&e.code))
         }
         "refresh" => {
             if args.len() > 1 {
@@ -514,8 +605,10 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
                 if t == "clear" || t == "none" || t.is_empty() {
                     settings.usage_provider_order.clear();
                 } else {
-                    let items: Vec<String> = val.split(',').map(|s| s.trim().to_string()).collect();
-                    settings.usage_provider_order = normalize_provider_list(&items);
+                    match parse_strict_provider_csv(val) {
+                        Ok(list) => settings.usage_provider_order = list,
+                        Err(msg) => return emit_err(opts.json, "config prefs", "invalid_arguments", &msg, false, 2),
+                    }
                 }
                 mutated = true;
             }
@@ -532,8 +625,10 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
                 if t == "none" || t.is_empty() {
                     settings.usage_board_collapsed_ledgers.clear();
                 } else {
-                    let items: Vec<String> = t.split(',').map(|s| s.trim().to_string()).collect();
-                    settings.usage_board_collapsed_ledgers = normalize_provider_list(&items);
+                    match parse_strict_provider_csv(val) {
+                        Ok(list) => settings.usage_board_collapsed_ledgers = list,
+                        Err(msg) => return emit_err(opts.json, "config prefs", "invalid_arguments", &msg, false, 2),
+                    }
                 }
                 mutated = true;
             }
@@ -697,14 +792,13 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
         if let Err(e) = settings.save(&paths) {
             return emit_err(opts.json, "config prefs", "settings_unavailable", &e.to_string(), false, 4);
         }
-        if args.iter().any(|s| s == "--open-at-login") {
-            if !paths.isolated_data_root {
-                if let Ok(cli_exe) = std::env::current_exe() {
-                    let app_exe = cli_exe.with_file_name("ZGSTokenBar.exe");
-                    if app_exe.is_file() {
-                        apply_startup_registration(settings.open_at_login, &app_exe);
-                    }
-                }
+        if args.iter().any(|s| s == "--open-at-login")
+            && !paths.isolated_data_root
+            && let Ok(cli_exe) = std::env::current_exe()
+        {
+            let app_exe = cli_exe.with_file_name("ZGSTokenBar.exe");
+            if app_exe.is_file() {
+                apply_startup_registration(settings.open_at_login, &app_exe);
             }
         }
         if opts.profile == "desktop" {
@@ -722,12 +816,42 @@ async fn cmd_config(args: &[String], opts: &CliOpts) -> i32 {
     emit_ok(opts.json, "config prefs", settings.prefs_json(), None)
 }
 
+fn parse_strict_provider_csv(raw: &str) -> Result<Vec<String>, String> {
+    let mut items = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err("Empty provider token in comma-separated list.".into());
+        }
+        if normalize_provider_token(trimmed).is_none() {
+            return Err(format!(
+                "Invalid provider token '{trimmed}'. Expected codex, agy (antigravity), grok, or claude."
+            ));
+        }
+        items.push(trimmed.to_string());
+    }
+    Ok(normalize_provider_list(&items))
+}
+
 fn parse_bool_flag(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "on" => Some(true),
         "false" | "0" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+fn module_toggle_payload(settings: &AppSettings, id: &str, enabled: bool) -> Value {
+    let mut val = settings
+        .list_modules()
+        .into_iter()
+        .find(|m| m.id == id)
+        .and_then(|m| serde_json::to_value(m).ok())
+        .unwrap_or_else(|| json!({ "id": id, "enabled": enabled }));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("pluginId".into(), json!(id));
+    }
+    val
 }
 
 async fn cmd_plugin(args: &[String], opts: &CliOpts) -> i32 {
@@ -744,11 +868,11 @@ async fn cmd_plugin(args: &[String], opts: &CliOpts) -> i32 {
             }
             if opts.profile == "desktop" {
                 let resp = invoke_desktop("plugin.list", None, opts).await;
-                if resp.ok {
-                    return emit_ok(opts.json, "plugin list", resp.result.unwrap_or_else(|| json!([])), None);
+                if let Some(code) = desktop_or_fallback(resp, "plugin list", opts) {
+                    return code;
                 }
             }
-            let (settings, _) = AppSettings::load_or_default(&paths);
+            let settings = AppSettings::load_checked(&paths).unwrap_or_default();
             emit_ok(opts.json, "plugin list", json!(settings.list_modules()), None)
         }
         "enable" | "disable" => {
@@ -769,9 +893,29 @@ async fn cmd_plugin(args: &[String], opts: &CliOpts) -> i32 {
                 if let Err(e) = settings.save(&paths) {
                     return emit_err(opts.json, &format!("plugin {sub}"), "settings_unavailable", &e.to_string(), false, 4);
                 }
-                return emit_ok(opts.json, &format!("plugin {sub}"), json!({"pluginId": id, "enabled": enabled}), None);
+                return emit_ok(
+                    opts.json,
+                    &format!("plugin {sub}"),
+                    module_toggle_payload(&settings, id, enabled),
+                    None,
+                );
             }
-            unary(&format!("plugin {sub}"), "plugin.setEnabled", Some(json!({"pluginId": id, "enabled": enabled})), opts).await
+            let resp = invoke_desktop("plugin.setEnabled", Some(json!({"pluginId": id, "enabled": enabled})), opts).await;
+            if resp.ok {
+                let mut res = resp.result.unwrap_or_else(|| json!({}));
+                if let Some(obj) = res.as_object_mut() {
+                    obj.entry("pluginId".to_string()).or_insert_with(|| json!(id));
+                }
+                emit_ok(opts.json, &format!("plugin {sub}"), res, None)
+            } else {
+                let e = resp.error.unwrap_or(zgs_core::ipc::PluginError {
+                    code: "internal".into(),
+                    message: "Command failed.".into(),
+                    retryable: false,
+                    details: None,
+                });
+                emit_err(opts.json, &format!("plugin {sub}"), &e.code, &e.message, e.retryable, api_err_exit(&e.code))
+            }
         }
         _ => emit_err(opts.json, &format!("plugin {sub}"), "unknown_command", "Unknown plugin subcommand.", false, 2),
     }
@@ -880,10 +1024,10 @@ async fn cmd_mini(args: &[String], opts: &CliOpts) -> i32 {
                     Ok(ch) => ch,
                     Err(code) => return emit_err(opts.json, "mini move", "invalid_request", &format!("Invalid dock block ({code})."), false, 2),
                 };
-                if changed {
-                    if let Err(e) = draft.save(&paths) {
-                        return emit_err(opts.json, "mini move", "settings_unavailable", &e.to_string(), false, 4);
-                    }
+                if changed
+                    && let Err(e) = draft.save(&paths)
+                {
+                    return emit_err(opts.json, "mini move", "settings_unavailable", &e.to_string(), false, 4);
                 }
                 return emit_ok(
                     opts.json,
@@ -913,16 +1057,17 @@ async fn cmd_mini(args: &[String], opts: &CliOpts) -> i32 {
         }
         "overflow" => {
             let mode = args.get(1).map(|s| s.as_str()).unwrap_or("status");
-            if mode == "scroll" && args.len() == 3 {
-                if let Ok(rows) = args[2].parse::<i32>() {
-                    return unary(
-                        "mini overflow scroll",
-                        "ui.dock.accountDisplay",
-                        Some(json!({"scrollRows":rows})),
-                        opts,
-                    )
-                    .await;
-                }
+            if mode == "scroll"
+                && args.len() == 3
+                && let Ok(rows) = args[2].parse::<i32>()
+            {
+                return unary(
+                    "mini overflow scroll",
+                    "ui.dock.accountDisplay",
+                    Some(json!({"scrollRows":rows})),
+                    opts,
+                )
+                .await;
             }
             if args.len() > 2 || !matches!(mode, "status" | "expand" | "collapse") {
                 return emit_err(opts.json, "mini overflow", "invalid_arguments", "Use mini overflow status|expand|collapse|scroll <rows>.", false, 2);
@@ -966,9 +1111,14 @@ fn parse_mini_preview_args(args: &[String]) -> Option<Value> {
             Some(json!({"action":"pin","view":"quota","account":account}))
         }
         [action @ ("hover" | "click"), x, y] => {
-            Some(json!({"action":action,"x":x.parse::<i32>().ok(),"y":y.parse::<i32>().ok()}))
+            let x = x.parse::<i32>().ok()?;
+            let y = y.parse::<i32>().ok()?;
+            Some(json!({"action": action, "x": x, "y": y}))
         }
-        ["scroll", n] => Some(json!({"action":"scroll","rows":n.parse::<i32>().ok()})),
+        ["scroll", n] => {
+            let rows = n.parse::<i32>().ok()?;
+            Some(json!({"action": "scroll", "rows": rows}))
+        }
         _ => None,
     }
 }
@@ -1116,29 +1266,34 @@ async fn cmd_router(args: &[String], opts: &CliOpts) -> i32 {
                 return emit_err(opts.json, "router projects", "invalid_arguments", "router projects takes no arguments.", false, 2);
             }
             let client = RouterClient::default();
-            match client.read_projects().await {
-                Ok(projs) => {
-                    let out: Vec<Value> = projs
-                        .iter()
-                        .map(|p| json!({ "key": p["key"], "name": p["name"] }))
-                        .collect();
-                    let lines: Vec<String> = out
-                        .iter()
-                        .map(|p| format!("{}  {}", p["key"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or("")))
-                        .collect();
-                    emit_ok(opts.json, "router projects", json!(out), Some(&lines.join("\n")))
-                }
-                Err(e) => emit_err(opts.json, "router projects", "router_monitor_unavailable", &e, true, 3),
+            let (dc_res, verify_res) = tokio::join!(client.read_projects(), client.read_verify_overview());
+            if dc_res.is_err() && verify_res.is_err() {
+                let msg = dc_res
+                    .err()
+                    .or_else(|| verify_res.err())
+                    .unwrap_or_else(|| "Router monitor unavailable.".into());
+                return emit_err(opts.json, "router projects", "router_monitor_unavailable", &msg, true, 3);
             }
+            let out = merge_router_projects(dc_res.ok().as_deref(), verify_res.ok().as_ref());
+            let lines: Vec<String> = out
+                .iter()
+                .map(|p| format!("{}  {}", p["key"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or("")))
+                .collect();
+            emit_ok(opts.json, "router projects", json!(out), Some(&lines.join("\n")))
         }
         "project" => {
             let Some(key) = args.get(1) else {
                 return emit_err(opts.json, "router project", "invalid_arguments", "Use a key from router projects or all.", false, 2);
             };
-            if args.len() != 2 || (key != "all" && !is_hex(key, 64)) {
+            if args.len() != 2 || !is_valid_router_project_key(key) {
                 return emit_err(opts.json, "router project", "invalid_arguments", "Use a key from router projects or all.", false, 2);
             }
-            unary("router project", "ui.router.setVisible", Some(json!({"visible": true, "projectKey": key})), opts).await
+            let normalized = if key.eq_ignore_ascii_case("all") {
+                "all"
+            } else {
+                key.as_str()
+            };
+            unary("router project", "ui.router.setVisible", Some(json!({"visible": true, "projectKey": normalized})), opts).await
         }
         "show" | "hide" | "history" | "details" => {
             if args.len() > 1 {
@@ -1153,6 +1308,70 @@ async fn cmd_router(args: &[String], opts: &CliOpts) -> i32 {
         }
         _ => emit_err(opts.json, &format!("router {action}"), "unknown_command", "Unknown router subcommand.", false, 2),
     }
+}
+
+fn is_valid_router_project_key(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 128 || raw.trim() != raw || raw.starts_with('-') {
+        return false;
+    }
+    if raw.eq_ignore_ascii_case("all") || is_hex(raw, 64) {
+        return true;
+    }
+    let repo = raw
+        .strip_prefix("project:")
+        .or_else(|| raw.strip_prefix("repo:"))
+        .or_else(|| raw.strip_prefix("v6:"))
+        .unwrap_or(raw);
+    if repo.is_empty() || repo == "." || repo == ".." || repo.starts_with('-') {
+        return false;
+    }
+    repo.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn merge_router_projects(dc_projects: Option<&[Value]>, verify_overview: Option<&Value>) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if let Some(projs) = dc_projects {
+        for p in projs {
+            let key = p.get("key").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let name = p.get("name").and_then(Value::as_str).map(str::trim).unwrap_or(key);
+            if key.is_empty() {
+                continue;
+            }
+            if !seen.insert(key.to_ascii_lowercase()) {
+                continue;
+            }
+            if !name.is_empty() {
+                seen.insert(name.to_ascii_lowercase());
+            }
+            out.push(json!({ "key": key, "name": name }));
+        }
+    }
+    if let Some(ov) = verify_overview {
+        let mut v6_repos: Vec<String> = Vec::new();
+        for section in ["slots", "active", "queued"] {
+            let Some(rows) = ov.get(section).and_then(Value::as_array) else {
+                continue;
+            };
+            for row in rows {
+                let Some(branch_key) = row.get("repoBranchKey").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(repo) = zgs_core::router::repo_prefix_from_branch_key(branch_key) {
+                    let lower = repo.to_ascii_lowercase();
+                    if seen.insert(lower) {
+                        v6_repos.push(repo.to_string());
+                    }
+                }
+            }
+        }
+        v6_repos.sort_by_key(|a| a.to_ascii_lowercase());
+        for repo in v6_repos {
+            out.push(json!({ "key": repo, "name": repo }));
+        }
+    }
+    out
 }
 
 fn format_godot_admission_text(ov: &zgs_core::router::GodotAdmissionOverview) -> String {
@@ -1271,12 +1490,16 @@ async fn cmd_accounts(args: &[String], opts: &CliOpts) -> i32 {
             "accounts import (--from-cockpit | --file <path>...) [--provider <id>] (--id <sel>... | --all) [--verify] [--offset <n>]",
             "accounts verify [--provider <id>] [--id <sel>...] [--offset <n>]",
             "accounts remove --id <sel>... [--provider <id>] [--offset <n>]",
+            "accounts quota [--provider <all|antigravity|codex|claude|grok|copilot|cursor|deepseek|...>] (read-only quota cache including previousReset)",
             "accounts subscription list [--provider <id>]",
             "accounts subscription set --id <account-id> --until <YYYY-MM-DD|RFC3339> [--cycle none|monthly|yearly]",
             "accounts subscription clear (--id <account-id> | --all)",
             "accounts mail-sync status|configure|remove|run (see accounts mail-sync help)",
         ];
         return emit_ok(opts.json, "accounts help", json!(lines), Some(&lines.join("\n")));
+    }
+    if sub == "quota" {
+        return cmd_accounts_quota(&args[1..], opts);
     }
     if sub == "subscription" {
         return cmd_accounts_subscription(&args[1..], opts).await;
@@ -1289,7 +1512,7 @@ async fn cmd_accounts(args: &[String], opts: &CliOpts) -> i32 {
             opts.json,
             &format!("accounts {sub}"),
             "invalid_arguments",
-            "Use accounts list|preview|import|verify|remove|subscription|mail-sync.",
+            "Use accounts list|preview|import|verify|remove|quota|subscription|mail-sync.",
             false,
             2,
         );
@@ -1400,6 +1623,186 @@ async fn cmd_accounts(args: &[String], opts: &CliOpts) -> i32 {
         Ok(res) => emit_ok(opts.json, &format!("accounts {sub}"), json!(res), None),
         Err(e) => emit_err(opts.json, &format!("accounts {sub}"), e.code, &e.message, false, api_err_exit(e.code)),
     }
+}
+
+fn normalize_quota_provider_filter(raw: &str) -> Option<Option<&'static str>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "all" => Some(None),
+        "codex" | "openai" => Some(Some("codex")),
+        "antigravity" | "agy" | "gemini" => Some(Some("antigravity")),
+        "claude" | "anthropic" => Some(Some("claude")),
+        "grok" => Some(Some("grok")),
+        "xai" => Some(Some("xai")),
+        "copilot" | "github-copilot" | "github_copilot" => Some(Some("copilot")),
+        "cursor" => Some(Some("cursor")),
+        "deepseek" => Some(Some("deepseek")),
+        "opencode" => Some(Some("opencode")),
+        "openrouter" => Some(Some("openrouter")),
+        _ => None,
+    }
+}
+
+fn read_quota_cache_captured_at(paths: &AppPaths) -> Value {
+    const MAX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+    let Ok(file) = fs::File::open(paths.quota_cache_path()) else {
+        return Value::Null;
+    };
+    if file.metadata().is_ok_and(|m| m.len() > MAX_CACHE_BYTES) {
+        return Value::Null;
+    }
+    let mut raw = String::new();
+    if file.take(MAX_CACHE_BYTES.saturating_add(1)).read_to_string(&mut raw).is_err()
+        || (raw.len() as u64) > MAX_CACHE_BYTES
+    {
+        return Value::Null;
+    }
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("capturedAt").cloned())
+        .unwrap_or(Value::Null)
+}
+
+fn build_accounts_quota_payload(paths: &AppPaths, provider_filter: Option<&str>) -> (Value, String) {
+    let now = chrono::Utc::now();
+    let settings = AppSettings::load_checked(paths).unwrap_or_default();
+    let engine = zgs_core::providers::QuotaEngine::new(paths.clone());
+    let snap = engine.load_cached();
+    let cache_captured_at = read_quota_cache_captured_at(paths);
+
+    let mut cards_json = Vec::new();
+    let mut text_lines = Vec::new();
+    for card in snap.cards {
+        if provider_filter.is_some_and(|pf| !card.provider.eq_ignore_ascii_case(pf)) {
+            continue;
+        }
+        let card = card.with_manual_subscription(&settings, now);
+        let mut windows_json = Vec::with_capacity(card.windows.len());
+        let mut win_parts = Vec::with_capacity(card.windows.len());
+        for w in &card.windows {
+            let rem = w.remaining_percent();
+            let mut w_val = serde_json::to_value(w).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = w_val.as_object_mut() {
+                obj.insert("remainingPercent".into(), json!(rem));
+                obj.insert("previousReset".into(), json!(w.previous_reset));
+            }
+            windows_json.push(w_val);
+
+            let rem_txt = rem
+                .map(|r| format!("{r:.1}%"))
+                .unwrap_or_else(|| "n/a".into());
+            let prev_txt = w
+                .previous_reset
+                .as_ref()
+                .map(|pr| format!(" (prev {:.1}%)", pr.remaining_percent))
+                .unwrap_or_default();
+            win_parts.push(format!("{}: {rem_txt}{prev_txt}", w.label));
+        }
+        let badge = card
+            .badge
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|b| format!(" [{b}]"))
+            .unwrap_or_default();
+        let win_summary = if win_parts.is_empty() {
+            card.error.clone().unwrap_or_else(|| "no windows".into())
+        } else {
+            win_parts.join(" | ")
+        };
+        text_lines.push(format!("[{}] {}{badge}  {win_summary}", card.provider, card.label));
+
+        let mut card_val = serde_json::to_value(&card).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = card_val.as_object_mut() {
+            obj.insert("windows".into(), Value::Array(windows_json));
+        }
+        cards_json.push(card_val);
+    }
+
+    let text = if text_lines.is_empty() {
+        "No cached quota cards found for this data root.".to_string()
+    } else {
+        text_lines.join("\n")
+    };
+    let payload = json!({
+        "provider": provider_filter.unwrap_or("all"),
+        "dataDirectory": paths.data_dir,
+        "cacheCapturedAt": cache_captured_at,
+        "count": cards_json.len(),
+        "cards": cards_json,
+    });
+    (payload, text)
+}
+
+fn cmd_accounts_quota(args: &[String], opts: &CliOpts) -> i32 {
+    if args
+        .first()
+        .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "help" | "--help" | "-h"))
+    {
+        let lines = vec![
+            "accounts quota [--provider <all|antigravity|codex|claude|grok|copilot|cursor|deepseek|...>]",
+        ];
+        return emit_ok(
+            opts.json,
+            "accounts quota help",
+            json!(lines),
+            Some(&lines.join("\n")),
+        );
+    }
+
+    let mut provider_filter: Option<Option<&'static str>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--provider" | "--platform" => {
+                if provider_filter.is_some() {
+                    return emit_err(
+                        opts.json,
+                        "accounts quota",
+                        "invalid_arguments",
+                        "Duplicate --provider option.",
+                        false,
+                        2,
+                    );
+                }
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return emit_err(
+                        opts.json,
+                        "accounts quota",
+                        "invalid_arguments",
+                        "Missing --provider value.",
+                        false,
+                        2,
+                    );
+                };
+                let Some(norm) = normalize_quota_provider_filter(raw) else {
+                    return emit_err(
+                        opts.json,
+                        "accounts quota",
+                        "invalid_arguments",
+                        &format!("Unsupported --provider value: {raw}"),
+                        false,
+                        2,
+                    );
+                };
+                provider_filter = Some(norm);
+            }
+            other => {
+                return emit_err(
+                    opts.json,
+                    "accounts quota",
+                    "invalid_arguments",
+                    &format!("Unknown option: {other}"),
+                    false,
+                    2,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let paths = AppPaths::resolve();
+    let (payload, text) = build_accounts_quota_payload(&paths, provider_filter.flatten());
+    emit_ok(opts.json, "accounts quota", payload, Some(&text))
 }
 
 async fn cmd_accounts_subscription(args: &[String], opts: &CliOpts) -> i32 {
@@ -1522,14 +1925,39 @@ async fn cmd_accounts_subscription(args: &[String], opts: &CliOpts) -> i32 {
         now,
     ) {
         Ok((mutated, result)) => {
-            if mutated {
-                if let Err(e) = settings.save(&paths) {
-                    return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
-                }
+            if mutated
+                && let Err(e) = settings.save(&paths)
+            {
+                return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
             }
             emit_ok(opts.json, &cmd_name, result, None)
         }
         Err(e) => emit_err(opts.json, &cmd_name, e.code, &e.message, false, api_err_exit(e.code)),
+    }
+}
+
+fn validate_mail_sync_flag(sub: &str, flag: &str) -> Result<(), String> {
+    let allowed: &[&str] = match flag {
+        "--id" => &["configure", "remove"],
+        "--email"
+        | "--password-stdin"
+        | "--password-env"
+        | "--host"
+        | "--port"
+        | "--mailbox"
+        | "--proxy"
+        | "--interval-minutes"
+        | "--poll-minutes"
+        | "--enable"
+        | "--disable" => &["configure"],
+        "--all" => &["remove"],
+        "--dry-run" | "--force" | "--lookback-days" | "--fixture" | "--fixture-email" => &["run"],
+        _ => return Err(format!("Unknown option: {flag}")),
+    };
+    if allowed.contains(&sub) {
+        Ok(())
+    } else {
+        Err(format!("Option {flag} is not valid for accounts mail-sync {sub}."))
     }
 }
 
@@ -1574,11 +2002,14 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
     let mut id: Option<String> = None;
     let mut email: Option<String> = None;
     let mut password: Option<String> = None;
+    let mut password_stdin = false;
+    let mut password_env = false;
     let mut host: Option<String> = None;
     let mut port: Option<u16> = None;
     let mut mailbox: Option<String> = None;
     let mut proxy: Option<String> = None;
-    let mut enabled: Option<bool> = None;
+    let mut enable_flag = false;
+    let mut disable_flag = false;
     let mut poll_minutes: Option<i64> = None;
     let mut all = false;
     let mut dry_run = false;
@@ -1589,7 +2020,11 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
 
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        if let Err(msg) = validate_mail_sync_flag(&sub, flag) {
+            return emit_err(opts.json, &cmd_name, "invalid_arguments", &msg, false, 2);
+        }
+        match flag {
             "--id" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -1605,13 +2040,15 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
                 email = Some(v.clone());
             }
             "--password-stdin" => {
-                let mut buf = String::new();
-                if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
-                    return emit_err(opts.json, &cmd_name, "invalid_arguments", &format!("Failed reading password from stdin: {e}"), false, 2);
+                if password_stdin || password_env {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Specify only one password source (--password-stdin or --password-env).", false, 2);
                 }
-                password = Some(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
+                password_stdin = true;
             }
             "--password-env" => {
+                if password_stdin || password_env {
+                    return emit_err(opts.json, &cmd_name, "invalid_arguments", "Specify only one password source (--password-stdin or --password-env).", false, 2);
+                }
                 i += 1;
                 let Some(var) = args.get(i) else {
                     return emit_err(opts.json, &cmd_name, "invalid_arguments", "Missing --password-env value.", false, 2);
@@ -1620,6 +2057,7 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
                     return emit_err(opts.json, &cmd_name, "invalid_arguments", &format!("Environment variable '{var}' is not set."), false, 2);
                 };
                 password = Some(val);
+                password_env = true;
             }
             "--host" => {
                 i += 1;
@@ -1656,8 +2094,8 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
                 };
                 poll_minutes = Some(m);
             }
-            "--enable" => enabled = Some(true),
-            "--disable" => enabled = Some(false),
+            "--enable" => enable_flag = true,
+            "--disable" => disable_flag = true,
             "--all" => all = true,
             "--dry-run" => dry_run = true,
             "--force" => force = true,
@@ -1682,32 +2120,30 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
                 };
                 fixture_email = Some(v.clone());
             }
-            other => {
-                return emit_err(opts.json, &cmd_name, "invalid_arguments", &format!("Unknown option: {other}"), false, 2);
-            }
+            _ => unreachable!(),
         }
         i += 1;
     }
 
-    if sub == "status"
-        && (id.is_some()
-            || email.is_some()
-            || password.is_some()
-            || host.is_some()
-            || port.is_some()
-            || mailbox.is_some()
-            || proxy.is_some()
-            || enabled.is_some()
-            || poll_minutes.is_some()
-            || all
-            || dry_run
-            || force
-            || fixture.is_some())
-    {
-        return emit_err(opts.json, &cmd_name, "invalid_arguments", "Unexpected option for accounts mail-sync status.", false, 2);
+    if enable_flag && disable_flag {
+        return emit_err(opts.json, &cmd_name, "invalid_arguments", "Cannot combine --enable and --disable.", false, 2);
     }
+    let enabled = if enable_flag {
+        Some(true)
+    } else if disable_flag {
+        Some(false)
+    } else {
+        None
+    };
     if sub == "remove" && ((id.is_none() && !all) || (id.is_some() && all)) {
         return emit_err(opts.json, &cmd_name, "invalid_arguments", "accounts mail-sync remove requires either --id or --all.", false, 2);
+    }
+    if password_stdin {
+        let mut buf = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut buf) {
+            return emit_err(opts.json, &cmd_name, "invalid_arguments", &format!("Failed reading password from stdin: {e}"), false, 2);
+        }
+        password = Some(buf.trim_end_matches(&['\r', '\n'][..]).to_string());
     }
 
     if opts.profile == "desktop" {
@@ -1787,11 +2223,11 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
                 None
             };
             let mut settings_mutated = false;
-            if let Some(en) = enabled.or_else(|| account_summary.as_ref().map(|_| true)) {
-                if settings.mail_sync_enabled != en {
-                    settings.mail_sync_enabled = en;
-                    settings_mutated = true;
-                }
+            if let Some(en) = enabled.or_else(|| account_summary.as_ref().map(|_| true))
+                && settings.mail_sync_enabled != en
+            {
+                settings.mail_sync_enabled = en;
+                settings_mutated = true;
             }
             if let Some(mins) = poll_minutes {
                 let m = mins as i32;
@@ -1800,10 +2236,10 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
                     settings_mutated = true;
                 }
             }
-            if settings_mutated {
-                if let Err(e) = settings.save(&paths) {
-                    return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
-                }
+            if settings_mutated
+                && let Err(e) = settings.save(&paths)
+            {
+                return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
             }
             let status = mail_sync_status_json(&paths, &settings);
             emit_ok(
@@ -1821,7 +2257,9 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
             Ok((removed, remaining)) => {
                 if remaining == 0 && settings.mail_sync_enabled {
                     settings.mail_sync_enabled = false;
-                    let _ = settings.save(&paths);
+                    if let Err(e) = settings.save(&paths) {
+                        return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
+                    }
                 }
                 emit_ok(
                     opts.json,
@@ -1852,10 +2290,11 @@ async fn cmd_accounts_mail_sync(args: &[String], opts: &CliOpts) -> i32 {
             };
             match outcome {
                 Ok((mutated, report)) => {
-                    if mutated && !dry_run {
-                        if let Err(e) = settings.save(&paths) {
-                            return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
-                        }
+                    if mutated
+                        && !dry_run
+                        && let Err(e) = settings.save(&paths)
+                    {
+                        return emit_err(opts.json, &cmd_name, "settings_unavailable", &e.to_string(), false, 4);
                     }
                     emit_ok(opts.json, &cmd_name, json!(report), None)
                 }
@@ -1912,10 +2351,22 @@ async fn cmd_codex_accounts(args: &[String], opts: &CliOpts) -> i32 {
         );
     }
 
+    if !matches!(sub.as_str(), "list" | "preview" | "import" | "sync" | "remove" | "quota") {
+        return emit_err(
+            opts.json,
+            &format!("codex-accounts {sub}"),
+            "invalid_arguments",
+            "Use codex-accounts list|preview|import|sync|remove|quota|strategy|tiers|open.",
+            false,
+            2,
+        );
+    }
+
     let mut files = Vec::new();
     let mut ids = Vec::new();
     let mut all = false;
     let mut offset = 0usize;
+    let mut offset_set = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -1940,6 +2391,7 @@ async fn cmd_codex_accounts(args: &[String], opts: &CliOpts) -> i32 {
                     return emit_err(opts.json, &format!("codex-accounts {sub}"), "invalid_arguments", "Invalid --offset.", false, 2);
                 };
                 offset = o;
+                offset_set = true;
             }
             other => {
                 return emit_err(opts.json, &format!("codex-accounts {sub}"), "invalid_arguments", &format!("Unknown option: {other}"), false, 2);
@@ -1951,6 +2403,18 @@ async fn cmd_codex_accounts(args: &[String], opts: &CliOpts) -> i32 {
     // Strict option validation per subcommand.
     if matches!(sub.as_str(), "list" | "quota") && (!files.is_empty() || !ids.is_empty() || all) {
         return emit_err(opts.json, &format!("codex-accounts {sub}"), "invalid_arguments", "Unexpected option for list/quota.", false, 2);
+    }
+    if sub == "preview" && (!ids.is_empty() || all) {
+        return emit_err(opts.json, "codex-accounts preview", "invalid_arguments", "Unexpected option for codex-accounts preview.", false, 2);
+    }
+    if sub == "remove" && (!files.is_empty() || all || offset_set) {
+        return emit_err(opts.json, "codex-accounts remove", "invalid_arguments", "Unexpected option for codex-accounts remove.", false, 2);
+    }
+    if sub == "sync" && (!files.is_empty() || (all && !ids.is_empty())) {
+        return emit_err(opts.json, "codex-accounts sync", "invalid_arguments", "Unexpected option for codex-accounts sync.", false, 2);
+    }
+    if sub == "import" && all && !ids.is_empty() {
+        return emit_err(opts.json, "codex-accounts import", "invalid_arguments", "Cannot combine --all and --id for codex-accounts import.", false, 2);
     }
 
     if opts.profile == "desktop" {
@@ -1980,10 +2444,8 @@ async fn cmd_cockpit_accounts(args: &[String], opts: &CliOpts) -> i32 {
     if sub != "sync" && sub != "list" {
         return emit_err(opts.json, &format!("cockpit-accounts {sub}"), "invalid_arguments", "Use cockpit-accounts sync or list.", false, 2);
     }
-    if sub == "sync" {
-        if args.len() > 1 {
-            return emit_err(opts.json, "cockpit-accounts sync", "invalid_arguments", "cockpit-accounts sync takes no arguments.", false, 2);
-        }
+    if sub == "sync" && args.len() > 1 {
+        return emit_err(opts.json, "cockpit-accounts sync", "invalid_arguments", "cockpit-accounts sync takes no arguments.", false, 2);
     }
     let mut platform: Option<String> = None;
     let mut offset = 0usize;
@@ -2057,7 +2519,7 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
         let scan = scanner.refresh_enabled(
             &paths,
             chrono::Utc::now(),
-            AppSettings::load_or_default(&paths).0.usage_sources(),
+            AppSettings::load_checked(&paths).unwrap_or_default().usage_sources(),
         );
         return emit_ok(
             opts.json,
@@ -2167,6 +2629,22 @@ async fn cmd_codex_usage(args: &[String], opts: &CliOpts) -> i32 {
         );
     };
     let paths = AppPaths::resolve();
+    let settings = match AppSettings::load_checked(&paths) {
+        Ok(s) => s,
+        Err(e) => {
+            return emit_err(opts.json, "codex-usage export", "settings_unavailable", &e.to_string(), false, 4);
+        }
+    };
+    if !settings.usage_sources()[0] {
+        return emit_err(
+            opts.json,
+            "codex-usage export",
+            "data_unavailable",
+            "Local usage disabled.",
+            false,
+            4,
+        );
+    }
     let now = chrono::Utc::now();
     let result = query.export(zgs_core::scanner::UnifiedConversationScanner::codex_history(&paths, now), now);
     if let Err(e) = fs::OpenOptions::new()
@@ -2547,6 +3025,30 @@ mod tests {
             Some(json!({"action": "pin", "view": "quota", "account": 2}))
         );
         assert_eq!(
+            parse_mini_preview_args(&["hover".into(), "120".into(), "80".into()]),
+            Some(json!({"action": "hover", "x": 120, "y": 80}))
+        );
+        assert_eq!(
+            parse_mini_preview_args(&["click".into(), "-1".into(), "213".into()]),
+            Some(json!({"action": "click", "x": -1, "y": 213}))
+        );
+        assert_eq!(
+            parse_mini_preview_args(&["scroll".into(), "-2".into()]),
+            Some(json!({"action": "scroll", "rows": -2}))
+        );
+        assert_eq!(
+            parse_mini_preview_args(&["hover".into(), "abc".into(), "10".into()]),
+            None
+        );
+        assert_eq!(
+            parse_mini_preview_args(&["click".into(), "10".into(), "bad".into()]),
+            None
+        );
+        assert_eq!(
+            parse_mini_preview_args(&["scroll".into(), "nope".into()]),
+            None
+        );
+        assert_eq!(
             parse_mini_preview_args(&["pin".into(), "quota".into(), "not-a-num".into()]),
             None
         );
@@ -2558,6 +3060,237 @@ mod tests {
             parse_mini_preview_args(&["pin".into(), "quota".into(), "99999999999999999999999999".into()]),
             None
         );
+    }
+
+    #[test]
+    fn parse_strict_provider_csv_rejects_invalid_and_empty_tokens() {
+        assert_eq!(
+            parse_strict_provider_csv("grok, codex, antigravity").unwrap(),
+            vec!["grok", "codex", "agy"]
+        );
+        assert!(parse_strict_provider_csv("codex,bogus").is_err());
+        assert!(parse_strict_provider_csv("codex,,agy").is_err());
+        assert!(parse_strict_provider_csv("codex,").is_err());
+    }
+
+    #[test]
+    fn router_project_key_and_merge_support_v6_repos_and_64_hex() {
+        assert!(is_valid_router_project_key("all"));
+        assert!(is_valid_router_project_key("ALL"));
+        assert!(is_valid_router_project_key(&"a".repeat(64)));
+        assert!(is_valid_router_project_key("ZGSProject_5"));
+        assert!(is_valid_router_project_key("POB_Tools"));
+        assert!(is_valid_router_project_key("zeroengine"));
+        assert!(is_valid_router_project_key("project:POB"));
+        assert!(is_valid_router_project_key("repo:ZGSProject_5"));
+        assert!(is_valid_router_project_key("v6:my-repo.v2"));
+
+        assert!(!is_valid_router_project_key(""));
+        assert!(!is_valid_router_project_key("--flag"));
+        assert!(!is_valid_router_project_key(".."));
+        assert!(!is_valid_router_project_key("a/b"));
+        assert!(!is_valid_router_project_key("foo bar"));
+        assert!(!is_valid_router_project_key("project:../escape"));
+
+        let dc = vec![json!({"key": "dc-pob-key", "name": "POB"})];
+        let v6 = json!({
+            "slots": [
+                {"repoBranchKey": "POB:/main"},
+                {"repoBranchKey": "ZGSProject_5:/main/feature"},
+                {"repoBranchKey": "zeroengine:/main"}
+            ],
+            "active": [{"repoBranchKey": "POB_Tools:/main"}],
+            "queued": []
+        });
+        let merged = merge_router_projects(Some(&dc), Some(&v6));
+        let keys: Vec<&str> = merged.iter().filter_map(|v| v["key"].as_str()).collect();
+        assert_eq!(keys, vec!["dc-pob-key", "POB_Tools", "zeroengine", "ZGSProject_5"]);
+    }
+
+    #[test]
+    fn format_app_status_outcome_preserves_host_fields_and_propagates_non_absent_errors() {
+        let paths = AppPaths::for_data_dir(std::path::PathBuf::from(r"C:\isolated\ztb"));
+        let running = zgs_core::ipc::ApiResponseEnvelope {
+            schema_version: 1,
+            request_id: "r-ok".into(),
+            ok: true,
+            result: Some(json!({
+                "apiMajor": 1,
+                "apiMinor": 0,
+                "productVersion": "3.0.0",
+                "processId": 4242,
+                "profile": "desktop",
+                "runtime": "rust",
+            })),
+            error: None,
+        };
+        let (val, msg) = format_app_status_outcome(
+            running,
+            &paths,
+            |pid| (pid == 4242).then(|| r"C:\app\ZGSTokenBar.exe".into()),
+            |_| Some("deadbeef".into()),
+        )
+        .unwrap();
+        assert_eq!(val["running"], true);
+        assert_eq!(val["pid"], 4242);
+        assert_eq!(val["processId"], 4242);
+        assert_eq!(val["apiAvailable"], true);
+        assert_eq!(val["productVersion"], "3.0.0");
+        assert_eq!(val["dataDirectory"], r"C:\isolated\ztb");
+        assert_eq!(val["executable"], r"C:\app\ZGSTokenBar.exe");
+        assert_eq!(val["buildId"], "deadbeef");
+        assert!(msg.unwrap().contains("4242"));
+
+        let not_running = zgs_core::ipc::ApiResponseEnvelope {
+            schema_version: 1,
+            request_id: "r-off".into(),
+            ok: false,
+            result: None,
+            error: Some(zgs_core::ipc::PluginError {
+                code: "app_not_running".into(),
+                message: "not running".into(),
+                retryable: true,
+                details: None,
+            }),
+        };
+        let (stopped, _) = format_app_status_outcome(not_running, &paths, |_| None, |_| None).unwrap();
+        assert_eq!(stopped["running"], false);
+        assert_eq!(stopped["apiAvailable"], false);
+        assert_eq!(stopped["pid"], Value::Null);
+        assert_eq!(stopped["dataDirectory"], r"C:\isolated\ztb");
+
+        let timeout_err = zgs_core::ipc::ApiResponseEnvelope {
+            schema_version: 1,
+            request_id: "r-to".into(),
+            ok: false,
+            result: None,
+            error: Some(zgs_core::ipc::PluginError {
+                code: "timeout".into(),
+                message: "Pipe timed out".into(),
+                retryable: true,
+                details: None,
+            }),
+        };
+        let err = format_app_status_outcome(timeout_err, &paths, |_| None, |_| None).unwrap_err();
+        assert_eq!(err.code, "timeout");
+        assert_eq!(err.exit, 3);
+    }
+
+    #[test]
+    fn module_toggle_payload_includes_full_module_info_and_plugin_id() {
+        let mut settings = AppSettings::default();
+        assert!(settings.set_module_enabled("zgstokenbar.monitor.router", false));
+        let payload = module_toggle_payload(&settings, "zgstokenbar.monitor.router", false);
+        assert_eq!(payload["id"], "zgstokenbar.monitor.router");
+        assert_eq!(payload["pluginId"], "zgstokenbar.monitor.router");
+        assert_eq!(payload["enabled"], false);
+        assert!(payload["displayName"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(payload["defaultEnabled"].is_boolean());
+        assert!(payload["required"].is_boolean());
+    }
+
+    #[test]
+    fn accounts_quota_reads_isolated_cache_with_previous_reset_and_filters_by_provider() {
+        let dir = std::env::temp_dir().join(format!("zgs-cli-quota-test-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let captured = "2026-12-30T10:00:00Z";
+        let prev_at = "2026-12-29T09:00:00Z";
+        let reset_at = "2027-01-06T09:00:00Z";
+        fs::write(
+            dir.join("quota-cache.json"),
+            serde_json::to_string(&json!({
+                "capturedAt": captured,
+                "cards": [
+                    {
+                        "key": "antigravity.demo1",
+                        "provider": "antigravity",
+                        "label": "a***1@gmail.com",
+                        "badge": "Google AI Ultra",
+                        "accent": "#739df5",
+                        "active": true,
+                        "selector": "antigravity.demo1",
+                        "source": "agy-vault",
+                        "capturedAt": captured,
+                        "windows": [
+                            {
+                                "label": "Gemini Models · 7d",
+                                "usedPercent": 12.5,
+                                "resetsAt": reset_at,
+                                "durationSeconds": 604800,
+                                "previousReset": {
+                                    "remainingPercent": 45.92,
+                                    "capturedAt": prev_at
+                                }
+                            },
+                            {
+                                "label": "Claude and GPT models · 5h",
+                                "usedPercent": 0.0,
+                                "resetsAt": null,
+                                "durationSeconds": 18000
+                            }
+                        ]
+                    },
+                    {
+                        "key": "codex.demo1",
+                        "provider": "codex",
+                        "label": "c***1@example.com",
+                        "badge": "pro",
+                        "accent": "#10a37f",
+                        "active": false,
+                        "selector": "codex.demo1",
+                        "source": "codex",
+                        "capturedAt": captured,
+                        "windows": [
+                            {
+                                "label": "7d",
+                                "usedPercent": 20.0,
+                                "resetsAt": reset_at,
+                                "durationSeconds": 604800
+                            }
+                        ]
+                    }
+                ],
+                "codexResetHistory": {
+                    "codex.demo1\x007d\x006048000000000": {
+                        "plan": "pro",
+                        "capturedAt": captured,
+                        "usedPercent": 20.0,
+                        "previousReset": {
+                            "remainingPercent": 18.0,
+                            "capturedAt": prev_at
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let paths = AppPaths::for_data_dir(dir.clone());
+        assert_eq!(normalize_quota_provider_filter("all"), Some(None));
+        assert_eq!(normalize_quota_provider_filter("agy"), Some(Some("antigravity")));
+        assert_eq!(normalize_quota_provider_filter("bogus"), None);
+
+        let (all_payload, _) = build_accounts_quota_payload(&paths, None);
+        assert_eq!(all_payload["provider"], "all");
+        assert_eq!(all_payload["count"], 2);
+        assert_eq!(all_payload["cacheCapturedAt"], captured);
+
+        let (agy_payload, agy_text) = build_accounts_quota_payload(&paths, Some("antigravity"));
+        assert_eq!(agy_payload["provider"], "antigravity");
+        assert_eq!(agy_payload["count"], 1);
+        let agy_card = &agy_payload["cards"][0];
+        assert_eq!(agy_card["key"], "antigravity.demo1");
+        assert_eq!(agy_card["windows"][0]["remainingPercent"], 87.5);
+        assert_eq!(agy_card["windows"][0]["previousReset"]["remainingPercent"], 45.92);
+        assert_eq!(agy_card["windows"][1]["previousReset"], Value::Null);
+        assert!(agy_text.contains("prev 45.9%"));
+
+        let (codex_payload, _) = build_accounts_quota_payload(&paths, Some("codex"));
+        assert_eq!(codex_payload["count"], 1);
+        assert_eq!(codex_payload["cards"][0]["windows"][0]["previousReset"]["remainingPercent"], 18.0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

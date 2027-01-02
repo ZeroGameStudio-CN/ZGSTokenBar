@@ -42,6 +42,13 @@ assert.equal(initStatus.result.enabled, false);
 assert.equal(initStatus.result.configured, false);
 assert.equal(initStatus.result.accounts.length, 0);
 
+// Cross-subcommand and conflicting flags must fail closed with exit code 2
+assert.equal(invoke(['--profile', 'headless', 'accounts', 'mail-sync', 'status', '--lookback-days', '7'], { expectedStatus: 2 }).error.code, 'invalid_arguments');
+assert.equal(invoke(['--profile', 'headless', 'accounts', 'mail-sync', 'configure', '--enable', '--disable'], { expectedStatus: 2 }).error.code, 'invalid_arguments');
+assert.equal(invoke(['--profile', 'headless', 'accounts', 'mail-sync', 'configure', '--dry-run'], { expectedStatus: 2 }).error.code, 'invalid_arguments');
+assert.equal(invoke(['--profile', 'headless', 'accounts', 'mail-sync', 'remove', '--all', '--dry-run'], { expectedStatus: 2 }).error.code, 'invalid_arguments');
+assert.equal(invoke(['--profile', 'headless', 'accounts', 'mail-sync', 'run', '--email', 'x@example.com'], { expectedStatus: 2 }).error.code, 'invalid_arguments');
+
 // 2) Configure IMAP account via --password-env (never passes secret in argv) and verify DPAPI + masking
 const secretPw = 'test-app-pw-1234';
 const configured = invoke(

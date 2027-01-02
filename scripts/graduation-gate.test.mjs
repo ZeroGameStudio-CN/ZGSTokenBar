@@ -9,9 +9,11 @@ import { pathToFileURL } from 'node:url';
 import {
   acquireCacheLock,
   exportVerifiedRelease,
+  parseChecksumManifestText,
   parseGateOptions,
   resolveCompilerCacheEnv,
   resolveReuseCacheDir,
+  terminateProcessTree,
   validateExportReleaseDir,
 } from './graduation-gate.mjs';
 
@@ -26,45 +28,41 @@ function runGateCli(args, extraEnv = {}) {
   });
 }
 
-test('parseGateOptions enforces strict capture flag precedence and valid mode combinations', () => {
+test('parseGateOptions enforces strict flag parsing and rejects unknown, dead, or duplicate flags', () => {
   const defaultOpts = parseGateOptions([], {});
   assert.equal(defaultOpts.ok, true);
   assert.equal(defaultOpts.mode, 'all');
-  assert.equal(defaultOpts.smokeCaptures, true);
+  assert.equal(defaultOpts.runTests, true);
+  assert.equal(defaultOpts.runPackage, true);
+  assert.equal(defaultOpts.reuseCache, false);
 
-  const explicitSmoke = parseGateOptions(['--smoke'], {});
-  assert.equal(explicitSmoke.ok, true);
-  assert.equal(explicitSmoke.smokeCaptures, true);
-
-  const fullCaptures = parseGateOptions(['--full-captures'], {});
-  assert.equal(fullCaptures.ok, true);
-  assert.equal(fullCaptures.smokeCaptures, false);
+  const testsReuse = parseGateOptions(['--mode=tests', '--reuse-cache'], {});
+  assert.equal(testsReuse.ok, true);
+  assert.equal(testsReuse.runTests, true);
+  assert.equal(testsReuse.runPackage, false);
+  assert.equal(testsReuse.reuseCache, true);
 
   const signedRelease = parseGateOptions([], { ZTB_REQUIRE_SIGNATURE: '1' });
   assert.equal(signedRelease.ok, true);
-  assert.equal(signedRelease.smokeCaptures, false);
-
-  const testsFull = parseGateOptions(['--mode=tests', '--full-captures'], {});
-  assert.equal(testsFull.ok, true);
-  assert.equal(testsFull.runTests, true);
-  assert.equal(testsFull.runPackage, false);
-  assert.equal(testsFull.smokeCaptures, false);
+  assert.equal(signedRelease.requireSignature, true);
 
   const invalidMode = parseGateOptions(['--mode=unknown'], {});
   assert.equal(invalidMode.ok, false);
   assert.equal(invalidMode.exitCode, 1);
 
-  const smokeAndFull = parseGateOptions(['--full-captures', '--smoke'], {});
-  assert.equal(smokeAndFull.ok, false);
-  assert.equal(smokeAndFull.exitCode, 2);
-
-  const smokeAndSigned = parseGateOptions(['--smoke'], { ZTB_REQUIRE_SIGNATURE: '1' });
-  assert.equal(smokeAndSigned.ok, false);
-  assert.equal(smokeAndSigned.exitCode, 2);
-
-  const packageAndFull = parseGateOptions(['--mode=package', '--full-captures'], {});
-  assert.equal(packageAndFull.ok, false);
-  assert.equal(packageAndFull.exitCode, 2);
+  for (const badArgs of [
+    ['--smoke'],
+    ['--full-captures'],
+    ['--bogus'],
+    ['positional-junk'],
+    ['--mode=tests', '--mode=package'],
+    ['--reuse-cache', '--reuse-cache'],
+    ['--export-release', '--reuse-cache'],
+  ]) {
+    const res = parseGateOptions(badArgs, {});
+    assert.equal(res.ok, false, `Expected failure for ${badArgs.join(' ')}`);
+    assert.equal(res.exitCode, 2, `Expected exitCode 2 for ${badArgs.join(' ')}`);
+  }
 });
 
 test('the workspace stays consolidated to 3 Rust crates', () => {
@@ -76,18 +74,22 @@ test('the workspace stays consolidated to 3 Rust crates', () => {
   assert.equal(fs.existsSync('src'), false);
 });
 
-test('graduation-gate CLI fails closed with exit code 2 on conflicting capture flags', () => {
-  const smokeFull = runGateCli(['--full-captures', '--smoke']);
-  assert.equal(smokeFull.status, 2);
-  assert.match(smokeFull.stderr, /--smoke.*--full-captures/i);
+test('graduation-gate CLI fails closed with exit code 2 on unknown or duplicate flags', () => {
+  const unknown = runGateCli(['--bogus']);
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /Unknown graduation gate option/i);
 
-  const smokeSigned = runGateCli(['--smoke'], { ZTB_REQUIRE_SIGNATURE: '1' });
-  assert.equal(smokeSigned.status, 2);
-  assert.match(smokeSigned.stderr, /ZTB_REQUIRE_SIGNATURE=1/i);
+  const legacySmoke = runGateCli(['--smoke']);
+  assert.equal(legacySmoke.status, 2);
+  assert.match(legacySmoke.stderr, /Unknown graduation gate option/i);
 
-  const packageFull = runGateCli(['--mode=package', '--full-captures']);
-  assert.equal(packageFull.status, 2);
-  assert.match(packageFull.stderr, /--full-captures requires --mode=all or --mode=tests/i);
+  const dupMode = runGateCli(['--mode=tests', '--mode=package']);
+  assert.equal(dupMode.status, 2);
+  assert.match(dupMode.stderr, /--mode may only be specified once/i);
+
+  const dupReuse = runGateCli(['--reuse-cache', '--reuse-cache']);
+  assert.equal(dupReuse.status, 2);
+  assert.match(dupReuse.stderr, /--reuse-cache may only be specified once/i);
 });
 
 test('resolveReuseCacheDir isolates cache directories per worktree path and respects platform case sensitivity', () => {
@@ -442,9 +444,55 @@ test('validateExportReleaseDir and exportVerifiedRelease fail closed and emit ve
       () => validateExportReleaseDir(repoRoot, repoRoot, fakePortable),
       /cannot target repository root/i,
     );
+
+    // Swapped filename/hash mapping must fail exact `hash *filename` verification
+    const swappedManifest = `${cliHash.toUpperCase()} *ZGSTokenBar.exe\n${appHash.toUpperCase()} *ZGSTokenBar.Cli.exe\n${zipHash.toUpperCase()} *${zipName}\n`;
+    fs.writeFileSync(path.join(fakePortable, `ZGSTokenBar-v${version}-SHA256.txt`), swappedManifest, 'utf8');
+    assert.throws(
+      () => exportVerifiedRelease({
+        portableOutput: fakePortable,
+        exportDir: path.join(root, 'exported-swapped'),
+        productVersion: version,
+        repoRoot,
+        mode: 'package',
+      }),
+      /SHA-256 mismatch/i,
+    );
+
+    // Malformed checksum line (missing `*` marker) must fail closed
+    assert.throws(
+      () => parseChecksumManifestText(`${appHash} ZGSTokenBar.exe\n`),
+      /Malformed checksum line/i,
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('terminateProcessTree uses taskkill /T /F on win32 and falls back to child.kill', () => {
+  const calls = [];
+  let killed = false;
+  terminateProcessTree(
+    { pid: 12345, kill: () => { killed = true; } },
+    {
+      platform: 'win32',
+      runSync: (cmd, args) => {
+        calls.push([cmd, args]);
+        return { status: 0 };
+      },
+    },
+  );
+  assert.deepEqual(calls, [['taskkill', ['/PID', '12345', '/T', '/F']]]);
+  assert.equal(killed, false);
+
+  terminateProcessTree(
+    { pid: 12345, kill: () => { killed = true; } },
+    {
+      platform: 'win32',
+      runSync: () => ({ status: 1, error: new Error('fail') }),
+    },
+  );
+  assert.equal(killed, true);
 });
 
 test('resolveReuseCacheDir supports explicit ZTB_REUSE_CACHE_DIR override when passed env', () => {

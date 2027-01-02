@@ -119,10 +119,77 @@ function Assert-Sha256([string] $Path, [string] $Expected) {
   }
 }
 
+function Assert-NoReparseAncestors([string] $Path, [string] $Label) {
+  $cursor = [System.IO.Path]::GetFullPath($Path)
+  while ($cursor) {
+    try { $item = Get-Item -LiteralPath $cursor -Force -ErrorAction Stop }
+    catch [System.Management.Automation.ItemNotFoundException] { $item = $null }
+    if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+      throw "$Label must not be or reside under a reparse point: $cursor"
+    }
+    $parent = [System.IO.Directory]::GetParent($cursor)
+    $cursor = if ($parent) { $parent.FullName } else { $null }
+  }
+}
+
+function Test-ExactPortableLayout([string] $DirPath) {
+  if (-not (Test-Path -LiteralPath $DirPath -PathType Container)) { return $false }
+  $expected = @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'ZGSTokenBar.Cli.exe', 'ZGSTokenBar.exe')
+  $entries = @(Get-ChildItem -LiteralPath $DirPath -Force | Sort-Object Name)
+  if ($entries.Count -ne $expected.Count) { return $false }
+  for ($i = 0; $i -lt $expected.Count; $i++) {
+    $e = $entries[$i]
+    if ($e.PSIsContainer -or ($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+      return $false
+    }
+    if (-not [string]::Equals($e.Name, $expected[$i], [System.StringComparison]::Ordinal)) {
+      return $false
+    }
+  }
+  return $true
+}
+
+function Test-CommittedReleaseValid {
+  if (-not (Test-ExactPortableLayout $output)) { return $false }
+  if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { return $false }
+  if (-not (Test-Path -LiteralPath $checksums -PathType Leaf)) { return $false }
+  try {
+    $map = @{}
+    foreach ($line in Get-Content -LiteralPath $checksums) {
+      $trimmed = $line.Trim()
+      if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+      $m = [regex]::Match($trimmed, '^([0-9a-fA-F]{64})\s+\*(.+)$')
+      if (-not $m.Success) { return $false }
+      $name = $m.Groups[2].Value.Trim()
+      if ($map.ContainsKey($name)) { return $false }
+      $map[$name] = $m.Groups[1].Value.ToLowerInvariant()
+    }
+    $zipName = [System.IO.Path]::GetFileName($zip)
+    if ($map.Count -ne 3) { return $false }
+    if (-not $map.ContainsKey('ZGSTokenBar.exe') -or
+        -not $map.ContainsKey('ZGSTokenBar.Cli.exe') -or
+        -not $map.ContainsKey($zipName)) { return $false }
+    if ((Get-Sha256 (Join-Path $output 'ZGSTokenBar.exe')).ToLowerInvariant() -ne $map['ZGSTokenBar.exe']) { return $false }
+    if ((Get-Sha256 (Join-Path $output 'ZGSTokenBar.Cli.exe')).ToLowerInvariant() -ne $map['ZGSTokenBar.Cli.exe']) { return $false }
+    if ((Get-Sha256 $zip).ToLowerInvariant() -ne $map[$zipName]) { return $false }
+    return $true
+  } catch {
+    return $false
+  }
+}
+
 function Recover-StaleBackups {
   if (-not (Test-Path -LiteralPath $release -PathType Container)) { return }
   $pattern = ".backup-zgstokenbar-v$version-*"
-  foreach ($backupRoot in @(Get-ChildItem -LiteralPath $release -Directory -Filter $pattern -ErrorAction SilentlyContinue)) {
+  $staleDirs = @(Get-ChildItem -LiteralPath $release -Directory -Filter $pattern -Force -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTimeUtc -Descending)
+  foreach ($backupRoot in $staleDirs) {
+    $commitMarker = Join-Path $backupRoot.FullName '.committed'
+    if ((Test-Path -LiteralPath $commitMarker -PathType Leaf) -or (Test-CommittedReleaseValid)) {
+      # Release was already committed before interruption; never roll back an already-committed release.
+      Remove-Item -LiteralPath $backupRoot.FullName -Recurse -Force
+      continue
+    }
     foreach ($item in @(
       @{ Name = 'output'; Final = $output },
       @{ Name = 'zip'; Final = $zip },
@@ -146,6 +213,11 @@ foreach ($checkPath in @($output, $zip, $checksums, $stagingRoot)) {
     throw "Path escaped the release directory: $checkPath"
   }
 }
+
+Assert-NoReparseAncestors $release 'ReleaseDirectory'
+Assert-NoReparseAncestors $output 'OutputDirectory'
+Assert-NoReparseAncestors $zip 'PortableZip'
+Assert-NoReparseAncestors $checksums 'ChecksumsFile'
 
 New-Item -ItemType Directory -Path $release -Force | Out-Null
 Recover-StaleBackups
@@ -203,10 +275,10 @@ try {
 
   $signature = Sign-And-Verify $executable.FullName
   $cliSignature = Sign-And-Verify $cliExecutable
-  $packageFiles = @(Get-ChildItem -LiteralPath $outputStage -File | Sort-Object Name)
   $expectedPackageFiles = @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'ZGSTokenBar.Cli.exe', 'ZGSTokenBar.exe')
-  if (($packageFiles.Count -ne $expectedPackageFiles.Count) -or (Compare-Object $expectedPackageFiles $packageFiles.Name)) {
-    throw "Unexpected native package contents: $($packageFiles.Name -join ', ')"
+  if (-not (Test-ExactPortableLayout $outputStage)) {
+    $packageEntries = @(Get-ChildItem -LiteralPath $outputStage -Force | Sort-Object Name | Select-Object -ExpandProperty Name)
+    throw "Unexpected native package contents: $($packageEntries -join ', ')"
   }
 
   Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -272,6 +344,11 @@ try {
       Move-Item -LiteralPath $item.Stage -Destination $item.Final
       $moved += $item
     }
+    [System.IO.File]::WriteAllText(
+      (Join-Path $backupRoot '.committed'),
+      "committed`n",
+      [System.Text.UTF8Encoding]::new($false)
+    )
     $committed = $true
   }
   catch {

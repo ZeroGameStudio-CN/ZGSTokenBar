@@ -29,13 +29,23 @@ export function parseReviewPacketArgs(argv = process.argv.slice(2)) {
     } else if (arg === '--no-log') {
       opts.includeLog = false;
     } else if (arg === '--range' || arg.startsWith('--range=')) {
-      const value = arg === '--range' ? argv[++i] : arg.slice('--range='.length);
-      if (!value) return { ok: false, exitCode: 2, error: '--range requires a non-empty git revision range.' };
-      opts.range = value;
+      const value = arg === '--range'
+        ? (argv[i + 1] && !argv[i + 1].startsWith('-') ? argv[++i] : '')
+        : arg.slice('--range='.length);
+      const trimmed = (value || '').trim();
+      if (!trimmed || trimmed.startsWith('-')) {
+        return { ok: false, exitCode: 2, error: '--range requires a non-empty git revision range that does not start with "-".' };
+      }
+      opts.range = trimmed;
     } else if (arg === '--out' || arg.startsWith('--out=')) {
-      const value = arg === '--out' ? argv[++i] : arg.slice('--out='.length);
-      if (!value) return { ok: false, exitCode: 2, error: '--out requires an output file path.' };
-      opts.out = value;
+      const value = arg === '--out'
+        ? (argv[i + 1] && !argv[i + 1].startsWith('-') ? argv[++i] : '')
+        : arg.slice('--out='.length);
+      const trimmed = (value || '').trim();
+      if (!trimmed || trimmed.startsWith('--')) {
+        return { ok: false, exitCode: 2, error: '--out requires an output file path.' };
+      }
+      opts.out = trimmed;
     } else if (arg === '--max-bytes' || arg.startsWith('--max-bytes=')) {
       const raw = arg === '--max-bytes' ? argv[++i] : arg.slice('--max-bytes='.length);
       const parsed = Number(raw);
@@ -51,7 +61,9 @@ export function parseReviewPacketArgs(argv = process.argv.slice(2)) {
       }
       opts.unified = parsed;
     } else if (arg === '--context' || arg.startsWith('--context=')) {
-      const value = arg === '--context' ? argv[++i] : arg.slice('--context='.length);
+      const value = arg === '--context'
+        ? (argv[i + 1] && !argv[i + 1].startsWith('-') ? argv[++i] : '')
+        : arg.slice('--context='.length);
       const spec = parseContextSpec(value);
       if (!spec.ok) return { ok: false, exitCode: 2, error: spec.error };
       opts.contexts.push(spec);
@@ -83,19 +95,84 @@ export function parseContextSpec(raw) {
   return { ok: true, filePath: filePath.replaceAll('\\', '/'), start, end };
 }
 
+export function unquoteGitPath(raw) {
+  if (!raw || typeof raw !== 'string') return '';
+  if (!raw.startsWith('"') || !raw.endsWith('"') || raw.length < 2) {
+    return raw;
+  }
+  const inner = raw.slice(1, -1);
+  const bytes = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch !== '\\' || i + 1 >= inner.length) {
+      bytes.push(...Buffer.from(ch, 'utf8'));
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next >= '0' && next <= '7' && i + 3 < inner.length
+      && inner[i + 2] >= '0' && inner[i + 2] <= '7'
+      && inner[i + 3] >= '0' && inner[i + 3] <= '7') {
+      bytes.push(parseInt(inner.slice(i + 1, i + 4), 8));
+      i += 3;
+      continue;
+    }
+    const escMap = {
+      a: 0x07,
+      b: 0x08,
+      t: 0x09,
+      n: 0x0a,
+      v: 0x0b,
+      f: 0x0c,
+      r: 0x0d,
+      '"': 0x22,
+      '\\': 0x5c,
+    };
+    if (Object.hasOwn(escMap, next)) {
+      bytes.push(escMap[next]);
+    } else {
+      bytes.push(...Buffer.from(next, 'utf8'));
+    }
+    i += 1;
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+export function resolveRangeContextRev(range) {
+  if (!range || typeof range !== 'string') return null;
+  const trimmed = range.trim();
+  if (!trimmed) return null;
+  const threeDot = trimmed.indexOf('...');
+  if (threeDot !== -1) {
+    const endRev = trimmed.slice(threeDot + 3).trim();
+    return endRev || 'HEAD';
+  }
+  const twoDot = trimmed.indexOf('..');
+  if (twoDot !== -1) {
+    const endRev = trimmed.slice(twoDot + 2).trim();
+    return endRev || 'HEAD';
+  }
+  return null;
+}
+
 export function extractDiffCoveredLines(diffText) {
   const covered = new Map();
   let currentFile = null;
   let newLine = 0;
 
   for (const line of diffText.split(/\r?\n/)) {
-    if (line.startsWith('+++ b/')) {
-      currentFile = line.slice('+++ b/'.length).replaceAll('\\', '/');
-      if (!covered.has(currentFile)) covered.set(currentFile, new Set());
-      continue;
-    }
-    if (line.startsWith('+++ /dev/null')) {
-      currentFile = null;
+    if (line.startsWith('+++ ')) {
+      const rawTarget = line.slice('+++ '.length);
+      if (rawTarget === '/dev/null') {
+        currentFile = null;
+        continue;
+      }
+      const unquoted = unquoteGitPath(rawTarget);
+      if (unquoted.startsWith('b/')) {
+        currentFile = unquoted.slice('b/'.length).replaceAll('\\', '/');
+        if (!covered.has(currentFile)) covered.set(currentFile, new Set());
+      } else {
+        currentFile = null;
+      }
       continue;
     }
     const hunk = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
@@ -159,6 +236,9 @@ function runGit(repoRoot, args) {
 }
 
 export function buildReviewPacket(repoRoot, options) {
+  if (options.range && String(options.range).trim().startsWith('-')) {
+    throw new Error('--range must not start with "-".');
+  }
   const diffBaseArgs = [`--unified=${options.unified}`, '--no-color'];
   const diffArgs = options.staged
     ? ['diff', '--cached', ...diffBaseArgs]
@@ -206,6 +286,7 @@ export function buildReviewPacket(repoRoot, options) {
 
   const sliceSummaries = [];
   if (options.contexts.length > 0) {
+    const contextRev = options.staged ? '' : resolveRangeContextRev(options.range);
     sections.push('');
     sections.push('## Deduplicated Surrounding Context');
     for (const spec of options.contexts) {
@@ -214,7 +295,9 @@ export function buildReviewPacket(repoRoot, options) {
       if (relNorm.startsWith('..') || path.isAbsolute(relNorm)) {
         throw new Error(`Context path escapes repository root: ${spec.filePath}`);
       }
-      const raw = fs.readFileSync(absPath, 'utf8');
+      const raw = contextRev !== null
+        ? runGit(repoRoot, ['show', `${contextRev}:${relNorm}`])
+        : fs.readFileSync(absPath, 'utf8');
       const lines = raw.split(/\r?\n/);
       const covered = coveredMap.get(relNorm) ?? new Set();
       const slice = renderDeduplicatedContext(lines, spec.start, spec.end, covered);

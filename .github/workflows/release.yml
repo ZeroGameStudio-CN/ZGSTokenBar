@@ -32,8 +32,14 @@ jobs:
         shell: pwsh
         run: |
           rustup update stable --no-self-update
+          if (-not (cargo clippy --version 2>$null)) {
+            rustup component add clippy
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install clippy component ($LASTEXITCODE)." }
+          }
           rustc --version
           cargo --version
+          cargo clippy --version
+          if ($LASTEXITCODE -ne 0) { throw 'clippy component is required for release verification.' }
       - name: Verify tag matches product version
         shell: pwsh
         run: |
@@ -82,7 +88,7 @@ jobs:
           $acceptDir = Join-Path $env:RUNNER_TEMP "signed-acceptance-$([Guid]::NewGuid().ToString('N'))"
           try {
             $cli = Join-Path $packageDir 'ZGSTokenBar.Cli.exe'
-            foreach ($script in @('throughput-acceptance.mjs', 'retired-commands-acceptance.mjs', 'codex-accounts-acceptance.mjs', 'config-prefs-acceptance.mjs')) {
+            foreach ($script in @('throughput-acceptance.mjs', 'retired-commands-acceptance.mjs', 'codex-accounts-acceptance.mjs', 'config-prefs-acceptance.mjs', 'reset-forecast-acceptance.mjs', 'mail-sync-acceptance.mjs')) {
               & node "scripts/$script" $cli (Join-Path $acceptDir $script)
               if ($LASTEXITCODE -ne 0) { throw "Signed package acceptance failed ($script): $LASTEXITCODE" }
             }

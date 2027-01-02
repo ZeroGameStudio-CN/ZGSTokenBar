@@ -6,5 +6,6 @@ fn main() {
     res.set("FileDescription", "Command-line control for ZGSTokenBar");
     res.set("CompanyName", "ZeroGameStudio");
     res.set("LegalCopyright", "Copyright (c) ZeroGameStudio");
-    let _ = res.compile();
+    res.compile()
+        .expect("Failed to compile Windows resources for zgs-cli");
 }

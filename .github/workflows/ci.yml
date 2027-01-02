@@ -38,9 +38,15 @@ jobs:
           if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
             rustup toolchain install stable --profile minimal --no-self-update
           }
+          if (-not (cargo clippy --version 2>$null)) {
+            rustup component add clippy
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install clippy component ($LASTEXITCODE)." }
+          }
           $rustcVer = (rustc --version).Trim()
           Write-Output $rustcVer
           cargo --version
+          cargo clippy --version
+          if ($LASTEXITCODE -ne 0) { throw 'clippy component is required for CI verification.' }
           $verKey = ($rustcVer -replace '[^a-zA-Z0-9._-]', '_')
           $cacheDir = Join-Path $env:RUNNER_TEMP "ztb-cargo-cache-$env:MATRIX_MODE"
           "version=$verKey" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append

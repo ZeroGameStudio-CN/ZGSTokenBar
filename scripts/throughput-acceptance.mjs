@@ -296,6 +296,11 @@ assert.equal(exportCsv('bad-repeat','--sort','output','--sort','date').ok,false)
 const disable = id => call(['--profile','headless','plugin','disable',id]);
 disable('zgstokenbar.usage.codex-local');
 disable('zgstokenbar.provider.codex');
+const disabledExportPath = join(root, 'disabled-export.csv');
+const disabledExport = call(['codex-usage', 'export', '--output', disabledExportPath]);
+assert.equal(disabledExport.ok, false);
+assert.equal(disabledExport.error.code, 'data_unavailable');
+assert.equal(existsSync(disabledExportPath), false);
 const inactive = call(['codex-usage', 'summary']).result;
 assert.equal(inactive.recentConversations,0);
 assert.equal(inactive.liveRate.measuredTokS,0);

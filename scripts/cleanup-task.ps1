@@ -90,7 +90,6 @@ function Snapshot-Root([string] $Path, [string] $TaskId) {
         $directories.Add($relative)
         $pending.Push($item.FullName)
       } else {
-        if ($item.Attributes -band [IO.FileAttributes]::ReadOnly) { throw "Read-only entry requires separate disposition: $($item.FullName)" }
         $files.Add((Read-FileState $item.FullName $relative))
       }
     }
@@ -154,7 +153,7 @@ function Write-Receipt {
 try {
   $manifestPath = Full-Path $Manifest
   Assert-NoLinks $manifestPath
-  if ((Get-Item -LiteralPath $manifestPath).Length -gt 1048576) { throw 'Cleanup manifest is too large.' }
+  if ((Get-Item -LiteralPath $manifestPath -Force).Length -gt 1048576) { throw 'Cleanup manifest is too large.' }
   $manifestBytes = [IO.File]::ReadAllBytes($manifestPath)
   $scope = [Text.Encoding]::UTF8.GetString($manifestBytes).TrimStart([char]0xfeff) | ConvertFrom-Json -AsHashtable
   if ($scope -isnot [Collections.IDictionary] -or $scope.schemaVersion -ne 1 -or
@@ -212,22 +211,30 @@ try {
       $result = $report.temporaryRoots[$index]
       try {
         Assert-NoLinks $root.path
-        if ((Get-Item -LiteralPath $root.path).CreationTimeUtc.Ticks.ToString() -ne $root.createdTicks) { throw 'Temporary root was replaced.' }
+        if ((Get-Item -LiteralPath $root.path -Force).CreationTimeUtc.Ticks.ToString() -ne $root.createdTicks) { throw 'Temporary root was replaced.' }
         foreach ($file in $root.files) {
           $path = Join-Path $root.path $file.path
           Assert-NoLinks $path
           $current = Read-FileState $path $file.path
           if ($current.sha256 -ne $file.sha256 -or $current.writtenTicks -ne $file.writtenTicks) { throw "File changed during cleanup: $path" }
-          Remove-Item -LiteralPath $path -Confirm:$false
+          Remove-Item -LiteralPath $path -Force -Confirm:$false
           $result.filesRemoved++
         }
         # Delete only empty directories: a newly created, unregistered file is never swept up.
         foreach ($relative in @($root.directories | Sort-Object Length -Descending)) {
           $path = Join-Path $root.path $relative
           Assert-NoLinks $path
+          $attrs = [IO.File]::GetAttributes($path)
+          if ($attrs -band [IO.FileAttributes]::ReadOnly) {
+            [IO.File]::SetAttributes($path, ($attrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
+          }
           [IO.Directory]::Delete($path, $false)
         }
         Assert-NoLinks $root.path
+        $rootAttrs = [IO.File]::GetAttributes($root.path)
+        if ($rootAttrs -band [IO.FileAttributes]::ReadOnly) {
+          [IO.File]::SetAttributes($root.path, ($rootAttrs -band (-bnot [IO.FileAttributes]::ReadOnly)))
+        }
         [IO.Directory]::Delete($root.path, $false)
         $result.status = 'removed'
       } catch { $result.status = 'failed'; $report.errors += $_.Exception.Message }
@@ -238,7 +245,9 @@ try {
       $result = $report.localBranches[$index]
       try {
         $current = Snapshot-Branch @{ name = $branch.name; commit = $branch.commit }
-        if ($current.exists) { [void](Git-Output @('branch', '-d', '--', $branch.name)) }
+        if ($current.exists) {
+          [void](Git-Output @('update-ref', '-d', "refs/heads/$($branch.name)", $branch.commit))
+        }
         $result.status = if ($current.exists) { 'removed' } else { 'absent' }
       } catch { $result.status = 'failed'; $report.errors += $_.Exception.Message }
     }
