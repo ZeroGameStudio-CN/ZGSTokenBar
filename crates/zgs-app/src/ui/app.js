@@ -2264,11 +2264,13 @@
         button('move', '↓', rank + 1, !(rank > 0)), button('cancel_queued', t('取消', 'Cancel'))].join(' ');
     };
     const godotEl = $('r-godot-section');
-    const godotActive = r.godotAdmission && ((Number(r.godotAdmission.activeCount) || 0) > 0 || (Number(r.godotAdmission.queuedCount) || 0) > 0);
-    const godotQueuedCount = godotActive ? (Number(r.godotAdmission.queuedCount) || 0) : 0;
+    const godotHasWork = Boolean(
+      r.godotAdmission && ((Number(r.godotAdmission.activeCount) || 0) > 0 || (Number(r.godotAdmission.queuedCount) || 0) > 0)
+    );
+    const godotQueuedCount = godotHasWork ? (Number(r.godotAdmission.queuedCount) || 0) : 0;
     if (godotEl) {
       const g = r.godotAdmission;
-      const showGodot = !S.routerHistoryMode && godotActive;
+      const showGodot = !S.routerHistoryMode && Boolean(g);
       if (!showGodot) {
         setHtml(godotEl, '');
       } else {
@@ -2329,15 +2331,19 @@
           `CPU ${cpuCnt}`,
           `${t('排队', 'Wait')} ${qCnt}`,
         ];
-        const legacyChip = legacyCnt > 0
-          ? ` <span class="badge danger">${t('旧副本', 'Legacy')} ${esc(legacyCnt)}</span>` : '';
+        const statusChip = legacyCnt > 0
+          ? ` <span class="badge danger">${t('旧副本', 'Legacy')} ${esc(legacyCnt)}</span>`
+          : (!godotHasWork ? ` <span class="badge">${t('空闲', 'Idle')}</span>` : '');
+        const bodyHtml = godotHasWork
+          ? `<table class="data-table"><thead><tr><th>${t('通道', 'Lane')}</th><th>${t('项目 / 模式', 'Project / Mode')}</th><th>PID</th><th>${t('协议', 'Proto')}</th><th class="num">${t('时长', 'Time')}</th></tr></thead>
+          <tbody>${gRows}</tbody></table>`
+          : uiEmpty(t('当前空闲 · 无运行或排队任务', 'Idle · No active or queued Godot jobs'));
         setHtml(godotEl, `<div class="card">
           <div class="card-head">
-            <span class="card-title">${t('Godot 本地调度器', 'Godot Scheduler')} (${esc(actCnt)} / ${esc(qCnt)})${legacyChip}</span>
+            <span class="card-title">${t('Godot 调度器', 'Godot Scheduler')} (${esc(actCnt)} / ${esc(qCnt)})${statusChip}</span>
             <span class="card-sub">${esc(subChips.join(' · '))}</span>
           </div>
-          <table class="data-table"><thead><tr><th>${t('通道', 'Lane')}</th><th>${t('项目 / 模式', 'Project / Mode')}</th><th>PID</th><th>${t('协议', 'Proto')}</th><th class="num">${t('时长', 'Time')}</th></tr></thead>
-          <tbody>${gRows}</tbody></table>
+          ${bodyHtml}
         </div>`);
       }
     }

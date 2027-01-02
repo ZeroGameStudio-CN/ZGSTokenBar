@@ -2520,7 +2520,18 @@ impl RouterClient {
 
         let (godot_admission, godot_contended) = match godot_outcome {
             GodotReadOutcome::Snapshot(ov) => (Some(ov), false),
-            GodotReadOutcome::Absent => (None, false),
+            GodotReadOutcome::Absent => {
+                let idle = if include_godot {
+                    resolved_godot_admission_scope().map(|scope| GodotAdmissionOverview {
+                        available: false,
+                        scope,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                };
+                (idle, false)
+            }
             GodotReadOutcome::Contended => (None, true),
         };
         let godot_running = godot_admission.as_ref().map_or(0, |g| g.active_count as i64);

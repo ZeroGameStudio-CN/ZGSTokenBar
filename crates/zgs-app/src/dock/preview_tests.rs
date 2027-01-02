@@ -293,6 +293,36 @@ fn router_card_surfaces_godot_scheduler_active_queued_and_legacy() {
     assert_eq!(hovered.detail(), "task");
     assert!(hovered.contains_text("Godot 排队 #199 · 等 2m 00s · [GPU] play · 旧版副本 · PID 4200"));
     assert!(!hovered.contains_text("play · play"));
+
+    // Idle Godot admission still renders a persistent section aligned with Unity idle slots.
+    let idle_r = RouterOverview {
+        available: true,
+        stale: true,
+        observed_at: Some(obs),
+        state: "idle".into(),
+        godot_admission: Some(GodotAdmissionOverview {
+            available: false,
+            scope: "v1".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let idle_zh = PreviewCard::router(&idle_r, "today", &PreviewState::default(), true);
+    assert!(idle_zh.contains_text("Godot 调度 (0/0)"));
+    assert!(idle_zh.contains_text("动态并发池 · GPU / CPU"));
+    assert!(idle_zh.contains_label("空闲"));
+    let idle_en = PreviewCard::router(&idle_r, "today", &PreviewState::default(), false);
+    assert!(idle_en.contains_text("Godot (0/0)"));
+    assert!(idle_en.contains_text("Dynamic pool · GPU / CPU"));
+    assert!(idle_en.contains_label("Idle"));
+    let idle_hover = PreviewCard::router(
+        &idle_r,
+        "today",
+        &PreviewState { pointer: Some((377, 108)), pinned: true, ..Default::default() },
+        true,
+    );
+    assert_eq!(idle_hover.detail(), "task");
+    assert!(idle_hover.contains_text("Godot 调度空闲 · scope v1 · 当前无运行或排队任务"));
 }
 
 #[test]

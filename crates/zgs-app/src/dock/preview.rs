@@ -2332,7 +2332,8 @@ impl PreviewCard {
                 );
             }
         }
-        if let Some(g) = r.godot_admission.as_ref().filter(|g| g.active_count > 0 || g.queued_count > 0) {
+        if let Some(g) = r.godot_admission.as_ref() {
+            let has_godot_work = g.active_count > 0 || g.queued_count > 0;
             let title = if zh {
                 format!("Godot 调度 ({}/{})", g.active_count, g.queued_count)
             } else {
@@ -2348,8 +2349,10 @@ impl PreviewCard {
                 if zh { "GPU 独占" } else { "GPU Excl" }.into()
             } else if g.active_gpu_count > 0 {
                 if zh { "GPU 并发" } else { "GPU Shared" }.into()
-            } else {
+            } else if has_godot_work {
                 "CPU".into()
+            } else {
+                if zh { "空闲" } else { "Idle" }.into()
             };
             row(
                 title,
@@ -2358,6 +2361,21 @@ impl PreviewCard {
                 true,
                 None,
             );
+            if !has_godot_work {
+                let left = if zh {
+                    "动态并发池 · GPU / CPU"
+                } else {
+                    "Dynamic pool · GPU / CPU"
+                }
+                .into();
+                let right = if zh { "空闲" } else { "Idle" }.into();
+                let detail = if zh {
+                    format!("Godot 调度空闲 · scope {} · 当前无运行或排队任务", g.scope)
+                } else {
+                    format!("Godot scheduler idle · scope {} · No active or queued jobs", g.scope)
+                };
+                row(left, right, DIM, false, Some(detail));
+            }
             let lane_tag = |gpu: bool, ex: bool| match (gpu, ex, zh) {
                 (true, true, true) => "GPU独占",
                 (true, true, false) => "GPU-EX",

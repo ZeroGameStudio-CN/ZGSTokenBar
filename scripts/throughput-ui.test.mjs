@@ -745,7 +745,7 @@ test('router panel renders local Godot scheduler active/queued rows, escapes HTM
   document.querySelectorAll = q => q === '[data-rts]' ? [runClock, waitClock] : [];
   patchRouter();
   const html = elements.get('r-godot-section').innerHTML;
-  assert.match(html, /Godot 本地调度器 \(2 \/ 2\)/);
+  assert.match(html, /Godot 调度器 \(2 \/ 2\)/);
   assert.match(html, /旧副本 1/);
   assert.match(html, /GPU 独占/);
   assert.match(html, /9950/);
@@ -762,11 +762,19 @@ test('router panel renders local Godot scheduler active/queued rows, escapes HTM
   assert.equal(waitClock.textContent, '2m 10s');
   assert.equal(elements.get('r-queue-card').innerHTML, '');
 
-  // Zero active/queued hides Godot card cleanly.
-  S.parts.router.router.godotAdmission = {available:true, scope:'v1', activeCount:0, queuedCount:0, active:[], queued:[]};
+  // Zero active/queued keeps a persistent idle Godot card (aligned with Unity idle slots).
+  S.parts.router.router.godotAdmission = {available:false, scope:'v1', activeCount:0, queuedCount:0, active:[], queued:[]};
+  patchRouter();
+  const idleHtml = elements.get('r-godot-section').innerHTML;
+  assert.match(idleHtml, /Godot 调度器 \(0 \/ 0\)/);
+  assert.match(idleHtml, /空闲/);
+  assert.match(idleHtml, /当前空闲/);
+  assert.match(elements.get('r-queue-card').innerHTML, /当前无等待排队任务/);
+
+  // Absent/disabled godotAdmission hides Godot card cleanly.
+  S.parts.router.router.godotAdmission = null;
   patchRouter();
   assert.equal(elements.get('r-godot-section').innerHTML, '');
-  assert.match(elements.get('r-queue-card').innerHTML, /当前无等待排队任务/);
 
   // History mode also hides Godot card.
   S.parts.router.router.godotAdmission = {available:true, scope:'v1', activeCount:1, queuedCount:0, active:[{pid:1, gpu:false, mode:'test'}], queued:[]};
