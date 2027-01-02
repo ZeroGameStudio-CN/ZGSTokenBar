@@ -3294,6 +3294,106 @@ mod tests {
     }
 
     #[test]
+    fn accounts_quota_backfills_agy_previous_reset_from_rate_history_without_mutating_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "zgs-cli-agy-backfill-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let captured = "2026-12-30T10:00:00Z";
+        let prev_7d_at = "2026-12-29T08:55:00Z";
+        let prev_5h_at = "2026-12-30T04:50:00Z";
+
+        let cache_bytes = serde_json::to_vec(&json!({
+            "capturedAt": captured,
+            "cards": [
+                {
+                    "key": "antigravity.bf01",
+                    "provider": "antigravity",
+                    "label": "b***1@gmail.com",
+                    "badge": "Google AI Ultra",
+                    "accent": "#739df5",
+                    "active": true,
+                    "selector": "antigravity.bf01",
+                    "source": "agy-vault",
+                    "capturedAt": captured,
+                    "windows": [
+                        {
+                            "label": "Gemini Models · 7d",
+                            "usedPercent": 8.0,
+                            "resetsAt": "2027-01-05T09:00:00Z",
+                            "durationSeconds": 604800
+                        },
+                        {
+                            "label": "Claude and GPT models · 5h",
+                            "usedPercent": 0.0,
+                            "resetsAt": null,
+                            "durationSeconds": 18000
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let rate_history_bytes = serde_json::to_vec(&json!({
+            "version": 2,
+            "series": {
+                "antigravity.bf01\u{0000}Gemini · 7d": [
+                    {
+                        "capturedAt": prev_7d_at,
+                        "usedPercent": 64.2,
+                        "resetsAt": "2026-12-29T09:00:00Z"
+                    },
+                    {
+                        "capturedAt": "2026-12-29T09:10:00Z",
+                        "usedPercent": 0.0,
+                        "resetsAt": "2027-01-05T09:00:00Z"
+                    }
+                ],
+                "antigravity.bf01\u{0000}Claude/GPT · 5h": [
+                    {
+                        "capturedAt": prev_5h_at,
+                        "usedPercent": 28.5,
+                        "resetsAt": "2026-12-30T05:00:00Z"
+                    },
+                    {
+                        "capturedAt": "2026-12-30T05:10:00Z",
+                        "usedPercent": 0.0,
+                        "resetsAt": null
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let cache_path = dir.join("quota-cache.json");
+        let rate_history_path = dir.join("quota-rate-history.json");
+        fs::write(&cache_path, &cache_bytes).unwrap();
+        fs::write(&rate_history_path, &rate_history_bytes).unwrap();
+
+        let paths = AppPaths::for_data_dir(dir.clone());
+        let (agy_payload, agy_text) = build_accounts_quota_payload(&paths, Some("antigravity"));
+        assert_eq!(agy_payload["provider"], "antigravity");
+        assert_eq!(agy_payload["count"], 1);
+        let windows = agy_payload["cards"][0]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0]["remainingPercent"], 92.0);
+        assert_eq!(windows[0]["previousReset"]["remainingPercent"], 35.8);
+        assert_eq!(windows[0]["previousReset"]["capturedAt"], prev_7d_at);
+        assert_eq!(windows[1]["remainingPercent"], 100.0);
+        assert_eq!(windows[1]["previousReset"]["remainingPercent"], 71.5);
+        assert_eq!(windows[1]["previousReset"]["capturedAt"], prev_5h_at);
+        assert!(agy_text.contains("prev 35.8%"));
+        assert!(agy_text.contains("prev 71.5%"));
+
+        // Strictly read-only: neither file may be rewritten by `accounts quota`.
+        assert_eq!(fs::read(&cache_path).unwrap(), cache_bytes);
+        assert_eq!(fs::read(&rate_history_path).unwrap(), rate_history_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn desktop_or_fallback_handles_missing_error_without_panicking() {
         let opts = CliOpts {
             json: true,

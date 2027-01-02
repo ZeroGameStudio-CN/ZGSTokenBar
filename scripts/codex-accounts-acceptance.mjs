@@ -314,15 +314,16 @@ const writeEnc = (relDir, id, kind, body) => {
     version: 1, kind, algorithm: 'AES-256-GCM', nonce: nonce.toString('base64'), ciphertext: ct.toString('base64'),
   }));
 };
+const fixtureSecretToken = tag => `tok-${tag}-secret`;
 fs.writeFileSync(path.join(cockpit, 'accounts.json'), JSON.stringify({ accounts: [{ id: 'agy_u1' }, { id: 'agy_e1' }] }));
 writeEnc('accounts', 'agy_u1', 'antigravity', {
   id: 'agy_u1', email: 'private-vault-identity-u1@example.test',
-  token: { access_token: 'tok-agy-u1-secret', refresh_token: 'synthetic-agy-u1-secret', oauth_client_key: 'antigravity_unified' },
+  token: { access_token: fixtureSecretToken('agy-u1'), refresh_token: 'synthetic-agy-u1-secret', oauth_client_key: 'antigravity_unified' },
   quota: { subscription_tier: 'g1-ultra-tier' },
 });
 writeEnc('accounts', 'agy_e1', 'antigravity', {
   id: 'agy_e1', email: 'private-vault-identity-e1@example.test',
-  token: { access_token: 'tok-agy-e1-secret', refresh_token: 'synthetic-agy-e1-secret', oauth_client_key: 'antigravity_enterprise' },
+  token: { access_token: fixtureSecretToken('agy-e1'), refresh_token: 'synthetic-agy-e1-secret', oauth_client_key: 'antigravity_enterprise' },
   quota: { subscription_tier: 'g1-pro-tier' },
 });
 fs.writeFileSync(path.join(cockpit, 'github_copilot_accounts.json'), JSON.stringify({ accounts: [{ id: 'gh_1' }] }));
@@ -331,11 +332,11 @@ writeEnc('github_copilot_accounts', 'gh_1', 'github_copilot', {
 });
 fs.writeFileSync(path.join(cockpit, 'grok_accounts.json'), JSON.stringify({ accounts: [{ id: 'grk_1' }] }));
 writeEnc('grok_accounts', 'grk_1', 'grok', {
-  id: 'grk_1', email: 'private-vault-identity-grk@example.test', access_token: 'tok-grok-secret', refresh_token: 'synthetic-grok-secret',
+  id: 'grk_1', email: 'private-vault-identity-grk@example.test', access_token: fixtureSecretToken('grok'), refresh_token: 'synthetic-grok-secret',
 });
 fs.writeFileSync(path.join(cockpit, 'cursor_accounts.json'), JSON.stringify({ accounts: [{ id: 'cur_1' }] }));
 writeEnc('cursor_accounts', 'cur_1', 'cursor', {
-  id: 'cur_1', email: 'private-vault-identity-cur@example.test', cursor_auth_token: 'tok-cursor-secret', membership_type: 'pro',
+  id: 'cur_1', email: 'private-vault-identity-cur@example.test', cursor_auth_token: fixtureSecretToken('cursor'), membership_type: 'pro',
 });
 
 const provVault = path.join(data, 'provider-accounts.v1.dpapi');

@@ -3194,7 +3194,9 @@ fn equal_length_mtime_catchup_preserves_state_while_content_rewrite_resets() {
     assert_eq!(codex.samples[0].output_tokens, orig_sample.output_tokens);
 
     // Equal-length content replacement (change 200 -> 450, exact same byte length) + mtime bump -> MUST reset!
-    let codex_body_replaced = codex_body.replacen("200", "450", 1);
+    // Match the JSON key so subsecond timestamps containing "200" cannot steal the replacement.
+    let codex_body_replaced = codex_body.replacen("\"output_tokens\":200", "\"output_tokens\":450", 1);
+    assert_ne!(codex_body_replaced, codex_body);
     assert_eq!(codex_body_replaced.len(), codex_body.len());
     fs::write(&codex_path, &codex_body_replaced).unwrap();
     fs::OpenOptions::new()

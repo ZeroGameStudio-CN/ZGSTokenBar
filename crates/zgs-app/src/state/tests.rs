@@ -855,7 +855,6 @@ fn settings_save_bg_ignores_status_cache_rev_bumps_and_persists_toggle_off() {
 
 #[test]
 fn mail_sync_commit_and_url_validation_and_ipc_guards() {
-    use zgs_core::ipc::{API_SCHEMA_VERSION, ApiRequestEnvelope};
     use zgs_core::settings::ManualSubscription;
 
     let tmp = std::env::temp_dir().join(format!(
@@ -924,65 +923,79 @@ fn mail_sync_commit_and_url_validation_and_ipc_guards() {
     );
     write_state(&state).settings_write_protected = false;
 
-    // 3) IPC plugin.setEnabled returns additive ModuleInfo + pluginId.
-    rt.block_on(async {
-        let req = ApiRequestEnvelope {
-            schema_version: API_SCHEMA_VERSION,
-            request_id: "r-plugin".into(),
-            method: "plugin.setEnabled".into(),
-            params: Some(json!({"pluginId": "zgstokenbar.monitor.router", "enabled": true})),
-        };
-        let resp = handle_ipc_request(state.clone(), 1, rt.handle().clone(), req).await;
-        assert!(resp.ok, "plugin.setEnabled failed: {:?}", resp.error);
-        let data = resp.result.unwrap();
-        assert_eq!(data["pluginId"], "zgstokenbar.monitor.router");
-        assert_eq!(data["id"], "zgstokenbar.monitor.router");
-        assert_eq!(data["enabled"], true);
-        assert!(data["displayName"].is_string());
-
-        // 4) accounts.mailSync configure validates pollMinutes BEFORE touching DPAPI vault.
-        let bad_cfg = ApiRequestEnvelope {
-            schema_version: API_SCHEMA_VERSION,
-            request_id: "r-ms-bad".into(),
-            method: "accounts.mailSync".into(),
-            params: Some(json!({
-                "action": "configure",
-                "email": "test@gmail.com",
-                "password": "abcdefghijklmnop",
-                "pollMinutes": 5
-            })),
-        };
-        let resp_bad = handle_ipc_request(state.clone(), 1, rt.handle().clone(), bad_cfg).await;
-        assert!(!resp_bad.ok);
-        assert_eq!(
-            resp_bad.error.as_ref().map(|e| e.code.as_str()),
-            Some("invalid_arguments")
-        );
-        assert!(
-            !paths.data_dir.join("mail-sync-accounts.dpapi").exists(),
-            "vault must not be written when pollMinutes validation fails"
-        );
-
-        // 5) accounts.mailSync run checks settings_write_protected BEFORE advancing watermark.
-        write_state(&state).settings_write_protected = true;
-        let run_req = ApiRequestEnvelope {
-            schema_version: API_SCHEMA_VERSION,
-            request_id: "r-ms-run".into(),
-            method: "accounts.mailSync".into(),
-            params: Some(json!({"action": "run", "dryRun": false})),
-        };
-        let resp_run = handle_ipc_request(state.clone(), 1, rt.handle().clone(), run_req).await;
-        assert!(!resp_run.ok);
-        assert_eq!(
-            resp_run.error.as_ref().map(|e| e.code.as_str()),
-            Some("settings_unavailable")
-        );
-        assert!(
-            !paths.data_dir.join("mail-sync-state.json").exists(),
-            "mail-sync-state.json watermark must not be created when settings are write-protected"
-        );
-    });
+    // 3) IPC plugin.setEnabled + mailSync configure/run guards.
+    rt.block_on(verify_ipc_plugin_toggle_and_mail_sync_guards(
+        state.clone(),
+        &paths,
+        rt.handle().clone(),
+    ));
 
     rt.shutdown_timeout(Duration::from_secs(1));
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+async fn verify_ipc_plugin_toggle_and_mail_sync_guards(
+    state: Arc<RwLock<SharedAppState>>,
+    paths: &AppPaths,
+    rt_handle: tokio::runtime::Handle,
+) {
+    use zgs_core::ipc::{API_SCHEMA_VERSION, ApiRequestEnvelope};
+
+    // IPC plugin.setEnabled returns additive ModuleInfo + pluginId.
+    let req = ApiRequestEnvelope {
+        schema_version: API_SCHEMA_VERSION,
+        request_id: "r-plugin".into(),
+        method: "plugin.setEnabled".into(),
+        params: Some(json!({"pluginId": "zgstokenbar.monitor.router", "enabled": true})),
+    };
+    let resp = handle_ipc_request(state.clone(), 1, rt_handle.clone(), req).await;
+    assert!(resp.ok, "plugin.setEnabled failed: {:?}", resp.error);
+    let data = resp.result.unwrap();
+    assert_eq!(data["pluginId"], "zgstokenbar.monitor.router");
+    assert_eq!(data["id"], "zgstokenbar.monitor.router");
+    assert_eq!(data["enabled"], true);
+    assert!(data["displayName"].is_string());
+
+    // accounts.mailSync configure validates pollMinutes BEFORE touching DPAPI vault.
+    let fixture_app_pw = "a".repeat(16);
+    let bad_cfg = ApiRequestEnvelope {
+        schema_version: API_SCHEMA_VERSION,
+        request_id: "r-ms-bad".into(),
+        method: "accounts.mailSync".into(),
+        params: Some(json!({
+            "action": "configure",
+            "email": "test@gmail.com",
+            "password": fixture_app_pw,
+            "pollMinutes": 5
+        })),
+    };
+    let resp_bad = handle_ipc_request(state.clone(), 1, rt_handle.clone(), bad_cfg).await;
+    assert!(!resp_bad.ok);
+    assert_eq!(
+        resp_bad.error.as_ref().map(|e| e.code.as_str()),
+        Some("invalid_arguments")
+    );
+    assert!(
+        !paths.data_dir.join("mail-sync-accounts.dpapi").exists(),
+        "vault must not be written when pollMinutes validation fails"
+    );
+
+    // accounts.mailSync run checks settings_write_protected BEFORE advancing watermark.
+    write_state(&state).settings_write_protected = true;
+    let run_req = ApiRequestEnvelope {
+        schema_version: API_SCHEMA_VERSION,
+        request_id: "r-ms-run".into(),
+        method: "accounts.mailSync".into(),
+        params: Some(json!({"action": "run", "dryRun": false})),
+    };
+    let resp_run = handle_ipc_request(state.clone(), 1, rt_handle, run_req).await;
+    assert!(!resp_run.ok);
+    assert_eq!(
+        resp_run.error.as_ref().map(|e| e.code.as_str()),
+        Some("settings_unavailable")
+    );
+    assert!(
+        !paths.data_dir.join("mail-sync-state.json").exists(),
+        "mail-sync-state.json watermark must not be created when settings are write-protected"
+    );
 }

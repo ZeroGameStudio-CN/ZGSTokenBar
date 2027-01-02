@@ -144,40 +144,64 @@ const accountsHelp = invoke(['accounts', 'help']);
 assert.ok(accountsHelp.result.some(line => line.includes('accounts quota')));
 assert.ok(accountsHelp.result.some(line => line.includes('accounts subscription set')));
 
-// Read-only accounts quota inspection (AGY + Codex previousReset under isolated data root)
-fs.writeFileSync(
-  path.join(data, 'quota-cache.json'),
-  JSON.stringify({
-    capturedAt: '2026-12-30T10:00:00Z',
-    cards: [
-      {
-        key: 'antigravity.54cd034398',
-        provider: 'antigravity',
-        label: 'u***1@gmail.com',
-        badge: 'Google AI Ultra',
-        accent: '#739df5',
-        active: true,
-        selector: 'antigravity.54cd034398',
-        source: 'agy-vault',
-        capturedAt: '2026-12-30T10:00:00Z',
-        windows: [
-          {
-            label: 'Gemini Models · 7d',
-            usedPercent: 10,
-            resetsAt: '2027-01-06T10:00:00Z',
-            durationSeconds: 604800,
-            previousReset: { remainingPercent: 45.5, capturedAt: '2026-12-29T09:00:00Z' },
-          },
-        ],
-      },
+// Read-only accounts quota inspection (AGY + quota-rate-history backfill under isolated data root)
+const quotaCachePath = path.join(data, 'quota-cache.json');
+const rateHistoryPath = path.join(data, 'quota-rate-history.json');
+const quotaCacheRaw = JSON.stringify({
+  capturedAt: '2026-12-30T10:00:00Z',
+  cards: [
+    {
+      key: 'antigravity.54cd034398',
+      provider: 'antigravity',
+      label: 'u***1@gmail.com',
+      badge: 'Google AI Ultra',
+      accent: '#739df5',
+      active: true,
+      selector: 'antigravity.54cd034398',
+      source: 'agy-vault',
+      capturedAt: '2026-12-30T10:00:00Z',
+      windows: [
+        {
+          label: 'Gemini Models · 7d',
+          usedPercent: 10,
+          resetsAt: '2027-01-06T10:00:00Z',
+          durationSeconds: 604800,
+          previousReset: { remainingPercent: 45.5, capturedAt: '2026-12-29T09:00:00Z' },
+        },
+        {
+          label: 'Claude and GPT models · 5h',
+          usedPercent: 0,
+          resetsAt: null,
+          durationSeconds: 18000,
+        },
+      ],
+    },
+  ],
+});
+const rateHistoryRaw = JSON.stringify({
+  version: 2,
+  series: {
+    'antigravity.54cd034398\u0000Claude/GPT · 5h': [
+      { capturedAt: '2026-12-30T04:50:00Z', usedPercent: 32.4, resetsAt: '2026-12-30T05:00:00Z' },
+      { capturedAt: '2026-12-30T05:10:00Z', usedPercent: 0, resetsAt: null },
     ],
-  }),
-);
+  },
+});
+fs.writeFileSync(quotaCachePath, quotaCacheRaw);
+fs.writeFileSync(rateHistoryPath, rateHistoryRaw);
 const agyQuota = invoke(['--profile', 'headless', 'accounts', 'quota', '--provider', 'agy']);
 assert.equal(agyQuota.result.provider, 'antigravity');
 assert.equal(agyQuota.result.count, 1);
 assert.equal(agyQuota.result.cards[0].windows[0].remainingPercent, 90);
 assert.equal(agyQuota.result.cards[0].windows[0].previousReset.remainingPercent, 45.5);
+assert.equal(agyQuota.result.cards[0].windows[1].remainingPercent, 100);
+assert.equal(agyQuota.result.cards[0].windows[1].previousReset.remainingPercent, 67.6);
+assert.equal(
+  Date.parse(agyQuota.result.cards[0].windows[1].previousReset.capturedAt),
+  Date.parse('2026-12-30T04:50:00Z'),
+);
+assert.equal(fs.readFileSync(quotaCachePath, 'utf8'), quotaCacheRaw);
+assert.equal(fs.readFileSync(rateHistoryPath, 'utf8'), rateHistoryRaw);
 const badQuotaProv = invoke(['--profile', 'headless', 'accounts', 'quota', '--provider', 'bogus'], 2);
 assert.equal(badQuotaProv.error.code, 'invalid_arguments');
 

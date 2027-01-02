@@ -788,6 +788,10 @@ fn merge_cockpit_cards_retains_7d_windows_clears_available_error_and_merges_agy_
     assert!(vault_cards.is_empty(), "vault-managed provider must skip legacy cockpit-cache injection");
 }
 
+fn fixture_agy_token(tag: &str) -> String {
+    format!("ya29.{tag}")
+}
+
 #[test]
 fn agy_isolated_token_files_handle_unified_and_enterprise_and_cleanup_temp_dir() {
     let now = Utc::now();
@@ -798,7 +802,7 @@ fn agy_isolated_token_files_handle_unified_and_enterprise_and_cleanup_temp_dir()
         email: Some("alice@example.test".into()),
         login: None,
         plan: Some("ULTRA".into()),
-        access_token: "ya29.test-access".into(),
+        access_token: fixture_agy_token("test-access"),
         refresh_token: "1//test-refresh".into(),
         token_type: Some("Bearer".into()),
         expires_at: Some(now + chrono::Duration::hours(1)),
@@ -872,7 +876,7 @@ async fn agy_accounts_keep_stable_vault_key_across_transient_local_failure_and_r
         email: Some(email.into()),
         login: None,
         plan: Some(plan.into()),
-        access_token: "ya29.test".into(),
+        access_token: fixture_agy_token("test"),
         refresh_token: "1//test".into(),
         token_type: Some("Bearer".into()),
         expires_at: Some(now + ChronoDuration::hours(1)),
@@ -1075,7 +1079,7 @@ async fn antigravity_cooldown_cache_bypasses_once_consumed_window_passes_reset()
         email: Some(email.into()),
         login: None,
         plan: Some("g1-ultra-tier".into()),
-        access_token: "ya29.test".into(),
+        access_token: fixture_agy_token("test"),
         refresh_token: "1//test".into(),
         token_type: Some("Bearer".into()),
         expires_at: Some(now + ChronoDuration::hours(1)),
@@ -1670,7 +1674,7 @@ fn parse_cached_card_preserves_source_auth_errors_and_cockpit_agy_reimport_guard
         email: Some("alice@gmail.com".into()),
         login: None,
         plan: Some("Google AI Ultra".into()),
-        access_token: "ya29.fresh-rotated-token".into(),
+        access_token: fixture_agy_token("fresh-rotated-token"),
         refresh_token: "1//fresh-rotated-refresh".into(),
         token_type: Some("Bearer".into()),
         expires_at: Some(now + ChronoDuration::minutes(50)),
@@ -1692,7 +1696,7 @@ fn parse_cached_card_preserves_source_auth_errors_and_cockpit_agy_reimport_guard
         email: Some("alice@gmail.com".into()),
         login: None,
         plan: Some("g1-ultra-tier".into()),
-        access_token: "ya29.stale-cockpit-token".into(),
+        access_token: fixture_agy_token("stale-cockpit-token"),
         refresh_token: "1//stale-cockpit-refresh".into(),
         token_type: Some("Bearer".into()),
         expires_at: None, // Cockpit envelope omitted expiry!

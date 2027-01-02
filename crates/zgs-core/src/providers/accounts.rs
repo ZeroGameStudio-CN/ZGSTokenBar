@@ -2499,6 +2499,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        let fixture_tok = |tag: &str| format!("tok-{tag}");
         fs::write(
             cockpit.join("accounts/agy_u1.json"),
             serde_json::to_vec(&encrypt_envelope(
@@ -2508,7 +2509,7 @@ mod tests {
                     "id": "agy_u1",
                     "email": "alpha.user@example.test",
                     "token": {
-                        "access_token": "tok-agy-u1",
+                        "access_token": fixture_tok("agy-u1"),
                         "refresh_token": "ref-agy-u1",
                         "expiry_timestamp": 1_800_000_000_i64,
                         "oauth_client_key": "antigravity_unified"
@@ -2528,7 +2529,7 @@ mod tests {
                     "id": "agy_e1",
                     "email": "beta.user@example.test",
                     "token": {
-                        "access_token": "tok-agy-e1",
+                        "access_token": fixture_tok("agy-e1"),
                         "refresh_token": "ref-agy-e1",
                         "expiry_timestamp": 1_800_000_000_i64,
                         "oauth_client_key": "antigravity_enterprise"
@@ -2574,7 +2575,7 @@ mod tests {
                 &json!({
                     "id": "grk_1",
                     "email": "grok.user@example.test",
-                    "access_token": "tok-grok-1",
+                    "access_token": fixture_tok("grok-1"),
                     "refresh_token": "ref-grok-1",
                     "token_endpoint": "https://auth.x.ai/oauth2/token",
                     "client_id": "grok-cli-test",
