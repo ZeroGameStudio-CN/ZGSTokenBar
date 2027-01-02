@@ -398,6 +398,7 @@ impl DockLayout {
 }
 
 /// Reusable offscreen 32bpp premultiplied BGRA surface for zero-churn `UpdateLayeredWindow`.
+#[derive(Default)]
 struct CachedSurface {
     mem_dc: HDC,
     bitmap: HBITMAP,
@@ -462,18 +463,6 @@ impl CachedSurface {
         self.old_obj = HGDIOBJ::default();
         self.width = 0;
         self.height = 0;
-    }
-}
-
-impl Default for CachedSurface {
-    fn default() -> Self {
-        Self {
-            mem_dc: HDC::default(),
-            bitmap: HBITMAP::default(),
-            old_obj: HGDIOBJ::default(),
-            width: 0,
-            height: 0,
-        }
     }
 }
 
@@ -1009,23 +998,23 @@ impl DockRenderer {
                             };
                             solid.SetColor(&track_col);
                             rt.FillRoundedRectangle(&rail, &solid);
-                            if let Some(v) = *val {
-                                if v > 0.0 {
-                                    let fh =
-                                        (bar_h * (v as f32 / 100.0).clamp(0.0, 1.0)).max(bar_w);
-                                    let fill = D2D1_ROUNDED_RECT {
-                                        rect: D2D_RECT_F {
-                                            left: bar_x,
-                                            top: bar_top + bar_h - fh,
-                                            right: bar_x + bar_w,
-                                            bottom: bar_top + bar_h,
-                                        },
-                                        radiusX: bar_w / 2.0,
-                                        radiusY: bar_w / 2.0,
-                                    };
-                                    solid.SetColor(&load_color(v));
-                                    rt.FillRoundedRectangle(&fill, &solid);
-                                }
+                            if let Some(v) = *val
+                                && v > 0.0
+                            {
+                                let fh =
+                                    (bar_h * (v as f32 / 100.0).clamp(0.0, 1.0)).max(bar_w);
+                                let fill = D2D1_ROUNDED_RECT {
+                                    rect: D2D_RECT_F {
+                                        left: bar_x,
+                                        top: bar_top + bar_h - fh,
+                                        right: bar_x + bar_w,
+                                        bottom: bar_top + bar_h,
+                                    },
+                                    radiusX: bar_w / 2.0,
+                                    radiusY: bar_w / 2.0,
+                                };
+                                solid.SetColor(&load_color(v));
+                                rt.FillRoundedRectangle(&fill, &solid);
                             }
                             let wide: Vec<u16> = label.encode_utf16().collect();
                             solid.SetColor(if val.is_some() { &lbl_col } else { &dim_col });
@@ -1381,23 +1370,23 @@ impl DockRenderer {
             }
 
             // Expected-remaining pace tick mark on the outer ring (100% - elapsed share)
-            if let Some(exp) = ring.expected_remaining_percent {
-                if ring.remaining_percent.is_some_and(|r| r > 0.0) {
-                    let frac = (exp / 100.0).clamp(0.0, 1.0) as f32;
-                    let ang = -PI / 2.0 + frac * 2.0 * PI;
-                    let inner_r = outer_rad - 2.3;
-                    let outer_r = outer_rad + 2.1;
-                    let p0 = Vector2 {
-                        X: cx + inner_r * ang.cos(),
-                        Y: r_cy + inner_r * ang.sin(),
-                    };
-                    let p1 = Vector2 {
-                        X: cx + outer_r * ang.cos(),
-                        Y: r_cy + outer_r * ang.sin(),
-                    };
-                    solid.SetColor(&rgba(248, 250, 252, 0.86));
-                    rt.DrawLine(p0, p1, solid, 1.35, &self.stroke_round);
-                }
+            if let Some(exp) = ring.expected_remaining_percent
+                && ring.remaining_percent.is_some_and(|r| r > 0.0)
+            {
+                let frac = (exp / 100.0).clamp(0.0, 1.0) as f32;
+                let ang = -PI / 2.0 + frac * 2.0 * PI;
+                let inner_r = outer_rad - 2.3;
+                let outer_r = outer_rad + 2.1;
+                let p0 = Vector2 {
+                    X: cx + inner_r * ang.cos(),
+                    Y: r_cy + inner_r * ang.sin(),
+                };
+                let p1 = Vector2 {
+                    X: cx + outer_r * ang.cos(),
+                    Y: r_cy + outer_r * ang.sin(),
+                };
+                solid.SetColor(&rgba(248, 250, 252, 0.86));
+                rt.DrawLine(p0, p1, solid, 1.35, &self.stroke_round);
             }
 
             // Official provider icon centered inside ring (sized cleanly for inner ring)
@@ -1604,32 +1593,32 @@ impl DockRenderer {
                 let is_active = i as i32 == active_idx;
                 solid.SetColor(if is_active { &state_col } else { &stroke_col });
                 let w = if is_active { stroke_w + 0.25 } else { stroke_w };
-                if let Ok(geo) = self.d2d.CreatePathGeometry() {
-                    if let Ok(sink) = geo.Open() {
-                        sink.BeginFigure(root, D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddLine(fork);
-                        if i == 1 {
-                            sink.AddLine(target);
-                        } else {
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: Vector2 {
-                                    X: fork.X + s * 0.16,
-                                    Y: fork.Y,
-                                },
-                                point2: Vector2 {
-                                    X: target.X - s * 0.20,
-                                    Y: target.Y,
-                                },
-                                point3: Vector2 {
-                                    X: target.X - s * 0.04,
-                                    Y: target.Y,
-                                },
-                            });
-                        }
-                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                        let _ = sink.Close();
-                        rt.DrawGeometry(&geo, solid, w, &self.stroke_round);
+                if let Ok(geo) = self.d2d.CreatePathGeometry()
+                    && let Ok(sink) = geo.Open()
+                {
+                    sink.BeginFigure(root, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(fork);
+                    if i == 1 {
+                        sink.AddLine(target);
+                    } else {
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 {
+                                X: fork.X + s * 0.16,
+                                Y: fork.Y,
+                            },
+                            point2: Vector2 {
+                                X: target.X - s * 0.20,
+                                Y: target.Y,
+                            },
+                            point3: Vector2 {
+                                X: target.X - s * 0.04,
+                                Y: target.Y,
+                            },
+                        });
                     }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    rt.DrawGeometry(&geo, solid, w, &self.stroke_round);
                 }
             }
 
@@ -2269,6 +2258,7 @@ fn compute_dock_frame_sig(model: &DockRenderModel, pw: u32, ph: u32, dpi: u32) -
     h.finish()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_arc(
     factory: &ID2D1Factory,
     rt: &ID2D1DCRenderTarget,
@@ -2420,7 +2410,7 @@ fn format_dock_rate_text(tok_per_sec: Option<f64>) -> String {
 }
 
 fn format_rate_hero_text(total_tok_s: Option<f64>) -> String {
-    format!("{} tok/s", format_dock_rate_text(total_tok_s.or(Some(0.0))))
+    format!("{} tok/s", format_dock_rate_text(total_tok_s))
 }
 
 #[cfg(test)]
@@ -2659,14 +2649,14 @@ fn palette_gradient(palette: &str) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F)
 
 fn parse_hex_color(hex: &str) -> D2D1_COLOR_F {
     let h = hex.trim_start_matches('#');
-    if h.len() == 6 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
+    if h.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&h[0..2], 16),
             u8::from_str_radix(&h[2..4], 16),
             u8::from_str_radix(&h[4..6], 16),
-        ) {
-            return rgba(r, g, b, 1.0);
-        }
+        )
+    {
+        return rgba(r, g, b, 1.0);
     }
     rgba(122, 162, 247, 1.0)
 }
@@ -2780,8 +2770,10 @@ mod tests {
     #[test]
     fn rate_preview_sig_tracks_leftmost_sparkline_point_estimated_flag_and_zero_peak_label() {
         let tokens = UnifiedTokenSummary::default();
-        let mut rate = LiveOutputRate::default();
-        rate.sparkline_60s = vec![0.0; 60];
+        let rate = LiveOutputRate {
+            sparkline_60s: vec![0.0; 60],
+            ..Default::default()
+        };
 
         // Idle peak label must display 0 tok/s, NEVER the Y-axis floor 10 tok/s!
         assert_eq!(rate_sparkline_peak(&rate), 0.0);

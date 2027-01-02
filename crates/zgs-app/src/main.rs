@@ -33,14 +33,15 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SM_CXDRAG, SM_CYDRAG, SW_HIDE, SW_SHOWNORMAL,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SetCursor, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CANCELMODE, WM_CAPTURECHANGED,
-    WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZEWE, IsWindow, KillTimer, LoadCursorW, MSG,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXDRAG, SM_CYDRAG, SM_SWAPBUTTON,
+    SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SetCursor, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 use zgs_core::ipc::UiBounds;
@@ -66,7 +67,8 @@ use crate::tray::{
     NIN_BALLOONUSERCLICK, TrayIcon, WM_TRAY_CALLBACK, pick_codex_json_files, pick_save_csv_path,
 };
 use crate::webview::{
-    WM_WEBVIEW_MESSAGE, WebPanelHost, disable_dwm_transitions, place_popup_near_anchor,
+    WM_WEBVIEW_MESSAGE, WM_WEBVIEW_RECOVER, WebPanelHost, disable_dwm_transitions,
+    place_popup_near_anchor,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -90,6 +92,7 @@ const TIMER_ANIMATION: usize = 6;
 const TIMER_SESSION_SETTLE: usize = 7;
 const TIMER_FOREGROUND_SYNC: usize = 8;
 const TIMER_PREVIEW_FRAME: usize = 9;
+const TIMER_RECOVER_DOCK: usize = 10;
 
 #[link(name = "wtsapi32")]
 unsafe extern "system" {
@@ -174,6 +177,17 @@ impl InteractionState {
         self.active_drag.is_some()
     }
 
+    fn reset_for_dock_recovery(&mut self) {
+        self.hovered_zone = None;
+        self.pressed_zone = None;
+        self.dismissed_zone = None;
+        self.leave_started = None;
+        self.tracking_mouse = false;
+        self.active_drag = None;
+        self.anim_width = None;
+        self.anim_target = 0;
+    }
+
     fn drag_render_params(&self) -> (Option<DockHitZone>, Option<DockHitZone>, Option<String>, Option<f32>, bool) {
         let (drag_blk, guide_x, drag_win) = match &self.active_drag {
             Some(ActiveDrag::Block {
@@ -219,7 +233,7 @@ struct UiThreadContext {
     taskbar: RefCell<TaskbarHostState>,
     interaction: RefCell<InteractionState>,
     panel: WebPanelHost,
-    tray: RefCell<TrayIcon>,
+    tray: RefCell<Option<TrayIcon>>,
     taskbar_created_msg: u32,
 }
 
@@ -229,7 +243,9 @@ impl UiThreadContext {
     }
 }
 
-fn create_dock_window(hinst: windows::Win32::Foundation::HINSTANCE) -> HWND {
+fn try_create_dock_window(
+    hinst: windows::Win32::Foundation::HINSTANCE,
+) -> windows::core::Result<HWND> {
     unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
@@ -245,7 +261,6 @@ fn create_dock_window(hinst: windows::Win32::Foundation::HINSTANCE) -> HWND {
             Some(hinst),
             None,
         )
-        .expect("create dock window")
     }
 }
 
@@ -507,7 +522,7 @@ fn main() {
         )
         .expect("create broadcast window");
 
-        let dock_hwnd = create_dock_window(hinst.into());
+        let dock_hwnd = try_create_dock_window(hinst.into()).expect("create dock window");
 
         let preview_hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED,
@@ -546,7 +561,8 @@ fn main() {
         let rt_handle = runtime.handle().clone();
         let renderer = DockRenderer::new().expect("Direct2D init");
         let preview_renderer = PreviewRenderer::new().expect("Preview D2D init");
-        let tray = TrayIcon::install(broadcast_hwnd);
+        let isolated_root = read_state(&state).paths.isolated_data_root;
+        let tray = (!isolated_root).then(|| TrayIcon::install(broadcast_hwnd));
         let panel = WebPanelHost::new(panel_hwnd, broadcast_hwnd, &paths_for_panel);
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
 
@@ -569,8 +585,12 @@ fn main() {
         });
         sync_placement(&ctx, false);
 
-        let isolated_root = read_state(&ctx.state).paths.isolated_data_root;
-        UI_CTX.with(|cell| *cell.borrow_mut() = Some(ctx.clone()));
+        if open_settings_on_start {
+            open_panel(&ctx, "settings", true, true, None);
+        }
+        // Move the single owning `Rc` into `UI_CTX` so teardown drops it to strong count 0
+        // BEFORE `DestroyWindow` and `CoUninitialize()`.
+        UI_CTX.with(|cell| *cell.borrow_mut() = Some(ctx));
         isolation::start_activate_listener(
             broadcast_hwnd.0 as isize,
             WM_APP_ACTIVATE,
@@ -593,9 +613,6 @@ fn main() {
             // Warm only the native preview. Management views initialize on explicit demand.
             let _ = SetTimer(Some(broadcast_hwnd), TIMER_PREWARM_PREVIEW, 1500, None);
         }
-        if open_settings_on_start {
-            open_panel(&ctx, "settings", true, true, None);
-        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -610,22 +627,45 @@ fn main() {
             let _ = WTSUnRegisterSessionNotification(broadcast_hwnd.0 as isize);
         }
 
-        // Clean detach from Shell_TrayWnd before exit
-        let ctx = UI_CTX.with(|cell| cell.borrow_mut().take());
-        if let Some(ctx) = ctx {
+        // Strict COM & HWND teardown order:
+        // 1) Detach dock from Shell_TrayWnd and capture HWNDs.
+        // 2) Drop `ctx` completely (Rc strong count -> 0) BEFORE DestroyWindow & CoUninitialize:
+        //    - TrayIcon::drop calls NIM_DELETE while broadcast_hwnd is still valid
+        //    - WebPanelHost::drop closes WebView2 controller while panel_hwnd is valid & COM active
+        //    - PressListener::drop unregisters Raw Input while preview_hwnd is valid
+        //    - DockRenderer / PreviewRenderer release D2D & DWrite COM before CoUninitialize
+        //    - TaskbarHostState::drop stops persistent MTA UIA worker cleanly
+        // 3) Shut down background runtime before destroying HWNDs so no late PostMessage hits a recycled HWND.
+        // 4) Destroy HWNDs, then CoUninitialize().
+        let teardown_hwnds = if let Some(ctx) = UI_CTX.with(|cell| cell.borrow_mut().take()) {
             ctx.explicit_quit.store(true, Ordering::Release);
             let dh = ctx.dock();
-            if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
-                if tb.embedded {
-                    detach_child(dh, &mut tb);
-                }
+            if !dh.0.is_null()
+                && let Ok(mut tb) = ctx.taskbar.try_borrow_mut()
+                && tb.embedded
+            {
+                detach_child(dh, &mut tb);
             }
-            let _ = DestroyWindow(dh);
-            let _ = DestroyWindow(ctx.preview_hwnd);
-            let _ = DestroyWindow(ctx.panel.hwnd);
-            let _ = DestroyWindow(ctx.broadcast_hwnd);
-        }
+            let hwnds = (dh, ctx.preview_hwnd, ctx.panel.hwnd, ctx.broadcast_hwnd);
+            debug_assert_eq!(
+                Rc::strong_count(&ctx),
+                1,
+                "UI_CTX leaked Rc reference before teardown"
+            );
+            drop(ctx);
+            Some(hwnds)
+        } else {
+            None
+        };
         shutdown_background_runtime(&state, runtime);
+        if let Some((dh, preview_h, panel_h, broadcast_h)) = teardown_hwnds {
+            if !dh.0.is_null() {
+                let _ = DestroyWindow(dh);
+            }
+            let _ = DestroyWindow(preview_h);
+            let _ = DestroyWindow(panel_h);
+            let _ = DestroyWindow(broadcast_h);
+        }
         CoUninitialize();
     }
 }
@@ -701,6 +741,9 @@ fn update_width_animation(
 
 fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
     let dock_hwnd = ctx.dock();
+    if dock_hwnd.0.is_null() || !unsafe { IsWindow(Some(dock_hwnd)).as_bool() } {
+        return;
+    }
     let (hovered, pressed, drag_blk, guide_x, drag_win, is_dragging) = ctx
         .interaction
         .try_borrow()
@@ -729,6 +772,7 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
                         w,
                         DOCK_LOGICAL_HEIGHT * dpi / 96,
                     );
+                    s.app_settings_rev += 1;
                 }
                 s.last_topology_key = topo;
             }
@@ -872,6 +916,10 @@ fn sync_placement(ctx: &UiThreadContext, skip_probe: bool) {
 }
 
 fn push_dock_frame(ctx: &UiThreadContext) {
+    let dock_hwnd = ctx.dock();
+    if dock_hwnd.0.is_null() || !unsafe { IsWindow(Some(dock_hwnd)).as_bool() } {
+        return;
+    }
     let (hovered, pressed, drag_blk, guide_x, drag_win) = ctx
         .interaction
         .try_borrow()
@@ -881,7 +929,7 @@ fn push_dock_frame(ctx: &UiThreadContext) {
         .dock_model_with_drag(hovered, pressed, drag_blk, guide_x, drag_win);
     let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
     if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
-        r.paint(ctx.dock(), dpi, &model);
+        r.paint(dock_hwnd, dpi, &model);
     }
 }
 
@@ -1057,10 +1105,10 @@ fn hide_preview(ctx: &UiThreadContext) {
             let _ = KillTimer(Some(ctx.preview_hwnd), TIMER_PREVIEW_FRAME);
             let _ = ShowWindow(ctx.preview_hwnd, SW_HIDE);
         }
-        if !was {
-            if let Ok(mut i) = ctx.interaction.try_borrow_mut() {
-                i.preview_hidden_since = Some(Instant::now());
-            }
+        if !was
+            && let Ok(mut i) = ctx.interaction.try_borrow_mut()
+        {
+            i.preview_hidden_since = Some(Instant::now());
         }
     }
 }
@@ -1302,11 +1350,14 @@ fn spawn_codex_import_picker(ctx: &UiThreadContext) {
     let flag = ctx.import_picker_in_flight.clone();
     let state = ctx.state.clone();
     let main_hwnd_raw = ctx.broadcast_hwnd.0 as isize;
-    let owner_raw = ctx.panel.hwnd.0 as isize;
+    let anchor_rect = ctx
+        .panel
+        .screen_bounds()
+        .map(|b| (b.x, b.y, b.width, b.height));
     let zh = read_state(&state).is_zh();
     std::thread::spawn(move || {
         let _guard = AtomicFlagReset(flag);
-        let files = pick_codex_json_files(HWND(owner_raw as *mut _), zh);
+        let files = pick_codex_json_files(anchor_rect, zh);
         if files.is_empty() {
             return;
         }
@@ -1355,7 +1406,7 @@ fn commit_dock_block_move(ctx: &UiThreadContext, block_id: &str, before_id: Opti
         let ch = s.settings.move_dock_block(block_id, before_id).unwrap_or(false);
         if ch {
             s.ui_revision += 1;
-            s.revs.settings += 1;
+            s.mark_settings_edited();
         }
         ch
     };
@@ -1372,6 +1423,10 @@ fn recover_destroyed_dock(ctx: &UiThreadContext) {
     if ctx.explicit_quit.load(Ordering::Acquire) {
         return;
     }
+    hide_preview(ctx);
+    if let Ok(mut inter) = ctx.interaction.try_borrow_mut() {
+        inter.reset_for_dock_recovery();
+    }
     if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
         tb.embedded = false;
         tb.saved_styles = None;
@@ -1383,9 +1438,21 @@ fn recover_destroyed_dock(ctx: &UiThreadContext) {
     let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
         return;
     };
-    let new_dock = create_dock_window(hinst.into());
-    ctx.dock_hwnd.set(new_dock);
-    sync_placement(ctx, false);
+    match try_create_dock_window(hinst.into()) {
+        Ok(new_dock) => {
+            unsafe {
+                let _ = KillTimer(Some(ctx.broadcast_hwnd), TIMER_RECOVER_DOCK);
+            }
+            ctx.dock_hwnd.set(new_dock);
+            sync_placement(ctx, false);
+        }
+        Err(_) => {
+            ctx.dock_hwnd.set(HWND::default());
+            unsafe {
+                let _ = SetTimer(Some(ctx.broadcast_hwnd), TIMER_RECOVER_DOCK, 500, None);
+            }
+        }
+    }
 }
 
 fn handle_state_updated(ctx: &UiThreadContext) {
@@ -1476,7 +1543,10 @@ fn spawn_router_csv_export(ctx: &UiThreadContext, project_key: String) {
     let state = ctx.state.clone();
     let rt = ctx.rt_handle.clone();
     let main_hwnd_raw = ctx.broadcast_hwnd.0 as isize;
-    let owner_raw = ctx.panel.hwnd.0 as isize;
+    let anchor_rect = ctx
+        .panel
+        .screen_bounds()
+        .map(|b| (b.x, b.y, b.width, b.height));
     let (zh, resolved_key) = {
         let s = read_state(&state);
         let zh = s.is_zh();
@@ -1510,7 +1580,7 @@ fn spawn_router_csv_export(ctx: &UiThreadContext, project_key: String) {
     );
     std::thread::spawn(move || {
         let guard = AtomicFlagReset(flag);
-        let Some(path) = pick_save_csv_path(HWND(owner_raw as *mut _), &default_name, zh) else {
+        let Some(path) = pick_save_csv_path(anchor_rect, &default_name, zh) else {
             return;
         };
         rt.spawn(async move {
@@ -1580,6 +1650,7 @@ fn handle_webview_messages(ctx: &UiThreadContext) {
                     if let Some(initial) = ctx.panel.on_js_ready() {
                         ctx.panel.post_json(initial);
                     }
+                    push_panel_incremental_patch(ctx);
                 }
                 Some("navigate") => {
                     if let Some(view) = v.get("view").and_then(|x| x.as_str()) {
@@ -1645,6 +1716,25 @@ unsafe extern "system" fn broadcast_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_WEBVIEW_RECOVER => {
+            if let Some(ctx) = current_ctx() {
+                let action = ctx.panel.handle_process_failed_recovery();
+                if action.reset
+                    && let Ok(mut inter) = ctx.interaction.try_borrow_mut()
+                {
+                    inter.sent_revs = DomainRevs::default();
+                }
+                if let Some((view, pinned)) = action.reopen {
+                    let focus = if view == "quota" {
+                        read_state(&ctx.state).focus_card_key.clone()
+                    } else {
+                        None
+                    };
+                    open_panel(&ctx, &view, pinned, false, focus);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_ACTIVATE => {
             if let Some(ctx) = current_ctx() {
                 sync_placement(&ctx, false);
@@ -1676,18 +1766,18 @@ unsafe extern "system" fn broadcast_wnd_proc(
                 }
             } else if ev == WM_RBUTTONUP {
                 show_tray_menu(hwnd, None);
-            } else if ev == NIN_BALLOONUSERCLICK {
-                if let Some(ctx) = current_ctx() {
-                    let upd_url = ctx
-                        .state
-                        .read()
-                        .ok()
-                        .and_then(|s| s.available_update.as_ref().map(|u| u.page_url.clone()));
-                    if let Some(url) = upd_url {
-                        open_trusted_release_url(&url);
-                    } else {
-                        open_panel(&ctx, "quota", true, true, None);
-                    }
+            } else if ev == NIN_BALLOONUSERCLICK
+                && let Some(ctx) = current_ctx()
+            {
+                let upd_url = ctx
+                    .state
+                    .read()
+                    .ok()
+                    .and_then(|s| s.available_update.as_ref().map(|u| u.page_url.clone()));
+                if let Some(url) = upd_url {
+                    open_trusted_release_url(&url);
+                } else {
+                    open_panel(&ctx, "quota", true, true, None);
                 }
             }
             LRESULT(0)
@@ -1712,10 +1802,21 @@ unsafe extern "system" fn broadcast_wnd_proc(
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_PREWARM_PREVIEW);
             }
-            if let Some(ctx) = current_ctx() {
-                if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
-                    pr.warm(ctx.preview_hwnd);
-                }
+            if let Some(ctx) = current_ctx()
+                && let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut()
+            {
+                pr.warm(ctx.preview_hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TIMER_RECOVER_DOCK => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_RECOVER_DOCK);
+            }
+            if let Some(ctx) = current_ctx()
+                && (ctx.dock().0.is_null() || !unsafe { IsWindow(Some(ctx.dock())).as_bool() })
+            {
+                recover_destroyed_dock(&ctx);
             }
             LRESULT(0)
         }
@@ -1753,12 +1854,15 @@ unsafe extern "system" fn broadcast_wnd_proc(
                     let s = read_state(&ctx.state);
                     (s.paths.isolated_data_root, s.preview.target.is_none())
                 };
-                if !isolated_root {
-                    if let Ok(mut tray) = ctx.tray.try_borrow_mut() {
-                        if !tray.is_added() {
-                            tray.ensure_installed();
-                        }
-                    }
+                if !isolated_root
+                    && let Ok(mut tray_opt) = ctx.tray.try_borrow_mut()
+                    && let Some(tray) = tray_opt.as_mut()
+                    && !tray.is_added()
+                {
+                    tray.ensure_installed();
+                }
+                if ctx.dock().0.is_null() || !unsafe { IsWindow(Some(ctx.dock())).as_bool() } {
+                    recover_destroyed_dock(&ctx);
                 }
                 // Watchdog safety net: never allow a stranded visible preview window when no target is active.
                 if is_window_actually_visible(ctx.preview_hwnd)
@@ -1783,10 +1887,10 @@ unsafe extern "system" fn broadcast_wnd_proc(
                 if !dragging {
                     sync_placement(&ctx, false);
                 }
-                if release_preview_buf {
-                    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
-                        pr.release_surface();
-                    }
+                if release_preview_buf
+                    && let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut()
+                {
+                    pr.release_surface();
                 }
                 ctx.panel.maybe_suspend_or_reclaim_idle();
             }
@@ -1831,15 +1935,15 @@ unsafe extern "system" fn broadcast_wnd_proc(
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
-            if wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND {
-                if let Some(ctx) = current_ctx() {
-                    read_state(&ctx.state)
-                        .coords
-                        .reset_sys_baselines
-                        .store(true, Ordering::Release);
-                    unsafe {
-                        let _ = SetTimer(Some(hwnd), TIMER_RESUME_REFRESH, 10_000, None);
-                    }
+            if (wparam.0 == PBT_APMRESUMEAUTOMATIC || wparam.0 == PBT_APMRESUMESUSPEND)
+                && let Some(ctx) = current_ctx()
+            {
+                read_state(&ctx.state)
+                    .coords
+                    .reset_sys_baselines
+                    .store(true, Ordering::Release);
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_RESUME_REFRESH, 10_000, None);
                 }
             }
             LRESULT(1)
@@ -1891,6 +1995,7 @@ unsafe extern "system" fn broadcast_wnd_proc(
         WM_SETTINGCHANGE => {
             // Filter WM_SETTINGCHANGE so unrelated system broadcasts (Environment, Policy, intl, etc.)
             // never thrash D2D resources or dismiss the user's preview/panel.
+            let is_dpi_override = wparam.0 == 0x009F; // SPI_SETLOGICALDPIOVERRIDE
             let relevant_spi = matches!(wparam.0, 0x002A | 0x002F | 0x009F); // NONCLIENTMETRICS | WORKAREA | LOGICALDPIOVERRIDE
             let area = if lparam.0 != 0 {
                 unsafe {
@@ -1913,40 +2018,59 @@ unsafe extern "system" fn broadcast_wnd_proc(
                         || s.eq_ignore_ascii_case("WindowMetrics")
                         || s.eq_ignore_ascii_case("UserPreferencesMask")
                 });
-            if relevant_spi || relevant_area {
-                if let Some(ctx) = current_ctx() {
-                    if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
-                        tb.invalidate_cache();
+            if (relevant_spi || relevant_area)
+                && let Some(ctx) = current_ctx()
+            {
+                if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
+                    tb.invalidate_cache();
+                }
+                if is_theme
+                    && let Ok(mut r) = ctx.renderer.try_borrow_mut()
+                {
+                    r.invalidate_cache();
+                }
+                sync_placement(&ctx, false);
+                if is_dpi_override {
+                    let preview_vis = ctx
+                        .interaction
+                        .try_borrow()
+                        .is_ok_and(|i| i.preview_visible);
+                    if let Ok(mut pr) = ctx.preview_renderer.try_borrow_mut() {
+                        pr.reset_render_target();
                     }
-                    if is_theme {
-                        if let Ok(mut r) = ctx.renderer.try_borrow_mut() {
-                            r.invalidate_cache();
-                        }
+                    if preview_vis {
+                        refresh_preview(&ctx);
                     }
-                    sync_placement(&ctx, false);
-                    let anchor = get_window_screen_bounds(ctx.dock());
-                    let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
-                    ctx.panel.reposition(anchor, dpi);
-                    unsafe {
-                        let _ = SetTimer(Some(hwnd), TIMER_SESSION_SETTLE, 700, None);
-                    }
+                }
+                let anchor = get_window_screen_bounds(ctx.dock());
+                let dpi = ctx.taskbar.try_borrow().map(|t| t.dpi).unwrap_or(96);
+                ctx.panel.reposition(anchor, dpi);
+                unsafe {
+                    let _ = SetTimer(Some(hwnd), TIMER_SESSION_SETTLE, 700, None);
                 }
             }
             LRESULT(0)
         }
         _ => {
-            if let Some(ctx) = current_ctx() {
-                if msg != 0 && msg == ctx.taskbar_created_msg {
-                    if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
-                        tb.embedded = false;
-                        tb.invalidate_cache();
-                    }
-                    if let Ok(mut tray) = ctx.tray.try_borrow_mut() {
-                        tray.ensure_installed();
-                    }
-                    sync_placement(&ctx, false);
-                    return LRESULT(0);
+            if let Some(ctx) = current_ctx()
+                && msg != 0
+                && msg == ctx.taskbar_created_msg
+            {
+                if let Ok(mut tb) = ctx.taskbar.try_borrow_mut() {
+                    tb.embedded = false;
+                    tb.invalidate_cache();
                 }
+                if let Ok(mut tray_opt) = ctx.tray.try_borrow_mut()
+                    && let Some(tray) = tray_opt.as_mut()
+                {
+                    tray.reinstall();
+                }
+                if ctx.dock().0.is_null() || !unsafe { IsWindow(Some(ctx.dock())).as_bool() } {
+                    recover_destroyed_dock(&ctx);
+                } else {
+                    sync_placement(&ctx, false);
+                }
+                return LRESULT(0);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -2017,6 +2141,25 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_WEBVIEW_MESSAGE => {
             if let Some(ctx) = current_ctx() {
                 handle_webview_messages(&ctx);
+            }
+            LRESULT(0)
+        }
+        WM_WEBVIEW_RECOVER => {
+            if let Some(ctx) = current_ctx() {
+                let action = ctx.panel.handle_process_failed_recovery();
+                if action.reset
+                    && let Ok(mut inter) = ctx.interaction.try_borrow_mut()
+                {
+                    inter.sent_revs = DomainRevs::default();
+                }
+                if let Some((view, pinned)) = action.reopen {
+                    let focus = if view == "quota" {
+                        read_state(&ctx.state).focus_card_key.clone()
+                    } else {
+                        None
+                    };
+                    open_panel(&ctx, &view, pinned, false, focus);
+                }
             }
             LRESULT(0)
         }
@@ -2170,7 +2313,7 @@ unsafe extern "system" fn dock_wnd_proc(
                                     s.settings.window_x = Some(new_x);
                                     s.settings.window_y = Some(new_y);
                                 }
-                                s.revs.settings += 1;
+                                s.mark_settings_edited();
                             }
                             // Skip synchronous 120ms Explorer probe during active drag!
                             sync_placement(&ctx, true);
@@ -2227,13 +2370,14 @@ unsafe extern "system" fn dock_wnd_proc(
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_HOVER_DWELL);
                     }
-                    if let Some(z) = opt_zone.filter(|&z| is_preview_zone(z) && Some(z) != dismissed) {
-                        if !ctx.panel.is_pinned() && !read_state(&ctx.state).preview.pinned {
-                            if preview_vis || ctx.panel.is_visible() {
-                                select_preview(&ctx, z, false);
-                            } else {
-                                unsafe { let _ = SetTimer(Some(hwnd), TIMER_HOVER_DWELL, HOVER_DWELL_MS, None); }
-                            }
+                    if let Some(z) = opt_zone.filter(|&z| is_preview_zone(z) && Some(z) != dismissed)
+                        && !ctx.panel.is_pinned()
+                        && !read_state(&ctx.state).preview.pinned
+                    {
+                        if preview_vis || ctx.panel.is_visible() {
+                            select_preview(&ctx, z, false);
+                        } else {
+                            unsafe { let _ = SetTimer(Some(hwnd), TIMER_HOVER_DWELL, HOVER_DWELL_MS, None); }
                         }
                     }
                 }
@@ -2397,7 +2541,7 @@ unsafe extern "system" fn dock_wnd_proc(
                             let mut s = write_state(&ctx.state);
                             s.settings.mini_provider_area_collapsed =
                                 !s.settings.mini_provider_area_collapsed;
-                            s.revs.settings += 1;
+                            s.mark_settings_edited();
                         }
                         save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
                         sync_placement(&ctx, true);
@@ -2408,7 +2552,7 @@ unsafe extern "system" fn dock_wnd_proc(
                             let mut s = write_state(&ctx.state);
                             s.settings.glass_dock_expanded = !s.settings.glass_dock_expanded;
                             s.ring_offset = 0;
-                            s.revs.settings += 1;
+                            s.mark_settings_edited();
                         }
                         save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
                         sync_placement(&ctx, true);
@@ -2419,29 +2563,35 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            if wparam.0 as u16 == VK_ESCAPE.0 {
-                if let Some(ctx) = current_ctx() {
-                    if ctx
-                        .interaction
-                        .try_borrow()
-                        .is_ok_and(|i| i.active_drag.is_some())
-                    {
-                        unsafe {
-                            let _ = ReleaseCapture();
-                        }
-                        reset_drag_state(&ctx);
-                        return LRESULT(0);
+            if wparam.0 as u16 == VK_ESCAPE.0
+                && let Some(ctx) = current_ctx()
+            {
+                if ctx
+                    .interaction
+                    .try_borrow()
+                    .is_ok_and(|i| i.active_drag.is_some())
+                {
+                    unsafe {
+                        let _ = ReleaseCapture();
                     }
-                    hide_preview(&ctx);
+                    reset_drag_state(&ctx);
+                    return LRESULT(0);
                 }
+                hide_preview(&ctx);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CAPTURECHANGED => {
             if let Some(ctx) = current_ctx() {
                 // During taskbar detach/reparent while dragging, Windows briefly drops capture even
-                // though the left mouse button is still held — re-acquire capture instead of aborting!
-                let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                // though the primary mouse button is still held — re-acquire capture instead of aborting!
+                // Honor left-handed mouse button swap (`SM_SWAPBUTTON`).
+                let primary_vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 } {
+                    VK_RBUTTON
+                } else {
+                    VK_LBUTTON
+                };
+                let lbtn_down = unsafe { (GetAsyncKeyState(primary_vk.0 as i32) as u16 & 0x8000) != 0 };
                 let dragging_win = ctx
                     .interaction
                     .try_borrow()
@@ -2508,20 +2658,20 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            if let Some(ctx) = current_ctx() {
-                if !ctx.explicit_quit.load(Ordering::Acquire) {
-                    // Explorer restarted while dock_hwnd was embedded as WS_CHILD:
-                    // NEVER quit the app — schedule recreating top-level dock_hwnd via broadcast_hwnd!
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            Some(ctx.broadcast_hwnd),
-                            WM_APP_RECOVER_DOCK,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                    return LRESULT(0);
+            if let Some(ctx) = current_ctx()
+                && !ctx.explicit_quit.load(Ordering::Acquire)
+            {
+                // Explorer restarted while dock_hwnd was embedded as WS_CHILD:
+                // NEVER quit the app — schedule recreating top-level dock_hwnd via broadcast_hwnd!
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(ctx.broadcast_hwnd),
+                        WM_APP_RECOVER_DOCK,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
+                return LRESULT(0);
             }
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -2560,22 +2710,22 @@ unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM,
             LRESULT(0)
         }
         WM_INPUT => {
-            if let Some(input) = dismiss::preview_input(lparam) {
-                if let Some(ctx) = current_ctx() {
-                    match input {
-                        dismiss::PreviewInput::Press(point) => dismiss_on_press(&ctx, point),
-                        dismiss::PreviewInput::Wheel(point, delta) => preview_wheel(&ctx, point, delta),
-                    }
+            if let Some(input) = dismiss::preview_input(lparam)
+                && let Some(ctx) = current_ctx()
+            {
+                match input {
+                    dismiss::PreviewInput::Press(point) => dismiss_on_press(&ctx, point),
+                    dismiss::PreviewInput::Wheel(point, delta) => preview_wheel(&ctx, point, delta),
                 }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_TIMER if wparam.0 == TIMER_PREVIEW_FRAME => {
             unsafe { let _ = KillTimer(Some(hwnd), TIMER_PREVIEW_FRAME); }
-            if let Some(ctx) = current_ctx() {
-                if ctx.interaction.try_borrow().is_ok_and(|i| i.preview_pending) {
-                    paint_pointer_frame(&ctx, true);
-                }
+            if let Some(ctx) = current_ctx()
+                && ctx.interaction.try_borrow().is_ok_and(|i| i.preview_pending)
+            {
+                paint_pointer_frame(&ctx, true);
             }
             LRESULT(0)
         }
@@ -2734,7 +2884,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
             {
                 let mut s = write_state(&ctx.state);
                 s.settings.dock_ring_window_mode = mode.into();
-                s.revs.settings += 1;
+                s.mark_settings_edited();
             }
             save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
             sync_placement(&ctx, true);
@@ -2744,7 +2894,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
             {
                 let mut s = write_state(&ctx.state);
                 s.settings.dock_ring_provider_window_modes.clear();
-                s.revs.settings += 1;
+                s.mark_settings_edited();
             }
             save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
             sync_placement(&ctx, true);
@@ -2773,7 +2923,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
                 let mut s = write_state(&ctx.state);
                 s.settings.glass_dock_expanded = !s.settings.glass_dock_expanded;
                 s.ring_offset = 0;
-                s.revs.settings += 1;
+                s.mark_settings_edited();
             }
             save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
             sync_placement(&ctx, true);
@@ -2783,7 +2933,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
             {
                 let mut s = write_state(&ctx.state);
                 s.settings.mini_provider_area_collapsed = !s.settings.mini_provider_area_collapsed;
-                s.revs.settings += 1;
+                s.mark_settings_edited();
             }
             save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
             sync_placement(&ctx, true);
@@ -2792,7 +2942,7 @@ fn show_tray_menu(hwnd: HWND, client_pt: Option<(f32, f32)>) {
             {
                 let mut s = write_state(&ctx.state);
                 s.settings.taskbar_docked = !s.settings.taskbar_docked;
-                s.revs.settings += 1;
+                s.mark_settings_edited();
             }
             save_settings_bg(&ctx.state, &ctx.rt_handle, ctx.broadcast_hwnd.0 as isize);
             sync_placement(&ctx, false);
@@ -2850,15 +3000,13 @@ unsafe extern "system" fn panel_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_ACTIVATE => {
-            if (wparam.0 & 0xFFFF) == 0 {
-                if let Some(ctx) = current_ctx() {
-                    if ctx.panel.is_visible()
-                        && !ctx.panel.is_pinned()
-                        && !cursor_in_active_corridor(&ctx)
-                    {
-                        hide_panel(&ctx);
-                    }
-                }
+            if (wparam.0 & 0xFFFF) == 0
+                && let Some(ctx) = current_ctx()
+                && ctx.panel.is_visible()
+                && !ctx.panel.is_pinned()
+                && !cursor_in_active_corridor(&ctx)
+            {
+                hide_panel(&ctx);
             }
             LRESULT(0)
         }

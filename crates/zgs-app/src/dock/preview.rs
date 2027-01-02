@@ -52,6 +52,7 @@ pub(super) struct TextCache {
 }
 
 impl TextCache {
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw(
         &mut self,
         renderer: &PreviewRenderer,
@@ -338,6 +339,7 @@ impl PreviewCard {
     fn text(&mut self, font: Font, color: u32, x: i32, y: i32, width: i32, text: impl Into<String>) {
         self.0.push(Item::Text(font, color, x, y, width, text.into()));
     }
+    #[allow(clippy::too_many_arguments)]
     fn tile(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, alpha: u8) {
         if w > 0 && h > 0 {
             self.0.push(Item::Tile(x, y, w, h, r, color, alpha));
@@ -356,6 +358,7 @@ impl PreviewCard {
             self.tile(x, y, len, h, (h / 2).min(len / 2), color, 238);
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn shell(
         ui: &PreviewState,
         zh: bool,
@@ -914,11 +917,11 @@ impl PreviewCard {
                     c.text(Small, TEXT, 453, y, 85, provider_display_name(id));
                     c.text(Detail, WHITE, 538, y, 78, fmt_tokens_short(*n));
                 }
-                if providers.len() == 1 {
-                    if let Some(pct) = avg_ratio {
-                        c.text(Small, DIM, 444, 366, 94, if zh { "较 12 周日均" } else { "vs 12w avg" });
-                        c.text(Detail, DIM, 538, 366, 78, format!("{pct:.0}%"));
-                    }
+                if providers.len() == 1
+                    && let Some(pct) = avg_ratio
+                {
+                    c.text(Small, DIM, 444, 366, 94, if zh { "较 12 周日均" } else { "vs 12w avg" });
+                    c.text(Detail, DIM, 538, 366, 78, format!("{pct:.0}%"));
                 }
             } else {
                 let overflow = providers.len() > 4;
@@ -1207,17 +1210,17 @@ impl PreviewCard {
         c
     }
 
+    #[cfg(test)]
     pub(crate) fn quota(
         card: &QuotaCard,
         primary: Option<&QuotaWindow>,
         in_use: bool,
         tokens: &UnifiedTokenSummary,
         advice: Option<&CodexAccountAdvice>,
-        usage: Option<&std::collections::BTreeMap<String, crate::state::WindowSample>>,
         ui: &PreviewState,
         zh: bool,
     ) -> Self {
-        Self::quota_with_forecast(card, primary, in_use, tokens, advice, usage, None, ui, zh)
+        Self::quota_with_forecast(card, primary, in_use, tokens, advice, None, ui, zh)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1227,7 +1230,6 @@ impl PreviewCard {
         in_use: bool,
         tokens: &UnifiedTokenSummary,
         advice: Option<&CodexAccountAdvice>,
-        usage: Option<&std::collections::BTreeMap<String, crate::state::WindowSample>>,
         forecast: Option<&zgs_core::reset_forecast::ProviderResetForecast>,
         ui: &PreviewState,
         zh: bool,
@@ -1289,9 +1291,14 @@ impl PreviewCard {
 
         // Preserve the user's primary ring choice but expose every reported group.
         let count = card.windows.len();
+        let has_avg_data = card
+            .windows
+            .iter()
+            .any(|w| w.token_estimate.as_ref().is_some_and(|e| resolve_calibrated_averages(e).is_some()));
+        let multi_avg_band = count == 2 && has_avg_data;
         let offset = c.list(ui, count, 4, 99, 268);
         let rows = count.clamp(2, 4) as i32;
-        let pitch = 268 / rows;
+        let pitch = if multi_avg_band { 98 } else { 268 / rows };
         let selected = card
             .windows
             .iter()
@@ -1301,6 +1308,14 @@ impl PreviewCard {
             .find(|(i, _)| ui.hit(309, 99 + *i as i32 * pitch, 315, pitch))
             .map(|(_, w)| w);
         let shown = selected.or(primary).or_else(|| card.windows.first());
+        let avg_est = shown
+            .and_then(|w| w.token_estimate.as_ref())
+            .filter(|e| resolve_calibrated_averages(e).is_some())
+            .or_else(|| {
+                card.windows
+                    .iter()
+                    .find_map(|w| w.token_estimate.as_ref().filter(|e| resolve_calibrated_averages(e).is_some()))
+            });
         let remaining = shown.and_then(QuotaWindow::remaining_percent);
         let color = if expired || blocked { ROSE } else { quota_ink(remaining, tint) };
         let (header_title, header_sub) = match card.account_hint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1612,37 +1627,40 @@ impl PreviewCard {
                 TEXT,
             ));
         }
-        if fields.len() < 3 && card.windows.len() > 1 && card.provider != "codex" {
-            if let Some((name, amount)) = card
+        if fields.len() < 3
+            && card.windows.len() > 1
+            && card.provider != "codex"
+            && let Some((name, amount)) = card
                 .windows
                 .iter()
                 .filter_map(|w| w.remaining_percent().map(|n| (&w.label, n)))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
-            {
-                fields.push((
-                    if zh { "最低余量" } else { "Lowest left" },
-                    format!("{}  {}", short_window_name(name), quota_percent(amount)),
-                    quota_ink(Some(amount), tint),
-                ));
-            }
+        {
+            fields.push((
+                if zh { "最低余量" } else { "Lowest left" },
+                format!("{}  {}", short_window_name(name), quota_percent(amount)),
+                quota_ink(Some(amount), tint),
+            ));
         }
-        if fields.len() < 4 {
-            if let Some(pace) = shown.and_then(|w| active_pace(w, &card.windows, now)) {
-                let (summary, pace_col) = compact_pace_summary(pace, zh);
-                fields.push((if zh { "消耗预计" } else { "Pace" }, summary, pace_col));
-            }
+        if fields.len() < 4
+            && let Some(pace) = shown.and_then(|w| active_pace(w, &card.windows, now))
+        {
+            let (summary, pace_col) = compact_pace_summary(pace, zh);
+            fields.push((if zh { "消耗预计" } else { "Pace" }, summary, pace_col));
         }
-        if fields.len() < 2 {
-            if let Some(prev) = shown.and_then(|w| w.previous_reset.as_ref()) {
-                fields.push((
-                    if zh { "上轮剩余" } else { "Prev. left" },
-                    quota_percent(prev.remaining_percent),
-                    WHITE,
-                ));
-            }
-            if let Some(w) = shown.filter(|w| w.resets_at.is_some()) {
-                fields.push((if zh { "重置时间" } else { "Reset at" }, reset_local(w.resets_at), WHITE));
-            }
+        if (fields.len() < 2 || (rows > 2 && fields.len() < 4))
+            && let Some(prev) = shown.and_then(|w| w.previous_reset.as_ref())
+        {
+            fields.push((
+                if zh { "上轮剩余" } else { "Prev. left" },
+                quota_percent(prev.remaining_percent),
+                WHITE,
+            ));
+        }
+        if fields.len() < 2
+            && let Some(w) = shown.filter(|w| w.resets_at.is_some())
+        {
+            fields.push((if zh { "重置时间" } else { "Reset at" }, reset_local(w.resets_at), WHITE));
         }
         for (i, (label, value, col)) in fields.iter().take(4).enumerate() {
             let y = 299 + i as i32 * 23;
@@ -1728,6 +1746,13 @@ impl PreviewCard {
                     } else {
                         format!("{label}   {value}")
                     }
+                } else if matches!(*label, "上轮剩余" | "Prev. left") {
+                    if let Some((w, pr)) = shown.and_then(|w| w.previous_reset.as_ref().map(|p| (w, p))) {
+                        let captured = pr.captured_at.with_timezone(&Local).format("%m/%d %H:%M");
+                        format!("{}  ·  {label} {value} ({captured})", w.label)
+                    } else {
+                        format!("{label}   {value}")
+                    }
                 } else {
                     format!("{label}   {value}")
                 };
@@ -1765,29 +1790,33 @@ impl PreviewCard {
                 card.error.as_deref().unwrap_or(if zh { "暂无配额读数" } else { "No quota reading" }),
             );
         }
-        let usd_per_token = tokens.provider_usd_per_token(&card.provider);
         for (i, w) in card.windows.iter().skip(offset).take(c.2.capacity).enumerate() {
             let compact = rows >= 4;
-            let y = (if compact { 111 } else { 113 }) + i as i32 * pitch;
+            let y = (if multi_avg_band {
+                108
+            } else if compact {
+                111
+            } else {
+                113
+            }) + i as i32 * pitch;
             let rem = w.remaining_percent();
             let chosen = selected.is_some_and(|s| std::ptr::eq(s, w));
             let main = primary.is_some_and(|s| std::ptr::eq(s, w));
             let col = quota_ink(rem, tint);
-            let resolved = resolve_window_estimate(
-                &card.provider,
-                w,
-                usage.and_then(|m| m.get(&w.label)),
-                usd_per_token,
-                zh,
-            );
+            let resolved = resolve_window_estimate(w, zh);
             if chosen {
-                c.highlight(310, y - 12, 312, pitch - 3, col);
+                if multi_avg_band {
+                    c.highlight(310, y - 10, 312, pitch - 2, col);
+                } else {
+                    c.highlight(310, y - 12, 312, pitch - 3, col);
+                }
                 let prior = w
                     .previous_reset
                     .as_ref()
                     .map(|pr| {
+                        let captured = pr.captured_at.with_timezone(&Local).format("%m/%d %H:%M");
                         format!(
-                            "  ·  {} {}",
+                            "  ·  {} {} ({captured})",
                             if zh { "上轮余" } else { "Prev" },
                             quota_percent(pr.remaining_percent)
                         )
@@ -1826,8 +1855,28 @@ impl PreviewCard {
                 84,
                 if w.unlimited { "∞".into() } else { rem.map(quota_percent).unwrap_or_else(|| "—".into()) },
             );
-            c.bar(320, if compact { y + 12 } else { y + 14 }, 295, if compact { 5 } else { 6 }, rem, col);
-            let reset_y = if compact { y + 26 } else { y + 33 };
+            let bar_y = if multi_avg_band {
+                y + 11
+            } else if compact {
+                y + 12
+            } else {
+                y + 14
+            };
+            c.bar(
+                320,
+                bar_y,
+                295,
+                if compact || multi_avg_band { 5 } else { 6 },
+                rem,
+                col,
+            );
+            let reset_y = if multi_avg_band {
+                y + 23
+            } else if compact {
+                y + 26
+            } else {
+                y + 33
+            };
             let idle_unstarted =
                 w.resets_at.is_none() && !w.unlimited && w.used_percent.is_some_and(|u| u < 0.5);
             if w.resets_at.is_some() {
@@ -1866,7 +1915,30 @@ impl PreviewCard {
                 _ => DIM,
             };
             let warning = pace.is_some_and(|p| p.status != "safe");
-            c.text(Small, pace_ink, 320, if compact { y + 42 } else { y + 51 }, 295, msg);
+            let pace_y = if multi_avg_band {
+                y + 36
+            } else if compact {
+                y + 42
+            } else {
+                y + 51
+            };
+            if rows > 2
+                && let Some(pr) = w.previous_reset.as_ref()
+            {
+                let prev_txt = format!(
+                    "{} {}",
+                    if zh { "上轮余" } else { "Prev" },
+                    quota_percent(pr.remaining_percent)
+                );
+                let pill_w = (estimate_small_text_width(&prev_txt) + 14).clamp(64, 114);
+                let pill_x = 615 - pill_w;
+                let pace_w = (pill_x - 320 - 6).max(80);
+                c.text(Small, pace_ink, 320, pace_y, pace_w, msg);
+                c.tile(pill_x, pace_y - 8, pill_w, 16, 5, WHITE, 14);
+                c.text(Detail, TEXT, pill_x + 4, pace_y, pill_w - 8, prev_txt);
+            } else {
+                c.text(Small, pace_ink, 320, pace_y, 295, msg);
+            }
             if rows == 2 {
                 let prev = w
                     .previous_reset
@@ -1877,12 +1949,17 @@ impl PreviewCard {
                     .and_then(|p| p.projected_remaining_percent)
                     .map(quota_percent)
                     .unwrap_or_else(|| "—".into());
-                c.tile(320, y + 66, 295, 24, 6, WHITE, 10);
+                let (tile_h, prev_top, prev_mid, est_top, est_mid) = if multi_avg_band {
+                    (18, y + 46, y + 55, y + 67, y + 76)
+                } else {
+                    (24, y + 66, y + 78, y + 94, y + 106)
+                };
+                c.tile(320, prev_top, 295, tile_h, 6, WHITE, 10);
                 c.text(
                     Small,
                     TEXT,
                     329,
-                    y + 78,
+                    prev_mid,
                     135,
                     format!("{}  {prev}", if zh { "上轮余" } else { "Prev" }),
                 );
@@ -1890,7 +1967,7 @@ impl PreviewCard {
                     Detail,
                     if warning { pace_ink } else { TEXT },
                     462,
-                    y + 78,
+                    prev_mid,
                     144,
                     format!("{}  {forecast}", if zh { "预计重置时余" } else { "Forecast" }),
                 );
@@ -1906,15 +1983,15 @@ impl PreviewCard {
                     };
                     c.tile(
                         320,
-                        y + 94,
+                        est_top,
                         295,
-                        24,
+                        tile_h,
                         6,
                         pill_accent,
                         if has_cap { 16 } else { 10 },
                     );
                     let (left_txt, right_txt) = format_estimate_pill(est, zh);
-                    c.text(Small, if has_cap { WHITE } else { TEXT }, 329, y + 106, 138, left_txt);
+                    c.text(Small, if has_cap { WHITE } else { TEXT }, 329, est_mid, 138, left_txt);
                     c.text(
                         Detail,
                         if warn_multi {
@@ -1925,7 +2002,7 @@ impl PreviewCard {
                             DIM
                         },
                         466,
-                        y + 106,
+                        est_mid,
                         140,
                         right_txt,
                     );
@@ -1933,10 +2010,13 @@ impl PreviewCard {
             }
         }
         if count == 1
-            && let Some(w) = card.windows.first()
-            && let Some(est) = w.token_estimate.as_ref()
+            && let Some(est) = avg_est
         {
-            draw_quota_averages_band(&mut c, ui, est, tint, zh);
+            draw_quota_averages_band(&mut c, ui, est, tint, zh, 241, false);
+        } else if multi_avg_band
+            && let Some(est) = avg_est
+        {
+            draw_quota_averages_band(&mut c, ui, est, tint, zh, 298, true);
         }
         c
     }
@@ -2613,7 +2693,12 @@ fn quota_ink(v: Option<f64>, accent: u32) -> u32 {
 }
 
 fn quota_percent(v: f64) -> String {
-    if (v - v.round()).abs() < 0.0001 { format!("{v:.0}%") } else { format!("{v:.1}%") }
+    let r1 = (v * 10.0).round() / 10.0;
+    if (r1 - r1.round()).abs() < 0.0001 {
+        format!("{:.0}%", r1.round())
+    } else {
+        format!("{r1:.1}%")
+    }
 }
 
 fn reset_local(at: Option<DateTime<Utc>>) -> String {
@@ -2778,11 +2863,19 @@ fn draw_quota_averages_band(
     est: &zgs_core::providers::QuotaTokenEstimate,
     tint: u32,
     zh: bool,
+    line_y: i32,
+    compact_band: bool,
 ) {
     let Some(avg) = resolve_calibrated_averages(est) else {
         return;
     };
-    c.line(320, 241, 295);
+    let (hdr_y, row_start_y, pill_h, row_step) = if compact_band {
+        (line_y + 13, line_y + 25, 22, 26)
+    } else {
+        (line_y + 14, line_y + 29, 24, 30)
+    };
+    let pill_mid_off = pill_h / 2;
+    c.line(320, line_y, 295);
     let hdr = if avg.use_plan_scope {
         let p = avg.plan_label.map(format_plan_title).unwrap_or_default();
         if zh {
@@ -2808,13 +2901,13 @@ fn draw_quota_averages_band(
     } else {
         format!("{}c calibrated", avg.cycles)
     };
-    c.text(Small, TEXT, 320, 255, 180, hdr);
-    c.text(Detail, DIM, 500, 255, 115, scope_meta);
+    c.text(Small, TEXT, 320, hdr_y, 180, hdr);
+    c.text(Detail, DIM, 500, hdr_y, 115, scope_meta);
 
-    let mut next_y = 270;
+    let mut next_y = row_start_y;
     if let Some(usd) = avg.avg_usd {
-        if ui.hit(320, next_y, 295, 24) {
-            c.highlight(316, next_y - 2, 303, 28, MINT);
+        if ui.hit(320, next_y, 295, pill_h) {
+            c.highlight(316, next_y - 2, 303, pill_h + 4, MINT);
             let med_s = avg
                 .med_usd
                 .map(|m| {
@@ -2857,12 +2950,12 @@ fn draw_quota_averages_band(
             };
             c.inspect("quota", MINT, line);
         }
-        c.tile(320, next_y, 295, 24, 6, MINT, 14);
+        c.tile(320, next_y, 295, pill_h, 6, MINT, 14);
         c.text(
             Small,
             WHITE,
             329,
-            next_y + 12,
+            next_y + pill_mid_off,
             138,
             format!("{} ≈{}", if zh { "USD 均" } else { "USD avg" }, fmt_usd_compact(usd)),
         );
@@ -2872,17 +2965,17 @@ fn draw_quota_averages_band(
             (_, _, true) => format!("跨模型 · {}轮", avg.cycles),
             (_, _, false) => format!("all models · {}c", avg.cycles),
         };
-        c.text(Detail, MINT, 466, next_y + 12, 140, right);
-        next_y += 30;
+        c.text(Detail, MINT, 466, next_y + pill_mid_off, 140, right);
+        next_y += row_step;
     }
 
     if avg.models.is_empty() {
-        c.tile(320, next_y, 295, 24, 6, WHITE, 8);
+        c.tile(320, next_y, 295, pill_h, 6, WHITE, 8);
         c.text(
             Small,
             DIM,
             329,
-            next_y + 12,
+            next_y + pill_mid_off,
             148,
             if zh { "分模型 Token 均值" } else { "Per-model tok avg" },
         );
@@ -2890,67 +2983,87 @@ fn draw_quota_averages_band(
             Detail,
             DIM,
             476,
-            next_y + 12,
+            next_y + pill_mid_off,
             130,
             if zh { "待纯单模型样本" } else { "Awaiting pure span" },
         );
         return;
     }
 
-    let max_rows = if next_y <= 270 { 3 } else { 2 };
-    for row in avg.models.iter().take(max_rows) {
-        let short_m = compact_calibration_model_label(row.model, zh);
-        if ui.hit(320, next_y, 295, 24) {
-            c.highlight(316, next_y - 2, 303, 28, tint);
-            let tok_s = row
-                .avg_tokens
-                .map(|t| format!("≈{}", fmt_tokens_short(t)))
-                .unwrap_or_else(|| "—".into());
-            let med_s = row
-                .med_tokens
-                .filter(|_| row.cycles > 1)
-                .map(|m| {
-                    if zh {
-                        format!("  ·  中位 ≈{}", fmt_tokens_short(m))
-                    } else {
-                        format!("  ·  med ≈{}", fmt_tokens_short(m))
-                    }
-                })
-                .unwrap_or_default();
-            let usd_s = row
-                .avg_usd
-                .map(|u| format!("  ·  ≈{}", fmt_usd_compact(u)))
-                .unwrap_or_default();
-            let scope = if row.accounts > 1 {
-                if zh { format!("{}轮/{}号", row.cycles, row.accounts) } else { format!("{}c/{}a", row.cycles, row.accounts) }
-            } else if zh {
-                format!("{}轮", row.cycles)
-            } else {
-                format!("{}c", row.cycles)
-            };
-            let line = if zh {
-                format!("{} 纯桶均值 {tok_s}{med_s}{usd_s}  ·  {scope}", row.model)
-            } else {
-                format!("{} pure avg {tok_s}{med_s}{usd_s}  ·  {scope}", row.model)
-            };
-            c.inspect("quota", tint, line);
+    let inspect_model = |row: &AvgModelRow<'_>| -> String {
+        let tok_s = row
+            .avg_tokens
+            .map(|t| format!("≈{}", fmt_tokens_short(t)))
+            .unwrap_or_else(|| "—".into());
+        let med_s = row
+            .med_tokens
+            .filter(|_| row.cycles > 1)
+            .map(|m| {
+                if zh {
+                    format!("  ·  中位 ≈{}", fmt_tokens_short(m))
+                } else {
+                    format!("  ·  med ≈{}", fmt_tokens_short(m))
+                }
+            })
+            .unwrap_or_default();
+        let usd_s = row
+            .avg_usd
+            .map(|u| format!("  ·  ≈{}", fmt_usd_compact(u)))
+            .unwrap_or_default();
+        let scope = if row.accounts > 1 {
+            if zh { format!("{}轮/{}号", row.cycles, row.accounts) } else { format!("{}c/{}a", row.cycles, row.accounts) }
+        } else if zh {
+            format!("{}轮", row.cycles)
+        } else {
+            format!("{}c", row.cycles)
+        };
+        if zh {
+            format!("{} 纯桶均值 {tok_s}{med_s}{usd_s}  ·  {scope}", row.model)
+        } else {
+            format!("{} pure avg {tok_s}{med_s}{usd_s}  ·  {scope}", row.model)
         }
-        c.tile(320, next_y, 295, 24, 6, WHITE, 10);
-        let left = if let Some(tok) = row.avg_tokens {
-            format!(
-                "{short_m} {} ≈{}",
-                if zh { "均" } else { "avg" },
-                fmt_tokens_short(tok)
-            )
+    };
+
+    let format_model_label = |row: &AvgModelRow<'_>| -> String {
+        let short_m = compact_calibration_model_label(row.model, zh);
+        if let Some(tok) = row.avg_tokens {
+            format!("{short_m} {} ≈{}", if zh { "均" } else { "avg" }, fmt_tokens_short(tok))
         } else if let Some(usd) = row.avg_usd {
-            format!(
-                "{short_m} {} ≈{}",
-                if zh { "均" } else { "avg" },
-                fmt_usd_compact(usd)
-            )
+            format!("{short_m} {} ≈{}", if zh { "均" } else { "avg" }, fmt_usd_compact(usd))
         } else {
             short_m
-        };
+        }
+    };
+
+    // Compact 2-window layout with USD row already drawn: pair up to 2 models side-by-side on the single remaining line.
+    if compact_band && avg.avg_usd.is_some() && avg.models.len() >= 2 {
+        for (col_idx, row) in avg.models.iter().take(2).enumerate() {
+            let cx = 320 + col_idx as i32 * 150;
+            let cw = 145;
+            if ui.hit(cx, next_y, cw, pill_h) {
+                c.highlight(cx - 2, next_y - 2, cw + 4, pill_h + 4, tint);
+                c.inspect("quota", tint, inspect_model(row));
+            }
+            c.tile(cx, next_y, cw, pill_h, 6, WHITE, 10);
+            c.text(Small, WHITE, cx + 8, next_y + pill_mid_off, cw - 14, format_model_label(row));
+        }
+        return;
+    }
+
+    let max_rows = if compact_band {
+        if avg.avg_usd.is_some() { 1 } else { 2 }
+    } else if next_y <= row_start_y {
+        3
+    } else {
+        2
+    };
+    for row in avg.models.iter().take(max_rows) {
+        if ui.hit(320, next_y, 295, pill_h) {
+            c.highlight(316, next_y - 2, 303, pill_h + 4, tint);
+            c.inspect("quota", tint, inspect_model(row));
+        }
+        c.tile(320, next_y, 295, pill_h, 6, WHITE, 10);
+        let left = format_model_label(row);
         let right = if let Some(med) = row.med_tokens.filter(|_| row.cycles > 1) {
             if zh {
                 format!("中位 ≈{} · {}轮", fmt_tokens_short(med), row.cycles)
@@ -2968,97 +3081,69 @@ fn draw_quota_averages_band(
         } else {
             format!("{}c pure", row.cycles)
         };
-        c.text(Small, WHITE, 329, next_y + 12, 152, left);
-        c.text(Detail, TEXT, 480, next_y + 12, 126, right);
-        next_y += 30;
+        c.text(Small, WHITE, 329, next_y + pill_mid_off, 152, left);
+        c.text(Detail, TEXT, 480, next_y + pill_mid_off, 126, right);
+        next_y += row_step;
     }
 }
 
 fn resolve_window_estimate(
-    provider: &str,
     w: &QuotaWindow,
-    local: Option<&crate::state::WindowSample>,
-    usd_per_token: Option<f64>,
     zh: bool,
 ) -> Option<ResolvedWindowEstimate> {
-    if let Some(est) = &w.token_estimate {
-        let cur_tok = est.current_capacity_tokens.filter(|&v| v > 0);
-        let cur_usd = est
-            .current_capacity_usd
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let med_tok = est.median_capacity_tokens.filter(|&v| v > 0);
-        let med_usd = est
-            .median_capacity_usd
-            .filter(|v| v.is_finite() && *v > 0.0);
-        let has_cur = cur_tok.is_some() || cur_usd.is_some();
-        let has_med = med_tok.is_some() || med_usd.is_some();
-        // Match `QuotaTokenEstimate::effective_capacity()` / `preview_status()`:
-        // a `multi_device_partial` current reading never overrides a clean calibrated historical median.
-        let use_cur = has_cur && (!est.multi_device_partial || !has_med);
-        let use_med = !use_cur && has_med;
-        let avg_summary = resolve_calibrated_averages(est).and_then(|avg| {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(u) = avg.avg_usd {
-                parts.push(format!("USD ≈{}", fmt_usd_compact(u)));
-            }
-            if let Some(top_m) = avg.models.first()
-                && let Some(t) = top_m.avg_tokens
-            {
-                let short_m = compact_calibration_model_label(top_m.model, zh);
-                parts.push(format!("{short_m} ≈{}", fmt_tokens_short(t)));
-            }
-            if parts.is_empty() {
-                None
-            } else {
-                let unit = if zh { "轮" } else { "c" };
-                Some(format!("{} ({}{unit})", parts.join(" / "), avg.cycles))
-            }
-        });
-        return Some(ResolvedWindowEstimate {
-            observed_tokens: est.observed_tokens,
-            span_percent: est.observed_span_percent,
-            capacity_tokens: if use_cur { cur_tok } else if use_med { med_tok } else { None },
-            capacity_usd: if use_cur { cur_usd } else if use_med { med_usd } else { None },
-            capacity_tokens_min: use_cur.then(|| est.capacity_tokens_min.filter(|&v| v > 0)).flatten(),
-            capacity_tokens_max: use_cur.then(|| est.capacity_tokens_max.filter(|&v| v > 0)).flatten(),
-            capacity_usd_min: use_cur
-                .then(|| est.capacity_usd_min.filter(|v| v.is_finite() && *v > 0.0))
-                .flatten(),
-            capacity_usd_max: use_cur
-                .then(|| est.capacity_usd_max.filter(|v| v.is_finite() && *v > 0.0))
-                .flatten(),
-            capacity_is_history: use_med,
-            preliminary: use_cur && est.preliminary,
-            multi_device_partial: est.multi_device_partial,
-            local_coverage_percent: est.local_coverage_percent,
-            calibrated_cycles: est.calibrated_cycles,
-            is_local: est.source == "jsonl-closed-bucket",
-            avg_summary,
-        });
-    }
-    if provider == "codex" {
-        return None;
-    }
-    let sample = local?;
-    let rate = usd_per_token.filter(|v| v.is_finite() && *v > 0.0);
-    let capacity_tokens = sample.capacity.filter(|&v| v > 0);
-    let capacity_usd = capacity_tokens.and_then(|cap| rate.map(|r| cap as f64 * r));
+    let est = w.token_estimate.as_ref()?;
+    let cur_tok = est.current_capacity_tokens.filter(|&v| v > 0);
+    let cur_usd = est
+        .current_capacity_usd
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let med_tok = est.median_capacity_tokens.filter(|&v| v > 0);
+    let med_usd = est
+        .median_capacity_usd
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let has_cur = cur_tok.is_some() || cur_usd.is_some();
+    let has_med = med_tok.is_some() || med_usd.is_some();
+    // Match `QuotaTokenEstimate::effective_capacity()` / `preview_status()`:
+    // a `multi_device_partial` current reading never overrides a clean calibrated historical median.
+    let use_cur = has_cur && (!est.multi_device_partial || !has_med);
+    let use_med = !use_cur && has_med;
+    let avg_summary = resolve_calibrated_averages(est).and_then(|avg| {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(u) = avg.avg_usd {
+            parts.push(format!("USD ≈{}", fmt_usd_compact(u)));
+        }
+        if let Some(top_m) = avg.models.first()
+            && let Some(t) = top_m.avg_tokens
+        {
+            let short_m = compact_calibration_model_label(top_m.model, zh);
+            parts.push(format!("{short_m} ≈{}", fmt_tokens_short(t)));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            let unit = if zh { "轮" } else { "c" };
+            Some(format!("{} ({}{unit})", parts.join(" / "), avg.cycles))
+        }
+    });
     Some(ResolvedWindowEstimate {
-        observed_tokens: sample.observed,
-        span_percent: 0.0,
-        capacity_tokens,
-        capacity_usd,
-        capacity_tokens_min: None,
-        capacity_tokens_max: None,
-        capacity_usd_min: None,
-        capacity_usd_max: None,
-        capacity_is_history: false,
-        preliminary: false,
-        multi_device_partial: false,
-        local_coverage_percent: None,
-        calibrated_cycles: 0,
-        is_local: true,
-        avg_summary: None,
+        observed_tokens: est.observed_tokens,
+        span_percent: est.observed_span_percent,
+        capacity_tokens: if use_cur { cur_tok } else if use_med { med_tok } else { None },
+        capacity_usd: if use_cur { cur_usd } else if use_med { med_usd } else { None },
+        capacity_tokens_min: use_cur.then(|| est.capacity_tokens_min.filter(|&v| v > 0)).flatten(),
+        capacity_tokens_max: use_cur.then(|| est.capacity_tokens_max.filter(|&v| v > 0)).flatten(),
+        capacity_usd_min: use_cur
+            .then(|| est.capacity_usd_min.filter(|v| v.is_finite() && *v > 0.0))
+            .flatten(),
+        capacity_usd_max: use_cur
+            .then(|| est.capacity_usd_max.filter(|v| v.is_finite() && *v > 0.0))
+            .flatten(),
+        capacity_is_history: use_med,
+        preliminary: use_cur && est.preliminary,
+        multi_device_partial: est.multi_device_partial,
+        local_coverage_percent: est.local_coverage_percent,
+        calibrated_cycles: est.calibrated_cycles,
+        is_local: est.source == "jsonl-closed-bucket",
+        avg_summary,
     })
 }
 
@@ -3406,7 +3491,7 @@ fn pending_providers_tag(
     if by_prov.len() == 1 {
         by_prov[0].0.to_string()
     } else {
-        by_prov.sort_by(|a, b| b.1.cmp(&a.1));
+        by_prov.sort_by_key(|&(_, cnt)| std::cmp::Reverse(cnt));
         by_prov
             .into_iter()
             .map(|(name, cnt)| format!("{name} {cnt}"))

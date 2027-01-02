@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
 pub(crate) mod legacy;
 
@@ -6,7 +8,9 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
     MonitorFromPoint, MonitorFromWindow, ScreenToClient,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomationElement,
     TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
@@ -45,6 +49,91 @@ struct OccupancyCache {
     occupied: Vec<(i32, i32)>,
 }
 
+struct UiaProbeRequest {
+    tray_hwnd: isize,
+    tb_rect: RECT,
+    rect_key: (i32, i32, i32, i32),
+}
+
+/// Persistent single-flight lazy MTA UIA worker thread.
+/// Reuses one MTA COM apartment + `CUIAutomation8` instance across ticks and caps in-flight
+/// requests at 1 so a hung Explorer taskbar can never pile up OS threads.
+#[derive(Debug)]
+struct UiaOccupancyWorker {
+    req_tx: mpsc::SyncSender<UiaProbeRequest>,
+    latest: Arc<Mutex<Option<OccupancyCache>>>,
+    in_flight: Arc<AtomicBool>,
+}
+
+impl UiaOccupancyWorker {
+    fn spawn() -> Option<Self> {
+        let (req_tx, req_rx) = mpsc::sync_channel::<UiaProbeRequest>(1);
+        let latest = Arc::new(Mutex::new(None));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let latest_bg = latest.clone();
+        let in_flight_bg = in_flight.clone();
+        std::thread::Builder::new()
+            .name("tray-occupancy-uia".into())
+            .spawn(move || {
+                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                    return;
+                }
+                let mut uia: Option<IUIAutomation> = None;
+                while let Ok(req) = req_rx.recv() {
+                    let occupied = probe_taskbar_occupied_with(
+                        &mut uia,
+                        HWND(req.tray_hwnd as *mut _),
+                        req.tb_rect,
+                    );
+                    let snap = OccupancyCache {
+                        tray_hwnd: req.tray_hwnd,
+                        tb_rect: req.rect_key,
+                        occupied,
+                        captured_at: Instant::now(),
+                    };
+                    *latest_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+                    in_flight_bg.store(false, Ordering::Release);
+                }
+                // Release COM interface before uninitializing the MTA apartment.
+                drop(uia);
+                unsafe {
+                    CoUninitialize();
+                }
+            })
+            .ok()?;
+        Some(Self {
+            req_tx,
+            latest,
+            in_flight,
+        })
+    }
+
+    fn take_latest(&self) -> Option<OccupancyCache> {
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn clear_latest(&self) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn try_request(&self, req: UiaProbeRequest) -> Result<bool, ()> {
+        if self.in_flight.swap(true, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        match self.req_tx.try_send(req) {
+            Ok(()) => Ok(true),
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.in_flight.store(false, Ordering::Release);
+                Ok(false)
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.in_flight.store(false, Ordering::Release);
+                Err(())
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct TaskbarHostState {
     pub embedded: bool,
@@ -60,7 +149,7 @@ pub struct TaskbarHostState {
     pub last_bounds: UiBounds,
     pub hung_ticks: u8,
     occupancy_cache: Option<OccupancyCache>,
-    occupancy_refresh: Option<std::sync::mpsc::Receiver<OccupancyCache>>,
+    uia_worker: Option<UiaOccupancyWorker>,
 }
 
 impl Default for TaskbarHostState {
@@ -79,7 +168,7 @@ impl Default for TaskbarHostState {
             last_bounds: UiBounds::default(),
             hung_ticks: 0,
             occupancy_cache: None,
-            occupancy_refresh: None,
+            uia_worker: None,
         }
     }
 }
@@ -87,7 +176,9 @@ impl Default for TaskbarHostState {
 impl TaskbarHostState {
     pub fn invalidate_cache(&mut self) {
         self.occupancy_cache = None;
-        self.occupancy_refresh = None;
+        if let Some(worker) = &self.uia_worker {
+            worker.clear_latest();
+        }
     }
 }
 
@@ -245,10 +336,8 @@ pub fn find_taskbar_near_rect(x: i32, y: i32, width: i32, height: i32, snap_dist
         } else {
             0
         };
-        if dist_y <= snap_dist {
-            if best.as_ref().is_none_or(|(d, _)| dist_y < *d) {
-                best = Some((dist_y, tb));
-            }
+        if dist_y <= snap_dist && best.as_ref().is_none_or(|(d, _)| dist_y < *d) {
+            best = Some((dist_y, tb));
         }
     }
     best.map(|(_, tb)| tb)
@@ -256,10 +345,10 @@ pub fn find_taskbar_near_rect(x: i32, y: i32, width: i32, height: i32, snap_dist
 
 pub fn select_taskbar(preferred_monitor_key: Option<&str>) -> Option<TaskbarCandidate> {
     let all = find_all_taskbars();
-    if let Some(key) = preferred_monitor_key.filter(|k| !k.trim().is_empty()) {
-        if let Some(found) = all.iter().find(|t| t.monitor_key == key) {
-            return Some(found.clone());
-        }
+    if let Some(key) = preferred_monitor_key.filter(|k| !k.trim().is_empty())
+        && let Some(found) = all.iter().find(|t| t.monitor_key == key)
+    {
+        return Some(found.clone());
     }
     all.into_iter().next()
 }
@@ -380,10 +469,14 @@ fn probe_taskbar_win32_fast(tray: HWND, tb_rect: RECT) -> Vec<(i32, i32)> {
     merge_intervals(occupied)
 }
 
-/// Probe horizontal occupied bands `(left, right)` on a taskbar using Win11 UIAutomation
-/// (with fast Win32 child-window fallback) so the dock never overlaps Start, pinned app icons, or TrayNotifyWnd.
-/// Always invoke from an MTA background thread — never synchronously on the STA UI thread.
-fn probe_taskbar_occupied(tray: HWND, tb_rect: RECT) -> Vec<(i32, i32)> {
+/// Probe horizontal occupied bands `(left, right)` on a taskbar using a reused Win11
+/// UIAutomation instance (with fast Win32 child-window fallback) so the dock never overlaps Start,
+/// pinned app icons, or TrayNotifyWnd. Always invoke from the persistent MTA worker thread.
+fn probe_taskbar_occupied_with(
+    uia_slot: &mut Option<IUIAutomation>,
+    tray: HWND,
+    tb_rect: RECT,
+) -> Vec<(i32, i32)> {
     let mut occupied = Vec::new();
     let tray_notify_cls = wide("TrayNotifyWnd");
     unsafe {
@@ -395,7 +488,7 @@ fn probe_taskbar_occupied(tray: HWND, tb_rect: RECT) -> Vec<(i32, i32)> {
         }
     }
 
-    if let Some(uia_bands) = probe_taskbar_uia_occupied(tray, tb_rect) {
+    if let Some(uia_bands) = probe_taskbar_uia_occupied_with(uia_slot, tray, tb_rect) {
         occupied.extend(uia_bands);
         merge_intervals(occupied)
     } else {
@@ -403,7 +496,11 @@ fn probe_taskbar_occupied(tray: HWND, tb_rect: RECT) -> Vec<(i32, i32)> {
     }
 }
 
-fn probe_taskbar_uia_occupied(tray: HWND, tb_rect: RECT) -> Option<Vec<(i32, i32)>> {
+fn probe_taskbar_uia_occupied_with(
+    uia_slot: &mut Option<IUIAutomation>,
+    tray: HWND,
+    tb_rect: RECT,
+) -> Option<Vec<(i32, i32)>> {
     let mut shell_pid = 0u32;
     unsafe {
         let _ = GetWindowThreadProcessId(tray, Some(&mut shell_pid));
@@ -412,37 +509,46 @@ fn probe_taskbar_uia_occupied(tray: HWND, tb_rect: RECT) -> Option<Vec<(i32, i32
         return None;
     }
     unsafe {
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-        let req = uia.CreateCacheRequest().ok()?;
-        let raw_cond = uia.RawViewCondition().ok()?;
-        req.SetTreeFilter(&raw_cond).ok()?;
-        req.SetTreeScope(TreeScope_Subtree).ok()?;
-        req.SetAutomationElementMode(AutomationElementMode_None).ok()?;
-        for prop in [
-            UIA_ProcessIdPropertyId,
-            UIA_AutomationIdPropertyId,
-            UIA_ControlTypePropertyId,
-            UIA_IsKeyboardFocusablePropertyId,
-            UIA_IsOffscreenPropertyId,
-            UIA_BoundingRectanglePropertyId,
-        ] {
-            req.AddProperty(prop).ok()?;
+        if uia_slot.is_none() {
+            *uia_slot = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok();
         }
-        let root = uia.ElementFromHandleBuildCache(tray, &req).ok()?;
-        let mut remaining = 512usize;
-        let mut start_seen = false;
-        let mut bands = Vec::new();
-        walk_uia_taskbar(
-            &root,
-            shell_pid as i32,
-            tb_rect,
-            0,
-            &mut remaining,
-            &mut start_seen,
-            &mut bands,
-        );
-        (start_seen || !bands.is_empty()).then_some(bands)
+        let uia = uia_slot.as_ref()?;
+        let res = (|| -> Option<Vec<(i32, i32)>> {
+            let req = uia.CreateCacheRequest().ok()?;
+            let raw_cond = uia.RawViewCondition().ok()?;
+            req.SetTreeFilter(&raw_cond).ok()?;
+            req.SetTreeScope(TreeScope_Subtree).ok()?;
+            req.SetAutomationElementMode(AutomationElementMode_None).ok()?;
+            for prop in [
+                UIA_ProcessIdPropertyId,
+                UIA_AutomationIdPropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_IsKeyboardFocusablePropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_BoundingRectanglePropertyId,
+            ] {
+                req.AddProperty(prop).ok()?;
+            }
+            let root = uia.ElementFromHandleBuildCache(tray, &req).ok()?;
+            let mut remaining = 512usize;
+            let mut start_seen = false;
+            let mut bands = Vec::new();
+            walk_uia_taskbar(
+                &root,
+                shell_pid as i32,
+                tb_rect,
+                0,
+                &mut remaining,
+                &mut start_seen,
+                &mut bands,
+            );
+            (start_seen || !bands.is_empty()).then_some(bands)
+        })();
+        if res.is_none() {
+            // Drop potentially stale COM proxy after Explorer restart so next tick recreates it.
+            *uia_slot = None;
+        }
+        res
     }
 }
 
@@ -487,19 +593,20 @@ unsafe fn walk_uia_taskbar(
         // swallowing the entire clear gap between centered app buttons and `TrayNotifyWnd`.
         // Its actual interactive children (`StartButton`, app buttons, search, tray icons) are
         // individually collected below with the `< 85%` width guard.
-        if !offscreen && (is_target || auto_id == "StartButton") {
-            if let Ok(r) = elem.CachedBoundingRectangle() {
-                let l = r.left.max(tb_rect.left);
-                let ri = r.right.min(tb_rect.right);
-                let t = r.top.max(tb_rect.top);
-                let b = r.bottom.min(tb_rect.bottom);
-                if ri > l && b > t {
-                    if auto_id == "StartButton" {
-                        *start_seen = true;
-                        bands.push((l, ri));
-                    } else if (ri - l) < ((tb_rect.right - tb_rect.left) * 85 / 100) {
-                        bands.push((l, ri));
-                    }
+        if !offscreen
+            && (is_target || auto_id == "StartButton")
+            && let Ok(r) = elem.CachedBoundingRectangle()
+        {
+            let l = r.left.max(tb_rect.left);
+            let ri = r.right.min(tb_rect.right);
+            let t = r.top.max(tb_rect.top);
+            let b = r.bottom.min(tb_rect.bottom);
+            if ri > l && b > t {
+                if auto_id == "StartButton" {
+                    *start_seen = true;
+                    bands.push((l, ri));
+                } else if (ri - l) < ((tb_rect.right - tb_rect.left) * 85 / 100) {
+                    bands.push((l, ri));
                 }
             }
         }
@@ -531,11 +638,11 @@ fn merge_intervals(mut intervals: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
     intervals.sort_by_key(|&(l, _)| l);
     let mut merged: Vec<(i32, i32)> = Vec::new();
     for (l, r) in intervals {
-        if let Some(last) = merged.last_mut() {
-            if l <= last.1 + 4 {
-                last.1 = last.1.max(r);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && l <= last.1 + 4
+        {
+            last.1 = last.1.max(r);
+            continue;
         }
         merged.push((l, r));
     }
@@ -713,52 +820,34 @@ pub fn sync_dock_window(
             captured_at: Instant::now(),
         });
         needs_immediate_uia = true;
-    } else if !is_dragging {
-        if let Some(rx) = &state.occupancy_refresh {
-            match rx.try_recv() {
-                Ok(next) => {
-                    if matches_tray(&next) {
-                        state.occupancy_cache = Some(next);
-                    }
-                    state.occupancy_refresh = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => state.occupancy_refresh = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
+    } else if !is_dragging
+        && let Some(worker) = &state.uia_worker
+        && let Some(next) = worker.take_latest()
+        && matches_tray(&next)
+    {
+        state.occupancy_cache = Some(next);
     }
     if !is_dragging
         && !skip_responsive_probe
-        && state.occupancy_refresh.is_none()
         && (needs_immediate_uia
             || state
                 .occupancy_cache
                 .as_ref()
                 .is_some_and(|c| c.captured_at.elapsed().as_secs() >= 3))
     {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let launched = std::thread::Builder::new()
-            .name("tray-occupancy".into())
-            .spawn(move || {
-                use windows::Win32::System::Com::{
-                    COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
-                };
-                if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
-                    return;
-                }
-                let occupied = probe_taskbar_occupied(HWND(tray_hwnd as *mut _), tb_rect);
-                unsafe {
-                    CoUninitialize();
-                }
-                let _ = tx.send(OccupancyCache {
+        if state.uia_worker.is_none() {
+            state.uia_worker = UiaOccupancyWorker::spawn();
+        }
+        if let Some(worker) = &state.uia_worker
+            && worker
+                .try_request(UiaProbeRequest {
                     tray_hwnd,
-                    tb_rect: rect_key,
-                    occupied,
-                    captured_at: Instant::now(),
-                });
-            });
-        if launched.is_ok() {
-            state.occupancy_refresh = Some(rx);
+                    tb_rect,
+                    rect_key,
+                })
+                .is_err()
+        {
+            state.uia_worker = None;
         }
     }
     let occupied = state
@@ -812,25 +901,25 @@ pub fn sync_dock_window(
             detach_child(dock_hwnd, state);
         }
         let already_parent = unsafe { GetAncestor(dock_hwnd, GA_PARENT) == tray };
-        if !already_parent {
-            if let Err(reason) = attach_child(dock_hwnd, tray, state) {
-                state.embedded = false;
-                state.status = "overlay:embed-unavailable".into();
-                state.last_failure = Some(reason);
-                if !is_dragging && is_monitor_fullscreen(dock_hwnd, tb.monitor_rect) {
-                    if !state.fullscreen_hidden {
-                        unsafe {
-                            let _ = ShowWindow(dock_hwnd, SW_HIDE);
-                        }
-                        state.fullscreen_hidden = true;
+        if !already_parent
+            && let Err(reason) = attach_child(dock_hwnd, tray, state)
+        {
+            state.embedded = false;
+            state.status = "overlay:embed-unavailable".into();
+            state.last_failure = Some(reason);
+            if !is_dragging && is_monitor_fullscreen(dock_hwnd, tb.monitor_rect) {
+                if !state.fullscreen_hidden {
+                    unsafe {
+                        let _ = ShowWindow(dock_hwnd, SW_HIDE);
                     }
-                    return;
+                    state.fullscreen_hidden = true;
                 }
-                state.fullscreen_hidden = false;
-                place_topmost(dock_hwnd, bounds);
-                state.last_bounds = bounds;
                 return;
             }
+            state.fullscreen_hidden = false;
+            place_topmost(dock_hwnd, bounds);
+            state.last_bounds = bounds;
+            return;
         }
         state.embedded = true;
         state.fullscreen_hidden = false;

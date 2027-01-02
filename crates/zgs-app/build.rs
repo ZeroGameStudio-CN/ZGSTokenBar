@@ -8,5 +8,6 @@ fn main() {
     res.set("FileDescription", "Native Windows AI token speed & quota bar");
     res.set("CompanyName", "ZeroGameStudio");
     res.set("LegalCopyright", "Copyright (c) ZeroGameStudio");
-    let _ = res.compile();
+    res.compile()
+        .expect("compile Windows application resources");
 }

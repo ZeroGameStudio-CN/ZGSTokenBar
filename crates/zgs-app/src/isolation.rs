@@ -89,8 +89,8 @@ pub fn try_relaunch_outside_job(isolated_data_root: bool) -> bool {
         Vec::new()
     };
     let app_cmdline = build_cmdline(&exe_str, &args);
-    let cwd = std::env::current_dir()
-        .ok()
+    let cwd = exe
+        .parent()
         .map(|p| p.to_string_lossy().to_string());
 
     // 1) Try direct Explorer-parented launch (inherits Explorer's jobless lifetime without cmd.exe shell parsing).
@@ -161,19 +161,43 @@ fn build_unicode_env_block(token: &str) -> Vec<u16> {
     // Windows requires a sorted UTF-16LE environment block ending in double NUL.
     // Must be passed explicitly when using PROC_THREAD_ATTRIBUTE_PARENT_PROCESS; otherwise
     // Windows copies Explorer's environment block and drops our handshake token!
+    // Use `vars_os()` so arbitrary non-UTF-16 Windows env entries never panic.
     let mut vars: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for (k, v) in std::env::vars() {
-        vars.insert(k.to_ascii_uppercase(), (k, v));
+    let mut non_utf8: BTreeMap<String, (std::ffi::OsString, std::ffi::OsString)> = BTreeMap::new();
+    for (k_os, v_os) in std::env::vars_os() {
+        match (k_os.into_string(), v_os.into_string()) {
+            (Ok(k), Ok(v)) => {
+                vars.insert(k.to_ascii_uppercase(), (k, v));
+            }
+            (k_res, v_res) => {
+                let k = k_res.map_or_else(|o| o, std::ffi::OsString::from);
+                let v = v_res.map_or_else(|o| o, std::ffi::OsString::from);
+                non_utf8.insert(k.to_string_lossy().to_ascii_uppercase(), (k, v));
+            }
+        }
     }
     zgs_core::env_hygiene::sanitize_detached_app_env(&mut vars);
     vars.insert(
         RELAUNCH_ENV.to_ascii_uppercase(),
         (RELAUNCH_ENV.to_string(), token.to_string()),
     );
+    non_utf8.retain(|upper, _| {
+        upper == "ANTIGRAVITY_DATA_DIR"
+            || !(upper.starts_with("ANTIGRAVITY_")
+                || upper.starts_with("AGY_")
+                || upper.starts_with("JETSKI_"))
+    });
+    for (upper, (k, v)) in vars {
+        non_utf8.insert(
+            upper,
+            (std::ffi::OsString::from(k), std::ffi::OsString::from(v)),
+        );
+    }
     let mut block = Vec::new();
-    for (_, (k, v)) in vars {
-        let entry = format!("{k}={v}");
-        block.extend(OsStr::new(&entry).encode_wide());
+    for (_, (k, v)) in non_utf8 {
+        block.extend(k.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(v.encode_wide());
         block.push(0);
     }
     block.push(0);

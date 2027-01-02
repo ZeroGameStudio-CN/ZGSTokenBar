@@ -182,20 +182,6 @@ fn router_godot_only_exit_clears_state_and_contended_preserves_counts() {
 }
 
 #[test]
-fn observed_capacity_updates_only_with_usage_and_resets_with_window() {
-    let mut sample = WindowSample::default();
-    sample.record("a".into(), 25., 0);
-    sample.record("a".into(), 25., 900);
-    assert_eq!(sample.capacity, None);
-    sample.record("a".into(), 30., 100);
-    assert_eq!(sample.capacity, Some(20000));
-    sample.record("a".into(), 30., 1000);
-    assert_eq!(sample.capacity, Some(20000));
-    sample.record("b".into(), 0., 0);
-    assert_eq!((sample.observed, sample.capacity), (0, None));
-}
-
-#[test]
 fn collapsed_dock_shows_only_in_use_accounts_and_folds_unused_into_overflow() {
     let tmp = std::env::temp_dir().join(format!("zgs-state-test-{}", uuid::Uuid::new_v4().simple()));
     let paths = AppPaths::for_data_dir(tmp.clone());
@@ -725,7 +711,6 @@ fn refresh_turns_preserves_cached_activity_on_throttled_ticks_and_drag_handles_n
 
     s.refresh_turns(vec![mk_turn(500)], None);
     assert_eq!(s.turns[0].instance_remaining_percent, Some(65.0));
-    assert_eq!(s.samples["codex.main"]["7d"].observed, 300);
 
     // Scrollbar drag start with point=None must return false without panicking even when pointer was over bar.
     s.preview.select(PreviewTarget::Rate, true);
@@ -801,4 +786,203 @@ fn sleep_or_shutdown_has_no_lost_wakeup_race() {
         );
         assert!(!sleep_or_shutdown(&coords3, Duration::from_millis(5)).await);
     });
+}
+
+#[test]
+fn settings_save_bg_ignores_status_cache_rev_bumps_and_persists_toggle_off() {
+    let tmp = std::env::temp_dir().join(format!(
+        "zgs-settings-rev-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut paths = AppPaths::for_data_dir(tmp.clone());
+    paths.cockpit_dir = tmp.join("cockpit");
+    paths.bridge_registry = tmp.join("bridge").join("instances.json");
+    let state = Arc::new(RwLock::new(SharedAppState::new(paths.clone())));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1) Toggle mailSyncEnabled ON via WebView bridge (which spawns both save_settings_bg and
+    //    refresh_mail_sync_status_cache). Extra status cache refreshes bump revs.settings only,
+    //    never app_settings_rev, so save_settings_bg MUST still update s.settings.base!
+    handle_webview_message(
+        &state,
+        0,
+        rt.handle(),
+        r#"{"action":"setSetting","key":"mailSyncEnabled","value":true}"#,
+    );
+    refresh_mail_sync_status_cache(&state, 0);
+    refresh_mail_sync_status_cache(&state, 0);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if read_state(&state).settings.committed().mail_sync_enabled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        read_state(&state).settings.committed().mail_sync_enabled,
+        "base settings must advance to mail_sync_enabled=true even when revs.settings bumped"
+    );
+
+    // 2) Now toggle mailSyncEnabled OFF: because base is fresh (true), save_merged MUST write false!
+    handle_webview_message(
+        &state,
+        0,
+        rt.handle(),
+        r#"{"action":"setSetting","key":"mailSyncEnabled","value":false}"#,
+    );
+    let deadline2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline2 {
+        if !read_state(&state).settings.committed().mail_sync_enabled {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(!read_state(&state).settings.committed().mail_sync_enabled);
+    let on_disk = AppSettings::load_checked(&paths).expect("settings persisted");
+    assert!(
+        !on_disk.mail_sync_enabled,
+        "mailSyncEnabled toggle-off must persist instead of reverting to true"
+    );
+
+    rt.shutdown_timeout(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mail_sync_commit_and_url_validation_and_ipc_guards() {
+    use zgs_core::ipc::{API_SCHEMA_VERSION, ApiRequestEnvelope};
+    use zgs_core::settings::ManualSubscription;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "zgs-ipc-guard-test-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut paths = AppPaths::for_data_dir(tmp.clone());
+    paths.cockpit_dir = tmp.join("cockpit");
+    paths.bridge_registry = tmp.join("bridge").join("instances.json");
+    let state = Arc::new(RwLock::new(SharedAppState::new(paths.clone())));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // 1) Invalid resetForecastFeedUrl must NOT bump app_settings_rev or write settings.json.
+    let rev_before = read_state(&state).app_settings_rev;
+    handle_webview_message(
+        &state,
+        0,
+        rt.handle(),
+        r#"{"action":"setSetting","key":"resetForecastFeedUrl","value":"ftp://invalid.example/feed.json"}"#,
+    );
+    assert_eq!(read_state(&state).app_settings_rev, rev_before);
+    assert_eq!(read_state(&state).operation.status, "error");
+    assert!(read_state(&state).settings.reset_forecast_feed_url.is_empty());
+    assert!(
+        !paths.settings_path().exists(),
+        "invalid URL must not invoke save_settings_bg"
+    );
+
+    // 2) commit_mail_sync_subscriptions commits cleanly under SETTINGS_WRITER, bumps app_settings_rev,
+    //    and refuses to write when settings_write_protected is true.
+    let sub = ManualSubscription {
+        active_until: "2027-06-01".into(),
+        renew_cycle: "monthly".into(),
+        updated_at: None,
+        source: Some("mail-sync".into()),
+        email_date: None,
+    };
+    let rev_pre = read_state(&state).app_settings_rev;
+    assert!(commit_mail_sync_subscriptions(
+        &state,
+        &paths,
+        &[("antigravity:u1".into(), sub.clone())],
+    ));
+    assert_eq!(read_state(&state).app_settings_rev, rev_pre + 1);
+    assert!(
+        read_state(&state)
+            .settings
+            .account_subscriptions
+            .contains_key("antigravity:u1")
+    );
+    write_state(&state).settings_write_protected = true;
+    assert!(!commit_mail_sync_subscriptions(
+        &state,
+        &paths,
+        &[("antigravity:u2".into(), sub)],
+    ));
+    assert!(
+        !read_state(&state)
+            .settings
+            .account_subscriptions
+            .contains_key("antigravity:u2")
+    );
+    write_state(&state).settings_write_protected = false;
+
+    // 3) IPC plugin.setEnabled returns additive ModuleInfo + pluginId.
+    rt.block_on(async {
+        let req = ApiRequestEnvelope {
+            schema_version: API_SCHEMA_VERSION,
+            request_id: "r-plugin".into(),
+            method: "plugin.setEnabled".into(),
+            params: Some(json!({"pluginId": "zgstokenbar.monitor.router", "enabled": true})),
+        };
+        let resp = handle_ipc_request(state.clone(), 1, rt.handle().clone(), req).await;
+        assert!(resp.ok, "plugin.setEnabled failed: {:?}", resp.error);
+        let data = resp.result.unwrap();
+        assert_eq!(data["pluginId"], "zgstokenbar.monitor.router");
+        assert_eq!(data["id"], "zgstokenbar.monitor.router");
+        assert_eq!(data["enabled"], true);
+        assert!(data["displayName"].is_string());
+
+        // 4) accounts.mailSync configure validates pollMinutes BEFORE touching DPAPI vault.
+        let bad_cfg = ApiRequestEnvelope {
+            schema_version: API_SCHEMA_VERSION,
+            request_id: "r-ms-bad".into(),
+            method: "accounts.mailSync".into(),
+            params: Some(json!({
+                "action": "configure",
+                "email": "test@gmail.com",
+                "password": "abcdefghijklmnop",
+                "pollMinutes": 5
+            })),
+        };
+        let resp_bad = handle_ipc_request(state.clone(), 1, rt.handle().clone(), bad_cfg).await;
+        assert!(!resp_bad.ok);
+        assert_eq!(
+            resp_bad.error.as_ref().map(|e| e.code.as_str()),
+            Some("invalid_arguments")
+        );
+        assert!(
+            !paths.data_dir.join("mail-sync-accounts.dpapi").exists(),
+            "vault must not be written when pollMinutes validation fails"
+        );
+
+        // 5) accounts.mailSync run checks settings_write_protected BEFORE advancing watermark.
+        write_state(&state).settings_write_protected = true;
+        let run_req = ApiRequestEnvelope {
+            schema_version: API_SCHEMA_VERSION,
+            request_id: "r-ms-run".into(),
+            method: "accounts.mailSync".into(),
+            params: Some(json!({"action": "run", "dryRun": false})),
+        };
+        let resp_run = handle_ipc_request(state.clone(), 1, rt.handle().clone(), run_req).await;
+        assert!(!resp_run.ok);
+        assert_eq!(
+            resp_run.error.as_ref().map(|e| e.code.as_str()),
+            Some("settings_unavailable")
+        );
+        assert!(
+            !paths.data_dir.join("mail-sync-state.json").exists(),
+            "mail-sync-state.json watermark must not be created when settings are write-protected"
+        );
+    });
+
+    rt.shutdown_timeout(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(&tmp);
 }

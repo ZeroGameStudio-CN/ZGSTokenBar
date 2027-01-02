@@ -1,14 +1,15 @@
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IMAGE_ICON, LoadImageW,
-    LR_DEFAULTSIZE, LR_SHARED, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WM_APP,
-    WM_NULL,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, DestroyWindow, GetCursorPos,
+    IMAGE_ICON, LoadImageW, LR_DEFAULTSIZE, LR_SHARED, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, PostMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenu, WM_APP, WM_NULL, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCSTR, PCWSTR, w};
 
@@ -66,6 +67,12 @@ impl TrayIcon {
         self.added
     }
 
+    /// Reset installed state (e.g. after Explorer `TaskbarCreated`) and re-register the icon.
+    pub fn reinstall(&mut self) {
+        self.added = false;
+        self.ensure_installed();
+    }
+
     pub fn ensure_installed(&mut self) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -76,17 +83,17 @@ impl TrayIcon {
             ..Default::default()
         };
         unsafe {
-            if let Ok(hmod) = GetModuleHandleW(None) {
-                if let Ok(icon) = LoadImageW(
+            if let Ok(hmod) = GetModuleHandleW(None)
+                && let Ok(icon) = LoadImageW(
                     Some(hmod.into()),
                     PCWSTR(std::ptr::without_provenance::<u16>(1)),
                     IMAGE_ICON,
                     16,
                     16,
                     LR_DEFAULTSIZE | LR_SHARED,
-                ) {
-                    nid.hIcon = windows::Win32::UI::WindowsAndMessaging::HICON(icon.0);
-                }
+                )
+            {
+                nid.hIcon = windows::Win32::UI::WindowsAndMessaging::HICON(icon.0);
             }
             let tip: Vec<u16> = "ZGSTokenBar · AI Token & Quota Bar".encode_utf16().collect();
             let copy_len = tip.len().min(nid.szTip.len() - 1);
@@ -264,6 +271,73 @@ impl Drop for TrayIcon {
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             }
+            self.added = false;
+        }
+    }
+}
+
+/// RAII STA COM guard for background threads invoking Explorer shell file dialogs (`OFN_EXPLORER`).
+struct StaComGuard {
+    initialized: bool,
+}
+
+impl StaComGuard {
+    fn init() -> Self {
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self { initialized }
+    }
+}
+
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Hidden topmost owner window created on the dialog worker thread itself so Explorer file
+/// dialogs appear above the topmost panel without cross-thread HWND ownership or exit races.
+struct SameThreadDialogOwner(Option<HWND>);
+
+impl SameThreadDialogOwner {
+    fn new(anchor: Option<(i32, i32, i32, i32)>) -> Self {
+        let (x, y) = anchor
+            .map(|(ax, ay, aw, ah)| (ax + aw / 2, ay + ah / 2))
+            .unwrap_or((240, 200));
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                x,
+                y,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .ok()
+        };
+        Self(hwnd)
+    }
+
+    fn raw(&self) -> isize {
+        self.0.map(|h| h.0 as isize).unwrap_or(0)
+    }
+}
+
+impl Drop for SameThreadDialogOwner {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
         }
     }
 }
@@ -310,7 +384,13 @@ const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
 const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
 
 /// Native Save-As dialog for Router CSV exports (call on a background worker thread).
-pub fn pick_save_csv_path(owner: HWND, default_name: &str, zh: bool) -> Option<String> {
+pub fn pick_save_csv_path(
+    anchor_rect: Option<(i32, i32, i32, i32)>,
+    default_name: &str,
+    zh: bool,
+) -> Option<String> {
+    let _com = StaComGuard::init();
+    let owner = SameThreadDialogOwner::new(anchor_rect);
     let filter: Vec<u16> = if zh {
         "CSV 表格 (*.csv)\0*.csv\0所有文件 (*.*)\0*.*\0\0"
     } else {
@@ -332,7 +412,7 @@ pub fn pick_save_csv_path(owner: HWND, default_name: &str, zh: bool) -> Option<S
     buf[..n].copy_from_slice(&def_u16[..n]);
     let mut ofn = OpenFileNameW {
         l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwnd_owner: owner.0 as isize,
+        hwnd_owner: owner.raw(),
         h_instance: 0,
         lpstr_filter: filter.as_ptr(),
         lpstr_custom_filter: std::ptr::null_mut(),
@@ -366,7 +446,12 @@ pub fn pick_save_csv_path(owner: HWND, default_name: &str, zh: bool) -> Option<S
 
 /// Opens a native Windows multi-select dialog for Codex JSON backup files.
 /// Call on a dedicated worker thread so the Win32 Dock message loop never blocks.
-pub fn pick_codex_json_files(owner: HWND, zh: bool) -> Vec<String> {
+pub fn pick_codex_json_files(
+    anchor_rect: Option<(i32, i32, i32, i32)>,
+    zh: bool,
+) -> Vec<String> {
+    let _com = StaComGuard::init();
+    let owner = SameThreadDialogOwner::new(anchor_rect);
     let filter: Vec<u16> = if zh {
         "JSON 账号备份 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0"
     } else {
@@ -384,7 +469,7 @@ pub fn pick_codex_json_files(owner: HWND, zh: bool) -> Vec<String> {
     let mut buf: Vec<u16> = vec![0u16; 32_768];
     let mut ofn = OpenFileNameW {
         l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-        hwnd_owner: owner.0 as isize,
+        hwnd_owner: owner.raw(),
         h_instance: 0,
         lpstr_filter: filter.as_ptr(),
         lpstr_custom_filter: std::ptr::null_mut(),

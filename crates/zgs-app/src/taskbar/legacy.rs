@@ -89,12 +89,12 @@ pub fn restore(s: &mut AppSettings, remote: bool, w: i32, h: i32) {
         return;
     }
     let class = if remote { "rdp" } else { "console" };
-    if let Some(paths) = physical_paths().filter(|m| screens.iter().all(|s| m.contains_key(&s.gdi))) {
-        if resolve(s, class, &screens, w, h, |d| {
+    if let Some(paths) = physical_paths().filter(|m| screens.iter().all(|s| m.contains_key(&s.gdi)))
+        && resolve(s, class, &screens, w, h, |d| {
             format!("path:{}", paths[d].iter().cloned().collect::<Vec<_>>().join("\0"))
-        }) {
-            return;
-        }
+        })
+    {
+        return;
     }
     resolve(s, class, &screens, w, h, |d| format!("gdi:{class}|{d}"));
 }

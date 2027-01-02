@@ -45,14 +45,14 @@ where
     let st = state.clone();
     rt.spawn_blocking(move || {
         let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-        let (paths, should_write, draft, out) = {
+        let (paths, should_write, draft, out, rev_before) = {
             let s = read_state(&st);
             if s.settings_write_protected {
                 return Err(("settings_unavailable", "Settings are write-protected.".into(), false));
             }
             let mut draft = s.settings.clone();
             let (should_write, out) = mutate(&s, &mut draft)?;
-            (s.paths.clone(), should_write, draft, out)
+            (s.paths.clone(), should_write, draft, out, s.app_settings_rev)
         };
         if !should_write {
             return Ok((out, false));
@@ -61,7 +61,10 @@ where
             .save_merged(&paths)
             .map_err(|e| ("settings_unavailable", e.to_string(), false))?;
         let mut s = write_state(&st);
-        s.settings = merged;
+        if s.app_settings_rev == rev_before {
+            s.settings = merged;
+            s.app_settings_rev += 1;
+        }
         s.revs.settings += 1;
         if bump_config {
             s.config_revision += 1;
@@ -149,7 +152,13 @@ pub(super) async fn handle_ipc_request(
                     }
                     push_ui_command(&state, main_hwnd, UiCommand::SyncPlacement);
                     notify_state_dirty(&state, main_hwnd);
-                    ApiResponseEnvelope::ok(rid, json!(res))
+                    let mut payload = res
+                        .and_then(|m| serde_json::to_value(m).ok())
+                        .unwrap_or_else(|| json!({ "id": id, "enabled": enabled }));
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("pluginId".into(), json!(id));
+                    }
+                    ApiResponseEnvelope::ok(rid, payload)
                 }
                 Err((code, msg, retryable)) => ApiResponseEnvelope::err(rid, code, &msg, retryable),
             }
@@ -348,10 +357,10 @@ pub(super) async fn handle_ipc_request(
                     s.ring_offset = 0;
                 }
                 let mut sync_needed = changed;
-                if let Some(n) = scroll_rows {
-                    if s.scroll_accounts(n as isize) {
-                        sync_needed = true;
-                    }
+                if let Some(n) = scroll_rows
+                    && s.scroll_accounts(n as isize)
+                {
+                    sync_needed = true;
                 }
                 if sync_needed {
                     s.pending_commands.push(UiCommand::SyncPlacement);
@@ -390,11 +399,9 @@ pub(super) async fn handle_ipc_request(
                     s.reset_history_page();
                     s.router_project_key = if pk.trim().is_empty() { "all".into() } else { pk.to_string() };
                 }
-                if visible {
-                    if params.get("projectKey").is_none() {
-                        s.router_history_mode = hist_req;
-                        s.router_details_mode = details_req;
-                    }
+                if visible && params.get("projectKey").is_none() {
+                    s.router_history_mode = hist_req;
+                    s.router_details_mode = details_req;
                 }
                 s.revs.router += 1;
             }
@@ -448,26 +455,29 @@ pub(super) async fn handle_ipc_request(
                     .spawn_blocking(move || {
                         let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
                         let paths = read_state(&st_bg).paths.clone();
-                        AppSettings::load_checked(&paths)
+                        match AppSettings::load_checked(&paths) {
+                            Ok(next) => {
+                                let mut s = write_state(&st_bg);
+                                s.settings = next;
+                                s.settings_write_protected = false;
+                                s.mark_settings_edited();
+                                s.revs.quota += 1;
+                                Ok(())
+                            }
+                            Err(_) => {
+                                write_state(&st_bg).settings_write_protected = true;
+                                Err(())
+                            }
+                        }
                     })
                     .await;
-                let mut s = write_state(&state);
-                match loaded {
-                    Ok(Ok(next)) => {
-                        s.settings = next;
-                        s.settings_write_protected = false;
-                        s.revs.settings += 1;
-                        s.revs.quota += 1;
-                    }
-                    _ => {
-                        s.settings_write_protected = true;
-                        return ApiResponseEnvelope::err(
-                            rid,
-                            "settings_unavailable",
-                            "Reload failed. Last good settings retained.",
-                            true,
-                        );
-                    }
+                if !matches!(loaded, Ok(Ok(()))) {
+                    return ApiResponseEnvelope::err(
+                        rid,
+                        "settings_unavailable",
+                        "Reload failed. Last good settings retained.",
+                        true,
+                    );
                 }
             }
             read_state(&state)
@@ -606,7 +616,7 @@ pub(super) async fn handle_ipc_request(
                             }
                             ApiResponseEnvelope::ok(rid, v)
                         }
-                        Err(e) => ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true),
+                        Err(e) => ApiResponseEnvelope::err(rid, "internal_error", e.to_string(), true),
                     }
                 }
                 "configure" => {
@@ -620,6 +630,18 @@ pub(super) async fn handle_ipc_request(
                     let account_enabled = params.get("accountEnabled").and_then(|v| v.as_bool());
                     let enabled_opt = params.get("enabled").and_then(|v| v.as_bool());
                     let poll_mins_opt = params.get("pollMinutes").and_then(|v| v.as_i64());
+
+                    if let Some(raw_poll) = params.get("pollMinutes")
+                        && !raw_poll.is_null()
+                        && !poll_mins_opt.is_some_and(|mins| (15..=1440).contains(&mins))
+                    {
+                        return ApiResponseEnvelope::err(
+                            rid,
+                            "invalid_arguments",
+                            "pollMinutes must be between 15 and 1440.",
+                            false,
+                        );
+                    }
 
                     let touch_vault = id.is_some()
                         || email.is_some()
@@ -653,33 +675,23 @@ pub(super) async fn handle_ipc_request(
                                 return ApiResponseEnvelope::err(rid, e.code, &e.message, false);
                             }
                             Err(e) => {
-                                return ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true);
+                                return ApiResponseEnvelope::err(rid, "internal_error", e.to_string(), true);
                             }
                         }
                     } else {
                         None
                     };
 
-                    if let Some(mins) = poll_mins_opt
-                        && !(15..=1440).contains(&mins)
-                    {
-                        return ApiResponseEnvelope::err(
-                            rid,
-                            "invalid_arguments",
-                            "pollMinutes must be between 15 and 1440.",
-                            false,
-                        );
-                    }
                     let auto_enable = enabled_opt.or_else(|| account_summary.as_ref().map(|_| true));
-                    if auto_enable.is_some() || poll_mins_opt.is_some() {
-                        if let Err((code, msg, retryable)) =
+                    if (auto_enable.is_some() || poll_mins_opt.is_some())
+                        && let Err((code, msg, retryable)) =
                             persist_settings_ipc(&state, &rt, true, false, move |_s, draft| {
                                 let mut changed = false;
-                                if let Some(en) = auto_enable {
-                                    if draft.mail_sync_enabled != en {
-                                        draft.mail_sync_enabled = en;
-                                        changed = true;
-                                    }
+                                if let Some(en) = auto_enable
+                                    && draft.mail_sync_enabled != en
+                                {
+                                    draft.mail_sync_enabled = en;
+                                    changed = true;
                                 }
                                 if let Some(mins) = poll_mins_opt {
                                     let m = mins as i32;
@@ -691,9 +703,8 @@ pub(super) async fn handle_ipc_request(
                                 Ok((changed, ()))
                             })
                             .await
-                        {
-                            return ApiResponseEnvelope::err(rid, code, &msg, retryable);
-                        }
+                    {
+                        return ApiResponseEnvelope::err(rid, code, &msg, retryable);
                     }
 
                     let st_c = state.clone();
@@ -717,7 +728,7 @@ pub(super) async fn handle_ipc_request(
                             v
                         }
                         Err(e) => {
-                            return ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true);
+                            return ApiResponseEnvelope::err(rid, "internal_error", e.to_string(), true);
                         }
                     };
                     ApiResponseEnvelope::ok(
@@ -742,7 +753,7 @@ pub(super) async fn handle_ipc_request(
                             return ApiResponseEnvelope::err(rid, e.code, &e.message, false);
                         }
                         Err(e) => {
-                            return ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true);
+                            return ApiResponseEnvelope::err(rid, "internal_error", e.to_string(), true);
                         }
                     };
                     if remaining == 0 {
@@ -779,7 +790,18 @@ pub(super) async fn handle_ipc_request(
                         .and_then(|v| v.as_str())
                         .map(String::from);
 
-                    let mut draft = read_state(&state).settings.clone();
+                    let (mut draft, write_protected) = {
+                        let s = read_state(&state);
+                        (s.settings.clone(), s.settings_write_protected)
+                    };
+                    if !dry_run && write_protected {
+                        return ApiResponseEnvelope::err(
+                            rid,
+                            "settings_unavailable",
+                            "Settings are write-protected.",
+                            false,
+                        );
+                    }
                     let now = chrono::Utc::now();
                     let outcome = if let Some(ref fdir) = fixture {
                         let p_f = paths.clone();
@@ -888,7 +910,7 @@ pub(super) async fn handle_ipc_request(
                     ApiResponseEnvelope::ok(rid, json!(res))
                 }
                 Ok(Err(e)) => ApiResponseEnvelope::err(rid, e.code, &e.message, false),
-                Err(e) => ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true),
+                Err(e) => ApiResponseEnvelope::err(rid, "internal_error", e.to_string(), true),
             }
         }
         "cockpit.accounts.manage" => {
@@ -912,7 +934,7 @@ pub(super) async fn handle_ipc_request(
                     .await
                 {
                     Ok(v) => ApiResponseEnvelope::ok(rid, v),
-                    Err(e) => ApiResponseEnvelope::err(rid, "internal_error", &e.to_string(), true),
+                    Err(e) => ApiResponseEnvelope::err(rid, "internal_error", e.to_string(), true),
                 }
             }
         }

@@ -143,22 +143,11 @@ pub fn trigger_mail_sync_refresh(
                     })
                     .collect();
                 let st_save = state.clone();
-                let saved = tokio::task::spawn_blocking(move || {
-                    let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut live_draft = read_state(&st_save).settings.clone();
-                    for (k, entry) in applied_entries {
-                        live_draft.account_subscriptions.insert(k, entry);
-                    }
-                    live_draft.save_merged(&p_save)
+                applied_subs = tokio::task::spawn_blocking(move || {
+                    commit_mail_sync_subscriptions(&st_save, &p_save, &applied_entries)
                 })
-                .await;
-                if let Ok(Ok(merged)) = saved {
-                    let mut s = write_state(&state);
-                    s.settings = merged;
-                    s.revs.quota += 1;
-                    s.revs.settings += 1;
-                    applied_subs = true;
-                }
+                .await
+                .unwrap_or(false);
             }
 
             let p_stat = paths.clone();
@@ -888,13 +877,13 @@ pub fn spawn_background_runtime(
                 if let Some(metrics) = metrics_opt {
                     s.system = metrics;
                 }
-                if let Some(act) = activity_opt {
-                    if s.activity != act {
-                        s.activity = act;
-                        s.revs.quota += 1;
-                        // Trigger immediate quota refresh when active provider/account switches!
-                        s.coords.quota_wake.notify_one();
-                    }
+                if let Some(act) = activity_opt
+                    && s.activity != act
+                {
+                    s.activity = act;
+                    s.revs.quota += 1;
+                    // Trigger immediate quota refresh when active provider/account switches!
+                    s.coords.quota_wake.notify_one();
                 }
                 s.revs.live += 1;
                 (s.window.panel_visible && s.window.panel_view == "usage")
@@ -960,12 +949,11 @@ pub fn spawn_background_runtime(
                 }
                 let mut hist_changed = false;
                 if ov.available && !ov.stale && !ov.instance_id.starts_with("godot:") {
-                    if let Some(job) = days_task.take_if(|j| j.is_finished()) {
-                        if let Ok((instance, days)) = job.await {
-                            if instance == ov.instance_id {
-                                cached_days = days;
-                            }
-                        }
+                    if let Some(job) = days_task.take_if(|j| j.is_finished())
+                        && let Ok((instance, days)) = job.await
+                        && instance == ov.instance_id
+                    {
+                        cached_days = days;
                     }
                     let verify_rev = ov
                         .verify_overview
@@ -1311,6 +1299,39 @@ pub fn spawn_background_runtime(
     rt
 }
 
+/// Persist mail-sync subscription updates while holding `SETTINGS_WRITER` through the memory
+/// commit and checking `app_settings_rev`, so concurrent UI/IPC settings edits are never clobbered.
+pub(super) fn commit_mail_sync_subscriptions(
+    state: &Arc<RwLock<SharedAppState>>,
+    paths: &zgs_core::paths::AppPaths,
+    applied_entries: &[(String, zgs_core::settings::ManualSubscription)],
+) -> bool {
+    let _serial = SETTINGS_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut live_draft, rev_before) = {
+        let s = read_state(state);
+        if s.settings_write_protected {
+            return false;
+        }
+        (s.settings.clone(), s.app_settings_rev)
+    };
+    for (k, entry) in applied_entries {
+        live_draft
+            .account_subscriptions
+            .insert(k.clone(), entry.clone());
+    }
+    let Ok(merged) = live_draft.save_merged(paths) else {
+        return false;
+    };
+    let mut s = write_state(state);
+    if s.app_settings_rev == rev_before {
+        s.settings = merged;
+        s.app_settings_rev += 1;
+    }
+    s.revs.quota += 1;
+    s.revs.settings += 1;
+    true
+}
+
 /// Save settings asynchronously on blocking pool so UI thread never blocks on the 5s file lock.
 pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime::Handle, main_hwnd: isize) {
     let (zh, write_protected) = {
@@ -1321,7 +1342,7 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
         {
             let mut s = write_state(state);
             s.settings = s.settings.committed();
-            s.revs.settings += 1;
+            s.mark_settings_edited();
             s.set_operation(
                 "saveSettings",
                 "error",
@@ -1344,7 +1365,7 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
             if s.settings_write_protected {
                 return;
             }
-            (s.paths.clone(), s.settings.clone(), s.revs.settings)
+            (s.paths.clone(), s.settings.clone(), s.app_settings_rev)
         };
         let saved = snapshot.save_merged(&paths);
         if !paths.isolated_data_root
@@ -1357,7 +1378,7 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
         if let Ok(merged) = saved {
             {
                 let mut s = write_state(&st2);
-                if s.revs.settings == rev {
+                if s.app_settings_rev == rev {
                     s.settings = merged;
                     s.revs.settings += 1;
                 }
@@ -1366,7 +1387,7 @@ pub fn save_settings_bg(state: &Arc<RwLock<SharedAppState>>, rt: &tokio::runtime
         } else if let Err(e) = saved {
             {
                 let mut s = write_state(&st2);
-                if s.revs.settings == rev {
+                if s.app_settings_rev == rev {
                     s.settings = s.settings.committed();
                     s.revs.settings += 1;
                 }

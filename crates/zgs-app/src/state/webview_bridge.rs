@@ -288,7 +288,7 @@ pub fn handle_webview_message(
                     let zh = s.is_zh();
                     s.settings
                         .set_dock_item_hidden_with_aliases(dock_id, &[card_key, provider, mod_id], hidden);
-                    s.revs.settings += 1;
+                    s.mark_settings_edited();
                     s.revs.quota += 1;
                     s.set_operation(
                         "toggleHideCard",
@@ -324,7 +324,7 @@ pub fn handle_webview_message(
                         Some(Utc::now().to_rfc3339()),
                     ) {
                         Ok(_) => {
-                            s.revs.settings += 1;
+                            s.mark_settings_edited();
                             s.revs.quota += 1;
                             s.set_operation(
                                 "setAccountSubscription",
@@ -354,7 +354,7 @@ pub fn handle_webview_message(
                 let zh = s.is_zh();
                 let ch = s.settings.clear_manual_subscription(&canon, &alias_refs);
                 if ch {
-                    s.revs.settings += 1;
+                    s.mark_settings_edited();
                     s.revs.quota += 1;
                     s.set_operation(
                         "clearAccountSubscription",
@@ -410,7 +410,7 @@ pub fn handle_webview_message(
                         {
                             let mut s = write_state(&st2);
                             s.settings.mail_sync_enabled = true;
-                            s.revs.settings += 1;
+                            s.mark_settings_edited();
                             s.set_operation(
                                 "configureMailSync",
                                 "success",
@@ -452,8 +452,10 @@ pub fn handle_webview_message(
                                 let disabled = remaining == 0 && s.settings.mail_sync_enabled;
                                 if disabled {
                                     s.settings.mail_sync_enabled = false;
+                                    s.mark_settings_edited();
+                                } else {
+                                    s.revs.settings += 1;
                                 }
-                                s.revs.settings += 1;
                                 s.set_operation(
                                     "removeMailSyncAccount",
                                     "success",
@@ -486,7 +488,7 @@ pub fn handle_webview_message(
                 let mut s = write_state(state);
                 let zh = s.is_zh();
                 s.settings.hidden_dock_items.clear();
-                s.revs.settings += 1;
+                s.mark_settings_edited();
                 s.revs.quota += 1;
                 s.set_operation(
                     "clearHiddenItems",
@@ -507,7 +509,7 @@ pub fn handle_webview_message(
                 {
                     let mut s = write_state(state);
                     s.settings.set_visible_tiers(prov, tiers);
-                    s.revs.settings += 1;
+                    s.mark_settings_edited();
                     s.revs.quota += 1;
                 }
                 save_settings_bg(state, rt, main_hwnd);
@@ -524,7 +526,7 @@ pub fn handle_webview_message(
                 {
                     let mut s = write_state(state);
                     s.settings.set_provider_ring_window_mode(prov, mode);
-                    s.revs.settings += 1;
+                    s.mark_settings_edited();
                     s.revs.quota += 1;
                 }
                 save_settings_bg(state, rt, main_hwnd);
@@ -540,7 +542,7 @@ pub fn handle_webview_message(
                     let ok = s.settings.move_dock_block(block_id, before).unwrap_or(false);
                     if ok {
                         s.ui_revision += 1;
-                        s.revs.settings += 1;
+                        s.mark_settings_edited();
                     }
                     ok
                 };
@@ -799,7 +801,7 @@ pub fn handle_webview_message(
                             ResetForecastSnapshot::disabled(&s.settings.reset_forecast_mode);
                         s.revs.quota += 1;
                     }
-                    s.revs.settings += 1;
+                    s.mark_settings_edited();
                 }
                 if id == MODULE_RESET_FORECAST && en {
                     trigger_reset_forecast_refresh(state.clone(), main_hwnd, rt, false);
@@ -818,6 +820,7 @@ pub fn handle_webview_message(
             let mut wake_forecast = false;
             let mut wake_mail_sync = false;
             let mut reload_router_hist = false;
+            let mut should_save = true;
             {
                 let mut s = write_state(state);
                 match key {
@@ -963,9 +966,19 @@ pub fn handle_webview_message(
                             match validate_reset_forecast_url(x) {
                                 Ok(clean) => {
                                     s.settings.reset_forecast_feed_url = clean;
+                                    s.set_operation(
+                                        "saveSettings",
+                                        "success",
+                                        if zh {
+                                            "已保存重置预告源地址并触发刷新"
+                                        } else {
+                                            "Saved reset forecast URL"
+                                        },
+                                    );
                                     wake_forecast = true;
                                 }
                                 Err(err) => {
+                                    should_save = false;
                                     s.set_operation(
                                         "saveSettings",
                                         "error",
@@ -977,6 +990,8 @@ pub fn handle_webview_message(
                                     );
                                 }
                             }
+                        } else {
+                            should_save = false;
                         }
                     }
                     "resetForecastPollMinutes" => {
@@ -1002,9 +1017,17 @@ pub fn handle_webview_message(
                             wake_mail_sync = true;
                         }
                     }
-                    _ => {}
+                    _ => {
+                        should_save = false;
+                    }
                 }
-                s.revs.settings += 1;
+                if should_save {
+                    s.mark_settings_edited();
+                }
+            }
+            if !should_save {
+                notify_state_dirty(state, main_hwnd);
+                return None;
             }
             if wake_quota {
                 read_state(state).coords.quota_wake.notify_one();

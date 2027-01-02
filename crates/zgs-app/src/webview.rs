@@ -5,16 +5,21 @@ use std::time::Instant;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, CreateCoreWebView2EnvironmentWithOptions,
-    ICoreWebView2, ICoreWebView2_3, ICoreWebView2_19, ICoreWebView2Controller,
-    ICoreWebView2Controller2, ICoreWebView2Controller4, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions,
+    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_3, ICoreWebView2_19,
+    ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Controller4,
+    ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
-    take_pwstr,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, TrySuspendCompletedHandler,
+    WebMessageReceivedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -29,6 +34,7 @@ use zgs_core::ipc::UiBounds;
 use zgs_core::paths::{AppPaths, appdata_local};
 
 pub const WM_WEBVIEW_MESSAGE: u32 = WM_APP + 20;
+pub const WM_WEBVIEW_RECOVER: u32 = WM_APP + 21;
 
 const UI_HTML_TEMPLATE: &str = include_str!("ui/index.html");
 const UI_CSS: &str = include_str!("ui/style.css");
@@ -123,6 +129,8 @@ struct InnerWebView {
     webview: Option<ICoreWebView2>,
     lifecycle: Lifecycle,
     generation: u64,
+    needs_recover: bool,
+    last_recover_at: Option<Instant>,
     last_full_payload: Option<String>,
     user_data_dir: PathBuf,
 }
@@ -143,10 +151,27 @@ impl InnerWebView {
             webview: None,
             lifecycle: Lifecycle::Cold,
             generation: 1,
+            needs_recover: false,
+            last_recover_at: None,
             last_full_payload: None,
             user_data_dir,
         }
     }
+
+    fn teardown_controller(&mut self) -> Option<ICoreWebView2Controller> {
+        self.generation = self.generation.wrapping_add(1);
+        self.lifecycle = Lifecycle::Cold;
+        self.suspended = false;
+        self.suspend_in_flight = false;
+        self.needs_recover = false;
+        self.webview = None;
+        self.controller.take()
+    }
+}
+
+pub struct WebViewRecoveryAction {
+    pub reset: bool,
+    pub reopen: Option<(String, bool)>,
 }
 
 /// Shared lazy-initialized WebView2 floating panel with explicit lifecycle, generation guards,
@@ -246,6 +271,45 @@ impl WebPanelHost {
         None
     }
 
+    /// Tear down a crashed/unresponsive WebView2 controller outside the COM `ProcessFailed`
+    /// callback stack and report whether a currently visible panel should reopen cleanly.
+    pub fn handle_process_failed_recovery(&self) -> WebViewRecoveryAction {
+        let (stale_ctrl, action) = {
+            let Ok(mut inner) = self.inner.try_borrow_mut() else {
+                return WebViewRecoveryAction {
+                    reset: false,
+                    reopen: None,
+                };
+            };
+            if !inner.needs_recover {
+                return WebViewRecoveryAction {
+                    reset: false,
+                    reopen: None,
+                };
+            }
+            let ctrl = inner.teardown_controller();
+            let can_reopen = inner.visible
+                && inner
+                    .last_recover_at
+                    .is_none_or(|t| t.elapsed().as_secs() >= 2);
+            let reopen = if can_reopen {
+                inner.last_recover_at = Some(Instant::now());
+                Some((inner.active_view.clone(), inner.pinned))
+            } else {
+                None
+            };
+            (ctrl, WebViewRecoveryAction { reset: true, reopen })
+        };
+        if let Some(ctrl) = stale_ctrl {
+            unsafe {
+                let _ = ctrl.SetIsVisible(false);
+                let _ = ctrl.Close();
+            }
+        }
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &self,
         view: &str,
@@ -257,9 +321,14 @@ impl WebPanelHost {
         light_theme: bool,
     ) {
         let (x, y, w, h) = compute_panel_rect(view, anchor, dpi);
-        let (ctrl_opt, wv_opt, was_suspended, ready, was_visible, same_rect) = {
+        let (stale_ctrl, ctrl_opt, wv_opt, was_suspended, ready, was_visible, same_rect) = {
             let Ok(mut inner) = self.inner.try_borrow_mut() else {
                 return;
+            };
+            let stale_ctrl = if inner.needs_recover {
+                inner.teardown_controller()
+            } else {
+                None
             };
             let prev_vis = inner.visible;
             let same_r = inner.last_rect == Some((x, y, w, h));
@@ -277,6 +346,7 @@ impl WebPanelHost {
             inner.suspend_in_flight = false;
             inner.last_full_payload = Some(payload_json.clone());
             (
+                stale_ctrl,
                 inner.controller.clone(),
                 inner.webview.clone(),
                 was_susp,
@@ -285,6 +355,13 @@ impl WebPanelHost {
                 same_r,
             )
         };
+
+        if let Some(ctrl) = stale_ctrl {
+            unsafe {
+                let _ = ctrl.SetIsVisible(false);
+                let _ = ctrl.Close();
+            }
+        }
 
         if let Some(wv) = wv_opt.as_ref() {
             if was_suspended {
@@ -493,17 +570,17 @@ impl WebPanelHost {
                 let handler = TrySuspendCompletedHandler::create(Box::new(move |res, ok| {
                     let mut need_resume = false;
                     let mut should_trim = false;
-                    if let Ok(mut i) = inner_rc.try_borrow_mut() {
-                        if i.generation == generation {
-                            i.suspend_in_flight = false;
-                            if i.visible {
-                                need_resume = res.is_ok() && ok;
-                            } else {
-                                if res.is_ok() && ok {
-                                    i.suspended = true;
-                                }
-                                should_trim = true;
+                    if let Ok(mut i) = inner_rc.try_borrow_mut()
+                        && i.generation == generation
+                    {
+                        i.suspend_in_flight = false;
+                        if i.visible {
+                            need_resume = res.is_ok() && ok;
+                        } else {
+                            if res.is_ok() && ok {
+                                i.suspended = true;
                             }
+                            should_trim = true;
                         }
                     }
                     if need_resume {
@@ -516,18 +593,18 @@ impl WebPanelHost {
                 }));
                 let call_ok = unsafe { wv3.TrySuspend(&handler).is_ok() };
                 if !call_ok {
-                    if let Ok(mut i) = self.inner.try_borrow_mut() {
-                        if i.generation == generation {
-                            i.suspend_in_flight = false;
-                        }
+                    if let Ok(mut i) = self.inner.try_borrow_mut()
+                        && i.generation == generation
+                    {
+                        i.suspend_in_flight = false;
                     }
                     trim_process_memory();
                 }
             } else {
-                if let Ok(mut i) = self.inner.try_borrow_mut() {
-                    if i.generation == generation {
-                        i.suspend_in_flight = false;
-                    }
+                if let Ok(mut i) = self.inner.try_borrow_mut()
+                    && i.generation == generation
+                {
+                    i.suspend_in_flight = false;
                 }
                 trim_process_memory();
             }
@@ -556,10 +633,10 @@ impl WebPanelHost {
         let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |res, env_opt: Option<ICoreWebView2Environment>| {
                 let Some(env) = env_opt.filter(|_| res.is_ok()) else {
-                    if let Ok(mut i) = inner_rc.try_borrow_mut() {
-                        if i.generation == generation {
-                            i.lifecycle = Lifecycle::Cold;
-                        }
+                    if let Ok(mut i) = inner_rc.try_borrow_mut()
+                        && i.generation == generation
+                    {
+                        i.lifecycle = Lifecycle::Cold;
                     }
                     return Ok(());
                 };
@@ -568,10 +645,10 @@ impl WebPanelHost {
                 let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                     move |res2, ctrl_opt: Option<ICoreWebView2Controller>| {
                         let Some(ctrl) = ctrl_opt.filter(|_| res2.is_ok()) else {
-                            if let Ok(mut i) = inner_rc2.try_borrow_mut() {
-                                if i.generation == generation {
-                                    i.lifecycle = Lifecycle::Cold;
-                                }
+                            if let Ok(mut i) = inner_rc2.try_borrow_mut()
+                                && i.generation == generation
+                            {
+                                i.lifecycle = Lifecycle::Cold;
                             }
                             return Ok(());
                         };
@@ -664,6 +741,42 @@ impl WebPanelHost {
                                         Ok(())
                                     },
                                 ));
+                                let inner_pf = inner_rc2.clone();
+                                let mut pf_token = 0i64;
+                                let pf_handler = ProcessFailedEventHandler::create(Box::new(
+                                    move |_sender, args| {
+                                        let fatal = match args {
+                                            Some(a) => {
+                                                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                                                a.ProcessFailedKind(&mut kind).is_err()
+                                                    || matches!(
+                                                        kind,
+                                                        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                                                            | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                                                            | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+                                                            | COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+                                                    )
+                                            }
+                                            None => true,
+                                        };
+                                        if fatal
+                                            && let Ok(mut inner) = inner_pf.try_borrow_mut()
+                                            && inner.generation == generation
+                                            && !inner.needs_recover
+                                        {
+                                            inner.needs_recover = true;
+                                            let _ = PostMessageW(
+                                                Some(main_hwnd),
+                                                WM_WEBVIEW_RECOVER,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                        Ok(())
+                                    },
+                                ));
+                                let _ = wv.add_ProcessFailed(&pf_handler, &mut pf_token);
+
                                 let _ = wv.add_WebMessageReceived(&msg_handler, &mut token);
                                 let html = HSTRING::from(bundled_html());
                                 let nav_ok = wv.NavigateToString(&html).is_ok();
@@ -688,10 +801,10 @@ impl WebPanelHost {
                                 }
                             } else {
                                 let _ = ctrl.Close();
-                                if let Ok(mut i) = inner_rc2.try_borrow_mut() {
-                                    if i.generation == generation {
-                                        i.lifecycle = Lifecycle::Cold;
-                                    }
+                                if let Ok(mut i) = inner_rc2.try_borrow_mut()
+                                    && i.generation == generation
+                                {
+                                    i.lifecycle = Lifecycle::Cold;
                                 }
                             }
                         }
@@ -702,12 +815,10 @@ impl WebPanelHost {
                     if env
                         .CreateCoreWebView2Controller(panel_hwnd, &ctrl_handler)
                         .is_err()
+                        && let Ok(mut i) = inner_rc.try_borrow_mut()
+                        && i.generation == generation
                     {
-                        if let Ok(mut i) = inner_rc.try_borrow_mut() {
-                            if i.generation == generation {
-                                i.lifecycle = Lifecycle::Cold;
-                            }
-                        }
+                        i.lifecycle = Lifecycle::Cold;
                     }
                 }
                 Ok(())
@@ -731,12 +842,10 @@ impl WebPanelHost {
                 &env_handler,
             )
             .is_err()
+                && let Ok(mut i) = self.inner.try_borrow_mut()
+                && i.generation == generation
             {
-                if let Ok(mut i) = self.inner.try_borrow_mut() {
-                    if i.generation == generation {
-                        i.lifecycle = Lifecycle::Cold;
-                    }
-                }
+                i.lifecycle = Lifecycle::Cold;
             }
         }
     }
@@ -765,15 +874,15 @@ fn resume_webview(wv: &ICoreWebView2) {
 
 impl Drop for WebPanelHost {
     fn drop(&mut self) {
-        if let Ok(mut inner) = self.inner.try_borrow_mut() {
-            inner.generation = inner.generation.wrapping_add(1);
-            inner.lifecycle = Lifecycle::Cold;
-            inner.webview = None;
-            if let Some(ctrl) = inner.controller.take() {
-                unsafe {
-                    let _ = ctrl.SetIsVisible(false);
-                    let _ = ctrl.Close();
-                }
+        let ctrl = self
+            .inner
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut inner| inner.teardown_controller());
+        if let Some(ctrl) = ctrl {
+            unsafe {
+                let _ = ctrl.SetIsVisible(false);
+                let _ = ctrl.Close();
             }
         }
     }

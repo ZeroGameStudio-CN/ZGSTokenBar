@@ -645,7 +645,6 @@ fn native_hover_frames() {
                         true,
                         &tokens,
                         None,
-                        None,
                         st,
                         zh,
                     ),
@@ -671,7 +670,7 @@ fn native_hover_frames() {
             }
         }
         let quota = |card: &QuotaCard, interaction: &PreviewState| {
-            PreviewCard::quota(card, card.windows.first(), true, &tokens, None, None, interaction, zh)
+            PreviewCard::quota(card, card.windows.first(), true, &tokens, None, interaction, zh)
         };
         let signature = |offset| {
             PreviewCard::rate(&rate, &tokens, &turns, &PreviewState { offset, ..Default::default() }, &sys, zh)
@@ -912,7 +911,7 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
     );
 
     let ui = PreviewState::default();
-    let frame_zh = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
+    let frame_zh = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, &ui, true);
     assert!(frame_zh.contains_label("本账号今日"));
     assert!(frame_zh.contains_label(&format!("{} tok", fmt_tokens_short(831_150_000))));
     assert!(frame_zh.contains_label("满额 ≈5.70B"));
@@ -927,7 +926,7 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
         est.current_capacity_usd = Some(8_533.0);
         est.preliminary = true;
     }
-    let frame_prelim = PreviewCard::quota(&prelim_card, prelim_card.windows.first(), true, &tokens, None, None, &ui, true);
+    let frame_prelim = PreviewCard::quota(&prelim_card, prelim_card.windows.first(), true, &tokens, None, &ui, true);
     assert!(frame_prelim.contains_label("初估 ≈4.12B"));
     assert!(frame_prelim.contains_label("≈$8533 · 样本5%"));
 
@@ -936,7 +935,7 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
     card.windows[0].token_estimate.as_mut().unwrap().current_capacity_usd = None;
     card.windows[0].token_estimate.as_mut().unwrap().observed_span_percent = 2.0;
     card.windows[0].token_estimate.as_mut().unwrap().observed_tokens = 120_000_000;
-    let frame_hist = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
+    let frame_hist = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, &ui, true);
     assert!(frame_hist.contains_label("历史满额 ≈3.84B"));
     assert!(frame_hist.contains_label("≈$7596 · 中位3轮"));
 
@@ -972,7 +971,7 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
 
     // Legacy PT/UTC cached accountTodayTokens without `local-jsonl` source falls back cleanly to platform today.
     card.account_today_source = None;
-    let frame_plat = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, None, &ui, true);
+    let frame_plat = PreviewCard::quota(&card, card.windows.first(), true, &tokens, None, &ui, true);
     assert!(frame_plat.contains_label("本平台今日"));
     assert!(frame_plat.contains_label("2.54B tok"));
 
@@ -988,7 +987,7 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
         est.local_coverage_percent = Some(45);
     }
     let frame_multi_med =
-        PreviewCard::quota(&multi_with_med, multi_with_med.windows.first(), true, &tokens, None, None, &ui, true);
+        PreviewCard::quota(&multi_with_med, multi_with_med.windows.first(), true, &tokens, None, &ui, true);
     assert!(frame_multi_med.contains_label("历史满额 ≈3.84B"));
     assert!(frame_multi_med.contains_label("≈$7596 · 中位3轮·多端"));
     assert!(!frame_multi_med.contains_label("2.00B"));
@@ -1006,13 +1005,13 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
         est.local_coverage_percent = Some(45);
     }
     let frame_multi =
-        PreviewCard::quota(&multi_unpriced, multi_unpriced.windows.first(), true, &tokens, None, None, &ui, true);
+        PreviewCard::quota(&multi_unpriced, multi_unpriced.windows.first(), true, &tokens, None, &ui, true);
     assert!(frame_multi.contains_label("本机估 ≈2.00B"));
     assert!(frame_multi.contains_label("多端45%"));
 
     multi_unpriced.windows[0].token_estimate.as_mut().unwrap().local_coverage_percent = None;
     let frame_multi_none =
-        PreviewCard::quota(&multi_unpriced, multi_unpriced.windows.first(), true, &tokens, None, None, &ui, true);
+        PreviewCard::quota(&multi_unpriced, multi_unpriced.windows.first(), true, &tokens, None, &ui, true);
     assert!(frame_multi_none.contains_label("本机估 ≈2.00B"));
     assert!(frame_multi_none.contains_label("多端"));
     assert!(!frame_multi_none.contains_label("0%"));
@@ -1028,7 +1027,7 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
         est.multi_device_partial = false;
     }
     let frame_vol =
-        PreviewCard::quota(&volatile, volatile.windows.first(), true, &tokens, None, None, &ui, true);
+        PreviewCard::quota(&volatile, volatile.windows.first(), true, &tokens, None, &ui, true);
     assert!(frame_vol.contains_label("波动待稳 (18%)"));
 
     // Per-model pure-bucket Token averages + cross-model USD baseline band on single-window Codex cards.
@@ -1069,7 +1068,7 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
         });
     }
     let frame_avg_zh =
-        PreviewCard::quota(&avg_card, avg_card.windows.first(), true, &tokens, None, None, &ui, true);
+        PreviewCard::quota(&avg_card, avg_card.windows.first(), true, &tokens, None, &ui, true);
     assert!(frame_avg_zh.contains_label("同档均值 · Pro"));
     assert!(frame_avg_zh.contains_label("9轮 · 4号"));
     assert!(frame_avg_zh.contains_label("USD 均 ≈$9690"));
@@ -1077,10 +1076,99 @@ fn quota_card_separates_account_today_and_renders_100_percent_token_and_usd_esti
     assert!(frame_avg_zh.contains_label("Astra·快 均 ≈2.40B"));
 
     let frame_avg_en =
-        PreviewCard::quota(&avg_card, avg_card.windows.first(), true, &tokens, None, None, &ui, false);
+        PreviewCard::quota(&avg_card, avg_card.windows.first(), true, &tokens, None, &ui, false);
     assert!(frame_avg_en.contains_label("Pro avg baseline"));
     assert!(frame_avg_en.contains_label("USD avg ≈$9690"));
     assert!(frame_avg_en.contains_label("Astra·fast avg ≈2.40B"));
+
+    // Multi-window (5h + 7d) Codex card also renders calibrated averages band cleanly below both rows!
+    let mut multi_win_codex = avg_card.clone();
+    multi_win_codex.windows.insert(
+        0,
+        QuotaWindow {
+            label: "5h".into(),
+            used_percent: Some(12.0),
+            resets_at: Some(now + chrono::Duration::hours(3)),
+            duration_seconds: 18_000,
+            unlimited: false,
+            previous_reset: Some(PreviousResetInfo {
+                remaining_percent: 34.5,
+                captured_at: now - chrono::Duration::hours(2),
+            }),
+            pace_hint: None,
+            pace: None,
+            token_estimate: None,
+        },
+    );
+    let multi_zh = PreviewCard::quota(
+        &multi_win_codex,
+        multi_win_codex.windows.get(1),
+        true,
+        &tokens,
+        None,
+        &ui,
+        true,
+    );
+    assert!(multi_zh.contains_label("5h"));
+    assert!(multi_zh.contains_label("7d  ·  主窗口"));
+    assert!(multi_zh.contains_label("同档均值 · Pro"));
+    assert!(multi_zh.contains_label("USD 均 ≈$9690"));
+    assert!(multi_zh.contains_label("Astra 均 ≈4.86B"));
+    assert!(multi_zh.contains_label("Astra·快 均 ≈2.40B"));
+    let multi_en = PreviewCard::quota(
+        &multi_win_codex,
+        multi_win_codex.windows.get(1),
+        true,
+        &tokens,
+        None,
+        &ui,
+        false,
+    );
+    assert!(multi_en.contains_label("Pro avg baseline"));
+    assert!(multi_en.contains_label("USD avg ≈$9690"));
+    assert!(multi_en.contains_label("Astra·fast avg ≈2.40B"));
+
+    // Verify 2-window Codex calibrated averages band renders & redraws cleanly at 96 & 144 DPI.
+    let multi_hover = PreviewCard::quota(
+        &multi_win_codex,
+        multi_win_codex.windows.get(1),
+        true,
+        &tokens,
+        None,
+        &PreviewState { pointer: Some((380, 358)), pinned: true, ..Default::default() },
+        true,
+    );
+    let (w, h) = PreviewRenderer::unified_logical_size();
+    let mut renderer = PreviewRenderer::new().unwrap();
+    for dpi in [96u32, 144] {
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                w * dpi as i32 / 96,
+                h * dpi as i32 / 96,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        renderer.warm(hwnd);
+        renderer.present(hwnd, dpi, "midnight", &multi_zh);
+        renderer.present(hwnd, dpi, "midnight", &multi_hover);
+        let inc = pixels(&renderer);
+        renderer.invalidate();
+        renderer.present(hwnd, dpi, "midnight", &multi_hover);
+        let full = pixels(&renderer);
+        let diff = inc.iter().zip(&full).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert_eq!(diff, 0, "{dpi} DPI 2-row Codex averages band clipped vs full redraw");
+        unsafe { DestroyWindow(hwnd).unwrap() };
+    }
 }
 
 #[test]
@@ -1343,7 +1431,6 @@ fn four_window_agy_quota_card_renders_depletion_pace_and_clean_incremental_redra
         true,
         &tokens,
         None,
-        None,
         &PreviewState::default(),
         true,
     );
@@ -1371,7 +1458,6 @@ fn four_window_agy_quota_card_renders_depletion_pace_and_clean_incremental_redra
         true,
         &tokens,
         None,
-        None,
         &PreviewState::default(),
         true,
     );
@@ -1385,13 +1471,91 @@ fn four_window_agy_quota_card_renders_depletion_pace_and_clean_incremental_redra
         true,
         &tokens,
         None,
-        None,
         &PreviewState { pointer: Some((400, 250)), pinned: true, ..Default::default() },
         true,
     );
     assert_eq!(hovered_row2.detail(), "quota");
     assert!(hovered_row2.contains_label("约 43.6h 耗尽"));
     assert!(!hovered_row2.contains_label("预计余 0%"));
+
+    // 4-window AGY card with previousReset renders per-row badges + left summary + hover timestamp in ZH & EN!
+    let prev_ts = now - chrono::Duration::hours(3);
+    let prev_stamp = prev_ts.with_timezone(&Local).format("%m/%d %H:%M").to_string();
+    let mut agy_prev = agy.clone();
+    agy_prev.windows[0].previous_reset = Some(PreviousResetInfo {
+        remaining_percent: 45.92,
+        captured_at: prev_ts,
+    });
+    agy_prev.windows[2].previous_reset = Some(PreviousResetInfo {
+        remaining_percent: 0.0,
+        captured_at: prev_ts,
+    });
+    let agy_prev_zh = PreviewCard::quota(
+        &agy_prev,
+        agy_prev.windows.first(),
+        true,
+        &tokens,
+        None,
+        &PreviewState::default(),
+        true,
+    );
+    assert!(agy_prev_zh.contains_label("上轮余 45.9%"));
+    assert!(agy_prev_zh.contains_label("上轮余 0%"));
+    assert!(agy_prev_zh.contains_label("上轮剩余"));
+
+    let agy_prev_en = PreviewCard::quota(
+        &agy_prev,
+        agy_prev.windows.first(),
+        true,
+        &tokens,
+        None,
+        &PreviewState::default(),
+        false,
+    );
+    assert!(agy_prev_en.contains_label("Prev 45.9%"));
+    assert!(agy_prev_en.contains_label("Prev 0%"));
+    assert!(agy_prev_en.contains_label("Prev. left"));
+
+    // 3-window AGY card also renders per-row previousReset badges cleanly in ZH & EN!
+    let mut agy_3win = agy_prev.clone();
+    agy_3win.windows.pop();
+    let agy_3win_zh = PreviewCard::quota(
+        &agy_3win,
+        agy_3win.windows.first(),
+        true,
+        &tokens,
+        None,
+        &PreviewState::default(),
+        true,
+    );
+    assert!(agy_3win_zh.contains_label("上轮余 45.9%"));
+    assert!(agy_3win_zh.contains_label("上轮余 0%"));
+    let agy_3win_en = PreviewCard::quota(
+        &agy_3win,
+        agy_3win.windows.first(),
+        true,
+        &tokens,
+        None,
+        &PreviewState::default(),
+        false,
+    );
+    assert!(agy_3win_en.contains_label("Prev 45.9%"));
+    assert!(agy_3win_en.contains_label("Prev 0%"));
+
+    let agy_prev_hover = PreviewCard::quota(
+        &agy_prev,
+        agy_prev.windows.first(),
+        true,
+        &tokens,
+        None,
+        &PreviewState { pointer: Some((400, 120)), pinned: true, ..Default::default() },
+        true,
+    );
+    assert_eq!(agy_prev_hover.detail(), "quota");
+    assert!(
+        agy_prev_hover.contains_text(&format!("上轮余 45.9% ({prev_stamp})")),
+        "hover inspect footer must include previousReset percentage and captured timestamp"
+    );
 
     // Verify Direct2D rendering & clipped incremental redraw across 4-row AGY card.
     let (w, h) = PreviewRenderer::unified_logical_size();
@@ -1425,6 +1589,16 @@ fn four_window_agy_quota_card_renders_depletion_pace_and_clean_incremental_redra
         let diff = incremental.iter().zip(&full).filter(|(x, y)| x.abs_diff(**y) > 2).count();
         assert_eq!(diff, 0, "{dpi} DPI 4-row AGY clipped vs full redraw");
         check_frame(&renderer, &format!("agy-4win-hover-{dpi}"));
+
+        // Also verify 4-window AGY with previousReset badges renders & redraws cleanly at 96 & 144 DPI.
+        renderer.present(hwnd, dpi, "midnight", &agy_prev_zh);
+        renderer.present(hwnd, dpi, "midnight", &agy_prev_hover);
+        let prev_inc = pixels(&renderer);
+        renderer.invalidate();
+        renderer.present(hwnd, dpi, "midnight", &agy_prev_hover);
+        let prev_full = pixels(&renderer);
+        let prev_diff = prev_inc.iter().zip(&prev_full).filter(|(x, y)| x.abs_diff(**y) > 2).count();
+        assert_eq!(prev_diff, 0, "{dpi} DPI 4-row AGY previousReset clipped vs full redraw");
         unsafe { DestroyWindow(hwnd).unwrap() };
     }
 }
@@ -1743,7 +1917,6 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
         true,
         &tokens,
         None,
-        None,
         Some(&forecast),
         &ui_hover,
         true,
@@ -1769,7 +1942,6 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
         card.windows.first(),
         true,
         &tokens,
-        None,
         None,
         Some(&forecast),
         &ui_hover,
@@ -1801,7 +1973,6 @@ fn quota_card_renders_official_reset_forecast_and_hover_details() {
         card.windows.first(),
         true,
         &tokens,
-        None,
         None,
         Some(&exact_forecast),
         &ui_hover,

@@ -44,9 +44,11 @@ pub use runtime::{
 };
 pub use webview_bridge::handle_webview_message;
 #[cfg(test)]
+use ipc_handler::handle_ipc_request;
+#[cfg(test)]
 use runtime::{
-    apply_router_poll, merge_codex_local_telemetry_into_quota, sleep_or_shutdown,
-    sleep_or_wake_or_shutdown,
+    apply_router_poll, commit_mail_sync_subscriptions, merge_codex_local_telemetry_into_quota,
+    sleep_or_shutdown, sleep_or_wake_or_shutdown,
 };
 
 pub(crate) fn read_state(lock: &RwLock<SharedAppState>) -> RwLockReadGuard<'_, SharedAppState> {
@@ -236,43 +238,19 @@ impl Default for RuntimeCoords {
     }
 }
 
-/// Session-only, observed usage. Never persist home names or attribute an
-/// entire platform's ledger to one subscription.
-#[derive(Default, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct WindowSample {
-    #[serde(skip)]
-    cycle: String,
-    #[serde(skip)]
-    initial: f64,
-    #[serde(skip)]
-    last: f64,
-    pub observed: i64,
-    pub capacity: Option<i64>,
-}
-
-impl WindowSample {
-    pub(super) fn record(&mut self, cycle: String, used: f64, delta: i64) {
-        if self.cycle != cycle || used < self.last {
-            *self = Self { cycle, initial: used, last: used, ..Default::default() };
-            return;
-        }
-        self.observed = self.observed.saturating_add(delta);
-        if used > self.last && used - self.initial >= 2.0 && self.observed > 0 {
-            self.capacity = Some((self.observed as f64 * 100. / (used - self.initial)).round() as i64);
-        }
-        self.last = used;
-    }
-}
+pub type DockRingEntry = (DockRingItem, bool);
 
 pub struct SharedAppState {
     pub paths: AppPaths,
     pub build_id: Option<String>,
     pub settings: AppSettings,
+    /// Monotonic revision bumped ONLY on actual `AppSettings` mutations (never by
+    /// non-settings UI cache refreshes like `mail_sync_status`, `reset_forecast`, or
+    /// `available_update`), used to guard `save_settings_bg` and concurrent writers.
+    pub app_settings_rev: u64,
     pub settings_write_protected: bool,
     pub last_topology_key: String,
     pub activity: UsageActivitySnapshot,
-    pub(super) samples: BTreeMap<String, BTreeMap<String, WindowSample>>,
     pub quota: QuotaSnapshot,
     pub reset_forecast: ResetForecastSnapshot,
     pub mail_sync_status: Value,
@@ -408,10 +386,12 @@ where
 impl SharedAppState {
     pub fn new(paths: AppPaths) -> Self {
         let (settings, settings_write_protected) = AppSettings::load_or_default(&paths);
-        if !settings_write_protected && settings.open_at_login && !paths.isolated_data_root {
-            if let Ok(exe) = std::env::current_exe() {
-                apply_startup_registration(true, &exe);
-            }
+        if !settings_write_protected
+            && settings.open_at_login
+            && !paths.isolated_data_root
+            && let Ok(exe) = std::env::current_exe()
+        {
+            apply_startup_registration(true, &exe);
         }
         let build_id = std::env::current_exe()
             .ok()
@@ -447,10 +427,10 @@ impl SharedAppState {
             paths,
             build_id,
             settings,
+            app_settings_rev: 1,
             settings_write_protected,
             last_topology_key: String::new(),
             activity,
-            samples: Default::default(),
             quota,
             reset_forecast,
             mail_sync_status,
@@ -572,6 +552,7 @@ impl SharedAppState {
         self.settings
             .extra
             .insert("placementProfiles".into(), Value::Object(map));
+        self.app_settings_rev += 1;
     }
 
     pub fn restore_topology_placement(&mut self, topology_key: &str) -> bool {
@@ -608,6 +589,7 @@ impl SharedAppState {
         }
         self.settings.window_x = prof.get("windowX").and_then(|v| v.as_i64()).map(|x| x as i32);
         self.settings.window_y = prof.get("windowY").and_then(|v| v.as_i64()).map(|y| y as i32);
+        self.app_settings_rev += 1;
         true
     }
 
@@ -621,6 +603,11 @@ impl SharedAppState {
             updated_at: Some(Utc::now()),
         };
         self.revs.operation += 1;
+    }
+
+    pub fn mark_settings_edited(&mut self) {
+        self.app_settings_rev += 1;
+        self.revs.settings += 1;
     }
 
     pub fn is_zh(&self) -> bool {
@@ -658,10 +645,11 @@ impl SharedAppState {
 
     fn effective_collapsed_ring_cap(&self, cap_override: Option<usize>) -> usize {
         let mut max_rings = self.settings.glass_dock_max_rings.clamp(1, 12) as usize;
-        if self.settings.taskbar_docked && !self.settings.glass_dock_expanded {
-            if let Some(cap) = cap_override {
-                max_rings = max_rings.min(cap);
-            }
+        if self.settings.taskbar_docked
+            && !self.settings.glass_dock_expanded
+            && let Some(cap) = cap_override
+        {
+            max_rings = max_rings.min(cap);
         }
         if let Some(cap) = self
             .settings
@@ -784,7 +772,7 @@ impl SharedAppState {
         true
     }
 
-    pub(super) fn partition_eligible_dock_rings(&self) -> (Vec<(DockRingItem, bool)>, Vec<(DockRingItem, bool)>) {
+    pub(super) fn partition_eligible_dock_rings(&self) -> (Vec<DockRingEntry>, Vec<DockRingEntry>) {
         let codex_tiers = self.settings.visible_tiers("codex");
         let agy_tiers = self.settings.visible_tiers("antigravity");
         let now = Utc::now();
@@ -1029,7 +1017,6 @@ impl SharedAppState {
                             "hidden": hidden,
                             "dockStatus": dock_status,
                             "inUse": self.activity.is_card_in_use(c),
-                            "windowSamples": self.samples.get(&c.key),
                             "providerHasSubscription": provider_has_sub,
                             "manualSubscription": manual_sub,
                         }),
@@ -1229,7 +1216,6 @@ impl SharedAppState {
                     self.activity.is_card_in_use(&resolved),
                     &self.tokens,
                     advice,
-                    self.samples.get(key),
                     forecast.as_ref(),
                     ui,
                     zh,
@@ -1249,7 +1235,7 @@ impl SharedAppState {
         match ui.target {
             Some(PreviewTarget::Rate) => {
                 // The corridor to the list keeps the hovered scope alive.
-                if point.is_none_or(|(x, y)| x < 285 || y < 56 || y >= 390) {
+                if point.is_none_or(|(x, y)| x < 285 || !(56..390).contains(&y)) {
                     let id = self
                         .live_rate
                         .providers
@@ -1266,11 +1252,12 @@ impl SharedAppState {
                 let sort = [0, 1, 3].iter().enumerate().position(|(i, row)| {
                     ui.hit(432 + i as i32 * 62, 69, 62, 26) || ui.hit(14, 66 + row * 64, 272, 61)
                 });
-                if sort.is_some() || point.is_none_or(|(x, y)| x < 285 || y < 56 || y >= 285) {
-                    if sort != ui.sort {
-                        ui.offset = 0;
-                        ui.sort = sort;
-                    }
+                if (sort.is_some()
+                    || point.is_none_or(|(x, y)| x < 285 || !(56..285).contains(&y)))
+                    && sort != ui.sort
+                {
+                    ui.offset = 0;
+                    ui.sort = sort;
                 }
             }
             _ => {}
@@ -1313,8 +1300,6 @@ impl SharedAppState {
     }
 
     pub(super) fn refresh_turns(&mut self, mut turns: Vec<ConversationTurn>, activity: Option<&UsageActivitySnapshot>) {
-        let mut increments = BTreeMap::<String, i64>::new();
-        let local_usage = self.settings.usage_sources()[0];
         let active_selectors = activity
             .map(|snap| &snap.home_selectors)
             .unwrap_or(&self.activity.home_selectors);
@@ -1331,50 +1316,19 @@ impl SharedAppState {
                     continue;
                 };
                 t.instance_remaining_percent = card.primary_remaining(self.settings.ring_window_mode_for("codex"));
-                if self.activity.home_selectors.get(home) != Some(sel) {
-                    continue;
-                }
-                let Some(prev) = self.turns.iter().find(|p| {
-                    p.session_id == t.session_id && p.turn_id == t.turn_id && p.codex_home == t.codex_home
-                }) else {
-                    continue;
-                };
-                let delta = t.output_tokens.saturating_sub(prev.output_tokens).saturating_add(
-                    t.input_tokens.unwrap_or_default().saturating_sub(prev.input_tokens.unwrap_or_default()),
-                );
-                let n = increments.entry(card.key.clone()).or_default();
-                *n = n.saturating_add(delta.max(0));
-            }
-        }
-        self.samples.retain(|key, _| self.quota.cards.iter().any(|c| &c.key == key));
-        if !local_usage {
-            self.samples.clear();
-        }
-        for c in &self.quota.cards {
-            if c.provider != "codex" || c.error.is_some() || !local_usage {
-                continue;
-            }
-            let by_window = self.samples.entry(c.key.clone()).or_default();
-            by_window.retain(|label, _| c.windows.iter().any(|w| &w.label == label));
-            for w in &c.windows {
-                let (Some(reset), Some(used)) = (w.resets_at, w.used_percent) else { continue };
-                let cycle = format!("{:?}-{}-{reset}", c.badge, w.duration_seconds);
-                let delta = increments.get(&c.key).copied().unwrap_or_default();
-                by_window.entry(w.label.clone()).or_default().record(cycle, used, delta);
             }
         }
         let ui = &mut self.preview;
         if ui.target == Some(PreviewTarget::Rate) && ui.offset > 0 {
             let keep =
                 |t: &&zgs_core::scanner::ConversationTurn| ui.provider.as_ref().is_none_or(|p| *p == t.provider_id);
-            if let Some(first) = self.turns.iter().filter(keep).nth(ui.offset) {
-                if let Some(idx) = turns
+            if let Some(first) = self.turns.iter().filter(keep).nth(ui.offset)
+                && let Some(idx) = turns
                     .iter()
                     .filter(keep)
                     .position(|t| t.provider_id == first.provider_id && t.session_id == first.session_id)
-                {
-                    ui.offset = idx;
-                }
+            {
+                ui.offset = idx;
             }
             ui.offset = ui.offset.min(turns.iter().filter(keep).count().saturating_sub(4));
         }
@@ -1397,33 +1351,18 @@ impl SharedAppState {
                     .or_else(|| c.windows.first());
                 let acct_today = c.account_today_tokens_for(now);
                 let primary_est = primary.and_then(|w| w.token_estimate.as_ref());
-                let (est_tokens, est_usd) = if c.provider == "codex" {
-                    (
-                        primary_est.and_then(|e| e.effective_capacity().map(|(cap, _)| cap)),
-                        primary_est.and_then(|e| {
-                            e.effective_usd()
-                                .map(|(usd, _)| (usd * 100.0).round() / 100.0)
-                        }),
-                    )
-                } else {
-                    let usd_rate = self.tokens.provider_usd_per_token(&c.provider);
-                    let toks = primary.and_then(|w| {
-                        self.samples
-                            .get(key)
-                            .and_then(|m| m.get(&w.label))
-                            .and_then(|s| s.capacity)
-                    });
-                    let usd = toks
-                        .zip(usd_rate)
-                        .map(|(cap, rate)| ((cap as f64 * rate) * 100.0).round() / 100.0);
-                    (toks, usd)
-                };
+                let (est_tokens, est_usd) = (
+                    primary_est.and_then(|e| e.effective_capacity().map(|(cap, _)| cap)),
+                    primary_est.and_then(|e| {
+                        e.effective_usd()
+                            .map(|(usd, _)| (usd * 100.0).round() / 100.0)
+                    }),
+                );
                 json!({
                     "windows": c.windows.len(),
-                    "windowSamples": self.samples.get(key),
                     "hasAccountTodayTokens": acct_today.is_some(),
                     "accountTodayTokens": acct_today,
-                    "hasTokenEstimate": primary_est.is_some() || est_tokens.is_some(),
+                    "hasTokenEstimate": primary_est.is_some(),
                     "estimated100PercentTokens": est_tokens,
                     "estimated100PercentUsd": est_usd,
                     "preliminary": primary_est.is_some_and(|e| e.preliminary),
@@ -1639,12 +1578,14 @@ impl SharedAppState {
     }
 }
 
+type ModelSpeedGroupKey = (String, String, String);
+type ModelSpeedAccum = (usize, f64, f64, f64, f64, f64);
+
 /// Precompute weighted Model × Effort pure-LLM speed comparisons in the background.
 /// Aggregates strictly from per-turn deduplicated `turn_model_buckets` (total output / total LLM sec)
 /// so mid-turn model switches, >64-call turns, and missing-duration turns never contaminate speeds.
 pub(super) fn compute_model_speeds(turns: &[ConversationTurn]) -> Vec<Value> {
-    let mut groups: BTreeMap<(String, String, String), (usize, f64, f64, f64, f64, f64)> =
-        BTreeMap::new();
+    let mut groups: BTreeMap<ModelSpeedGroupKey, ModelSpeedAccum> = BTreeMap::new();
     for t in turns {
         if !t.completed || t.output_tokens <= 0 {
             continue;

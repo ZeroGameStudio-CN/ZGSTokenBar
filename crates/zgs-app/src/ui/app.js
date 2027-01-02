@@ -91,6 +91,22 @@
     // on binary half-value boundaries such as 2.55 and 2.35.
     return (Math.round(n * 10) / 10).toFixed(1);
   };
+  const fmtHeroRate = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return '0.0';
+    return n >= 100 ? n.toFixed(0) : fmt1dp(n);
+  };
+  const fmtQuotaPct = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return '—';
+    const r1 = Math.round(n * 10) / 10;
+    return Math.abs(r1 - Math.round(r1)) < 1e-4 ? `${Math.round(r1)}%` : `${r1.toFixed(1)}%`;
+  };
+  const fmtCreditsBalance = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return null;
+    return n.toFixed(2).replace(/\.?0+$/, '');
+  };
   function fmtTok(n) {
     if (n == null || !isFinite(n)) return '—';
     const a = Math.abs(n);
@@ -180,7 +196,7 @@
     }
     if (card.provider === 'codex' || !card.balanceText) {
       const amount = benefits.creditsUnlimited ? t('不限', 'Unlimited')
-        : Number.isFinite(card.creditsBalance) ? String(card.creditsBalance)
+        : Number.isFinite(card.creditsBalance) ? fmtCreditsBalance(card.creditsBalance)
         : benefits.hasCredits === true ? t('可用', 'Available') : benefits.hasCredits === false ? '0' : null;
       if (amount != null) add(`${t('积分', 'Credits')} ${amount}`, 'gen');
     }
@@ -245,20 +261,20 @@
     for (const d of (days || [])) {
       if (!d || !d.date) continue;
       if (isToday && d.date !== todayDate) continue;
-      if ((d.total || 0) > 0 || (d.occupiedSeconds || 0) > 0) activeDays++;
-      total += d.total || 0;
-      completed += d.completed || 0;
-      failed += d.failed || 0;
-      cancelled += d.cancelled || 0;
-      dispatched += d.dispatchedCount || 0;
-      measured += d.measuredCount || 0;
-      occupied += Math.max(0, d.occupiedSeconds || 0);
-      editor += Math.max(0, d.editorActiveSeconds || 0);
-      cleanupRaw += Math.max(0, d.cleanupSeconds || 0);
-      overhead += Math.max(0, d.routerOverheadSeconds || 0);
-      nonEd += Math.max(0, d.nonEditorScriptSeconds || 0);
-      unmeasRaw += Math.max(0, d.unmeasuredSeconds || 0);
-      zeroCli += d.zeroEditorScriptCount || 0;
+      if ((Number(d.total) || 0) > 0 || (Number(d.occupiedSeconds) || 0) > 0) activeDays++;
+      total += Number(d.total) || 0;
+      completed += Number(d.completed) || 0;
+      failed += Number(d.failed) || 0;
+      cancelled += Number(d.cancelled) || 0;
+      dispatched += Number(d.dispatchedCount) || 0;
+      measured += Number(d.measuredCount) || 0;
+      occupied += Math.max(0, Number(d.occupiedSeconds) || 0);
+      editor += Math.max(0, Number(d.editorActiveSeconds) || 0);
+      cleanupRaw += Math.max(0, Number(d.cleanupSeconds) || 0);
+      overhead += Math.max(0, Number(d.routerOverheadSeconds) || 0);
+      nonEd += Math.max(0, Number(d.nonEditorScriptSeconds) || 0);
+      unmeasRaw += Math.max(0, Number(d.unmeasuredSeconds) || 0);
+      zeroCli += Number(d.zeroEditorScriptCount) || 0;
     }
     const cleanup = Math.min(cleanupRaw, overhead);
     const other = Math.max(0, overhead - cleanup) + nonEd;
@@ -787,7 +803,7 @@
     const hasHistory = Array.isArray(history) && history.length > 1;
     const pts = hasHistory ? history : [0, 0];
     const heroDisplayVal = hasHistory ? pts.at(-1) : heroRate;
-    setText($('u-hero-num'), hasRate ? fmt1dp(heroDisplayVal) : '—');
+    setText($('u-hero-num'), hasRate ? fmtHeroRate(heroDisplayVal) : '—');
     setText($('u-gen-cnt'), String(genCount));
     setText($('u-tool-cnt'), String(toolCount));
     const amEl = $('u-active-models');
@@ -824,7 +840,7 @@
                 `${m.label}: ${m.count} active (${m.generating} generating · ${m.tools} tools)`
               );
           const cls = isPending ? 'active-model-pill pending' : 'active-model-pill';
-          return `<span class="${cls}" title="${esc(tip)}"><span class="dot" style="background:${col}"></span><span class="am-name">${esc(label)}</span><span class="am-cnt tnum">×${m.count}</span></span>`;
+          return `<span class="${cls}" title="${esc(tip)}"><span class="dot" style="background:${col}"></span><span class="am-name">${esc(label)}</span><span class="am-cnt tnum">×${esc(m.count)}</span></span>`;
         }).join('');
         setHtml(amEl, amHtml);
       } else {
@@ -891,7 +907,7 @@
       const procs = sys.topProcesses || [];
       const tpHtml = procs.length > 0
         ? `<div class="proc-list">${procs.map(p => `<div class="proc-row">
-            <span class="trunc">${esc(p.name)}${p.count > 1 ? ` <span class="muted">×${p.count}</span>` : ''}</span>
+            <span class="trunc">${esc(p.name)}${p.count > 1 ? ` <span class="muted">×${esc(p.count)}</span>` : ''}</span>
             <span class="proc-nums"><span>${p.cpuPercent.toFixed(0)}%</span><span>${fmtBytes(p.memoryBytes)}</span>${p.gpuPercent >= 0.5 ? `<span class="accent">G${p.gpuPercent.toFixed(0)}%</span>` : ''}</span>
           </div>`).join('')}</div>`
         : '';
@@ -935,7 +951,7 @@
           <thead><tr><th>${t('模型 / 档位', 'Model / Effort')}</th><th class="num">${t('样本', 'N')}</th><th class="num">${t('纯模型均速', 'LLM Avg')}</th><th class="num">${t('峰值', 'Max')}</th></tr></thead>
           <tbody>${scopedModelSpeeds.map(m => `<tr class="clickable ${S.modelFilter === modelKey(m) ? 'selected-model' : ''}" data-model-key="${esc(modelKey(m))}">
             <td class="trunc" title="${esc(m.model)}">${dupModelKeys && dupModelKeys.has(`${m.model}|${m.effort || ''}`) && m.providerId ? `<span class="badge">${esc(PROV_NAMES[m.providerId] || m.providerId)}</span> ` : ''}${esc(m.model)}${m.effort ? ` <span class="badge">${esc(m.effort)}</span>` : ''}</td>
-            <td class="num muted">${m.samples}</td>
+            <td class="num muted">${esc(m.samples)}</td>
             <td class="num val">${m.avgLlmTokS != null ? fmt1dp(m.avgLlmTokS) : '—'}</td>
             <td class="num accent">${m.maxLlmTokS != null ? fmt1dp(m.maxLlmTokS) : '—'}</td>
           </tr>`).join('')}</tbody></table>`;
@@ -1507,7 +1523,7 @@
         const reason = zh() ? top.reasonZh : top.reasonEn;
         const rowsHtml = S.strategyExpanded ? `<div class="strat-list">${advice.map(a => `
           <div class="strat-row">
-            <span class="row-sm min-0">${a.priority ? `<span class="badge gen">#${a.priority}</span>` : `<span class="badge">${esc(a.state)}</span>`}<b class="trunc">${esc(a.label)}</b>${a.badge ? `<span class="badge">${esc(a.badge)}</span>` : ''}</span>
+            <span class="row-sm min-0">${a.priority ? `<span class="badge gen">#${esc(a.priority)}</span>` : `<span class="badge">${esc(a.state)}</span>`}<b class="trunc">${esc(a.label)}</b>${a.badge ? `<span class="badge">${esc(a.badge)}</span>` : ''}</span>
             <span class="muted text-sm shrink-0 tnum">5h ${a.rem5h != null ? a.rem5h.toFixed(0) + '%' : '—'} · 7d ${a.rem7d != null ? a.rem7d.toFixed(0) + '%' : '—'} · ${esc(zh() ? a.reasonZh : a.reasonEn)}</span>
           </div>`).join('')}</div>` : '';
         setHtml(stratEl, `<div class="card card-accent">
@@ -1562,7 +1578,6 @@
       return custom.length ? custom : wins;
     };
 
-    const usdRates = qData.providerUsdPerToken || {};
     const todayLocalDate = qData.todayLocalDate || localDateStr();
     const fmtCalModel = (raw) => {
       const s = String(raw || '').trim();
@@ -1599,18 +1614,21 @@
       const renderModelChips = (list) => list.slice(0, 3).map(m => {
         const tok = m.averageCapacityTokens > 0 ? `≈${fmtTok(m.averageCapacityTokens)}` : '';
         const usd = !tok && Number.isFinite(m.averageCapacityUsd) && m.averageCapacityUsd > 0 ? `≈${fmtUsd(m.averageCapacityUsd)}` : '';
-        const cyc = m.cycles || m.calibratedCycles || 0;
+        const cyc = Number(m.cycles || m.calibratedCycles || 0) || 0;
         return `${esc(fmtCalModel(m.model))} ${tok || usd}${cyc > 0 ? ` (${cyc}${t('轮', 'c')})` : ''}`;
       }).join(' · ');
 
       if (pb) {
-        const planName = pb.plan ? pb.plan[0].toUpperCase() + pb.plan.slice(1) : '';
-        const scopeTxt = usePlanScope && pb.accounts > 1
-          ? t(`${planName ? `${planName} ` : ''}同档均值 (${pb.cycles}轮/${pb.accounts}号)`, `${planName ? `${planName} ` : ''}Plan avg (${pb.cycles}c/${pb.accounts}a)`)
-          : t(`历史均值 (${pb.cycles}轮)`, `Calibrated avg (${pb.cycles}c)`);
+        const planRaw = pb.plan ? String(pb.plan) : '';
+        const planName = planRaw ? esc(planRaw[0].toUpperCase() + planRaw.slice(1)) : '';
+        const pbCycles = Number(pb.cycles) || 0;
+        const pbAccounts = Number(pb.accounts) || 0;
+        const scopeTxt = usePlanScope && pbAccounts > 1
+          ? t(`${planName ? `${planName} ` : ''}同档均值 (${pbCycles}轮/${pbAccounts}号)`, `${planName ? `${planName} ` : ''}Plan avg (${pbCycles}c/${pbAccounts}a)`)
+          : t(`历史均值 (${pbCycles}轮)`, `Calibrated avg (${pbCycles}c)`);
         const usdPart = Number.isFinite(pb.averageCapacityUsd) && pb.averageCapacityUsd > 0
           ? `USD ≈${fmtUsd(pb.averageCapacityUsd)}` : '';
-        const medUsdPart = Number.isFinite(pb.medianCapacityUsd) && pb.medianCapacityUsd > 0 && pb.cycles > 1
+        const medUsdPart = Number.isFinite(pb.medianCapacityUsd) && pb.medianCapacityUsd > 0 && pbCycles > 1
           ? ` (${t('中位', 'med')} ≈${fmtUsd(pb.medianCapacityUsd)})` : '';
         const left = `${scopeTxt}${usdPart ? ` · ${usdPart}${medUsdPart}` : ''}`;
         const pbModels = (pb.models || []).filter(m => m.cycles > 0 && (m.averageCapacityTokens > 0 || m.averageCapacityUsd > 0));
@@ -1619,67 +1637,62 @@
           : t('分模型待纯单模型样本', 'Per-model awaiting pure span');
         rows.push(`<div class="win-meta muted"><span>${left}</span><span>${right}</span></div>`);
       } else if ((te.calibratedCycles || 0) > 0 && (acctAvgUsd != null || acctModels.length > 0)) {
-        const left = `${t(`历史均值 (${te.calibratedCycles}轮)`, `Calibrated avg (${te.calibratedCycles}c)`)}${acctAvgUsd != null ? ` · USD ≈${fmtUsd(acctAvgUsd)}` : ''}`;
+        const calCycles = Number(te.calibratedCycles) || 0;
+        const left = `${t(`历史均值 (${calCycles}轮)`, `Calibrated avg (${calCycles}c)`)}${acctAvgUsd != null ? ` · USD ≈${fmtUsd(acctAvgUsd)}` : ''}`;
         const right = acctModels.length > 0
           ? `${t('分模型', 'By model')}: ${renderModelChips(acctModels)}`
           : t('分模型待纯单模型样本', 'Per-model awaiting pure span');
         rows.push(`<div class="win-meta muted"><span>${left}</span><span>${right}</span></div>`);
       }
       if (usePlanScope && (te.calibratedCycles || 0) >= 2 && (acctAvgUsd != null || acctModels.length > 0)) {
-        const left = `${t(`本号均值 (${te.calibratedCycles}轮)`, `Acct avg (${te.calibratedCycles}c)`)}${acctAvgUsd != null ? ` · USD ≈${fmtUsd(acctAvgUsd)}` : ''}`;
+        const calCycles = Number(te.calibratedCycles) || 0;
+        const left = `${t(`本号均值 (${calCycles}轮)`, `Acct avg (${calCycles}c)`)}${acctAvgUsd != null ? ` · USD ≈${fmtUsd(acctAvgUsd)}` : ''}`;
         const right = acctModels.length > 0 ? renderModelChips(acctModels) : '';
         rows.push(`<div class="win-meta muted"><span>${left}</span><span>${right}</span></div>`);
       }
       return rows.join('');
     };
-    const renderQuotaEstimateLine = (provider, w, localSample) => {
+    const renderQuotaEstimateLine = (w) => {
       const te = w.tokenEstimate;
-      if (te) {
-        const hasCurTok = te.currentCapacityTokens != null && te.currentCapacityTokens > 0;
-        const hasCurUsd = Number.isFinite(te.currentCapacityUsd) && te.currentCapacityUsd > 0;
-        const hasMedTok = te.medianCapacityTokens != null && te.medianCapacityTokens > 0;
-        const hasMedUsd = Number.isFinite(te.medianCapacityUsd) && te.medianCapacityUsd > 0;
-        const obs = te.observedTokens > 0 ? te.observedTokens : 0;
-        const spanNum = Number.isFinite(te.observedSpanPercent) ? te.observedSpanPercent : 0;
-        const span = spanNum.toFixed(0);
-        const spanLbl = te.source === 'jsonl-closed-bucket' ? t('闭区间', 'Closed') : t('已观测', 'Observed');
-        const isMulti = !!te.multiDevicePartial;
-        const multiText = !isMulti ? ''
-          : (te.localCoveragePercent != null
-            ? t(`含多端·本机约${te.localCoveragePercent}%`, `multi-device ~${te.localCoveragePercent}% local`)
-            : t('含多端·不入历史', 'multi-device, not archived'));
-        const multiTag = multiText ? ` · ${multiText}` : '';
-        const avgHtml = renderQuotaAverageLines(te);
-        if ((hasCurTok || hasCurUsd) && (!isMulti || (!hasMedTok && !hasMedUsd))) {
-          const lbl = isMulti ? t('本机估', 'Local est.')
-            : (te.preliminary ? t('初估满额', 'Prelim 100%') : t('满额估算', '100% est.'));
-          const tokPart = hasCurTok ? `≈${fmtTok(te.currentCapacityTokens)}` : '';
-          const usdPart = hasCurUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.currentCapacityUsd)}` : '';
-          const rangePart = (te.capacityTokensMin > 0 && te.capacityTokensMax > 0)
-            ? ` (${fmtTok(te.capacityTokensMin)}–${fmtTok(te.capacityTokensMax)})` : '';
-          return `<div class="win-meta"><span>${spanLbl} ${span}% · ${fmtTok(obs)} tok${multiTag}</span><span class="${isMulti ? 'amber' : 'ok'}">${lbl} ${tokPart}${usdPart}${rangePart}</span></div>${avgHtml}`;
-        }
-        const pendingSpan = spanNum >= 5
-          ? `${spanLbl} ${span}% (${t('波动待稳', 'volatile')})`
-          : `${spanLbl} ${span}%/5%`;
-        if (hasMedTok || hasMedUsd) {
-          const tokPart = hasMedTok ? `≈${fmtTok(te.medianCapacityTokens)}` : '';
-          const usdPart = hasMedUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.medianCapacityUsd)}` : '';
-          const cycles = te.calibratedCycles || 0;
-          const leftMeta = isMulti
-            ? `${t('本期', 'Cycle')} ${fmtTok(obs)} tok${multiTag}`
-            : `${t('本期', 'Cycle')} ${fmtTok(obs)} tok · ${pendingSpan}`;
-          return `<div class="win-meta"><span>${leftMeta}</span><span class="ok">${t('历史中位', 'Hist median')} ${tokPart}${usdPart} (${cycles}${t('轮', 'c')})</span></div>${avgHtml}`;
-        }
-        return `<div class="win-meta"><span>${t('本期观测', 'Observed')} ${fmtTok(obs)} tok${multiTag}</span><span class="muted">${pendingSpan}${spanNum >= 5 ? '' : t('，待校准', ', pending')}</span></div>${avgHtml}`;
+      if (!te) return '';
+      const hasCurTok = te.currentCapacityTokens != null && te.currentCapacityTokens > 0;
+      const hasCurUsd = Number.isFinite(te.currentCapacityUsd) && te.currentCapacityUsd > 0;
+      const hasMedTok = te.medianCapacityTokens != null && te.medianCapacityTokens > 0;
+      const hasMedUsd = Number.isFinite(te.medianCapacityUsd) && te.medianCapacityUsd > 0;
+      const obs = te.observedTokens > 0 ? te.observedTokens : 0;
+      const spanNum = Number.isFinite(te.observedSpanPercent) ? te.observedSpanPercent : 0;
+      const span = spanNum.toFixed(0);
+      const spanLbl = te.source === 'jsonl-closed-bucket' ? t('闭区间', 'Closed') : t('已观测', 'Observed');
+      const isMulti = !!te.multiDevicePartial;
+      const covPct = te.localCoveragePercent != null ? esc(te.localCoveragePercent) : null;
+      const multiText = !isMulti ? ''
+        : (covPct != null
+          ? t(`含多端·本机约${covPct}%`, `multi-device ~${covPct}% local`)
+          : t('含多端·不入历史', 'multi-device, not archived'));
+      const multiTag = multiText ? ` · ${multiText}` : '';
+      const avgHtml = renderQuotaAverageLines(te);
+      if ((hasCurTok || hasCurUsd) && (!isMulti || (!hasMedTok && !hasMedUsd))) {
+        const lbl = isMulti ? t('本机估', 'Local est.')
+          : (te.preliminary ? t('初估满额', 'Prelim 100%') : t('满额估算', '100% est.'));
+        const tokPart = hasCurTok ? `≈${fmtTok(te.currentCapacityTokens)}` : '';
+        const usdPart = hasCurUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.currentCapacityUsd)}` : '';
+        const rangePart = (te.capacityTokensMin > 0 && te.capacityTokensMax > 0)
+          ? ` (${fmtTok(te.capacityTokensMin)}–${fmtTok(te.capacityTokensMax)})` : '';
+        return `<div class="win-meta"><span>${spanLbl} ${span}% · ${fmtTok(obs)} tok${multiTag}</span><span class="${isMulti ? 'amber' : 'ok'}">${lbl} ${tokPart}${usdPart}${rangePart}</span></div>${avgHtml}`;
       }
-      if (provider !== 'codex' && localSample) {
-        const rate = Number.isFinite(usdRates[provider]) && usdRates[provider] > 0 ? usdRates[provider] : null;
-        const cap = localSample.capacity > 0 ? localSample.capacity : null;
-        const usdPart = (cap != null && rate != null) ? ` · ≈${fmtUsd(cap * rate)}` : '';
-        return `<div class="win-meta"><span>${t('本机观测', 'Observed')} ${fmtTok(localSample.observed)} tok</span><span>${t('满额估算', '100% est.')} ${cap ? `≈${fmtTok(cap)}${usdPart}` : t('样本不足', 'Not enough data')}</span></div>`;
+      const pendingSpan = spanNum >= 5
+        ? `${spanLbl} ${span}% (${t('波动待稳', 'volatile')})`
+        : `${spanLbl} ${span}%/5%`;
+      if (hasMedTok || hasMedUsd) {
+        const tokPart = hasMedTok ? `≈${fmtTok(te.medianCapacityTokens)}` : '';
+        const usdPart = hasMedUsd ? `${tokPart ? ' · ' : ''}≈${fmtUsd(te.medianCapacityUsd)}` : '';
+        const cycles = Number(te.calibratedCycles) || 0;
+        const leftMeta = isMulti
+          ? `${t('本期', 'Cycle')} ${fmtTok(obs)} tok${multiTag}`
+          : `${t('本期', 'Cycle')} ${fmtTok(obs)} tok · ${pendingSpan}`;
+        return `<div class="win-meta"><span>${leftMeta}</span><span class="ok">${t('历史中位', 'Hist median')} ${tokPart}${usdPart} (${cycles}${t('轮', 'c')})</span></div>${avgHtml}`;
       }
-      return '';
+      return `<div class="win-meta"><span>${t('本期观测', 'Observed')} ${fmtTok(obs)} tok${multiTag}</span><span class="muted">${pendingSpan}${spanNum >= 5 ? '' : t('，待校准', ', pending')}</span></div>${avgHtml}`;
     };
     const windowGroupKey = (label) => {
       const trimmed = String(label || '').trim();
@@ -1739,13 +1752,12 @@
                 ${c.capturedAt ? `<span class="card-sub shrink-0">${fmtAgo(c.capturedAt)}</span>` : ''}
               </div>
               ${metaBadges.length ? `<div class="chip-bar">${metaBadges.join('')}</div>` : ''}
-              ${otherLow ? `<div class="amber text-xs">⚠ ${t('其他分组低余量', 'Other group low')}: ${esc(otherLow.label)} ${(100 - otherLow.usedPercent).toFixed(0)}%</div>` : ''}
+              ${otherLow ? `<div class="amber text-xs">⚠ ${t('其他分组低余量', 'Other group low')}: ${esc(otherLow.label)} ${fmtQuotaPct(100 - otherLow.usedPercent)}</div>` : ''}
               ${c.balanceText ? `<div class="hero-num hero-md">${esc(c.balanceText)}</div>` : ''}
               ${c.error ? `<div class="danger text-body">⚠ ${esc(c.error)}</div>` : ''}
               ${allWindows.map(w => {
                 const rem = w.unlimited ? 100 : (w.usedPercent != null ? Math.max(0, Math.min(100, 100 - w.usedPercent)) : null);
                 const healthyCol = PROV_COLORS[c.provider] || c.accent || DEFAULT_ACCENT;
-                const sample = cm.windowSamples?.[w.label];
                 const resetMs = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
                 const resetPassed = Number.isFinite(resetMs) && resetMs <= Date.now();
                 const blockingWeekly = allWindows
@@ -1772,13 +1784,13 @@
                 return `<div class="q-win">
                   <div class="card-head text-body tnum">
                     <span class="trunc">${esc(w.label)}</span>
-                    <span class="shrink-0"><b>${w.unlimited ? '∞' : (rem != null ? rem.toFixed(0) + '%' : '—')}</b> <span class="muted">· ${isWeeklyBlocked && weeklyReset ? t('解除周限 ', 'Unblocks ') + fmtReset(weeklyReset) : fmtReset(w.resetsAt)}</span></span>
+                    <span class="shrink-0"><b>${w.unlimited ? '∞' : (rem != null ? fmtQuotaPct(rem) : '—')}</b> <span class="muted">· ${isWeeklyBlocked && weeklyReset ? t('解除周限 ', 'Unblocks ') + fmtReset(weeklyReset) : fmtReset(w.resetsAt)}</span></span>
                   </div>
                   <div class="prog-track"><div class="prog-fill" style="width:${rem ?? 0}%;background:${esc(col)}"></div></div>
-                  ${renderQuotaEstimateLine(c.provider, w, sample)}
+                  ${renderQuotaEstimateLine(w)}
                   ${(paceTxt || w.previousReset) ? `<div class="win-meta">
                     <span class="${paceCls} trunc">${esc(paceTxt)}</span>
-                    ${w.previousReset ? `<span class="muted shrink-0">${t('上轮余', 'Prev')} ${w.previousReset.remainingPercent.toFixed(0)}% (${fmtLocalShort(w.previousReset.capturedAt)})</span>` : ''}
+                    ${w.previousReset ? `<span class="muted shrink-0">${t('上轮余', 'Prev')} ${fmtQuotaPct(w.previousReset.remainingPercent)} (${esc(fmtLocalShort(w.previousReset.capturedAt))})</span>` : ''}
                   </div>` : ''}
                 </div>`;
               }).join('')}
@@ -1986,10 +1998,10 @@
           if (adm.cpuPercent != null) chips.push(`<span class="badge">CPU ${Number(adm.cpuPercent).toFixed(0)}%</span>`);
           if (adm.availableMb != null) chips.push(`<span class="badge">${t('可用内存', 'Avail RAM')} ${(Number(adm.availableMb) / 1024).toFixed(1)}G</span>`);
         }
-        if (vCounts.blockedSlots > 0) chips.push(`<span class="badge danger">${t('阻塞槽位', 'Blocked Slots')} ${vCounts.blockedSlots}</span>`);
-        if (blockedCount > 0) chips.push(`<span class="badge amber" title="${esc(t('历史 blocked_needs_operator 记录，与当前运行任务分离', 'Historical blocked_needs_operator records separated from live runs'))}">${t('历史阻塞', 'Hist Blocked')} ${blockedCount}</span>`);
-        if (vCounts.gateWaiting > 0) chips.push(`<span class="badge amber">${t('门禁等待', 'Gate Wait')} ${vCounts.gateWaiting}</span>`);
-        if (vCounts.cleanupWaiting > 0) chips.push(`<span class="badge amber">${t('待清理', 'Clean Wait')} ${vCounts.cleanupWaiting}</span>`);
+        if (vCounts.blockedSlots > 0) chips.push(`<span class="badge danger">${t('阻塞槽位', 'Blocked Slots')} ${esc(vCounts.blockedSlots)}</span>`);
+        if (blockedCount > 0) chips.push(`<span class="badge amber" title="${esc(t('历史 blocked_needs_operator 记录，与当前运行任务分离', 'Historical blocked_needs_operator records separated from live runs'))}">${t('历史阻塞', 'Hist Blocked')} ${esc(blockedCount)}</span>`);
+        if (vCounts.gateWaiting > 0) chips.push(`<span class="badge amber">${t('门禁等待', 'Gate Wait')} ${esc(vCounts.gateWaiting)}</span>`);
+        if (vCounts.cleanupWaiting > 0) chips.push(`<span class="badge amber">${t('待清理', 'Clean Wait')} ${esc(vCounts.cleanupWaiting)}</span>`);
         if (branchLocks.length > 0) chips.push(`<span class="badge">${t('分支锁', 'Branch Locks')} ${branchLocks.length}</span>`);
         if (chips.length) {
           parts.push(`<div class="chip-bar">${chips.join('')}</div>`);
@@ -2552,9 +2564,9 @@
           <span>${t('任务栏区块顺序（也可直接在任务栏左键拖动各模块换位）', 'Dock block order (or left-drag blocks directly on the dock)')}</span>
           <div class="block-order-row">
             ${order.map((blk, i) => `<span class="order-chip">
-              ${i > 0 ? `<button class="ord-btn" data-move-blk="${blk}" data-move-before="${order[i - 1]}" title="${t('左移', 'Move left')}">‹</button>` : ''}
+              ${i > 0 ? `<button class="ord-btn" data-move-blk="${esc(blk)}" data-move-before="${esc(order[i - 1])}" title="${t('左移', 'Move left')}">‹</button>` : ''}
               <span>${esc(blockNames[blk] || blk)}</span>
-              ${i < order.length - 1 ? `<button class="ord-btn" data-move-blk="${blk}" data-move-before="${order[i + 2] || ''}" title="${t('右移', 'Move right')}">›</button>` : ''}
+              ${i < order.length - 1 ? `<button class="ord-btn" data-move-blk="${esc(blk)}" data-move-before="${esc(order[i + 2] || '')}" title="${t('右移', 'Move right')}">›</button>` : ''}
             </span>`).join('')}
           </div>
         </div>
@@ -2659,7 +2671,7 @@
           <input class="input-num" type="number" min="15" max="1440" value="${msPoll}" data-set="mailSyncPollMinutes"></div>
         <div class="setting-row"><span>${t('最近状态', 'Status')}</span><span class="text-xs">${statusText}</span></div>
         ${msAccounts.map(a => `<div class="setting-row">
-          <div class="row-sm min-0"><b class="trunc">${esc(a.label)}</b><span class="badge">${esc(a.host)}:${a.port}</span><span class="muted text-xs">${esc(a.proxy)}</span></div>
+          <div class="row-sm min-0"><b class="trunc">${esc(a.label)}</b><span class="badge">${esc(a.host)}:${esc(a.port)}</span><span class="muted text-xs">${esc(a.proxy)}</span></div>
           <button class="tiny-btn danger" data-remove-mail-acc="${esc(a.id)}">${t('移除', 'Remove')}</button>
         </div>`).join('')}
         <div class="setting-row">
@@ -2898,7 +2910,7 @@
       return;
     }
 
-    const el = e.target.closest('[data-notice-url],[data-model-key],[data-rctrl],[data-rcat],[data-rpage],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-edit-sub],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-move-blk],[data-tkey]');
+    const el = e.target.closest('[data-notice-url],[data-model-key],[data-rctrl],[data-rcat],[data-rpage],[data-scope],[data-period],[data-grain],[data-nav],[data-act],[data-rjson],[data-qfilter],[data-toggle-hide],[data-edit-sub],[data-rproj],[data-rslot],[data-rscope],[data-rmode],[data-ask-remove],[data-confirm-remove],[data-remove-mail-acc],[data-move-blk],[data-tkey]');
     if (!el) return;
 
     if (el.dataset.noticeUrl) {
@@ -3051,7 +3063,6 @@
         const inp = $('rf-url-input');
         if (inp) {
           post('setSetting', { key: 'resetForecastFeedUrl', value: inp.value.trim() });
-          showToast('success', t('已保存重置预告源地址并触发刷新', 'Saved reset forecast URL'));
         }
       }
       else if (a === 'saveMailSyncAccount') {
